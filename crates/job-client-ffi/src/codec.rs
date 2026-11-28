@@ -380,10 +380,16 @@ pub fn cursor_of(input: &[u8], out: &mut [u8]) -> R<usize> {
 pub fn decode_cursor(input: &[u8], out: &mut [u8]) -> R<usize> {
     let c = job_client::decode_bytes(input).map_err(|_| BAD_CURSOR)?;
     let mut v = Vec::new();
-    for field in [c.scope(), c.id(), c.mark()] {
-        v.push(u8::try_from(field.len()).map_err(|_| BAD_CURSOR)?);
-        v.extend_from_slice(field);
-    }
+    put_field(&mut v, c.scope())?;
+    put_field(&mut v, c.id())?;
+    put_field(&mut v, c.mark())?;
     v.extend_from_slice(&c.offset().to_le_bytes());
     finish(out, &v)
+}
+
+/// One cursor field: its length, then its bytes.
+fn put_field(v: &mut Vec<u8>, field: &[u8]) -> R<()> {
+    v.push(u8::try_from(field.len()).map_err(|_| BAD_CURSOR)?);
+    v.extend_from_slice(field);
+    Ok(())
 }

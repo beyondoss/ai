@@ -1,7 +1,7 @@
 //! The exports as a host calls them: a length past the bound is refused before a byte is read.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use job_client_ffi::{jc_abi_version, jc_state_for_cursor, jc_step};
+use job_client_ffi::{jc_abi_version, jc_decode_cursor, jc_state_for_cursor, jc_step};
 
 #[test]
 fn an_input_past_the_bound_is_refused_not_read() {
