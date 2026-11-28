@@ -27,7 +27,7 @@ from .errors import (
     StdinGapError,
 )
 from .models import (
-    JobInfo,
+    JobInfoWire,
     JobRead,
     JobRemoved,
     JobStart,
@@ -215,7 +215,7 @@ def start_held(
     idempotency_key: str | None = None,
 ) -> Op[None]:
     """Start a job held by this stream (wire ``hold: true``). Emits the job's events, the first a
-    :class:`~beyond_sandbox.JobStarted` and the last a :class:`~beyond_sandbox.JobEnd`. If the stream
+    :class:`~beyond_sandbox.JobStarted` and the last a :class:`~beyond_sandbox.JobEndFrame`. If the stream
     stops before the end and the job was not kept (:func:`keep`), the sandbox kills its group."""
     check_scope(scope)
     check_id(job)
@@ -255,9 +255,10 @@ def follow(
     output: bool = True,
     on_reconnecting: Callable[[Reconnecting], None] | None = None,
     timeout: float | None = None,
+    remove: bool = False,
 ) -> Op[None]:
     """Emits the job's events, the first a :class:`~beyond_sandbox.JobAttached` and the last a
-    :class:`~beyond_sandbox.JobEnd`. A job that does not exist, or whose mark is not ``mark``, is
+    :class:`~beyond_sandbox.JobEndFrame`. A job that does not exist, or whose mark is not ``mark``, is
     :class:`~beyond_sandbox.JobGoneError`. ``output=False`` follows to the end without any output. A cut
     or silent stream is reopened at the offset reached, by the kernel."""
     check_scope(scope)
@@ -267,7 +268,7 @@ def follow(
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise InvalidRequestError("`offset` must be a non-negative integer")
     check_timeout(timeout)
-    what = Attach(offset, mark or "", output)
+    what = Attach(offset, mark or "", output, remove)
     return held(scope, job, what, heartbeat_seconds, on_reconnecting, timeout)
 
 
@@ -309,7 +310,7 @@ def seen(scope: str, job: str, offset: int) -> Op[None]:
         raise _gone_failure(e, job) from None
 
 
-def list_jobs(scope: str) -> Op[list[JobInfo]]:
+def list_jobs(scope: str) -> Op[list[JobInfoWire]]:
     check_scope(scope)
     return _wire.parse_list((yield Call(_wire.job_op("list", scope))))
 

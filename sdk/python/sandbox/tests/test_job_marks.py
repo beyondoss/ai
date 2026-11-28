@@ -18,15 +18,15 @@ from beyond_sandbox import (
     HttpTransport,
     InvalidRequestError,
     JobAttached,
-    JobEnd,
+    JobEndFrame,
     JobGoneError,
     JobRemoved,
-    Jobs,
     JobStart,
     JobStarted,
     NotOfferedError,
 )
-from beyond_sandbox.jobs import AsyncJobs
+from beyond_sandbox._jobcalls import AsyncJobCalls as AsyncJobs
+from beyond_sandbox._jobcalls import JobCalls as Jobs
 
 NDJSON = "application/x-ndjson"
 
@@ -61,7 +61,7 @@ def test_a_held_start_names_its_mark_in_started_and_without_it_is_not_offered() 
             NDJSON,
         )
     )
-    assert list(sb.start_held("s", "aa", "true")) == [JobStarted(4, False, "a1"), JobEnd(0)]
+    assert list(sb.start_held("s", "aa", "true")) == [JobStarted(4, False, "a1"), JobEndFrame(0)]
     sb, _ = jobs_over(lambda h, b: reply(h, 200, b'{"started":4}\n{"exit_code":0}\n', NDJSON))
     with pytest.raises(NotOfferedError):
         list(sb.start_held("s", "aa", "true"))

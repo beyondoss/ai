@@ -32,6 +32,8 @@ pub(super) struct Handle<'a> {
     pub beat: Option<u32>,
     /// Whether an attach carries the output (`false`: status only).
     pub output: bool,
+    /// Whether the kernel's remove-on-exit-read is on: the handle removes its incarnation once the end was taken.
+    pub remove: bool,
 }
 
 /// The shell's clock: milliseconds since the handle began. A test makes it run `divisor` times
@@ -165,11 +167,12 @@ pub(super) async fn drive(
                         r.finish().await;
                     }
                 }
-                Action::Deliver { len, dropped, .. } => {
+                Action::Deliver { at, len, dropped } => {
                     if dropped > 0 {
                         events(JobEvent::Gap(dropped));
                     }
                     debug_assert_eq!(len as usize, payload.bytes.len());
+                    events(JobEvent::At(at));
                     let stream = payload.stream.unwrap_or(Stream::Stdout);
                     events(JobEvent::Output(&payload.bytes, stream));
                 }
@@ -200,9 +203,13 @@ pub(super) async fn drive(
                     tokio::time::sleep(clock.wait(until_ms)).await;
                     next = Some(Ev::Tick);
                 }
-                // A handle that never asked for a remove is never told to.
-                Action::Remove { .. } => {
-                    return Err(std::io::Error::other("job stream: unexpected remove"));
+                // Remove-on-exit-read: this incarnation, after its end was taken. A handle that did not
+                // ask for it is never told to.
+                Action::Remove { mark } => {
+                    if !h.remove {
+                        return Err(std::io::Error::other("job stream: unexpected remove"));
+                    }
+                    next = Some(remove(h, &mark).await);
                 }
                 Action::Fail { fault, status, .. } => {
                     return Err(fault_error(fault, status, refusal.take(), &payload));
@@ -342,6 +349,29 @@ async fn open(
             }
             Ok(Ev::Broke)
         }
+    }
+}
+
+/// Remove the job's incarnation `mark` and report the answer as a kernel event.
+async fn remove(h: &Handle<'_>, mark: &Mark) -> Ev {
+    let named = [(h.id.clone(), mark_text(mark).to_string())];
+    match NativeJobs::over(h.runner)
+        .remove(h.scope, std::slice::from_ref(h.id), &named)
+        .await
+    {
+        Ok(_) => Ev::Answered {
+            status: 200,
+            retry_after_s: 0,
+            authority: Authority::NotAuthoritative,
+        },
+        Err(e) => match endpoint_status(&e) {
+            Some(st) => Ev::Answered {
+                status: st.status,
+                retry_after_s: st.retry_after_s,
+                authority: authority_of(st.status, &st.body, h.runner.sandbox_id()),
+            },
+            None => Ev::Broke,
+        },
     }
 }
 

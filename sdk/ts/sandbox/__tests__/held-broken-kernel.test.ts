@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpTransport } from "../src/http.js";
-import { Jobs } from "../src/jobs.js";
+import { JobCalls } from "../src/job-calls.js";
 import { markServer } from "./held-server.js";
 
 // The same module with one constant of the kernel's table changed: 429 becomes 428 (`i32.const`, LEB128).
@@ -34,7 +34,7 @@ describe("a deliberately broken kernel", () => {
       refuse: [[429, { "retry-after": "0" }]],
     });
     closers.push(s.close);
-    const jobs = new Jobs(new HttpTransport({ url: s.url }));
+    const jobs = new JobCalls(new HttpTransport({ url: s.url }));
     const run = async () => {
       for await (const _ of jobs.follow("s", "aa", 0)) { /* drain */ }
     };

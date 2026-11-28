@@ -26,6 +26,8 @@ export type ConnectOptions =
   & (HttpTransportOptions | { transport: Transport })
   & {
     files?: FilesOptions;
+    /** The scope of `sb.jobs` (1 to 64 characters of `[0-9a-z-]`). Default `"default"`. */
+    scope?: string;
   };
 
 /**
@@ -40,11 +42,14 @@ export class Sandbox {
 
   constructor(
     transport: Transport,
-    options: { files?: FilesOptions | undefined } = {},
+    options: {
+      files?: FilesOptions | undefined;
+      scope?: string | undefined;
+    } = {},
   ) {
     this.transport = transport;
     this.files = new Files(transport, options.files);
-    this.jobs = new Jobs(transport);
+    this.jobs = new Jobs(transport, options.scope);
   }
 
   /**
@@ -56,7 +61,10 @@ export class Sandbox {
     const transport = "transport" in options
       ? options.transport
       : new HttpTransport(options);
-    const sandbox = new Sandbox(transport, { files: options.files });
+    const sandbox = new Sandbox(transport, {
+      files: options.files,
+      scope: options.scope,
+    });
     await sandbox.capabilities();
     return sandbox;
   }

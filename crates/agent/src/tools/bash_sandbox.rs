@@ -105,7 +105,7 @@ pub(crate) fn on_event(shared: &JobShared, link: &SandboxLink, event: JobEvent<'
     match event {
         // Started means the output is live from here: what `bash`'s idle window measures.
         JobEvent::Started(..) => shared.track(kill_hook(link)),
-        JobEvent::Attached { .. } => {}
+        JobEvent::Attached { .. } | JobEvent::At(_) => {}
         JobEvent::Output(bytes, _) => shared.append(bytes),
         JobEvent::Gap(n) => shared.append_gap(n),
         JobEvent::ShellExit(code) => shared.orphaned(

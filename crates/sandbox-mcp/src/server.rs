@@ -1314,13 +1314,13 @@ impl SandboxMcp {
                     h.at += n;
                     h.gap += n;
                 }
-                JobEvent::Started(..) | JobEvent::ShellExit(_) => {}
+                JobEvent::At(_) | JobEvent::Started(..) | JobEvent::ShellExit(_) => {}
             }
         };
         let t = self.target().await?;
         let jobs = t.sandbox.jobs()?;
         // Dropping the call closes the stream; closing an attach never kills.
-        let attach = jobs.follow_marked(&scope, &id, from, mark.as_deref(), output, &sink);
+        let attach = jobs.follow_marked(&scope, &id, from, mark.as_deref(), output, false, &sink);
         let end = tokio::select! {
             r = attach => Some(r.map_err(|e| match beyond_sandbox::exec_endpoint::jobs::JobError::of(&e) {
                 Some(beyond_sandbox::exec_endpoint::jobs::JobError::Gone { .. }) => {

@@ -102,6 +102,11 @@ class Event:
         return b"\1" + struct.pack("<HI", status, retry_after_s)
 
     @staticmethod
+    def succeeded() -> bytes:
+        """A request with no status of its own (a ``Call``) that the endpoint answered with success."""
+        return Event.answered(200, 0)
+
+    @staticmethod
     def frame(frame: bytes) -> bytes:
         return b"\2" + frame
 

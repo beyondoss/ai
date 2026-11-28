@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use beyond_sandbox::Sandbox;
 use beyond_sandbox::exec::CommandRunner;
 use beyond_sandbox::exec_endpoint::HttpExecRunner;
 use beyond_sandbox::exec_endpoint::jobs::{
@@ -22,6 +21,7 @@ use beyond_sandbox::exec_endpoint::jobs::{
 use beyond_sandbox::exec_endpoint::jobs_native::NativeJobs;
 use beyond_sandbox::fs::shell::{Capabilities, SearchEngine};
 use beyond_sandbox::fs::{FileKind, FsBackend, FsError, SearchQuery};
+use beyond_sandbox::{Job, Sandbox, signal_name};
 use sandbox_conformance::trees::{Layout, Tree};
 use serde_json::{Value, json};
 
@@ -58,6 +58,8 @@ pub struct Driver {
     /// front: the error every op returns when that probe's request failed (an outage is not a
     /// capability). Without an override the `Sandbox` probes lazily and each op reports its own.
     connect_error: Option<Value>,
+    /// The handles a scenario named (`h`), kept for the life of the driver.
+    handles: Mutex<std::collections::HashMap<String, Arc<Job>>>,
 }
 
 /// One op's outcome in the contract's terms.
@@ -86,7 +88,9 @@ fn job_err(e: &std::io::Error) -> Value {
         }
         return v;
     }
-    if e.kind() == std::io::ErrorKind::InvalidInput && e.to_string().contains("heartbeat_seconds") {
+    // A request the client refuses before sending anything: a heartbeat out of range, an unknown signal, a
+    // cursor that is not one.
+    if e.kind() == std::io::ErrorKind::InvalidInput {
         return err("invalid_request", e.to_string());
     }
     io_err(e)
@@ -364,6 +368,7 @@ impl Driver {
             http: None,
             jobs_root: cfg.jobs_root.clone(),
             connect_error,
+            handles: Mutex::default(),
         }
     }
 
@@ -409,6 +414,25 @@ impl Driver {
                 "job_write",
                 "job_signal",
                 "job_resize",
+                "handle_start",
+                "handle_get",
+                "handle_resume",
+                "handle_output",
+                "handle_collect",
+                "handle_wait",
+                "handle_info",
+                "handle_kill",
+                "handle_signal",
+                "handle_remove",
+                "handle_keep",
+                "handle_mark_seen",
+                "handle_stdin_write",
+                "handle_stdin_end",
+                "handle_stdin_position",
+                "handle_resize",
+                "handles_list",
+                "handles_remove_ended",
+                "handles_wipe",
             ]);
         }
         ops.extend([
@@ -454,7 +478,8 @@ impl Driver {
                 "features": [
                     "frames", "unbounded_stream", "exit_signal", "exec_env", "job_streams",
                     "job_stdin", "job_signal_op", "job_errors", "job_options", "job_marks", "job_pty",
-                    "job_start_key"
+                    "job_start_key", "job_handle_cursor", "job_handle_keep",
+                    "job_handle_remove_on_exit", "job_handle_gap"
                 ],
             }));
         }
@@ -496,6 +521,7 @@ impl Driver {
             "job_write" => self.job_write(req).await,
             "job_signal" => self.job_signal(req).await,
             "job_resize" => self.job_resize(req).await,
+            op if op.starts_with("handle") => self.handle_op(op, req).await,
             "stat" => self.stat(req).await,
             "read" => self.read(req).await,
             "write" => self.write(req).await,
@@ -775,7 +801,7 @@ impl Driver {
                 }
             }
             JobEvent::Gap(n) => *gaps.lock().unwrap() += n,
-            JobEvent::Started(..) | JobEvent::ShellExit(_) => {}
+            JobEvent::At(_) | JobEvent::Started(..) | JobEvent::ShellExit(_) => {}
         };
         let end = NativeJobs::over(self.http()?)
             .follow_opts(
@@ -784,6 +810,7 @@ impl Driver {
                 offset,
                 want_mark,
                 output,
+                false,
                 self.beat(req)?,
                 &sink,
             )
@@ -1132,5 +1159,284 @@ impl Driver {
         let layout = Layout::new(&req["prefill"])?;
         let r = beyond_sandbox::bulk::extract(&tar, &layout.local);
         layout.finish(r.map(transfer_json).map_err(|e| bulk_err(&e)))
+    }
+}
+
+// ---- the public Job handle ---------------------------------------------------------------------------
+
+fn end_json(e: JobEnd) -> Value {
+    json!({
+        "exit_code": match e { JobEnd::Exit(c) => json!(c), JobEnd::Signal(_) => Value::Null },
+        "signal": e.signal().map(signal_name),
+        "status": e.code(),
+    })
+}
+
+fn info_json(j: &beyond_sandbox::exec_endpoint::jobs::JobInfo) -> Value {
+    let (state, code) = state_of(j.status);
+    let end = code.map(|c| match j.signal {
+        Some(n) => json!({ "exit_code": Value::Null, "signal": signal_name(n), "status": c }),
+        None => json!({ "exit_code": c, "signal": Value::Null, "status": c }),
+    });
+    json!({
+        "id": j.id.as_str(), "state": state, "mark": j.mark, "command": j.command, "args": j.args,
+        "label": j.label,
+        "pty": j.pty.map(|p| json!({ "cols": p.size.cols, "rows": p.size.rows })),
+        "end": end, "kept": j.kept, "num": j.num, "kind": j.kind, "seen": j.seen,
+        "output_start": j.output_start, "output_end": j.output_end,
+    })
+}
+
+impl Driver {
+    fn handle_named(&self, req: &Value) -> Result<Arc<Job>, Value> {
+        let h = str_arg(req, "h")?;
+        self.handles
+            .lock()
+            .unwrap()
+            .get(h)
+            .cloned()
+            .ok_or_else(|| err("invalid_request", format!("no handle named {h:?}")))
+    }
+
+    fn keep_handle(&self, req: &Value, job: Job) -> Result<Arc<Job>, Value> {
+        let job = Arc::new(job);
+        self.handles
+            .lock()
+            .unwrap()
+            .insert(str_arg(req, "h")?.to_string(), job.clone());
+        Ok(job)
+    }
+
+    async fn handle_op(&self, op: &str, req: &Value) -> Out {
+        let jobs = self.jobs()?;
+        let scope = self.scope(req)?;
+        match op {
+            "handle_start" => {
+                let args = strings(req, "args")?;
+                let mut start = jobs.start(&scope, str_arg(req, "command")?, args);
+                if let Some(id) = opt_str(req, "job")? {
+                    let id = JobId::parse(id)
+                        .ok_or_else(|| err("invalid_request", format!("bad job id {id:?}")))?;
+                    start = start.id(id);
+                }
+                if let Some(cwd) = opt_str(req, "cwd")? {
+                    start = start.cwd(cwd);
+                }
+                if let Some(label) = opt_str(req, "label")? {
+                    start = start.label(label);
+                }
+                for (k, v) in env_arg(req)? {
+                    start = start.env(k, v);
+                }
+                if flag(req, "stdin")? {
+                    start = start.stdin();
+                }
+                let pty = pty_arg(req)?;
+                if let Some(p) = pty {
+                    start = start.pty(p);
+                }
+                if let Some(k) = opt_str(req, "idempotency_key")? {
+                    start = start.idempotency_key(k);
+                }
+                let job = self.keep_handle(req, start.run().await.map_err(|e| job_err(&e))?)?;
+                Ok(pty_echo(
+                    json!({ "id": job.id().as_str(), "pid": job.pid(), "mark": job.mark(),
+                            "cursor": job.cursor() }),
+                    pty,
+                ))
+            }
+            "handle_get" => {
+                let id = Self::job_id(req, "job")?;
+                let job = jobs.get(&scope, &id).await.map_err(|e| job_err(&e))?;
+                let job = self.keep_handle(req, job)?;
+                Ok(json!({ "id": job.id().as_str(), "mark": job.mark(), "cursor": job.cursor() }))
+            }
+            "handle_resume" => {
+                let job = jobs
+                    .resume(str_arg(req, "cursor")?)
+                    .await
+                    .map_err(|e| job_err(&e))?;
+                let job = self.keep_handle(req, job)?;
+                Ok(json!({ "id": job.id().as_str(), "mark": job.mark(), "cursor": job.cursor() }))
+            }
+            "handles_list" => {
+                let all = jobs.list(&scope).await.map_err(|e| job_err(&e))?;
+                Ok(json!({ "jobs": all.iter().map(info_json).collect::<Vec<_>>() }))
+            }
+            "handles_remove_ended" => {
+                let gone = jobs.remove_ended(&scope).await.map_err(|e| job_err(&e))?;
+                Ok(json!({ "removed": gone.iter().map(|i| i.as_str()).collect::<Vec<_>>() }))
+            }
+            "handles_wipe" => {
+                let left = jobs.wipe(&scope).await.map_err(|e| job_err(&e))?;
+                Ok(json!({ "survivors": left }))
+            }
+            _ => {
+                let job = self.handle_named(req)?;
+                self.handle_on(op, req, &job).await
+            }
+        }
+    }
+
+    async fn handle_on(&self, op: &str, req: &Value, job: &Job) -> Out {
+        let e = |e: std::io::Error| job_err(&e);
+        match op {
+            "handle_output" => self.handle_output(req, job).await,
+            "handle_collect" => {
+                let c = job
+                    .collect(u64_arg(req, "from")?, flag(req, "remove")?)
+                    .await
+                    .map_err(e)?;
+                Ok(json!({
+                    "end": end_json(c.end), "output_b64": b64(&c.output),
+                    "stdout_b64": b64(&c.stdout), "stderr_b64": b64(&c.stderr),
+                    "dropped": c.dropped, "cursor": job.cursor(),
+                }))
+            }
+            "handle_wait" => {
+                let remove = flag(req, "remove")?;
+                let end = match u64_arg(req, "timeout_ms")? {
+                    Some(ms) => tokio::time::timeout(Duration::from_millis(ms), job.wait(remove))
+                        .await
+                        .map_err(|_| err("timeout", "the job did not end in time"))?,
+                    None => job.wait(remove).await,
+                };
+                Ok(end_json(end.map_err(e)?))
+            }
+            "handle_info" => Ok(info_json(&job.info().await.map_err(e)?)),
+            "handle_kill" => {
+                let left = job.kill(flag(req, "remove")?).await.map_err(e)?;
+                Ok(json!({ "survivors": left.iter()
+                    .map(|(i, d)| json!({ "id": i.as_str(), "detail": d })).collect::<Vec<_>>() }))
+            }
+            "handle_signal" => Ok(json!({ "sent": job.signal(str_arg(req, "name")?).await
+                .map_err(e)? })),
+            "handle_remove" => job.remove().await.map(|()| json!({})).map_err(e),
+            "handle_keep" => job
+                .keep(
+                    u64_arg(req, "num")?,
+                    opt_str(req, "kind")?.unwrap_or(""),
+                    u64_arg(req, "seen")?.unwrap_or(0),
+                )
+                .await
+                .map(|()| json!({}))
+                .map_err(e),
+            "handle_mark_seen" => job
+                .mark_seen(
+                    u64_arg(req, "offset")?
+                        .ok_or_else(|| err("invalid_request", "`offset` must be a count"))?,
+                )
+                .await
+                .map(|()| json!({}))
+                .map_err(e),
+            "handle_stdin_write" => {
+                let data = bytes_arg(req, "data_b64")?;
+                if let Some(at) = u64_arg(req, "at")? {
+                    let w = job
+                        .stdin_write_at(at, &data, flag(req, "eof")?)
+                        .await
+                        .map_err(e)?;
+                    return Ok(json!({ "written": w.written, "closed": w.closed }));
+                }
+                job.stdin_write(&data).await.map_err(e)?;
+                Ok(json!({ "written": job.stdin_position().await.map_err(e)? }))
+            }
+            "handle_stdin_end" => job.stdin_end().await.map(|()| json!({})).map_err(e),
+            "handle_stdin_position" => {
+                Ok(json!({ "written": job.stdin_position().await.map_err(e)? }))
+            }
+            "handle_resize" => {
+                let dim = |k: &str| {
+                    u64_arg(req, k)?
+                        .ok_or_else(|| err("invalid_request", format!("`{k}` must be a count")))
+                };
+                job.resize(dim("cols")?, dim("rows")?)
+                    .await
+                    .map(|_| json!({}))
+                    .map_err(e)
+            }
+            _ => Err(err("unsupported", op)),
+        }
+    }
+
+    /// `handle_output`: the job's output from `from` to its end, or until `stop_after_bytes` have come
+    /// (the future is dropped: a detach, the job runs on).
+    async fn handle_output(&self, req: &Value, job: &Job) -> Out {
+        #[derive(Default)]
+        struct Acc {
+            out: Vec<u8>,
+            err: Vec<u8>,
+            chunks: u64,
+            dropped: u64,
+            first: Option<u64>,
+            last_end: u64,
+            total: u64,
+            streams: std::collections::BTreeSet<&'static str>,
+        }
+        let from = if req["from"] == "seen" {
+            Some(job.info().await.map_err(|e| job_err(&e))?.seen)
+        } else {
+            u64_arg(req, "from")?
+        };
+        let stop_after = u64_arg(req, "stop_after_bytes")?;
+        let gaps_error = opt_str(req, "gaps")? == Some("error");
+        let lost = Mutex::new(None::<u64>);
+        let acc = Mutex::new(Acc::default());
+        let enough = tokio::sync::Notify::new();
+        let sink = |c: beyond_sandbox::Chunk<'_>| {
+            let mut a = acc.lock().unwrap();
+            a.chunks += 1;
+            a.dropped += c.dropped;
+            a.first.get_or_insert(c.offset);
+            a.last_end = c.end;
+            match c.stream {
+                Stream::Stdout => a.out.extend_from_slice(c.data),
+                Stream::Stderr => a.err.extend_from_slice(c.data),
+            }
+            a.streams.insert(match c.stream {
+                Stream::Stdout if job.is_terminal() => "pty",
+                Stream::Stdout => "stdout",
+                Stream::Stderr => "stderr",
+            });
+            a.total += c.end - c.offset;
+            if gaps_error && c.dropped > 0 {
+                *lost.lock().unwrap() = Some(c.dropped);
+                enough.notify_one();
+            }
+            if stop_after.is_some_and(|n| a.total >= n) {
+                enough.notify_one();
+            }
+        };
+        let end = tokio::select! {
+            r = job.output(from, &sink) => Some(r.map_err(|e| job_err(&e))?),
+            () = enough.notified() => None,
+        };
+        if let Some(n) = *lost.lock().unwrap() {
+            return Err(job_err(
+                &JobError::OutputLost {
+                    text: format!("{n} bytes of the job's output were lost"),
+                }
+                .into_io(),
+            ));
+        }
+        let a = acc.lock().unwrap();
+        // Text is the caller's to decode in Rust: the bytes of each pipe, decoded whole.
+        let body = if flag(req, "text")? {
+            json!({ "text": String::from_utf8_lossy(&a.out) })
+        } else {
+            json!({ "output_b64": b64(&a.out), "stderr_b64": b64(&a.err) })
+        };
+        let mut v = json!({
+            "chunks": a.chunks, "streams": a.streams,
+            "dropped": a.dropped, "first_offset": a.first, "end_offset": a.last_end,
+            "cursor": job.cursor(),
+        });
+        v.as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        if let Some(e) = end {
+            v["end"] = end_json(e);
+        }
+        Ok(v)
     }
 }

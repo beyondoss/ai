@@ -36,7 +36,7 @@ from .errors import (
 )
 from .models import (
     JobAttached,
-    JobEnd,
+    JobEndFrame,
     JobGap,
     JobOutput,
     JobShellExit,
@@ -71,6 +71,8 @@ class Attach:
     offset: int = 0
     mark: str = ""
     output: bool = True
+    #: Remove this incarnation once its end was taken (the kernel's remove-on-exit-read).
+    remove: bool = False
 
 
 def fault_error(fault: str, status: int, detail: str, job: str) -> SandboxError:
@@ -108,12 +110,13 @@ def held(
     on_reconnecting: Callable[[Reconnecting], None] | None = None,
     timeout: float | None = None,
 ) -> Op[None]:
-    """Frames in order, ``started`` first for a start and the last a :class:`~beyond_sandbox.JobEnd`.
+    """Frames in order, ``started`` first for a start and the last a :class:`~beyond_sandbox.JobEndFrame`.
     Closing the generator detaches. Every decision is the kernel's; every request, read and wait is a
     driver's."""
     k = K.load()
     policy = K.Policy(
         watch=isinstance(what, Attach) and not what.output,
+        remove_on_exit=isinstance(what, Attach) and what.remove,
         stdin_open=isinstance(what, Start) and what.stdin_open,
         pty_open=isinstance(what, Start) and what.pty is not None,
         key_sent=isinstance(what, Start) and bool(what.key),
@@ -178,11 +181,11 @@ def held(
                 if a.dropped:
                     yield Emit(JobGap(a.dropped))
                 if line is not None and line.data is not None:
-                    yield Emit(JobOutput(line.data, line.stderr))
+                    yield Emit(JobOutput(line.data, line.stderr, a.at))
             elif isinstance(a, K.DeliverExit):
                 if a.dropped:
                     yield Emit(JobGap(a.dropped))
-                yield Emit(JobEnd.of(a.code, a.signal, a.killed))
+                yield Emit(JobEndFrame.of(a.code, a.signal, a.killed))
                 event = K.Event.EXIT_TAKEN
             elif isinstance(a, K.Sleep):
                 yield Sleep(a.until_ms, limit.ends_ms)
@@ -193,8 +196,9 @@ def held(
             elif isinstance(a, (K.Finish, K.Detached)):
                 return
             elif isinstance(a, K.Remove):
-                # The handle asks for a remove only when told to remove on exit; this shell never is.
-                raise ProtocolError("the kernel asked for a remove that was not requested")
+                if not (isinstance(what, Attach) and what.remove):
+                    raise ProtocolError("the kernel asked for a remove that was not requested")
+                event, refused = yield from _send_remove(scope, job, a.mark)
 
 
 def _start_open(
@@ -235,6 +239,19 @@ def _send(open_: Open) -> Op[tuple[bytes, str]]:
     except (TransportError, TimeoutError):
         return K.Event.BROKE, ""
     return K.Event.answered(opened.status, opened.retry_after_s), opened.detail
+
+
+def _send_remove(scope: str, job: str, mark: str) -> Op[tuple[bytes, str]]:
+    """Remove the job's incarnation ``mark`` and report the answer as an event."""
+    try:
+        yield Call(_wire.job_op("remove", scope, ids=[job], marks={job: mark}))
+    except ConnectError as e:
+        return K.Event.UNREACHED, e.detail
+    except (TransportError, TimeoutError):
+        return K.Event.BROKE, ""
+    except SandboxError as e:
+        return K.Event.answered(e.status or 0, 0), e.detail
+    return K.Event.succeeded(), ""
 
 
 def _read(sent_key: str = "") -> Op[tuple[bytes, _wire.JobLine | None]]:

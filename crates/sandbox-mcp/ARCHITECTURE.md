@@ -117,6 +117,16 @@ built beside it, and the harness crate should not depend on the thing it judges.
 | `extract`                                                                                                          | `write_file` of the archive into a private `execd` whose `tar` prints it, then `download` from there                                                                                   |
 | `write_if_unchanged`                                                                                               | `write_file` with `if_unchanged_since` (a number) or `create_only` (null)                                                                                                              |
 
+**The handle ops (`handle_*`, `job-handle` suite).** MCP has no job handle: a tool call is stateless and names a job by its
+scope, id and mark (and an offset). The driver keeps those four as the handle a scenario named and offers what the tools express:
+`handle_start`/`handle_get` (`job_start`, `job_list`), `handle_output`/`handle_collect` (`job_attach` from an offset, the two pipes
+told apart by `stderr_ranges`), `handle_wait` (`job_attach` with `output: false`, and `timeout_ms` kills nothing), `handle_info`
+(`job_list`), `handle_kill`, `handle_signal`, `handle_remove` (`job_remove` with the handle's mark), `handle_stdin_*`
+(`job_write`) and the scope ops. What no tool expresses is reported missing, each with its reason in `hello.missing`:
+`job_handle_cursor` (no tool encodes or resumes a cursor), `job_handle_keep` (no keep or seen tool), `job_handle_remove_on_exit`
+(no tool removes a job when its end is read), `job_handle_gap` and `job_errors` (a tool result carries a message, not a typed
+error) and `job_pty`.
+
 The driver lists every op and the `exit_signal` feature (`job_output` and `job_list` carry `signal`, which `exec_stream` maps to
 `{"signal": N}` in place of `exit_code`), and lacks `frames` and `unbounded_stream`, so the three scenarios that need one are
 `unsupported` with the driver's reason: a tool result has no frames, and a job keeps the last 8 MiB of its output. `extract` runs the real

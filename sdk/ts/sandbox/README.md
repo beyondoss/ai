@@ -27,10 +27,7 @@ const { hits } = await sb.files.search({
 for await (const frame of sb.stream("sh", ["-c", "make"])) {
   if (frame.type === "stdout") process.stdout.write(frame.data); // break out and the sandbox kills the command
 }
-await sb.jobs.start("my-session", "dev1", {
-  command: "npm",
-  args: ["run", "dev"],
-}); // survives this process
+const dev = await sb.jobs.start("npm", ["run", "dev"]); // survives this process
 ```
 
 **Proven, not claimed.** The package ships a conformance driver (`dist/driver.mjs`) that runs the shared scenarios of
@@ -47,10 +44,10 @@ Transport  run, stream, jobs                           raw exec; replace it with
 
 1. **Transport** is the whole interface a sandbox needs:
    `run(command, args, { cwd, timeoutMs, stdin }) -> { exitCode, stdout, stderr }` with bytes in and out, `stream` (frames), and
-   `jobs` (start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, signal). One protocol, no versions: every endpoint is `execd`.
+   `jobs` (the wire's ops: start, open, list, read, keep, seen, kill, remove, wipe, writeStdin, resize, signal). One protocol, no versions: every endpoint is `execd`.
    `HttpTransport({ url, token })` is the default: `token` is a string, or `() => Promise<string>` which is called again once on
    a `401`, retrying that request once. That is the only retry the package makes.
-2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`. They never touch anything but the transport, so a helper
+2. **`Files` and `Jobs`** take any `Transport`: `new Files(transport)`, `new Jobs(transport)`. They never touch anything but the transport, so a helper
    you write has the same powers. `Files` looks at the sandbox once, in ONE `sh -c` round trip on the first operation that
    needs it (`read`, `list`, `search` — a write needs nothing and never probes): `rg` or GNU `grep` or busybox `grep`;
    `find -printf`; whether `dd`/`base64` can read windows. A listing without `-printf` takes two `find` passes. Writes
@@ -103,45 +100,70 @@ The sandbox is not trusted on download: a member with `..` or an absolute name, 
 
 ### Jobs
 
-`jobs.start(scope, id, { command, args, cwd, label, env, stdinOpen })`, `list`, `read(scope, id, { offset, max })`, `follow`
-(frames) / `collect` (follow to the end into one result), `kill(scope, ids, { remove, graceMs })`, `remove`,
-`wipe(scope, { graceMs })`, `writeStdin(scope, id, at, data, eof)` (positional bytes into the job's stdin, which needs
-`stdinOpen: true` at start), `signal(scope, ids, "SIGINT")` (one of `SIGHUP SIGINT SIGQUIT SIGUSR1 SIGUSR2 SIGTERM SIGKILL`,
-sent at once with no grace; `kill` is the TERM, grace, KILL escalation). A job is owned by the sandbox: it keeps
-running when you disconnect, and its last 8 MiB of output is readable from any offset. The sandbox keeps them; the client
-validates and forwards. `scope` is 1 to 64 of `[0-9a-z-]`, an id 1 to 64 of `[0-9a-z_-]`.
+A job is a command the sandbox keeps: it runs until it exits or is killed, whatever happens to your process or your
+connection. `sb.jobs.start` returns a `Job`, a value (scope, id, mark, position) that holds no connection, so you can
+drop it and rebuild it from `job.cursor`.
 
-The wire's other options are there under the wire's names: `startHeld` (`hold: true`: the job lives only as long as its
-stream unless you `keep` it), `keep(scope, id, { num, kind, seen })`, `seen(scope, id, offset)`, `graceMs` (the SIGTERM grace
-of `kill` and `wipe`, default 300 ms) and `heartbeatSeconds` (1 to 240, sent as the `Keepalive-Ping-Interval` header; the
-client treats a stream as dead after two beats and ten seconds of silence, never under 30 s). `keep`'s `notify` is not
-offered: it carries a bearer token, which this client does not hold.
+```ts
+const sb = await Sandbox.connect({ url, token });
+const job = await sb.jobs.start("make", ["-j8"]);
+for await (const chunk of job.output()) process.stdout.write(chunk.data);
+const { exitCode, signal } = await job.wait({ remove: true });
+```
 
-A terminal is a job: `jobs.start(scope, id, { command, pty: { cols, rows } })` (1 to 1024 each) runs the command on a
-pseudo-terminal, `jobs.resize(scope, id, cols, rows)` sets its size (absolute, so a retry changes nothing), and `list` and
-`read` carry `pty: { cols, rows, open }` for terminal jobs only. A terminal's output is one stream (stdout), its stdin is
-open, and `writeStdin` takes no `eof` (`InvalidRequestError`; write `0x04` for Ctrl-D). An endpoint that does not echo the
-terminal is `NotOfferedError`, and the job it started is stopped. A resize of an ended terminal, one with no terminal or one
-whose keeper is gone is `ConflictError`; a write to a hung-up terminal is `StdinClosedError` with `written`.
+`output()` follows the job to its end and keeps itself alive: a cut stream is reopened where it stopped, with the job's
+mark, so each byte arrives once and a reopen can never read another job that reused the id. Breaking out of the loop
+detaches and never kills (a job belongs to the sandbox; `sb.stream` is the one that kills). A `Chunk` is
+`{ stream, data, offset, end, dropped }`: bytes (or text with `encoding: "utf8"`, one streaming decoder per stream; offsets
+stay byte offsets), `dropped` is how many bytes were lost just before it (`gaps: "error"` throws `OutputLostError`
+instead), and `stream` is `"pty"` for a terminal.
 
-A held job (`startHeld`, `follow`, `collect`) reconnects itself. Every decision it makes (the status table, the offset it
-reopens at, the wait before each retry, the silence limit, when it gives up) is made by the job client kernel
-(`crates/job-client`, proven in Verus), compiled to WASM and inlined in the package (`src/kernel/wasm.ts`, about 14 KB
-gzipped; no fetch, no file, no dependency). `src/held.ts` only does the I/O the kernel names. A cut stream is reopened at
-the offset reached, asking for the mark the handle holds; a gap the server states is delivered as a `gap` frame; when the
-kernel's budget is spent it says so through `onReconnecting({ attempts, sinceMs })` and keeps trying until the job ends, the endpoint refuses for good, or you stop iterating. An endpoint that does not
-name the job's mark (it predates marks) is `NotOfferedError`: the handle fails closed rather than follow a job it cannot
-identify. `crates/job-client-ffi/build.sh` rebuilds the WASM; CI fails when the committed bytes are not what the sources build to.
+| call                                                                                                          | what it does                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, stdin, pty, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob` with `resize(cols, rows)`                                       |
+| `job.output({ from, encoding, gaps, signal })`                                                                | the output from `from` (default: the handle's position, or `"seen"`)                                            |
+| `job.collect({ from, remove })`                                                                               | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                  |
+| `job.wait({ timeoutMs, remove, signal })`                                                                     | the end `{ exitCode, signal, status }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills |
+| `job.info()`                                                                                                  | `JobInfo` (state, command, args, label, end, offsets, kept, seen); `JobGoneError` once removed or reused        |
+| `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                      | TERM, grace, KILL over the group, and what survived / one signal, no grace                                      |
+| `job.remove()`                                                                                                | this incarnation, ended only; `JobRunningError` for a running job                                               |
+| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                     | positional stdin; a handle from `get` asks the sandbox where it is first                                        |
+| `job.keep({ num, kind, seen })` / `job.markSeen(offset)`                                                      | hand the job to the sandbox for good / record what a person was shown                                           |
+| `job.cursor` / `sb.jobs.resume(cursor)`                                                                       | where this handle is, as a string to keep; resume exactly there after your own restart                          |
+| `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                              | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                   |
 
-Job failures are typed, each a subclass of the kind it was before (so `catch (e) { if (e instanceof NotFoundError) ... }` keeps
-working): `JobGoneError` (a `NotFoundError`: `attach` of a job that is not there, or a `read` whose job was removed), `JobExistsError` (a
-`ConflictError`: `start` of an id that exists), `DiskFullError` (an `IoError`: `start` on a full disk, 507), and for `writeStdin`:
-`StdinClosedError` (`reason: "never_opened" | "closed"`; retrying cannot succeed), `StdinGapError` (bytes before it never came) and
-`StdinBusyError` (16 writes already wait: the same write, later, is safe). Calling `sb.transport.jobs.read` directly keeps the wire's
-`state: "gone"` instead of throwing.
+`exitCode` is `null` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`): the sandbox is Linux
+whatever your machine is. A non-zero exit is a result, never an error. `wait({ remove: true })` deletes the job once its
+end was handed to you, and only that incarnation; leave it off and the job and its end stay for every other reader until
+`job.remove()`.
 
-The TypeScript surface takes a `JobSpec` options object (idiomatic optional `cwd` / `label`). The Python client uses
-positional `command, args` plus keyword-only options — same protocol, language-shaped call.
+`job.cursor` (`j1.scope.id.mark.offset.check`) names one incarnation at one offset, so `sb.jobs.resume(cursor)` never
+re-reads or skips a byte and never reads a later job that reused the id (`JobGoneError`); a cursor that was cut or changed is
+`InvalidRequestError`. A bare offset cannot do that, which is why `output({ from })` only seeks inside a handle.
+
+A start carries an idempotency key, one per `start()` call unless you pass `idempotencyKey`: a start whose answer was lost is
+sent again and answers the same job, and the key of another command is `KeyConflictError`. Pass your own so a re-run of a whole
+program returns its job.
+
+An endpoint is out of reach: the handle keeps trying until the job ends, the endpoint refuses for good, or you stop
+(`onReconnecting({ attempts, sinceMs })` says it is trying; it never gives up on its own, because the client kernel has no
+exhaustion state: `resume(cursor)` is how a later process picks up). Every decision (the status table, the offset to reopen
+at, the wait before each retry, the silence limit) is the job client kernel's (`crates/job-client`, proven in Verus), compiled
+to WASM and inlined in the package (`src/kernel/wasm.ts`); `src/held.ts` only does the I/O the kernel names.
+`crates/job-client-ffi/build.sh` rebuilds the WASM; CI fails when the committed bytes are not what the sources build to. An
+endpoint that does not name the job's mark (it predates marks) is `NotOfferedError`: the handle fails closed.
+
+Job failures are typed, each a subclass of the kind it was before (`catch (e) { if (e instanceof NotFoundError) ... }` keeps
+working): `JobGoneError` (a `NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s: `start` of an id that
+exists, or a key used for another command), `JobRunningError` (a `ConflictError`), `DiskFullError` (an `IoError`: 507),
+`OutputLostError` (kind `output_lost`), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
+`StdinGapError` and `StdinBusyError`. A stdin write is one request: `429` and a gap are the wire's answer, as typed errors
+(their retry moves into the kernel with the stdin slice).
+
+Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
+`keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
+`read` keeps the wire's `state: "gone"`. `hold` (a job tied to the stream that started it until `keep`) and `keep`'s `notify`
+(it carries a bearer token this client does not hold) are used through that level or the Rust client, which the agent uses.
 
 ### Errors
 
@@ -158,12 +180,16 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 
 ### Breaking
 
-- `Jobs.attach` is gone: use `collect` (follow to the end, collected) or `follow` (frames).
-- `JobOps.startHeld` and `JobOps.attach` are one op, `JobOps.open`: one request, answered with its status, never retried. A custom transport implements it; the client kernel decides what the status means. A held job's `shell_exit` frame is passed on as before; a `follow` that ends in an error frame is a `ProtocolError`/`EndpointError`, no longer a `TransportError`.
-- `Jobs.read` of a removed or unknown job throws `JobGoneError` (a `NotFoundError`) instead of returning `state: "gone"`. `sb.transport.jobs.read` still returns the wire's `gone`.
-- `Transport.jobs` (`JobOps`) gains `startHeld`, `keep` and `seen`; `kill` takes `{ remove, graceMs }` and `wipe` takes `{ graceMs }`. A custom transport must implement them.
-- Every `jobs.start` and `jobs.startHeld` carries an idempotency key: `idempotencyKey` when you pass one (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call. A start sent again with the same key and command answers the job the first send started and runs nothing, even across an execd restart; the key of another command is a `JobExistsError` (409). Pass your own so a re-run of a whole program returns its job.
-- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 and 429 are `StdinClosedError`, `StdinGapError` and `StdinBusyError` (all still `ConflictError`s).
+- `sb.jobs` is the handle surface. The calls that took `(scope, id, ...)` are gone: `jobs.start(scope, id, {command, ...})` is
+  `jobs.start(command, args, { id, ... })` returning a `Job`; `follow` and `collect` are `job.output()` and `job.collect()`;
+  `kill`, `remove`, `signal`, `writeStdin`, `resize`, `keep` and `seen` are methods of the `Job`; `jobs.read` and the many-ids
+  forms are `sb.transport.jobs.read(scope, id, offset, max)`, `kill(scope, ids, ...)`, and so on. The scope is
+  `Sandbox.connect({ scope })` or `sb.jobs.scope(name)` (default `"default"`).
+- `JobInfo` is the handle surface's (`state`, `end`, `startedAt`); the wire's shape is `JobInfoWire`, from `sb.transport.jobs.list`.
+- `JobOps.startHeld` and `JobOps.attach` are one op, `JobOps.open`: one request, answered with its status, never retried. A custom transport implements it; the client kernel decides what the status means.
+- `Transport.jobs` (`JobOps`) has `keep`, `seen`, `resize`; `kill` takes `{ remove, graceMs }` and `wipe` takes `{ graceMs }`. A custom transport must implement them.
+- Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
+- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 and 429 are `StdinClosedError`, `StdinGapError` and `StdinBusyError` (all `ConflictError`s).
 
 ## Bring your own transport
 

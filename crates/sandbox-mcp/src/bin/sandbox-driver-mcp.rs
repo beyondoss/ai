@@ -61,6 +61,21 @@ const OPS: &[&str] = &[
     "job_kill",
     "job_remove",
     "job_wipe",
+    "handle_start",
+    "handle_get",
+    "handle_output",
+    "handle_collect",
+    "handle_wait",
+    "handle_info",
+    "handle_kill",
+    "handle_signal",
+    "handle_remove",
+    "handle_stdin_write",
+    "handle_stdin_end",
+    "handle_stdin_position",
+    "handles_list",
+    "handles_remove_ended",
+    "handles_wipe",
     "stat",
     "read",
     "write",
@@ -81,6 +96,10 @@ fn missing_features() -> Value {
         "job_errors": "an MCP tool result carries an error message, not the typed job errors of the TypeScript and Python SDKs",
         "job_options": "the MCP tools have no held start, keep, seen, grace_ms or heartbeat_seconds",
         "job_pty": "the MCP tools have no terminal: no `pty` on a job start and no resize tool",
+        "job_handle_cursor": "an MCP tool call is stateless: a job is named by its id, its mark and an offset, and no tool encodes them as a cursor or resumes from one (handle_resume is not offered)",
+        "job_handle_keep": "the MCP tools have no keep or seen tool (handle_keep, handle_mark_seen and output from `seen` are not offered)",
+        "job_handle_remove_on_exit": "no MCP tool removes a job when its end is read: a model removes it with job_remove",
+        "job_handle_gap": "job_attach reports a gap as a count in its answer; it has no gaps=error, and `job_errors` is missing too",
     })
 }
 
@@ -298,6 +317,19 @@ struct Mcp {
     private: tokio::sync::OnceCell<PrivateSandbox>,
     /// The server's `SANDBOX_LOCAL_ROOT`: the trees of upload and download live below it.
     root: tempfile::TempDir,
+    /// The handles a scenario named (`h`): what the tools take to name a job (scope, id, mark) and how much of its
+    /// stdin this driver has written.
+    handles: std::sync::Mutex<std::collections::HashMap<String, Held>>,
+}
+
+/// What a handle is over MCP: there is no handle object, only the arguments every tool call repeats.
+#[derive(Clone)]
+struct Held {
+    scope: String,
+    id: String,
+    mark: String,
+    pid: u64,
+    written: Option<u64>,
 }
 
 impl Mcp {
@@ -377,6 +409,7 @@ impl Mcp {
             jobs: 0.into(),
             private: tokio::sync::OnceCell::new(),
             root,
+            handles: Default::default(),
         })
     }
 
@@ -704,6 +737,7 @@ impl Mcp {
                     .await?;
                 Ok(json!({ "hits": r["hits"], "truncated": r["truncated"], "note": r["note"] }))
             }
+            op if op.starts_with("handle") => self.handle_op(op, req).await,
             _ => Err(err("unsupported", op)),
         }
     }
@@ -968,6 +1002,412 @@ impl Mcp {
             }
             tokio::time::sleep(nap).await;
             wait = (wait * 2).min(FOLLOW_POLL_MAX);
+        }
+    }
+
+    fn held(&self, req: &Value) -> Result<Held, Value> {
+        let h = str_arg(req, "h")?;
+        self.handles
+            .lock()
+            .unwrap()
+            .get(h)
+            .cloned()
+            .ok_or_else(|| err("invalid_request", format!("no handle named {h:?}")))
+    }
+
+    fn hold(&self, req: &Value, held: Held) -> Result<(), Value> {
+        self.handles
+            .lock()
+            .unwrap()
+            .insert(str_arg(req, "h")?.to_string(), held);
+        Ok(())
+    }
+
+    /// A job's `end` as the contract gives it: no exit code when a signal killed the shell.
+    fn end_of(code: Option<i64>, signal: Option<i64>) -> Value {
+        match (code, signal) {
+            (Some(c), Some(sig)) => json!({
+                "exit_code": null, "signal": beyond_sandbox::signal_name(sig as i32), "status": c,
+            }),
+            (Some(c), None) => json!({ "exit_code": c, "signal": null, "status": c }),
+            _ => Value::Null,
+        }
+    }
+
+    fn info_of(j: &Value) -> Value {
+        json!({
+            "id": j["id"], "state": j["state"], "mark": j["mark"], "command": j["command"],
+            "args": j["args"], "label": j["label"], "pty": null,
+            "end": Self::end_of(j["code"].as_i64(), j["signal"].as_i64()),
+            "kept": j["kept"], "num": j["num"], "kind": j["kind"], "seen": j["seen"],
+            "output_start": j["output_start"], "output_end": j["output_end"],
+        })
+    }
+
+    /// The handle's job as `job_list` shows it now; gone when it is not there or the id names another mark.
+    async fn listed_held(&self, h: &Held) -> Result<Value, Value> {
+        self.listed(&h.scope)
+            .await?
+            .into_iter()
+            .find(|j| j["id"] == json!(h.id) && j["mark"] == json!(h.mark))
+            .ok_or_else(|| err("not_found", format!("job {} is gone", h.id)))
+    }
+
+    /// The handle ops, as calls of the tools: what a model with this server can do to a job. No tool is
+    /// asked to do more than its own schema says.
+    async fn handle_op(&self, op: &str, req: &Value) -> Out {
+        let scope = str_arg(req, "scope")?;
+        match op {
+            "handle_start" => {
+                if !req["pty"].is_null() {
+                    return Err(err("unsupported", "the MCP tools have no terminal"));
+                }
+                let id = match opt_str(req, "job")? {
+                    Some(id) => id.to_string(),
+                    None => format!(
+                        "h{}",
+                        self.jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ),
+                };
+                let r = self
+                    .tool(
+                        "job_start",
+                        args(vec![
+                            ("scope", json!(scope)),
+                            ("id", json!(id)),
+                            ("command", json!(job_line(req)?)),
+                            ("cwd", json!(opt_str(req, "cwd")?)),
+                            ("label", json!(opt_str(req, "label")?)),
+                            ("env", req["env"].clone()),
+                            ("stdin_open", req["stdin"].clone()),
+                            ("idempotency_key", req["idempotency_key"].clone()),
+                        ]),
+                    )
+                    .await?;
+                let held = Held {
+                    scope: scope.to_string(),
+                    id: id.clone(),
+                    mark: r["mark"].as_str().unwrap_or("").to_string(),
+                    pid: r["pgid"].as_u64().unwrap_or(0),
+                    written: flag(req, "stdin")?.then_some(0),
+                };
+                let out = json!({ "id": id, "pid": held.pid, "mark": held.mark });
+                self.hold(req, held)?;
+                Ok(out)
+            }
+            "handle_get" => {
+                let id = str_arg(req, "job")?;
+                let j = self
+                    .listed(scope)
+                    .await?
+                    .into_iter()
+                    .find(|j| j["id"] == json!(id))
+                    .ok_or_else(|| err("not_found", format!("job {id} does not exist")))?;
+                let mark = j["mark"].as_str().unwrap_or("").to_string();
+                self.hold(
+                    req,
+                    Held {
+                        scope: scope.to_string(),
+                        id: id.to_string(),
+                        mark: mark.clone(),
+                        pid: 0,
+                        written: None,
+                    },
+                )?;
+                Ok(json!({ "id": id, "mark": mark }))
+            }
+            "handles_list" => Ok(json!({
+                "jobs": self.listed(scope).await?.iter().map(Self::info_of).collect::<Vec<_>>(),
+            })),
+            "handles_remove_ended" => {
+                let ended: Vec<String> = self
+                    .listed(scope)
+                    .await?
+                    .iter()
+                    .filter(|j| matches!(j["state"].as_str(), Some("ended" | "lost")))
+                    .filter_map(|j| j["id"].as_str().map(str::to_string))
+                    .collect();
+                if ended.is_empty() {
+                    return Ok(json!({ "removed": [] }));
+                }
+                let r = self
+                    .tool(
+                        "job_remove",
+                        args(vec![("scope", json!(scope)), ("ids", json!(ended))]),
+                    )
+                    .await?;
+                let skipped =
+                    |k: &str, id: &str| r[k].as_array().is_some_and(|a| a.iter().any(|x| x == id));
+                let removed: Vec<&String> = ended
+                    .iter()
+                    .filter(|i| !skipped("running", i) && !skipped("mismatch", i))
+                    .collect();
+                Ok(json!({ "removed": removed }))
+            }
+            "handles_wipe" => {
+                let all: Vec<String> = self
+                    .listed(scope)
+                    .await?
+                    .iter()
+                    .filter_map(|j| j["id"].as_str().map(str::to_string))
+                    .collect();
+                if all.is_empty() {
+                    return Ok(json!({ "survivors": [] }));
+                }
+                let survivors = self.kill_all(scope, all).await?;
+                Ok(
+                    json!({ "survivors": survivors.iter().map(|s| s["detail"].clone()).collect::<Vec<_>>() }),
+                )
+            }
+            _ => self.handle_on(op, req, self.held(req)?).await,
+        }
+    }
+
+    async fn handle_on(&self, op: &str, req: &Value, h: Held) -> Out {
+        let named = |extra: Vec<(&str, Value)>| {
+            let mut a = vec![("scope", json!(h.scope)), ("id", json!(h.id))];
+            a.extend(extra);
+            args(a)
+        };
+        match op {
+            "handle_output" | "handle_collect" => {
+                if flag(req, "remove")? {
+                    return Err(err(
+                        "unsupported",
+                        "no MCP tool removes a job when its end is read",
+                    ));
+                }
+                if req["from"] == "seen" || req["gaps"] == "error" {
+                    return Err(err("unsupported", "not offered over MCP"));
+                }
+                let from = u64_arg(req, "from")?.unwrap_or(0);
+                self.handle_follow(&h, from, op == "handle_collect", req)
+                    .await
+            }
+            "handle_wait" => {
+                let timeout = u64_arg(req, "timeout_ms")?;
+                if flag(req, "remove")? {
+                    return Err(err(
+                        "unsupported",
+                        "no MCP tool removes a job when its end is read",
+                    ));
+                }
+                loop {
+                    let r = self
+                        .tool(
+                            "job_attach",
+                            named(vec![
+                                ("mark", json!(h.mark)),
+                                ("output", json!(false)),
+                                ("timeout_ms", json!(timeout.unwrap_or(60_000))),
+                            ]),
+                        )
+                        .await?;
+                    if r["state"] != json!("running") {
+                        return Ok(Self::end_of(r["code"].as_i64(), r["signal"].as_i64()));
+                    }
+                    if timeout.is_some() {
+                        return Err(err("timeout", "the job did not end in time"));
+                    }
+                }
+            }
+            "handle_info" => Ok(Self::info_of(&self.listed_held(&h).await?)),
+            "handle_kill" => {
+                let r = self
+                    .tool(
+                        "job_kill",
+                        args(vec![
+                            ("scope", json!(h.scope)),
+                            ("ids", json!([h.id])),
+                            ("remove", json!(flag(req, "remove")?)),
+                        ]),
+                    )
+                    .await?;
+                Ok(json!({ "survivors": r["survivors"] }))
+            }
+            "handle_signal" => {
+                let r = self
+                    .tool(
+                        "job_signal",
+                        args(vec![
+                            ("scope", json!(h.scope)),
+                            ("ids", json!([h.id])),
+                            ("signal", json!(str_arg(req, "name")?)),
+                        ]),
+                    )
+                    .await?;
+                Ok(
+                    json!({ "sent": r["sent"].as_array().is_some_and(|a| a.iter().any(|x| *x == json!(h.id))) }),
+                )
+            }
+            "handle_remove" => {
+                let r = self
+                    .tool(
+                        "job_remove",
+                        args(vec![
+                            ("scope", json!(h.scope)),
+                            ("ids", json!([h.id])),
+                            ("marks", json!({ h.id.clone(): h.mark.clone() })),
+                        ]),
+                    )
+                    .await?;
+                let said = |k: &str| {
+                    r[k].as_array()
+                        .is_some_and(|a| a.iter().any(|x| *x == json!(h.id)))
+                };
+                if said("running") {
+                    return Err(err(
+                        "conflict",
+                        format!("job {} is running: kill it first", h.id),
+                    ));
+                }
+                if said("mismatch") {
+                    return Err(err(
+                        "not_found",
+                        format!("job {}: the id names another job now", h.id),
+                    ));
+                }
+                Ok(json!({}))
+            }
+            "handle_stdin_write" | "handle_stdin_end" | "handle_stdin_position" => {
+                let (at, data, eof) = match op {
+                    "handle_stdin_write" => (
+                        u64_arg(req, "at")?,
+                        str_arg(req, "data_b64")?.to_string(),
+                        flag(req, "eof")?,
+                    ),
+                    "handle_stdin_end" => (None, String::new(), true),
+                    _ => (Some(0), String::new(), false),
+                };
+                let at = match at.or(h.written) {
+                    Some(at) => at,
+                    None => self.stdin_write(&h, 0, "", false).await?.0,
+                };
+                let (written, closed) = self.stdin_write(&h, at, &data, eof).await?;
+                if let Some(held) = self.handles.lock().unwrap().get_mut(str_arg(req, "h")?) {
+                    held.written = Some(written);
+                }
+                Ok(match op {
+                    "handle_stdin_write" if req["at"].is_null() => json!({ "written": written }),
+                    "handle_stdin_write" => json!({ "written": written, "closed": closed }),
+                    "handle_stdin_end" => json!({}),
+                    _ => json!({ "written": written }),
+                })
+            }
+            _ => Err(err("unsupported", op)),
+        }
+    }
+
+    async fn stdin_write(
+        &self,
+        h: &Held,
+        at: u64,
+        data_b64: &str,
+        eof: bool,
+    ) -> Result<(u64, bool), Value> {
+        let r = self
+            .tool(
+                "job_write",
+                args(vec![
+                    ("scope", json!(h.scope)),
+                    ("id", json!(h.id)),
+                    ("at", json!(at)),
+                    ("content_base64", json!(data_b64)),
+                    ("eof", json!(eof)),
+                ]),
+            )
+            .await?;
+        Ok((
+            r["written"].as_u64().unwrap_or(0),
+            r["closed"] == json!(true),
+        ))
+    }
+
+    /// `handle_output` and `handle_collect`: `job_attach` from `from` to the job's end (or until `stop_after_bytes`
+    /// have come), the two pipes told apart by the tool's `stderr_ranges`.
+    async fn handle_follow(&self, h: &Held, from: u64, collect: bool, req: &Value) -> Out {
+        let stop_after = u64_arg(req, "stop_after_bytes")?;
+        let mut offset = from;
+        let (mut out, mut err_bytes, mut both) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut chunks, mut dropped, mut first) = (0u64, 0u64, None::<u64>);
+        loop {
+            let r = self
+                .tool(
+                    "job_attach",
+                    args(vec![
+                        ("scope", json!(h.scope)),
+                        ("id", json!(h.id)),
+                        ("offset", json!(offset)),
+                        ("mark", json!(h.mark)),
+                        ("timeout_ms", json!(60_000)),
+                        ("max", json!(16 * 1024 * 1024)),
+                        ("encoding", json!("base64")),
+                    ]),
+                )
+                .await?;
+            let chunk = B64
+                .decode(r["content"].as_str().unwrap_or(""))
+                .map_err(|e| err("protocol", format!("job_attach: {e}")))?;
+            let next = r["next_offset"].as_u64().unwrap_or(offset);
+            let begin = next - chunk.len() as u64;
+            let ranges: Vec<(u64, u64)> = r["stderr_ranges"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| (x[0].as_u64().unwrap_or(0), x[1].as_u64().unwrap_or(0)))
+                .collect();
+            for (i, b) in chunk.iter().enumerate() {
+                let at = begin + i as u64;
+                if ranges.iter().any(|&(f, l)| at >= f && at < f + l) {
+                    err_bytes.push(*b);
+                } else {
+                    out.push(*b);
+                }
+            }
+            both.extend_from_slice(&chunk);
+            if !chunk.is_empty() {
+                chunks += 1;
+                first.get_or_insert(begin);
+            }
+            dropped += r["gap"].as_u64().unwrap_or(0);
+            offset = next;
+            let ended = r["state"] != json!("running");
+            if !ended && stop_after.is_some_and(|n| both.len() as u64 >= n) {
+                return Ok(json!({
+                    "output_b64": b64(&out), "stderr_b64": b64(&err_bytes), "chunks": chunks,
+                    "dropped": dropped, "first_offset": first, "end_offset": offset,
+                }));
+            }
+            if !ended {
+                continue;
+            }
+            let end = Self::end_of(r["code"].as_i64(), r["signal"].as_i64());
+            if collect {
+                return Ok(json!({
+                    "end": end, "output_b64": b64(&both), "stdout_b64": b64(&out),
+                    "stderr_b64": b64(&err_bytes), "dropped": dropped,
+                }));
+            }
+            let body = if flag(req, "text")? {
+                json!({ "text": String::from_utf8_lossy(&out) })
+            } else {
+                json!({ "output_b64": b64(&out), "stderr_b64": b64(&err_bytes) })
+            };
+            let mut streams = Vec::new();
+            if !out.is_empty() {
+                streams.push("stdout");
+            }
+            if !err_bytes.is_empty() {
+                streams.push("stderr");
+            }
+            let mut v = json!({
+                "chunks": chunks, "streams": streams, "dropped": dropped, "first_offset": first,
+                "end_offset": offset, "end": end,
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            return Ok(v);
         }
     }
 
