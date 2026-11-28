@@ -28,6 +28,7 @@ verify = true
 # Mutations of the kernel's decisions, each removing one guard. `execd` forwards them: its model
 # (`cargo test -p beyond-execd --features <mut> --test job_model the_mutation`) and the proof
 # (`mise run verify:kernels -- --features <mut>`, which runs here) both go red under them.
+mut_spawn_never_runs = [] # a spawned command never leaves `Spawning`: it is started and never runs
 mut_start_overwrites = [] # a start of a key in the table replaces it (J1)
 mut_scope_ignored = [] # a lookup by id alone, any scope (J2)
 mut_remove_keeps_entry = [] # a removed job stays in the table (J3)
