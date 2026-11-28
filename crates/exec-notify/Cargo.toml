@@ -34,6 +34,7 @@ mut_answer_settles_all = []
 mut_retry_unbounded = []
 mut_wake_early = []
 mut_stop_is_retried = []
+mut_4xx_other_retried = [] # a 400, which the table stops on, is retried
 mut_change_not_owed = []
 mut_keep_early = []
 mut_keep_never = []

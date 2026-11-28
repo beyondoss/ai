@@ -848,6 +848,9 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
     match ev {
         Ev::Spawned { pgid } => {
             if let Phase::Spawning = s.phase {
+                if cfg!(feature = "mut_spawn_never_runs") {
+                    return Act::Nothing;
+                }
                 s.phase = Phase::Running { pgid };
                 if let Term::Open { size, applied } = s.term {
                     s.term = Term::Open { size, applied: true };

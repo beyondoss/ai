@@ -345,7 +345,9 @@ pub fn verdict(outcome: Outcome) -> (v: Verdict)
                 Verdict::Done
             } else if s == 401 || s == 403 || s == 404 || s == 410 {
                 if cfg!(feature = "mut_stop_is_retried") { Verdict::Retry } else { Verdict::Stop }
-            } else if s == 407 || s == 408 || s == 425 || s == 429 || (500 <= s && s <= 599) {
+            } else if s == 407 || s == 408 || s == 425 || s == 429 || (500 <= s && s <= 599)
+                || (cfg!(feature = "mut_4xx_other_retried") && s == 400)
+            {
                 Verdict::Retry
             } else {
                 Verdict::Stop
