@@ -39,6 +39,8 @@ struct Profile {
     caps: CapsOverride,
     /// The suites this profile runs; empty is all of them.
     suites: &'static [&'static str],
+    /// Suites it leaves out.
+    without: &'static [&'static str],
     /// Run over a transport written in this test (`local_sh`), not the HTTP client.
     local: bool,
 }
@@ -50,6 +52,7 @@ fn profiles() -> Vec<Profile> {
         bearer: false,
         caps: CapsOverride::default(),
         suites: &[],
+        without: MATRIX_ONLY,
         local: false,
     };
     vec![
@@ -88,6 +91,10 @@ fn profiles() -> Vec<Profile> {
         },
     ]
 }
+
+/// The suites this check leaves to the matrix (`sandbox-matrix`, which runs every driver, this one's Rust driver
+/// included, against a real `execd`): this test already takes about as long as its CI timeout allows.
+const MATRIX_ONLY: &[&str] = &["job-handle"];
 
 /// What the transport-independent layers (files, helpers, bulk) are checked by.
 const LAYER_SUITES: &[&str] = &["files", "helpers", "bulk"];
@@ -240,6 +247,9 @@ async fn reference_agent_passes_every_scenario() {
         for (_, file) in &files {
             let suite = file["suite"].as_str().unwrap();
             if !profile.suites.is_empty() && !profile.suites.contains(&suite) {
+                continue;
+            }
+            if profile.without.contains(&suite) {
                 continue;
             }
             for sc in file["scenarios"].as_array().unwrap() {
