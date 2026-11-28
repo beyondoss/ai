@@ -806,9 +806,17 @@ impl BashJobs {
     /// jobs to report.
     pub(crate) fn park_intended(&self, mut job: Job) -> Result<u64, (Job, String)> {
         let mut table = lock(&self.table);
-        let running = running_jobs(&table);
-        if bash_gate::admit_start(running.len()) == bash_gate::Admit::Refuse {
-            return Err((job, running.join(", ")));
+        // The kernel decides what a start does to the table of running ids; the table here only follows.
+        let mut ids: Vec<u64> = table
+            .iter()
+            .filter(|(_, p)| !p.job.shared.ended())
+            .map(|(id, _)| *id)
+            .collect();
+        let would_be = job
+            .id
+            .unwrap_or_else(|| self.next.load(Ordering::Relaxed) + 1);
+        if bash_gate::start(&mut ids, would_be) == bash_gate::Admit::Refuse {
+            return Err((job, running_jobs(&table).join(", ")));
         }
         let id = self.assign_id(&mut job);
         let mut parked = Parked::new(job);

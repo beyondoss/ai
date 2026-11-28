@@ -19,6 +19,10 @@ fn production_calls_the_verified_kernel() {
         !jobs.contains("running.len() >= MAX_RUNNING_JOBS"),
         "a limit test outside the kernel"
     );
+    assert!(
+        jobs.contains("bash_gate::start("),
+        "bash_jobs.rs no longer starts through the kernel's table"
+    );
     let mode = read("agent/src/mode.rs");
     assert!(
         mode.contains("bash_gate::tool_root_source("),
@@ -64,6 +68,7 @@ fn the_decisions_are_in_the_verified_block() {
         "pub fn call_cwd(",
         "pub fn tool_root_source(",
         "pub fn mcp_entry_shape(",
+        "pub fn start(",
         "pub proof fn lemma_a_start_stops_nothing(",
         "pub proof fn lemma_a_call_returns_by_its_ceiling(",
     ] {
