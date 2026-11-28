@@ -83,7 +83,6 @@ export {
   PermissionDeniedError,
   ProtocolError,
   SandboxError,
-  StdinBusyError,
   StdinClosedError,
   StdinGapError,
   TimeoutError,

@@ -26,7 +26,6 @@ import {
   JobGoneError,
   KeyConflictError,
   SandboxError,
-  StdinBusyError,
   StdinClosedError,
   StdinGapError,
 } from "./errors.js";
@@ -715,7 +714,6 @@ function codeOf(e: SandboxError): string | undefined {
     return e.reason === "never_opened" ? "stdin_never_opened" : "stdin_closed";
   }
   if (e instanceof StdinGapError) return "stdin_gap";
-  if (e instanceof StdinBusyError) return "stdin_busy";
   return undefined;
 }
 

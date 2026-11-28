@@ -33,6 +33,7 @@
 //!   handle in that one step, with that fault.
 //! - M11 nothing else ends the handle as `SandboxGone` or `SessionEnded`: not a cut, a tick, a busy
 //!   answer, silence, or any answer that is not authoritative.
+//! - M13 a heartbeat, a chunk or a gap on a streaming handle never ends it.
 //! - Witnesses (`sometimes`): the handle finishes after delivering the exit and removing the job; the front
 //!   stays down past the notice threshold and the handle still streams again; the caller's deadline ends it;
 //!   it ends `JobGone` when the id was reused; a gap is delivered in a chunk and with the exit; it reattaches
@@ -136,6 +137,7 @@ const B_FRESH: u32 = 1 << 7;
 const B_GIVEUP: u32 = 1 << 8;
 const B_AUTH_ONE: u32 = 1 << 9;
 const B_AUTH_ONLY: u32 = 1 << 10;
+const B_LIVE_ENDS: u32 = 1 << 11;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum A {
@@ -374,6 +376,18 @@ impl Cfg {
                 });
         if busy && s.ended.is_some() {
             s.bad |= B_GIVEUP;
+        }
+        // M12: a stream that is up keeps the handle: a heartbeat, a chunk or a gap on a streaming handle never
+        // ends it. (The model's server sends only well-formed frames, so nothing on a healthy stream is a
+        // reason to end.)
+        if before.phase == Phase::Streaming
+            && matches!(
+                ev,
+                Event::Frame(Frame::Heartbeat | Frame::Output { .. } | Frame::Gap { .. })
+            )
+            && s.ended.is_some()
+        {
+            s.bad |= B_LIVE_ENDS;
         }
         // T: a failure to connect ends a handle only for a start nothing answered, with `Transport`; and
         // `Transport` is never the end of anything else.
@@ -647,6 +661,10 @@ impl Model for Cfg {
             always!(
                 "M11 nothing but that answer ends it as SandboxGone or SessionEnded",
                 B_AUTH_ONLY
+            ),
+            always!(
+                "M13 a heartbeat, chunk or gap on a streaming handle never ends it",
+                B_LIVE_ENDS
             ),
         ];
         if self.legacy {

@@ -249,3 +249,179 @@ async fn a_session_that_has_ended_ends_the_handle_as_gone() {
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     assert!(e.to_string().contains("session has ended"), "{e}");
 }
+
+/// A stdin write against the scripted endpoint: the job ops the shell sent, in order, with each write's
+/// position and bytes.
+async fn write(
+    front: &JobFront,
+    at: u64,
+    data: &[u8],
+    eof: bool,
+) -> std::io::Result<beyond_sandbox::exec_endpoint::jobs::StdinWritten> {
+    let runner = HttpExecRunner::new(&front.url)
+        .unwrap()
+        .with_sandbox_id("abc123")
+        .with_time_divisor(1000);
+    NativeJobs::over(&runner)
+        .write_stdin(
+            &JobScope::named("s1").unwrap(),
+            &JobId::parse("j1").unwrap(),
+            at,
+            data,
+            eof,
+        )
+        .await
+}
+
+fn sent(front: &JobFront) -> Vec<(u64, String)> {
+    use base64::Engine as _;
+    front
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|j| j["op"] == "write")
+        .map(|j| {
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(j["data"].as_str().unwrap())
+                .unwrap();
+            (j["at"].as_u64().unwrap(), String::from_utf8(data).unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_busy_answer_a_cut_and_a_short_write_are_waited_out_and_the_same_position_sent_again() {
+    let front = JobFront::start(script(|i, _| match i {
+        0 => Reply::Status(429, r#"{"error":"too many writes wait"}"#.into()),
+        1 => Reply::Down,
+        // The endpoint takes two bytes of the request, then the rest.
+        2 => Reply::Stream(vec![r#"{"written":7}"#.into()]),
+        _ => Reply::Stream(vec![r#"{"written":9}"#.into()]),
+    }))
+    .await;
+    let w = write(&front, 5, b"abcd", true).await.unwrap();
+    assert_eq!((w.written, w.closed), (9, false));
+    assert_eq!(
+        sent(&front),
+        [
+            (5, "abcd".to_string()),
+            (5, "abcd".to_string()),
+            (5, "abcd".to_string()),
+            (7, "cd".to_string())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stdin_write_the_job_cannot_take_ends_with_the_kernels_condition() {
+    use beyond_sandbox::exec_endpoint::jobs::StdinClosedReason::{Closed, HungUp, NeverOpened};
+    let refused = |status: u16, body: &'static str| async move {
+        let front = JobFront::start(script(move |_, _| Reply::Status(status, body.into()))).await;
+        let e = write(&front, 0, b"x", false).await.unwrap_err();
+        // Refused once: nothing was sent again.
+        assert_eq!(sent(&front).len(), 1);
+        e
+    };
+    let never = refused(409, r#"{"error":"the job has no stdin"}"#).await;
+    assert!(matches!(
+        JobError::of(&never),
+        Some(JobError::StdinClosed {
+            reason: NeverOpened,
+            ..
+        })
+    ));
+    let closed = refused(409, r#"{"error":"stdin is closed","written":7}"#).await;
+    assert!(matches!(
+        JobError::of(&closed),
+        Some(JobError::StdinClosed { reason: Closed, .. })
+    ));
+    let hung = refused(409, r#"{"error":"the terminal hung up","written":4}"#).await;
+    assert!(matches!(
+        JobError::of(&hung),
+        Some(JobError::StdinClosed { reason: HungUp, .. })
+    ));
+    let gap = refused(409, r#"{"error":"gap","written":2}"#).await;
+    assert!(matches!(
+        JobError::of(&gap),
+        Some(JobError::StdinGap { .. })
+    ));
+    let gone = refused(404, r#"{"error":"no such job"}"#).await;
+    assert!(matches!(JobError::of(&gone), Some(JobError::Gone { .. })));
+    let big = refused(413, r#"{"error":"too large"}"#).await;
+    assert_eq!(big.kind(), std::io::ErrorKind::InvalidInput, "{big}");
+}
+
+#[tokio::test]
+async fn a_write_over_the_limit_is_refused_before_anything_is_sent() {
+    let front = JobFront::start(script(|_, _| {
+        Reply::Stream(vec![r#"{"written":0}"#.into()])
+    }))
+    .await;
+    let e = write(&front, 0, &vec![0u8; 128 * 1024 + 1], false)
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+    assert!(sent(&front).is_empty());
+}
+
+async fn kept(
+    front: &JobFront,
+    spec: &JobSpec,
+) -> std::io::Result<beyond_sandbox::exec_endpoint::jobs::Started> {
+    let runner = HttpExecRunner::new(&front.url)
+        .unwrap()
+        .with_sandbox_id("abc123")
+        .with_time_divisor(1000);
+    NativeJobs::over(&runner)
+        .start_kept(
+            &JobScope::named("s1").unwrap(),
+            &JobId::parse("j1").unwrap(),
+            spec,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_kept_start_is_sent_again_with_its_key_until_the_echo_names_the_job() {
+    let front = JobFront::start(script(|i, _| match i {
+        0 => Reply::Down,
+        _ => Reply::Stream(vec![started()]),
+    }))
+    .await;
+    let s = kept(&front, &spec()).await.unwrap();
+    assert_eq!((s.pgid, s.mark.as_str()), (4242, MARK));
+    let seen = front.seen.lock().unwrap();
+    assert_eq!(seen[0]["op"], "start");
+    assert_eq!(seen[0]["hold"], false);
+    assert_eq!(seen[0]["idempotency_key"], seen[1]["idempotency_key"]);
+}
+
+#[tokio::test]
+async fn a_kept_start_whose_echo_is_refused_is_stopped() {
+    // The echo says no key was kept: the endpoint predates start keys. The job it started is killed.
+    let front = JobFront::start(script(|_, job| match job["op"].as_str() {
+        Some("start") => Reply::Stream(vec![format!(r#"{{"started":4242,"mark":"{MARK}"}}"#)]),
+        _ => Reply::Stream(vec![r#"{"survivors":[]}"#.into()]),
+    }))
+    .await;
+    let e = kept(&front, &spec()).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    let seen = front.seen.lock().unwrap();
+    assert_eq!(seen.last().unwrap()["op"], "kill");
+    assert_eq!(seen.last().unwrap()["remove"], true);
+}
+
+#[tokio::test]
+async fn a_kept_start_that_asked_for_stdin_is_refused_when_the_echo_says_it_was_not_opened() {
+    let front = JobFront::start(script(|_, job| match job["op"].as_str() {
+        Some("start") => Reply::Stream(vec![started()]),
+        _ => Reply::Stream(vec![r#"{"survivors":[]}"#.into()]),
+    }))
+    .await;
+    let mut s = spec();
+    s.stdin_open = true;
+    let e = kept(&front, &s).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert_eq!(front.seen.lock().unwrap().last().unwrap()["op"], "kill");
+}

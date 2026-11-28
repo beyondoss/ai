@@ -128,6 +128,19 @@ An endpoint that does not echo a mark (`started{mark}`, `attached{mark,from}`) i
 statuses from the kernel's `classify`. `HttpExecRunner::with_time_divisor` is test-only: it runs the handle's clock and
 sleeps faster so a test of a minutes-long outage takes a fraction of a second; the default is the wall clock.
 
+`start_kept` (a start that is not held) runs the same handle over one request (`Handle::kept`): the answer is one JSON
+record, read as the `started` frame, so the kernel takes the echo (the mark, the stdin and terminal that were asked for,
+the key) or refuses it with `NotOffered` and a `Kill`, and sends the start again with its first key when no answer
+came. The handle ends at the accepted echo (`Driven::Started`) instead of following the job.
+
+**A stdin write (`write_stdin`)** is driven by the kernel's `job_client::write::wstep` (proven in Verus; see
+`crates/job-client`). The shell sends the data from the position the kernel names, turns the answer into an event
+(status, `Retry-After`, the `written` and `closed` of the body, the `error` text which the kernel reads) and does the
+actions: a busy answer (429, 502 to 504), a cut and a short write are waited out and the same position sent again, and
+what ends it is `Done`, or a typed `Fail` (`JobError::of_write`: `Gone`, `StdinClosed` never opened, closed or hung up,
+`StdinGap`; a write over 128 KiB and a terminal's refusal of `eof` are `InvalidInput`). The client holds no status
+table, no position arithmetic and no limit of its own. Dropping the future cancels the write.
+
 ## Errors (`error.rs`)
 
 Layer-1 and most helpers still return `std::io::Error`. `SandboxError` is the FILES-OVER-EXEC kind vocabulary

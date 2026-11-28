@@ -1244,6 +1244,13 @@ impl SandboxMcp {
                 use std::io::ErrorKind::{BrokenPipe, InvalidInput, NotFound, TimedOut};
                 match e.kind() {
                     NotFound => ToolError::new("not_found", e.to_string()),
+                    // A job without stdin is a condition of the job; a write over the limit (or a
+                    // terminal's refusal of `eof`) is the caller's request.
+                    InvalidInput
+                        if beyond_sandbox::exec_endpoint::jobs::JobError::of(&e).is_none() =>
+                    {
+                        ToolError::invalid(e.to_string())
+                    }
                     BrokenPipe | TimedOut | InvalidInput => {
                         ToolError::new("conflict", e.to_string())
                     }

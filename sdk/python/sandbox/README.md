@@ -90,8 +90,8 @@ keeper is gone is `ConflictError`; a write to a hung-up terminal is `StdinClosed
 Job failures are typed, each a subclass of the kind it was before (`except NotFoundError` keeps working): `JobGoneError`
 (a `NotFoundError`: `follow` or `collect` of a job that is not there, or a `read` whose job was removed), `JobExistsError`
 (a `ConflictError`: `start` of an id that exists), `DiskFullError` (an `IoError`: `start` on a full disk, 507), and for
-`write_stdin`: `StdinClosedError` (`.reason` is `"never_opened"` or `"closed"`; retrying cannot succeed), `StdinGapError`
-(the bytes before it never came) and `StdinBusyError` (16 writes already wait: the same write, later, is safe).
+`write_stdin`: `StdinClosedError` (`.reason` is `"never_opened"`, `"closed"` or `"hung_up"`; retrying cannot succeed), `StdinGapError`
+(the bytes before it never came). A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
 
 ## A job survives a cut stream
 
@@ -127,7 +127,7 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
 - `Jobs.attach` / `AsyncJobs.attach` are renamed `collect` (follow to the end, collected); `follow` is unchanged.
 - `Jobs.read` of a removed or unknown job raises `JobGoneError` (a `NotFoundError`) instead of returning state `gone`.
 - Every `jobs.start` and `jobs.start_held` carries an idempotency key: `idempotency_key` when you pass one (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call. A start sent again with the same key and command answers the job the first send started and runs nothing, even across an execd restart; the key of another command is a `JobExistsError` (409). Pass your own so a re-run of a whole program returns its job.
-- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 and 429 are `StdinClosedError`, `StdinGapError` and `StdinBusyError` (all still `ConflictError`s).
+- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both still `ConflictError`s); its 429 is waited out, not raised.
 - A custom `job_call` is passed `heartbeat_seconds` only when set. `job_stream` is replaced by `job_open(job, silence_ms, *, command, args, cwd, env, heartbeat_seconds)`: one request, answered with its status (a `JobOpened`: `status`, `retry_after_s`, `detail`, `lines`, `close`), never retried and never an exception for a refusal. The kernel decides what the status means. `AsyncJobTransport.job_open` is the awaited twin (`AsyncJobOpened`).
 - A cut or silent job stream is reopened by the kernel instead of ending as `TransportError`. A held job's frames are the same; a stream that ends in an error frame is `EndpointError` or `ProtocolError`, no longer `TransportError`.
 - A `start` that cannot connect at all ends with `ConnectError`; a started job's handle, or any follow, keeps trying until its `timeout=` passes.

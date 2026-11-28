@@ -16,11 +16,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::jobs::{
-    EventSink, JobEnd, JobError, JobEvent, JobId, JobScope, JobSpec, SandboxJobs, Stream,
+    EventSink, JobEnd, JobError, JobEvent, JobId, JobOp, JobScope, JobSpec, SandboxJobs, Stream,
 };
 use super::super::stream::FrameReader;
 use super::super::{EndpointStatus, HttpExecRunner, STREAM_DEADLINE, endpoint_status};
-use super::{Event, INERT, JobFrame, NativeJobs, decode_job_frame, predates};
+use super::{Event, INERT, JobFrame, NativeJobs, OP_TIMEOUT, decode_job_frame, predates};
 
 /// What a handle drives: the endpoint, the job, and (for a start) what to run.
 pub(super) struct Handle<'a> {
@@ -32,6 +32,21 @@ pub(super) struct Handle<'a> {
     pub beat: Option<u32>,
     /// Whether an attach carries the output (`false`: status only).
     pub output: bool,
+    /// The start is a kept job's (`hold: false`): one request, one JSON answer, and the handle ends at the
+    /// accepted echo (`Driven::Started`) instead of following the job.
+    pub kept: bool,
+}
+
+/// How a handle ended: the job's end, or (a kept start) the echo the kernel accepted.
+pub(super) enum Driven {
+    End(JobEnd),
+    Started,
+}
+
+/// What the handle reads its frames from: a stream, or the one line a kept start answers with.
+enum Conn {
+    Stream(FrameReader),
+    Line(Option<Vec<u8>>),
 }
 
 /// The shell's clock: milliseconds since the handle began. A test makes it run `divisor` times
@@ -83,7 +98,7 @@ struct Payload {
     error: Option<String>,
 }
 
-fn draw() -> u32 {
+pub(super) fn draw() -> u32 {
     let mut b = [0u8; 4];
     let _ = getrandom::fill(&mut b);
     u32::from_le_bytes(b)
@@ -96,9 +111,22 @@ fn mark_text(m: &Mark) -> &str {
 /// Drive `state` to the job's end: every decision is `step`'s.
 pub(super) async fn drive(
     h: &Handle<'_>,
-    mut s: State,
+    s: State,
     events: EventSink<'_>,
 ) -> std::io::Result<JobEnd> {
+    match drive_to(h, s, events).await? {
+        Driven::End(end) => Ok(end),
+        Driven::Started => Err(std::io::Error::other("job stream: stopped at the start")),
+    }
+}
+
+/// Drive `state` until it ends, or (a kept start, `h.kept`) until the kernel has accepted the echo of the
+/// start: every decision is `step`'s, the refusal of an echo (`NotOffered`, with a `Kill`) included.
+pub(super) async fn drive_to(
+    h: &Handle<'_>,
+    mut s: State,
+    events: EventSink<'_>,
+) -> std::io::Result<Driven> {
     let clock = Clock {
         began: Instant::now(),
         divisor: h.runner.time_divisor,
@@ -108,7 +136,7 @@ pub(super) async fn drive(
         None => String::new(),
     };
     let silence = |ms: u64| Duration::from_millis(ms);
-    let mut reader: Option<FrameReader> = None;
+    let mut reader: Option<Conn> = None;
     let mut refusal: Option<Refusal> = None;
     let mut payload = Payload {
         sent: key.clone(),
@@ -140,6 +168,9 @@ pub(super) async fn drive(
                 // The kernel took the first frame: the sink hears of the incarnation.
                 Action::Started { mark, .. } => {
                     events(JobEvent::Started(payload.pgid, mark_text(&mark)));
+                    if h.kept {
+                        return Ok(Driven::Started);
+                    }
                 }
                 Action::Attached { mark, from } => {
                     events(JobEvent::Attached {
@@ -159,7 +190,7 @@ pub(super) async fn drive(
                 Action::CloseStream => {
                     // After the final frame the body is let end, so the endpoint sees a stream that
                     // finished (and the connection goes back to the pool); any other close is a drop.
-                    if let Some(r) = reader.take()
+                    if let Some(Conn::Stream(r)) = reader.take()
                         && matches!(ev, Ev::Frame(KFrame::Exit { .. }))
                     {
                         r.finish().await;
@@ -208,7 +239,9 @@ pub(super) async fn drive(
                     return Err(fault_error(fault, status, refusal.take(), &payload));
                 }
                 Action::Finish => {
-                    return end.ok_or_else(|| std::io::Error::other("job stream: no end"));
+                    return end
+                        .map(Driven::End)
+                        .ok_or_else(|| std::io::Error::other("job stream: no end"));
                 }
                 Action::Detached => {
                     return Err(std::io::Error::other("job stream: closed"));
@@ -239,7 +272,7 @@ enum Opening<'k> {
 async fn open(
     h: &Handle<'_>,
     what: Opening<'_>,
-    reader: &mut Option<FrameReader>,
+    reader: &mut Option<Conn>,
     refusal: &mut Option<Refusal>,
 ) -> std::io::Result<Ev> {
     let sent = match what {
@@ -247,30 +280,15 @@ async fn open(
             let Some(spec) = h.spec else {
                 return Err(std::io::Error::other("job handle: no command to start"));
             };
-            let job = NativeJobs::op(
-                "start",
-                h.scope,
-                json!({
-                    "id": h.id.as_str(), "hold": true, "label": spec.label,
-                    "stdin_open": spec.stdin_open, "idempotency_key": key,
-                }),
-            );
-            let job = match spec.pty {
-                Some(p) => {
-                    let mut job = job;
-                    job["pty"] = json!({ "cols": p.cols, "rows": p.rows });
-                    job
-                }
-                None => job,
-            };
+            let job = NativeJobs::start_op(h.scope, h.id, !h.kept, spec, key);
             h.runner
                 .send_env_beat(
                     &spec.program,
                     &spec.args,
                     spec.cwd.as_deref(),
-                    STREAM_DEADLINE,
+                    if h.kept { OP_TIMEOUT } else { STREAM_DEADLINE },
                     None,
-                    true,
+                    !h.kept,
                     Some(&job),
                     &spec.env,
                     h.beat,
@@ -299,8 +317,18 @@ async fn open(
         }
     };
     match sent {
+        Ok(resp) if h.kept => {
+            // A kept start is one JSON answer, the record a held start's first frame is.
+            let (body, _) = h.runner.read_capped(resp).await?;
+            *reader = Some(Conn::Line(Some(body)));
+            Ok(Ev::Answered {
+                status: 200,
+                retry_after_s: 0,
+                authority: Authority::NotAuthoritative,
+            })
+        }
         Ok(resp) => {
-            *reader = Some(FrameReader::new(resp));
+            *reader = Some(Conn::Stream(FrameReader::new(resp)));
             Ok(Ev::Answered {
                 status: 200,
                 retry_after_s: 0,
@@ -340,6 +368,11 @@ async fn open(
             ) {
                 return Ok(Ev::Unreached);
             }
+            // A kept start is one request with a caller waiting on it: a token source that failed is the
+            // caller's error to see, not a cut to wait out.
+            if h.kept && e.to_string().contains("token source failed") {
+                return Err(e);
+            }
             Ok(Ev::Broke)
         }
     }
@@ -356,7 +389,7 @@ async fn open(
 /// (Beyond's execfront tests the same answer, `api/app/execfront/e2b.go` `sandboxNotFound`); Beyond for a
 /// session that has ended is `401`, `{"code":"session_ended","message":"session ended"}`
 /// (`api/app/execfront/front.go` `statusFor`, `serve.go` `retryLater`).
-fn authority_of(status: u16, body: &str, ours: Option<&str>) -> Authority {
+pub(super) fn authority_of(status: u16, body: &str, ours: Option<&str>) -> Authority {
     #[derive(Deserialize, Default)]
     struct Said {
         code: Option<serde_json::Value>,
@@ -381,13 +414,17 @@ fn authority_of(status: u16, body: &str, ours: Option<&str>) -> Authority {
 }
 
 /// The next kernel event from the open stream: a frame, or `Broke` when it ended or went quiet.
-async fn read(reader: &mut Option<FrameReader>, limit: Duration, p: &mut Payload) -> Ev {
-    let Some(r) = reader.as_mut() else {
-        return Ev::Broke;
-    };
-    let line = match r.next_line(limit).await {
-        Ok(Some(l)) => l,
-        Ok(None) | Err(_) => return Ev::Broke,
+async fn read(reader: &mut Option<Conn>, limit: Duration, p: &mut Payload) -> Ev {
+    let line = match reader.as_mut() {
+        None => return Ev::Broke,
+        Some(Conn::Stream(r)) => match r.next_line(limit).await {
+            Ok(Some(l)) => l,
+            Ok(None) | Err(_) => return Ev::Broke,
+        },
+        Some(Conn::Line(l)) => match l.take() {
+            Some(l) => l,
+            None => return Ev::Broke,
+        },
     };
     Ev::Frame(match decode_job_frame(&line) {
         Err(e) => {
@@ -448,7 +485,10 @@ fn fault_error(fault: Fault, status: u16, refusal: Option<Refusal>, p: &Payload)
             body
         })
         .into_io(),
-        Fault::JobExists => JobError::Exists { text: body }.into_io(),
+        // A start of an id under another key says so in its body.
+        Fault::JobExists => JobError::classify(JobOp::Start, 409, &body)
+            .unwrap_or(JobError::Exists { text: body })
+            .into_io(),
         Fault::DiskFull => JobError::DiskFull { text: body }.into_io(),
         Fault::NotOffered => predates("job marks"),
         // The backend said the session has ended: the job's sandbox went with it.

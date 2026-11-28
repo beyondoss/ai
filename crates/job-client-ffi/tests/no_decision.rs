@@ -52,7 +52,7 @@ fn body<'a>(code: &'a str, signature: &str) -> &'a str {
 
 /// What this crate may call as a method: the codec's own plumbing. A decision is a method (`max`, `min`,
 /// `then`, `cmp`, `saturating_sub`, `clamp`, `contains`, `is_empty`...), so none of them is here.
-const METHODS: [&str; 38] = [
+const METHODS: [&str; 40] = [
     // The reader's and writer's own helpers (`codec.rs`), each a decode of one tagged field.
     "u8",
     "u16",
@@ -64,7 +64,9 @@ const METHODS: [&str; 38] = [
     "mark",
     "rest",
     "state",
+    "wstate",
     "event",
+    "wevent",
     "frame",
     "take",
     "split_first_chunk",
@@ -335,7 +337,7 @@ fn every_export_is_one_call_into_the_codec() {
         seen += 1;
     }
     assert_eq!(
-        seen, 10,
+        seen, 12,
         "an export was added or removed: update this test with it"
     );
 }
@@ -349,6 +351,7 @@ fn only_the_kernel_is_called_and_it_is_the_only_dependency() {
         "job_client::encode_bytes",
         "job_client::Cursor::new",
         "job_client::step::",
+        "job_client::write::",
     ];
     let mut rest = src.as_str();
     while let Some(at) = rest.find("job_client::") {
@@ -395,6 +398,32 @@ fn only_the_kernel_is_called_and_it_is_the_only_dependency() {
     assert!(
         names.iter().all(|n| known.contains(n)),
         "codec.rs imports from the kernel: {names:?}"
+    );
+    // The write module: its types, and its two proven functions.
+    let uses = src
+        .split("use job_client::write::{")
+        .nth(1)
+        .unwrap()
+        .split('}')
+        .next()
+        .unwrap()
+        .to_string();
+    let names: Vec<&str> = uses
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    let known = [
+        "WAction",
+        "WEvent",
+        "WPhase",
+        "WState",
+        "body_of",
+        "wstep as k_wstep",
+    ];
+    assert!(
+        names.iter().all(|n| known.contains(n)),
+        "codec.rs imports from the kernel's write module: {names:?}"
     );
     let manifest =
         fs::read_to_string(format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"))).unwrap();

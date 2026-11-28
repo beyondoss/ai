@@ -112,15 +112,19 @@ def excerpt(body: bytes) -> str:
     return body.decode("utf-8", "replace").strip()[:400]
 
 
-def status_error(url: str, status: int, body: bytes) -> SandboxError:
-    """The error of a non-2xx answer (FILES-OVER-EXEC.md 3.2)."""
+def status_error(url: str, status: int, body: bytes, retry_after: int = 0) -> SandboxError:
+    """The error of a non-2xx answer (FILES-OVER-EXEC.md 3.2), with the ``Retry-After`` it carried."""
     text = excerpt(body)
     detail = f"exec endpoint {url} returned {status}: {text}"
+    err: SandboxError
     if status in (401, 403):
-        return AuthError(detail, status=status)
-    if status == 422 and "cap" in text.lower():
-        return TooLargeError(detail, status=status)
-    return EndpointError(detail, status=status)
+        err = AuthError(detail, status=status)
+    elif status == 422 and "cap" in text.lower():
+        err = TooLargeError(detail, status=status)
+    else:
+        err = EndpointError(detail, status=status)
+    err.retry_after_s = retry_after
+    return err
 
 
 def retry_after_s(headers: dict[str, str]) -> int:

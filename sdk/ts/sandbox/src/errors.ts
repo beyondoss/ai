@@ -223,16 +223,6 @@ export class StdinGapError extends ConflictError {
 }
 
 /**
- * A stdin `write` while 16 others already wait on the job (429). Retryable: the same write at the
- * same position later applies nothing twice.
- */
-export class StdinBusyError extends ConflictError {
-  constructor(detail: string, options?: { cause?: unknown }) {
-    super(detail, options);
-  }
-}
-
-/**
  * The exception class of `kind`, for code that has only the name (and optional HTTP status /
  * cause).
  */

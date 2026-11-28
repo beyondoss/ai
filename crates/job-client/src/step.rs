@@ -1282,7 +1282,7 @@ pub fn wait_ms(n: u32, retry_after_s: u32, draw: u32) -> (r: u64)
 }
 
 /// `now + wait`, saturating at the end of the clock.
-fn until_of(now: u64, wait: u64) -> (r: u64)
+pub fn until_of(now: u64, wait: u64) -> (r: u64)
     ensures
         r >= now,
         r as int <= now as int + wait as int,

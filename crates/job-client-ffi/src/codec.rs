@@ -4,12 +4,13 @@
 //!
 //! Layout. All integers little-endian. A mark is 33 bytes: its length, then 32 bytes. A state is the
 //! 91 bytes `[phase, flow, mode, remove_on_exit, stdin_open, pty_open, key_sent, kept, announced, reached, key u64, mark, offset u64, pending u64, misses u32,
-//! since_ms u64, until_ms u64, beat_s u32]`. Tags are the order the variants are declared in `job_client::step`, except the actions `Reconnecting` (10), `Started` (11), `Attached` (12), `ShellExit` (13) and `Kill` (14), and the event `Unreached` (9).
+//! since_ms u64, until_ms u64, beat_s u32]`. A stdin write's state is the 29 bytes `[phase, at u64, end u64, misses u32, until_ms u64]`. Tags are the order the variants are declared in `job_client::step`, except the actions `Reconnecting` (10), `Started` (11), `Attached` (12), `ShellExit` (13) and `Kill` (14), and the event `Unreached` (9).
 
 use job_client::step::{
     Action, Authority, Class, Event, Flow, Frame, Mark, Mode, Op, Phase, State,
     classify as k_classify, silence_ms, step as k_step,
 };
+use job_client::write::{WAction, WEvent, WPhase, WState, body_of, wstep as k_wstep};
 
 /// The input is cut short or has an unknown tag or an invalid mark.
 pub const BAD_INPUT: i32 = -1;
@@ -132,6 +133,45 @@ impl Rd<'_> {
             _ => Err(BAD_INPUT),
         }
     }
+    fn wstate(&mut self) -> R<WState> {
+        Ok(WState {
+            phase: match self.u8()? {
+                0 => WPhase::Idle,
+                1 => WPhase::Sending,
+                2 => WPhase::Waiting,
+                3 => WPhase::Done,
+                _ => return Err(BAD_INPUT),
+            },
+            at: self.u64()?,
+            end: self.u64()?,
+            misses: self.u32()?,
+            until_ms: self.u64()?,
+        })
+    }
+
+    /// A write's event. An answer's trailing bytes are the refusal's `error` text, which the kernel reads.
+    fn wevent(&mut self) -> R<WEvent> {
+        match self.u8()? {
+            0 => Ok(WEvent::Go),
+            1 => Ok(WEvent::Answered {
+                status: self.u16()?,
+                retry_after_s: self.u32()?,
+                authority: authority(self.u8()?)?,
+                closed: self.flag()?,
+                written: match self.u8()? {
+                    0 => None,
+                    1 => Some(self.u64()?),
+                    _ => return Err(BAD_INPUT),
+                },
+                body: body_of(self.rest()),
+            }),
+            2 => Ok(WEvent::Broke),
+            3 => Ok(WEvent::Tick),
+            4 => Ok(WEvent::Close),
+            _ => Err(BAD_INPUT),
+        }
+    }
+
     fn event(&mut self) -> R<Event> {
         match self.u8()? {
             0 => Ok(Event::Go),
@@ -182,6 +222,48 @@ fn put_state(v: &mut Vec<u8>, s: &State) {
     v.extend_from_slice(&s.since_ms.to_le_bytes());
     v.extend_from_slice(&s.until_ms.to_le_bytes());
     v.extend_from_slice(&s.beat_s.to_le_bytes());
+}
+
+fn put_wstate(v: &mut Vec<u8>, s: &WState) {
+    v.push(s.phase as u8);
+    v.extend_from_slice(&s.at.to_le_bytes());
+    v.extend_from_slice(&s.end.to_le_bytes());
+    v.extend_from_slice(&s.misses.to_le_bytes());
+    v.extend_from_slice(&s.until_ms.to_le_bytes());
+}
+
+fn put_waction(v: &mut Vec<u8>, a: &WAction) {
+    match a {
+        WAction::Send { at } => {
+            v.push(0);
+            v.extend_from_slice(&at.to_le_bytes());
+        }
+        WAction::Sleep { until_ms } => {
+            v.push(1);
+            v.extend_from_slice(&until_ms.to_le_bytes());
+        }
+        WAction::Done { written, closed } => {
+            v.push(2);
+            v.extend_from_slice(&written.to_le_bytes());
+            v.push(u8::from(*closed));
+        }
+        WAction::Fail {
+            fault,
+            status,
+            held,
+        } => {
+            v.push(3);
+            v.push(*fault as u8);
+            v.extend_from_slice(&status.to_le_bytes());
+            match held {
+                None => v.extend_from_slice(&[0; 9]),
+                Some(h) => {
+                    v.push(1);
+                    v.extend_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+    }
 }
 
 fn put_action(v: &mut Vec<u8>, a: &Action) {
@@ -319,6 +401,28 @@ pub fn step(input: &[u8], out: &mut [u8]) -> R<usize> {
     put_state(&mut v, &t);
     v.push(u8::try_from(actions.len()).map_err(|_| SHORT_OUT)?);
     actions.iter().for_each(|a| put_action(&mut v, a));
+    finish(out, &v)
+}
+
+/// `write_state`: `[at u64, end u64]` -> a write's state, not yet sent.
+pub fn write_state(input: &[u8], out: &mut [u8]) -> R<usize> {
+    let mut r = Rd(input);
+    let s = WState::new(r.u64()?, r.u64()?).ok_or(BAD_INPUT)?;
+    let mut v = Vec::new();
+    put_wstate(&mut v, &s);
+    finish(out, &v)
+}
+
+/// `write_step`: `[wstate, now u64, draw u32, wevent]` -> `[wstate, n u8, waction * n]`. A state whose `at`
+/// is past its `end` is not one the kernel made.
+pub fn write_step(input: &[u8], out: &mut [u8]) -> R<usize> {
+    let mut r = Rd(input);
+    let (s, now, draw, ev) = (r.wstate()?, r.u64()?, r.u32()?, r.wevent()?);
+    let (t, actions) = k_wstep(s, ev, now, draw);
+    let mut v = Vec::new();
+    put_wstate(&mut v, &t);
+    v.push(u8::try_from(actions.len()).map_err(|_| SHORT_OUT)?);
+    actions.iter().for_each(|a| put_waction(&mut v, a));
     finish(out, &v)
 }
 

@@ -136,8 +136,8 @@ identify. `crates/job-client-ffi/build.sh` rebuilds the WASM; CI fails when the 
 Job failures are typed, each a subclass of the kind it was before (so `catch (e) { if (e instanceof NotFoundError) ... }` keeps
 working): `JobGoneError` (a `NotFoundError`: `attach` of a job that is not there, or a `read` whose job was removed), `JobExistsError` (a
 `ConflictError`: `start` of an id that exists), `DiskFullError` (an `IoError`: `start` on a full disk, 507), and for `writeStdin`:
-`StdinClosedError` (`reason: "never_opened" | "closed"`; retrying cannot succeed), `StdinGapError` (bytes before it never came) and
-`StdinBusyError` (16 writes already wait: the same write, later, is safe). Calling `sb.transport.jobs.read` directly keeps the wire's
+`StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`; retrying cannot succeed) and `StdinGapError` (bytes before it never came).
+A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands. Calling `sb.transport.jobs.read` directly keeps the wire's
 `state: "gone"` instead of throwing.
 
 The TypeScript surface takes a `JobSpec` options object (idiomatic optional `cwd` / `label`). The Python client uses
@@ -163,7 +163,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 - `Jobs.read` of a removed or unknown job throws `JobGoneError` (a `NotFoundError`) instead of returning `state: "gone"`. `sb.transport.jobs.read` still returns the wire's `gone`.
 - `Transport.jobs` (`JobOps`) gains `startHeld`, `keep` and `seen`; `kill` takes `{ remove, graceMs }` and `wipe` takes `{ graceMs }`. A custom transport must implement them.
 - Every `jobs.start` and `jobs.startHeld` carries an idempotency key: `idempotencyKey` when you pass one (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call. A start sent again with the same key and command answers the job the first send started and runs nothing, even across an execd restart; the key of another command is a `JobExistsError` (409). Pass your own so a re-run of a whole program returns its job.
-- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 and 429 are `StdinClosedError`, `StdinGapError` and `StdinBusyError` (all still `ConflictError`s).
+- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both still `ConflictError`s); its 429 is waited out, not raised.
 
 ## Bring your own transport
 

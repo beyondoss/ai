@@ -78,6 +78,63 @@ export type KAction =
   | { t: "finish" }
   | { t: "detached" };
 
+/** The typed failure of a stdin write, in the order `job_client::write::WFault` declares them. */
+export type WFault =
+  | "job_gone"
+  | "no_stdin"
+  | "closed"
+  | "hung_up"
+  | "gap"
+  | "too_large"
+  | "invalid"
+  | "auth"
+  | "protocol"
+  | "sandbox_gone"
+  | "session_ended"
+  | "cancelled";
+const WFAULTS: readonly WFault[] = [
+  "job_gone",
+  "no_stdin",
+  "closed",
+  "hung_up",
+  "gap",
+  "too_large",
+  "invalid",
+  "auth",
+  "protocol",
+  "sandbox_gone",
+  "session_ended",
+  "cancelled",
+];
+
+/**
+ * What a stdin write's shell observed. `error` is the `error` text of a refusal's JSON body ("" when it has
+ * none): the kernel reads it. `written` is the `written` of the body, when it has one.
+ */
+export type WEvent =
+  | { t: "go" }
+  | {
+    t: "answered";
+    status: number;
+    retryAfterS: number;
+    closed: boolean;
+    written?: number;
+    error: string;
+  }
+  | { t: "broke" }
+  | { t: "tick" }
+  | { t: "close" };
+
+/** What a stdin write's shell does. */
+export type WAction =
+  | { t: "send"; at: number }
+  | { t: "sleep"; untilMs: number }
+  | { t: "done"; written: number; closed: boolean }
+  | { t: "fail"; fault: WFault; status: number; held?: number };
+
+/** A stdin write's state: opaque bytes the kernel made and the shell only hands back. */
+export type WState = Uint8Array & { readonly __wstate: unique symbol };
+
 /** The handle's state: opaque bytes the kernel made and the shell only hands back. */
 export type KState = Uint8Array & { readonly __kstate: unique symbol };
 
@@ -109,6 +166,8 @@ interface Exports {
   jc_state_for_attach: Call;
   jc_state_for_cursor: Call;
   jc_step: Call;
+  jc_write_state: Call;
+  jc_write_step: Call;
   jc_classify: Call;
   jc_silence_ms: Call;
   jc_cursor_of: Call;
@@ -116,10 +175,11 @@ interface Exports {
 type Call = (inp: number, n: number, out: number, cap: number) => number;
 
 /** The ABI `codec.rs` lays out. A change to a layout there bumps `ABI_VERSION`, and this must follow. */
-const ABI_VERSION = 5;
+const ABI_VERSION = 6;
 /** Room for any one call's input or answer: a state (91 B) and an event (45 B at most), or a cursor. */
 const BUF = 1024;
 const STATE = 91;
+const WSTATE = 29;
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -442,6 +502,86 @@ export class Kernel {
     const next = this.state(r.take(STATE));
     const actions: KAction[] = [];
     for (let n = r.u8(); n > 0; n--) actions.push(readAction(r));
+    return { state: next, actions };
+  }
+
+  /** A stdin write of the stream positions `at` to `end`, not yet sent. */
+  writeState(at: number, end: number): WState {
+    return this.call(
+      this.x.jc_write_state,
+      Uint8Array.from(new Wr().u64(at).u64(end).b),
+    ) as WState;
+  }
+
+  /** One step of a stdin write: its next state and what the shell does. */
+  writeStep(
+    state: WState,
+    ev: WEvent,
+    nowMs: number,
+    draw: number,
+  ): { state: WState; actions: WAction[] } {
+    const w = new Wr().bytes(state).u64(nowMs).u32(draw);
+    switch (ev.t) {
+      case "go":
+        w.u8(0);
+        break;
+      case "answered": {
+        // The kernel reads the text to decide; the shell only keeps it within the buffer (the longest
+        // text the endpoint writes is far shorter, so a longer one is none of them either way).
+        const text = new TextEncoder().encode(ev.error).subarray(0, 64);
+        w.u8(1).u16(ev.status).u32(ev.retryAfterS).u8(0).u8(ev.closed ? 1 : 0);
+        if (ev.written === undefined) w.u8(0);
+        else w.u8(1).u64(ev.written);
+        w.bytes(text);
+        break;
+      }
+      case "broke":
+        w.u8(2);
+        break;
+      case "tick":
+        w.u8(3);
+        break;
+      case "close":
+        w.u8(4);
+        break;
+    }
+    const r = new Rd(this.call(this.x.jc_write_step, Uint8Array.from(w.b)));
+    const next = r.take(WSTATE) as WState;
+    const actions: WAction[] = [];
+    for (let n = r.u8(); n > 0; n--) {
+      switch (r.u8()) {
+        case 0:
+          actions.push({ t: "send", at: r.u64("position") });
+          break;
+        case 1:
+          actions.push({ t: "sleep", untilMs: r.u64("time") });
+          break;
+        case 2:
+          actions.push({
+            t: "done",
+            written: r.u64("position"),
+            closed: r.u8() === 1,
+          });
+          break;
+        case 3: {
+          const fault = WFAULTS[r.u8()];
+          if (fault === undefined) {
+            throw new ProtocolError("kernel: unknown write fault");
+          }
+          const status = r.u16();
+          const has = r.u8() === 1;
+          const held = r.u64("position");
+          actions.push(
+            has
+              ? { t: "fail", fault, status, held }
+              : { t: "fail", fault, status },
+          );
+          break;
+        }
+        default:
+          throw new ProtocolError("kernel: unknown write action");
+      }
+    }
     return { state: next, actions };
   }
 

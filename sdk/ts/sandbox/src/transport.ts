@@ -222,9 +222,6 @@ export interface JobSpec {
   idempotencyKey?: string;
 }
 
-/** The most bytes one `writeStdin` carries. */
-export const WRITE_MAX = 128 * 1024;
-
 /** The signals a job can be sent: names only. */
 export const JOB_SIGNALS = [
   "SIGHUP",

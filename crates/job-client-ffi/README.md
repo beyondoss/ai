@@ -9,7 +9,7 @@ It holds **no logic**. Each export decodes its bytes, makes one call into the pr
 constant of the kernel, if an export is anything but one `io(.., codec::<fn>)` call, or if the crate reaches into the kernel
 by any path but its three proven functions and its types. It is outside the Verus run (`.github/scripts/verify-kernels.sh`).
 
-## ABI (version 5)
+## ABI (version 6)
 
 All exports take `(in_ptr, in_len, out_ptr, out_cap)` and return the answer's length, or a negative code: `-1` bad input
 (cut short, unknown tag, not a mark), `-2` the output buffer is too small, `-3` the cursor's fields are not a cursor. A
@@ -24,11 +24,13 @@ little endian; a mark is 33 bytes (its length, then 32); a state is 90 opaque by
 | `jc_state_for_attach` | `mark, offset u64, mode, remove_on_exit, beat_s`   | a state                              |
 | `jc_state_for_cursor` | `mode, remove_on_exit, beat_s u32, cursor bytes`   | a state                              |
 | `jc_step`             | `state, event, now_ms u64, draw u32`               | `state, n u8, action * n`            |
+| `jc_write_state`      | `at u64, end u64`                                  | a stdin write's state (29 bytes)     |
+| `jc_write_step`       | `wstate, now_ms u64, draw u32, wevent`             | `wstate, n u8, waction * n`          |
 | `jc_classify`         | `op u8 (start, attach, remove, other), status u16` | `0` go on, `1` retry, `2 fault` stop |
 | `jc_silence_ms`       | `beat_s u32`                                       | `u64` ms                             |
 | `jc_cursor_of`        | `state, scope_len u8, scope, id`                   | the cursor string                    |
 
-Events, frames and actions are tagged in the order `job_client::step` declares them (but for the event `Unreached`, 8, and the actions listed in `codec.rs`); `src/codec.rs` is the layout.
+A write's event is tagged `Go` 0, `Answered` 1 (`status u16, retry_after_s u32, authority u8, closed u8, written u8 (+ u64 when 1), the refusal's error text to the end`), `Broke` 2, `Tick` 3, `Close` 4; its actions `Send` 0, `Sleep` 1, `Done` 2, `Fail` 3. Events, frames and actions are tagged in the order `job_client::step` declares them (but for the event `Unreached`, 8, and the actions listed in `codec.rs`); `src/codec.rs` is the layout.
 
 ## Build
 

@@ -14,7 +14,6 @@ use super::HttpExecRunner;
 use super::jobs::{
     EventSink, JOB_SIGNALS, JobEnd, JobError, JobId, JobInfo, JobNotify, JobOp, JobScope, JobSpec,
     JobStatus, PtyInfo, PtySize, ReadChunk, Removal, SandboxJobs, Started, StdinWritten, Stream,
-    WRITE_MAX,
 };
 use job_client::step::{Mark, Mode, State};
 
@@ -239,6 +238,66 @@ impl<'a> NativeJobs<'a> {
         Self::op("start", scope, extra)
     }
 
+    /// One send of a stdin write, from stream position `at`: the kernel's event for what came back, and the
+    /// body a refusal carried. A request that can never be made is the error.
+    async fn write_once(
+        &self,
+        scope: &JobScope,
+        id: &JobId,
+        at: u64,
+        data: &[u8],
+        eof: bool,
+    ) -> std::io::Result<(job_client::write::WEvent, String)> {
+        use job_client::write::{WEvent, body_of};
+        let job = Self::op(
+            "write",
+            scope,
+            json!({
+                "id": id.as_str(), "at": at, "eof": eof,
+                "data": base64::engine::general_purpose::STANDARD.encode(data),
+            }),
+        );
+        let sent = self
+            .runner
+            .send_job(INERT, &[], None, OP_TIMEOUT, None, false, Some(&job))
+            .await;
+        let (status, retry_after_s, body) = match sent {
+            Ok(resp) => {
+                let (body, _) = self.runner.read_capped(resp).await?;
+                (200, 0, String::from_utf8_lossy(&body).into_owned())
+            }
+            Err(e) => match super::endpoint_status(&e) {
+                Some(st) => (st.status, st.retry_after_s, st.body.clone()),
+                None if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+                ) =>
+                {
+                    return Err(e);
+                }
+                // Nothing answered: the endpoint applied the bytes or it did not, and the position says which.
+                None => return Ok((WEvent::Broke, String::new())),
+            },
+        };
+        let said: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        Ok((
+            WEvent::Answered {
+                status,
+                retry_after_s,
+                authority: handle::authority_of(status, &body, self.runner.sandbox_id()),
+                body: body_of(
+                    said.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .as_bytes(),
+                ),
+                written: said.get("written").and_then(Value::as_u64),
+                closed: said.get("closed").and_then(Value::as_bool) == Some(true),
+            },
+            body,
+        ))
+    }
+
     /// One non-streamed operation; its JSON answer.
     #[doc(hidden)]
     pub async fn call(&self, job: Value) -> std::io::Result<Value> {
@@ -258,6 +317,30 @@ impl<'a> NativeJobs<'a> {
                 String::from_utf8_lossy(&body[..body.len().min(200)])
             ))
         })
+    }
+}
+
+/// The error a stdin write ended with: the job condition the kernel named, else the caller's own kind.
+fn write_error(fault: job_client::write::WFault, status: u16, body: &str) -> std::io::Error {
+    use job_client::write::WFault;
+    if let Some(j) = JobError::of_write(fault, body) {
+        return j.into_io();
+    }
+    let body = match (fault, body) {
+        (WFault::TooLarge, "") => "the write is more than one write carries (128 KiB)",
+        _ => body,
+    };
+    let text = format!("job stdin: {body}");
+    match fault {
+        WFault::TooLarge | WFault::Invalid => {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, text)
+        }
+        WFault::Auth => std::io::Error::new(std::io::ErrorKind::PermissionDenied, text),
+        WFault::SandboxGone | WFault::SessionEnded => {
+            std::io::Error::new(std::io::ErrorKind::NotFound, text)
+        }
+        WFault::Cancelled => std::io::Error::new(std::io::ErrorKind::Interrupted, text),
+        _ => std::io::Error::other(format!("{text} (status {status})")),
     }
 }
 
@@ -303,6 +386,7 @@ impl NativeJobs<'_> {
             spec: Some(spec),
             beat,
             output: true,
+            kept: false,
         };
         let state = State::for_start(
             1,
@@ -362,6 +446,7 @@ impl NativeJobs<'_> {
             spec: None,
             beat,
             output,
+            kept: false,
         };
         // A status-only attach carries no output: the kernel counts it and delivers only the exit.
         let mode = if output { Mode::Follow } else { Mode::Watch };
@@ -442,64 +527,40 @@ impl SandboxJobs for NativeJobs<'_> {
         id: &JobId,
         spec: &JobSpec,
     ) -> std::io::Result<Started> {
-        let key = start_key(spec)?;
-        let job = Self::start_op(scope, id, false, spec, &key);
-        let resp = self
-            .runner
-            .send_env(
-                &spec.program,
-                &spec.args,
-                spec.cwd.as_deref(),
-                OP_TIMEOUT,
-                None,
-                false,
-                Some(&job),
-                &spec.env,
-            )
-            .await
-            .map_err(|e| refine(e, JobOp::Start))?;
-        let (body, _) = self.runner.read_capped(resp).await?;
-        let answer = serde_json::from_slice::<Value>(&body).ok();
-        if spec.stdin_open && answer.as_ref().and_then(|v| v.get("stdin")?.as_bool()) != Some(true)
-        {
-            // Started without its stdin: stop it, so nothing is left running that reads EOF.
-            let _ = self.kill(scope, std::slice::from_ref(id), true).await;
-            return Err(predates("job stdin"));
-        }
-        if spec.pty.is_some()
-            && answer
-                .as_ref()
-                .and_then(|v| parse_pty(v.get("pty")?))
-                .is_none()
-        {
-            // Started without its terminal: stop it, so no program runs that expects one.
-            let _ = self.kill(scope, std::slice::from_ref(id), true).await;
-            return Err(predates("job terminals"));
-        }
-        let echoed = answer.as_ref().and_then(|v| v.get("key")?.as_str()) == Some(key.as_str());
-        let mark = answer
-            .as_ref()
-            .and_then(|v| v.get("mark")?.as_str())
-            .map(str::to_string);
-        let started = answer
-            .and_then(|v| v.get("started")?.as_u64())
-            .ok_or_else(|| {
-                std::io::Error::other(format!(
-                    "unreadable job answer: the endpoint did not report the job's start: {}",
-                    String::from_utf8_lossy(&body[..body.len().min(200)])
-                ))
-            })?;
-        let pgid = u32::try_from(started).map_err(|_| {
-            std::io::Error::other(format!(
-                "unreadable job answer: the endpoint reported an out-of-range job start: {started}"
-            ))
-        })?;
-        if !echoed {
-            // The endpoint ignored the key: stop what it started, as for a stdin it ignored.
-            let _ = self.kill(scope, std::slice::from_ref(id), true).await;
-            return Err(predates("start keys"));
-        }
-        let mark = mark.ok_or_else(|| predates("job marks"))?;
+        // The same handle a held start runs, over one request: the kernel takes the echo (the mark, the stdin
+        // and the terminal asked for, the key) or refuses it and has the job stopped, and sends the start
+        // again, with its first key, when no answer came.
+        let h = handle::Handle {
+            runner: self.runner,
+            scope,
+            id,
+            spec: Some(spec),
+            beat: None,
+            output: true,
+            kept: true,
+        };
+        let state = State::for_start(
+            1,
+            Mode::Follow,
+            false,
+            0,
+            spec.stdin_open,
+            spec.pty.is_some(),
+            true,
+            true,
+        );
+        let started = std::sync::Mutex::new(None::<(u32, String)>);
+        let sink = |ev: super::jobs::JobEvent<'_>| {
+            if let (super::jobs::JobEvent::Started(pgid, mark), Ok(mut g)) = (ev, started.lock()) {
+                *g = Some((pgid, mark.to_string()));
+            }
+        };
+        handle::drive_to(&h, state, &sink).await?;
+        let (pgid, mark) = started
+            .into_inner()
+            .ok()
+            .flatten()
+            .ok_or_else(|| std::io::Error::other("job start: the kernel reported no start"))?;
         Ok(Started { pgid, mark })
     }
 
@@ -616,35 +677,45 @@ impl SandboxJobs for NativeJobs<'_> {
         data: &[u8],
         eof: bool,
     ) -> std::io::Result<StdinWritten> {
-        use std::io::ErrorKind::InvalidInput;
-        if data.len() > WRITE_MAX {
-            return Err(std::io::Error::new(
-                InvalidInput,
-                format!("a write is at most {WRITE_MAX} bytes, got {}", data.len()),
-            ));
-        }
-        let job = Self::op(
-            "write",
-            scope,
-            json!({
-                "id": id.as_str(), "at": at, "eof": eof,
-                "data": base64::engine::general_purpose::STANDARD.encode(data),
-            }),
-        );
-        match self.call(job).await {
-            Ok(v) => parse_written(&v),
-            Err(e) => {
-                // 413 is the endpoint's own answer for a write over the cap, 400 a terminal's
-                // refusal of `eof`.
-                if let Some(st) =
-                    super::endpoint_status(&e).filter(|st| matches!(st.status, 400 | 413))
-                {
-                    return Err(std::io::Error::new(
-                        InvalidInput,
-                        format!("job stdin: {}", st.body),
-                    ));
+        use job_client::write::{WAction, WEvent, WState, wstep};
+        let bad =
+            |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, what.to_string());
+        let len = u64::try_from(data.len()).map_err(|_| bad("a write that long"))?;
+        let end = at
+            .checked_add(len)
+            .ok_or_else(|| bad("the write runs past the end of the stream's positions"))?;
+        let mut state = WState::new(at, end).ok_or_else(|| bad("a write ends before it starts"))?;
+        let clock = std::time::Instant::now();
+        let now = || u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut ev = WEvent::Go;
+        let mut refusal = String::new();
+        loop {
+            let (next, actions) = wstep(state, ev, now(), handle::draw());
+            state = next;
+            for action in actions {
+                match action {
+                    WAction::Send { at: from } => {
+                        // The bytes from `from`: the kernel never names a position outside the write.
+                        let rest = usize::try_from(from - at)
+                            .ok()
+                            .and_then(|skip| data.get(skip..))
+                            .unwrap_or_default();
+                        let (sent, said) = self.write_once(scope, id, from, rest, eof).await?;
+                        ev = sent;
+                        refusal = said;
+                    }
+                    WAction::Sleep { until_ms } => {
+                        let wait = until_ms.saturating_sub(now()).saturating_add(1);
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        ev = WEvent::Tick;
+                    }
+                    WAction::Done { written, closed } => {
+                        return Ok(StdinWritten { written, closed });
+                    }
+                    WAction::Fail { fault, status, .. } => {
+                        return Err(write_error(fault, status, &refusal));
+                    }
                 }
-                Err(refine(e, JobOp::Write))
             }
         }
     }
@@ -1126,7 +1197,6 @@ mod tests {
 
     #[test]
     fn a_refusal_is_the_job_condition_of_its_status_and_operation() {
-        use super::super::jobs::StdinClosedReason::{Closed, NeverOpened};
         let c = JobError::classify;
         let code = |op, st, body| c(op, st, body).map(|j| j.code());
         assert_eq!(
@@ -1135,47 +1205,49 @@ mod tests {
         );
         assert_eq!(code(JobOp::Start, 507, "disk full"), Some("disk_full"));
         assert_eq!(code(JobOp::Other, 404, "no such job"), Some("job_gone"));
-        assert_eq!(code(JobOp::Write, 404, "no such job"), Some("job_gone"));
-        assert_eq!(
-            code(JobOp::Write, 409, r#"{"error":"the job has no stdin"}"#),
-            Some("stdin_never_opened")
-        );
-        assert_eq!(
-            code(JobOp::Write, 409, r#"{"error":"gap","written":2}"#),
-            Some("stdin_gap")
-        );
-        assert_eq!(
-            code(
-                JobOp::Write,
-                409,
-                r#"{"error":"stdin is closed","written":7}"#
-            ),
-            Some("stdin_closed")
-        );
-        assert_eq!(code(JobOp::Write, 429, "busy"), Some("stdin_busy"));
         // The same status means nothing for another operation, and 5xx is no condition.
         assert_eq!(code(JobOp::Other, 409, "x"), None);
         assert_eq!(code(JobOp::Start, 404, "x"), None);
         assert_eq!(code(JobOp::Start, 503, "x"), None);
-        // Each keeps the ErrorKind this client has always reported.
+    }
+
+    #[test]
+    fn a_stdin_write_ends_with_the_job_condition_the_kernel_named() {
+        use super::super::jobs::StdinClosedReason::{Closed, HungUp, NeverOpened};
+        use job_client::write::WFault;
         use std::io::ErrorKind::{BrokenPipe, InvalidInput, NotFound, TimedOut};
-        let kind = |st, body| c(JobOp::Write, st, body).unwrap().io_kind();
-        assert_eq!(kind(404, ""), NotFound);
-        assert_eq!(kind(409, "has no stdin"), InvalidInput);
-        assert_eq!(kind(409, r#""gap""#), TimedOut);
-        assert_eq!(kind(409, "closed"), BrokenPipe);
-        assert_eq!(kind(429, ""), BrokenPipe);
+        let of = |f, body| JobError::of_write(f, body);
         assert!(matches!(
-            c(JobOp::Write, 409, "has no stdin"),
+            of(WFault::JobGone, "x"),
+            Some(JobError::Gone { .. })
+        ));
+        assert!(matches!(
+            of(WFault::NoStdin, "x"),
             Some(JobError::StdinClosed {
                 reason: NeverOpened,
                 ..
             })
         ));
         assert!(matches!(
-            c(JobOp::Write, 409, "closed"),
+            of(WFault::Closed, "x"),
             Some(JobError::StdinClosed { reason: Closed, .. })
         ));
+        assert!(matches!(
+            of(WFault::HungUp, "x"),
+            Some(JobError::StdinClosed { reason: HungUp, .. })
+        ));
+        assert!(matches!(
+            of(WFault::Gap, "x"),
+            Some(JobError::StdinGap { .. })
+        ));
+        assert!(of(WFault::TooLarge, "x").is_none() && of(WFault::Protocol, "x").is_none());
+        // Each keeps the ErrorKind this client has always reported.
+        let kind = |f| of(f, "").unwrap().io_kind();
+        assert_eq!(kind(WFault::JobGone), NotFound);
+        assert_eq!(kind(WFault::NoStdin), InvalidInput);
+        assert_eq!(kind(WFault::Gap), TimedOut);
+        assert_eq!(kind(WFault::Closed), BrokenPipe);
+        assert_eq!(write_error(WFault::TooLarge, 413, "x").kind(), InvalidInput);
     }
 
     #[test]
@@ -1264,26 +1336,5 @@ mod tests {
         // 400 is the caller's size, which the client checks first; it is no job condition.
         assert_eq!(code(400), None);
         assert_eq!(c(JobOp::Resize, 409, "x").unwrap().kind(), "conflict");
-        // A hung-up terminal on a write is the closed stdin, with its `written`.
-        assert_eq!(
-            c(
-                JobOp::Write,
-                409,
-                r#"{"error":"the terminal hung up","written":4}"#
-            )
-            .map(|j| j.code()),
-            Some("stdin_closed")
-        );
-        assert!(matches!(
-            c(
-                JobOp::Write,
-                409,
-                r#"{"error":"the terminal hung up","written":4}"#
-            ),
-            Some(JobError::StdinClosed {
-                reason: super::super::jobs::StdinClosedReason::HungUp,
-                ..
-            })
-        ));
     }
 }

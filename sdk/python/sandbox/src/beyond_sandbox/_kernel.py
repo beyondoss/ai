@@ -25,7 +25,7 @@ from typing import Union
 from .errors import ProtocolError
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
-ABI_VERSION = 5
+ABI_VERSION = 6
 #: Room for any one call's input or answer: a state (91 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
 _STATE = 91
@@ -42,6 +42,23 @@ FAULTS = (
     "auth",
     "transport",
 )
+
+#: The kernel's ``WFault`` for a stdin write, in its declared order.
+WRITE_FAULTS = (
+    "job_gone",
+    "no_stdin",
+    "closed",
+    "hung_up",
+    "gap",
+    "too_large",
+    "invalid",
+    "auth",
+    "protocol",
+    "sandbox_gone",
+    "session_ended",
+    "cancelled",
+)
+_WSTATE = 29
 
 _LIB_NAMES = {
     "linux": "libjob_client_ffi.so",
@@ -112,6 +129,53 @@ class Event:
     DEADLINE = b"\7"
     #: The request never reached a server: refused, unreachable, or the name did not resolve.
     UNREACHED = b"\x09"
+
+
+class WriteEvent:
+    """What a stdin write's shell observed, as the kernel's bytes."""
+
+    GO = b"\0"
+    BROKE = b"\2"
+    TICK = b"\3"
+    CLOSE = b"\4"
+
+    @staticmethod
+    def answered(
+        status: int, retry_after_s: int, closed: bool, written: int | None, error: str
+    ) -> bytes:
+        """An answer. ``error`` is the ``error`` text of a refusal's JSON body (empty when it has none): the
+        kernel reads it. Kept within the buffer: the longest text the endpoint writes is far shorter."""
+        head = struct.pack("<BHIBB", 1, status, retry_after_s, 0, closed)
+        found = b"\0" if written is None else b"\1" + struct.pack("<Q", written)
+        return head + found + error.encode("utf-8")[:64]
+
+
+@dataclass(frozen=True, slots=True)
+class WriteSend:
+    """Send the write's data from stream position ``at`` to its end."""
+
+    at: int
+
+
+@dataclass(frozen=True, slots=True)
+class WriteSleep:
+    until_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class WriteDone:
+    written: int
+    closed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WriteFail:
+    fault: str
+    status: int
+    held: int | None
+
+
+WriteAction = Union[WriteSend, WriteSleep, WriteDone, WriteFail]
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +393,8 @@ class Kernel:
             "jc_state_for_attach",
             "jc_state_for_cursor",
             "jc_step",
+            "jc_write_state",
+            "jc_write_step",
             "jc_classify",
             "jc_silence_ms",
             "jc_cursor_of",
@@ -383,6 +449,35 @@ class Kernel:
         next_state = r.a[:_STATE]
         r.o = _STATE
         return next_state, [_action(r) for _ in range(r.u8())]
+
+    def write_state(self, at: int, end: int) -> bytes:
+        """A stdin write of the stream positions ``at`` to ``end``, not yet sent."""
+        return self._call("jc_write_state", struct.pack("<QQ", at, end))
+
+    def write_step(
+        self, state: bytes, event: bytes, now_ms: int, draw: int
+    ) -> tuple[bytes, list[WriteAction]]:
+        r = _Rd(self._call("jc_write_step", state + struct.pack("<QI", now_ms, draw) + event))
+        next_state = r.a[:_WSTATE]
+        r.o = _WSTATE
+        actions: list[WriteAction] = []
+        for _ in range(r.u8()):
+            tag = r.u8()
+            if tag == 0:
+                actions.append(WriteSend(r.take("<Q")))
+            elif tag == 1:
+                actions.append(WriteSleep(r.take("<Q")))
+            elif tag == 2:
+                actions.append(WriteDone(r.take("<Q"), bool(r.u8())))
+            elif tag == 3:
+                fault = WRITE_FAULTS[r.u8()]
+                status = r.take("<H")
+                has = r.u8()
+                held = r.take("<Q")
+                actions.append(WriteFail(fault, status, held if has else None))
+            else:
+                raise ProtocolError(f"kernel: unknown write action {tag}")
+        return next_state, actions
 
     def classify(self, op: str, status: int) -> Class:
         r = _Rd(

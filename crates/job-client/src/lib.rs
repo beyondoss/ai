@@ -43,6 +43,7 @@
 use vstd::prelude::*;
 
 pub mod step;
+pub mod write;
 
 verus! {
 

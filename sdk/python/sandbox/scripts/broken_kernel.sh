@@ -22,13 +22,19 @@ sed -i 's/else if status == 429 ||/else if status == 428 ||/' "$step"
 CARGO_TARGET_DIR="$scratch/target" "$scratch/repo/crates/job-client-ffi/build-native.sh" "$scratch/lib" >/dev/null
 lib=$(ls "$scratch"/lib/*job_client_ffi.*)
 
-test=tests/test_held.py::test_a_busy_answer_is_waited_out_and_tried_again
+# The handle's retry of a busy answer, and the stdin write's: each is a test the broken kernel must turn red.
+tests=(
+  tests/test_held.py::test_a_busy_answer_is_waited_out_and_tried_again
+  tests/test_job_errors.py::test_a_busy_answer_or_a_short_write_is_waited_out_and_the_same_position_sent_again
+)
 cd "$root/sdk/python/sandbox"
-echo "== the package's own library"
-python -m pytest -q "$test"
-echo "== the library with 429 changed to 428: this must fail"
-if KERNEL_LIB_UNDER_TEST=$lib python -m pytest -q "$test"; then
-  echo "the test stayed green against a broken kernel: the shell decides something" >&2
-  exit 1
-fi
+for test in "${tests[@]}"; do
+  echo "== the package's own library: $test"
+  python -m pytest -q "$test"
+  echo "== the library with 429 changed to 428: this must fail: $test"
+  if KERNEL_LIB_UNDER_TEST=$lib python -m pytest -q "$test"; then
+    echo "the test stayed green against a broken kernel: the shell decides something" >&2
+    exit 1
+  fi
+done
 echo "red against the broken kernel, as it must be"

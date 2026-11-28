@@ -13,18 +13,21 @@ import uuid
 from typing import Any, Callable, Sequence
 
 from . import _kernel, _wire
-from ._drive import Call, Emit, Op
+from ._drive import Call, Emit, Op, Sleep
 from ._held import Attach, Start, held
 from .errors import (
+    AuthError,
     ConflictError,
+    EndpointError,
     InvalidRequestError,
     IoError,
     JobGoneError,
     ProtocolError,
     SandboxError,
-    StdinBusyError,
     StdinClosedError,
     StdinGapError,
+    TimeoutError,
+    TransportError,
 )
 from .models import (
     JobInfo,
@@ -42,8 +45,6 @@ from .models import (
 READ_MAX = 128 * 1024
 #: The SIGTERM grace a kill gives a job before SIGKILL.
 KILL_GRACE_MS = _wire.KILL_GRACE_MS
-#: The most decoded bytes one ``write`` carries.
-WRITE_MAX = 128 * 1024
 #: The signals ``signal`` sends: names only.
 SIGNALS = ("SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGTERM", "SIGKILL")
 
@@ -109,28 +110,39 @@ def _gone_failure(e: SandboxError, job: str) -> SandboxError:
     return e
 
 
-def _stdin_failure(e: SandboxError, job: str) -> SandboxError:
-    """A refused stdin ``write``, told apart as the reference client tells them
-    (``crates/sandbox/src/exec_endpoint/jobs_native.rs``, ``write_stdin``): 404 no such job; 409
-    ``has no stdin`` (never opened); 409 ``gap`` (a write ahead of the stream); any other 409
-    (closed); 429 too many waiting writes; 413 too large."""
-    d = e.detail
-    detail = f"job stdin: {d}"
-    if _is_gone(e):
-        return JobGoneError(detail, id=job, status=e.status)
-    if e.status == 409 and "has no stdin" in d:
-        return StdinClosedError(detail, reason="never_opened", status=409)
-    if e.status == 409 and '"gap"' in d:
-        return StdinGapError(detail, written=_written_in(d), status=409)
-    if e.status == 409 and "the terminal hung up" in d:
-        return StdinClosedError(detail, reason="hung_up", written=_written_in(d), status=409)
-    if e.status == 409:
-        return StdinClosedError(detail, reason="closed", written=_written_in(d), status=409)
-    if e.status == 429:
-        return StdinBusyError(detail, status=429)
-    if e.status in (400, 413):  # 400: a terminal has no end of input (``eof``)
-        return InvalidRequestError(detail, status=e.status)
-    return e
+_ERROR_TEXT = re.compile(r'"error"\s*:\s*"([^"\\]*)"')
+
+
+def _error_text(detail: str) -> str:
+    """The ``error`` text of a refusal's JSON body, which the kernel reads ("" when the body has none)."""
+    m = _ERROR_TEXT.search(detail)
+    return m.group(1) if m else ""
+
+
+def _write_failure(
+    fault: str, status: int, held: int | None, detail: str, job: str
+) -> SandboxError:
+    """The error class of each of the kernel's write faults. One to one."""
+    said = detail or f"status {status}"
+    stdin = f"job stdin: {said}"
+    st = status or None
+    if fault == "job_gone":
+        return JobGoneError(f"job {job}: {said}", id=job, status=st)
+    if fault == "no_stdin":
+        return StdinClosedError(stdin, reason="never_opened", status=st)
+    if fault == "closed":
+        return StdinClosedError(stdin, reason="closed", written=held, status=st)
+    if fault == "hung_up":
+        return StdinClosedError(stdin, reason="hung_up", written=held, status=st)
+    if fault == "gap":
+        return StdinGapError(stdin, written=held, status=st)
+    if fault in ("too_large", "invalid"):
+        return InvalidRequestError(said, status=st)
+    if fault == "auth":
+        return AuthError(said, status=st)
+    if fault == "cancelled":
+        return TransportError(f"job {job}: the write was stopped")
+    return EndpointError(said, status=status) if status else ProtocolError(said)
 
 
 def _resize_failure(e: SandboxError, job: str) -> SandboxError:
@@ -357,28 +369,71 @@ def wipe(scope: str, grace_ms: int = KILL_GRACE_MS) -> Op[list[Survivor]]:
     return _wire.parse_survivors(v)
 
 
-def write_stdin(scope: str, job: str, at: int, data: bytes, eof: bool = False) -> Op[StdinWritten]:
-    """Write ``data`` at position ``at`` of the job's stdin (it must have been started with
-    ``stdin_open``). Positional: a repeat applies nothing twice, a write ahead of the stream waits for
-    the bytes before it. All ``ConflictError``, told apart by class: ``StdinClosedError`` (closed, or
-    never opened: retrying cannot succeed), ``StdinGapError`` (the bytes before it never came) and
-    ``StdinBusyError`` (16 writes already wait: the same write, later, is safe). No such job is
-    ``JobGoneError`` (a ``NotFoundError``); over :data:`WRITE_MAX` is ``InvalidRequestError``."""
-    check_scope(scope)
-    check_id(job)
-    if len(data) > WRITE_MAX:
-        raise InvalidRequestError(f"a write is at most {WRITE_MAX} bytes, got {len(data)}")
+def _write_once(
+    scope: str, job: str, at: int, data: bytes, eof: bool, heartbeat_seconds: int | None
+) -> Op[tuple[bytes, str]]:
+    """Send a stdin write from position ``at``: the kernel's event for what came back, and what a refusal said."""
     import base64
 
+    body = _wire.job_op(
+        "write", scope, id=job, at=at, eof=eof, data=base64.b64encode(data).decode("ascii")
+    )
     try:
-        v = yield Call(
-            _wire.job_op(
-                "write", scope, id=job, at=at, eof=eof, data=base64.b64encode(data).decode("ascii")
-            )
+        v = yield Call(body, heartbeat_seconds=heartbeat_seconds)
+    except (TransportError, TimeoutError):
+        return _kernel.WriteEvent.BROKE, ""
+    except (AuthError, EndpointError) as e:
+        if e.status is None:
+            raise
+        # A refusal: its status, its `Retry-After`, the `written` and `error` its body carried.
+        return (
+            _kernel.WriteEvent.answered(
+                e.status, e.retry_after_s, False, _written_in(e.detail), _error_text(e.detail)
+            ),
+            e.detail,
         )
-    except SandboxError as e:
-        raise _stdin_failure(e, job) from None
-    return _wire.parse_written(v)
+    written = v.get("written") if isinstance(v, dict) else None
+    ok = isinstance(written, int) and not isinstance(written, bool)
+    closed = isinstance(v, dict) and v.get("closed") is True
+    return _kernel.WriteEvent.answered(200, 0, closed, written if ok else None, ""), ""
+
+
+def write_stdin(
+    scope: str,
+    job: str,
+    at: int,
+    data: bytes,
+    eof: bool = False,
+    heartbeat_seconds: int | None = None,
+) -> Op[StdinWritten]:
+    """Write ``data`` at position ``at`` of the job's stdin (it must have been started with
+    ``stdin_open``). Positional: a repeat applies nothing twice, a write ahead of the stream waits for
+    the bytes before it. The write follows the client kernel (``crates/job-client``, ``write.rs``): a busy
+    endpoint (429, 502 to 504), a cut and a short write are waited out and sent again from the first byte
+    the endpoint does not hold, so none of them reaches the caller. What ends it is a
+    ``ConflictError``, told apart by class: ``StdinClosedError`` (closed, hung up, or never opened:
+    retrying cannot succeed) and ``StdinGapError`` (the bytes before it never came). No such job is
+    ``JobGoneError`` (a ``NotFoundError``); over 128 KiB is ``InvalidRequestError``."""
+    check_scope(scope)
+    check_id(job)
+    k = _kernel.load()
+    state = k.write_state(at, at + len(data))
+    event = _kernel.WriteEvent.GO
+    detail = ""
+    while True:
+        state, actions = k.write_step(state, event, _kernel.now_ms(), _kernel.draw())
+        for a in actions:
+            if isinstance(a, _kernel.WriteSend):
+                event, detail = yield from _write_once(
+                    scope, job, a.at, data[a.at - at :], eof, heartbeat_seconds
+                )
+            elif isinstance(a, _kernel.WriteSleep):
+                yield Sleep(a.until_ms)
+                event = _kernel.WriteEvent.TICK
+            elif isinstance(a, _kernel.WriteDone):
+                return StdinWritten(a.written, a.closed)
+            else:
+                raise _write_failure(a.fault, a.status, a.held, detail, job)
 
 
 def signal(scope: str, ids: Sequence[str], signal_name: str) -> Op[list[str]]:

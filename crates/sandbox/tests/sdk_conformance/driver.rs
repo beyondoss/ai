@@ -840,9 +840,6 @@ impl Driver {
             u64_arg(req, "at")?.ok_or_else(|| err("invalid_request", "`at` must be a count"))?;
         let data = bytes_arg(req, "data_b64")?;
         let eof = flag(req, "eof")?;
-        if data.len() > beyond_sandbox::exec_endpoint::jobs::WRITE_MAX {
-            return Err(err("invalid_request", "a write is at most 128 KiB"));
-        }
         match self.jobs()?.write_stdin(&scope, &id, at, &data, eof).await {
             Ok(w) => {
                 let mut v = json!({ "written": w.written });
