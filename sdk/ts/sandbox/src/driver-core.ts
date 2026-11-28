@@ -13,17 +13,34 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extract } from "./bulk.js";
-import { fromBase64, toBase64 } from "./bytes.js";
+import {
+  b64,
+  bytes,
+  flag,
+  invalid,
+  optCount,
+  optEnv,
+  optNumber,
+  optPty,
+  optStr,
+  Reject,
+  str,
+  strings,
+  wireInt,
+} from "./driver-args.js";
+import type { DriverError, Json } from "./driver-args.js";
 import {
   BulkReject,
   forceRemove,
   materialize,
   withSandboxDir,
 } from "./driver-bulk.js";
+import { HANDLE_OPS, Handles } from "./driver-handle.js";
 import {
   DiskFullError,
   JobExistsError,
   JobGoneError,
+  JobRunningError,
   KeyConflictError,
   SandboxError,
   StdinClosedError,
@@ -32,19 +49,10 @@ import {
 import type { ErrorKind } from "./errors.js";
 import type { CapabilityOverrides } from "./files.js";
 import { HttpTransport } from "./http.js";
+import { JobCalls } from "./job-calls.js";
 import { Sandbox } from "./sandbox.js";
 import type { SearchEngine } from "./search.js";
-import type { JobInfo, Survivor } from "./transport.js";
-
-type Json = Record<string, unknown>;
-type DriverError = {
-  kind: ErrorKind | "unsupported";
-  detail: string;
-  /** The job condition, when the error is a finer type of its kind (DRIVER.md, `job_errors`). */
-  code?: string;
-  /** A refused stdin write's stream length applied so far, when the endpoint said (DRIVER.md, `job_pty`). */
-  written?: number;
-};
+import type { JobInfoWire, Survivor } from "./transport.js";
 
 export const OPS = [
   "hello",
@@ -64,6 +72,7 @@ export const OPS = [
   "job_write",
   "job_signal",
   "job_resize",
+  ...HANDLE_OPS,
   "stat",
   "read",
   "write",
@@ -84,112 +93,7 @@ export interface DriverConfig {
   caps?: CapabilityOverrides | undefined;
 }
 
-/** Thrown inside an op to answer with an error. */
-class Reject extends Error {
-  readonly err: DriverError;
-
-  constructor(err: DriverError) {
-    super(err.detail);
-    this.err = err;
-  }
-}
-
-/** `env`: an object of strings, or nothing. */
-function optEnv(req: Json): Record<string, string> | undefined {
-  const v = req.env;
-  if (v === undefined || v === null) return undefined;
-  if (typeof v !== "object" || Array.isArray(v)) {
-    throw invalid("`env` must be an object");
-  }
-  const out: Record<string, string> = {};
-  for (const [k, x] of Object.entries(v)) {
-    if (typeof x !== "string") throw invalid("`env` must hold strings");
-    out[k] = x;
-  }
-  return out;
-}
-
-const invalid = (detail: string): Reject =>
-  new Reject({ kind: "invalid_request", detail });
-
-function str(req: Json, key: string): string {
-  const v = req[key];
-  if (typeof v !== "string") throw invalid(`\`${key}\` must be a string`);
-  return v;
-}
-
-function optStr(req: Json, key: string): string | undefined {
-  const v = req[key];
-  if (v === undefined || v === null) return undefined;
-  if (typeof v !== "string") throw invalid(`\`${key}\` must be a string`);
-  return v;
-}
-
-function optCount(req: Json, key: string): number | undefined {
-  const v = req[key];
-  if (v === undefined || v === null) return undefined;
-  if (typeof v !== "number" || !Number.isInteger(v) || v < 0) {
-    throw invalid(`\`${key}\` must be a count`);
-  }
-  return v;
-}
-
-function optNumber(req: Json, key: string): number | undefined {
-  const v = req[key];
-  if (v === undefined || v === null) return undefined;
-  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
-    throw invalid(`\`${key}\` must be a non-negative number`);
-  }
-  return v;
-}
-
-function flag(req: Json, key: string): boolean {
-  const v = req[key];
-  if (v === undefined || v === null) return false;
-  if (typeof v !== "boolean") throw invalid(`\`${key}\` must be true or false`);
-  return v;
-}
-
-/** `pty`: `{cols, rows}`, or nothing. The client checks the range. */
-function optPty(req: Json): { cols: number; rows: number } | undefined {
-  const v = req.pty;
-  if (v === undefined || v === null) return undefined;
-  if (typeof v !== "object" || Array.isArray(v)) {
-    throw invalid("`pty` must be an object");
-  }
-  const { cols, rows } = v as Json;
-  if (typeof cols !== "number" || typeof rows !== "number") {
-    throw invalid("`pty` needs numeric `cols` and `rows`");
-  }
-  return { cols, rows };
-}
-
-/** A number the client range-checks (a non-integer is `invalid_request` there). */
-function wireInt(req: Json, key: string): number {
-  const v = req[key];
-  if (typeof v !== "number") throw invalid(`\`${key}\` must be a number`);
-  return v;
-}
-
-function strings(req: Json, key: string): string[] {
-  const v = req[key];
-  if (v === undefined || v === null) return [];
-  if (!Array.isArray(v)) throw invalid(`\`${key}\` must be a list`);
-  return v.map((x) => {
-    if (typeof x !== "string") throw invalid(`\`${key}\` must hold strings`);
-    return x;
-  });
-}
-
-function bytes(req: Json, key: string): Uint8Array {
-  const b = fromBase64(str(req, key));
-  if (!b) throw invalid(`\`${key}\` is not base64`);
-  return b;
-}
-
-const b64 = toBase64;
-
-const jobJson = (j: JobInfo): Json => ({
+const jobJson = (j: JobInfoWire): Json => ({
   id: j.id,
   state: j.state,
   code: j.code,
@@ -212,6 +116,7 @@ const jobJson = (j: JobInfo): Json => ({
 export class Driver {
   private readonly cfg: DriverConfig;
   private connected: Promise<Sandbox> | undefined;
+  private readonly handles = new Handles();
 
   constructor(cfg: DriverConfig) {
     this.cfg = cfg;
@@ -266,6 +171,10 @@ export class Driver {
               "job_marks",
               "job_pty",
               "job_start_key",
+              "job_handle_cursor",
+              "job_handle_keep",
+              "job_handle_remove_on_exit",
+              "job_handle_gap",
             ],
           },
         };
@@ -281,7 +190,11 @@ export class Driver {
     req: Json,
     sb: Sandbox,
   ): Promise<Json> {
-    const { files, jobs } = sb;
+    const { files } = sb;
+    const jobs = new JobCalls(sb.transport);
+    if ((HANDLE_OPS as readonly string[]).includes(op)) {
+      return this.handles.run(op, req, sb);
+    }
     switch (op) {
       case "capabilities": {
         const c = await files.capabilities();
@@ -710,6 +623,7 @@ function codeOf(e: SandboxError): string | undefined {
   if (e instanceof JobExistsError) return "job_exists";
   if (e instanceof KeyConflictError) return "key_conflict";
   if (e instanceof DiskFullError) return "disk_full";
+  if (e instanceof JobRunningError) return "job_running";
   if (e instanceof StdinClosedError) {
     return e.reason === "never_opened" ? "stdin_never_opened" : "stdin_closed";
   }

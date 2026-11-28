@@ -66,7 +66,7 @@ export interface PtyInfo extends PtySize {
 }
 
 /** One job, as `list` reports it. */
-export interface JobInfo {
+export interface JobInfoWire {
   id: string;
   state: JobState;
   /** The exit code (128+N when signal N killed the shell); null unless `exited` or `ended`. */
@@ -104,6 +104,8 @@ export interface JobStarted {
 
 /** Options of a held job (`startHeld`, `follow`). */
 export interface HeldOptions extends ReqOptions {
+  /** Aborting detaches: the stream is closed and the iteration ends. It never kills a job. */
+  signal?: AbortSignal;
   /**
    * Called when the handle has failed to reopen its stream 12 times in a row, and again at each
    * further failure. A status, not an end: the handle keeps trying until the job ends, the endpoint
@@ -118,6 +120,8 @@ export interface AttachOptions extends HeldOptions {
   mark?: string;
   /** `false`: a status-only attach, which sends no output and no gap (default `true`). */
   output?: boolean;
+  /** Remove the job's incarnation once its end was taken (the kernel's remove-on-exit-read; default off). */
+  removeOnExit?: boolean;
 }
 
 /** Options of `remove`. */
@@ -161,7 +165,13 @@ export type JobFrame =
   /** The first frame of an attach: the job's mark and the offset the stream starts at. */
   | { type: "attached"; mark: string; from: number }
   /** `stream` is the pipe the bytes came from; concatenated, the pieces are the combined output. */
-  | { type: "output"; data: Uint8Array; stream: "stdout" | "stderr" }
+  | {
+    type: "output";
+    data: Uint8Array;
+    stream: "stdout" | "stderr";
+    /** The offset of `data`'s first byte, as the client kernel counted it (absent from a raw wire frame). */
+    at?: number;
+  }
   /** `bytes` of output from the requested offset are no longer kept. */
   | { type: "gap"; bytes: number }
   | { type: "shell_exit"; code: number }
@@ -308,7 +318,7 @@ export interface JobOps {
    * decides what it means. It throws only when no answer came (`TransportError`, `TimeoutError`).
    */
   open(open: JobOpen): Promise<JobOpened>;
-  list(scope: string, req?: ReqOptions): Promise<JobInfo[]>;
+  list(scope: string, req?: ReqOptions): Promise<JobInfoWire[]>;
   /** Up to `max` bytes from `offset`. An unknown or removed job answers state `gone`. */
   read(
     scope: string,

@@ -52,7 +52,7 @@ fn body<'a>(code: &'a str, signature: &str) -> &'a str {
 
 /// What this crate may call as a method: the codec's own plumbing. A decision is a method (`max`, `min`,
 /// `then`, `cmp`, `saturating_sub`, `clamp`, `contains`, `is_empty`...), so none of them is here.
-const METHODS: [&str; 40] = [
+const METHODS: [&str; 43] = [
     // The reader's and writer's own helpers (`codec.rs`), each a decode of one tagged field.
     "u8",
     "u16",
@@ -62,6 +62,9 @@ const METHODS: [&str; 40] = [
     "flag",
     "mode",
     "mark",
+    "scope",
+    "id",
+    "offset",
     "rest",
     "state",
     "wstate",
@@ -337,7 +340,7 @@ fn every_export_is_one_call_into_the_codec() {
         seen += 1;
     }
     assert_eq!(
-        seen, 12,
+        seen, 13,
         "an export was added or removed: update this test with it"
     );
 }

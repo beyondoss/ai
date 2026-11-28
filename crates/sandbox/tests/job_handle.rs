@@ -57,6 +57,7 @@ impl Sink {
         let line = match e {
             JobEvent::Started(..) => "started".to_string(),
             JobEvent::Attached { .. } => "attached".to_string(),
+            JobEvent::At(_) => return,
             JobEvent::Output(b, _) => format!("out:{}", String::from_utf8_lossy(b)),
             JobEvent::Gap(n) => format!("gap:{n}"),
             JobEvent::ShellExit(c) => format!("shell:{c}"),

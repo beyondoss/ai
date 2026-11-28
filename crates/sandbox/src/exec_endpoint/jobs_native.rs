@@ -109,9 +109,13 @@ impl SandboxJobs for HttpJobs {
         from: u64,
         mark: Option<&str>,
         output: bool,
+        remove: bool,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
-        dispatch!(self, follow_marked(scope, id, from, mark, output, events))
+        dispatch!(
+            self,
+            follow_marked(scope, id, from, mark, output, remove, events)
+        )
     }
 
     async fn read(
@@ -387,6 +391,7 @@ impl NativeJobs<'_> {
             beat,
             output: true,
             kept: false,
+            remove: false,
         };
         let state = State::for_start(
             1,
@@ -410,7 +415,7 @@ impl NativeJobs<'_> {
         beat: Option<u32>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
-        self.follow_opts(scope, id, from, None, true, beat, events)
+        self.follow_opts(scope, id, from, None, true, false, beat, events)
             .await
     }
 
@@ -426,6 +431,7 @@ impl NativeJobs<'_> {
         from: u64,
         mark: Option<&str>,
         output: bool,
+        remove: bool,
         beat: Option<u32>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
@@ -447,10 +453,11 @@ impl NativeJobs<'_> {
             beat,
             output,
             kept: false,
+            remove,
         };
         // A status-only attach carries no output: the kernel counts it and delivers only the exit.
         let mode = if output { Mode::Follow } else { Mode::Watch };
-        let state = State::for_attach(mark, from, mode, false, beat.unwrap_or(0));
+        let state = State::for_attach(mark, from, mode, remove, beat.unwrap_or(0));
         handle::drive(&h, state, events).await
     }
 
@@ -538,6 +545,7 @@ impl SandboxJobs for NativeJobs<'_> {
             beat: None,
             output: true,
             kept: true,
+            remove: false,
         };
         let state = State::for_start(
             1,
@@ -581,9 +589,10 @@ impl SandboxJobs for NativeJobs<'_> {
         from: u64,
         mark: Option<&str>,
         output: bool,
+        remove: bool,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
-        self.follow_opts(scope, id, from, mark, output, None, events)
+        self.follow_opts(scope, id, from, mark, output, remove, None, events)
             .await
     }
 

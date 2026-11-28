@@ -12,7 +12,7 @@ import {
   NotOfferedError,
 } from "../src/errors.js";
 import { HttpTransport } from "../src/http.js";
-import { Jobs } from "../src/jobs.js";
+import { JobCalls } from "../src/job-calls.js";
 import type { JobFrame } from "../src/transport.js";
 import { MARK, markServer } from "./held-server.js";
 import type { Script } from "./held-server.js";
@@ -25,7 +25,7 @@ afterEach(async () => {
 async function rig(script: Script) {
   const s = await markServer(script);
   closers.push(s.close);
-  return { s, jobs: new Jobs(new HttpTransport({ url: s.url })) };
+  return { s, jobs: new JobCalls(new HttpTransport({ url: s.url })) };
 }
 
 async function drain(it: AsyncIterable<JobFrame>): Promise<JobFrame[]> {
@@ -254,7 +254,7 @@ describe("a start nothing answers", () => {
         s.close(() => resolve(port));
       });
     });
-    const jobs = new Jobs(
+    const jobs = new JobCalls(
       new HttpTransport({ url: `http://127.0.0.1:${port}/exec` }),
     );
     const err = await jobs.start("s", "aa", { command: "true" }).then(

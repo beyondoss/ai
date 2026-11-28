@@ -16,7 +16,7 @@ from beyond_sandbox._http import Malformed, ResponseReader, Truncated, build_req
 from beyond_sandbox.errors import InvalidRequestError, ProtocolError, TooLargeError, TransportError
 from beyond_sandbox.models import (
     Exit,
-    JobEnd,
+    JobEndFrame,
     ShellExit,
     Signal,
     Stderr,
@@ -155,7 +155,7 @@ def test_the_v13_job_stream_vectors() -> None:
                 shell.append(struct.unpack("<i", body)[0])
             elif tag == 5:  # the end
                 code, signal = struct.unpack("<ii", body)
-                e = JobEnd.of(code, signal, signal != 0)
+                e = JobEndFrame.of(code, signal, signal != 0)
                 end, end_signal = e.code, e.signal
         if want.get("error"):
             assert error and want["error"] in error, name

@@ -216,7 +216,10 @@ async fn follow_to_end(
         JobEvent::Gap(n) => {
             offset.fetch_add(n, Ordering::Relaxed);
         }
-        JobEvent::Started(..) | JobEvent::Attached { .. } | JobEvent::ShellExit(_) => {}
+        JobEvent::At(_)
+        | JobEvent::Started(..)
+        | JobEvent::Attached { .. }
+        | JobEvent::ShellExit(_) => {}
     };
     // One follow: the handle reconnects and ends only on the kernel's terminal faults, so an `Err`
     // here is already the end and is never retried.

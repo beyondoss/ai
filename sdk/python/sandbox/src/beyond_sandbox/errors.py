@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+
 
 class SandboxError(Exception):
     """Base class. ``kind`` is a name from the error vocabulary of FILES-OVER-EXEC.md section 3."""
@@ -63,7 +65,7 @@ class AuthError(SandboxError):
     kind = "auth"
 
 
-class TimeoutError(SandboxError):
+class TimeoutError(SandboxError, builtins.TimeoutError):
     kind = "timeout"
 
 
@@ -117,6 +119,26 @@ class KeyConflictError(ConflictError):
         self.id = id
 
 
+class JobRunningError(ConflictError):
+    """``remove`` of a job that is still running: kill it first."""
+
+    def __init__(self, detail: str = "", *, id: str = "", status: int | None = None) -> None:  # noqa: A002
+        super().__init__(detail, status=status)
+        self.id = id
+
+
+class OutputLostError(SandboxError):
+    """Output was lost (past the sandbox's retained window) and the caller asked for ``gaps="error"``.
+    ``bytes`` is how much, ``offset`` where the loss was found."""
+
+    kind = "output_lost"
+
+    def __init__(self, detail: str = "", *, bytes: int = 0, offset: int = 0) -> None:  # noqa: A002
+        super().__init__(detail)
+        self.bytes = bytes
+        self.offset = offset
+
+
 class DiskFullError(IoError):
     """``start`` refused because the sandbox's disk is full (507): no room for the job's output."""
 
@@ -168,6 +190,7 @@ _BY_KIND: dict[str, type[SandboxError]] = {
         ProtocolError,
         EndpointError,
         NotOfferedError,
+        OutputLostError,
     )
 }
 

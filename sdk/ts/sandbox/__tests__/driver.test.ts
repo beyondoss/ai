@@ -30,6 +30,10 @@ describe("driver without an endpoint", () => {
           "job_marks",
           "job_pty",
           "job_start_key",
+          "job_handle_cursor",
+          "job_handle_keep",
+          "job_handle_remove_on_exit",
+          "job_handle_gap",
         ],
       },
     });

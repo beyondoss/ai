@@ -43,7 +43,9 @@ export type HeldInit =
     id: string;
     offset: number;
     mark?: string;
-  };
+  }
+  /** The incarnation and offset a cursor names (`resume`). */
+  | { flow: "cursor"; scope: string; id: string; cursor: string };
 
 const randomDraw = (): number => Math.floor(Math.random() * 0x1_0000_0000);
 
@@ -89,11 +91,15 @@ function faultError(
   }
 }
 
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    (t as { unref?: () => void }).unref?.();
-  });
+/** Wait `ms`, or until `abort` settles. */
+const sleep = (ms: number, abort: Promise<void>): Promise<void> =>
+  Promise.race([
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, ms);
+      (t as { unref?: () => void }).unref?.();
+    }),
+    abort,
+  ]);
 
 /** Frames in order, `started` first for a start and the last `exit` or `signal`. Closing detaches. */
 export async function* held(
@@ -105,6 +111,7 @@ export async function* held(
   const policy = {
     beatS: req.heartbeatSeconds ?? 0,
     watch: req.output === false,
+    removeOnExit: req.removeOnExit === true,
     stdinOpen: init.flow === "start" && init.spec.stdinOpen === true,
     ptyOpen: init.flow === "start" && init.spec.pty !== undefined,
     keySent: init.flow === "start" && init.spec.idempotencyKey !== undefined,
@@ -114,6 +121,8 @@ export async function* held(
   try {
     st = init.flow === "start"
       ? k.stateForStart(randomKey(), policy)
+      : init.flow === "cursor"
+      ? k.stateForCursor(init.cursor, policy)
       : k.stateForAttach(req.mark ?? "", init.offset, policy);
   } catch (e) {
     // The kernel refuses a mark that is not 1 to 32 hex digits: nothing was sent.
@@ -122,6 +131,19 @@ export async function* held(
     });
   }
   let conn: JobOpened | undefined;
+  // The caller's abort is a `Close` event: the kernel detaches, the stream is released, the iteration ends.
+  let aborted = req.signal?.aborted === true;
+  let wake: () => void = () => {};
+  const abortP = new Promise<void>((resolve) => {
+    wake = resolve;
+  });
+  const onAbort = (): void => {
+    aborted = true;
+    conn?.close();
+    wake();
+  };
+  if (aborted) wake();
+  req.signal?.addEventListener("abort", onAbort, { once: true });
   let lines: AsyncIterator<Uint8Array> | undefined;
   let line: JobLine | undefined;
   let refused = "";
@@ -150,6 +172,27 @@ export async function* held(
     };
   };
 
+  /** Remove the job's incarnation `mark` and report the answer as an event. */
+  const sendRemove = async (mark: string): Promise<KEvent> => {
+    try {
+      await ops.remove(init.scope, [init.id], { marks: { [init.id]: mark } });
+    } catch (e) {
+      if (e instanceof ConnectError) {
+        refused = e.detail;
+        return { t: "unreached" };
+      }
+      if (e instanceof TransportError || e instanceof TimeoutError) {
+        return { t: "broke" };
+      }
+      if (e instanceof EndpointError) {
+        refused = e.detail;
+        return { t: "answered", status: e.status, retryAfterS: 0 };
+      }
+      throw e;
+    }
+    return { t: "answered", status: 200, retryAfterS: 0 };
+  };
+
   /** The next frame of the open stream, as an event. */
   const read = async (): Promise<KEvent> => {
     try {
@@ -173,8 +216,9 @@ export async function* held(
 
   try {
     for (;;) {
-      const r = k.step(st, ev ?? (await read()), Date.now(), randomDraw());
-      const wasFrame = ev === undefined;
+      const wasFrame = ev === undefined && !aborted;
+      const input: KEvent = aborted ? { t: "close" } : ev ?? await read();
+      const r = k.step(st, input, Date.now(), randomDraw());
       st = r.state;
       ev = undefined;
       for (const a of r.actions) {
@@ -244,7 +288,12 @@ export async function* held(
           case "deliver":
             if (a.dropped > 0) yield { type: "gap", bytes: a.dropped };
             if (line?.data !== undefined && line.stream !== undefined) {
-              yield { type: "output", data: line.data, stream: line.stream };
+              yield {
+                type: "output",
+                data: line.data,
+                stream: line.stream,
+                at: a.at,
+              };
             }
             break;
           case "deliverExit":
@@ -255,7 +304,7 @@ export async function* held(
             ev = { t: "exitTaken" };
             break;
           case "sleep":
-            await sleep(a.untilMs - Date.now());
+            await sleep(a.untilMs - Date.now(), abortP);
             ev = { t: "tick" };
             break;
           case "fail":
@@ -268,15 +317,21 @@ export async function* held(
           case "finish":
           case "detached":
             return;
-          case "remove":
-            // The handle asks for a remove only when told to remove on exit; this shell never is.
-            throw new ProtocolError(
-              "the kernel asked for a remove that was not requested",
-            );
+          case "remove": {
+            // Remove-on-exit-read (the kernel's policy): the job's own incarnation, after its end was taken.
+            if (!policy.removeOnExit) {
+              throw new ProtocolError(
+                "the kernel asked for a remove that was not requested",
+              );
+            }
+            ev = await sendRemove(a.mark);
+            break;
+          }
         }
       }
     }
   } finally {
+    req.signal?.removeEventListener("abort", onAbort);
     conn?.close();
   }
 }

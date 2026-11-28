@@ -16,8 +16,8 @@ sb.files.read_text("/work/hello.py")                                # UTF-8 view
 sb.files.search("TODO", "/work", glob="*.py", before=1).hits        # rg, grep or busybox grep, whichever is there
 with sb.stream("make", ["-j8"], cwd="/work") as frames:             # output as it happens; leaving kills it
     for frame in frames: print(frame)
-sb.jobs.start("my-session", "dev", "npm", ["run", "dev"], cwd="/work")  # the sandbox keeps it, not this process
-print(sb.jobs.read("my-session", "dev").data)                       # its output, from any offset, from any process
+dev = sb.jobs.start("npm", ["run", "dev"], cwd="/work")             # the sandbox keeps it, not this process
+print(dev.cursor)                                                   # keep this; `sb.jobs.resume(cursor)` continues from it
 ```
 
 ```python
@@ -69,40 +69,74 @@ same under asyncio. Construct `Sandbox(transport)` / `AsyncSandbox(transport)` w
 transport and do not want a probe (tests, BYO). The TypeScript client uses the same eager promise with
 an options-object `await Sandbox.connect({ url, token })`.
 
-`jobs.start(scope, id, command, args, *, cwd=..., label=...)` is positional for the required pieces
-and keyword-only for the rest. The TypeScript client takes a `JobSpec` object instead — same wire
-protocol, each language shaped for its callers.
+## Jobs
 
-The wire's other job options are keyword arguments under the wire's names: `jobs.start_held(...)` (`hold: true`: the job lives
-only as long as its event stream unless you `jobs.keep(scope, id, num=, kind=, seen=)` it), `jobs.seen(scope, id, offset)`,
-`grace_ms` on `kill` and `wipe` (the SIGTERM grace, default 300 ms) and `heartbeat_seconds` on `follow`, `collect`,
-`start` and `start_held` (1 to 240, the `Keepalive-Ping-Interval` header; a stream is presumed dead after two beats and ten
-seconds of silence, never under 30 s). `keep`'s `notify` is not offered: it carries a bearer token, which this client does
-not hold. `jobs.collect` follows a job to its end and returns everything (it was `attach`).
+A job is a command the sandbox keeps: it runs until it exits or is killed, whatever happens to your process or your
+connection. `sb.jobs.start` returns a `Job`, a value (scope, id, mark, position) that holds no connection, so you can drop it
+and rebuild it from `job.cursor`. `AsyncSandbox` returns an `AsyncJob`: the same names, `async for` and `await`.
 
-A terminal is a job: `jobs.start(scope, id, command, pty=Pty(80, 24))` (1 to 1024 each) runs the command on a
-pseudo-terminal, `jobs.resize(scope, id, cols, rows)` sets its size (absolute, so a retry changes nothing), and `list` and
-`read` carry `pty` (`PtyInfo(cols, rows, open)`) for terminal jobs only. A terminal's output is one stream, its stdin is open,
-and `write_stdin` takes no `eof` (`InvalidRequestError`; write `0x04` for Ctrl-D). An endpoint that does not echo the terminal
-is `NotOfferedError`, and the job it started is stopped. A resize of an ended terminal, one with no terminal or one whose
-keeper is gone is `ConflictError`; a write to a hung-up terminal is `StdinClosedError` with `written`.
+```python
+sb = Sandbox.connect(url, token)
+job = sb.jobs.start("make", ["-j8"])
+for chunk in job.output():
+    sys.stdout.buffer.write(chunk.data)
+end = job.wait(remove=True)          # end.exit_code, end.signal, end.status
+```
 
-Job failures are typed, each a subclass of the kind it was before (`except NotFoundError` keeps working): `JobGoneError`
-(a `NotFoundError`: `follow` or `collect` of a job that is not there, or a `read` whose job was removed), `JobExistsError`
-(a `ConflictError`: `start` of an id that exists), `DiskFullError` (an `IoError`: `start` on a full disk, 507), and for
-`write_stdin`: `StdinClosedError` (`.reason` is `"never_opened"`, `"closed"` or `"hung_up"`; retrying cannot succeed), `StdinGapError`
-(the bytes before it never came). A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
+`output()` follows the job to its end and keeps itself alive: a cut stream is reopened where it stopped, with the job's mark,
+so each byte arrives once and a reopen can never read another job that reused the id. Leaving the loop (or cancelling the task)
+detaches and never kills: the job belongs to the sandbox (`sb.stream` is the one that kills). A `Chunk` is
+`(stream, data, offset, end, dropped)`: bytes (or `str` with `text=True`, one incremental decoder per stream; offsets stay byte
+offsets), `dropped` is how many bytes were lost just before it (`gaps="error"` raises `OutputLostError` instead), and `stream` is
+`"pty"` for a terminal.
+
+| call                                                                                                   | what it does                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, stdin, pty, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob` with `resize(cols, rows)`                                                                            |
+| `job.output(offset=, text=, gaps=)`                                                                    | the output from `offset` (default: the handle's position, or `"seen"`)                                                                           |
+| `job.collect(offset=, remove=)`                                                                        | `output()` to the end plus the end: a `Collected(end, output, stdout, stderr, dropped)`                                                          |
+| `job.wait(timeout=, remove=)`                                                                          | the end `JobEnd(exit_code, signal, status)`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills |
+| `job.info()`                                                                                           | `JobInfo` (state, command, args, label, end, offsets, kept, seen); `JobGoneError` once removed or reused                                         |
+| `job.kill(grace_ms=, remove=)` / `job.send_signal("SIGINT")`                                           | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                       |
+| `job.remove()`                                                                                         | this incarnation, ended only; `JobRunningError` for a running job                                                                                |
+| `job.stdin.write(data)` / `.close()` / `.position()` / `.write_at(at, data)`                           | positional stdin; a handle from `get` asks the sandbox where it is first                                                                         |
+| `job.keep(num=, kind=, seen=)` / `job.mark_seen(offset)`                                               | hand the job to the sandbox for good / record what a person was shown                                                                            |
+| `job.cursor` / `sb.jobs.resume(cursor)`                                                                | where this handle is, as a string to keep; resume exactly there after your own restart                                                           |
+| `sb.jobs.get(id)`, `list()`, `remove_ended()`, `wipe(grace_ms=)`, `scope(name)`                        | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                    |
+
+`exit_code` is `None` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`, not a host number): the sandbox
+is Linux whatever your machine is. A non-zero exit is a result, never an error. `wait(remove=True)` deletes the job once its end
+was handed to you, and only that incarnation; leave it off and the job and its end stay for every other reader until
+`job.remove()`.
+
+`job.cursor` (`j1.scope.id.mark.offset.check`) names one incarnation at one offset, so `sb.jobs.resume(cursor)` never re-reads
+or skips a byte and never reads a later job that reused the id (`JobGoneError`); a cursor that was cut or changed is
+`InvalidRequestError`.
+
+A start carries an idempotency key, one per `start()` call unless you pass `idempotency_key`: a start whose answer was lost is
+sent again and answers the same job, and the key of another command is `KeyConflictError`. Pass your own so a re-run of a whole
+program returns its job.
+
+Job failures are typed, each a subclass of the kind it was before (`except NotFoundError` keeps working): `JobGoneError` (a
+`NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s), `JobRunningError` (a `ConflictError`), `DiskFullError`
+(an `IoError`: 507), `OutputLostError` (kind `output_lost`), and for stdin `StdinClosedError` (`.reason` is `"never_opened"`,
+`"closed"` or `"hung_up"`), and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands. `TimeoutError` is a `SandboxError` and the
+builtin `TimeoutError`, so `except TimeoutError` works whichever you mean.
+
+Every wire op is one level down, under the wire's names, with nothing hidden: the `job_call` and `job_open` of
+`sb.transport`. `hold` (a job tied to the stream that started it until `keep`) and `keep`'s `notify` (it carries a bearer
+token this client does not hold) are used through that level or the Rust client, which the agent uses.
 
 ## A job survives a cut stream
 
-`jobs.follow`, `jobs.collect`, `jobs.start_held` and `jobs.start` run the **job client kernel**
+`job.output()`, `job.collect()`, `job.wait()` and `jobs.start` run the **job client kernel**
 ([`crates/job-client`](../../../crates/job-client), every decision proven in Verus), the same function the Rust
 and TypeScript SDKs run. A cut or silent stream is reopened at the offset reached, with the job's mark, so each
 byte arrives once and a reopen can never read another job that reused the id; a busy endpoint (`429`, `502`, `503`,
 `504`, `Retry-After`) is waited out; a refusal that will not change (`404`, `409`, `507`, `401`, `403`, `500`, a bad
 frame) is one typed error. When the endpoint stays unreachable the handle keeps trying and says so through
 `on_reconnecting(Reconnecting(attempts, since_ms))`; it ends only when the job does, the endpoint refuses for
-good, or you stop iterating, or your `timeout=` (seconds, on `start`, `start_held`, `follow` and `collect`) passes:
+good, or you stop iterating, or your `timeout=` (seconds, on `wait`) passes:
 the kernel's `Deadline`, which raises `TimeoutError`; it is checked between frames and waits, so a quiet stream notices it at its
 next heartbeat. One start is the exception: a `start` whose first request cannot connect at all (refused, unreachable, the name
 does not resolve) while nothing of it was ever answered ends with `ConnectError` (a `TransportError`): nothing was started and
@@ -124,14 +158,18 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
 
 ### Breaking
 
-- `Jobs.attach` / `AsyncJobs.attach` are renamed `collect` (follow to the end, collected); `follow` is unchanged.
-- `Jobs.read` of a removed or unknown job raises `JobGoneError` (a `NotFoundError`) instead of returning state `gone`.
-- Every `jobs.start` and `jobs.start_held` carries an idempotency key: `idempotency_key` when you pass one (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call. A start sent again with the same key and command answers the job the first send started and runs nothing, even across an execd restart; the key of another command is a `JobExistsError` (409). Pass your own so a re-run of a whole program returns its job.
-- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both still `ConflictError`s); its 429 is waited out, not raised.
+- `sb.jobs` is the handle surface. The calls that took `(scope, job, ...)` are gone: `jobs.start(scope, job, command, args)` is
+  `jobs.start(command, args, id=...)` returning a `Job`; `follow` and `collect` are `job.output()` and `job.collect()`; `kill`,
+  `remove`, `signal` (now `send_signal`), `write_stdin`, `resize`, `keep` and `seen` (now `mark_seen`) are methods of the `Job`;
+  `start_held`, `read` and the many-ids forms are the wire's own ops, sent through `sb.transport.job_call` and `job_open`. The scope is
+  `Sandbox.connect(url, scope=...)` or `sb.jobs.scope(name)` (default `"default"`).
+- `JobInfo` is the handle surface's (`state`, `end`, `started_at`); the wire's shape is `JobInfoWire`. The stream's last event
+  is `JobEndFrame`; `JobEnd` is how a job ended (`exit_code`, `signal` as a name, `status`).
+- `TimeoutError` is now also the builtin `TimeoutError`.
+- Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
+- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both `ConflictError`s); its 429 is waited out, not raised.
 - A custom `job_call` is passed `heartbeat_seconds` only when set. `job_stream` is replaced by `job_open(job, silence_ms, *, command, args, cwd, env, heartbeat_seconds)`: one request, answered with its status (a `JobOpened`: `status`, `retry_after_s`, `detail`, `lines`, `close`), never retried and never an exception for a refusal. The kernel decides what the status means. `AsyncJobTransport.job_open` is the awaited twin (`AsyncJobOpened`).
-- A cut or silent job stream is reopened by the kernel instead of ending as `TransportError`. A held job's frames are the same; a stream that ends in an error frame is `EndpointError` or `ProtocolError`, no longer `TransportError`.
-- A `start` that cannot connect at all ends with `ConnectError`; a started job's handle, or any follow, keeps trying until its `timeout=` passes.
-- A job mark is 1 to 32 hex digits: `follow(mark=...)` refuses anything else with `InvalidRequestError`, before anything is sent.
+- A job mark is 1 to 32 hex digits.
 - The wheel is platform-specific and there is no sdist.
 
 ## Authentication
@@ -226,7 +264,7 @@ Both return a `Transfer(files, dirs, links, bytes)`; `AsyncSandbox` has the same
   stderr together); over the cap the call raises `TooLargeError` and says the command ran. Streams are never
   buffered whole.
 - Closing a stream (`with`, `.close()`) kills the command. Jobs outlive the connection that started
-  them: start with `jobs.start`, follow with `jobs.collect` (to the end, collected) or `jobs.follow` (events), stop with `jobs.kill`.
+  them: start with `jobs.start`, follow with `job.output()` or `job.collect()`, stop with `job.kill()`.
 - One connection per request, no pooling and no proxy support: the standard library's `socket` and
   `ssl`, or `asyncio` streams, and nothing else. TLS verifies the certificate against the system
   roots (the default context is built once per transport); pass `ssl_context=` to change that.
@@ -238,7 +276,7 @@ Both return a `Transfer(files, dirs, links, bytes)`; `AsyncSandbox` has the same
 ## How it is built
 
 `_wire.py` and `_http.py` are the protocol and an HTTP/1.1 framing with no I/O; `transport.py` moves
-bytes with `socket`, `atransport.py` with `asyncio` streams. The helpers (`_fs.py`, `_jobs.py`) are
+bytes with `socket`, `atransport.py` with `asyncio` streams. The helpers (`_fs.py`, `_jobs.py`; the `Job` handle's value logic is `_job.py`) are
 generators that _ask_ for commands and are driven by `transport.run` or `await transport.run`
 (`_drive.py`), so each helper exists once, for sync and async. The job handle (`_held.py`) is the same kind of
 generator: it asks for a request (`Open`), a line (`NextLine`) or a wait (`Sleep`), whichever the kernel

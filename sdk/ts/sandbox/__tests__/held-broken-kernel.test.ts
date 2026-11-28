@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpTransport } from "../src/http.js";
-import { Jobs } from "../src/jobs.js";
+import { JobCalls } from "../src/job-calls.js";
 import { fakeEndpoint, json } from "./fake-endpoint.js";
 import { markServer } from "./held-server.js";
 
@@ -35,7 +35,7 @@ describe("a deliberately broken kernel", () => {
       refuse: [[429, { "retry-after": "0" }]],
     });
     closers.push(s.close);
-    const jobs = new Jobs(new HttpTransport({ url: s.url }));
+    const jobs = new JobCalls(new HttpTransport({ url: s.url }));
     const run = async () => {
       for await (const _ of jobs.follow("s", "aa", 0)) { /* drain */ }
     };
@@ -52,7 +52,7 @@ describe("a deliberately broken kernel", () => {
         : json(res, 200, { written: 1 })
     );
     closers.push(e.close);
-    const jobs = new Jobs(new HttpTransport({ url: e.url }));
+    const jobs = new JobCalls(new HttpTransport({ url: e.url }));
     // With the real kernel the write is sent again and lands (job-protocol.test.ts).
     await expect(jobs.writeStdin("s", "aa", 0, new Uint8Array([97])))
       .rejects.toMatchObject({ status: 429 });

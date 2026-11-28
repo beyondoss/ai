@@ -171,11 +171,12 @@ interface Exports {
   jc_classify: Call;
   jc_silence_ms: Call;
   jc_cursor_of: Call;
+  jc_decode_cursor: Call;
 }
 type Call = (inp: number, n: number, out: number, cap: number) => number;
 
 /** The ABI `codec.rs` lays out. A change to a layout there bumps `ABI_VERSION`, and this must follow. */
-const ABI_VERSION = 6;
+const ABI_VERSION = 7;
 /** Room for any one call's input or answer: a state (91 B) and an event (45 B at most), or a cursor. */
 const BUF = 1024;
 const STATE = 91;
@@ -627,5 +628,24 @@ export class Kernel {
     return new TextDecoder().decode(
       this.call(this.x.jc_cursor_of, Uint8Array.from(w.b)),
     );
+  }
+
+  /** The scope, id, mark and offset a cursor names, read by the kernel; a string that is not a cursor throws. */
+  decodeCursor(
+    cursor: string,
+  ): { scope: string; id: string; mark: string; offset: number } {
+    const r = new Rd(
+      this.call(this.x.jc_decode_cursor, new TextEncoder().encode(cursor)),
+    );
+    const text = (): string => {
+      const n = r.u8();
+      return new TextDecoder().decode(r.take(n));
+    };
+    return {
+      scope: text(),
+      id: text(),
+      mark: text(),
+      offset: r.u64("offset"),
+    };
   }
 }

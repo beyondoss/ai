@@ -25,7 +25,7 @@ from typing import Union
 from .errors import ProtocolError
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
-ABI_VERSION = 6
+ABI_VERSION = 7
 #: Room for any one call's input or answer: a state (91 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
 _STATE = 91
@@ -117,6 +117,11 @@ class Event:
     @staticmethod
     def answered(status: int, retry_after_s: int) -> bytes:
         return b"\1" + struct.pack("<HI", status, retry_after_s)
+
+    @staticmethod
+    def succeeded() -> bytes:
+        """A request with no status of its own (a ``Call``) that the endpoint answered with success."""
+        return Event.answered(200, 0)
 
     @staticmethod
     def frame(frame: bytes) -> bytes:
@@ -332,6 +337,10 @@ class _Rd:
         self.o += struct.calcsize(fmt)
         return int(v)
 
+    def take_bytes(self, n: int) -> bytes:
+        self.o += n
+        return self.a[self.o - n : self.o]
+
     def mark(self) -> str:
         n = self.u8()
         raw = self.a[self.o : self.o + 32]
@@ -398,6 +407,7 @@ class Kernel:
             "jc_classify",
             "jc_silence_ms",
             "jc_cursor_of",
+            "jc_decode_cursor",
         ):
             fn = getattr(lib, name)
             fn.restype = ctypes.c_int32
@@ -499,6 +509,14 @@ class Kernel:
     def cursor_of(self, state: bytes, scope: str, job: str) -> str:
         data = state + bytes([len(scope)]) + (scope + job).encode("ascii")
         return self._call("jc_cursor_of", data).decode("ascii")
+
+    def decode_cursor(self, cursor: str) -> tuple[str, str, str, int]:
+        """The (scope, id, mark, offset) a cursor names, read by the kernel; anything else is refused."""
+        r = _Rd(self._call("jc_decode_cursor", cursor.encode("utf-8")))
+        out: list[str] = []
+        for _ in range(3):
+            out.append(r.take_bytes(r.u8()).decode("ascii"))
+        return out[0], out[1], out[2], r.take("<Q")
 
 
 _loaded: Kernel | None = None

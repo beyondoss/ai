@@ -20,7 +20,8 @@ depends on it; it depends on neither `beyond-agent` nor `beyond-agent-core`.
 | `src/bulk.rs`                             | `upload`/`download`/`extract`: tar over exec, the three scripts, the staged upload, `Sources`, `Transfer`, `BulkError`       |
 | `src/bulk/extract.rs`                     | the policy layer over the `tar` crate for untrusted archives: never writes through a link, directory modes last              |
 | `src/procgroup.rs`                        | process-group identity and kill guards for local children                                                                    |
-| `src/sandbox.rs`                          | `Jobs` (with ergonomic `start`), `Sandbox`, the `Command` / `StartJob` builders                                              |
+| `src/sandbox.rs`                          | `Jobs` (`start`, `get`, `resume`, `remove_ended`), `Sandbox`, the `Command` / `StartJob` builders                            |
+| `src/job.rs`                              | `Job`, the public handle: output, collect, wait, info, kill, signal, remove, stdin, cursor; `Chunk`, `Collected`             |
 | `src/token.rs`                            | `TokenSource` and the one-renewal bearer                                                                                     |
 | `src/tls.rs`                              | installs the `ring` rustls provider before a client is built                                                                 |
 | `src/testing.rs`                          | a plain local runner for unit tests                                                                                          |
@@ -114,7 +115,14 @@ the processes, the output and the notify sender (`execd` is the reference); the 
 
 `JobScope::named` takes an opaque `[0-9a-z-]{1,64}` scope string (what the TypeScript and Python clients take).
 `JobScope::for_session` remains the Beyond agent helper that digests tenant + session. `Jobs::start` builds a kept
-job from program/args with optional cwd/label — the short path; `start_kept` still takes a full `JobSpec`.
+job from program/args with optional id/cwd/label/env/stdin/pty/key and returns a `Job` — the short path; `start_kept` still takes a full `JobSpec`.
+
+**The `Job` handle (`job.rs`).** A value (scope, id, mark, position) with no connection. Its calls are the wire's ops plus the
+stream: `output` and `wait` run the client kernel's handle through `SandboxJobs::follow_marked` (`wait` is a status-only attach, `remove`
+turns on the kernel's remove-on-exit-read: the handle's own `Remove{mark}` after the end was taken, never another incarnation), `remove`
+says what the wire left (`running`, `mismatch`) as `JobError::Running` / `JobError::Gone`, and a cursor is `job_client::encode` of
+(scope, id, mark, position). The position is the kernel's: `JobEvent::At(offset)` precedes each `Output` with the offset the kernel counted, so
+the handle sums nothing it does not have to. A handle decides nothing about reaching the job.
 
 **The handle (`exec_endpoint/jobs_native/handle.rs`).** `run_held` and `follow` are one handle driven by the client
 kernel (`job_client::step`, proven in Verus): the shell sends the request the kernel names, turns what comes back into a

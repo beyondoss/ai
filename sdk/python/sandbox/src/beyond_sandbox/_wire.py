@@ -24,7 +24,7 @@ from .models import (
     ExecResult,
     Exit,
     Frame,
-    JobInfo,
+    JobInfoWire,
     JobRead,
     JobRemoved,
     Pty,
@@ -467,11 +467,11 @@ def parse_written(v: Any) -> StdinWritten:
     return StdinWritten(n, v.get("closed") is True)
 
 
-def parse_list(v: Any) -> list[JobInfo]:
+def parse_list(v: Any) -> list[JobInfoWire]:
     jobs = v.get("jobs") if isinstance(v, dict) else None
     if not isinstance(jobs, list):
         raise ProtocolError(f"unreadable job list: {v!r}"[:300])
-    out: list[JobInfo] = []
+    out: list[JobInfoWire] = []
     for j in jobs:
         if not isinstance(j, dict) or not _is_job_id(j.get("id")):
             continue
@@ -488,7 +488,7 @@ def parse_list(v: Any) -> list[JobInfo]:
                 "the endpoint predates job marks: its list did not name the job's incarnation"
             )
         out.append(
-            JobInfo(
+            JobInfoWire(
                 id=j["id"],
                 state=st[0],
                 code=st[1],

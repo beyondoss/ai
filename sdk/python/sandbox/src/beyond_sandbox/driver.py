@@ -27,13 +27,16 @@ import traceback
 from typing import Any, Callable, cast
 
 from . import AsyncSandbox, Exit, Sandbox, SandboxError, Signal, Stderr, Stdout, TimedOut, _bulk
+from ._jobcalls import AsyncJobCalls, JobCalls
 from .atransport import AsyncHttpTransport
+from .driver_handle import HANDLE_OPS, AsyncHandles, Handles
 from .errors import (
     DiskFullError,
     InvalidRequestError,
     IoError,
     JobExistsError,
     JobGoneError,
+    JobRunningError,
     KeyConflictError,
     ProtocolError,
     StdinClosedError,
@@ -44,6 +47,13 @@ from .models import JobRead, JobStart, JobStarted, Pty, PtyInfo, Stat
 from .transport import HttpTransport
 
 Result = dict[str, Any]
+
+
+def _calls(sb: Any) -> Any:
+    """The job operations under the handle surface (the contract's layer-1 ``job_*`` ops)."""
+    if isinstance(sb, AsyncSandbox):
+        return AsyncJobCalls(sb.transport)
+    return JobCalls(sb.transport)
 
 
 class _Unsupported(SandboxError):
@@ -57,13 +67,15 @@ class _Unsupported(SandboxError):
 FEATURES = [
     "frames", "unbounded_stream", "exit_signal", "exec_env", "job_streams", "job_stdin",
     "job_signal_op", "job_errors", "job_options", "job_marks", "job_pty",
-    "job_signal_op", "job_errors", "job_options", "job_start_key",
+    "job_signal_op", "job_errors", "job_options", "job_start_key", "job_handle_cursor",
+    "job_handle_keep", "job_handle_remove_on_exit", "job_handle_gap",
 ]  # fmt: skip
 
 OPS = [
     "hello", "capabilities", "exec", "exec_stream",
     "job_start", "job_start_held", "job_keep", "job_seen", "job_list", "job_read", "job_attach",
     "job_kill", "job_remove", "job_wipe", "job_write", "job_signal", "job_resize",
+    *HANDLE_OPS,
     "stat", "read", "write", "write_if_unchanged", "mkdir", "list", "search",
     "upload", "download", "extract",
 ]  # fmt: skip
@@ -283,12 +295,12 @@ def _job_plan(op: str, req: dict[str, Any]) -> Plan:
     if op == "job_wipe":
         # Conformance wire: wipe survivors are detail strings (see DRIVER.md / TS driver).
         return (
-            lambda sb: sb.jobs.wipe(scope, **_grace(req)),
+            lambda sb: _calls(sb).wipe(scope, **_grace(req)),
             lambda ss: {"survivors": [s.detail for s in ss]},
         )
     if op == "job_list":
         return (
-            lambda sb: sb.jobs.list(scope),
+            lambda sb: _calls(sb).list(scope),
             lambda js: {
                 "jobs": [
                     {
@@ -306,25 +318,25 @@ def _job_plan(op: str, req: dict[str, Any]) -> Plan:
         )  # fmt: skip
     if op == "job_signal":
         ids, name = _strings(req, "jobs"), _str(req, "signal")
-        return (lambda sb: sb.jobs.signal(scope, ids, name), lambda sent: {"sent": sent})
+        return (lambda sb: _calls(sb).signal(scope, ids, name), lambda sent: {"sent": sent})
     if op in ("job_kill", "job_remove"):
         ids = _strings(req, "jobs")
         if op == "job_remove":
             marks = _marks(req)
             return (
-                lambda sb: sb.jobs.remove(scope, ids, marks=marks),
+                lambda sb: _calls(sb).remove(scope, ids, marks=marks),
                 lambda r: {"running": list(r.running), "mismatch": list(r.mismatch)},
             )
         remove = _flag(req, "remove")
         return (
-            lambda sb: sb.jobs.kill(scope, ids, remove=remove, **_grace(req)),
+            lambda sb: _calls(sb).kill(scope, ids, remove=remove, **_grace(req)),
             lambda ss: {"survivors": [{"id": s.id, "detail": s.detail} for s in ss]},
         )
     job = _str(req, "job")
     if op == "job_resize":
         cols, rows = _wire_int(req, "cols"), _wire_int(req, "rows")
         return (
-            lambda sb: sb.jobs.resize(scope, job, cols, rows),
+            lambda sb: _calls(sb).resize(scope, job, cols, rows),
             lambda p: {"cols": p.cols, "rows": p.rows},
         )
     if op == "job_write":
@@ -333,16 +345,16 @@ def _job_plan(op: str, req: dict[str, Any]) -> Plan:
             raise InvalidRequestError("`at` must be a count")
         data, eof = _bytes(req, "data_b64"), _flag(req, "eof")
         return (
-            lambda sb: sb.jobs.write_stdin(scope, job, at, data, eof),
+            lambda sb: _calls(sb).write_stdin(scope, job, at, data, eof),
             lambda w: {"written": w.written, **({"closed": True} if w.closed else {})},
         )
     if op == "job_keep":
         num, kind, seen = _count(req, "num"), _opt_str(req, "kind"), _count(req, "seen")
         fields = {k: v for k, v in (("num", num), ("kind", kind), ("seen", seen)) if v is not None}
-        return (lambda sb: sb.jobs.keep(scope, job, **fields), lambda _: {})
+        return (lambda sb: _calls(sb).keep(scope, job, **fields), lambda _: {})
     if op == "job_seen":
         at = _count(req, "offset") or 0
-        return (lambda sb: sb.jobs.seen(scope, job, at), lambda _: {})
+        return (lambda sb: _calls(sb).seen(scope, job, at), lambda _: {})
     if op == "job_start_held":
         command, args = _str(req, "command"), _strings(req, "args")
         cwd, label = _opt_str(req, "cwd"), _opt_str(req, "label") or ""
@@ -361,7 +373,7 @@ def _job_plan(op: str, req: dict[str, Any]) -> Plan:
         env, stdin_open, pty = _env(req), _flag(req, "stdin_open"), _pty(req)
         key = _opt_str(req, "idempotency_key")
         return (
-            lambda sb: sb.jobs.start(
+            lambda sb: _calls(sb).start(
                 scope,
                 job,
                 command,
@@ -393,7 +405,7 @@ def _job_plan(op: str, req: dict[str, Any]) -> Plan:
             },
         )  # fmt: skip
     return (  # job_attach
-        lambda sb: sb.jobs.collect(
+        lambda sb: _calls(sb).collect(
             scope,
             job,
             offset,
@@ -455,13 +467,13 @@ def _read(
 
         async def go() -> JobRead:
             try:
-                return await sb.jobs.read(scope, job, offset, **kw)
+                return cast(JobRead, await _calls(sb).read(scope, job, offset, **kw))
             except JobGoneError as e:
                 return absorb(e)
 
         return go()
     try:
-        return sb.jobs.read(scope, job, offset, **kw)
+        return _calls(sb).read(scope, job, offset, **kw)
     except JobGoneError as e:
         return absorb(e)
 
@@ -523,24 +535,24 @@ def _start_held(
     if isinstance(sb, AsyncSandbox):
 
         async def go() -> JobStart:
-            stream = sb.jobs.start_held(scope, job, command, args, **kw)
+            stream = _calls(sb).start_held(scope, job, command, args, **kw)
             try:
                 async for f in stream:
                     if isinstance(f, JobStarted):
                         if keep:
-                            await sb.jobs.keep(scope, job)
+                            await _calls(sb).keep(scope, job)
                         return JobStart(f.pgid, f.mark)
             finally:
                 await stream.aclose()
             raise ProtocolError("the held start ended before `started`")
 
         return go()
-    sync = sb.jobs.start_held(scope, job, command, args, **kw)
+    sync = _calls(sb).start_held(scope, job, command, args, **kw)
     try:
         for f in sync:
             if isinstance(f, JobStarted):
                 if keep:
-                    sb.jobs.keep(scope, job)
+                    _calls(sb).keep(scope, job)
                 return JobStart(f.pgid, f.mark)
     finally:
         sync.close()
@@ -842,6 +854,8 @@ def _code(e: SandboxError) -> str | None:
         return "key_conflict"
     if isinstance(e, DiskFullError):
         return "disk_full"
+    if isinstance(e, JobRunningError):
+        return "job_running"
     if isinstance(e, StdinClosedError):
         return "stdin_never_opened" if e.reason == "never_opened" else "stdin_closed"
     if isinstance(e, StdinGapError):
@@ -913,6 +927,8 @@ class Driver:
         # Public Sandbox.connect probes; the driver defers that until an op needs the endpoint
         # so hello/bad-request answers work without a live URL.
         self.sb: Any = None
+        self._handles = Handles()
+        self._ahandles = AsyncHandles()
 
     def _ensure_sync(self) -> Any:
         # Construct without probing: plan()/Jobs validate client-side first, so a bad job id
@@ -964,6 +980,8 @@ class Driver:
                 return {"id": id_, "ok": self.caps_result(sb.capabilities())}
             if op in _BULK_OPS:
                 return {"id": id_, "ok": _bulk_sync(op, req, self._ensure_sync())}
+            if op in HANDLE_OPS:
+                return {"id": id_, "ok": self._handles.run(op, req, self._ensure_sync())}
             # Validate the request before connecting so a bad payload is never a transport error.
             call, shape = plan(op, req)
             return {"id": id_, "ok": shape(call(self._ensure_sync()))}
@@ -984,6 +1002,9 @@ class Driver:
             if op in _BULK_OPS:
                 sb = await self._ensure_async()
                 return {"id": id_, "ok": await _bulk_async(op, req, sb)}
+            if op in HANDLE_OPS:
+                sb = await self._ensure_async()
+                return {"id": id_, "ok": await self._ahandles.run(op, req, sb)}
             call, shape = plan(op, req)
             sb = await self._ensure_async()
             result = call(sb)

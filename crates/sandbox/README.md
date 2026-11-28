@@ -6,7 +6,7 @@ exec protocol, with the file and job helpers an agent needs built on top of it. 
 Beyond agent itself runs in a sandbox, extracted so anything else can use it.
 
 ```rust,no_run
-use beyond_sandbox::exec_endpoint::jobs::{JobId, JobScope};
+use beyond_sandbox::exec_endpoint::jobs::JobScope;
 use beyond_sandbox::{FsBackend, Sandbox, TokenSource};
 
 #[tokio::main]
@@ -27,16 +27,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hit = beyond_sandbox::fs::query("hi", "/work".into(), 10);
     println!("{} matches", sb.files().search(&hit).await?.hits.len());
     let scope = JobScope::named("demo")?;
-    let id = JobId::fresh();
-    sb.jobs()?
-        .start(&scope, &id, "npm", ["run", "dev"])
+    let dev = sb
+        .jobs()?
+        .start(&scope, "npm", ["run", "dev"])
         .cwd("/work")
         .label("dev server")
         .run()
         .await?; // keeps running after this process exits
+    println!("{}", dev.cursor()); // keep this: `jobs.resume(&cursor)` continues from it
     Ok(())
 }
 ```
+
+## Jobs
+
+A job is a command the sandbox keeps: it runs until it exits or is killed, whatever happens to your process or your
+connection. [`Jobs::start`](Jobs::start) returns a [`Job`], a value (scope, id, mark, position) that holds no connection, so
+you can drop it and rebuild it from its cursor.
+
+```rust,no_run
+use beyond_sandbox::exec_endpoint::jobs::JobScope;
+use beyond_sandbox::{Chunk, Sandbox};
+
+async fn demo(sb: &Sandbox) -> std::io::Result<()> {
+    let jobs = sb.jobs()?;
+    let scope = JobScope::named("demo").map_err(std::io::Error::from)?;
+    let job = jobs.start(&scope, "make", ["-j8"]).run().await?;
+    // The output, to the job's end; a cut stream is reopened where it stopped, with no code from you.
+    // Dropping the future detaches and never kills: the job belongs to the sandbox.
+    let print = |c: Chunk<'_>| print!("{}", String::from_utf8_lossy(c.data));
+    let end = job.output(None, &print).await?;
+    println!("exit {}", end.code());
+    job.remove().await?; // this incarnation only
+    Ok(())
+}
+```
+
+| call                                                                                                         | what it does                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobs.start(&scope, program, args)` `.id() .cwd() .label() .env() .stdin() .pty() .idempotency_key() .run()` | start; a start carries an idempotency key, one per `run` unless you pass one                                                                   |
+| `job.output(from, &on_chunk)`                                                                                | the output from `from` (default: the handle's position) to the end; each `Chunk` is `{ stream, data, offset, end, dropped }`                   |
+| `job.collect(from, remove)`                                                                                  | `output` to the end, collected: `Collected { end, output, stdout, stderr, dropped }`                                                           |
+| `job.wait(remove)`                                                                                           | the end (`JobEnd::Exit(code)` or `Signal(n)`); memoized; never consumes output. Wrap in `tokio::time::timeout`: dropping detaches, never kills |
+| `job.info()`, `job.read(offset, max)`                                                                        | the job as `list` reports it; the wire's `read`                                                                                                |
+| `job.kill(remove)`, `job.signal("SIGINT")`                                                                   | TERM, grace, KILL over the group, and what survived; one signal, no grace                                                                      |
+| `job.remove()`                                                                                               | this incarnation, ended only: `JobError::Running` for a running job, `JobError::Gone` once it is gone or the id was reused                     |
+| `job.stdin_write(..)`, `stdin_end()`, `stdin_position()`, `stdin_write_at(at, ..)`                           | positional stdin                                                                                                                               |
+| `job.keep(num, kind, seen)`, `job.mark_seen(offset)`, `job.resize(cols, rows)`                               | hand the job to the sandbox; record what a person was shown; set a terminal's size                                                             |
+| `job.cursor()`, `jobs.resume(&cursor)`, `jobs.get(&scope, &id)`, `jobs.remove_ended(&scope)`                 | where the handle is, as a string to keep; continue exactly there; the current incarnation of an id                                             |
+
+A cursor (`j1.scope.id.mark.offset.check`) names one incarnation at one offset, so `resume` never re-reads or skips a byte and
+never reads a later job that reused the id (`JobError::Gone`); a cursor that was cut or changed is
+`ErrorKind::InvalidInput`. A terminal job (`.pty(PtySize)`) has one stream (`Stdout`; [`Job::is_terminal`]). The SIGTERM grace
+of `kill` is the wire's default of 300 ms; `NativeJobs::kill_grace` takes one. The client kernel
+(`crates/job-client`, proven in Verus) decides every reconnect, so a `JobEvent::At` tells the handle where the next byte
+is; the Rust surface keeps the wire's `SandboxJobs` below `Job` (`run_held`, `follow`, ...), which the agent uses.
 
 ## What is proven
 

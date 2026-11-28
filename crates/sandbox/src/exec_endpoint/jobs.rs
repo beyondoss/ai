@@ -263,6 +263,10 @@ pub enum JobError {
     StdinGap { text: String },
     /// A `resize` of a job with no terminal, an ended one or one whose terminal hung up (`409`).
     Conflict { text: String },
+    /// `remove` of a job that is still running: kill it first.
+    Running { text: String },
+    /// Output was lost (past the sandbox's retained window) and the caller asked for an error.
+    OutputLost { text: String },
 }
 
 impl JobError {
@@ -341,6 +345,8 @@ impl JobError {
             Self::StdinClosed { .. } => "stdin_closed",
             Self::StdinGap { .. } => "stdin_gap",
             Self::Conflict { .. } => "conflict",
+            Self::Running { .. } => "job_running",
+            Self::OutputLost { .. } => "output_lost",
         }
     }
 
@@ -349,6 +355,7 @@ impl JobError {
         match self {
             Self::Gone { .. } => "not_found",
             Self::DiskFull { .. } => "io",
+            Self::OutputLost { .. } => "output_lost",
             _ => "conflict",
         }
     }
@@ -357,7 +364,7 @@ impl JobError {
     /// `InvalidInput` for no stdin, `TimedOut` for a gap, `BrokenPipe` for closed).
     pub fn io_kind(&self) -> std::io::ErrorKind {
         use std::io::ErrorKind::{
-            AlreadyExists, BrokenPipe, InvalidInput, NotFound, StorageFull, TimedOut,
+            AlreadyExists, BrokenPipe, InvalidData, InvalidInput, NotFound, StorageFull, TimedOut,
         };
         match self {
             Self::Gone { .. } => NotFound,
@@ -368,7 +375,8 @@ impl JobError {
                 ..
             } => InvalidInput,
             Self::StdinGap { .. } => TimedOut,
-            Self::StdinClosed { .. } | Self::Conflict { .. } => BrokenPipe,
+            Self::StdinClosed { .. } | Self::Conflict { .. } | Self::Running { .. } => BrokenPipe,
+            Self::OutputLost { .. } => InvalidData,
         }
     }
 
@@ -385,7 +393,9 @@ impl JobError {
             | Self::DiskFull { text }
             | Self::StdinClosed { text, .. }
             | Self::StdinGap { text }
-            | Self::Conflict { text } => text,
+            | Self::Conflict { text }
+            | Self::Running { text }
+            | Self::OutputLost { text } => text,
         }
     }
 }
@@ -505,6 +515,8 @@ pub enum JobEvent<'a> {
     Started(u32, &'a str),
     /// An attach answered: the job's `mark` and the offset the stream starts at.
     Attached { mark: &'a str, from: u64 },
+    /// The offset of the first byte of the [`Self::Output`] that follows, as the client kernel counted it.
+    At(u64),
     /// Output, in order, and the stream it came from. Concatenated, the pieces are the job's
     /// combined output.
     Output(&'a [u8], Stream),
@@ -569,7 +581,9 @@ pub trait SandboxJobs: Send + Sync {
 
     /// [`Self::follow`] naming the incarnation it means (`mark`: a job of another mark is a not-found
     /// error and nothing is streamed) and whether to carry output (`false`: a status-only attach, which
-    /// starts at the job's current end). The first event is [`JobEvent::Attached`].
+    /// starts at the job's current end). The first event is [`JobEvent::Attached`]. `remove` deletes this
+    /// incarnation once its end was taken (the client kernel's remove-on-exit-read), and never another's.
+    #[allow(clippy::too_many_arguments)] // the request's parts, each used once
     async fn follow_marked(
         &self,
         scope: &JobScope,
@@ -577,6 +591,7 @@ pub trait SandboxJobs: Send + Sync {
         from: u64,
         mark: Option<&str>,
         output: bool,
+        remove: bool,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd>;
 

@@ -5,8 +5,11 @@ use std::time::Duration;
 
 use crate::exec::{ChunkSink, CommandRunner, ExecOutput, ExecResult};
 use crate::exec_endpoint::HttpExecRunner;
-use crate::exec_endpoint::jobs::{JobId, JobScope, JobSpec, SandboxJobs, Started};
+use crate::exec_endpoint::jobs::{
+    JobError, JobId, JobScope, JobSpec, JobStatus, PtySize, SandboxJobs,
+};
 use crate::fs::shell::ShellFs;
+use crate::job::{Job, Made};
 use crate::token::TokenSource;
 
 /// How long [`Command`] lets a command run unless told otherwise.
@@ -25,27 +28,29 @@ impl Jobs {
         exec.sandbox_jobs().map(Self)
     }
 
-    /// Start a job the sandbox keeps from the start (no hold). Returns its process group once it
-    /// runs. Same shape as the TypeScript/Python `jobs.start`: program + args, with optional
-    /// [`cwd`](StartJob::cwd) / [`label`](StartJob::label) before [`.run()`](StartJob::run).
+    /// Start a job the sandbox keeps from the start: it outlives this process and this connection. Same
+    /// shape as the TypeScript/Python `jobs.start`: program + args, then optional
+    /// [`id`](StartJob::id) / [`cwd`](StartJob::cwd) / [`label`](StartJob::label) /
+    /// [`env`](StartJob::env) / [`stdin`](StartJob::stdin) / [`pty`](StartJob::pty), then
+    /// [`.run()`](StartJob::run), which returns the [`Job`] handle.
     ///
     /// ```no_run
     /// # async fn demo(jobs: &beyond_sandbox::Jobs) -> std::io::Result<()> {
-    /// use beyond_sandbox::exec_endpoint::jobs::{JobId, JobScope};
+    /// use beyond_sandbox::exec_endpoint::jobs::JobScope;
     /// let scope = JobScope::named("demo").map_err(std::io::Error::from)?;
-    /// let id = JobId::fresh();
-    /// jobs.start(&scope, &id, "npm", ["run", "dev"])
+    /// let job = jobs
+    ///     .start(&scope, "npm", ["run", "dev"])
     ///     .cwd("/work")
     ///     .label("dev server")
     ///     .run()
     ///     .await?;
+    /// println!("{}", job.cursor());
     /// # Ok(())
     /// # }
     /// ```
     pub fn start<'a, I, S>(
         &'a self,
         scope: &'a JobScope,
-        id: &'a JobId,
         program: impl Into<String>,
         args: I,
     ) -> StartJob<'a>
@@ -56,7 +61,7 @@ impl Jobs {
         StartJob {
             jobs: self,
             scope,
-            id,
+            id: None,
             spec: JobSpec {
                 program: program.into(),
                 args: args.into_iter().map(Into::into).collect(),
@@ -69,6 +74,88 @@ impl Jobs {
             },
         }
     }
+
+    /// The current incarnation of `id`, from offset 0. [`JobError::Gone`] when there is none.
+    pub async fn get(&self, scope: &JobScope, id: &JobId) -> std::io::Result<Job> {
+        let found = self
+            .list(scope)
+            .await?
+            .into_iter()
+            .find(|j| &j.id == id)
+            .ok_or_else(|| {
+                JobError::gone(format!("job {id} does not exist in {}", scope.name())).into_io()
+            })?;
+        Ok(Job::new(
+            self.clone(),
+            scope.clone(),
+            id.clone(),
+            Made {
+                mark: found.mark,
+                pid: 0,
+                position: 0,
+                stdin: false,
+                pty: found.pty.is_some(),
+            },
+        ))
+    }
+
+    /// Exactly the incarnation and offset a [`Job::cursor`] named (it carries its own scope), after your own
+    /// restart. An id reused since is [`JobError::Gone`]; a cut or changed cursor is
+    /// [`std::io::ErrorKind::InvalidInput`].
+    pub async fn resume(&self, cursor: &str) -> std::io::Result<Job> {
+        let c = job_client::decode(cursor).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not a job cursor: {e:?}"),
+            )
+        })?;
+        let scope = JobScope::named(c.scope_str()).map_err(std::io::Error::from)?;
+        let id = JobId::parse(c.id_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad job id"))?;
+        let mark = c.mark_str();
+        let live = self
+            .list(&scope)
+            .await?
+            .into_iter()
+            .find(|j| j.id == id && j.mark == mark);
+        let Some(live) = live else {
+            return Err(JobError::gone(format!(
+                "job {id} is gone: it was removed, or the id names another job now"
+            ))
+            .into_io());
+        };
+        Ok(Job::new(
+            self.clone(),
+            scope,
+            id,
+            Made {
+                mark: mark.to_string(),
+                pid: 0,
+                position: c.offset(),
+                stdin: false,
+                pty: live.pty.is_some(),
+            },
+        ))
+    }
+
+    /// Delete every ended job of the scope. The ids removed.
+    pub async fn remove_ended(&self, scope: &JobScope) -> std::io::Result<Vec<JobId>> {
+        let ended: Vec<JobId> = self
+            .list(scope)
+            .await?
+            .into_iter()
+            .filter(|j| matches!(j.status, JobStatus::Ended(_) | JobStatus::Lost))
+            .map(|j| j.id)
+            .collect();
+        if ended.is_empty() {
+            return Ok(ended);
+        }
+        let r = self.remove(scope, &ended, &[]).await?;
+        Ok(ended
+            .into_iter()
+            .filter(|i| !r.running.contains(i) && !r.mismatch.contains(i))
+            .collect())
+    }
 }
 
 impl std::ops::Deref for Jobs {
@@ -78,16 +165,21 @@ impl std::ops::Deref for Jobs {
     }
 }
 
-/// A kept job as [`Jobs::start`] builds it. Configure with [`cwd`](Self::cwd) /
-/// [`label`](Self::label), then [`run`](Self::run).
+/// A kept job as [`Jobs::start`] builds it. Configure it, then [`run`](Self::run).
 pub struct StartJob<'a> {
     jobs: &'a Jobs,
     scope: &'a JobScope,
-    id: &'a JobId,
+    id: Option<JobId>,
     spec: JobSpec,
 }
 
 impl StartJob<'_> {
+    /// The job's name in its scope (omitted: a fresh one). An id that exists is [`JobError::Exists`].
+    pub fn id(mut self, id: JobId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
     /// Run in this directory.
     pub fn cwd(mut self, cwd: impl Into<String>) -> Self {
         self.spec.cwd = Some(cwd.into());
@@ -100,15 +192,46 @@ impl StartJob<'_> {
         self
     }
 
+    /// Run with this variable set, over the sandbox's own environment.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.spec.env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Keep the job's stdin open for [`Job::stdin_write`]. Default: it reads EOF at once.
+    pub fn stdin(mut self) -> Self {
+        self.spec.stdin_open = true;
+        self
+    }
+
+    /// Run on a terminal of this size; its output is one stream and stdin is the terminal's input.
+    pub fn pty(mut self, size: PtySize) -> Self {
+        self.spec.pty = Some(size);
+        self
+    }
+
     /// The start's idempotency key (see [`JobSpec::idempotency_key`]); omitted, one is generated for each `run`.
     pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.spec.idempotency_key = Some(key.into());
         self
     }
 
-    /// Start the kept job; returns its process group and mark once it runs.
-    pub async fn run(self) -> std::io::Result<Started> {
-        self.jobs.start_kept(self.scope, self.id, &self.spec).await
+    /// Start the kept job; returns its handle once it runs.
+    pub async fn run(self) -> std::io::Result<Job> {
+        let id = self.id.unwrap_or_else(JobId::fresh);
+        let started = self.jobs.start_kept(self.scope, &id, &self.spec).await?;
+        Ok(Job::new(
+            self.jobs.clone(),
+            self.scope.clone(),
+            id,
+            Made {
+                mark: started.mark,
+                pid: started.pgid,
+                position: 0,
+                stdin: self.spec.stdin_open || self.spec.pty.is_some(),
+                pty: self.spec.pty.is_some(),
+            },
+        ))
     }
 }
 

@@ -1,0 +1,628 @@
+import { concat, utf8 } from "./bytes.js";
+import {
+  InvalidRequestError,
+  JobGoneError,
+  JobRunningError,
+  OutputLostError,
+  ProtocolError,
+  TimeoutError,
+} from "./errors.js";
+import { held } from "./held.js";
+import type { HeldInit } from "./held.js";
+import type { JobCalls } from "./job-calls.js";
+import type { Kernel } from "./kernel/kernel.js";
+import { JOB_SIGNALS } from "./transport.js";
+import type {
+  AttachOptions,
+  JobFrame,
+  JobInfoWire,
+  JobState,
+  Survivor,
+} from "./transport.js";
+
+/** What you can send a job: the wire's set. */
+export type SignalName =
+  | "SIGHUP"
+  | "SIGINT"
+  | "SIGQUIT"
+  | "SIGUSR1"
+  | "SIGUSR2"
+  | "SIGTERM"
+  | "SIGKILL";
+
+/** How a job ended. */
+export interface JobEnd {
+  /** The exit code; `null` when a signal killed the shell. */
+  exitCode: number | null;
+  /** The Linux signal name that killed the shell (`"SIGKILL"`, `"SIGSEGV"`); `null` when it exited. */
+  signal: string | null;
+  /** The shell's status as the wire reports it: the exit code, or 128 plus the signal number. */
+  status: number;
+}
+
+/** A piece of a job's output. `T` is `Uint8Array`, or `string` with `encoding: "utf8"`. */
+export interface Chunk<T = Uint8Array> {
+  /** `"pty"` for a terminal job, whose output is one stream. */
+  stream: "stdout" | "stderr" | "pty";
+  data: T;
+  /** The absolute offset of `data`'s first byte (a byte offset, also with text). */
+  offset: number;
+  /** The offset of the next byte. */
+  end: number;
+  /** Bytes lost immediately before this chunk (almost always 0), the attach's own `from` gap included. */
+  dropped: number;
+}
+
+export interface OutputOptions {
+  /**
+   * Where to start, within this handle's incarnation (the handle holds the mark, so an offset can never land in a
+   * reused id's new job). Default: the handle's position. `"seen"`: the offset recorded by {@link Job.markSeen}.
+   * To continue after your own restart use {@link Jobs.resume} with {@link Job.cursor}, not a number.
+   */
+  from?: number | "seen";
+  /** Decode to text, with one streaming UTF-8 decoder per stream. Default: bytes. */
+  encoding?: "utf8";
+  /** What a gap does: `"report"` (default: `chunk.dropped`) or `"error"` ({@link OutputLostError}). */
+  gaps?: "report" | "error";
+  /** Heartbeat of the stream, whole seconds 1 to 240. */
+  heartbeatSeconds?: number;
+  /** Called while the endpoint is out of reach and the handle keeps trying. A status, not an end. */
+  onReconnecting?: AttachOptions["onReconnecting"];
+  /** Aborting ends the iteration (detaches). It never kills the job. */
+  signal?: AbortSignal;
+}
+
+export interface WaitOptions {
+  /** Stop waiting after this long: {@link TimeoutError}. The job is never killed. */
+  timeoutMs?: number;
+  /** Delete this incarnation once its end was handed to you (default off). */
+  remove?: boolean;
+  heartbeatSeconds?: number;
+  onReconnecting?: AttachOptions["onReconnecting"];
+  signal?: AbortSignal;
+}
+
+export interface CollectOptions {
+  from?: number;
+  remove?: boolean;
+  heartbeatSeconds?: number;
+  onReconnecting?: AttachOptions["onReconnecting"];
+  signal?: AbortSignal;
+}
+
+/** Everything a job wrote, and how it ended. */
+export interface Collected {
+  end: JobEnd;
+  /** Both streams, in order. */
+  output: Uint8Array;
+  stdout: Uint8Array;
+  stderr: Uint8Array;
+  /** Bytes lost before they could be read. */
+  dropped: number;
+}
+
+export interface KillOptions {
+  /** Milliseconds between SIGTERM and SIGKILL (default 300). */
+  graceMs?: number;
+  /** Also delete the job once its group is gone. */
+  remove?: boolean;
+}
+
+export interface KeepOptions {
+  num?: number;
+  kind?: string;
+  seen?: number;
+}
+
+/** A job as `list` and `info` report it. */
+export interface JobInfo {
+  id: string;
+  /** `"gone"` is never a value: it is {@link JobGoneError}. */
+  state: Exclude<JobState, "gone">;
+  /** The incarnation; opaque. */
+  mark: string;
+  command: string;
+  args: string[];
+  label: string;
+  pty: { cols: number; rows: number } | null;
+  /** Set once the shell has exited. */
+  end: JobEnd | null;
+  startedAt: Date;
+  endedAt: Date | null;
+  kept: boolean;
+  num: number | null;
+  kind: string | null;
+  seen: number;
+  /** The offset after the newest byte, and of the oldest byte still kept. */
+  outputEnd: number;
+  outputStart: number;
+}
+
+/** The job's stdin. Its decisions (a retry, a busy answer, a gap, the 128 KiB limit) are the client kernel's (`write.rs`). */
+export interface JobStdin {
+  /** Appends at the handle's position. */
+  write(data: Uint8Array | string): Promise<void>;
+  /** Closes stdin (wire `eof`). */
+  end(): Promise<void>;
+  /** The bytes applied so far (asks the sandbox once, for a handle from `get` or `resume`). */
+  position(): Promise<number>;
+  /** An explicit position, for a writer that tracks its own (wire `at`). */
+  writeAt(
+    at: number,
+    data: Uint8Array | string,
+    options?: { eof?: boolean },
+  ): Promise<{ written: number; closed: boolean }>;
+}
+
+const SIGNAL_NAMES: Record<number, string> = {
+  1: "SIGHUP",
+  2: "SIGINT",
+  3: "SIGQUIT",
+  4: "SIGILL",
+  5: "SIGTRAP",
+  6: "SIGABRT",
+  7: "SIGBUS",
+  8: "SIGFPE",
+  9: "SIGKILL",
+  10: "SIGUSR1",
+  11: "SIGSEGV",
+  12: "SIGUSR2",
+  13: "SIGPIPE",
+  14: "SIGALRM",
+  15: "SIGTERM",
+  16: "SIGSTKFLT",
+  17: "SIGCHLD",
+  18: "SIGCONT",
+  19: "SIGSTOP",
+  20: "SIGTSTP",
+  21: "SIGTTIN",
+  22: "SIGTTOU",
+  23: "SIGURG",
+  24: "SIGXCPU",
+  25: "SIGXFSZ",
+  26: "SIGVTALRM",
+  27: "SIGPROF",
+  28: "SIGWINCH",
+  29: "SIGIO",
+  30: "SIGPWR",
+  31: "SIGSYS",
+};
+
+/** The Linux name of signal `n`. The sandbox is Linux whatever the client is. */
+export function signalName(n: number): string {
+  return SIGNAL_NAMES[n] ?? `SIG${n}`;
+}
+
+function endOfFrame(f: JobFrame): JobEnd | undefined {
+  if (f.type === "exit") {
+    return { exitCode: f.code, signal: null, status: f.code };
+  }
+  if (f.type === "signal") {
+    return {
+      exitCode: null,
+      signal: signalName(f.signal),
+      status: 128 + f.signal,
+    };
+  }
+  return undefined;
+}
+
+/** A job as the wire lists it, in this surface's shape. */
+export function infoOf(w: JobInfoWire): JobInfo {
+  let end: JobEnd | null = null;
+  if (w.code !== null) {
+    end = w.signal !== undefined
+      ? { exitCode: null, signal: signalName(w.signal), status: w.code }
+      : { exitCode: w.code, signal: null, status: w.code };
+  }
+  return {
+    id: w.id,
+    state: w.state === "gone" ? "lost" : w.state,
+    mark: w.mark,
+    command: w.command,
+    args: w.args,
+    label: w.label,
+    pty: w.pty === undefined ? null : { cols: w.pty.cols, rows: w.pty.rows },
+    end,
+    startedAt: new Date(w.started * 1000),
+    endedAt: w.ended > 0 ? new Date(w.ended * 1000) : null,
+    kept: w.kept,
+    num: w.num,
+    kind: w.kind,
+    seen: w.seen,
+    outputEnd: w.outputEnd,
+    outputStart: w.outputStart,
+  };
+}
+
+function offsetOf(name: string, v: number): number {
+  if (!Number.isSafeInteger(v) || v < 0) {
+    throw new InvalidRequestError(`\`${name}\` must be a non-negative integer`);
+  }
+  return v;
+}
+
+/** An abort signal that fires after `ms` or when `outer` does, and what to release. */
+function deadline(
+  ms: number | undefined,
+  outer: AbortSignal | undefined,
+): { signal: AbortSignal | undefined; done(): void } {
+  if (ms === undefined) return { signal: outer, done: () => {} };
+  const c = new AbortController();
+  const t = setTimeout(
+    () => c.abort(new TimeoutError(`the job did not end within ${ms} ms`)),
+    ms,
+  );
+  (t as { unref?: () => void }).unref?.();
+  const onOuter = (): void => c.abort(outer?.reason);
+  if (outer?.aborted) onOuter();
+  outer?.addEventListener("abort", onOuter, { once: true });
+  return {
+    signal: c.signal,
+    done: () => {
+      clearTimeout(t);
+      outer?.removeEventListener("abort", onOuter);
+    },
+  };
+}
+
+/** After a stream detached: an abort is the caller's answer, so it is thrown as what it carries. */
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("aborted", "AbortError");
+  }
+}
+
+/**
+ * One job of the sandbox: a value (scope, id, mark, position) that holds no connection. Iterate
+ * {@link Job.output} and it opens a stream the client kernel keeps alive; stop and it detaches. A job is owned by
+ * the sandbox, so dropping a handle or breaking out of `output()` never kills it. Rebuild a handle from
+ * {@link Job.cursor} with {@link Jobs.resume}.
+ */
+export class Job {
+  readonly id: string;
+  readonly scope: string;
+  /** The job's leading process group. 0 for a handle from `get` or `resume`. */
+  readonly pid: number;
+  /** The incarnation of the id this handle names. */
+  readonly mark: string;
+  readonly stdin: JobStdin;
+  /** @internal */
+  protected readonly calls: JobCalls;
+  readonly #kernel: Kernel;
+  readonly #pty: boolean;
+  #position: number;
+  #end: JobEnd | undefined;
+  #written: number | undefined;
+
+  /** @internal Use {@link Jobs.start}, {@link Jobs.get} or {@link Jobs.resume}. */
+  constructor(
+    calls: JobCalls,
+    kernel: Kernel,
+    at: {
+      scope: string;
+      id: string;
+      mark: string;
+      pid: number;
+      position: number;
+      stdin: boolean | undefined;
+      pty: boolean;
+    },
+  ) {
+    this.calls = calls;
+    this.#kernel = kernel;
+    this.scope = at.scope;
+    this.id = at.id;
+    this.mark = at.mark;
+    this.pid = at.pid;
+    this.#position = at.position;
+    this.#pty = at.pty;
+    this.#written = at.stdin === true ? 0 : undefined;
+    this.stdin = {
+      write: (d) => this.#write(this.#written, d, false),
+      end: () => this.#write(this.#written, new Uint8Array(), true),
+      position: () => this.#position0(),
+      writeAt: async (at2, d, o) => {
+        const w = await this.#writeAt(at2, d, o?.eof === true);
+        return w;
+      },
+    };
+  }
+
+  /**
+   * Where this handle has delivered output up to, as a string to keep (`j1.scope.id.mark.offset.check`). Computed
+   * on read, so a loop that never reads it allocates nothing.
+   */
+  get cursor(): string {
+    const k = this.#kernel;
+    return k.cursorOf(
+      k.stateForAttach(this.mark, this.#position),
+      this.scope,
+      this.id,
+    );
+  }
+
+  /** @internal The furthest offset this handle delivered. */
+  get position(): number {
+    return this.#position;
+  }
+
+  #init(offset: number): HeldInit {
+    return {
+      flow: "attach",
+      scope: this.scope,
+      id: this.id,
+      offset,
+    };
+  }
+
+  /**
+   * The job's output from `from` (default: this handle's position) to its end. A cut stream is reopened where it
+   * stopped, with no code from you. Breaking out detaches; the job runs on. Several iterations at once are
+   * independent streams.
+   */
+  output(
+    options: OutputOptions & { encoding: "utf8" },
+  ): AsyncGenerator<Chunk<string>, void, void>;
+  output(options?: OutputOptions): AsyncGenerator<Chunk, void, void>;
+  // The implementation signature: both of the above.
+  async *output(
+    options: OutputOptions = {},
+  ): AsyncGenerator<Chunk<Uint8Array | string>, void, void> {
+    const from = options.from === "seen"
+      ? (await this.info()).seen
+      : offsetOf("from", options.from ?? this.#position);
+    const decoders = options.encoding === "utf8"
+      ? { stdout: new TextDecoder(), stderr: new TextDecoder() }
+      : undefined;
+    let dropped = 0;
+    const frames = held(this.calls.transport.jobs, this.#init(from), {
+      mark: this.mark,
+      ...this.#req(options),
+    });
+    try {
+      for await (const f of frames) {
+        if (f.type === "gap") {
+          if (options.gaps === "error") {
+            throw new OutputLostError(
+              `${f.bytes} bytes of job ${this.id}'s output were lost`,
+              f.bytes,
+              this.#position,
+            );
+          }
+          dropped += f.bytes;
+        } else if (f.type === "output") {
+          const at = f.at ?? this.#position;
+          const end = at + f.data.length;
+          this.#advance(end);
+          const stream = this.#pty ? "pty" : f.stream;
+          const data = decoders
+            ? decoders[f.stream].decode(f.data, { stream: true })
+            : f.data;
+          yield { stream, data, offset: at, end, dropped };
+          dropped = 0;
+        } else {
+          const e = endOfFrame(f);
+          if (e) this.#end = e;
+        }
+      }
+    } finally {
+      await frames.return();
+    }
+    throwIfAborted(options.signal);
+    if (decoders) {
+      for (const s of ["stdout", "stderr"] as const) {
+        const rest = decoders[s].decode();
+        if (rest !== "") {
+          yield {
+            stream: this.#pty ? "pty" : s,
+            data: rest,
+            offset: this.#position,
+            end: this.#position,
+            dropped: 0,
+          };
+        }
+      }
+    }
+    if (dropped > 0) {
+      // A gap closed the output with no byte after it: a chunk with no data says so.
+      yield {
+        stream: this.#pty ? "pty" : "stdout",
+        data: decoders ? "" : new Uint8Array(),
+        offset: this.#position,
+        end: this.#position,
+        dropped,
+      };
+    }
+  }
+
+  #advance(end: number): void {
+    if (end > this.#position) this.#position = end;
+  }
+
+  #req(o: {
+    heartbeatSeconds?: number;
+    onReconnecting?: AttachOptions["onReconnecting"];
+    signal?: AbortSignal;
+  }): AttachOptions {
+    return {
+      ...(o.heartbeatSeconds === undefined
+        ? {}
+        : { heartbeatSeconds: o.heartbeatSeconds }),
+      ...(o.onReconnecting === undefined
+        ? {}
+        : { onReconnecting: o.onReconnecting }),
+      ...(o.signal === undefined ? {} : { signal: o.signal }),
+    };
+  }
+
+  /** `output()` to the end plus {@link Job.wait}, in one result. */
+  async collect(options: CollectOptions = {}): Promise<Collected> {
+    const out: Uint8Array[] = [];
+    const so: Uint8Array[] = [];
+    const se: Uint8Array[] = [];
+    let dropped = 0;
+    let end: JobEnd | undefined;
+    const from = offsetOf("from", options.from ?? this.#position);
+    const frames = held(this.calls.transport.jobs, this.#init(from), {
+      mark: this.mark,
+      removeOnExit: options.remove === true,
+      ...this.#req(options),
+    });
+    try {
+      for await (const f of frames) {
+        if (f.type === "gap") dropped += f.bytes;
+        else if (f.type === "output") {
+          this.#advance((f.at ?? this.#position) + f.data.length);
+          out.push(f.data);
+          (f.stream === "stderr" ? se : so).push(f.data);
+        } else end = endOfFrame(f) ?? end;
+      }
+    } finally {
+      await frames.return();
+    }
+    throwIfAborted(options.signal);
+    if (end === undefined) {
+      throw new ProtocolError("the job stream ended before the job's end");
+    }
+    this.#end = end;
+    return {
+      end,
+      output: concat(out),
+      stdout: concat(so),
+      stderr: concat(se),
+      dropped,
+    };
+  }
+
+  /**
+   * The job's end. Memoized and side-effect free: it never consumes output and never kills. `remove: true` deletes
+   * this incarnation once the end was handed to you.
+   */
+  async wait(options: WaitOptions = {}): Promise<JobEnd> {
+    if (this.#end !== undefined && options.remove !== true) return this.#end;
+    const d = deadline(options.timeoutMs, options.signal);
+    let end: JobEnd | undefined;
+    const frames = held(this.calls.transport.jobs, this.#init(0), {
+      mark: this.mark,
+      output: false,
+      removeOnExit: options.remove === true,
+      ...this.#req({ ...options, ...(d.signal ? { signal: d.signal } : {}) }),
+    });
+    try {
+      for await (const f of frames) end = endOfFrame(f) ?? end;
+    } finally {
+      await frames.return();
+      d.done();
+    }
+    throwIfAborted(d.signal);
+    if (end === undefined) {
+      throw new ProtocolError("the job stream ended before the job's end");
+    }
+    this.#end = end;
+    return end;
+  }
+
+  /** The job as the sandbox lists it now. {@link JobGoneError} when it is gone or the id names another incarnation. */
+  async info(): Promise<JobInfo> {
+    const all = await this.calls.list(this.scope);
+    const w = all.find((j) => j.id === this.id);
+    if (w === undefined || w.mark !== this.mark) {
+      throw new JobGoneError(
+        `job ${this.id} is gone: it does not exist, was removed, or the id names another job now`,
+        this.id,
+      );
+    }
+    return infoOf(w);
+  }
+
+  /**
+   * Stop the job and every process it spawned: SIGTERM to the group, a grace, SIGKILL. Returns what survived.
+   * Killing an ended job is a no-op.
+   */
+  async kill(options: KillOptions = {}): Promise<Survivor[]> {
+    return this.calls.kill(this.scope, [this.id], {
+      ...(options.graceMs === undefined ? {} : { graceMs: options.graceMs }),
+      ...(options.remove === undefined ? {} : { remove: options.remove }),
+    });
+  }
+
+  /** Send one signal to the group, with no grace. `true` if the job was running and was signalled. */
+  async signal(name: SignalName): Promise<boolean> {
+    if (!(JOB_SIGNALS as string[]).includes(name)) {
+      throw new InvalidRequestError(
+        `unknown signal ${JSON.stringify(name)}: one of ${
+          JOB_SIGNALS.join(", ")
+        }`,
+      );
+    }
+    const sent = await this.calls.signal(this.scope, [this.id], name);
+    return sent.includes(this.id);
+  }
+
+  /**
+   * Delete this incarnation of the job and its output. A running job is {@link JobRunningError}; an id that
+   * names another job now is {@link JobGoneError}; an id with no job is a no-op.
+   */
+  async remove(): Promise<void> {
+    const r = await this.calls.remove(this.scope, [this.id], {
+      marks: { [this.id]: this.mark },
+    });
+    if (r.running.includes(this.id)) {
+      throw new JobRunningError(
+        `job ${this.id} is running: kill it first`,
+        this.id,
+      );
+    }
+    if (r.mismatch.includes(this.id)) {
+      throw new JobGoneError(
+        `job ${this.id}: the id names another job now`,
+        this.id,
+      );
+    }
+  }
+
+  /** Hand the job to the sandbox for good (wire `keep`), recording `num`, `kind` and `seen`. */
+  async keep(options: KeepOptions = {}): Promise<void> {
+    await this.calls.keep(this.scope, this.id, options);
+  }
+
+  /** Record the offset of the output a person has been shown (wire `seen`), for `output({ from: "seen" })`. */
+  async markSeen(offset: number): Promise<void> {
+    await this.calls.seen(this.scope, this.id, offsetOf("offset", offset));
+  }
+
+  async #position0(): Promise<number> {
+    if (this.#written !== undefined) return this.#written;
+    const w = await this.#writeAt(0, new Uint8Array(), false);
+    return w.written;
+  }
+
+  async #write(
+    at: number | undefined,
+    data: Uint8Array | string,
+    eof: boolean,
+  ): Promise<void> {
+    const start = at ?? await this.#position0();
+    await this.#writeAt(start, data, eof);
+  }
+
+  async #writeAt(
+    at: number,
+    data: Uint8Array | string,
+    eof: boolean,
+  ): Promise<{ written: number; closed: boolean }> {
+    const bytes = typeof data === "string" ? utf8(data) : data;
+    const w = await this.calls.writeStdin(this.scope, this.id, at, bytes, eof);
+    this.#written = w.written;
+    return w;
+  }
+}
+
+/** A job on a terminal: its output is one stream (`"pty"`) and stdin is the terminal's input. */
+export class PtyJob extends Job {
+  /** Set the terminal's size. Absolute, so a retry changes nothing. */
+  async resize(cols: number, rows: number): Promise<void> {
+    await this.calls.resize(this.scope, this.id, cols, rows);
+  }
+}

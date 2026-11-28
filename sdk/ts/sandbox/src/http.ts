@@ -24,7 +24,7 @@ import {
   isJobId,
   JOB_SIGNALS,
   type JobChunk,
-  type JobInfo,
+  type JobInfoWire,
   type JobOpen,
   type JobOpened,
   type JobOps,
@@ -980,10 +980,10 @@ class HttpJobs implements JobOps {
     };
   }
 
-  async list(scope: string, req?: ReqOptions): Promise<JobInfo[]> {
+  async list(scope: string, req?: ReqOptions): Promise<JobInfoWire[]> {
     const v = await this.t.jobCall(this.job("list", scope), req);
     if (!Array.isArray(v.jobs)) throw badJob("list", v);
-    const out: JobInfo[] = [];
+    const out: JobInfoWire[] = [];
     for (const j of v.jobs) {
       if (!isRecord(j) || typeof j.id !== "string" || !isJobId(j.id)) continue;
       const st = jobState(j.state, j.code);

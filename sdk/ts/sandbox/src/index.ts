@@ -8,11 +8,13 @@ export type {
   Frame,
   JobChunk,
   JobFrame,
-  JobInfo,
+  JobInfoWire,
   JobOps,
   JobSpec,
   JobState,
   KeepFields,
+  PtyInfo,
+  PtySize,
   ReqOptions,
   RunOptions,
   RunResult,
@@ -48,13 +50,22 @@ export type {
   Stat,
 } from "./files.js";
 
-export { Jobs } from "./jobs.js";
+export { Job, PtyJob, signalName } from "./job.js";
 export type {
-  JobOutput,
-  JobReadOptions,
+  Chunk,
+  Collected,
+  CollectOptions,
+  JobEnd,
+  JobInfo,
+  JobStdin,
+  KeepOptions,
   KillOptions,
-  WipeOptions,
-} from "./jobs.js";
+  OutputOptions,
+  SignalName,
+  WaitOptions,
+} from "./job.js";
+export { Jobs } from "./jobs.js";
+export type { JobStartOptions, PtyStartOptions } from "./jobs.js";
 
 export type {
   SearchEngine,
@@ -76,10 +87,12 @@ export {
   IsDirectoryError,
   JobExistsError,
   JobGoneError,
+  JobRunningError,
   KeyConflictError,
   NotADirectoryError,
   NotFoundError,
   NotOfferedError,
+  OutputLostError,
   PermissionDeniedError,
   ProtocolError,
   SandboxError,

@@ -1,0 +1,1612 @@
+{
+  "suite": "job-handle",
+  "version": 1,
+  "description": "The public Job handle: start, output, collect, wait, info, kill, signal, remove, cursor and resume, keep and seen, stdin and terminal, over every client. The ops are the `handle_*` ops of DRIVER.md (\"Job handles\").",
+  "scenarios": [
+    {
+      "id": "job-handle.happy-path",
+      "description": "Start, read the output to its end, then wait: the output is the job's two streams, the end is its exit code, and wait leaves the output readable (it never consumes it).",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "hp01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo out; sleep 0.3; echo err >&2; exit 3"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          },
+          "save": {
+            "mark": "mark"
+          }
+        },
+        {
+          "id": "output",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "output_utf8": "out\n",
+              "stderr_utf8": "err\n",
+              "dropped": 0,
+              "first_offset": 0,
+              "end_offset": 8,
+              "end": {
+                "exit_code": 3,
+                "signal": null,
+                "status": 3
+              }
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 3,
+              "signal": null,
+              "status": 3
+            }
+          }
+        },
+        {
+          "id": "wait-again",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 3,
+              "signal": null,
+              "status": 3
+            }
+          }
+        },
+        {
+          "id": "again-from-zero",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "from": 0,
+          "expect": {
+            "ok": {
+              "output_utf8": "out\n",
+              "stderr_utf8": "err\n"
+            }
+          }
+        },
+        {
+          "id": "info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "id": "hp01",
+              "state": "ended",
+              "mark": "${mark}",
+              "command": "sh",
+              "end": {
+                "exit_code": 3,
+                "signal": null,
+                "status": 3
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.chunks-carry-offsets",
+      "description": "Output arrives in chunks whose offsets are contiguous from 0, and a read from an offset starts there.",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "of01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "printf abcd; sleep 0.3; printf efgh"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "whole",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "output_utf8": "abcdefgh",
+              "first_offset": 0,
+              "end_offset": 8,
+              "dropped": 0,
+              "chunks": {
+                "$gte": 1
+              },
+              "streams": [
+                "stdout"
+              ],
+              "end": {
+                "exit_code": 0,
+                "signal": null,
+                "status": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "from-3",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "from": 3,
+          "expect": {
+            "ok": {
+              "output_utf8": "defgh",
+              "first_offset": 3,
+              "end_offset": 8,
+              "dropped": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.text-mode-keeps-byte-offsets",
+      "description": "With text, the output is decoded to a string and offsets stay byte offsets: 'héllo' is 6 bytes.",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "tx01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "printf 'h\\303\\251llo'"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "text",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "text": true,
+          "expect": {
+            "ok": {
+              "text": "héllo",
+              "end_offset": 6,
+              "first_offset": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.detach-then-resume-by-cursor",
+      "description": "Leaving output() early detaches and never kills the job; the cursor names the incarnation and the offset, and a new handle from it continues exactly there (nothing shown twice, nothing skipped). A cursor with anything added is refused.",
+      "requires": {
+        "features": [
+          "job_handle_cursor"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "cu01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "printf aaaa; sleep 1; printf bbbb"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "first-part",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "stop_after_bytes": 4,
+          "save": {
+            "c": "cursor"
+          },
+          "expect": {
+            "ok": {
+              "output_utf8": "aaaa",
+              "end": {
+                "$absent": true
+              },
+              "end_offset": 4,
+              "cursor": {
+                "$re": "^j1\\."
+              }
+            }
+          }
+        },
+        {
+          "id": "still-running",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "state": "running"
+            }
+          }
+        },
+        {
+          "id": "resume",
+          "op": "handle_resume",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "cursor": "${c}",
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "rest",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "output_utf8": "bbbb",
+              "first_offset": 4,
+              "end_offset": 8,
+              "end": {
+                "exit_code": 0,
+                "signal": null,
+                "status": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "changed-cursor",
+          "op": "handle_resume",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "cursor": "${c}0",
+          "expect": {
+            "error": {
+              "kind": "invalid_request"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.a-cursor-names-its-incarnation",
+      "description": "A cursor resumes only the incarnation it named: after the job was removed and its id reused, resume, info and remove of the old handle all say the job is gone, and the new job is untouched.",
+      "requires": {
+        "features": [
+          "job_handle_cursor",
+          "job_errors"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "ri01",
+          "command": "true",
+          "args": [],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          },
+          "save": {
+            "mark": "mark",
+            "c": "cursor"
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 0
+            }
+          }
+        },
+        {
+          "id": "remove",
+          "op": "handle_remove",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "reuse",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "ri01",
+          "command": "sleep",
+          "args": [
+            "30"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "resume-old",
+          "op": "handle_resume",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "cursor": "${c}",
+          "expect": {
+            "error": {
+              "kind": "not_found",
+              "code": "job_gone"
+            }
+          }
+        },
+        {
+          "id": "info-old",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "error": {
+              "kind": "not_found",
+              "code": "job_gone"
+            }
+          }
+        },
+        {
+          "id": "remove-old",
+          "op": "handle_remove",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "error": {
+              "kind": "not_found",
+              "code": "job_gone"
+            }
+          }
+        },
+        {
+          "id": "new-job-untouched",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "state": "running",
+              "mark": {
+                "$not": "${mark}"
+              }
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.wait-times-out-without-killing",
+      "description": "wait with a deadline gives up with a timeout and leaves the job running; the end, once it comes, is memoized and a signal is named by its Linux name, with no exit code.",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "wt01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 30"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "wait-times-out",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "timeout_ms": 300,
+          "expect": {
+            "error": {
+              "kind": "timeout"
+            }
+          }
+        },
+        {
+          "id": "still-running",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "state": "running"
+            }
+          }
+        },
+        {
+          "id": "kill-signal",
+          "op": "handle_signal",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "name": "SIGKILL",
+          "expect": {
+            "ok": {
+              "sent": true
+            }
+          }
+        },
+        {
+          "id": "end",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": null,
+              "signal": "SIGKILL",
+              "status": 137
+            }
+          }
+        },
+        {
+          "id": "memoized",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": null,
+              "signal": "SIGKILL",
+              "status": 137
+            }
+          }
+        },
+        {
+          "id": "signal-ended",
+          "op": "handle_signal",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "name": "SIGTERM",
+          "expect": {
+            "ok": {
+              "sent": false
+            }
+          }
+        },
+        {
+          "id": "bad-signal",
+          "op": "handle_signal",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "name": "SIGWINCH",
+          "expect": {
+            "error": {
+              "kind": "invalid_request"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.a-shell-killed-by-a-signal-has-no-exit-code",
+      "description": "exit_code is null and signal is the name when a signal killed the shell; a job that exited 143 by itself has a code and no signal.",
+      "steps": [
+        {
+          "id": "signalled",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "sg01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "kill -TERM $$"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "signalled-end",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": null,
+              "signal": "SIGTERM",
+              "status": 143
+            }
+          }
+        },
+        {
+          "id": "exited",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "sg02",
+          "command": "sh",
+          "args": [
+            "-c",
+            "exit 143"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "exited-end",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "exit_code": 143,
+              "signal": null,
+              "status": 143
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.kill-takes-the-whole-group",
+      "description": "kill stops the job and every process it spawned: nothing survives, and the job is ended.",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "kl01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 60 & sleep 60"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        },
+        {
+          "id": "ended",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "state": "ended"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.remove-refuses-a-running-job",
+      "description": "remove of a running job is an error, not a silent no-op; once the job ended it succeeds, and removing it again is a no-op.",
+      "requires": {
+        "features": [
+          "job_errors"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "rm01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 30"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "running",
+          "op": "handle_remove",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "error": {
+              "kind": "conflict",
+              "code": "job_running"
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "status": {
+                "$gte": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "remove",
+          "op": "handle_remove",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "remove-again",
+          "op": "handle_remove",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "none-left",
+          "op": "handles_list",
+          "scope": "${SCOPE}",
+          "expect": {
+            "ok": {
+              "jobs": {
+                "$len": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.reading-the-end-can-remove-the-job",
+      "description": "collect with remove, and wait with remove, delete the job's incarnation once the end was handed over: nothing else is removed and the job is then gone.",
+      "requires": {
+        "features": [
+          "job_handle_remove_on_exit"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start-a",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "ro01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo out; echo err >&2"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "collect",
+          "op": "handle_collect",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "remove": true,
+          "expect": {
+            "ok": {
+              "stdout_utf8": "out\n",
+              "stderr_utf8": "err\n",
+              "end": {
+                "exit_code": 0,
+                "signal": null,
+                "status": 0
+              },
+              "dropped": 0
+            }
+          }
+        },
+        {
+          "id": "start-b",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "ro02",
+          "command": "sh",
+          "args": [
+            "-c",
+            "exit 2"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "remove": true,
+          "expect": {
+            "ok": {
+              "exit_code": 2,
+              "signal": null,
+              "status": 2
+            }
+          }
+        },
+        {
+          "id": "none-left",
+          "op": "handles_list",
+          "scope": "${SCOPE}",
+          "expect": {
+            "ok": {
+              "jobs": {
+                "$len": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "end-is-remembered",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "exit_code": 2,
+              "signal": null,
+              "status": 2
+            }
+          }
+        },
+        {
+          "id": "gone",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "error": {
+              "kind": "not_found"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.collect-returns-both-streams-in-order",
+      "description": "collect is output to the end plus the end, in one result; the combined output is in order.",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "co01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo one; sleep 0.2; echo two >&2; sleep 0.2; echo three"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "collect",
+          "op": "handle_collect",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "output_utf8": "one\ntwo\nthree\n",
+              "stdout_utf8": "one\nthree\n",
+              "stderr_utf8": "two\n",
+              "end": {
+                "exit_code": 0,
+                "signal": null,
+                "status": 0
+              },
+              "dropped": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.get-names-the-current-incarnation",
+      "description": "get is the job called id now, from offset 0; an id with no job is gone.",
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "ge01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "printf hi"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          },
+          "save": {
+            "mark": "mark"
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 0
+            }
+          }
+        },
+        {
+          "id": "get",
+          "op": "handle_get",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "ge01",
+          "expect": {
+            "ok": {
+              "id": "ge01",
+              "mark": "${mark}"
+            }
+          }
+        },
+        {
+          "id": "output",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "output_utf8": "hi",
+              "first_offset": 0
+            }
+          }
+        },
+        {
+          "id": "missing",
+          "op": "handle_get",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "job": "nope",
+          "expect": {
+            "error": {
+              "kind": "not_found"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.remove-ended-and-wipe-clear-the-scope",
+      "description": "removeEnded deletes only ended jobs and says which; wipe kills and deletes the rest.",
+      "steps": [
+        {
+          "id": "start-a",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "re01",
+          "command": "true",
+          "args": [],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "start-r",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "r",
+          "job": "re02",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 30"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 0
+            }
+          }
+        },
+        {
+          "id": "remove-ended",
+          "op": "handles_remove_ended",
+          "scope": "${SCOPE}",
+          "expect": {
+            "ok": {
+              "removed": [
+                "re01"
+              ]
+            }
+          }
+        },
+        {
+          "id": "one-left",
+          "op": "handles_list",
+          "scope": "${SCOPE}",
+          "expect": {
+            "ok": {
+              "jobs": {
+                "$len": 1
+              }
+            }
+          }
+        },
+        {
+          "id": "wipe",
+          "op": "handles_wipe",
+          "scope": "${SCOPE}",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        },
+        {
+          "id": "none-left",
+          "op": "handles_list",
+          "scope": "${SCOPE}",
+          "expect": {
+            "ok": {
+              "jobs": {
+                "$len": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.a-start-sent-again-with-its-key-runs-once",
+      "description": "A start with the same idempotency key returns the same job and runs nothing twice; the key of another command is refused.",
+      "requires": {
+        "features": [
+          "job_start_key"
+        ]
+      },
+      "steps": [
+        {
+          "id": "first",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "ik01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo run >> \"${ROOT}/mark\"; sleep 30"
+          ],
+          "idempotency_key": "hk-${SCOPE}",
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          },
+          "save": {
+            "mark": "mark"
+          }
+        },
+        {
+          "id": "again",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "ik01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo run >> \"${ROOT}/mark\"; sleep 30"
+          ],
+          "idempotency_key": "hk-${SCOPE}",
+          "expect": {
+            "ok": {
+              "mark": "${mark}"
+            }
+          }
+        },
+        {
+          "id": "other-command",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "job": "ik01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo other"
+          ],
+          "idempotency_key": "hk-${SCOPE}",
+          "expect": {
+            "error": {
+              "detail": {
+                "$contains": "different command"
+              }
+            }
+          }
+        },
+        {
+          "id": "ran-once",
+          "op": "exec",
+          "command": "sh",
+          "args": [
+            "-c",
+            "wc -l < \"$1/mark\"",
+            "sh",
+            "${ROOT}"
+          ],
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "exit_code": 0,
+              "stdout_utf8": {
+                "$re": "^\\s*1\\s*$"
+              }
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.stdin-appends-at-the-handle-position",
+      "description": "stdin.write appends at the handle's position, so a second handle for the same job asks first and continues after it; an explicit position writes there; end closes stdin and the job sees EOF; a write after that is refused.",
+      "requires": {
+        "features": [
+          "job_stdin"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "in01",
+          "command": "cat",
+          "args": [],
+          "stdin": true,
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "write",
+          "op": "handle_stdin_write",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "data_b64": "aGVsbG8g",
+          "expect": {
+            "ok": {
+              "written": 6
+            }
+          }
+        },
+        {
+          "id": "get",
+          "op": "handle_get",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "in01",
+          "expect": {
+            "ok": {
+              "id": "in01"
+            }
+          }
+        },
+        {
+          "id": "position",
+          "op": "handle_stdin_position",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "written": 6
+            }
+          }
+        },
+        {
+          "id": "write-other",
+          "op": "handle_stdin_write",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "data_b64": "d29ybGQ=",
+          "expect": {
+            "ok": {
+              "written": 11
+            }
+          }
+        },
+        {
+          "id": "write-at",
+          "op": "handle_stdin_write",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "at": 11,
+          "data_b64": "IQ==",
+          "expect": {
+            "ok": {
+              "written": 12,
+              "closed": false
+            }
+          }
+        },
+        {
+          "id": "end",
+          "op": "handle_stdin_end",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "collect",
+          "op": "handle_collect",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "output_utf8": "hello world!",
+              "end": {
+                "exit_code": 0,
+                "signal": null,
+                "status": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "closed",
+          "op": "handle_stdin_write",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "at": 12,
+          "data_b64": "eA==",
+          "expect": {
+            "error": {
+              "kind": "conflict"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.keep-and-seen-are-what-list-reports",
+      "description": "keep records the number and kind, markSeen the offset a person was shown, and output from seen starts there.",
+      "requires": {
+        "features": [
+          "job_handle_keep"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "ks01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "printf abcdef"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 0
+            }
+          }
+        },
+        {
+          "id": "keep",
+          "op": "handle_keep",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "num": 7,
+          "kind": "bash",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "seen",
+          "op": "handle_mark_seen",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "offset": 3,
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "kept": true,
+              "num": 7,
+              "kind": "bash",
+              "seen": 3
+            }
+          }
+        },
+        {
+          "id": "from-seen",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "from": "seen",
+          "expect": {
+            "ok": {
+              "output_utf8": "def",
+              "first_offset": 3
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.a-terminal-job-has-one-stream-and-resizes",
+      "description": "A job on a terminal reports one stream, 'pty'; resize is absolute and shows in info; a handle from get is a terminal too.",
+      "requires": {
+        "features": [
+          "job_pty",
+          "job_handle_keep"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "pt01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo hi; sleep 1"
+          ],
+          "pty": {
+            "cols": 80,
+            "rows": 24
+          },
+          "expect": {
+            "ok": {
+              "pty": {
+                "cols": 80,
+                "rows": 24
+              }
+            }
+          }
+        },
+        {
+          "id": "resize",
+          "op": "handle_resize",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "cols": 100,
+          "rows": 30,
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "pty": {
+                "cols": 100,
+                "rows": 30
+              }
+            }
+          }
+        },
+        {
+          "id": "collect",
+          "op": "handle_collect",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "output_utf8": {
+                "$contains": "hi"
+              }
+            }
+          }
+        },
+        {
+          "id": "get",
+          "op": "handle_get",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "pt01",
+          "expect": {
+            "ok": {
+              "id": "pt01"
+            }
+          }
+        },
+        {
+          "id": "one-stream",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "streams": [
+                "pty"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.lost-output-is-reported-or-an-error",
+      "description": "When the sandbox no longer holds the first bytes, they are reported as dropped on the first chunk and the offsets skip them; with gaps=error it is an output_lost error.",
+      "requires": {
+        "features": [
+          "job_handle_gap"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "gp01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "head -c 10485760 /dev/zero | tr '\\\\0' 'x'; echo"
+          ],
+          "expect": {
+            "ok": {
+              "mark": {
+                "$re": "^[0-9a-f]+$"
+              }
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "exit_code": 0
+            }
+          }
+        },
+        {
+          "id": "report",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "from": 0,
+          "expect": {
+            "ok": {
+              "dropped": {
+                "$gt": 0
+              },
+              "first_offset": {
+                "$gt": 0
+              },
+              "end_offset": 10485761
+            }
+          }
+        },
+        {
+          "id": "error",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "from": 0,
+          "gaps": "error",
+          "expect": {
+            "error": {
+              "kind": "output_lost"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

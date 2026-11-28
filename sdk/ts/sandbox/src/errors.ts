@@ -14,7 +14,8 @@ export type ErrorKind =
   | "protocol"
   | "endpoint"
   | "not_offered"
-  | "invalid_request";
+  | "invalid_request"
+  | "output_lost";
 
 /** Every failure this package reports. `kind` is the spec's error kind; `detail` is free text. */
 export class SandboxError extends Error {
@@ -193,6 +194,34 @@ export class DiskFullError extends IoError {
  * closed, the job ended or its reader left (`closed`). Retrying cannot succeed. `written` is the
  * stream's length applied so far, when the endpoint says.
  */
+/** `remove` of a job that is still running: kill it first. */
+export class JobRunningError extends ConflictError {
+  readonly id: string;
+
+  constructor(detail: string, id: string, options?: { cause?: unknown }) {
+    super(detail, options);
+    this.id = id;
+  }
+}
+
+/** Output was lost (past the sandbox's retained window) and the caller asked for `gaps: "error"`. */
+export class OutputLostError extends SandboxError {
+  /** How many bytes were lost, and the offset the loss was found at. */
+  readonly bytes: number;
+  readonly offset: number;
+
+  constructor(
+    detail: string,
+    bytes: number,
+    offset: number,
+    options?: { cause?: unknown },
+  ) {
+    super("output_lost", detail, options);
+    this.bytes = bytes;
+    this.offset = offset;
+  }
+}
+
 export class StdinClosedError extends ConflictError {
   readonly reason: "closed" | "never_opened" | "hung_up";
   readonly written: number | undefined;
@@ -264,6 +293,8 @@ export function errorFor(
       return new NotOfferedError(detail, o);
     case "invalid_request":
       return new InvalidRequestError(detail, o);
+    case "output_lost":
+      return new OutputLostError(detail, 0, 0, o);
   }
 }
 

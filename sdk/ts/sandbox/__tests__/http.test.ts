@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { text, utf8 } from "../src/bytes.js";
 import { decodeFrameLine, excerpt, HttpTransport } from "../src/http.js";
-import { Jobs } from "../src/jobs.js";
+import { JobCalls } from "../src/job-calls.js";
 import type { Frame } from "../src/transport.js";
 import { fakeEndpoint, json, ok } from "./fake-endpoint.js";
 
@@ -458,7 +458,9 @@ describe("HttpTransport.jobs", () => {
     });
     const t = new HttpTransport({ url: e.url, maxResponseBytes: 10 });
     expect(
-      await kindOf(new Jobs(t).start("scope-1", "job1", { command: "true" })),
+      await kindOf(
+        new JobCalls(t).start("scope-1", "job1", { command: "true" }),
+      ),
     )
       .toBe("too_large");
   });
@@ -467,7 +469,7 @@ describe("HttpTransport.jobs", () => {
     const e = await endpoint((_, res) => json(res, 200, { started: 1 }));
     const run = async () => {
       for await (
-        const f of new Jobs(new HttpTransport({ url: e.url })).follow(
+        const f of new JobCalls(new HttpTransport({ url: e.url })).follow(
           "scope-1",
           "job1",
           0,
