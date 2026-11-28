@@ -528,3 +528,46 @@ async fn a_yielded_job_whose_shell_exits_leaving_a_process_is_noticed_as_adopted
     assert!(carry.contains("left running by its command"), "{carry}");
     ok(jobs.run(json!({ "job": 1, "kill": true })).await);
 }
+
+/// A parked-able job with no process behind it: only the table's decisions are under test.
+fn table_job(table: &Arc<BashJobs>, command: &str) -> Job {
+    Job {
+        id: None,
+        kind: JobKind::Background,
+        shared: Arc::new(JobShared::new(false, table)),
+        handle: tokio::spawn(std::future::pending::<()>()),
+        started: Instant::now(),
+        reminded: false,
+        command: command.to_string(),
+    }
+}
+
+/// B1 in the table: a start at the limit is refused and no running job leaves the table to make room.
+/// Red under `--features mut_start_stops_oldest` (the kernel's table drops the oldest job and the
+/// production table follows), green without it.
+#[tokio::test]
+async fn a_start_at_the_limit_stops_no_running_job() {
+    let jobs = Arc::new(BashJobs::new(
+        super::super::bash_jobs::EndPolicy::KeepRunning,
+    ));
+    for i in 0..MAX_RUNNING_JOBS {
+        assert!(
+            jobs.park_intended(table_job(&jobs, &format!("sleep {i}")))
+                .is_ok()
+        );
+    }
+    let refused = jobs.park_intended(table_job(&jobs, "sleep 99"));
+    assert!(refused.is_err(), "the start at the limit is refused");
+    let running = jobs.at_limit().expect("MAX_RUNNING_JOBS still run");
+    assert_eq!(
+        running.matches("job ").count(),
+        MAX_RUNNING_JOBS,
+        "{running}"
+    );
+    assert!(
+        running.starts_with("job 1 "),
+        "the oldest still runs: {running}"
+    );
+    drop(refused);
+    jobs.stop_all();
+}

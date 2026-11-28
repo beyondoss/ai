@@ -282,6 +282,7 @@ mut_cancel_skips_kill = []
 # Mutations of the bash kernel (`crates/bash-gate`): the bash limit and idle-yield tests go red under them.
 mut_gate_ignores_limit = ["beyond-bash-gate/mut_gate_ignores_limit"]
 mut_quiet_never_hands_back = ["beyond-bash-gate/mut_quiet_never_hands_back"]
+mut_start_stops_oldest = ["beyond-bash-gate/mut_start_stops_oldest"]
 mut_cwd_ignores_root = ["beyond-bash-gate/mut_cwd_ignores_root"]
 mut_command_entry_refused = ["beyond-bash-gate/mut_command_entry_refused"]
 mut_told_ignores_transcript = ["beyond-bash-gate/mut_told_ignores_transcript"]

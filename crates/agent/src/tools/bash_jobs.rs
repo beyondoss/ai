@@ -806,18 +806,23 @@ impl BashJobs {
     /// jobs to report.
     pub(crate) fn park_intended(&self, mut job: Job) -> Result<u64, (Job, String)> {
         let mut table = lock(&self.table);
-        // The kernel decides what a start does to the table of running ids; the table here only follows.
+        // The kernel decides what a start does to the table of running ids, and the table here takes
+        // its answer: a running job the kernel's table no longer holds is stopped (below, through the
+        // one stop path). `bash_gate::start`'s frame proves that set empty, so a start at the limit
+        // is refused and nothing running is touched.
         let mut ids: Vec<u64> = table
             .iter()
             .filter(|(_, p)| !p.job.shared.ended())
             .map(|(id, _)| *id)
             .collect();
+        let before = ids.clone();
         let would_be = job
             .id
             .unwrap_or_else(|| self.next.load(Ordering::Relaxed) + 1);
         if bash_gate::start(&mut ids, would_be) == bash_gate::Admit::Refuse {
             return Err((job, running_jobs(&table).join(", ")));
         }
+        let dropped: Vec<u64> = before.into_iter().filter(|id| !ids.contains(id)).collect();
         let id = self.assign_id(&mut job);
         let mut parked = Parked::new(job);
         // Its adoption or start was this call's own result (a background command's shell may also
@@ -826,6 +831,9 @@ impl BashJobs {
         parked.orphan_notified = true;
         table.insert(id, parked);
         drop(table);
+        if !dropped.is_empty() {
+            self.stop_where(|id, _| dropped.contains(&id));
+        }
         Ok(id)
     }
 
@@ -887,11 +895,16 @@ impl BashJobs {
     /// Take the jobs `which` selects out of the table, kill those still running (each blocking
     /// until its processes are gone), and say which those were.
     fn stop(&self, which: impl Fn(&Parked) -> bool) -> Vec<StoppedJob> {
+        self.stop_where(|_, p| which(p))
+    }
+
+    /// [`Self::stop`], the selection given the job's id as well.
+    fn stop_where(&self, which: impl Fn(u64, &Parked) -> bool) -> Vec<StoppedJob> {
         let taken: Vec<(u64, Parked)> = {
             let mut table = lock(&self.table);
             let ids: Vec<u64> = table
                 .iter()
-                .filter(|(_, p)| which(p))
+                .filter(|(id, p)| which(**id, p))
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter()
