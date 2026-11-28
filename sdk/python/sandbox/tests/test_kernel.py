@@ -161,3 +161,12 @@ def test_the_frame_encodings_are_the_codec_layout() -> None:
     assert K.Frame.started("ab", True) == b"\1\2ab" + b"\0" * 30 + b"\1\0\0"
     assert K.Frame.started("ab", False, False, True) == b"\1\2ab" + b"\0" * 30 + b"\0\0\1"
     assert K.Frame.started("ab", False, True) == b"\1\2ab" + b"\0" * 30 + b"\0\1\0"
+
+
+def test_the_kernel_reads_a_cursor_and_refuses_a_malformed_one() -> None:
+    k = K.load()
+    cursor = k.cursor_of(k.state_for_attach("00ff1a", 4096, K.Policy()), "sc", "id1")
+    assert k.decode_cursor(cursor) == ("sc", "id1", "00ff1a", 4096)
+    for bad in (cursor[:-1], cursor + "0", "", "j1.x", cursor.replace("id1", "id2")):
+        with pytest.raises(ProtocolError):
+            k.decode_cursor(bad)

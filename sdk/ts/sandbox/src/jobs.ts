@@ -146,13 +146,13 @@ export class Jobs {
    */
   async resume(cursor: string): Promise<Job> {
     const k = await Kernel.load();
+    let c: { scope: string; id: string; mark: string; offset: number };
     try {
-      // The kernel refuses anything that is not a whole cursor: the fields below are read from one it accepted.
-      k.stateForCursor(cursor);
+      c = k.decodeCursor(cursor);
     } catch (e) {
       throw new InvalidRequestError("not a job cursor", { cause: e });
     }
-    const [, scope = "", id = "", mark = "", offset = ""] = cursor.split(".");
+    const { scope, id, mark } = c;
     const w = (await this.#calls.list(scope)).find((j) => j.id === id);
     if (w === undefined || w.mark !== mark) {
       throw new JobGoneError(
@@ -165,7 +165,7 @@ export class Jobs {
       id,
       mark,
       pid: 0,
-      position: Number.parseInt(offset, 16),
+      position: c.offset,
       stdin: undefined,
       pty: w.pty !== undefined,
     };

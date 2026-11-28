@@ -141,11 +141,8 @@ def cursor_of(mark: str, position: int, scope: str, job: str) -> str:
 
 
 def split_cursor(cursor: str) -> tuple[str, str, str, int]:
-    """(scope, id, mark, offset) of a cursor the kernel accepted. The kernel refuses anything that is not a whole
-    cursor first; this only reads the fields of one it accepted."""
+    """(scope, id, mark, offset) of a cursor, as the kernel reads it; anything else is refused."""
     try:
-        K.load().state_for_cursor(cursor, K.Policy())
+        return K.load().decode_cursor(cursor)
     except Exception as e:
         raise InvalidRequestError("not a job cursor") from e
-    _, scope, job, mark, offset, _check = cursor.split(".")
-    return scope, job, mark, int(offset, 16)
