@@ -50,6 +50,8 @@ pub fn admit_start(running: usize) -> (r: Admit)
 {
     if cfg!(feature = "mut_gate_ignores_limit") {
         Admit::Start
+    } else if cfg!(feature = "mut_gate_refuses_below_limit") && running + 1 >= MAX_RUNNING_JOBS {
+        Admit::Refuse
     } else if running >= MAX_RUNNING_JOBS {
         Admit::Refuse
     } else {
@@ -128,9 +130,11 @@ pub fn yield_reason(hold: Hold, waited: u64, quiet: u64, window: Option<u64>) ->
                 };
                 if timed_out {
                     Some(Why::Timeout)
-                } else if quiet >= w && !cfg!(feature = "mut_quiet_never_hands_back") {
+                } else if (quiet >= w || (cfg!(feature = "mut_quiet_hands_back_early") && quiet >= w / 2))
+                    && !cfg!(feature = "mut_quiet_never_hands_back")
+                {
                     Some(Why::Quiet)
-                } else if waited >= ceiling {
+                } else if waited >= ceiling && !cfg!(feature = "mut_ceiling_never_returns") {
                     Some(Why::Ceiling)
                 } else {
                     None
