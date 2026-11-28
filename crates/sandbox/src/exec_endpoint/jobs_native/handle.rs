@@ -98,6 +98,12 @@ struct Payload {
     sent: String,
     /// The text of an error frame.
     error: Option<String>,
+    /// What the start asked for (stdin, a terminal) and what the `started` frame said it opened: which
+    /// echo a refused one was, for the message only (the kernel decides the refusal).
+    asked_stdin: bool,
+    asked_pty: bool,
+    echoed_stdin: bool,
+    echoed_pty: bool,
 }
 
 pub(super) fn draw() -> u32 {
@@ -142,6 +148,8 @@ pub(super) async fn drive_to(
     let mut refusal: Option<Refusal> = None;
     let mut payload = Payload {
         sent: key.clone(),
+        asked_stdin: h.spec.is_some_and(|s| s.stdin_open),
+        asked_pty: h.spec.is_some_and(|s| s.pty.is_some()),
         ..Payload::default()
     };
     let mut end: Option<JobEnd> = None;
@@ -471,6 +479,8 @@ async fn read(reader: &mut Option<Conn>, limit: Duration, p: &mut Payload) -> Ev
         Ok(JobFrame::Event(Event::Started(pgid, mark, stdin, echoed, key))) => {
             p.pgid = pgid;
             p.key = key;
+            p.echoed_stdin = stdin;
+            p.echoed_pty = echoed.is_some();
             KFrame::Started {
                 mark: as_mark(mark.as_deref(), p),
                 stdin,
@@ -520,6 +530,12 @@ fn fault_error(fault: Fault, status: u16, refusal: Option<Refusal>, p: &Payload)
             .unwrap_or(JobError::Exists { text: body })
             .into_io(),
         Fault::DiskFull => JobError::DiskFull { text: body }.into_io(),
+        // Which echo was missing, for the message: the stdin or the terminal that was asked for, the key, else the mark.
+        Fault::NotOffered if p.asked_stdin && !p.echoed_stdin => predates("job stdin"),
+        Fault::NotOffered if p.asked_pty && !p.echoed_pty => predates("job terminals"),
+        Fault::NotOffered if p.key.as_deref() != Some(p.sent.as_str()) && p.pgid != 0 => {
+            predates("start keys")
+        }
         Fault::NotOffered => predates("job marks"),
         // The backend said the session has ended: the job's sandbox went with it.
         Fault::SessionEnded => std::io::Error::new(

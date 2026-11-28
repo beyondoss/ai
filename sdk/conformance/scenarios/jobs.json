@@ -6494,13 +6494,12 @@
     },
     {
       "id": "jobs.stdin.a-short-write-is-finished-by-the-client",
-      "description": "A job that reads its stdin late takes one pipe's worth of a write and the endpoint answers short after its 30 s wait (a 200 with `written` short of the request's end). The write the client returns is the whole one: it sends the rest again from what the endpoint holds, and the job reads every byte. (About 35 s: the wait is the endpoint's.)",
+      "description": "A job that reads its stdin late takes one pipe's worth of a write and the endpoint answers short after its 30 s wait (a 200 with `written` short of the request's end). The write the client returns is the whole one: it sends the rest again from what the endpoint holds, and the job reads every byte. (About 35 s: the wait is the endpoint's.) (Slow: it runs in the E2B matrix, `mise run test:clients:e2b`.)",
       "requires": {
         "features": [
           "job_stdin"
         ],
         "backend": [
-          "local-plain",
           "e2b"
         ]
       },
@@ -6577,14 +6576,13 @@
     },
     {
       "id": "jobs.stdin.a-write-ahead-of-the-stream-is-a-gap-and-the-fill-lets-it-land",
-      "description": "A write ahead of the stream waits for the bytes before it and, when they never come, is a conflict (after the endpoint's 30 s). It is not a lost write: the missing bytes land, and the same write again lands after them, in order.",
+      "description": "A write ahead of the stream waits for the bytes before it and, when they never come, is a conflict (after the endpoint's 30 s). It is not a lost write: the missing bytes land, and the same write again lands after them, in order. (Slow: it runs in the E2B matrix, `mise run test:clients:e2b`.)",
       "requires": {
         "features": [
           "job_stdin",
           "job_errors"
         ],
         "backend": [
-          "local-plain",
           "e2b"
         ]
       },
