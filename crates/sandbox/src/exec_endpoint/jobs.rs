@@ -218,9 +218,6 @@ pub struct StdinWritten {
     pub closed: bool,
 }
 
-/// The most decoded bytes one `write_stdin` carries.
-pub const WRITE_MAX: usize = 128 * 1024;
-
 /// Which job operation a refusal answers: the same status means different things for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobOp {
@@ -228,8 +225,6 @@ pub enum JobOp {
     Start,
     /// `attach`, `keep`, `seen`: `404` no such job.
     Other,
-    /// A stdin `write`: `404`, `409` (no stdin, closed, or a gap), `429`.
-    Write,
     /// A `resize`: `404`, `409` (no terminal, ended, or hung up).
     Resize,
 }
@@ -266,8 +261,6 @@ pub enum JobError {
     },
     /// A stdin write whose earlier bytes never came (`409` `gap`).
     StdinGap { text: String },
-    /// A stdin write while 16 others wait (`429`): the same write, later, is safe.
-    StdinBusy { text: String },
     /// A `resize` of a job with no terminal, an ended one or one whose terminal hung up (`409`).
     Conflict { text: String },
     /// `remove` of a job that is still running: kill it first.
@@ -280,13 +273,9 @@ impl JobError {
     /// The condition of an endpoint's refusal `status` with `body`, for the operation `op`.
     /// `None` for a status that is no job condition (it stays the plain endpoint error).
     pub fn classify(op: JobOp, status: u16, body: &str) -> Option<Self> {
-        let text = match op {
-            JobOp::Write => format!("job stdin: {body}"),
-            _ => body.to_string(),
-        };
+        let text = body.to_string();
         // A start and an attach are classified by the job client kernel (`job_client::step::classify`,
-        // proven in Verus), the one table every SDK shares. A stdin write is not the kernel's: its 409
-        // is told apart by the body.
+        // proven in Verus), the one table every SDK shares. (A stdin write is the kernel's whole: `of_write`.)
         let kernel = |op| match job_client::step::classify(
             op,
             status,
@@ -307,22 +296,27 @@ impl JobError {
                 Fault::JobGone => Self::Gone { text },
                 _ => return None,
             },
-            (JobOp::Write | JobOp::Resize, 404) => Self::Gone { text },
+            (JobOp::Resize, 404) => Self::Gone { text },
             (JobOp::Resize, 409) => Self::Conflict { text },
-            (JobOp::Write, 409) if body.contains("has no stdin") => Self::StdinClosed {
-                reason: StdinClosedReason::NeverOpened,
-                text,
-            },
-            (JobOp::Write, 409) if body.contains("\"gap\"") => Self::StdinGap { text },
-            (JobOp::Write, 409) if body.contains("the terminal hung up") => Self::StdinClosed {
-                reason: StdinClosedReason::HungUp,
-                text,
-            },
-            (JobOp::Write, 409) => Self::StdinClosed {
-                reason: StdinClosedReason::Closed,
-                text,
-            },
-            (JobOp::Write, 429) => Self::StdinBusy { text },
+            _ => return None,
+        })
+    }
+
+    /// The condition a stdin write ended with, told by the client kernel (`job_client::write`): `None` for a
+    /// fault that is no job condition (the caller's own error kind).
+    pub fn of_write(fault: job_client::write::WFault, body: &str) -> Option<Self> {
+        use job_client::write::WFault;
+        let text = format!("job stdin: {body}");
+        let closed = |reason| Self::StdinClosed {
+            reason,
+            text: text.clone(),
+        };
+        Some(match fault {
+            WFault::JobGone => Self::Gone { text: text.clone() },
+            WFault::NoStdin => closed(StdinClosedReason::NeverOpened),
+            WFault::Closed => closed(StdinClosedReason::Closed),
+            WFault::HungUp => closed(StdinClosedReason::HungUp),
+            WFault::Gap => Self::StdinGap { text },
             _ => return None,
         })
     }
@@ -350,7 +344,6 @@ impl JobError {
             } => "stdin_never_opened",
             Self::StdinClosed { .. } => "stdin_closed",
             Self::StdinGap { .. } => "stdin_gap",
-            Self::StdinBusy { .. } => "stdin_busy",
             Self::Conflict { .. } => "conflict",
             Self::Running { .. } => "job_running",
             Self::OutputLost { .. } => "output_lost",
@@ -368,7 +361,7 @@ impl JobError {
     }
 
     /// The [`std::io::ErrorKind`] this client has always reported for it (a stdin write: `NotFound`,
-    /// `InvalidInput` for no stdin, `TimedOut` for a gap, `BrokenPipe` for closed or busy).
+    /// `InvalidInput` for no stdin, `TimedOut` for a gap, `BrokenPipe` for closed).
     pub fn io_kind(&self) -> std::io::ErrorKind {
         use std::io::ErrorKind::{
             AlreadyExists, BrokenPipe, InvalidData, InvalidInput, NotFound, StorageFull, TimedOut,
@@ -382,10 +375,7 @@ impl JobError {
                 ..
             } => InvalidInput,
             Self::StdinGap { .. } => TimedOut,
-            Self::StdinClosed { .. }
-            | Self::StdinBusy { .. }
-            | Self::Conflict { .. }
-            | Self::Running { .. } => BrokenPipe,
+            Self::StdinClosed { .. } | Self::Conflict { .. } | Self::Running { .. } => BrokenPipe,
             Self::OutputLost { .. } => InvalidData,
         }
     }
@@ -403,7 +393,6 @@ impl JobError {
             | Self::DiskFull { text }
             | Self::StdinClosed { text, .. }
             | Self::StdinGap { text }
-            | Self::StdinBusy { text }
             | Self::Conflict { text }
             | Self::Running { text }
             | Self::OutputLost { text } => text,
@@ -660,7 +649,7 @@ pub trait SandboxJobs: Send + Sync {
     /// `stdin_open`); `eof` closes it after. Positional, so a retry (the same `at`) applies nothing
     /// twice and a write ahead of the stream waits for the bytes before it. `Err` of kind
     /// `BrokenPipe` is a stdin that is closed or a job that ended; `TimedOut` a write ahead of the stream whose earlier bytes never came; `NotFound` a job
-    /// that is not there; `InvalidInput` a job without stdin or a write larger than [`WRITE_MAX`].
+    /// that is not there; `InvalidInput` a job without stdin or a write larger than the 128 KiB one write carries (the client kernel refuses it before sending).
     async fn write_stdin(
         &self,
         scope: &JobScope,

@@ -157,8 +157,7 @@ Job failures are typed, each a subclass of the kind it was before (`catch (e) { 
 working): `JobGoneError` (a `NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s: `start` of an id that
 exists, or a key used for another command), `JobRunningError` (a `ConflictError`), `DiskFullError` (an `IoError`: 507),
 `OutputLostError` (kind `output_lost`), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
-`StdinGapError` and `StdinBusyError`. A stdin write is one request: `429` and a gap are the wire's answer, as typed errors
-(their retry moves into the kernel with the stdin slice).
+and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
 
 Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
@@ -189,7 +188,7 @@ stream that kills the command, the same as stopping iteration. The failure is `t
 - `JobOps.startHeld` and `JobOps.attach` are one op, `JobOps.open`: one request, answered with its status, never retried. A custom transport implements it; the client kernel decides what the status means.
 - `Transport.jobs` (`JobOps`) has `keep`, `seen`, `resize`; `kill` takes `{ remove, graceMs }` and `wipe` takes `{ graceMs }`. A custom transport must implement them.
 - Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
-- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 and 429 are `StdinClosedError`, `StdinGapError` and `StdinBusyError` (all `ConflictError`s).
+- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both `ConflictError`s); its 429 is waited out, not raised.
 
 ## Bring your own transport
 

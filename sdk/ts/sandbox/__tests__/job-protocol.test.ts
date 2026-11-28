@@ -8,7 +8,6 @@ import {
   JobGoneError,
   KeyConflictError,
   NotFoundError,
-  StdinBusyError,
   StdinClosedError,
   StdinGapError,
 } from "../src/errors.js";
@@ -137,6 +136,24 @@ describe("job ops over HTTP", () => {
         t.jobs.writeStdin("s", "aa", 0, new Uint8Array(128 * 1024 + 1), false),
       ),
     ).toBe("invalid_request");
+  });
+
+  it("a busy answer or a short write is waited out and the same position sent again", async () => {
+    let busy = 1;
+    const { t, seen } = await jobs((b) => {
+      if (b.job.op !== "write") return [200, {}];
+      if (busy-- > 0) return [429, { error: "too many writes wait" }];
+      // The endpoint takes two bytes of a request, then the rest.
+      return b.job.at === 5 ? [200, { written: 7 }] : [200, { written: 9 }];
+    });
+    const w = await t.jobs.writeStdin("s", "aa", 5, utf8("abcd"), true);
+    expect(w).toEqual({ written: 9, closed: false });
+    const sent = seen.filter((b) => b.job.op === "write").map((b) => [
+      b.job.at,
+      text(Buffer.from(b.job.data, "base64")),
+    ]);
+    // 429: the same bytes at the same position; the short write: the rest from what the endpoint holds.
+    expect(sent).toEqual([[5, "abcd"], [5, "abcd"], [7, "cd"]]);
   });
 
   it("signals by name only", async () => {
@@ -318,12 +335,17 @@ describe("typed job errors (each a subclass of today's kind)", () => {
     const gap = await w(409, { error: "gap", written: 2 });
     expect(gap).toBeInstanceOf(StdinGapError);
     expect(gap).toMatchObject({ written: 2 });
-    const busy = await w(429, { error: "too many writes wait" });
-    expect(busy).toBeInstanceOf(StdinBusyError);
-    for (const e of [never, closed, gap, busy]) {
+    for (const e of [never, closed, gap]) {
       expect(e).toBeInstanceOf(ConflictError);
     }
-    expect(busy).not.toBeInstanceOf(StdinClosedError);
+    const hung = await w(409, { error: "the terminal hung up", written: 4 });
+    expect(hung).toMatchObject({ reason: "hung_up", written: 4 });
+    const big = await w(413, { error: "a write is at most 131072 bytes" });
+    expect(big).toMatchObject({ kind: "invalid_request" });
+    const gone = await w(404, { error: "no such job" });
+    expect(gone).toBeInstanceOf(JobGoneError);
+    const odd = await w(500, { error: "boom" });
+    expect(odd).toMatchObject({ kind: "endpoint", status: 500 });
     const none = await w(404, { error: "no such job" });
     expect(none).toBeInstanceOf(JobGoneError);
   });

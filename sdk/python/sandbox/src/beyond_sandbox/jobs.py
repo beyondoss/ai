@@ -103,7 +103,7 @@ def _gone(scope: str, job: str, why: str) -> JobGoneError:
 
 
 class JobStdin:
-    """The job's stdin. Its decisions (a retry, ``429``, a gap) stay as the wire answers them."""
+    """The job's stdin. Its decisions (a retry, a busy answer, a gap, the 128 KiB limit) are the client kernel's (``write.rs``)."""
 
     def __init__(self, job: Job) -> None:
         self._j = job

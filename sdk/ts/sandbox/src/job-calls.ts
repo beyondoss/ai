@@ -339,12 +339,13 @@ export class JobCalls {
 
   /**
    * Write `data` at position `at` of the job's stdin (the job must have started with `stdinOpen`);
-   * `eof` closes it after. Positional: a retry (same `at`) applies nothing twice and a write ahead of
-   * the stream waits for the bytes before it. All of these are `conflict`, told apart by class:
-   * {@link StdinClosedError} (closed, or never opened: retrying cannot succeed), {@link StdinGapError}
-   * (the bytes before it never came) and {@link StdinBusyError} (16 writes already wait: retry the
-   * same write later). No such job is {@link JobGoneError} (`not_found`); over 128 KiB is
-   * `invalid_request`.
+   * `eof` closes it after. Positional: a repeat of the same `at` applies nothing twice and a write
+   * ahead of the stream waits for the bytes before it. The write follows the client kernel
+   * (`crates/job-client`, `write.rs`): a busy endpoint (429, 502 to 504), a cut and a short write are
+   * waited out and sent again from the first byte the endpoint does not hold, so none of them reaches
+   * the caller. What ends it is `conflict`, told apart by class: {@link StdinClosedError} (closed, hung
+   * up, or never opened: retrying cannot succeed) and {@link StdinGapError} (the bytes before it never
+   * came). No such job is {@link JobGoneError} (`not_found`); over 128 KiB is `invalid_request`.
    */
   async writeStdin(
     scope: string,

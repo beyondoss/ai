@@ -9,6 +9,8 @@ class SandboxError(Exception):
     """Base class. ``kind`` is a name from the error vocabulary of FILES-OVER-EXEC.md section 3."""
 
     kind: str = "io"
+    #: The server's ``Retry-After`` in whole seconds, for a refusal that carried one; 0 otherwise.
+    retry_after_s: int = 0
 
     def __init__(self, detail: str = "", *, status: int | None = None) -> None:
         super().__init__(detail)
@@ -168,11 +170,6 @@ class StdinGapError(ConflictError):
     ) -> None:
         super().__init__(detail, status=status)
         self.written = written
-
-
-class StdinBusyError(ConflictError):
-    """A stdin ``write`` while 16 others already wait on the job (429). Retryable: the same write at
-    the same position later applies nothing twice."""
 
 
 _BY_KIND: dict[str, type[SandboxError]] = {

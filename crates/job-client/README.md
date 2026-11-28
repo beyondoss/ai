@@ -1,6 +1,6 @@
 # beyond-job-client
 
-The job client's kernel, in two parts.
+The job client's kernel, in three parts.
 
 - The job cursor (`src/lib.rs`): one job incarnation (scope, id, mark) at one output offset, as a string a
   caller keeps and hands back to `resume`. A cursor names exactly one incarnation at exactly one offset, so a
@@ -146,20 +146,59 @@ No `assume`, `admit` or `external_body`. `wf` is the invariant of every state `s
 Outside `verus!`: the constructors and `Mark::as_bytes`, which reshape a record, and
 `silence_limit_ms(Option<u32>)`, a one-line wrapper over `silence_ms`.
 
-### The model
+### The model of the step function
 
 `tests/step_model.rs` is a Stateright model that drives `step` and carries out the actions it returns, as a
 shell does. It owns only the environment: the server's job slot (output, the ring dropping its oldest byte,
 the job ending, removal and reuse of the id by a new incarnation), cuts, restarts (503), a lost start answer, an
-endpoint that predates marks, and the consumer. It checks M1 to M11 (M9: reconnecting never ends the handle, including a front down for longer than the notice threshold; M10: the backend's own answer, `SandboxGone` or `SessionEnded`, ends it in that one step; M11: nothing else ends it as either) (the properties above, judged against the
+endpoint that predates marks, and the consumer. It checks M1 to M13 (M13: a heartbeat, a chunk or a gap on a streaming handle never ends it; M9: reconnecting never ends the handle, including a front down for longer than the notice threshold; M10: the backend's own answer, `SandboxGone` or `SessionEnded`, ends it in that one step; M11: nothing else ends it as either) (the properties above, judged against the
 environment's facts) and witnesses that each path is reachable.
 `mise run test:job-client-model-mutants` runs it under each mutant it can see and fails if one stays green. A
 property no model state can reach (`mut_offset_wraps` needs an offset near `u64::MAX`; the classification
 rows and the wait cap are single-call facts) is Verus's alone.
 
+## The stdin write
+
+`job_client::write::wstep` is the one place an SDK's stdin `write` decides anything. A write is positional: it
+names the stream position `at` of its first byte, and the endpoint skips what it holds and answers how much of the
+stream it has (`written`), so sending it again is safe. The shell sends the data from the position the kernel names
+(`Send{at}`), turns the answer into a [`WEvent`] (`Answered{status, retry_after_s, authority, body, written, closed}`,
+`Broke` for a cut or a timeout, `Tick`, `Close`) and calls `wstep` again. `body_of` turns the `error` text of a refusal
+into a [`Body`] (exactly `the job has no stdin`, `gap`, `the terminal hung up`, `stdin is closed`, or `Unknown`); the
+shell only extracts that text. The actions are `Send{at}`, `Sleep{until_ms}`, `Done{written, closed}` and
+`Fail{fault, status, held}`. No SDK keeps a status table, a position sum, a retry counter or the 128 KiB limit.
+
+### Properties (stdin write)
+
+Each is an `ensures` of `wstep` (a `post_*` spec, all conjoined in `wstep_post`), proven with no bound, and has a
+`mut_write_*` mutant that turns the proof red. `mise run verify:job-client-mutants` runs every one.
+
+| Property                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Where                                | Mutant                                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------- |
+| **WP** Position. The next send starts at the first byte not known to be applied. `at` never moves back, never passes the write's end, and moves only to what a `2xx` answer said the stream holds (so no byte is skipped), clamped to the end. Every send names the held `at`; a send after a wait names the same `at` as the one before it, so it never carries other bytes at a position.                                                                                                           | `post_position`                      | `mut_write_retry_skips`, `mut_write_cut_restarts`                          |
+| **WD** Done. A write is done exactly when a `2xx` answer says the stream holds every byte of it, and says so with what the endpoint said (completeness: such an answer is always done). Done is final.                                                                                                                                                                                                                                                                                                | `post_done`                          | `mut_write_done_early`                                                     |
+| **WC** Classification, one table. The four busy statuses (429, 502, 503, 504) are waited on, never end a write. Every other refusal ends it with exactly one fault: the authority's, else `401`/`403` `Auth`, `404` `JobGone`, `409` by the body (`NoStdin`, `Gap`, `HungUp`, else `Closed`), `413` `TooLarge`, `400` `Invalid`, anything else (500 included) `Protocol`; with its status and the `written` its body gave.                                                                            | `post_classify`, `body_of`'s ensures | `mut_write_no_stdin_is_closed` (the text), `mut_write_busy_ends`           |
+| **WB** Busy. A busy answer or a cut (no answer) never ends a write: it waits (at most 30 s, at least 125 ms, at least the server's `Retry-After` up to 30 s, the backoff of the step function) and sends the same `at` again. A `2xx` that took no byte is a wait too, so the write never spins; one that says the stream holds less than `at`, and one that says nothing of its position, are `Protocol` failures.                                                                                   | `post_busy`                          | `mut_write_cut_ends`, `mut_write_stall_spins`, `mut_write_backwards_taken` |
+| **WL** Limit. A write of more than 128 KiB is `TooLarge` before anything is sent.                                                                                                                                                                                                                                                                                                                                                                                                                     | `post_limit`                         | `mut_write_limit_unchecked`                                                |
+| **WX** Close. A write that is not done is ended by the caller's `Close` as `Cancelled`, in that one step.                                                                                                                                                                                                                                                                                                                                                                                             | `post_close`                         | `mut_write_close_ignored`                                                  |
+| **WP-live** Progress (liveness partner of WB, the refusals of WC and WD). Once the endpoint stops being busy (fairness `wfair`: a wait ends, a request is answered `2xx` and takes at least one byte), every step lowers `wrank` (3 per byte still to land, plus the phase) and none fails, so a write that waited on a busy answer, a cut or a short write is done within `wrank` fair steps. The retry is a send of the same `at` (WP), and the wait always ends (a `Tick` after `until_ms` sends). | `lemma_write_progress`               | `mut_write_wait_never_reopens`                                             |
+
+No `assume`, `admit` or `external_body`. A write never gives up on its own (a busy endpoint is waited on until it
+answers or the caller's `Close`): that is the handle's rule too (B).
+
+### The write model
+
+`tests/write_model.rs` is a Stateright model that drives `wstep` and carries out the actions it returns, as a shell
+does. It owns the endpoint: how much of the stream it holds, how much of a request it takes (short writes), busy
+answers, cuts that lose an answer after the bytes were applied, a job removed or a stdin closed under the write. It
+checks W1 to W5 (W5, the progress bound: a write that is not over always has a request in flight or a wake
+pending, and once the endpoint is clear it is done within `3 * bytes + 3` kernel steps) and witnesses that busy, cut,
+short-write, refused and cancelled ends are reachable. `mise run test:job-client-model-mutants` runs it under each
+write mutant it can see; `mut_write_stall_spins`, `mut_write_backwards_taken` and `mut_write_no_stdin_is_closed`
+need an endpoint state or text the model does not send and are Verus's alone.
+
 ### Not here
 
 - The frame codec (JSON and base64 to a `Frame`, the precedence of the keys on a line) stays in each shell,
   covered by the shared fixtures. The kernel takes the decoded `Frame`.
-- The stdin positions and their retry are a later slice.
 - The FFI crate (WASM for TypeScript, a native library for Python's `ctypes`) is `crates/job-client-ffi`: this crate stays free of unsafe.

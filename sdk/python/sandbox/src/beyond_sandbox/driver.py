@@ -39,7 +39,6 @@ from .errors import (
     JobRunningError,
     KeyConflictError,
     ProtocolError,
-    StdinBusyError,
     StdinClosedError,
     StdinGapError,
 )
@@ -861,8 +860,6 @@ def _code(e: SandboxError) -> str | None:
         return "stdin_never_opened" if e.reason == "never_opened" else "stdin_closed"
     if isinstance(e, StdinGapError):
         return "stdin_gap"
-    if isinstance(e, StdinBusyError):
-        return "stdin_busy"
     return None
 
 

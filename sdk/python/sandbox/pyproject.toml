@@ -61,6 +61,7 @@ ignore = [
 "src/beyond_sandbox/__init__.py" = ["A004"]
 "src/beyond_sandbox/_fs.py" = ["A004"]
 "src/beyond_sandbox/_held.py" = ["A004"]
+"src/beyond_sandbox/_jobs.py" = ["A004"]
 "src/beyond_sandbox/atransport.py" = ["A004"]
 "src/beyond_sandbox/transport.py" = ["A004"]
 "tests/test_bulk.py" = ["A004"]

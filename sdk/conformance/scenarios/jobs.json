@@ -6491,6 +6491,303 @@
           }
         }
       ]
+    },
+    {
+      "id": "jobs.stdin.a-short-write-is-finished-by-the-client",
+      "description": "A job that reads its stdin late takes one pipe's worth of a write and the endpoint answers short after its 30 s wait (a 200 with `written` short of the request's end). The write the client returns is the whole one: it sends the rest again from what the endpoint holds, and the job reads every byte. (About 35 s: the wait is the endpoint's.) (Slow: it runs in the E2B matrix, `mise run test:clients:e2b`.)",
+      "requires": {
+        "features": [
+          "job_stdin"
+        ],
+        "backend": [
+          "e2b"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "job_start",
+          "scope": "${SCOPE}",
+          "job": "sw01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 32; cat > ${ROOT}/sw01.out"
+          ],
+          "stdin_open": true,
+          "label": "",
+          "expect": {
+            "ok": {
+              "pgid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "write",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sw01",
+          "at": 0,
+          "data_b64": {
+            "$repeat": {
+              "b64": "QQ==",
+              "times": 70000
+            }
+          },
+          "expect": {
+            "ok": {
+              "written": 70000
+            }
+          }
+        },
+        {
+          "id": "eof",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sw01",
+          "at": 70000,
+          "data_b64": "",
+          "expect": {
+            "ok": {
+              "written": 70000,
+              "closed": true
+            }
+          },
+          "eof": true
+        },
+        {
+          "id": "landed",
+          "op": "stat",
+          "path": "${ROOT}/sw01.out",
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 100
+          },
+          "expect": {
+            "ok": {
+              "exists": true,
+              "size": 70000
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "jobs.stdin.a-write-ahead-of-the-stream-is-a-gap-and-the-fill-lets-it-land",
+      "description": "A write ahead of the stream waits for the bytes before it and, when they never come, is a conflict (after the endpoint's 30 s). It is not a lost write: the missing bytes land, and the same write again lands after them, in order. (Slow: it runs in the E2B matrix, `mise run test:clients:e2b`.)",
+      "requires": {
+        "features": [
+          "job_stdin",
+          "job_errors"
+        ],
+        "backend": [
+          "e2b"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "job_start",
+          "scope": "${SCOPE}",
+          "job": "sg01",
+          "command": "cat",
+          "args": [],
+          "stdin_open": true,
+          "label": "",
+          "expect": {
+            "ok": {
+              "pgid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "ahead",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sg01",
+          "at": 5,
+          "data_b64": "d29ybGQ=",
+          "expect": {
+            "error": {
+              "kind": "conflict",
+              "code": "stdin_gap"
+            }
+          }
+        },
+        {
+          "id": "fill",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sg01",
+          "at": 0,
+          "data_b64": "aGVsbG8=",
+          "expect": {
+            "ok": {
+              "written": 5
+            }
+          }
+        },
+        {
+          "id": "again",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sg01",
+          "at": 5,
+          "data_b64": "d29ybGQ=",
+          "expect": {
+            "ok": {
+              "written": 10
+            }
+          }
+        },
+        {
+          "id": "eof",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sg01",
+          "at": 10,
+          "data_b64": "",
+          "expect": {
+            "ok": {
+              "written": 10,
+              "closed": true
+            }
+          },
+          "eof": true
+        },
+        {
+          "id": "ended",
+          "op": "job_read",
+          "scope": "${SCOPE}",
+          "job": "sg01",
+          "offset": 0,
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "state": "ended",
+              "code": 0,
+              "data_utf8": "helloworld"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "jobs.stdin.the-limit-is-128-kib-over-it-is-refused-and-the-next-write-lands",
+      "description": "A write of exactly 128 KiB lands whole; one byte more is refused as an invalid request, and nothing of it is written: the next write at the same position lands.",
+      "requires": {
+        "features": [
+          "job_stdin"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "job_start",
+          "scope": "${SCOPE}",
+          "job": "sl01",
+          "command": "cat",
+          "args": [],
+          "stdin_open": true,
+          "label": "",
+          "expect": {
+            "ok": {
+              "pgid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "exact",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sl01",
+          "at": 0,
+          "data_b64": {
+            "$repeat": {
+              "b64": "QQ==",
+              "times": 131072
+            }
+          },
+          "expect": {
+            "ok": {
+              "written": 131072
+            }
+          }
+        },
+        {
+          "id": "over",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sl01",
+          "at": 131072,
+          "data_b64": {
+            "$repeat": {
+              "b64": "QQ==",
+              "times": 131073
+            }
+          },
+          "expect": {
+            "error": {
+              "kind": "invalid_request"
+            }
+          }
+        },
+        {
+          "id": "next",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sl01",
+          "at": 131072,
+          "data_b64": "b2s=",
+          "expect": {
+            "ok": {
+              "written": 131074
+            }
+          }
+        },
+        {
+          "id": "eof",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "sl01",
+          "at": 131074,
+          "data_b64": "",
+          "eof": true,
+          "expect": {
+            "ok": {
+              "written": 131074,
+              "closed": true
+            }
+          }
+        },
+        {
+          "id": "ended",
+          "op": "job_read",
+          "scope": "${SCOPE}",
+          "job": "sl01",
+          "offset": 0,
+          "max": 4,
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "state": "ended",
+              "code": 0
+            }
+          }
+        }
+      ]
     }
   ]
 }

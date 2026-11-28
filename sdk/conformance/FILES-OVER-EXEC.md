@@ -924,8 +924,9 @@ The driver ops are in DRIVER.md. Behaviours the scenarios pin:
 - a job refusal has a kind and, in a client that types it, a finer type of that kind (`code` in DRIVER.md):
   `attach`, `keep`, `seen` or a stdin `write` of no job is `404` (`not_found`, JobGone); `start` of an id that exists is
   `409` (`conflict`, JobExists); `start` on a full disk is `507` (`io`, DiskFull); a stdin `write` is `409` (`conflict`)
-  when the job has no stdin or it is closed (retrying cannot succeed) or when a gap never filled, and `429` (`conflict`,
-  retryable) when 16 writes already wait. A typed client turns the wire's `gone` into JobGone too (a `read` of a removed job);
+  when the job has no stdin or it is closed (retrying cannot succeed) or when a gap never filled, and `429` when 16 writes
+  already wait: the same write at the same position, later, is safe, so a client sends it again (the client kernel,
+  `crates/job-client`, `write.rs`) and the caller never sees the `429`. A typed client turns the wire's `gone` into JobGone too (a `read` of a removed job);
 - when the shell exits leaving its group alive the job is `exited` with the
   shell's code until the group is empty (`ended`); `attach` ends only then.
 

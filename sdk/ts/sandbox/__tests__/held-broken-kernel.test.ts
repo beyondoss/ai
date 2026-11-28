@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpTransport } from "../src/http.js";
 import { JobCalls } from "../src/job-calls.js";
+import { fakeEndpoint, json } from "./fake-endpoint.js";
 import { markServer } from "./held-server.js";
 
 // The same module with one constant of the kernel's table changed: 429 becomes 428 (`i32.const`, LEB128).
@@ -41,5 +42,20 @@ describe("a deliberately broken kernel", () => {
     // With the real kernel this resolves after a second attach (held.test.ts).
     await expect(run()).rejects.toMatchObject({ status: 429 });
     expect(s.attaches).toHaveLength(1);
+  });
+
+  it("is not the kernel the stdin write runs: 429 is no longer waited out and sent again", async () => {
+    let n = 0;
+    const e = await fakeEndpoint((_r, res) =>
+      n++ === 0
+        ? json(res, 429, { error: "too many writes wait" })
+        : json(res, 200, { written: 1 })
+    );
+    closers.push(e.close);
+    const jobs = new JobCalls(new HttpTransport({ url: e.url }));
+    // With the real kernel the write is sent again and lands (job-protocol.test.ts).
+    await expect(jobs.writeStdin("s", "aa", 0, new Uint8Array([97])))
+      .rejects.toMatchObject({ status: 429 });
+    expect(n).toBe(1);
   });
 });

@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use crate::exec_endpoint::jobs::{
     EventSink, JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobScope, PtySize,
-    ReadChunk, Removal, StdinWritten, Stream, WRITE_MAX,
+    ReadChunk, Removal, StdinWritten, Stream,
 };
 use crate::sandbox::Jobs;
 
@@ -411,8 +411,8 @@ impl Job {
         self.jobs.resize(&self.scope, &self.id, size).await
     }
 
-    /// Append `data` to the job's stdin at the handle's position. Its decisions (a retry, `429`, a gap) stay
-    /// as the wire answers them.
+    /// Append `data` to the job's stdin at the handle's position. Its decisions (a retry, a busy answer, a
+    /// gap, the 128 KiB limit) are the client kernel's (`job_client::write`).
     pub async fn stdin_write(&self, data: &[u8]) -> std::io::Result<()> {
         let at = self.stdin_position().await?;
         self.stdin_write_at(at, data, false).await.map(drop)
@@ -440,12 +440,6 @@ impl Job {
         data: &[u8],
         eof: bool,
     ) -> std::io::Result<StdinWritten> {
-        if data.len() > WRITE_MAX {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("a stdin write is at most {WRITE_MAX} bytes"),
-            ));
-        }
         let w = self
             .jobs
             .write_stdin(&self.scope, &self.id, at, data, eof)

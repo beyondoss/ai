@@ -83,6 +83,21 @@ mut_unanswered_start_retries = [] # a start that never connected is retried, not
 mut_other_404_unclassified = [] # 404 of an op on one job is not JobGone (C)
 mut_signal_zero_kills = [] # an exit with no signal is told as a kill, and a kill as an exit (X)
 
+# Mutations of the stdin write's decisions (`src/write.rs`), each removing one guard of one property. The proof goes red under each.
+mut_write_retry_skips = [] # a send after a wait starts one byte on (WP)
+mut_write_cut_restarts = [] # a cut sends the write again from position 0 (WP)
+mut_write_backwards_taken = [] # an answer that holds less than `at` moves the position back (WB)
+mut_write_done_early = [] # a write is done once the endpoint holds its first byte (WD)
+mut_write_busy_ends = [] # 429 ends the write (WB, WC)
+mut_write_cut_ends = [] # a cut ends the write (WB)
+mut_write_stall_spins = [] # a 2xx that took no byte sends again with no wait (WB)
+mut_write_no_stdin_is_closed = [] # the text "the job has no stdin" is read as a closed stdin (WC)
+mut_write_limit_unchecked = [] # a write over 128 KiB is sent (WL)
+mut_write_wait_never_reopens = [] # the end of a wait does not send again (WP, liveness)
+mut_write_limit_off_by_one = [] # a write of exactly 128 KiB is refused (WL)
+mut_write_gap_is_closed = [] # a write ahead of the stream is told as a closed stdin (WC)
+mut_write_close_ignored = [] # the caller's close does not end the write (WX)
+
 # The model (`tests/step_model.rs`) drives `step`, never a copy of it.
 [dev-dependencies]
 stateright = "0.31.0"

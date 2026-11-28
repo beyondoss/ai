@@ -120,8 +120,7 @@ program returns its job.
 Job failures are typed, each a subclass of the kind it was before (`except NotFoundError` keeps working): `JobGoneError` (a
 `NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s), `JobRunningError` (a `ConflictError`), `DiskFullError`
 (an `IoError`: 507), `OutputLostError` (kind `output_lost`), and for stdin `StdinClosedError` (`.reason` is `"never_opened"`,
-`"closed"` or `"hung_up"`), `StdinGapError` and `StdinBusyError`. A stdin write is one request: `429` and a gap are the wire's
-answer, as typed errors (their retry moves into the kernel with the stdin slice). `TimeoutError` is a `SandboxError` and the
+`"closed"` or `"hung_up"`), and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands. `TimeoutError` is a `SandboxError` and the
 builtin `TimeoutError`, so `except TimeoutError` works whichever you mean.
 
 Every wire op is one level down, under the wire's names, with nothing hidden: the `job_call` and `job_open` of
@@ -168,7 +167,7 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
   is `JobEndFrame`; `JobEnd` is how a job ended (`exit_code`, `signal` as a name, `status`).
 - `TimeoutError` is now also the builtin `TimeoutError`.
 - Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
-- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 and 429 are `StdinClosedError`, `StdinGapError` and `StdinBusyError` (all `ConflictError`s).
+- A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both `ConflictError`s); its 429 is waited out, not raised.
 - A custom `job_call` is passed `heartbeat_seconds` only when set. `job_stream` is replaced by `job_open(job, silence_ms, *, command, args, cwd, env, heartbeat_seconds)`: one request, answered with its status (a `JobOpened`: `status`, `retry_after_s`, `detail`, `lines`, `close`), never retried and never an exception for a refusal. The kernel decides what the status means. `AsyncJobTransport.job_open` is the awaited twin (`AsyncJobOpened`).
 - A job mark is 1 to 32 hex digits.
 - The wheel is platform-specific and there is no sdist.

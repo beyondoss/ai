@@ -180,10 +180,12 @@ reports `code` only for these, and a scenario may expect it:
 | `stdin_never_opened` | `conflict`    | `job_write` to a job started without `stdin_open`                                                               |
 | `stdin_closed`       | `conflict`    | `job_write` after EOF, or to a job that ended: retrying cannot succeed                                          |
 | `stdin_gap`          | `conflict`    | `job_write` ahead of the stream whose earlier bytes never came (after 30 s)                                     |
-| `stdin_busy`         | `conflict`    | `job_write` while 16 writes already wait (429): the same write, later, is safe                                  |
 
-`disk_full`, `stdin_gap` and `stdin_busy` need a full spool disk, a 30 s wait and 17 concurrent writes; the clients'
-own tests cover them against a scripted endpoint, and no scenario here does.
+`disk_full` needs a full spool disk, which the clients' own tests cover against a scripted endpoint. `stdin_gap` is a
+30 s wait (`jobs.stdin.a-write-ahead-of-the-stream-is-a-gap-and-the-fill-lets-it-land`). A busy endpoint (429, 16
+writes already wait) is not an error: the client kernel (`crates/job-client`, `write.rs`) waits and sends the same
+position again, so no scenario can see it (17 concurrent writes are needed to cause one); the clients' own tests
+cover it against a scripted endpoint, and `job_write` returns once the write has landed, short writes included.
 
 ### Job handles
 

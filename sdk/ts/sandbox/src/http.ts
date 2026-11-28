@@ -9,15 +9,14 @@ import {
   NotOfferedError,
   ProtocolError,
   SandboxError,
-  StdinBusyError,
-  StdinClosedError,
-  StdinGapError,
   TimeoutError,
   TooLargeError,
   TransportError,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
+import { writeStdin as writeThroughKernel } from "./stdin.js";
+import type { Sent } from "./stdin.js";
 import {
   type Frame,
   HEARTBEAT_MAX_S,
@@ -43,7 +42,6 @@ import {
   type StdinWritten,
   type Survivor,
   type Transport,
-  WRITE_MAX,
 } from "./transport.js";
 
 /** The response cap: a larger one-shot answer fails with `too_large` (the command ran). */
@@ -823,23 +821,15 @@ function checkHeartbeat(seconds: number | undefined): void {
   }
 }
 
-/** The `written` an endpoint's 409 body carries, when its excerpt still has it. */
-function writtenIn(detail: string): number | undefined {
-  const m = /"written"\s*:\s*(\d+)/.exec(detail);
-  return m ? Number(m[1]) : undefined;
-}
-
 /**
- * A job op's refusal, as the typed error of its status. Matches the reference client
- * (`crates/sandbox/src/exec_endpoint/jobs_native.rs`, `write_stdin`): 404 no such job; stdin 409
- * `has no stdin` (never opened), 409 `gap` (a write ahead of the stream), any other 409 (closed);
- * 429 too many waiting writes. Each is a subclass of what this client threw before, so a catch of
- * `NotFoundError`, `ConflictError` or `IoError` keeps working.
+ * A job op's refusal, as the typed error of its status: what a status means for an op on one job is the client
+ * kernel's table (`classify`). (A stdin write is not here: `stdin.ts` follows it through the kernel.) 404 is no
+ * such job; a resize's 400 and 409 are told apart by the op.
  */
 async function jobFailure(
   e: unknown,
   id: string,
-  op: "write" | "resize" | "other",
+  op: "resize" | "other",
 ): Promise<unknown> {
   if (!(e instanceof EndpointError)) return e;
   const { status, detail } = e;
@@ -848,38 +838,6 @@ async function jobFailure(
   const class_ = (await Kernel.load()).classify("other", status);
   if (class_.t === "terminal" && class_.fault === "job_gone") {
     return new JobGoneError(`job ${id}: ${detail}`, id, cause);
-  }
-  if (op === "write") {
-    if (status === 409 && detail.includes("has no stdin")) {
-      return new StdinClosedError(
-        `job stdin: ${detail}`,
-        "never_opened",
-        undefined,
-        cause,
-      );
-    }
-    if (status === 409 && detail.includes("\"gap\"")) {
-      return new StdinGapError(
-        `job stdin: ${detail}`,
-        writtenIn(detail),
-        cause,
-      );
-    }
-    if (status === 409) {
-      return new StdinClosedError(
-        `job stdin: ${detail}`,
-        detail.includes("the terminal hung up") ? "hung_up" : "closed",
-        writtenIn(detail),
-        cause,
-      );
-    }
-    if (status === 429) {
-      return new StdinBusyError(`job stdin: ${detail}`, cause);
-    }
-    // 400 is a terminal's refusal of `eof`; 413 a write over the cap.
-    if (status === 400 || status === 413) {
-      return new InvalidRequestError(detail, cause);
-    }
   }
   if (op === "resize") {
     if (status === 400) return new InvalidRequestError(detail, cause);
@@ -902,7 +860,7 @@ class HttpJobs implements JobOps {
   /** One non-stream job op: its JSON answer, a refusal typed. */
   private async call(
     id: string,
-    kind: "write" | "resize" | "other",
+    kind: "resize" | "other",
     job: Record<string, unknown>,
     req?: ReqOptions,
   ): Promise<Record<string, unknown>> {
@@ -1183,19 +1141,64 @@ class HttpJobs implements JobOps {
     eof: boolean,
     req?: ReqOptions,
   ): Promise<StdinWritten> {
-    if (data.length > WRITE_MAX) {
-      throw new InvalidRequestError(
-        `a write is at most ${WRITE_MAX} bytes, got ${data.length}`,
-      );
-    }
-    const v = await this.call(
+    return writeThroughKernel(
       id,
-      "write",
-      this.job("write", scope, { id, at, eof, data: toBase64(data) }),
-      req,
+      at,
+      data.length,
+      (from) =>
+        this.writeOnce(scope, id, from, data.subarray(from - at), eof, req),
     );
-    if (typeof v.written !== "number") throw badJob("write", v);
-    return { written: v.written, closed: v.closed === true };
+  }
+
+  /** One send of a stdin write: the kernel's event for what came back. */
+  private async writeOnce(
+    scope: string,
+    id: string,
+    at: number,
+    data: Uint8Array,
+    eof: boolean,
+    req?: ReqOptions,
+  ): Promise<Sent> {
+    let ex: Exchange;
+    try {
+      ex = await this.t.postRaw({
+        command: "true",
+        args: [],
+        timeoutMs: JOB_OP_TIMEOUT_MS,
+        job: this.job("write", scope, { id, at, eof, data: toBase64(data) }),
+        heartbeatSeconds: req?.heartbeatSeconds,
+      });
+    } catch (e) {
+      if (e instanceof TransportError || e instanceof TimeoutError) {
+        return { ev: { t: "broke" }, detail: errorText(e) };
+      }
+      throw e;
+    }
+    try {
+      const r = await this.t.readCapped(ex);
+      const detail = excerpt(r.body);
+      let v: Record<string, unknown> = {};
+      try {
+        const j: unknown = JSON.parse(text(r.body));
+        if (isRecord(j)) v = j;
+      } catch {
+        // Not JSON: the kernel sees no `written` and no `error`.
+      }
+      return {
+        ev: {
+          t: "answered",
+          status: ex.res.status,
+          retryAfterS:
+            Number.parseInt(ex.res.headers.get("retry-after") ?? "", 10) || 0,
+          closed: v.closed === true,
+          ...(typeof v.written === "number" ? { written: v.written } : {}),
+          error: typeof v.error === "string" ? v.error : "",
+        },
+        detail,
+      };
+    } finally {
+      ex.close();
+    }
   }
 
   async resize(

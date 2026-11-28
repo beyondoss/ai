@@ -355,7 +355,7 @@ class HttpTransport:
         """POST ``body``; return the response once its head is read. A non-2xx answer raises."""
         got = self._open_raw(body, timeout_ms, refresh=refresh, heartbeat_seconds=heartbeat_seconds)
         if isinstance(got, _Refusal):
-            raise _wire.status_error(self.url, got.status, got.body)
+            raise _wire.status_error(self.url, got.status, got.body, got.retry_after_s)
         return got
 
     def _open_raw(

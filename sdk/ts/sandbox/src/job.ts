@@ -11,7 +11,7 @@ import { held } from "./held.js";
 import type { HeldInit } from "./held.js";
 import type { JobCalls } from "./job-calls.js";
 import type { Kernel } from "./kernel/kernel.js";
-import { JOB_SIGNALS, WRITE_MAX } from "./transport.js";
+import { JOB_SIGNALS } from "./transport.js";
 import type {
   AttachOptions,
   JobFrame,
@@ -138,7 +138,7 @@ export interface JobInfo {
   outputStart: number;
 }
 
-/** The job's stdin. Its decisions (retries, `429`, a gap) stay as the wire answers them. */
+/** The job's stdin. Its decisions (a retry, a busy answer, a gap, the 128 KiB limit) are the client kernel's (`write.rs`). */
 export interface JobStdin {
   /** Appends at the handle's position. */
   write(data: Uint8Array | string): Promise<void>;
@@ -613,11 +613,6 @@ export class Job {
     eof: boolean,
   ): Promise<{ written: number; closed: boolean }> {
     const bytes = typeof data === "string" ? utf8(data) : data;
-    if (bytes.length > WRITE_MAX) {
-      throw new InvalidRequestError(
-        `a stdin write is at most ${WRITE_MAX} bytes`,
-      );
-    }
     const w = await this.calls.writeStdin(this.scope, this.id, at, bytes, eof);
     this.#written = w.written;
     return w;

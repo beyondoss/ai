@@ -29,7 +29,6 @@ from beyond_sandbox import (
     NotOfferedError,
     Pty,
     PtyInfo,
-    StdinBusyError,
     StdinClosedError,
     StdinGapError,
 )
@@ -100,9 +99,32 @@ def test_stdin_conditions_are_told_apart_as_the_reference_client_does() -> None:
     assert closed.written == 7
     gap = write(409, {"error": "gap", "written": 2})
     assert isinstance(gap, StdinGapError) and gap.written == 2
-    busy = write(429, {"error": "too many writes wait"})
-    assert isinstance(busy, StdinBusyError) and not isinstance(busy, StdinClosedError)
+    hung = write(409, {"error": "the terminal hung up", "written": 4})
+    assert isinstance(hung, StdinClosedError) and hung.reason == "hung_up" and hung.written == 4
     assert isinstance(write(404, {"error": "no such job"}), JobGoneError)
+    sb, _ = jobs_over(lambda h, b: reply(h, 413, {"error": "too big"}))
+    with pytest.raises(InvalidRequestError):
+        sb.write_stdin("s", "aa", 0, b"x")
+
+
+def test_a_busy_answer_or_a_short_write_is_waited_out_and_the_same_position_sent_again() -> None:
+    import base64
+
+    sent: list[tuple[int, bytes]] = []
+    busy = [1]
+
+    def answer(h: Any, b: Any) -> None:
+        job = b["job"]
+        sent.append((job["at"], base64.b64decode(job["data"])))
+        if busy[0] > 0:
+            busy[0] -= 1
+            return reply(h, 429, {"error": "too many writes wait"})
+        # The endpoint takes two bytes of a request, then the rest.
+        return reply(h, 200, {"written": 7 if job["at"] == 5 else 9})
+
+    sb, _ = jobs_over(answer)
+    assert sb.write_stdin("s", "aa", 5, b"abcd", True).written == 9
+    assert sent == [(5, b"abcd"), (5, b"abcd"), (7, b"cd")]
 
 
 def test_keep_seen_and_grace_ms_go_out_under_their_wire_names() -> None:
