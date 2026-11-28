@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import beyond_sandbox
-from beyond_sandbox import HttpTransport, Jobs, _kernel
+from beyond_sandbox import HttpTransport, Job, _kernel
+from beyond_sandbox._jobcalls import JobCalls
 
 MARK = "00ff1a"
 OUTPUT = b"0123456789"
@@ -76,9 +77,11 @@ def main() -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}/"
-    got = Jobs(HttpTransport(url)).collect("smoke", "aa", mark=MARK)
+    # The handle of a job the scripted endpoint holds, built directly: the endpoint answers attaches only.
+    job = Job(JobCalls(HttpTransport(url)), "smoke", "aa", MARK, 0, 0, None, False)
+    got = job.collect()
     server.shutdown()
-    check(got.output == OUTPUT and got.exit_code == 0, f"followed {got!r}")
+    check(got.output == OUTPUT and got.end.exit_code == 0, f"followed {got!r}")
     check([j["offset"] for j in Endpoint.attaches] == [0, 4], f"reattached at {Endpoint.attaches}")
     print(
         f"ok: {platform.system()} {platform.machine()}, Python {platform.python_version()}, {lib.name}"
