@@ -59,21 +59,60 @@ pub fn admit_start(running: usize) -> (r: Admit)
     }
 }
 
-/// The table of running jobs, by id, after a start: with the new id on a start, as it was on a
-/// refusal. There is no arm that removes one.
-pub open spec fn table_after(table: Set<int>, id: int, a: Admit) -> Set<int> {
+/// What a start leaves in the table of running job ids: `new` is `old` with `id` pushed on a start,
+/// and `old` itself on a refusal. There is no arm that removes one.
+pub open spec fn start_post(old: Seq<u64>, new: Seq<u64>, id: u64, a: Admit) -> bool {
     match a {
-        Admit::Start => table.insert(id),
-        Admit::Refuse => table,
+        Admit::Start => new == old.push(id),
+        Admit::Refuse => new == old,
     }
 }
 
-/// **B1.** Whatever the count, a start or a refusal leaves every running job running, at twenty or at
-/// any other count.
-pub proof fn lemma_a_start_stops_nothing(table: Set<int>, id: int, a: Admit)
+/// B1, the table. A start of job `id` against the table of running job ids: admitted below
+/// [`MAX_RUNNING_JOBS`] (the id joins the table) and refused at it (the table is as it was). The agent's
+/// `park_intended` makes this call (`crates/agent/src/tools/bash_jobs.rs`); no other code decides what a
+/// start does to the table, and none removes a running job to make room.
+pub fn start(ids: &mut Vec<u64>, id: u64) -> (r: Admit)
     ensures
-        forall|j: int| #[trigger] table.contains(j) ==> table_after(table, id, a).contains(j),
+        start_post(old(ids)@, final(ids)@, id, r),
+        (r is Refuse) <==> old(ids)@.len() >= MAX_RUNNING_JOBS,
+        forall|j: u64| old(ids)@.contains(j) ==> #[trigger] final(ids)@.contains(j),
 {
+    let ghost old_ids = ids@;
+    let a = admit_start(ids.len());
+    match a {
+        Admit::Start => {
+            ids.push(id);
+        },
+        Admit::Refuse => {
+            if cfg!(feature = "mut_start_stops_oldest") {
+                // At the limit, drop the oldest running job to make room.
+                ids.remove(0);
+                ids.push(id);
+                return Admit::Start;
+            }
+        },
+    }
+    proof {
+        lemma_a_start_stops_nothing(old_ids, ids@, id, a);
+    }
+    a
+}
+
+/// **B1.** Whatever the count, a start or a refusal leaves every running job running, at twenty or at
+/// any other count: [`start`]'s answer and table, `start_post`, keep every id the table held.
+pub proof fn lemma_a_start_stops_nothing(old: Seq<u64>, new: Seq<u64>, id: u64, a: Admit)
+    requires
+        start_post(old, new, id, a),
+    ensures
+        forall|j: u64| old.contains(j) ==> #[trigger] new.contains(j),
+{
+    assert forall|j: u64| old.contains(j) implies #[trigger] new.contains(j) by {
+        if a is Start {
+            let i = choose|i: int| 0 <= i < old.len() && old[i] == j;
+            assert(new[i] == old[i]);
+        }
+    }
 }
 
 /// How a call holds the command it started (or a wait on it).

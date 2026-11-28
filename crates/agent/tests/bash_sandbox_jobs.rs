@@ -497,6 +497,8 @@ async fn ending_the_transcript_stops_kept_jobs_and_wipes_the_scope() {
 
 #[tokio::test]
 async fn release_lets_go_of_kept_jobs_and_stops_the_rest() {
+    // The yielded call's text carries `pid N` only if the shell printed it before `timeout_ms`; 300 ms
+    // raced a loaded runner's spawn, so the window is 3 s (the call still hands back at it: the command sleeps).
     let sb = Sandbox::new().await;
     let a = sb.replica(EndPolicy::KeepRunning);
     let kept = call(
@@ -507,7 +509,7 @@ async fn release_lets_go_of_kept_jobs_and_stops_the_rest() {
     .unwrap();
     let yielded = call(
         a.bash.as_ref(),
-        json!({ "command": "echo \"pid $$\"; sleep 301", "timeout_ms": 300 }),
+        json!({ "command": "echo \"pid $$\"; sleep 301", "timeout_ms": 3000 }),
     )
     .await
     .unwrap();
