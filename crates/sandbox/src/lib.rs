@@ -7,6 +7,7 @@ pub mod error;
 pub mod exec;
 pub mod exec_endpoint;
 pub mod fs;
+pub mod job;
 pub mod procgroup;
 mod sandbox;
 #[cfg(test)]
@@ -20,5 +21,6 @@ pub use exec::{CommandRunner as Exec, ExecOutput, ExecResult};
 pub use exec_endpoint::HttpExecRunner as HttpExec;
 pub use fs::FsBackend;
 pub use fs::shell::ShellFs as Files;
+pub use job::{Chunk, Collected, Job, signal_name};
 pub use sandbox::{Command, Jobs, Sandbox, StartJob};
 pub use token::TokenSource;

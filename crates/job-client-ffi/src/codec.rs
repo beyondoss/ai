@@ -374,3 +374,22 @@ pub fn cursor_of(input: &[u8], out: &mut [u8]) -> R<usize> {
         job_client::Cursor::new(scope, id, s.mark.as_bytes(), s.offset).map_err(|_| BAD_CURSOR)?;
     finish(out, &job_client::encode_bytes(&c))
 }
+
+/// `decode_bytes`: `[cursor bytes...]` -> `[scope len u8, scope, id len u8, id, mark len u8, mark, offset u64]`, or
+/// `BAD_CURSOR`: the kernel's one reading of a cursor, so no host splits the string itself.
+pub fn decode_cursor(input: &[u8], out: &mut [u8]) -> R<usize> {
+    let c = job_client::decode_bytes(input).map_err(|_| BAD_CURSOR)?;
+    let mut v = Vec::new();
+    put_field(&mut v, c.scope())?;
+    put_field(&mut v, c.id())?;
+    put_field(&mut v, c.mark())?;
+    v.extend_from_slice(&c.offset().to_le_bytes());
+    finish(out, &v)
+}
+
+/// One cursor field: its length, then its bytes.
+fn put_field(v: &mut Vec<u8>, field: &[u8]) -> R<()> {
+    v.push(u8::try_from(field.len()).map_err(|_| BAD_CURSOR)?);
+    v.extend_from_slice(field);
+    Ok(())
+}

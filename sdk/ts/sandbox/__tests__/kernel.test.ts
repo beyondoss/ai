@@ -126,3 +126,32 @@ describe("the kernel's ABI from TypeScript", () => {
     expect(after).toBe(before);
   });
 });
+
+describe("the kernel reads a cursor", () => {
+  it("returns the scope, id, mark and offset it names", async () => {
+    const k = await Kernel.load();
+    const cursor = k.cursorOf(k.stateForAttach("00ff1a", 4096), "sc", "id1");
+    expect(k.decodeCursor(cursor)).toEqual({
+      scope: "sc",
+      id: "id1",
+      mark: "00ff1a",
+      offset: 4096,
+    });
+  });
+
+  it("refuses a cut, extended or changed cursor", async () => {
+    const k = await Kernel.load();
+    const cursor = k.cursorOf(k.stateForAttach("00ff1a", 4096), "sc", "id1");
+    for (
+      const bad of [
+        cursor.slice(0, -1),
+        `${cursor}0`,
+        "",
+        "j1.x",
+        cursor.replace("id1", "id2"),
+      ]
+    ) {
+      expect(() => k.decodeCursor(bad), bad).toThrow();
+    }
+  });
+});

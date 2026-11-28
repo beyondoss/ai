@@ -71,10 +71,11 @@ class Sandbox:
         transport: JobTransport,
         *,
         override: CapsOverride | None = None,
+        scope: str = "default",
     ) -> None:
         self.transport = transport
         self.files = Files(transport, override=override)
-        self.jobs = Jobs(transport)
+        self.jobs = Jobs(transport, scope)
 
     @classmethod
     def connect(
@@ -85,13 +86,14 @@ class Sandbox:
         headers: dict[str, str] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         override: CapsOverride | None = None,
+        scope: str = "default",
     ) -> Sandbox:
         """Connect to an exec endpoint and probe once. A bad URL or token fails here.
 
         For a transport you already hold with no probe, construct :class:`Sandbox` directly.
         """
         http = HttpTransport(url, token, headers=headers, ssl_context=ssl_context)
-        sb = cls(http, override=override)
+        sb = cls(http, override=override, scope=scope)
         sb.capabilities()
         return sb
 
@@ -168,10 +170,11 @@ class AsyncSandbox:
         transport: AsyncJobTransport,
         *,
         override: CapsOverride | None = None,
+        scope: str = "default",
     ) -> None:
         self.transport = transport
         self.files = AsyncFiles(transport, override=override)
-        self.jobs = AsyncJobs(transport)
+        self.jobs = AsyncJobs(transport, scope)
 
     @classmethod
     async def connect(
@@ -182,13 +185,14 @@ class AsyncSandbox:
         headers: dict[str, str] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         override: CapsOverride | None = None,
+        scope: str = "default",
     ) -> AsyncSandbox:
         """Connect to an exec endpoint and probe once. A bad URL or token fails here.
 
         For a transport you already hold with no probe, construct :class:`AsyncSandbox` directly.
         """
         http = AsyncHttpTransport(url, token, headers=headers, ssl_context=ssl_context)
-        sb = cls(http, override=override)
+        sb = cls(http, override=override, scope=scope)
         await sb.capabilities()
         return sb
 

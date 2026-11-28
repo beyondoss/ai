@@ -5,6 +5,7 @@ import { describe, expect, inject, it } from "vitest";
 import { Sandbox } from "../src/index.js";
 import type { Frame } from "../src/index.js";
 import { HttpTransport, JobGoneError } from "../src/index.js";
+import { JobCalls } from "../src/job-calls.js";
 
 const execd = inject("execd");
 /** Writes every byte value, 0x00 to 0xFF, to stdout. */
@@ -241,17 +242,18 @@ d("against a loopback execd", () => {
     describe("jobs", () => {
       it("starts, reads from an offset, follows to the end, lists and removes", async () => {
         const sb = await connect();
+        const calls = new JobCalls(sb.transport);
         const scope = `ts-jobs-${process.pid}`;
         try {
-          await sb.jobs.start(scope, "job1", {
+          await calls.start(scope, "job1", {
             command: "sh",
             args: ["-c", "echo one; sleep 0.3; echo two; exit 5"],
             label: "demo",
           });
-          const att = await sb.jobs.collect(scope, "job1");
+          const att = await calls.collect(scope, "job1");
           expect(att).toMatchObject({ exitCode: 5, gap: 0 });
           expect(dec(att.output)).toBe("one\ntwo\n");
-          const c = await sb.jobs.read(scope, "job1", { offset: 4 });
+          const c = await calls.read(scope, "job1", { offset: 4 });
           expect(c).toMatchObject({
             state: "ended",
             code: 5,
@@ -259,51 +261,52 @@ d("against a loopback execd", () => {
             end: 8,
           });
           expect(dec(c.data)).toBe("two\n");
-          const [j] = await sb.jobs.list(scope);
+          const [j] = await calls.list(scope);
           expect(j).toMatchObject({
             id: "job1",
             state: "ended",
             code: 5,
             label: "demo",
           });
-          await sb.jobs.remove(scope, ["job1"]);
-          expect(await sb.jobs.list(scope)).toEqual([]);
+          await calls.remove(scope, ["job1"]);
+          expect(await calls.list(scope)).toEqual([]);
           // The wire says `gone`; layer 2 says JobGoneError, and so does attaching to the id.
-          await expect(sb.jobs.read(scope, "job1")).rejects.toBeInstanceOf(
+          await expect(calls.read(scope, "job1")).rejects.toBeInstanceOf(
             JobGoneError,
           );
-          await expect(sb.jobs.collect(scope, "job1")).rejects.toBeInstanceOf(
+          await expect(calls.collect(scope, "job1")).rejects.toBeInstanceOf(
             JobGoneError,
           );
           expect(
             (await sb.transport.jobs.read(scope, "job1", 0, 10)).state,
           ).toBe("gone");
         } finally {
-          await sb.jobs.wipe(scope);
+          await calls.wipe(scope);
         }
       });
 
       it("tells a job killed by a signal from one that exited 137", async () => {
         const sb = await connect();
+        const calls = new JobCalls(sb.transport);
         const scope = `ts-signal-${process.pid}`;
         try {
-          await sb.jobs.start(scope, "sig", {
+          await calls.start(scope, "sig", {
             command: "sh",
             args: ["-c", "kill -9 $$"],
           });
-          await sb.jobs.start(scope, "exit", {
+          await calls.start(scope, "exit", {
             command: "sh",
             args: ["-c", "exit 137"],
           });
           for (let i = 0; i < 100; i++) {
-            const states = await sb.jobs.list(scope);
+            const states = await calls.list(scope);
             if (
               states.length === 2 && states.every((j) => j.state === "ended")
             ) break;
             await sleep(50);
           }
-          const killed = await sb.jobs.read(scope, "sig");
-          const exited = await sb.jobs.read(scope, "exit");
+          const killed = await calls.read(scope, "sig");
+          const exited = await calls.read(scope, "exit");
           expect(killed).toMatchObject({
             state: "ended",
             code: 137,
@@ -312,49 +315,50 @@ d("against a loopback execd", () => {
           expect(exited).toMatchObject({ state: "ended", code: 137 });
           expect("signal" in exited).toBe(false);
           const listed = Object.fromEntries(
-            (await sb.jobs.list(scope)).map((j) => [j.id, j]),
+            (await calls.list(scope)).map((j) => [j.id, j]),
           );
           expect(listed.sig).toMatchObject({ code: 137, signal: 9 });
           expect(listed.exit !== undefined && "signal" in listed.exit).toBe(
             false,
           );
         } finally {
-          await sb.jobs.wipe(scope);
+          await calls.wipe(scope);
         }
       });
 
       it("kills the whole group, and refuses a bad id before sending anything", async () => {
         const sb = await connect();
+        const calls = new JobCalls(sb.transport);
         const scope = `ts-kill-${process.pid}`;
         try {
-          await sb.jobs.start(scope, "sleeper", {
+          await calls.start(scope, "sleeper", {
             command: "sh",
             args: ["-c", "sleep 60 & sleep 60"],
           });
-          expect((await sb.jobs.read(scope, "sleeper")).state).toBe("running");
-          expect(await sb.jobs.kill(scope, ["sleeper"])).toEqual([]);
+          expect((await calls.read(scope, "sleeper")).state).toBe("running");
+          expect(await calls.kill(scope, ["sleeper"])).toEqual([]);
           for (
             let i = 0;
             i < 50
-            && (await sb.jobs.read(scope, "sleeper")).state === "running";
+            && (await calls.read(scope, "sleeper")).state === "running";
             i++
           ) {
             await sleep(50);
           }
-          const after = await sb.jobs.read(scope, "sleeper");
+          const after = await calls.read(scope, "sleeper");
           expect(after.state).toBe("ended");
           expect(after.code).toBe(143);
           expect(after.signal).toBe(15);
-          await expect(sb.jobs.start(scope, "BAD ID", { command: "true" }))
+          await expect(calls.start(scope, "BAD ID", { command: "true" }))
             .rejects.toMatchObject({
               kind: "invalid_request",
             });
-          await expect(sb.jobs.start("Bad/Scope", "ok", { command: "true" }))
+          await expect(calls.start("Bad/Scope", "ok", { command: "true" }))
             .rejects.toMatchObject(
               { kind: "invalid_request" },
             );
         } finally {
-          await sb.jobs.wipe(scope);
+          await calls.wipe(scope);
         }
       });
     });

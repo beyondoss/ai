@@ -22,7 +22,6 @@ from beyond_sandbox import (
     IoError,
     JobExistsError,
     JobGoneError,
-    Jobs,
     JobStart,
     JobStarted,
     KeyConflictError,
@@ -37,7 +36,8 @@ from beyond_sandbox import (
 from beyond_sandbox import (
     _kernel as K,
 )
-from beyond_sandbox.jobs import AsyncJobs
+from beyond_sandbox._jobcalls import AsyncJobCalls as AsyncJobs
+from beyond_sandbox._jobcalls import JobCalls as Jobs
 
 NDJSON = "application/x-ndjson"
 
@@ -132,7 +132,7 @@ def held_stream(h: Any, b: Any) -> None:
 def test_a_held_start_sends_hold_true_stream_and_the_heartbeat() -> None:
     sb, e = jobs_over(held_stream)
     frames = list(sb.start_held("s", "aa", "true", heartbeat_seconds=60))
-    assert [type(f).__name__ for f in frames] == ["JobStarted", "JobEnd"]
+    assert [type(f).__name__ for f in frames] == ["JobStarted", "JobEndFrame"]
     assert e.requests[0]["stream"] is True
     assert e.requests[0]["job"]["hold"] is True
     assert e.beats == ["60"]

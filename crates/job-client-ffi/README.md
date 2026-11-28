@@ -17,16 +17,17 @@ native caller passes its own buffers (`ctypes.create_string_buffer`); a WASM hos
 `jc_free(p, n)`. Nothing is kept between calls: the state is a value the caller holds and passes back. All integers are
 little endian; a mark is 33 bytes (its length, then 32); a state is 90 opaque bytes that only the kernel makes.
 
-| Export                | Input                                              | Answer                               |
-| --------------------- | -------------------------------------------------- | ------------------------------------ |
-| `jc_abi_version`      | none (returns `u32`)                               | the layout version of this table     |
-| `jc_state_for_start`  | `key u64, mode u8, remove_on_exit u8, beat_s u32`  | a state                              |
-| `jc_state_for_attach` | `mark, offset u64, mode, remove_on_exit, beat_s`   | a state                              |
-| `jc_state_for_cursor` | `mode, remove_on_exit, beat_s u32, cursor bytes`   | a state                              |
-| `jc_step`             | `state, event, now_ms u64, draw u32`               | `state, n u8, action * n`            |
-| `jc_classify`         | `op u8 (start, attach, remove, other), status u16` | `0` go on, `1` retry, `2 fault` stop |
-| `jc_silence_ms`       | `beat_s u32`                                       | `u64` ms                             |
-| `jc_cursor_of`        | `state, scope_len u8, scope, id`                   | the cursor string                    |
+| Export                | Input                                              | Answer                                                                                 |
+| --------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `jc_abi_version`      | none (returns `u32`)                               | the layout version of this table                                                       |
+| `jc_state_for_start`  | `key u64, mode u8, remove_on_exit u8, beat_s u32`  | a state                                                                                |
+| `jc_state_for_attach` | `mark, offset u64, mode, remove_on_exit, beat_s`   | a state                                                                                |
+| `jc_state_for_cursor` | `mode, remove_on_exit, beat_s u32, cursor bytes`   | a state                                                                                |
+| `jc_step`             | `state, event, now_ms u64, draw u32`               | `state, n u8, action * n`                                                              |
+| `jc_classify`         | `op u8 (start, attach, remove, other), status u16` | `0` go on, `1` retry, `2 fault` stop                                                   |
+| `jc_silence_ms`       | `beat_s u32`                                       | `u64` ms                                                                               |
+| `jc_cursor_of`        | `state, scope_len u8, scope, id`                   | the cursor string                                                                      |
+| `jc_decode_cursor`    | the cursor string                                  | `[len u8, bytes]` for scope, id, mark, then offset u64; `BAD_CURSOR` for anything else |
 
 Events, frames and actions are tagged in the order `job_client::step` declares them (but for the event `Unreached`, 8, and the actions listed in `codec.rs`); `src/codec.rs` is the layout.
 

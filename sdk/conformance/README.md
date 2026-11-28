@@ -5,12 +5,12 @@ clients that drive a sandbox over the exec protocol: the Rust crate
 `beyond-sandbox`, the MCP server `sandbox-mcp`, `@beyond.dev/sandbox` (TypeScript)
 and `beyond-sandbox` (Python). They must behave identically.
 
-| file                                     | what it is                                                                                                                                             |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [FILES-OVER-EXEC.md](FILES-OVER-EXEC.md) | the normative spec of the three layers and of every helper (stat, read, write, search, jobs)                                                           |
-| [DRIVER.md](DRIVER.md)                   | the driver protocol, the error vocabulary, and the scenario format                                                                                     |
-| [scenarios/](scenarios)                  | the shared scenario files: `exec`, `exec-bytes`, `stream`, `jobs`, `files`, `errors`, `helpers`, `bulk`, `environments`, `relay`, `differential-found` |
-| [drivers.toml](drivers.toml)             | the registry of drivers that `mise run test:clients` runs                                                                                              |
+| file                                     | what it is                                                                                                                                                           |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [FILES-OVER-EXEC.md](FILES-OVER-EXEC.md) | the normative spec of the three layers and of every helper (stat, read, write, search, jobs)                                                                         |
+| [DRIVER.md](DRIVER.md)                   | the driver protocol, the error vocabulary, and the scenario format                                                                                                   |
+| [scenarios/](scenarios)                  | the shared scenario files: `exec`, `exec-bytes`, `stream`, `jobs`, `job-handle`, `files`, `errors`, `helpers`, `bulk`, `environments`, `relay`, `differential-found` |
+| [drivers.toml](drivers.toml)             | the registry of drivers that `mise run test:clients` runs                                                                                                            |
 
 ## How the suite composes
 

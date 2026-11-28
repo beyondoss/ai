@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use crate::codec;
 
 /// The ABI's version: the layout of every record in `codec.rs`. A change to a layout bumps it.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// The most input one call takes. A host that passes more has a wrong length: no record here is near it.
 const MAX_IN: usize = 0x1_0000;
@@ -81,6 +81,11 @@ pub extern "C" fn jc_silence_ms(inp: *const u8, n: usize, out: *mut u8, cap: usi
 #[unsafe(no_mangle)]
 pub extern "C" fn jc_cursor_of(inp: *const u8, n: usize, out: *mut u8, cap: usize) -> i32 {
     io(inp, n, out, cap, codec::cursor_of)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn jc_decode_cursor(inp: *const u8, n: usize, out: *mut u8, cap: usize) -> i32 {
+    io(inp, n, out, cap, codec::decode_cursor)
 }
 
 /// `n` bytes of this module's memory for the host to write into (WASM); 0 for none.

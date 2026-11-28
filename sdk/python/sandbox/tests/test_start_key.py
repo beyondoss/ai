@@ -11,10 +11,10 @@ from test_transport import Endpoint, reply
 from beyond_sandbox import (
     HttpTransport,
     InvalidRequestError,
-    Jobs,
     KeyConflictError,
     NotOfferedError,
 )
+from beyond_sandbox._jobcalls import JobCalls as Jobs
 
 
 def jobs_over(echo: bool = True) -> tuple[Jobs, Endpoint]:

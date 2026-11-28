@@ -169,19 +169,61 @@ client's typed error. The features `job_errors` and `job_options` mark the scena
 `kind` (a client that has the typed class, such as `JobGoneError extends NotFoundError`, reports both). A driver
 reports `code` only for these, and a scenario may expect it:
 
-| `code`               | `kind`      | when                                                                                                            |
-| -------------------- | ----------- | --------------------------------------------------------------------------------------------------------------- |
-| `job_gone`           | `not_found` | `job_attach`, `job_write`, `job_keep` or `job_seen` of no job; `job_read` of a removed job with `gone_as_error` |
-| `job_exists`         | `conflict`  | `job_start` of an id that exists (409)                                                                          |
-| `key_conflict`       | `conflict`  | `job_start` with a key used for another command or under another id (409)                                       |
-| `disk_full`          | `io`        | `job_start` on a full disk (507)                                                                                |
-| `stdin_never_opened` | `conflict`  | `job_write` to a job started without `stdin_open`                                                               |
-| `stdin_closed`       | `conflict`  | `job_write` after EOF, or to a job that ended: retrying cannot succeed                                          |
-| `stdin_gap`          | `conflict`  | `job_write` ahead of the stream whose earlier bytes never came (after 30 s)                                     |
-| `stdin_busy`         | `conflict`  | `job_write` while 16 writes already wait (429): the same write, later, is safe                                  |
+| `code`               | `kind`        | when                                                                                                            |
+| -------------------- | ------------- | --------------------------------------------------------------------------------------------------------------- |
+| `job_gone`           | `not_found`   | `job_attach`, `job_write`, `job_keep` or `job_seen` of no job; `job_read` of a removed job with `gone_as_error` |
+| `job_exists`         | `conflict`    | `job_start` of an id that exists (409)                                                                          |
+| `key_conflict`       | `conflict`    | `job_start` with a key used for another command or under another id (409)                                       |
+| `disk_full`          | `io`          | `job_start` on a full disk (507)                                                                                |
+| `job_running`        | `conflict`    | `handle_remove` of a running job                                                                                |
+| `output_lost`        | `output_lost` | `handle_output` with `gaps: "error"` when output was lost                                                       |
+| `stdin_never_opened` | `conflict`    | `job_write` to a job started without `stdin_open`                                                               |
+| `stdin_closed`       | `conflict`    | `job_write` after EOF, or to a job that ended: retrying cannot succeed                                          |
+| `stdin_gap`          | `conflict`    | `job_write` ahead of the stream whose earlier bytes never came (after 30 s)                                     |
+| `stdin_busy`         | `conflict`    | `job_write` while 16 writes already wait (429): the same write, later, is safe                                  |
 
 `disk_full`, `stdin_gap` and `stdin_busy` need a full spool disk, a 30 s wait and 17 concurrent writes; the clients'
 own tests cover them against a scripted endpoint, and no scenario here does.
+
+### Job handles
+
+The public `Job` surface of each client (`sb.jobs.start(...)` and the methods of what it returns), as ops. A scenario names
+each handle with `h`, a string; the driver keeps the handle it built under that name for the life of its process, so one
+step starts a job and another reads it, kills it or resumes it. Every op carries `scope`. A handle that was never made is
+`invalid_request`. An end is `{exit_code, signal, status}`: `exit_code` is null when a signal killed the shell, `signal` is
+its Linux name (`"SIGKILL"`) and null otherwise, and `status` is the wire's (the exit code, or 128 plus the signal).
+
+| op                      | request                                                                                                               | result                                                                                                                                                                                                                                                                                                       |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `handle_start`          | `h`, `scope`, `command`, `args`, `job?`, `cwd?`, `env?`, `label?`, `stdin?`, `pty?`, `idempotency_key?`               | `{id, pid, mark, cursor?, pty?}`: `job` is the id (omitted: the client picks one); `stdin: true` keeps stdin open; `pty` runs a terminal                                                                                                                                                                     |
+| `handle_get`            | `h`, `scope`, `job`                                                                                                   | `{id, mark, cursor?}`: the current incarnation of `job`, from offset 0                                                                                                                                                                                                                                       |
+| `handle_resume`         | `h`, `scope`, `cursor`                                                                                                | `{id, mark, cursor}`: exactly the incarnation and offset the cursor names (`job_handle_cursor`); a job that is gone or whose id was reused is `job_gone`, a cursor that is not a cursor is `invalid_request`                                                                                                 |
+| `handle_output`         | `h`, `scope`, `from?` (the handle's position, or `"seen"`), `text?`, `gaps?` (`report`, `error`), `stop_after_bytes?` | `{output_b64 \| text, stderr_b64?, chunks, streams, dropped, first_offset, end_offset, cursor?, end?}`: `output_b64` is stdout (all of a terminal's output), `streams` the sorted names of the streams seen; `end` is absent when `stop_after_bytes` stopped it first (the handle detached; the job runs on) |
+| `handle_collect`        | `h`, `scope`, `from?`, `remove?`                                                                                      | `{end, output_b64, stdout_b64, stderr_b64, dropped, cursor?}`: `remove` deletes the incarnation once its end was taken (`job_handle_remove_on_exit`)                                                                                                                                                         |
+| `handle_wait`           | `h`, `scope`, `timeout_ms?`, `remove?`                                                                                | an end; memoized, never consumes output; a deadline is `timeout` and kills nothing                                                                                                                                                                                                                           |
+| `handle_info`           | `h`, `scope`                                                                                                          | `{id, state, mark, command, args, label, pty, end, kept, num, kind, seen, output_start, output_end}`: `job_gone` when it was removed or its id was reused                                                                                                                                                    |
+| `handle_kill`           | `h`, `scope`, `grace_ms?`, `remove?`                                                                                  | `{survivors: [{id, detail}]}`                                                                                                                                                                                                                                                                                |
+| `handle_signal`         | `h`, `scope`, `name`                                                                                                  | `{sent}`: true if the job was running and was signalled; a name outside the seven is `invalid_request`                                                                                                                                                                                                       |
+| `handle_remove`         | `h`, `scope`                                                                                                          | `{}`: a running job is `conflict` (`job_running`), an id that names another job now `not_found` (`job_gone`), an id with no job a no-op                                                                                                                                                                      |
+| `handle_keep`           | `h`, `scope`, `num?`, `kind?`, `seen?`                                                                                | `{}` (`job_handle_keep`)                                                                                                                                                                                                                                                                                     |
+| `handle_mark_seen`      | `h`, `scope`, `offset`                                                                                                | `{}` (`job_handle_keep`)                                                                                                                                                                                                                                                                                     |
+| `handle_stdin_write`    | `h`, `scope`, `data_b64`, `at?`                                                                                       | `{written, closed?}`: appended at the handle's position (a handle from `handle_get` asks the sandbox first), or at `at`                                                                                                                                                                                      |
+| `handle_stdin_end`      | `h`, `scope`                                                                                                          | `{}`: closes stdin                                                                                                                                                                                                                                                                                           |
+| `handle_stdin_position` | `h`, `scope`                                                                                                          | `{written}`                                                                                                                                                                                                                                                                                                  |
+| `handle_resize`         | `h`, `scope`, `cols`, `rows`                                                                                          | `{}`: a terminal job only                                                                                                                                                                                                                                                                                    |
+| `handles_list`          | `scope`                                                                                                               | `{jobs: [handle_info results]}`                                                                                                                                                                                                                                                                              |
+| `handles_remove_ended`  | `scope`                                                                                                               | `{removed: [ids]}`                                                                                                                                                                                                                                                                                           |
+| `handles_wipe`          | `scope`, `grace_ms?`                                                                                                  | `{survivors: [..]}`                                                                                                                                                                                                                                                                                          |
+
+`code` joins `kind` for the two conditions of a handle (`job_errors`): `job_running` (`conflict`: `handle_remove` of a running
+job) and `output_lost` (kind `output_lost`: output lost with `gaps: "error"`). A stdin write's retry (`429`, a gap) is still the
+wire's answer here: it moves into the client kernel with the stdin slice.
+
+The Rust driver reports a terminal's stream as `"pty"` like the others; it has no text mode, so `text: true` is the lossy UTF-8
+decoding of the bytes, and `gaps: "error"` is the driver's own check of `Chunk.dropped`. MCP has no handle object, only the
+arguments each tool call repeats, so its driver builds a handle from them and offers what the tools express: start, get, output,
+collect, wait, info, kill, signal, remove, stdin and the scope ops. It reports `job_handle_cursor`, `job_handle_keep`,
+`job_handle_remove_on_exit`, `job_handle_gap`, `job_errors` and `job_pty` missing, each with its reason in `hello.missing`.
 
 ### Files (layer 2)
 
@@ -256,6 +298,7 @@ target, whatever the client answered.
 | `transport`                                                               | unreachable, reset, or a stream that broke                                          |
 | `protocol`                                                                | the answer is not the protocol; a tar from the sandbox is unsafe or malformed (5.8) |
 | `endpoint`                                                                | any other non-2xx status                                                            |
+| `output_lost`                                                             | `handle_output` with `gaps: "error"`: output was lost before it could be read       |
 | `invalid_request`                                                         | the **request** cannot be formed; nothing was sent                                  |
 | `unsupported`                                                             | the **driver** does not implement the op                                            |
 
@@ -374,20 +417,24 @@ whose `requires.features` names a feature that the driver's `hello.features` lac
 `hello.missing`. A driver that lists no `features` lacks them all. A feature marks a
 scenario whose point is something a driver's transport cannot show, however the outcome reads:
 
-| feature            | the scenario needs                                                                                                                       |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `frames`           | the stream's own frames (heartbeats, splitting of output into frames), not only its final answer                                         |
-| `unbounded_stream` | a stream longer than any retention window: output beyond 8 MiB arrives whole, with no head lost                                          |
-| `exit_signal`      | a kill by signal N told apart from an exit of 128+N (`signal` in place of `exit_code`; for jobs, `signal` beside `code`)                 |
-| `exec_env`         | a command's own `env` on `exec` and `job_start`                                                                                          |
-| `job_streams`      | a job's stderr told from its stdout: `stderr_ranges` in `job_read`, `stderr_b64` in `job_attach`                                         |
-| `job_stdin`        | `job_start`'s `stdin_open` and `job_write`                                                                                               |
-| `job_signal_op`    | `job_signal`                                                                                                                             |
-| `job_errors`       | `error.code`: the typed job errors above                                                                                                 |
-| `job_marks`        | `mark` on `job_start`, `job_start_held`, `job_list` and `job_attach`; `output`, `marks`; `command`, `args`, `output_start`, `output_end` |
-| `job_options`      | `job_start_held`, `job_keep`, `job_seen`, `grace_ms` on `job_kill` and `job_wipe`, `heartbeat_seconds`                                   |
-| `job_pty`          | `pty` on `job_start` and `job_start_held`, `job_resize`, and `pty` in `job_list` and `job_read`                                          |
-| `job_start_key`    | `idempotency_key` on `job_start` and `job_start_held`                                                                                    |
+| feature                     | the scenario needs                                                                                                                       |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `frames`                    | the stream's own frames (heartbeats, splitting of output into frames), not only its final answer                                         |
+| `unbounded_stream`          | a stream longer than any retention window: output beyond 8 MiB arrives whole, with no head lost                                          |
+| `exit_signal`               | a kill by signal N told apart from an exit of 128+N (`signal` in place of `exit_code`; for jobs, `signal` beside `code`)                 |
+| `exec_env`                  | a command's own `env` on `exec` and `job_start`                                                                                          |
+| `job_streams`               | a job's stderr told from its stdout: `stderr_ranges` in `job_read`, `stderr_b64` in `job_attach`                                         |
+| `job_stdin`                 | `job_start`'s `stdin_open` and `job_write`                                                                                               |
+| `job_signal_op`             | `job_signal`                                                                                                                             |
+| `job_errors`                | `error.code`: the typed job errors above                                                                                                 |
+| `job_marks`                 | `mark` on `job_start`, `job_start_held`, `job_list` and `job_attach`; `output`, `marks`; `command`, `args`, `output_start`, `output_end` |
+| `job_options`               | `job_start_held`, `job_keep`, `job_seen`, `grace_ms` on `job_kill` and `job_wipe`, `heartbeat_seconds`                                   |
+| `job_pty`                   | `pty` on `job_start` and `job_start_held`, `job_resize`, and `pty` in `job_list` and `job_read`                                          |
+| `job_start_key`             | `idempotency_key` on `job_start` and `job_start_held`                                                                                    |
+| `job_handle_cursor`         | `handle_resume`, and `cursor` in the handle results                                                                                      |
+| `job_handle_keep`           | `handle_keep`, `handle_mark_seen`, and `from: "seen"` on `handle_output`                                                                 |
+| `job_handle_remove_on_exit` | `remove` on `handle_wait` and `handle_collect`                                                                                           |
+| `job_handle_gap`            | `gaps: "error"` on `handle_output`, and output the sandbox no longer holds                                                               |
 
 ### Host steps
 

@@ -22,11 +22,10 @@ from beyond_sandbox import (
     DiskFullError,
     EndpointError,
     HttpTransport,
-    JobEnd,
+    JobEndFrame,
     JobExistsError,
     JobFrame,
     JobGoneError,
-    Jobs,
     JobStarted,
     NotOfferedError,
     Reconnecting,
@@ -35,7 +34,8 @@ from beyond_sandbox import (
     _drive,
 )
 from beyond_sandbox import _kernel as K
-from beyond_sandbox.jobs import AsyncJobs
+from beyond_sandbox._jobcalls import AsyncJobCalls as AsyncJobs
+from beyond_sandbox._jobcalls import JobCalls as Jobs
 from beyond_sandbox.models import JobGap, JobOutput
 
 
@@ -78,7 +78,7 @@ def test_a_cut_stream_is_reattached_at_the_offset_reached_with_the_mark(rig: Any
     r = rig(Script("0123456789", cut_after=[3, 4]))
     frames = list(r.jobs.start_held("s", "aa", "true"))
     assert [type(f).__name__ for f in frames] == [
-        "JobStarted", "JobOutput", "JobOutput", "JobOutput", "JobEnd",
+        "JobStarted", "JobOutput", "JobOutput", "JobOutput", "JobEndFrame",
     ]  # fmt: skip
     assert text(frames) == "0123456789"
     assert offsets(r.server) == [3, 7]
@@ -105,7 +105,7 @@ def test_the_started_echo_the_shell_exit_and_the_first_attached_only_are_told(ri
     frames = list(r.jobs.follow("s", "aa", 0))
     # One `attached` for the follow, though the cut made a second echo; the shell's exit is passed on.
     assert [type(f).__name__ for f in frames] == [
-        "JobAttached", "JobOutput", "JobOutput", "JobShellExit", "JobEnd",
+        "JobAttached", "JobOutput", "JobOutput", "JobShellExit", "JobEndFrame",
     ]  # fmt: skip
     started = list(r.jobs.start_held("s", "aa", "true"))
     assert started[0] == JobStarted(42, False, MARK)
@@ -120,7 +120,7 @@ def test_a_busy_answer_is_waited_out_and_tried_again(rig: Any) -> None:
 def test_a_cut_after_the_exit_frame_is_not_reattached(rig: Any) -> None:
     r = rig(Script("abc"))
     frames = list(r.jobs.follow("s", "aa", 0))
-    assert isinstance(frames[-1], JobEnd) and len(r.server.attaches) == 1
+    assert isinstance(frames[-1], JobEndFrame) and len(r.server.attaches) == 1
 
 
 def test_the_start_is_a_kept_job_answered_in_one_record(rig: Any) -> None:
@@ -226,7 +226,7 @@ def test_it_reports_reconnecting_from_the_12th_failed_open_on_and_finishes_when_
     frames = list(r.jobs.start_held("s", "aa", "true", on_reconnecting=seen.append))
     # Never an end: all the bytes, once each, and the exit.
     assert text(frames) == "0123456789"
-    assert frames[-1] == JobEnd(0)
+    assert frames[-1] == JobEndFrame(0)
     # 20 refused opens after the cut; the status starts at the 12th failure in a row and counts up.
     assert len(r.server.attaches) == 21
     assert [s.attempts for s in seen] == list(range(12, 22))
@@ -242,7 +242,7 @@ def test_async_a_cut_stream_is_reattached_and_a_refusal_is_typed(rig: Any) -> No
     async def main() -> None:
         jobs = AsyncJobs(AsyncHttpTransport(r.server.url))
         frames = [f async for f in jobs.start_held("s", "aa", "true")]
-        assert text(frames) == "0123456789" and isinstance(frames[-1], JobEnd)
+        assert text(frames) == "0123456789" and isinstance(frames[-1], JobEndFrame)
         assert offsets(r.server) == [3, 3]  # cut at 3; the reattach is told to wait, then goes
         got = await jobs.collect("s", "aa", 0)
         assert got.output == b"0123456789"
@@ -413,4 +413,4 @@ def test_a_deadline_that_is_not_a_number_of_seconds_is_refused(rig: Any) -> None
     for bad in (-1, "5", True):
         with pytest.raises(InvalidRequestError):
             list(r.jobs.follow("s", "aa", timeout=bad))
-    assert list(r.jobs.follow("s", "aa", timeout=30))[-1] == JobEnd(0)
+    assert list(r.jobs.follow("s", "aa", timeout=30))[-1] == JobEndFrame(0)

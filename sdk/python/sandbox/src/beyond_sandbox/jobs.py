@@ -1,29 +1,36 @@
-"""Layer 2: sandbox jobs over any transport.
+"""Jobs: commands the sandbox keeps.
 
-A job is a command the *sandbox* keeps: it runs until it exits or is killed, whichever connection
-started it, and its output can be read from any offset.
+``sb.jobs.start(...)`` returns a :class:`Job`: a value (scope, id, mark, position) that holds no connection.
+Iterate :meth:`Job.output` and it opens a stream the client kernel keeps alive across cuts; stop and it detaches.
+A job is owned by the sandbox, so dropping a handle or leaving ``output()`` early never kills it. Rebuild a
+handle from :attr:`Job.cursor` with :meth:`Jobs.resume`. Every wire op, under its wire name, is one level down at
+``sb.transport``.
+
+::
+
+    sb = Sandbox.connect(url, token)
+    job = sb.jobs.start("make", ["-j8"])
+    for chunk in job.output():
+        sys.stdout.buffer.write(chunk.data)
+    end = job.wait(remove=True)          # end.exit_code, end.signal, end.status
 """
 
 from __future__ import annotations
 
 import builtins
-from typing import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator, Sequence
+import uuid
+from typing import AsyncIterator, Callable, Generator, Literal, Sequence, overload
 
 from . import _jobs
-from ._drive import adrive, adrive_emit, aiter_items, drive, iter_items
+from ._job import Shaper, cursor_of, info_of, split_cursor
+from ._jobcalls import AsyncJobCalls, JobCalls
 from .atransport import AsyncJobTransport
+from .errors import InvalidRequestError, JobGoneError, JobRunningError, ProtocolError
 from .models import (
-    Attached,
-    JobAttached,
+    Chunk,
+    Collected,
     JobEnd,
-    JobFrame,
-    JobGap,
     JobInfo,
-    JobOutput,
-    JobRead,
-    JobRemoved,
-    JobShellExit,
-    JobStart,
     Pty,
     Reconnecting,
     StdinWritten,
@@ -31,400 +38,683 @@ from .models import (
 )
 from .transport import JobTransport
 
-READ_MAX = _jobs.READ_MAX
+Gaps = Literal["report", "error"]
+SignalName = Literal["SIGHUP", "SIGINT", "SIGQUIT", "SIGUSR1", "SIGUSR2", "SIGTERM", "SIGKILL"]
+OnReconnecting = Callable[[Reconnecting], None]
 
 
-def _collect(a: Attached, ev: JobFrame) -> None:
-    if isinstance(ev, JobOutput):
-        a.output += ev.data
-        if ev.stderr:
-            a.stderr += ev.data
-    elif isinstance(ev, JobGap):
-        a.gap += ev.bytes
-    elif isinstance(ev, JobShellExit):
-        a.shell_exit = ev.code
-    elif isinstance(ev, JobAttached):
-        a.attached = ev
+def _count(name: str, v: int) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise InvalidRequestError(f"`{name}` must be a non-negative integer")
+    return v
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:16]
+
+
+class _Handle:
+    """What both handles hold: who the job is, how far this handle has read, and how much stdin it has written."""
+
+    def __init__(
+        self,
+        scope: str,
+        job: str,
+        mark: str,
+        pid: int,
+        position: int,
+        stdin: bool | None,
+        pty: bool,
+    ) -> None:
+        self.id = job
+        self.scope = scope
+        #: The job's leading process group; 0 for a handle from ``get`` or ``resume``.
+        self.pid = pid
+        #: The incarnation of the id this handle names.
+        self.mark = mark
+        self._position = position
+        self._pty = pty
+        self._end: JobEnd | None = None
+        self._written: int | None = 0 if stdin else None
+
+    @property
+    def cursor(self) -> str:
+        """Where this handle has delivered output up to, as a string to keep (``j1.scope.id.mark.offset.check``).
+        Computed on read."""
+        return cursor_of(self.mark, self._position, self.scope, self.id)
+
+    @property
+    def position(self) -> int:
+        """The furthest offset this handle delivered."""
+        return self._position
+
+
+def _signal_ok(name: str) -> str:
+    if name not in _jobs.SIGNALS:
+        raise InvalidRequestError(f"unknown signal {name!r}: one of {_jobs.SIGNALS}")
+    return name
+
+
+def _gone(scope: str, job: str, why: str) -> JobGoneError:
+    return JobGoneError(f"job {job} is gone: {why}", id=job)
+
+
+# ---- sync ---------------------------------------------------------------------------------------------------
+
+
+class JobStdin:
+    """The job's stdin. Its decisions (a retry, ``429``, a gap) stay as the wire answers them."""
+
+    def __init__(self, job: Job) -> None:
+        self._j = job
+
+    def write(self, data: bytes | str) -> None:
+        """Append at the handle's position."""
+        j = self._j
+        at = j._written if j._written is not None else self.position()
+        j._write_at(at, data, False)
+
+    def close(self) -> None:
+        """Close stdin (wire ``eof``)."""
+        j = self._j
+        at = j._written if j._written is not None else self.position()
+        j._write_at(at, b"", True)
+
+    def position(self) -> int:
+        """The bytes applied so far (asks the sandbox once, for a handle from ``get`` or ``resume``)."""
+        j = self._j
+        if j._written is not None:
+            return j._written
+        return j._write_at(0, b"", False).written
+
+    def write_at(self, at: int, data: bytes | str, *, eof: bool = False) -> StdinWritten:
+        """An explicit position, for a writer that tracks its own (wire ``at``)."""
+        return self._j._write_at(at, data, eof)
+
+
+class Job(_Handle):
+    """One job of the sandbox. See the module docstring."""
+
+    def __init__(
+        self,
+        calls: JobCalls,
+        scope: str,
+        job: str,
+        mark: str,
+        pid: int,
+        position: int,
+        stdin: bool | None,
+        pty: bool,
+    ) -> None:
+        super().__init__(scope, job, mark, pid, position, stdin, pty)
+        self._calls = calls
+        self.stdin = JobStdin(self)
+
+    def output(
+        self,
+        *,
+        offset: int | Literal["seen"] | None = None,
+        text: bool = False,
+        gaps: Gaps = "report",
+        heartbeat_seconds: int | None = None,
+        on_reconnecting: OnReconnecting | None = None,
+    ) -> Generator[Chunk, None, None]:
+        """The job's output from ``offset`` (default: this handle's position; ``"seen"``: the offset
+        :meth:`mark_seen` recorded) to its end. A cut stream is reopened where it stopped, with no code from you.
+        Leaving the loop early detaches; the job runs on. ``text=True`` decodes with one incremental decoder per
+        stream; offsets stay byte offsets. ``gaps="error"`` raises :class:`~beyond_sandbox.OutputLostError`
+        instead of reporting ``chunk.dropped``."""
+        start = (
+            self.info().seen
+            if offset == "seen"
+            else self._position
+            if offset is None
+            else _count("offset", offset)
+        )
+        shaper = Shaper(text, gaps, self._pty, start)
+        frames = self._calls.follow(
+            self.scope,
+            self.id,
+            start,
+            heartbeat_seconds=heartbeat_seconds,
+            mark=self.mark,
+            on_reconnecting=on_reconnecting,
+        )
+        try:
+            for ev in frames:
+                for chunk in shaper.take(ev):
+                    self._position = max(self._position, shaper.position)
+                    yield chunk
+        finally:
+            frames.close()
+        if shaper.end is not None:
+            self._end = shaper.end
+        yield from shaper.finish()
+
+    def collect(self, *, offset: int | None = None, remove: bool = False) -> Collected:
+        """:meth:`output` to the end plus :meth:`wait`, in one result. ``remove=True`` deletes this incarnation
+        once the end was taken."""
+        start = self._position if offset is None else _count("offset", offset)
+        shaper = Shaper(False, "report", self._pty, start)
+        acc = _Acc()
+        frames = self._calls.follow(self.scope, self.id, start, mark=self.mark, remove=remove)
+        try:
+            for ev in frames:
+                for c in shaper.take(ev):
+                    acc.add(c)
+        finally:
+            frames.close()
+        self._position = max(self._position, shaper.position)
+        end = _ended(shaper)
+        self._end = end
+        return acc.result(end)
+
+    def wait(self, timeout: float | None = None, *, remove: bool = False) -> JobEnd:
+        """The job's end. Memoized and side-effect free: it never consumes output and never kills. ``timeout``
+        seconds raises :class:`~beyond_sandbox.TimeoutError` (also a builtin ``TimeoutError``); the job runs on.
+        ``remove=True`` deletes this incarnation once the end was handed to you."""
+        if self._end is not None and not remove:
+            return self._end
+        frames = self._calls.follow(
+            self.scope, self.id, 0, mark=self.mark, output=False, timeout=timeout, remove=remove
+        )
+        shaper = Shaper(False, "report", self._pty, 0)
+        try:
+            for ev in frames:
+                shaper.take(ev)
+        finally:
+            frames.close()
+        end = _ended(shaper)
+        self._end = end
+        return end
+
+    def info(self) -> JobInfo:
+        """The job as the sandbox lists it now; :class:`~beyond_sandbox.JobGoneError` when it is gone or the id
+        names another incarnation."""
+        for w in self._calls.list(self.scope):
+            if w.id == self.id:
+                if w.mark != self.mark:
+                    break
+                return info_of(w)
+        raise _gone(self.scope, self.id, "it was removed, or the id names another job now")
+
+    def kill(
+        self, *, grace_ms: int = _jobs.KILL_GRACE_MS, remove: bool = False
+    ) -> builtins.list[Survivor]:
+        """Stop the job and every process it spawned: SIGTERM to the group, a grace, SIGKILL. What survived."""
+        return self._calls.kill(self.scope, [self.id], remove=remove, grace_ms=grace_ms)
+
+    def send_signal(self, name: SignalName) -> bool:
+        """Send one signal to the group, with no grace. True if the job was running and was signalled."""
+        return self.id in self._calls.signal(self.scope, [self.id], _signal_ok(name))
+
+    def remove(self) -> None:
+        """Delete this incarnation and its output. A running job is :class:`~beyond_sandbox.JobRunningError`;
+        an id that names another job now is :class:`~beyond_sandbox.JobGoneError`."""
+        r = self._calls.remove(self.scope, [self.id], marks={self.id: self.mark})
+        _removed(r.running, r.mismatch, self.id)
+
+    def keep(
+        self, *, num: int | None = None, kind: str | None = None, seen: int | None = None
+    ) -> None:
+        """Hand the job to the sandbox for good (wire ``keep``), recording ``num``, ``kind`` and ``seen``."""
+        self._calls.keep(self.scope, self.id, num=num, kind=kind, seen=seen)
+
+    def mark_seen(self, offset: int) -> None:
+        """Record the offset of the output a person has been shown (wire ``seen``)."""
+        self._calls.seen(self.scope, self.id, offset)
+
+    def _write_at(self, at: int, data: bytes | str, eof: bool) -> StdinWritten:
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        w = self._calls.write_stdin(self.scope, self.id, at, raw, eof)
+        self._written = w.written
+        return w
+
+
+class PtyJob(Job):
+    """A job on a terminal: its output is one stream (``"pty"``) and stdin is the terminal's input."""
+
+    def resize(self, cols: int, rows: int) -> None:
+        """Set the terminal's size. Absolute, so a retry changes nothing."""
+        self._calls.resize(self.scope, self.id, cols, rows)
+
+
+class _Acc:
+    """The chunks of a collect, in order and by stream."""
+
+    def __init__(self) -> None:
+        self.both: builtins.list[bytes] = []
+        self.out: builtins.list[bytes] = []
+        self.err: builtins.list[bytes] = []
+        self.dropped = 0
+
+    def add(self, c: Chunk) -> None:
+        assert isinstance(c.data, bytes)
+        self.both.append(c.data)
+        (self.err if c.stream == "stderr" else self.out).append(c.data)
+        self.dropped += c.dropped
+
+    def result(self, end: JobEnd) -> Collected:
+        return Collected(
+            end, b"".join(self.both), b"".join(self.out), b"".join(self.err), self.dropped
+        )
+
+
+def _ended(shaper: Shaper) -> JobEnd:
+    if shaper.end is None:
+        raise ProtocolError("the job stream ended before the job's end")
+    return shaper.end
+
+
+def _removed(running: Sequence[str], mismatch: Sequence[str], job: str) -> None:
+    if job in running:
+        raise JobRunningError(f"job {job} is running: kill it first", id=job)
+    if job in mismatch:
+        raise JobGoneError(f"job {job}: the id names another job now", id=job)
 
 
 class Jobs:
-    """Jobs, grouped in *scopes*: a scope is an opaque name (1 to 64 of ``[0-9a-z-]``) for one
-    session's jobs. A job id is 1 to 64 characters of ``[0-9a-z_-]``, chosen by the caller."""
+    """The jobs of one scope. ``sb.jobs`` is the default scope; ``sb.jobs.scope("ci")`` is another view."""
 
-    def __init__(self, transport: JobTransport) -> None:
+    def __init__(self, transport: JobTransport, name: str = "default") -> None:
         self._t = transport
+        self._calls = JobCalls(transport)
+        #: This view's scope.
+        self.name = name
+
+    def scope(self, name: str) -> Jobs:
+        """The same API over another scope."""
+        return Jobs(self._t, name)
+
+    @overload
+    def start(
+        self,
+        command: str,
+        args: Sequence[str] = ...,
+        *,
+        pty: Pty,
+        id: str | None = ...,
+        idempotency_key: str | None = ...,
+        cwd: str | None = ...,
+        env: dict[str, str] | None = ...,
+        label: str = ...,
+        heartbeat_seconds: int | None = ...,
+    ) -> PtyJob: ...
+
+    @overload
+    def start(
+        self,
+        command: str,
+        args: Sequence[str] = ...,
+        *,
+        pty: None = ...,
+        id: str | None = ...,
+        idempotency_key: str | None = ...,
+        cwd: str | None = ...,
+        env: dict[str, str] | None = ...,
+        label: str = ...,
+        stdin: bool = ...,
+        heartbeat_seconds: int | None = ...,
+    ) -> Job: ...
 
     def start(
         self,
-        scope: str,
-        job: str,
         command: str,
         args: Sequence[str] = (),
         *,
-        cwd: str | None = None,
-        label: str = "",
-        env: dict[str, str] | None = None,
-        stdin_open: bool = False,
-        heartbeat_seconds: int | None = None,
-        timeout: float | None = None,
-        pty: Pty | None = None,
+        id: str | None = None,  # noqa: A002
         idempotency_key: str | None = None,
-    ) -> JobStart:
-        """Start a job the sandbox keeps from the start; returns its process group and mark. ``env`` is the
-        command's own environment; ``stdin_open`` keeps its stdin open for :meth:`write_stdin`
-        (an endpoint that predates it is a ``NotOfferedError`` and the job is stopped); ``pty``
-        runs it on a terminal of that size (:class:`~beyond_sandbox.Pty`; the same ``NotOfferedError``
-        when the endpoint does not echo it; ``stdin_open`` is implied, and ``write_stdin`` takes no
-        ``eof``). An id that
-        exists is :class:`~beyond_sandbox.JobExistsError`; a full disk is
-        :class:`~beyond_sandbox.DiskFullError`. The start carries an idempotency key
-        (``idempotency_key``, 1 to 128 characters of ``[0-9A-Za-z._:-]``; omitted, one is generated for this
-        call): sent again, it answers the same job and runs nothing, and the key of another command is
-        :class:`~beyond_sandbox.KeyConflictError` (``409``). An endpoint that ignores keys is a
-        ``NotOfferedError``. Pass your own to make a re-run of a whole program return its job."""
-        op = _jobs.start(
-            scope,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        label: str = "",
+        stdin: bool = False,
+        pty: Pty | None = None,
+        heartbeat_seconds: int | None = None,
+    ) -> Job:
+        """Start a job the sandbox keeps from the start: it outlives your process and your connection. ``id`` is
+        1 to 64 characters of ``[0-9a-z_-]`` (omitted: one is generated). The start carries an idempotency key,
+        generated per call, so a start whose answer was lost is retried safely; pass your own to make a re-run of
+        your whole program return the same job (the same id with another command is
+        :class:`~beyond_sandbox.KeyConflictError`). An id that exists is :class:`~beyond_sandbox.JobExistsError`; a
+        full disk is :class:`~beyond_sandbox.DiskFullError`. ``stdin=True`` keeps stdin open for ``job.stdin``;
+        ``pty`` runs it on a terminal (its output is one stream, ``"pty"``) and returns a :class:`PtyJob`."""
+        job = id if id is not None else _new_id()
+        s = self._calls.start(
+            self.name,
             job,
             command,
             args,
-            cwd,
-            label,
-            env,
-            stdin_open,
-            heartbeat_seconds,
-            timeout,
-            pty,
-            idempotency_key,
-        )
-        return drive(op, self._t)
-
-    def start_held(
-        self,
-        scope: str,
-        job: str,
-        command: str,
-        args: Sequence[str] = (),
-        *,
-        cwd: str | None = None,
-        label: str = "",
-        env: dict[str, str] | None = None,
-        stdin_open: bool = False,
-        heartbeat_seconds: int | None = None,
-        on_reconnecting: Callable[[Reconnecting], None] | None = None,
-        timeout: float | None = None,
-        pty: Pty | None = None,
-        idempotency_key: str | None = None,
-    ) -> Generator[JobFrame, None, None]:
-        """Start a job held by the returned stream (wire ``hold: true``): events, the first a
-        :class:`JobStarted`, ending with a :class:`JobEnd`. If you stop before the end and did not
-        :meth:`keep` the job, the sandbox kills its group. A cut or silent stream is reopened at the
-        offset reached, by the client kernel; a handle that cannot reopen says so through
-        ``on_reconnecting`` and keeps trying."""
-        op = _jobs.start_held(
-            scope,
-            job,
-            command,
-            args,
-            cwd,
-            label,
-            env,
-            stdin_open,
-            heartbeat_seconds,
-            on_reconnecting,
-            timeout,
-            pty,
-            idempotency_key,
-        )
-        yield from iter_items(op, self._t)
-
-    def keep(
-        self,
-        scope: str,
-        job: str,
-        *,
-        num: int | None = None,
-        kind: str | None = None,
-        seen: int | None = None,
-    ) -> None:
-        """Hand a job to the sandbox for good (wire ``keep``): a closed :meth:`start_held` stream then
-        kills nothing. Records ``num``, ``kind`` and ``seen`` for :meth:`list`."""
-        drive(_jobs.keep(scope, job, num, kind, seen), self._t)
-
-    def seen(self, scope: str, job: str, offset: int) -> None:
-        """Record the offset of the output a person has been shown (wire ``seen``)."""
-        drive(_jobs.seen(scope, job, offset), self._t)
-
-    def write_stdin(
-        self, scope: str, job: str, at: int, data: bytes, eof: bool = False
-    ) -> StdinWritten:
-        """Write ``data`` at position ``at`` of the job's stdin; ``eof`` closes it after."""
-        return drive(_jobs.write_stdin(scope, job, at, data, eof), self._t)
-
-    def resize(self, scope: str, job: str, cols: int, rows: int) -> Pty:
-        """Set a terminal job's size (wire ``resize``), absolute and idempotent. A size outside 1 to
-        1024 is ``InvalidRequestError`` (nothing is sent); no such job is ``JobGoneError``; a job with
-        no terminal, an ended one or one whose terminal hung up is ``ConflictError``."""
-        return drive(_jobs.resize(scope, job, cols, rows), self._t)
-
-    def signal(self, scope: str, jobs: Sequence[str], signal: str) -> builtins.list[str]:
-        """Send a named signal to the running jobs' groups; the ids that were running."""
-        return drive(_jobs.signal(scope, jobs, signal), self._t)
-
-    def list(self, scope: str) -> builtins.list[JobInfo]:
-        return drive(_jobs.list_jobs(scope), self._t)
-
-    def read(self, scope: str, job: str, offset: int = 0, max: int = READ_MAX) -> JobRead:  # noqa: A002
-        """Up to ``max`` bytes of output from ``offset``. A job that does not exist or was removed is
-        :class:`~beyond_sandbox.JobGoneError`."""
-        return drive(_jobs.read(scope, job, offset, max), self._t)
-
-    def follow(
-        self,
-        scope: str,
-        job: str,
-        offset: int = 0,
-        *,
-        heartbeat_seconds: int | None = None,
-        mark: str | None = None,
-        output: bool = True,
-        on_reconnecting: Callable[[Reconnecting], None] | None = None,
-        timeout: float | None = None,
-    ) -> Iterator[JobFrame]:
-        """Events, the first a :class:`JobAttached` (the job's mark and where the stream starts), then
-        (:class:`JobOutput`, :class:`JobGap`, :class:`JobShellExit`, …), ending with a
-        :class:`JobEnd` once the job's group is empty. Stopping early leaves the job running. A job
-        that does not exist is :class:`~beyond_sandbox.JobGoneError`. A cut or silent stream is
-        reopened at the offset reached, by the client kernel (``crates/job-client``); a handle that
-        cannot reopen says so through ``on_reconnecting`` and keeps trying. ``heartbeat_seconds`` (1 to
-        240, the ``Keepalive-Ping-Interval`` header) sets the stream's beat; the stream is presumed
-        dead after two beats and ten seconds of silence, never under 30 s. ``mark`` names the
-        incarnation of the id to follow: another is a ``JobGoneError`` and nothing is streamed.
-        ``output=False`` sends no output and no gap, only the end. An endpoint that does not name the
-        mark is :class:`~beyond_sandbox.NotOfferedError`, before any byte."""
-        op = _jobs.follow(
-            scope, job, offset, heartbeat_seconds, mark, output, on_reconnecting, timeout
-        )
-        yield from iter_items(op, self._t)
-
-    def collect(
-        self,
-        scope: str,
-        job: str,
-        offset: int = 0,
-        *,
-        heartbeat_seconds: int | None = None,
-        mark: str | None = None,
-        output: bool = True,
-        on_reconnecting: Callable[[Reconnecting], None] | None = None,
-        timeout: float | None = None,
-    ) -> Attached:
-        """Follow the job to its end and collect everything."""
-        result = Attached(-1)
-        for ev in self.follow(
-            scope,
-            job,
-            offset,
+            cwd=cwd,
+            label=label,
+            env=env,
+            stdin_open=stdin,
             heartbeat_seconds=heartbeat_seconds,
-            mark=mark,
-            output=output,
-            on_reconnecting=on_reconnecting,
-            timeout=timeout,
-        ):
-            if isinstance(ev, JobEnd):
-                result.exit_code, result.signal = ev.code, ev.signal
-            else:
-                _collect(result, ev)
-        return result
+            pty=pty,
+            idempotency_key=idempotency_key,
+        )
+        cls = Job if pty is None else PtyJob
+        return cls(
+            self._calls,
+            self.name,
+            job,
+            s.mark,
+            s.pgid,
+            0,
+            stdin or pty is not None,
+            pty is not None,
+        )
 
-    def kill(
+    def get(self, id: str) -> Job:  # noqa: A002
+        """The current incarnation of ``id``, from offset 0. :class:`~beyond_sandbox.JobGoneError` when none."""
+        for w in self._calls.list(self.name):
+            if w.id == id:
+                cls = Job if w.pty is None else PtyJob
+                return cls(self._calls, self.name, id, w.mark, 0, 0, None, w.pty is not None)
+        raise JobGoneError(f"job {id} does not exist in {self.name}", id=id)
+
+    def resume(self, cursor: str) -> Job:
+        """Exactly the incarnation and offset a :attr:`Job.cursor` named (it carries its own scope), after your own
+        restart. An id reused since is :class:`~beyond_sandbox.JobGoneError`; a cut or changed cursor is
+        :class:`~beyond_sandbox.InvalidRequestError`."""
+        scope, job, mark, offset = split_cursor(cursor)
+        for w in self._calls.list(scope):
+            if w.id == job and w.mark == mark:
+                cls = Job if w.pty is None else PtyJob
+                return cls(self._calls, scope, job, mark, 0, offset, None, w.pty is not None)
+        raise _gone(scope, job, "it was removed, or the id names another job now")
+
+    def list(self) -> builtins.list[JobInfo]:
+        """Every job of the scope."""
+        return [info_of(w) for w in self._calls.list(self.name)]
+
+    def remove_ended(self) -> builtins.list[str]:
+        """Delete every ended job of the scope. The ids removed."""
+        ended = [w.id for w in self._calls.list(self.name) if w.state in ("ended", "lost")]
+        if not ended:
+            return []
+        r = self._calls.remove(self.name, ended)
+        skipped = {*r.running, *r.mismatch}
+        return [i for i in ended if i not in skipped]
+
+    def wipe(self, *, grace_ms: int = _jobs.KILL_GRACE_MS) -> builtins.list[Survivor]:
+        """Kill every job of the scope and delete it. What survived."""
+        return self._calls.wipe(self.name, grace_ms=grace_ms)
+
+
+# ---- async --------------------------------------------------------------------------------------------------
+
+
+class AsyncJobStdin:
+    """:class:`JobStdin` for asyncio."""
+
+    def __init__(self, job: AsyncJob) -> None:
+        self._j = job
+
+    async def write(self, data: bytes | str) -> None:
+        j = self._j
+        at = j._written if j._written is not None else await self.position()
+        await j._write_at(at, data, False)
+
+    async def close(self) -> None:
+        j = self._j
+        at = j._written if j._written is not None else await self.position()
+        await j._write_at(at, b"", True)
+
+    async def position(self) -> int:
+        j = self._j
+        if j._written is not None:
+            return j._written
+        return (await j._write_at(0, b"", False)).written
+
+    async def write_at(self, at: int, data: bytes | str, *, eof: bool = False) -> StdinWritten:
+        return await self._j._write_at(at, data, eof)
+
+
+class AsyncJob(_Handle):
+    """:class:`Job` for asyncio: ``async for chunk in job.output()``, ``await job.wait()``."""
+
+    def __init__(
         self,
+        calls: AsyncJobCalls,
         scope: str,
-        jobs: Sequence[str],
+        job: str,
+        mark: str,
+        pid: int,
+        position: int,
+        stdin: bool | None,
+        pty: bool,
+    ) -> None:
+        super().__init__(scope, job, mark, pid, position, stdin, pty)
+        self._calls = calls
+        self.stdin = AsyncJobStdin(self)
+
+    async def output(
+        self,
         *,
-        remove: bool = False,
-        grace_ms: int = _jobs.KILL_GRACE_MS,
+        offset: int | Literal["seen"] | None = None,
+        text: bool = False,
+        gaps: Gaps = "report",
+        heartbeat_seconds: int | None = None,
+        on_reconnecting: OnReconnecting | None = None,
+    ) -> AsyncIterator[Chunk]:
+        """As :meth:`Job.output`. Cancelling the task or leaving the loop detaches; the job runs on."""
+        start = (
+            (await self.info()).seen
+            if offset == "seen"
+            else self._position
+            if offset is None
+            else _count("offset", offset)
+        )
+        shaper = Shaper(text, gaps, self._pty, start)
+        frames = self._calls.follow(
+            self.scope,
+            self.id,
+            start,
+            heartbeat_seconds=heartbeat_seconds,
+            mark=self.mark,
+            on_reconnecting=on_reconnecting,
+        )
+        try:
+            async for ev in frames:
+                for chunk in shaper.take(ev):
+                    self._position = max(self._position, shaper.position)
+                    yield chunk
+        finally:
+            await _aclose(frames)
+        if shaper.end is not None:
+            self._end = shaper.end
+        for chunk in shaper.finish():
+            yield chunk
+
+    async def collect(self, *, offset: int | None = None, remove: bool = False) -> Collected:
+        start = self._position if offset is None else _count("offset", offset)
+        shaper = Shaper(False, "report", self._pty, start)
+        acc = _Acc()
+        frames = self._calls.follow(self.scope, self.id, start, mark=self.mark, remove=remove)
+        try:
+            async for ev in frames:
+                for c in shaper.take(ev):
+                    acc.add(c)
+        finally:
+            await _aclose(frames)
+        self._position = max(self._position, shaper.position)
+        end = _ended(shaper)
+        self._end = end
+        return acc.result(end)
+
+    async def wait(self, timeout: float | None = None, *, remove: bool = False) -> JobEnd:
+        """As :meth:`Job.wait`. ``asyncio.timeout()`` and task cancellation detach too."""
+        if self._end is not None and not remove:
+            return self._end
+        frames = self._calls.follow(
+            self.scope, self.id, 0, mark=self.mark, output=False, timeout=timeout, remove=remove
+        )
+        shaper = Shaper(False, "report", self._pty, 0)
+        try:
+            async for ev in frames:
+                shaper.take(ev)
+        finally:
+            await _aclose(frames)
+        end = _ended(shaper)
+        self._end = end
+        return end
+
+    async def info(self) -> JobInfo:
+        for w in await self._calls.list(self.scope):
+            if w.id == self.id:
+                if w.mark != self.mark:
+                    break
+                return info_of(w)
+        raise _gone(self.scope, self.id, "it was removed, or the id names another job now")
+
+    async def kill(
+        self, *, grace_ms: int = _jobs.KILL_GRACE_MS, remove: bool = False
     ) -> builtins.list[Survivor]:
-        """SIGTERM, ``grace_ms`` (default 300), SIGKILL to each job's group; the groups that survived."""
-        return drive(_jobs.kill(scope, jobs, remove, grace_ms), self._t)
+        return await self._calls.kill(self.scope, [self.id], remove=remove, grace_ms=grace_ms)
 
-    def remove(
-        self, scope: str, jobs: Sequence[str], *, marks: dict[str, str] | None = None
-    ) -> JobRemoved:
-        """Delete ended jobs; never a running one. What was skipped is answered: ``running`` jobs, and
-        ``mismatch`` jobs whose mark is not the one ``marks`` names for their id."""
-        return drive(_jobs.remove(scope, jobs, marks), self._t)
+    async def send_signal(self, name: SignalName) -> bool:
+        return self.id in await self._calls.signal(self.scope, [self.id], _signal_ok(name))
 
-    def wipe(self, scope: str, *, grace_ms: int = _jobs.KILL_GRACE_MS) -> builtins.list[Survivor]:
-        """Kill and delete every job of the scope; the groups that survived."""
-        return drive(_jobs.wipe(scope, grace_ms), self._t)
+    async def remove(self) -> None:
+        r = await self._calls.remove(self.scope, [self.id], marks={self.id: self.mark})
+        _removed(r.running, r.mismatch, self.id)
+
+    async def keep(
+        self, *, num: int | None = None, kind: str | None = None, seen: int | None = None
+    ) -> None:
+        await self._calls.keep(self.scope, self.id, num=num, kind=kind, seen=seen)
+
+    async def mark_seen(self, offset: int) -> None:
+        await self._calls.seen(self.scope, self.id, offset)
+
+    async def _write_at(self, at: int, data: bytes | str, eof: bool) -> StdinWritten:
+        raw = data.encode("utf-8") if isinstance(data, str) else data
+        w = await self._calls.write_stdin(self.scope, self.id, at, raw, eof)
+        self._written = w.written
+        return w
+
+
+class AsyncPtyJob(AsyncJob):
+    """:class:`PtyJob` for asyncio."""
+
+    async def resize(self, cols: int, rows: int) -> None:
+        await self._calls.resize(self.scope, self.id, cols, rows)
+
+
+async def _aclose(frames: AsyncIterator[object]) -> None:
+    close = getattr(frames, "aclose", None)
+    if close is not None:
+        await close()
 
 
 class AsyncJobs:
-    """:class:`Jobs` for an :class:`~beyond_sandbox.AsyncJobTransport`."""
+    """:class:`Jobs` for asyncio."""
 
-    def __init__(self, transport: AsyncJobTransport) -> None:
+    def __init__(self, transport: AsyncJobTransport, name: str = "default") -> None:
         self._t = transport
+        self._calls = AsyncJobCalls(transport)
+        self.name = name
+
+    def scope(self, name: str) -> AsyncJobs:
+        return AsyncJobs(self._t, name)
+
+    @overload
+    async def start(
+        self,
+        command: str,
+        args: Sequence[str] = ...,
+        *,
+        pty: Pty,
+        id: str | None = ...,
+        idempotency_key: str | None = ...,
+        cwd: str | None = ...,
+        env: dict[str, str] | None = ...,
+        label: str = ...,
+        heartbeat_seconds: int | None = ...,
+    ) -> AsyncPtyJob: ...
+
+    @overload
+    async def start(
+        self,
+        command: str,
+        args: Sequence[str] = ...,
+        *,
+        pty: None = ...,
+        id: str | None = ...,
+        idempotency_key: str | None = ...,
+        cwd: str | None = ...,
+        env: dict[str, str] | None = ...,
+        label: str = ...,
+        stdin: bool = ...,
+        heartbeat_seconds: int | None = ...,
+    ) -> AsyncJob: ...
 
     async def start(
         self,
-        scope: str,
-        job: str,
         command: str,
         args: Sequence[str] = (),
         *,
-        cwd: str | None = None,
-        label: str = "",
-        env: dict[str, str] | None = None,
-        stdin_open: bool = False,
-        heartbeat_seconds: int | None = None,
-        timeout: float | None = None,
-        pty: Pty | None = None,
+        id: str | None = None,  # noqa: A002
         idempotency_key: str | None = None,
-    ) -> JobStart:
-        op = _jobs.start(
-            scope,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        label: str = "",
+        stdin: bool = False,
+        pty: Pty | None = None,
+        heartbeat_seconds: int | None = None,
+    ) -> AsyncJob:
+        """As :meth:`Jobs.start`."""
+        job = id if id is not None else _new_id()
+        s = await self._calls.start(
+            self.name,
             job,
             command,
             args,
-            cwd,
-            label,
-            env,
-            stdin_open,
-            heartbeat_seconds,
-            timeout,
-            pty,
-            idempotency_key,
+            cwd=cwd,
+            label=label,
+            env=env,
+            stdin_open=stdin,
+            heartbeat_seconds=heartbeat_seconds,
+            pty=pty,
+            idempotency_key=idempotency_key,
         )
-        return await adrive(op, self._t)
-
-    async def start_held(
-        self,
-        scope: str,
-        job: str,
-        command: str,
-        args: Sequence[str] = (),
-        *,
-        cwd: str | None = None,
-        label: str = "",
-        env: dict[str, str] | None = None,
-        stdin_open: bool = False,
-        heartbeat_seconds: int | None = None,
-        on_reconnecting: Callable[[Reconnecting], None] | None = None,
-        timeout: float | None = None,
-        pty: Pty | None = None,
-        idempotency_key: str | None = None,
-    ) -> AsyncGenerator[JobFrame, None]:
-        """As :meth:`Jobs.start_held`."""
-        op = _jobs.start_held(
-            scope,
+        cls = AsyncJob if pty is None else AsyncPtyJob
+        return cls(
+            self._calls,
+            self.name,
             job,
-            command,
-            args,
-            cwd,
-            label,
-            env,
-            stdin_open,
-            heartbeat_seconds,
-            on_reconnecting,
-            timeout,
-            pty,
-            idempotency_key,
-        )
-        async for item in aiter_items(op, self._t):
-            yield item
-
-    async def keep(
-        self,
-        scope: str,
-        job: str,
-        *,
-        num: int | None = None,
-        kind: str | None = None,
-        seen: int | None = None,
-    ) -> None:
-        await adrive(_jobs.keep(scope, job, num, kind, seen), self._t)
-
-    async def seen(self, scope: str, job: str, offset: int) -> None:
-        await adrive(_jobs.seen(scope, job, offset), self._t)
-
-    async def write_stdin(
-        self, scope: str, job: str, at: int, data: bytes, eof: bool = False
-    ) -> StdinWritten:
-        return await adrive(_jobs.write_stdin(scope, job, at, data, eof), self._t)
-
-    async def resize(self, scope: str, job: str, cols: int, rows: int) -> Pty:
-        return await adrive(_jobs.resize(scope, job, cols, rows), self._t)
-
-    async def signal(self, scope: str, jobs: Sequence[str], signal: str) -> builtins.list[str]:
-        return await adrive(_jobs.signal(scope, jobs, signal), self._t)
-
-    async def list(self, scope: str) -> builtins.list[JobInfo]:
-        return await adrive(_jobs.list_jobs(scope), self._t)
-
-    async def read(self, scope: str, job: str, offset: int = 0, max: int = READ_MAX) -> JobRead:  # noqa: A002
-        return await adrive(_jobs.read(scope, job, offset, max), self._t)
-
-    async def follow(
-        self,
-        scope: str,
-        job: str,
-        offset: int = 0,
-        *,
-        heartbeat_seconds: int | None = None,
-        mark: str | None = None,
-        output: bool = True,
-        on_reconnecting: Callable[[Reconnecting], None] | None = None,
-        timeout: float | None = None,
-    ) -> AsyncIterator[JobFrame]:
-        """As :meth:`Jobs.follow`."""
-        op = _jobs.follow(
-            scope, job, offset, heartbeat_seconds, mark, output, on_reconnecting, timeout
-        )
-        async for item in aiter_items(op, self._t):
-            yield item
-
-    async def collect(
-        self,
-        scope: str,
-        job: str,
-        offset: int = 0,
-        *,
-        heartbeat_seconds: int | None = None,
-        mark: str | None = None,
-        output: bool = True,
-        on_reconnecting: Callable[[Reconnecting], None] | None = None,
-        timeout: float | None = None,
-    ) -> Attached:
-        result = Attached(-1)
-        op = _jobs.follow(
-            scope, job, offset, heartbeat_seconds, mark, output, on_reconnecting, timeout
+            s.mark,
+            s.pgid,
+            0,
+            stdin or pty is not None,
+            pty is not None,
         )
 
-        async def collect(ev: JobFrame) -> None:
-            if isinstance(ev, JobEnd):
-                result.exit_code, result.signal = ev.code, ev.signal
-            else:
-                _collect(result, ev)
+    async def get(self, id: str) -> AsyncJob:  # noqa: A002
+        for w in await self._calls.list(self.name):
+            if w.id == id:
+                cls = AsyncJob if w.pty is None else AsyncPtyJob
+                return cls(self._calls, self.name, id, w.mark, 0, 0, None, w.pty is not None)
+        raise JobGoneError(f"job {id} does not exist in {self.name}", id=id)
 
-        await adrive_emit(op, self._t, collect)
-        return result
+    async def resume(self, cursor: str) -> AsyncJob:
+        scope, job, mark, offset = split_cursor(cursor)
+        for w in await self._calls.list(scope):
+            if w.id == job and w.mark == mark:
+                cls = AsyncJob if w.pty is None else AsyncPtyJob
+                return cls(self._calls, scope, job, mark, 0, offset, None, w.pty is not None)
+        raise _gone(scope, job, "it was removed, or the id names another job now")
 
-    async def kill(
-        self,
-        scope: str,
-        jobs: Sequence[str],
-        *,
-        remove: bool = False,
-        grace_ms: int = _jobs.KILL_GRACE_MS,
-    ) -> builtins.list[Survivor]:
-        return await adrive(_jobs.kill(scope, jobs, remove, grace_ms), self._t)
+    async def list(self) -> builtins.list[JobInfo]:
+        return [info_of(w) for w in await self._calls.list(self.name)]
 
-    async def remove(
-        self, scope: str, jobs: Sequence[str], *, marks: dict[str, str] | None = None
-    ) -> JobRemoved:
-        return await adrive(_jobs.remove(scope, jobs, marks), self._t)
+    async def remove_ended(self) -> builtins.list[str]:
+        ended = [w.id for w in await self._calls.list(self.name) if w.state in ("ended", "lost")]
+        if not ended:
+            return []
+        r = await self._calls.remove(self.name, ended)
+        skipped = {*r.running, *r.mismatch}
+        return [i for i in ended if i not in skipped]
 
-    async def wipe(
-        self, scope: str, *, grace_ms: int = _jobs.KILL_GRACE_MS
-    ) -> builtins.list[Survivor]:
-        return await adrive(_jobs.wipe(scope, grace_ms), self._t)
+    async def wipe(self, *, grace_ms: int = _jobs.KILL_GRACE_MS) -> builtins.list[Survivor]:
+        return await self._calls.wipe(self.name, grace_ms=grace_ms)

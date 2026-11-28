@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Literal, Union
 
 Kind = Literal["file", "dir", "other"]
@@ -137,7 +138,7 @@ class PtyInfo:
 
 
 @dataclass(frozen=True, slots=True)
-class JobInfo:
+class JobInfoWire:
     id: str
     state: str  # running | exited | ended | lost | gone
     code: int | None  # 128 + N when signal N killed the shell
@@ -179,10 +180,12 @@ class Survivor:
 
 @dataclass(frozen=True, slots=True)
 class JobOutput:
-    """Output of a job, in order. ``stderr`` is the pipe it came from."""
+    """Output of a job, in order. ``stderr`` is the pipe it came from; ``at`` is the offset of ``data``'s
+    first byte, as the client kernel counted it."""
 
     data: bytes
     stderr: bool = False
+    at: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,7 +242,7 @@ class StdinWritten:
 
 
 @dataclass(frozen=True, slots=True)
-class JobEnd:
+class JobEndFrame:
     """Final frame of a job stream: the job's status (``code`` is the exit code, or 128 + signal
     when a signal killed the shell, in which case ``signal`` is that signal)."""
 
@@ -247,7 +250,7 @@ class JobEnd:
     signal: int | None = None
 
     @classmethod
-    def of(cls, code: int, signal: int, killed: bool) -> JobEnd:
+    def of(cls, code: int, signal: int, killed: bool) -> JobEndFrame:
         """The end the kernel delivered: an exit with ``code``, or (``killed``) ``signal`` killed the shell."""
         return cls(128 + signal, signal) if killed else cls(code)
 
@@ -262,7 +265,7 @@ class Reconnecting:
 
 
 JobEvent = Union[JobOutput, JobGap, JobShellExit, JobStarted, JobAttached]
-JobFrame = Union[JobOutput, JobGap, JobShellExit, JobStarted, JobAttached, JobEnd]
+JobFrame = Union[JobOutput, JobGap, JobShellExit, JobStarted, JobAttached, JobEndFrame]
 
 
 @dataclass(slots=True)
@@ -287,3 +290,61 @@ class Transfer:
     dirs: int = 0
     links: int = 0
     bytes: int = 0
+
+
+# ---- the job handle ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class JobEnd:
+    """How a job ended. ``exit_code`` is None when a signal killed the shell (the name says which: ``signal`` is the
+    Linux name, ``"SIGKILL"``, never a host number); ``status`` is the wire's: the exit code, or 128 + the signal."""
+
+    exit_code: int | None
+    signal: str | None
+    status: int
+
+
+@dataclass(frozen=True, slots=True)
+class Chunk:
+    """A piece of a job's output. ``data`` is bytes, or ``str`` with ``text=True``; ``offset`` and ``end`` are byte
+    offsets either way; ``dropped`` is how many bytes were lost immediately before it (almost always 0)."""
+
+    stream: Literal["stdout", "stderr", "pty"]
+    data: bytes | str
+    offset: int
+    end: int
+    dropped: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Collected:
+    """Everything a job wrote, and how it ended. ``dropped`` is the bytes lost before they could be read."""
+
+    end: JobEnd
+    output: bytes
+    stdout: bytes
+    stderr: bytes
+    dropped: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class JobInfo:
+    """A job as ``list`` and ``info`` report it. ``gone`` is never a state: it is ``JobGoneError``."""
+
+    id: str
+    state: str  # running | exited | ended | lost
+    mark: str
+    command: str
+    args: tuple[str, ...]
+    label: str
+    pty: Pty | None
+    end: JobEnd | None
+    started_at: datetime
+    ended_at: datetime | None
+    kept: bool
+    num: int | None
+    kind: str | None
+    seen: int
+    output_end: int  # the offset after the newest byte
+    output_start: int  # the offset of the oldest byte still kept
