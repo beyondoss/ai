@@ -50,9 +50,9 @@ pub fn admit_start(running: usize) -> (r: Admit)
 {
     if cfg!(feature = "mut_gate_ignores_limit") {
         Admit::Start
-    } else if cfg!(feature = "mut_gate_refuses_below_limit") && running + 1 >= MAX_RUNNING_JOBS {
-        Admit::Refuse
-    } else if running >= MAX_RUNNING_JOBS {
+    } else if running >= MAX_RUNNING_JOBS
+        || (cfg!(feature = "mut_gate_refuses_below_limit") && running + 1 >= MAX_RUNNING_JOBS)
+    {
         Admit::Refuse
     } else {
         Admit::Start
