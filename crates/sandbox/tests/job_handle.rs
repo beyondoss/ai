@@ -384,18 +384,21 @@ async fn kept(
 }
 
 #[tokio::test]
-async fn a_kept_start_is_sent_again_with_its_key_until_the_echo_names_the_job() {
-    let front = JobFront::start(script(|i, _| match i {
-        0 => Reply::Down,
-        _ => Reply::Stream(vec![started()]),
-    }))
-    .await;
-    let s = kept(&front, &spec()).await.unwrap();
-    assert_eq!((s.pgid, s.mark.as_str()), (4242, MARK));
+async fn a_kept_start_that_nothing_answered_is_an_error_after_one_send() {
+    let front = JobFront::start(script(|_, _| Reply::Down)).await;
+    let e = kept(&front, &spec()).await.unwrap_err();
+    assert_ne!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
     let seen = front.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
     assert_eq!(seen[0]["op"], "start");
     assert_eq!(seen[0]["hold"], false);
-    assert_eq!(seen[0]["idempotency_key"], seen[1]["idempotency_key"]);
+}
+
+#[tokio::test]
+async fn a_kept_start_the_endpoint_answered_is_told_its_mark() {
+    let front = JobFront::start(script(|_, _| Reply::Stream(vec![started()]))).await;
+    let s = kept(&front, &spec()).await.unwrap();
+    assert_eq!((s.pgid, s.mark.as_str()), (4242, MARK));
 }
 
 #[tokio::test]

@@ -138,8 +138,9 @@ sleeps faster so a test of a minutes-long outage takes a fraction of a second; t
 
 `start_kept` (a start that is not held) runs the same handle over one request (`Handle::kept`): the answer is one JSON
 record, read as the `started` frame, so the kernel takes the echo (the mark, the stdin and terminal that were asked for,
-the key) or refuses it with `NotOffered` and a `Kill`, and sends the start again with its first key when no answer
-came. The handle ends at the accepted echo (`Driven::Started`) instead of following the job.
+the key) or refuses it with `NotOffered` and a `Kill`. It sends once: an answer that never came is the caller's error (the
+key makes calling again safe), not a cut to wait out. The handle ends at the accepted echo (`Driven::Started`) instead of
+following the job.
 
 **A stdin write (`write_stdin`)** is driven by the kernel's `job_client::write::wstep` (proven in Verus; see
 `crates/job-client`). The shell sends the data from the position the kernel names, turns the answer into an event

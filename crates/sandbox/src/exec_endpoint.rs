@@ -1357,17 +1357,10 @@ impl HttpExecRunner {
                             format!("exec endpoint {} timed out: {e}", self.url),
                         )
                     } else {
-                        // A connection that was never made (refused, no route, no name) is told from one lost
-                        // after the request went out: the job client kernel ends a start nothing reached.
-                        let kind = if e.is_connect() {
-                            std::io::ErrorKind::ConnectionRefused
-                        } else {
-                            std::io::ErrorKind::Other
-                        };
-                        std::io::Error::new(
-                            kind,
-                            format!("exec endpoint {} unreachable: {e}", self.url),
-                        )
+                        std::io::Error::other(format!(
+                            "exec endpoint {} unreachable: {e}",
+                            self.url
+                        ))
                     }
                 })?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED

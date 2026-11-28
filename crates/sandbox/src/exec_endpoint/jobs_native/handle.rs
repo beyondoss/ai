@@ -383,9 +383,9 @@ async fn open(
             ) {
                 return Ok(Ev::Unreached);
             }
-            // A kept start is one request with a caller waiting on it: a token source that failed is the
-            // caller's error to see, not a cut to wait out.
-            if h.kept && e.to_string().contains("token source failed") {
+            // A kept start is one request with a caller waiting on it: what keeps it from an answer is the
+            // caller's error to see (it may call again, the key makes that safe), not a cut to wait out.
+            if h.kept {
                 return Err(e);
             }
             Ok(Ev::Broke)
@@ -453,18 +453,27 @@ pub(super) fn authority_of(status: u16, body: &str, ours: Option<&str>) -> Autho
 
 /// The next kernel event from the open stream: a frame, or `Broke` when it ended or went quiet.
 async fn read(reader: &mut Option<Conn>, limit: Duration, p: &mut Payload) -> Ev {
-    let line = match reader.as_mut() {
+    let (line, one) = match reader.as_mut() {
         None => return Ev::Broke,
         Some(Conn::Stream(r)) => match r.next_line(limit).await {
-            Ok(Some(l)) => l,
+            Ok(Some(l)) => (l, false),
             Ok(None) | Err(_) => return Ev::Broke,
         },
         Some(Conn::Line(l)) => match l.take() {
-            Some(l) => l,
+            Some(l) => (l, true),
             None => return Ev::Broke,
         },
     };
-    Ev::Frame(match decode_job_frame(&line) {
+    let decoded = decode_job_frame(&line);
+    // A kept start's one answer is the `started` record or it is not the protocol.
+    if one && !matches!(decoded, Ok(JobFrame::Event(Event::Started(..)))) {
+        p.error = Some(format!(
+            "unreadable job answer: the endpoint did not report the job's start: {}",
+            String::from_utf8_lossy(&line[..line.len().min(200)])
+        ));
+        return Ev::Frame(KFrame::Bad);
+    }
+    Ev::Frame(match decoded {
         Err(e) => {
             p.error = Some(e);
             KFrame::Bad
@@ -530,6 +539,10 @@ fn fault_error(fault: Fault, status: u16, refusal: Option<Refusal>, p: &Payload)
             .unwrap_or(JobError::Exists { text: body })
             .into_io(),
         Fault::DiskFull => JobError::DiskFull { text: body }.into_io(),
+        // An answer that was not a frame at all is not an endpoint that predates something.
+        Fault::NotOffered if p.error.is_some() => {
+            std::io::Error::other(p.error.clone().unwrap_or_default())
+        }
         // Which echo was missing, for the message: the stdin or the terminal that was asked for, the key, else the mark.
         Fault::NotOffered if p.asked_stdin && !p.echoed_stdin => predates("job stdin"),
         Fault::NotOffered if p.asked_pty && !p.echoed_pty => predates("job terminals"),
