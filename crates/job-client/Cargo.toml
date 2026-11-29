@@ -83,6 +83,17 @@ mut_unanswered_start_retries = [] # a start that never connected is retried, not
 mut_other_404_unclassified = [] # 404 of an op on one job is not JobGone (C)
 mut_signal_zero_kills = [] # an exit with no signal is told as a kill, and a kill as an exit (X)
 
+# Mutations of the terminal's size (`src/step.rs`, Z1 to Z8), each removing one guard of one row. The proof goes red under each.
+mut_resize_dropped_on_reopen = [] # a reattach's echo does not send the held size (Z1)
+mut_resize_after_attached = [] # the held size is sent after the consumer is told of the attach, not first (Z1)
+mut_resize_not_sent_now = [] # a resize of a streaming handle is held, not sent (Z2)
+mut_resize_held_sent = [] # a resize while the stream reopens is sent, to a stream that is not there (Z3)
+mut_resize_ended_sent = [] # a resize after the job ended is sent (Z3)
+mut_resize_stale_size = [] # a resize is sent but not kept, so a reattach sends the size before it (Z4)
+mut_resize_invalid_taken = [] # a size of 0 is taken (Z5)
+mut_resize_on_plain_job = [] # a handle that holds no terminal sends a size on its echo (Z6)
+mut_resize_on_start_echo = [] # a start's echo sends the size the start already carried (Z7)
+
 # Mutations of the stdin write's decisions (`src/write.rs`), each removing one guard of one property. The proof goes red under each.
 mut_write_retry_skips = [] # a send after a wait starts one byte on (WP)
 mut_write_cut_restarts = [] # a cut sends the write again from position 0 (WP)

@@ -11,6 +11,7 @@ from typing import AsyncGenerator, Callable, Generator, Sequence
 
 from . import _jobs
 from ._drive import adrive, adrive_emit, aiter_items, drive, iter_items
+from ._held import Term
 from .atransport import AsyncJobTransport
 from .models import (
     Attached,
@@ -190,6 +191,7 @@ class JobCalls:
         on_reconnecting: Callable[[Reconnecting], None] | None = None,
         timeout: float | None = None,
         remove: bool = False,
+        term: Term | None = None,
     ) -> Generator[JobFrame, None, None]:
         """Events, the first a :class:`JobAttached` (the job's mark and where the stream starts), then
         (:class:`JobOutput`, :class:`JobGap`, :class:`JobShellExit`, …), ending with a
@@ -203,7 +205,16 @@ class JobCalls:
         ``output=False`` sends no output and no gap, only the end. An endpoint that does not name the
         mark is :class:`~beyond_sandbox.NotOfferedError`, before any byte."""
         op = _jobs.follow(
-            scope, job, offset, heartbeat_seconds, mark, output, on_reconnecting, timeout, remove
+            scope,
+            job,
+            offset,
+            heartbeat_seconds,
+            mark,
+            output,
+            on_reconnecting,
+            timeout,
+            remove,
+            term,
         )
         yield from iter_items(op, self._t)
 
@@ -379,10 +390,20 @@ class AsyncJobCalls:
         on_reconnecting: Callable[[Reconnecting], None] | None = None,
         timeout: float | None = None,
         remove: bool = False,
+        term: Term | None = None,
     ) -> AsyncGenerator[JobFrame, None]:
         """As :meth:`JobCalls.follow`."""
         op = _jobs.follow(
-            scope, job, offset, heartbeat_seconds, mark, output, on_reconnecting, timeout, remove
+            scope,
+            job,
+            offset,
+            heartbeat_seconds,
+            mark,
+            output,
+            on_reconnecting,
+            timeout,
+            remove,
+            term,
         )
         async for item in aiter_items(op, self._t):
             yield item

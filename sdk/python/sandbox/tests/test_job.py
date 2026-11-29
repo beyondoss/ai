@@ -164,6 +164,45 @@ def test_a_terminal_job_has_one_stream_and_resizes(execd_url: str) -> None:
     assert {c.stream for c in again.output()} == {"pty"}
 
 
+def test_the_readmes_xterm_style_viewer(execd_url: str) -> None:
+    sb = scoped(execd_url)
+    # An interactive shell on a terminal.
+    term = sb.jobs.start("sh", [], pty=Pty(80, 24))
+    assert isinstance(term, PtyJob)
+    term.stdin.write("stty size\n")
+    # The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
+    cursor = term.cursor
+    # It comes back from the cursor, as the same terminal, and sizes it to its new window.
+    view = sb.jobs.resume(cursor)
+    assert isinstance(view, PtyJob)
+    view.resize(120, 40)
+    view.stdin.write("stty size; exit\n")
+    screen = b"".join(c.data for c in view.output()).decode()  # type: ignore[misc]
+    # What the program saw: 80 columns before the viewer left, 120 once it was back.
+    assert "24 80" in screen
+    assert "40 120" in screen
+    assert view.wait(remove=True).exit_code == 0
+
+
+def test_the_readmes_xterm_style_viewer_async(execd_url: str) -> None:
+    async def main() -> None:
+        sb = await AsyncSandbox.connect(execd_url, scope=f"py-aterm-{time.monotonic_ns()}")
+        term = await sb.jobs.start("sh", [], pty=Pty(80, 24))
+        assert isinstance(term, AsyncPtyJob)
+        await term.stdin.write("stty size\n")
+        view = await sb.jobs.resume(term.cursor)
+        assert isinstance(view, AsyncPtyJob)
+        await view.resize(120, 40)
+        await view.stdin.write("stty size; exit\n")
+        screen = b"".join([c.data async for c in view.output()]).decode()  # type: ignore[misc]
+        assert "24 80" in screen
+        assert "40 120" in screen
+        assert (await view.wait(remove=True)).exit_code == 0
+        await sb.aclose()
+
+    asyncio.run(main())
+
+
 def test_gaps_error_is_a_typed_error() -> None:
     e = OutputLostError("x", bytes=1, offset=2)
     assert (e.kind, e.bytes, e.offset) == ("output_lost", 1, 2)

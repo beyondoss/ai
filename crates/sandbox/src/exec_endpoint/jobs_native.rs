@@ -14,6 +14,7 @@ use super::HttpExecRunner;
 use super::jobs::{
     EventSink, JOB_SIGNALS, JobEnd, JobError, JobId, JobInfo, JobNotify, JobOp, JobScope, JobSpec,
     JobStatus, PtyInfo, PtySize, ReadChunk, Removal, SandboxJobs, Started, StdinWritten, Stream,
+    TermSize,
 };
 use job_client::step::{Mark, Mode, State};
 
@@ -110,11 +111,12 @@ impl SandboxJobs for HttpJobs {
         mark: Option<&str>,
         output: bool,
         remove: bool,
+        term: Option<&TermSize>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
         dispatch!(
             self,
-            follow_marked(scope, id, from, mark, output, remove, events)
+            follow_marked(scope, id, from, mark, output, remove, term, events)
         )
     }
 
@@ -392,6 +394,7 @@ impl NativeJobs<'_> {
             output: true,
             kept: false,
             remove: false,
+            term: None,
         };
         let state = State::for_start(
             1,
@@ -402,6 +405,8 @@ impl NativeJobs<'_> {
             spec.pty.is_some(),
             true,
             false,
+            spec.pty.map_or(0, |p| p.cols),
+            spec.pty.map_or(0, |p| p.rows),
         );
         handle::drive(&h, state, events).await
     }
@@ -415,7 +420,7 @@ impl NativeJobs<'_> {
         beat: Option<u32>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
-        self.follow_opts(scope, id, from, None, true, false, beat, events)
+        self.follow_opts(scope, id, from, None, true, false, beat, None, events)
             .await
     }
 
@@ -433,6 +438,7 @@ impl NativeJobs<'_> {
         output: bool,
         remove: bool,
         beat: Option<u32>,
+        term: Option<&TermSize>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
         check_beat(beat)?;
@@ -454,10 +460,20 @@ impl NativeJobs<'_> {
             output,
             kept: false,
             remove,
+            term,
         };
         // A status-only attach carries no output: the kernel counts it and delivers only the exit.
         let mode = if output { Mode::Follow } else { Mode::Watch };
-        let state = State::for_attach(mark, from, mode, remove, beat.unwrap_or(0));
+        let state = State::for_attach(
+            mark,
+            from,
+            mode,
+            remove,
+            beat.unwrap_or(0),
+            term.is_some(),
+            term.map_or(0, |t| t.get().0),
+            term.map_or(0, |t| t.get().1),
+        );
         handle::drive(&h, state, events).await
     }
 
@@ -546,6 +562,7 @@ impl SandboxJobs for NativeJobs<'_> {
             output: true,
             kept: true,
             remove: false,
+            term: None,
         };
         let state = State::for_start(
             1,
@@ -556,6 +573,8 @@ impl SandboxJobs for NativeJobs<'_> {
             spec.pty.is_some(),
             true,
             true,
+            spec.pty.map_or(0, |p| p.cols),
+            spec.pty.map_or(0, |p| p.rows),
         );
         let started = std::sync::Mutex::new(None::<(u32, String)>);
         let sink = |ev: super::jobs::JobEvent<'_>| {
@@ -590,9 +609,10 @@ impl SandboxJobs for NativeJobs<'_> {
         mark: Option<&str>,
         output: bool,
         remove: bool,
+        term: Option<&TermSize>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd> {
-        self.follow_opts(scope, id, from, mark, output, remove, None, events)
+        self.follow_opts(scope, id, from, mark, output, remove, None, term, events)
             .await
     }
 

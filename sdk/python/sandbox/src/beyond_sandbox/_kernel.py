@@ -25,10 +25,10 @@ from typing import Union
 from .errors import ProtocolError
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
-ABI_VERSION = 7
-#: Room for any one call's input or answer: a state (91 B) and an event (45 B at most), or a cursor.
+ABI_VERSION = 8
+#: Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
-_STATE = 91
+_STATE = 96
 
 #: The one vocabulary of typed failures: the kernel's ``Fault``, in its declared order.
 FAULTS = (
@@ -135,6 +135,11 @@ class Event:
     #: The request never reached a server: refused, unreachable, or the name did not resolve.
     UNREACHED = b"\x09"
 
+    @staticmethod
+    def resize(cols: int, rows: int) -> bytes:
+        """The consumer set the terminal's size."""
+        return b"\x0a" + struct.pack("<HH", cols, rows)
+
 
 class WriteEvent:
     """What a stdin write's shell observed, as the kernel's bytes."""
@@ -197,6 +202,11 @@ class Policy:
     kept: bool = False
     #: The heartbeat the request chose, whole seconds; 0 for the default.
     beat_s: int = 0
+    #: The job is on a terminal (an attach; a start says it with ``pty_open``).
+    term: bool = False
+    #: The size the handle holds: the start's, or the latest it set; 0 and 0 when it holds none.
+    cols: int = 0
+    rows: int = 0
 
 
 # ---- what the kernel says ---------------------------------------------------------------------------
@@ -283,6 +293,14 @@ class Fail:
 
 
 @dataclass(frozen=True, slots=True)
+class Resize:
+    """Set the terminal's size to this (the wire's ``resize``)."""
+
+    cols: int
+    rows: int
+
+
+@dataclass(frozen=True, slots=True)
 class Finish:
     pass
 
@@ -306,6 +324,7 @@ Action = Union[
     Sleep,
     Remove,
     Fail,
+    Resize,
     Finish,
     Detached,
 ]
@@ -383,6 +402,8 @@ def _action(r: _Rd) -> Action:
         return ShellExit(r.take("<i"))
     if tag == 14:
         return Kill()
+    if tag == 15:
+        return Resize(r.take("<H"), r.take("<H"))
     raise ProtocolError(f"kernel: unknown action {tag}")
 
 
@@ -430,7 +451,7 @@ class Kernel:
         return self._call(
             "jc_state_for_start",
             struct.pack(
-                "<QBBIBBBB",
+                "<QBBIBBBBHH",
                 key,
                 p.watch,
                 p.remove_on_exit,
@@ -439,17 +460,22 @@ class Kernel:
                 p.pty_open,
                 p.key_sent,
                 p.kept,
+                p.cols,
+                p.rows,
             ),
         )
 
     def state_for_attach(self, mark: str, offset: int, p: Policy) -> bytes:
         return self._call(
             "jc_state_for_attach",
-            _mark(mark) + struct.pack("<QBBI", offset, p.watch, p.remove_on_exit, p.beat_s),
+            _mark(mark)
+            + struct.pack(
+                "<QBBIBHH", offset, p.watch, p.remove_on_exit, p.beat_s, p.term, p.cols, p.rows
+            ),
         )
 
     def state_for_cursor(self, cursor: str, p: Policy) -> bytes:
-        head = struct.pack("<BBI", p.watch, p.remove_on_exit, p.beat_s)
+        head = struct.pack("<BBIBHH", p.watch, p.remove_on_exit, p.beat_s, p.term, p.cols, p.rows)
         return self._call("jc_state_for_cursor", head + cursor.encode("utf-8"))
 
     def step(

@@ -1327,7 +1327,16 @@ impl SandboxMcp {
         let t = self.target().await?;
         let jobs = t.sandbox.jobs()?;
         // Dropping the call closes the stream; closing an attach never kills.
-        let attach = jobs.follow_marked(&scope, &id, from, mark.as_deref(), output, false, &sink);
+        let attach = jobs.follow_marked(
+            &scope,
+            &id,
+            from,
+            mark.as_deref(),
+            output,
+            false,
+            None,
+            &sink,
+        );
         let end = tokio::select! {
             r = attach => Some(r.map_err(|e| match beyond_sandbox::exec_endpoint::jobs::JobError::of(&e) {
                 Some(beyond_sandbox::exec_endpoint::jobs::JobError::Gone { .. }) => {

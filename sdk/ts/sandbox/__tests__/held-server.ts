@@ -32,8 +32,20 @@ export async function markServer(script: Script) {
   const refuse = [...(script.refuse ?? [])];
   const attaches: Seen[] = [];
   const starts: Seen[] = [];
+  /** Every `resize` request, with the time it arrived (a terminal handle's size, sent where its kernel says). */
+  const resizes: Array<{ cols: number; rows: number; at: bigint }> = [];
   const e = await fakeEndpoint((seen, res) => {
     const job = seen.body.job as Record<string, unknown>;
+    if (job.op === "resize") {
+      resizes.push({
+        cols: job.cols as number,
+        rows: job.rows as number,
+        at: process.hrtime.bigint(),
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ cols: job.cols, rows: job.rows }));
+      return;
+    }
     if (job.op === "start") {
       starts.push(seen);
       if (script.startStatus !== undefined) {
@@ -113,5 +125,5 @@ export async function markServer(script: Script) {
       ) + "\n",
     );
   }
-  return { ...e, attaches, starts };
+  return { ...e, attaches, starts, resizes };
 }

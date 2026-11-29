@@ -63,18 +63,19 @@ async fn demo(sb: &Sandbox) -> std::io::Result<()> {
 }
 ```
 
-| call                                                                                                         | what it does                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `jobs.start(&scope, program, args)` `.id() .cwd() .label() .env() .stdin() .pty() .idempotency_key() .run()` | start; a start carries an idempotency key, one per `run` unless you pass one                                                                   |
-| `job.output(from, &on_chunk)`                                                                                | the output from `from` (default: the handle's position) to the end; each `Chunk` is `{ stream, data, offset, end, dropped }`                   |
-| `job.collect(from, remove)`                                                                                  | `output` to the end, collected: `Collected { end, output, stdout, stderr, dropped }`                                                           |
-| `job.wait(remove)`                                                                                           | the end (`JobEnd::Exit(code)` or `Signal(n)`); memoized; never consumes output. Wrap in `tokio::time::timeout`: dropping detaches, never kills |
-| `job.info()`, `job.read(offset, max)`                                                                        | the job as `list` reports it; the wire's `read`                                                                                                |
-| `job.kill(remove)`, `job.signal("SIGINT")`                                                                   | TERM, grace, KILL over the group, and what survived; one signal, no grace                                                                      |
-| `job.remove()`                                                                                               | this incarnation, ended only: `JobError::Running` for a running job, `JobError::Gone` once it is gone or the id was reused                     |
-| `job.stdin_write(..)`, `stdin_end()`, `stdin_position()`, `stdin_write_at(at, ..)`                           | positional stdin                                                                                                                               |
-| `job.keep(num, kind, seen)`, `job.mark_seen(offset)`, `job.resize(cols, rows)`                               | hand the job to the sandbox; record what a person was shown; set a terminal's size                                                             |
-| `job.cursor()`, `jobs.resume(&cursor)`, `jobs.get(&scope, &id)`, `jobs.remove_ended(&scope)`                 | where the handle is, as a string to keep; continue exactly there; the current incarnation of an id                                             |
+| call                                                                                                             | what it does                                                                                                                                   |
+| ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobs.start(&scope, program, args)` `.id() .cwd() .label() .env() .stdin() .pty(size) .idempotency_key() .run()` | start; a start carries an idempotency key, one per `run` unless you pass one                                                                   |
+| `job.output(from, &on_chunk)`                                                                                    | the output from `from` (default: the handle's position) to the end; each `Chunk` is `{ stream, data, offset, end, dropped }`                   |
+| `job.collect(from, remove)`                                                                                      | `output` to the end, collected: `Collected { end, output, stdout, stderr, dropped }`                                                           |
+| `job.wait(remove)`                                                                                               | the end (`JobEnd::Exit(code)` or `Signal(n)`); memoized; never consumes output. Wrap in `tokio::time::timeout`: dropping detaches, never kills |
+| `job.info()`, `job.read(offset, max)`                                                                            | the job as `list` reports it; the wire's `read`                                                                                                |
+| `job.kill(remove)`, `job.signal("SIGINT")`                                                                       | TERM, grace, KILL over the group, and what survived; one signal, no grace                                                                      |
+| `job.remove()`                                                                                                   | this incarnation, ended only: `JobError::Running` for a running job, `JobError::Gone` once it is gone or the id was reused                     |
+| `job.stdin_write(..)`, `stdin_end()`, `stdin_position()`, `stdin_write_at(at, ..)`                               | positional stdin                                                                                                                               |
+| `job.keep(num, kind, seen)`, `job.mark_seen(offset)`                                                             | hand the job to the sandbox; record what a person was shown                                                                                    |
+| `PtyJob::resize(cols, rows)`                                                                                     | set a terminal's size; the handle keeps it and sends it again after every reattach (see Terminals)                                             |
+| `job.cursor()`, `jobs.resume(&cursor)`, `jobs.get(&scope, &id)`, `jobs.remove_ended(&scope)`                     | where the handle is, as a string to keep; continue exactly there; the current incarnation of an id                                             |
 
 A cursor (`j1.scope.id.mark.offset.check`) names one incarnation at one offset, so `resume` never re-reads or skips a byte and
 never reads a later job that reused the id (`JobError::Gone`); a cursor that was cut or changed is
@@ -82,6 +83,37 @@ never reads a later job that reused the id (`JobError::Gone`); a cursor that was
 of `kill` is the wire's default of 300 ms; `NativeJobs::kill_grace` takes one. The client kernel
 (`crates/job-client`, proven in Verus) decides every reconnect, so a `JobEvent::At` tells the handle where the next byte
 is; the Rust surface keeps the wire's `SandboxJobs` below `Job` (`run_held`, `follow`, ...), which the agent uses.
+
+### Terminals
+
+`.pty(size)` turns the start into a terminal's: `run()` then returns a `PtyJob`, a `Job` (it derefs to one) that is the only handle
+with `resize`, so a plain job has no resize to call. The terminal belongs to the sandbox, so it outlives the viewer: `jobs.resume(&cursor)`
+brings a viewer back to the same terminal at the same offset, and `Job::into_pty` turns the handle into a `PtyJob`. A `PtyJob` keeps the
+latest size it was given and the client kernel sends it again after every reattach, before any output (`ResizeOnOpen`), so a window
+that changed while the stream was down is the size the program sees. `resize` is absolute: a retry changes nothing. A handle from `get`
+or `resume` sets no size until it resizes, so it never sends an older one over another viewer's.
+
+```rust,no_run
+# async fn demo(jobs: &beyond_sandbox::Jobs) -> std::io::Result<()> {
+use beyond_sandbox::exec_endpoint::jobs::{JobScope, PtySize};
+let scope = JobScope::named("demo").map_err(std::io::Error::from)?;
+let size = PtySize::new(80, 24).ok_or(std::io::ErrorKind::InvalidInput)?;
+// An interactive shell on a terminal.
+let term = jobs.start(&scope, "sh", Vec::<String>::new()).pty(size).run().await?;
+term.stdin_write(b"stty size\n").await?;
+// The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
+let cursor = term.cursor();
+// It comes back from the cursor, as the same terminal, and sizes it to its new window.
+let view = jobs.resume(&cursor).await?.into_pty().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+view.resize(120, 40).await?;
+view.stdin_write(b"stty size; exit\n").await?;
+let mut screen = Vec::new();
+let screen_sink = std::sync::Mutex::new(&mut screen);
+view.output(None, &|c| screen_sink.lock().unwrap().extend_from_slice(c.data)).await?;
+// `screen` has "24 80" (the program before the viewer left) and "40 120" (once it was back).
+# Ok(())
+# }
+```
 
 ## What is proven
 

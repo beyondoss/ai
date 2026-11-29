@@ -21,6 +21,6 @@ pub use exec::{CommandRunner as Exec, ExecOutput, ExecResult};
 pub use exec_endpoint::HttpExecRunner as HttpExec;
 pub use fs::FsBackend;
 pub use fs::shell::ShellFs as Files;
-pub use job::{Chunk, Collected, Job, signal_name};
-pub use sandbox::{Command, Jobs, Sandbox, StartJob};
+pub use job::{Chunk, Collected, Job, PtyJob, signal_name};
+pub use sandbox::{Command, Jobs, OnTerminal, Plain, Sandbox, StartJob};
 pub use token::TokenSource;

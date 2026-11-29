@@ -43,9 +43,17 @@ export type HeldInit =
     id: string;
     offset: number;
     mark?: string;
+    /** The job is on a terminal: the size its handle holds (0 and 0 when it holds none), read afresh at every wait. */
+    term?: TermCell;
   }
   /** The incarnation and offset a cursor names (`resume`). */
   | { flow: "cursor"; scope: string; id: string; cursor: string };
+
+/** The latest size a terminal handle set, shared by the handle and every stream it follows with. */
+export interface TermCell {
+  cols: number;
+  rows: number;
+}
 
 const randomDraw = (): number => Math.floor(Math.random() * 0x1_0000_0000);
 
@@ -114,6 +122,17 @@ export async function* held(
     removeOnExit: req.removeOnExit === true,
     stdinOpen: init.flow === "start" && init.spec.stdinOpen === true,
     ptyOpen: init.flow === "start" && init.spec.pty !== undefined,
+    term: init.flow === "attach" && init.term !== undefined,
+    cols: init.flow === "start"
+      ? init.spec.pty?.cols ?? 0
+      : init.flow === "attach"
+      ? init.term?.cols ?? 0
+      : 0,
+    rows: init.flow === "start"
+      ? init.spec.pty?.rows ?? 0
+      : init.flow === "attach"
+      ? init.term?.rows ?? 0
+      : 0,
     keySent: init.flow === "start" && init.spec.idempotencyKey !== undefined,
     kept: init.flow === "start" && !init.hold,
   };
@@ -148,6 +167,9 @@ export async function* held(
   let line: JobLine | undefined;
   let refused = "";
   let ev: KEvent | undefined = { t: "go" };
+  // The event that follows `ev` when an action asks for two (a wait: the terminal's size, then the tick).
+  let then: KEvent | undefined;
+  const term = init.flow === "attach" ? init.term : undefined;
 
   /** Send `open` and report its answer as an event. */
   const send = async (open: Parameters<JobOps["open"]>[0]): Promise<KEvent> => {
@@ -305,7 +327,20 @@ export async function* held(
             break;
           case "sleep":
             await sleep(a.untilMs - Date.now(), abortP);
-            ev = { t: "tick" };
+            // The wait ends with the handle's latest size, so a size set while the stream was down is the
+            // one the reattach sends, and then with the tick.
+            if (term === undefined) ev = { t: "tick" };
+            else {
+              ev = { t: "resize", cols: term.cols, rows: term.rows };
+              then = { t: "tick" };
+            }
+            break;
+          case "resize":
+            // The terminal's size, set where the kernel says (after an attach, or at once). A refusal is not
+            // the handle's to act on: a job that ended or a terminal that hung up shows on the stream.
+            await ops.resize(init.scope, init.id, a.cols, a.rows).catch(
+              () => {},
+            );
             break;
           case "fail":
             throw faultError(
@@ -328,6 +363,10 @@ export async function* held(
             break;
           }
         }
+      }
+      if (ev === undefined && then !== undefined) {
+        ev = then;
+        then = undefined;
       }
     }
   } finally {

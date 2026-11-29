@@ -155,3 +155,66 @@ describe("the kernel reads a cursor", () => {
     }
   });
 });
+
+describe("the terminal's size from TypeScript (ResizeOnOpen)", () => {
+  const MARK = "00ff1a";
+  const opened = async (term: boolean, cols = 0, rows = 0) => {
+    const k = await Kernel.load();
+    let r = k.step(
+      k.stateForAttach(MARK, 0, { term, cols, rows }),
+      { t: "go" },
+      0,
+      0,
+    );
+    r = k.step(r.state, { t: "answered", status: 200, retryAfterS: 0 }, 0, 0);
+    return { k, state: r.state };
+  };
+  const attached = {
+    t: "frame",
+    frame: { t: "attached", mark: MARK, from: 0 },
+  } as const;
+
+  it("a reattach sends the held size first, before the consumer is told of the attach", async () => {
+    const { k, state } = await opened(true, 80, 24);
+    const r = k.step(state, attached, 0, 0);
+    expect(r.actions).toEqual([
+      { t: "resize", cols: 80, rows: 24 },
+      { t: "attached", mark: MARK, from: 0 },
+    ]);
+  });
+
+  it("a size set while the stream is down is held and sent at the reattach; the last wins", async () => {
+    const { k, state } = await opened(true, 80, 24);
+    let r = k.step(state, { t: "broke" }, 0, 0);
+    for (const [cols, rows] of [[100, 30], [120, 40]] as const) {
+      r = k.step(r.state, { t: "resize", cols, rows }, 0, 0);
+      expect(r.actions).toEqual([]);
+    }
+    r = k.step(r.state, { t: "tick" }, 1_000_000, 0);
+    expect(r.actions.map((a) => a.t)).toEqual(["openAttach"]);
+    r = k.step(r.state, { t: "answered", status: 200, retryAfterS: 0 }, 0, 0);
+    r = k.step(r.state, attached, 0, 0);
+    expect(r.actions[0]).toEqual({ t: "resize", cols: 120, rows: 40 });
+  });
+
+  it("a size set while the stream is up is sent at once", async () => {
+    const { k, state } = await opened(true, 80, 24);
+    let r = k.step(state, attached, 0, 0);
+    r = k.step(r.state, { t: "resize", cols: 100, rows: 30 }, 0, 0);
+    expect(r.actions).toEqual([{ t: "resize", cols: 100, rows: 30 }]);
+  });
+
+  it("a job that is not on a terminal sends no size, and a size outside 1 to 1024 changes nothing", async () => {
+    const plain = await opened(false);
+    let r = plain.k.step(plain.state, attached, 0, 0);
+    expect(r.actions.map((a) => a.t)).toEqual(["attached"]);
+    r = plain.k.step(r.state, { t: "resize", cols: 100, rows: 30 }, 0, 0);
+    expect(r.actions).toEqual([]);
+    const term = await opened(true, 80, 24);
+    r = term.k.step(term.state, attached, 0, 0);
+    r = term.k.step(r.state, { t: "resize", cols: 0, rows: 30 }, 0, 0);
+    expect(r.actions).toEqual([]);
+    r = term.k.step(r.state, { t: "resize", cols: 80, rows: 1025 }, 0, 0);
+    expect(r.actions).toEqual([]);
+  });
+});

@@ -8,7 +8,8 @@ import {
   TimeoutError,
 } from "./errors.js";
 import { held } from "./held.js";
-import type { HeldInit } from "./held.js";
+import type { HeldInit, TermCell } from "./held.js";
+import { checkPtySize } from "./job-calls.js";
 import type { JobCalls } from "./job-calls.js";
 import type { Kernel } from "./kernel/kernel.js";
 import { JOB_SIGNALS } from "./transport.js";
@@ -289,11 +290,18 @@ export class Job {
   readonly stdin: JobStdin;
   /** @internal */
   protected readonly calls: JobCalls;
-  readonly #kernel: Kernel;
-  readonly #pty: boolean;
+  /** @internal */
+  protected readonly kernel: Kernel;
+  /** The terminal's latest size, for a job on one: shared with every stream this handle follows. */
+  readonly #term: TermCell | undefined;
   #position: number;
   #end: JobEnd | undefined;
   #written: number | undefined;
+
+  /** @internal The terminal's size cell: a terminal handle's alone. */
+  protected get size(): TermCell {
+    return this.#term ?? { cols: 0, rows: 0 };
+  }
 
   /** @internal Use {@link Jobs.start}, {@link Jobs.get} or {@link Jobs.resume}. */
   constructor(
@@ -306,17 +314,18 @@ export class Job {
       pid: number;
       position: number;
       stdin: boolean | undefined;
-      pty: boolean;
+      /** The terminal's size this handle holds (0 and 0: a terminal whose size it was not told). */
+      pty: TermCell | undefined;
     },
   ) {
     this.calls = calls;
-    this.#kernel = kernel;
+    this.kernel = kernel;
     this.scope = at.scope;
     this.id = at.id;
     this.mark = at.mark;
     this.pid = at.pid;
     this.#position = at.position;
-    this.#pty = at.pty;
+    this.#term = at.pty === undefined ? undefined : { ...at.pty };
     this.#written = at.stdin === true ? 0 : undefined;
     this.stdin = {
       write: (d) => this.#write(this.#written, d, false),
@@ -334,7 +343,7 @@ export class Job {
    * on read, so a loop that never reads it allocates nothing.
    */
   get cursor(): string {
-    const k = this.#kernel;
+    const k = this.kernel;
     return k.cursorOf(
       k.stateForAttach(this.mark, this.#position),
       this.scope,
@@ -353,6 +362,7 @@ export class Job {
       scope: this.scope,
       id: this.id,
       offset,
+      ...(this.#term === undefined ? {} : { term: this.#term }),
     };
   }
 
@@ -395,7 +405,7 @@ export class Job {
           const at = f.at ?? this.#position;
           const end = at + f.data.length;
           this.#advance(end);
-          const stream = this.#pty ? "pty" : f.stream;
+          const stream = this.#term !== undefined ? "pty" : f.stream;
           const data = decoders
             ? decoders[f.stream].decode(f.data, { stream: true })
             : f.data;
@@ -415,7 +425,7 @@ export class Job {
         const rest = decoders[s].decode();
         if (rest !== "") {
           yield {
-            stream: this.#pty ? "pty" : s,
+            stream: this.#term !== undefined ? "pty" : s,
             data: rest,
             offset: this.#position,
             end: this.#position,
@@ -427,7 +437,7 @@ export class Job {
     if (dropped > 0) {
       // A gap closed the output with no byte after it: a chunk with no data says so.
       yield {
-        stream: this.#pty ? "pty" : "stdout",
+        stream: this.#term !== undefined ? "pty" : "stdout",
         data: decoders ? "" : new Uint8Array(),
         offset: this.#position,
         end: this.#position,
@@ -619,10 +629,29 @@ export class Job {
   }
 }
 
-/** A job on a terminal: its output is one stream (`"pty"`) and stdin is the terminal's input. */
+/**
+ * A job on a terminal: its output is one stream (`"pty"`) and stdin is the terminal's input. It keeps the
+ * latest size it set and sends it again after every reattach, before any output (the client kernel's
+ * `ResizeOnOpen`): a terminal whose window changed while its stream was down is the size its viewer left.
+ */
 export class PtyJob extends Job {
-  /** Set the terminal's size. Absolute, so a retry changes nothing. */
+  /**
+   * Set the terminal's size. Absolute, so a retry changes nothing; it is also the size every later attach of this
+   * handle sends first. `cols` and `rows` are integers from 1 to 1024, else {@link InvalidRequestError} and
+   * nothing is sent. Whether the size goes out now is the kernel's: a stream that is reopening sends it at its
+   * reattach instead.
+   */
   async resize(cols: number, rows: number): Promise<void> {
-    await this.calls.resize(this.scope, this.id, cols, rows);
+    checkPtySize({ cols, rows });
+    this.size.cols = cols;
+    this.size.rows = rows;
+    // One handle, no stream: asked of the kernel as the one that holds the job and is not reopening.
+    const at = this.kernel.stateForAttach("", 0, { term: true, cols, rows });
+    const r = this.kernel.step(at, { t: "resize", cols, rows }, Date.now(), 0);
+    for (const a of r.actions) {
+      if (a.t === "resize") {
+        await this.calls.resize(this.scope, this.id, a.cols, a.rows);
+      }
+    }
   }
 }

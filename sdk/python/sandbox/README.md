@@ -92,7 +92,7 @@ offsets), `dropped` is how many bytes were lost just before it (`gaps="error"` r
 
 | call                                                                                                   | what it does                                                                                                                                     |
 | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, stdin, pty, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob` with `resize(cols, rows)`                                                                            |
+| `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, stdin, pty, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals)                                            |
 | `job.output(offset=, text=, gaps=)`                                                                    | the output from `offset` (default: the handle's position, or `"seen"`)                                                                           |
 | `job.collect(offset=, remove=)`                                                                        | `output()` to the end plus the end: a `Collected(end, output, stdout, stderr, dropped)`                                                          |
 | `job.wait(timeout=, remove=)`                                                                          | the end `JobEnd(exit_code, signal, status)`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills |
@@ -103,6 +103,29 @@ offsets), `dropped` is how many bytes were lost just before it (`gaps="error"` r
 | `job.keep(num=, kind=, seen=)` / `job.mark_seen(offset)`                                               | hand the job to the sandbox for good / record what a person was shown                                                                            |
 | `job.cursor` / `sb.jobs.resume(cursor)`                                                                | where this handle is, as a string to keep; resume exactly there after your own restart                                                           |
 | `sb.jobs.get(id)`, `list()`, `remove_ended()`, `wipe(grace_ms=)`, `scope(name)`                        | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                    |
+
+### Terminals
+
+A job started with `pty=Pty(cols, rows)` runs on a terminal and its handle is a `PtyJob` (`AsyncPtyJob` for asyncio). The terminal belongs
+to the sandbox, so it outlives the viewer: a closed tab or a dropped connection leaves it running, and `resume(cursor)` brings the
+viewer back to the same terminal at the same offset. A `PtyJob` keeps the latest size it was given and sends it again after every
+reattach, before any output (the client kernel's `ResizeOnOpen`, `crates/job-client`), so a window that changed while the stream was
+down is the size the program sees. `resize` is absolute: a retry changes nothing. A handle from `get` or `resume` sets no size until
+it resizes, so it never sends an older one over another viewer's.
+
+```python
+# An interactive shell on a terminal.
+term = sb.jobs.start("sh", [], pty=Pty(80, 24))
+term.stdin.write("stty size\n")
+# The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
+cursor = term.cursor
+# It comes back from the cursor, as the same terminal, and sizes it to its new window.
+view = sb.jobs.resume(cursor)
+view.resize(120, 40)
+view.stdin.write("stty size; exit\n")
+screen = b"".join(c.data for c in view.output()).decode()
+# `screen` has "24 80" (the program before the viewer left) and "40 120" (once it was back).
+```
 
 `exit_code` is `None` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`, not a host number): the sandbox
 is Linux whatever your machine is. A non-zero exit is a result, never an error. `wait(remove=True)` deletes the job once its end

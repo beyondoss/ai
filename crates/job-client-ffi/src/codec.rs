@@ -3,8 +3,8 @@
 //! `tests/no_decision.rs` fails on a branch, a loop or a comparison in this file.
 //!
 //! Layout. All integers little-endian. A mark is 33 bytes: its length, then 32 bytes. A state is the
-//! 91 bytes `[phase, flow, mode, remove_on_exit, stdin_open, pty_open, key_sent, kept, announced, reached, key u64, mark, offset u64, pending u64, misses u32,
-//! since_ms u64, until_ms u64, beat_s u32]`. A stdin write's state is the 29 bytes `[phase, at u64, end u64, misses u32, until_ms u64]`. Tags are the order the variants are declared in `job_client::step`, except the actions `Reconnecting` (10), `Started` (11), `Attached` (12), `ShellExit` (13) and `Kill` (14), and the event `Unreached` (9).
+//! 96 bytes `[phase, flow, mode, remove_on_exit, stdin_open, pty_open, key_sent, kept, announced, reached, key u64, mark, offset u64, pending u64, misses u32,
+//! since_ms u64, until_ms u64, beat_s u32, term, cols u16, rows u16]`. A stdin write's state is the 29 bytes `[phase, at u64, end u64, misses u32, until_ms u64]`. Tags are the order the variants are declared in `job_client::step`, except the actions `Reconnecting` (10), `Started` (11), `Attached` (12), `ShellExit` (13) and `Kill` (14), and the event `Unreached` (9).
 
 use job_client::step::{
     Action, Authority, Class, Event, Flow, Frame, Mark, Mode, Op, Phase, State,
@@ -107,6 +107,9 @@ impl Rd<'_> {
             since_ms: self.u64()?,
             until_ms: self.u64()?,
             beat_s: self.u32()?,
+            term: self.flag()?,
+            cols: self.u16()?,
+            rows: self.u16()?,
         })
     }
     fn frame(&mut self) -> R<Frame> {
@@ -193,6 +196,10 @@ impl Rd<'_> {
             6 => Ok(Event::Close),
             7 => Ok(Event::Deadline),
             9 => Ok(Event::Unreached),
+            10 => Ok(Event::Resize {
+                cols: self.u16()?,
+                rows: self.u16()?,
+            }),
             _ => Err(BAD_INPUT),
         }
     }
@@ -222,6 +229,9 @@ fn put_state(v: &mut Vec<u8>, s: &State) {
     v.extend_from_slice(&s.since_ms.to_le_bytes());
     v.extend_from_slice(&s.until_ms.to_le_bytes());
     v.extend_from_slice(&s.beat_s.to_le_bytes());
+    v.push(u8::from(s.term));
+    v.extend_from_slice(&s.cols.to_le_bytes());
+    v.extend_from_slice(&s.rows.to_le_bytes());
 }
 
 fn put_wstate(v: &mut Vec<u8>, s: &WState) {
@@ -338,6 +348,11 @@ fn put_action(v: &mut Vec<u8>, a: &Action) {
             v.push(13);
             v.extend_from_slice(&code.to_le_bytes());
         }
+        Action::Resize { cols, rows } => {
+            v.push(15);
+            v.extend_from_slice(&cols.to_le_bytes());
+            v.extend_from_slice(&rows.to_le_bytes());
+        }
         Action::Reconnecting { attempts, since_ms } => {
             v.push(10);
             v.extend_from_slice(&attempts.to_le_bytes());
@@ -354,39 +369,56 @@ fn finish(out: &mut [u8], answer: &[u8]) -> R<usize> {
     Ok(answer.len())
 }
 
-/// `State::for_start`: `[key u64, mode, remove_on_exit, beat_s u32, stdin_open, pty_open, key_sent, kept]` -> a state.
+/// `State::for_start`: `[key u64, mode, remove_on_exit, beat_s u32, stdin_open, pty_open, key_sent, kept, cols u16, rows u16]`
+/// -> a state. `cols` and `rows` are the terminal the start asks for, and mean nothing without `pty_open`.
 pub fn state_for_start(input: &[u8], out: &mut [u8]) -> R<usize> {
     let mut r = Rd(input);
+    let (key, mode, remove, beat) = (r.u64()?, r.mode()?, r.flag()?, r.u32()?);
+    let (stdin, pty, key_sent, kept) = (r.flag()?, r.flag()?, r.flag()?, r.flag()?);
     let s = State::for_start(
-        r.u64()?,
-        r.mode()?,
-        r.flag()?,
-        r.u32()?,
-        r.flag()?,
-        r.flag()?,
-        r.flag()?,
-        r.flag()?,
+        key,
+        mode,
+        remove,
+        beat,
+        stdin,
+        pty,
+        key_sent,
+        kept,
+        r.u16()?,
+        r.u16()?,
     );
     let mut v = Vec::new();
     put_state(&mut v, &s);
     finish(out, &v)
 }
 
-/// `State::for_attach`: `[mark, offset u64, mode, remove_on_exit, beat_s u32]` -> a state.
+/// `State::for_attach`: `[mark, offset u64, mode, remove_on_exit, beat_s u32, term, cols u16, rows u16]` -> a state.
+/// `term` says the job is on a terminal; `cols` and `rows` are the size the handle last set (0 and 0: none).
 pub fn state_for_attach(input: &[u8], out: &mut [u8]) -> R<usize> {
     let mut r = Rd(input);
-    let s = State::for_attach(r.mark()?, r.u64()?, r.mode()?, r.flag()?, r.u32()?);
+    let (mark, offset, mode, remove, beat) = (r.mark()?, r.u64()?, r.mode()?, r.flag()?, r.u32()?);
+    let s = State::for_attach(
+        mark,
+        offset,
+        mode,
+        remove,
+        beat,
+        r.flag()?,
+        r.u16()?,
+        r.u16()?,
+    );
     let mut v = Vec::new();
     put_state(&mut v, &s);
     finish(out, &v)
 }
 
-/// `State::for_cursor`: `[mode, remove_on_exit, beat_s u32, cursor bytes...]` -> a state.
+/// `State::for_cursor`: `[mode, remove_on_exit, beat_s u32, term, cols u16, rows u16, cursor bytes...]` -> a state.
 pub fn state_for_cursor(input: &[u8], out: &mut [u8]) -> R<usize> {
     let mut r = Rd(input);
     let (mode, remove, beat) = (r.mode()?, r.flag()?, r.u32()?);
+    let (term, cols, rows) = (r.flag()?, r.u16()?, r.u16()?);
     let c = job_client::decode_bytes(r.rest()).map_err(|_| BAD_CURSOR)?;
-    let s = State::for_cursor(&c, mode, remove, beat);
+    let s = State::for_cursor(&c, mode, remove, beat, term, cols, rows);
     let mut v = Vec::new();
     put_state(&mut v, &s);
     finish(out, &v)

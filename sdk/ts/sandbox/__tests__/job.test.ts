@@ -189,6 +189,26 @@ d("the Job handle, against a loopback execd", () => {
     }
   });
 
+  it("the README's xterm-style viewer: the terminal outlives the viewer, and the handle sets its size on the way back", async () => {
+    const sb = await connect(scope());
+    // An interactive shell on a terminal.
+    const term = await sb.jobs.start("sh", [], { pty: { cols: 80, rows: 24 } });
+    await term.stdin.write("stty size\n");
+    // The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
+    const cursor = term.cursor;
+    // It comes back from the cursor, as the same terminal, and sizes it to its new window.
+    const view = (await sb.jobs.resume(cursor)) as PtyJob;
+    expect(view).toBeInstanceOf(PtyJob);
+    await view.resize(120, 40);
+    await view.stdin.write("stty size; exit\n");
+    let screen = "";
+    for await (const c of view.output({ encoding: "utf8" })) screen += c.data;
+    // What the program saw: 80 columns before the viewer left, 120 once it was back.
+    expect(screen).toContain("24 80");
+    expect(screen).toContain("40 120");
+    expect((await view.wait({ remove: true })).exitCode).toBe(0);
+  });
+
   it("aborting output detaches and leaves the job running", async () => {
     const sb = await connect(scope());
     const job = await sb.jobs.start("sh", ["-c", "sleep 30"]);

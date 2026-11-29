@@ -59,7 +59,29 @@ pub struct Driver {
     /// capability). Without an override the `Sandbox` probes lazily and each op reports its own.
     connect_error: Option<Value>,
     /// The handles a scenario named (`h`), kept for the life of the driver.
-    handles: Mutex<std::collections::HashMap<String, Arc<Job>>>,
+    handles: Mutex<std::collections::HashMap<String, Arc<Held>>>,
+}
+
+/// A handle a scenario named: a terminal's keeps the one that can resize.
+enum Held {
+    Plain(Job),
+    Pty(beyond_sandbox::PtyJob),
+}
+
+impl Held {
+    fn job(&self) -> &Job {
+        match self {
+            Held::Plain(j) => j,
+            Held::Pty(j) => j,
+        }
+    }
+
+    fn of(job: Job) -> Self {
+        match job.into_pty() {
+            Ok(p) => Held::Pty(p),
+            Err(j) => Held::Plain(*j),
+        }
+    }
 }
 
 /// One op's outcome in the contract's terms.
@@ -812,6 +834,7 @@ impl Driver {
                 output,
                 false,
                 self.beat(req)?,
+                None,
                 &sink,
             )
             .await
@@ -1185,7 +1208,7 @@ fn info_json(j: &beyond_sandbox::exec_endpoint::jobs::JobInfo) -> Value {
 }
 
 impl Driver {
-    fn handle_named(&self, req: &Value) -> Result<Arc<Job>, Value> {
+    fn handle_named(&self, req: &Value) -> Result<Arc<Held>, Value> {
         let h = str_arg(req, "h")?;
         self.handles
             .lock()
@@ -1195,7 +1218,7 @@ impl Driver {
             .ok_or_else(|| err("invalid_request", format!("no handle named {h:?}")))
     }
 
-    fn keep_handle(&self, req: &Value, job: Job) -> Result<Arc<Job>, Value> {
+    fn keep_handle(&self, req: &Value, job: Held) -> Result<Arc<Held>, Value> {
         let job = Arc::new(job);
         self.handles
             .lock()
@@ -1229,13 +1252,15 @@ impl Driver {
                     start = start.stdin();
                 }
                 let pty = pty_arg(req)?;
-                if let Some(p) = pty {
-                    start = start.pty(p);
-                }
                 if let Some(k) = opt_str(req, "idempotency_key")? {
                     start = start.idempotency_key(k);
                 }
-                let job = self.keep_handle(req, start.run().await.map_err(|e| job_err(&e))?)?;
+                let held = match pty {
+                    Some(p) => Held::Pty(start.pty(p).run().await.map_err(|e| job_err(&e))?),
+                    None => Held::Plain(start.run().await.map_err(|e| job_err(&e))?),
+                };
+                let job = self.keep_handle(req, held)?;
+                let job = job.job();
                 Ok(pty_echo(
                     json!({ "id": job.id().as_str(), "pid": job.pid(), "mark": job.mark(),
                             "cursor": job.cursor() }),
@@ -1245,7 +1270,8 @@ impl Driver {
             "handle_get" => {
                 let id = Self::job_id(req, "job")?;
                 let job = jobs.get(&scope, &id).await.map_err(|e| job_err(&e))?;
-                let job = self.keep_handle(req, job)?;
+                let job = self.keep_handle(req, Held::of(job))?;
+                let job = job.job();
                 Ok(json!({ "id": job.id().as_str(), "mark": job.mark(), "cursor": job.cursor() }))
             }
             "handle_resume" => {
@@ -1253,7 +1279,8 @@ impl Driver {
                     .resume(str_arg(req, "cursor")?)
                     .await
                     .map_err(|e| job_err(&e))?;
-                let job = self.keep_handle(req, job)?;
+                let job = self.keep_handle(req, Held::of(job))?;
+                let job = job.job();
                 Ok(json!({ "id": job.id().as_str(), "mark": job.mark(), "cursor": job.cursor() }))
             }
             "handles_list" => {
@@ -1275,8 +1302,9 @@ impl Driver {
         }
     }
 
-    async fn handle_on(&self, op: &str, req: &Value, job: &Job) -> Out {
+    async fn handle_on(&self, op: &str, req: &Value, held: &Held) -> Out {
         let e = |e: std::io::Error| job_err(&e);
+        let job = held.job();
         match op {
             "handle_output" => self.handle_output(req, job).await,
             "handle_collect" => {
@@ -1347,7 +1375,10 @@ impl Driver {
                     u64_arg(req, k)?
                         .ok_or_else(|| err("invalid_request", format!("`{k}` must be a count")))
                 };
-                job.resize(dim("cols")?, dim("rows")?)
+                let Held::Pty(term) = held else {
+                    return Err(err("invalid_request", "the handle is not a terminal job"));
+                };
+                term.resize(dim("cols")?, dim("rows")?)
                     .await
                     .map(|_| json!({}))
                     .map_err(e)

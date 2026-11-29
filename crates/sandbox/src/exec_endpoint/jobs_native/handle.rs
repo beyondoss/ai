@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::super::jobs::{
-    EventSink, JobEnd, JobError, JobEvent, JobId, JobOp, JobScope, JobSpec, SandboxJobs, Stream,
+    EventSink, JobEnd, JobError, JobEvent, JobId, JobOp, JobScope, JobSpec, PtySize, SandboxJobs,
+    Stream, TermSize,
 };
 use super::super::stream::FrameReader;
 use super::super::{EndpointStatus, HttpExecRunner, STREAM_DEADLINE, endpoint_status};
@@ -37,6 +38,9 @@ pub(super) struct Handle<'a> {
     /// The start is a kept job's (`hold: false`): one request, one JSON answer, and the handle ends at the
     /// accepted echo (`Driven::Started`) instead of following the job.
     pub kept: bool,
+    /// The terminal handle's latest size, shared with the handle: the kernel is told it again after every wait
+    /// (so a size set while the stream was down is the one it sends at the reattach).
+    pub term: Option<&'a TermSize>,
 }
 
 /// How a handle ended: the job's end, or (a kept start) the echo the kernel accepted.
@@ -154,6 +158,8 @@ pub(super) async fn drive_to(
     };
     let mut end: Option<JobEnd> = None;
     let mut ev = Ev::Go;
+    // The event that follows the one just fed, when an action asks for two (a wait: the size, then the tick).
+    let mut then: Option<Ev> = None;
     let mut limit = silence(silence_limit_ms(h.beat));
     loop {
         let (next_state, actions) = step::step(s, ev, clock.now(), draw());
@@ -240,7 +246,26 @@ pub(super) async fn drive_to(
                 }
                 Action::Sleep { until_ms } => {
                     tokio::time::sleep(clock.wait(until_ms)).await;
-                    next = Some(Ev::Tick);
+                    // The wait ends with the terminal's latest size, so a size set while the stream was down
+                    // is the one the reattach sends, and then with the tick.
+                    next = Some(match h.term {
+                        Some(t) => {
+                            let (cols, rows) = t.get();
+                            then = Some(Ev::Tick);
+                            Ev::Resize { cols, rows }
+                        }
+                        None => Ev::Tick,
+                    });
+                }
+                // The terminal's size, set where the kernel says (after an attach, or at once): the wire's
+                // `resize`. A refusal is not the handle's to act on: a job that ended or a terminal that
+                // hung up shows on the stream.
+                Action::Resize { cols, rows } => {
+                    if let Some(size) = PtySize::new(u64::from(cols), u64::from(rows))
+                        && let Err(e) = NativeJobs::over(h.runner).resize(h.scope, h.id, size).await
+                    {
+                        tracing::debug!(job = %h.id, error = %e, "the terminal's size was not set");
+                    }
                 }
                 // Remove-on-exit-read: this incarnation, after its end was taken. A handle that did not
                 // ask for it is never told to.
@@ -263,7 +288,7 @@ pub(super) async fn drive_to(
                 }
             }
         }
-        ev = match next {
+        ev = match next.or_else(|| then.take()) {
             Some(e) => e,
             None => match s.phase {
                 step::Phase::Confirming | step::Phase::Streaming => {

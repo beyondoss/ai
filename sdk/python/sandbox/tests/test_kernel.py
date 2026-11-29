@@ -170,3 +170,61 @@ def test_the_kernel_reads_a_cursor_and_refuses_a_malformed_one() -> None:
     for bad in (cursor[:-1], cursor + "0", "", "j1.x", cursor.replace("id1", "id2")):
         with pytest.raises(ProtocolError):
             k.decode_cursor(bad)
+
+
+# ---- the terminal's size (ResizeOnOpen) -----------------------------------------------------------
+
+_M = "00ff1a"
+
+
+def _opened(term: bool, cols: int = 0, rows: int = 0) -> tuple[K.Kernel, bytes]:
+    k = K.load()
+    state, _ = k.step(
+        k.state_for_attach(_M, 0, K.Policy(term=term, cols=cols, rows=rows)), K.Event.GO, 0, 0
+    )
+    state, _ = k.step(state, K.Event.answered(200, 0), 0, 0)
+    return k, state
+
+
+_ATTACHED = K.Event.frame(K.Frame.attached(_M, 0))
+
+
+def test_a_reattach_sends_the_held_size_first_before_the_consumer_is_told_of_the_attach() -> None:
+    k, state = _opened(True, 80, 24)
+    _, actions = k.step(state, _ATTACHED, 0, 0)
+    assert actions == [K.Resize(80, 24), K.Attached(_M, 0)]
+
+
+def test_a_size_set_while_the_stream_is_down_is_held_and_sent_at_the_reattach_the_last_wins() -> (
+    None
+):
+    k, state = _opened(True, 80, 24)
+    state, _ = k.step(state, K.Event.BROKE, 0, 0)
+    for cols, rows in ((100, 30), (120, 40)):
+        state, actions = k.step(state, K.Event.resize(cols, rows), 0, 0)
+        assert actions == []
+    state, actions = k.step(state, K.Event.TICK, 1_000_000, 0)
+    assert [type(a).__name__ for a in actions] == ["OpenAttach"]
+    state, _ = k.step(state, K.Event.answered(200, 0), 0, 0)
+    _, actions = k.step(state, _ATTACHED, 0, 0)
+    assert actions[0] == K.Resize(120, 40)
+
+
+def test_a_size_set_while_the_stream_is_up_is_sent_at_once() -> None:
+    k, state = _opened(True, 80, 24)
+    state, _ = k.step(state, _ATTACHED, 0, 0)
+    _, actions = k.step(state, K.Event.resize(100, 30), 0, 0)
+    assert actions == [K.Resize(100, 30)]
+
+
+def test_a_plain_job_sends_no_size_and_a_size_outside_the_bounds_changes_nothing() -> None:
+    k, state = _opened(False)
+    state, actions = k.step(state, _ATTACHED, 0, 0)
+    assert actions == [K.Attached(_M, 0)]
+    _, actions = k.step(state, K.Event.resize(100, 30), 0, 0)
+    assert actions == []
+    k, state = _opened(True, 80, 24)
+    state, _ = k.step(state, _ATTACHED, 0, 0)
+    for cols, rows in ((0, 30), (80, 1025)):
+        state, actions = k.step(state, K.Event.resize(cols, rows), 0, 0)
+        assert actions == []
