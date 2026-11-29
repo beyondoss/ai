@@ -117,6 +117,12 @@ it resizes, so it never sends an older one over another viewer's.
 # An interactive shell on a terminal.
 term = sb.jobs.start("sh", [], pty=Pty(80, 24))
 term.stdin.write("stty size\n")
+# The viewer shows the screen until the program has answered.
+shown = b""
+for c in term.output():
+    shown += c.data
+    if b"24 80" in shown:
+        break
 # The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
 cursor = term.cursor
 # It comes back from the cursor, as the same terminal, and sizes it to its new window.
@@ -124,7 +130,7 @@ view = sb.jobs.resume(cursor)
 view.resize(120, 40)
 view.stdin.write("stty size; exit\n")
 screen = b"".join(c.data for c in view.output()).decode()
-# `screen` has "24 80" (the program before the viewer left) and "40 120" (once it was back).
+# `shown` has "24 80" (the program before the viewer left), and `screen`, read on from the cursor, has "40 120".
 ```
 
 `exit_code` is `None` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`, not a host number): the sandbox

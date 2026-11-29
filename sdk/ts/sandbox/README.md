@@ -145,6 +145,12 @@ sets no size until it resizes, so it never sends an older one over another viewe
 // An interactive shell on a terminal.
 const term = await sb.jobs.start("sh", [], { pty: { cols: 80, rows: 24 } });
 await term.stdin.write("stty size\n");
+// The viewer shows the screen until the program has answered.
+let shown = "";
+for await (const c of term.output({ encoding: "utf8" })) {
+  shown += c.data;
+  if (shown.includes("24 80")) break;
+}
 // The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
 const cursor = term.cursor;
 // It comes back from the cursor, as the same terminal, and sizes it to its new window.
@@ -153,7 +159,7 @@ await view.resize(120, 40);
 await view.stdin.write("stty size; exit\n");
 let screen = "";
 for await (const c of view.output({ encoding: "utf8" })) screen += c.data;
-// `screen` has "24 80" (the program before the viewer left) and "40 120" (once it was back).
+// `shown` has "24 80" (the program before the viewer left), and `screen`, read on from the cursor, has "40 120".
 ```
 
 `exitCode` is `null` when a signal killed the shell, and `signal` is its Linux name (`"SIGKILL"`): the sandbox is Linux

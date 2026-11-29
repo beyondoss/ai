@@ -170,6 +170,12 @@ def test_the_readmes_xterm_style_viewer(execd_url: str) -> None:
     term = sb.jobs.start("sh", [], pty=Pty(80, 24))
     assert isinstance(term, PtyJob)
     term.stdin.write("stty size\n")
+    # The viewer shows the screen until the program has answered.
+    shown = b""
+    for c in term.output():  # type: ignore[misc]
+        shown += c.data
+        if b"24 80" in shown:
+            break
     # The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
     cursor = term.cursor
     # It comes back from the cursor, as the same terminal, and sizes it to its new window.
@@ -179,7 +185,7 @@ def test_the_readmes_xterm_style_viewer(execd_url: str) -> None:
     view.stdin.write("stty size; exit\n")
     screen = b"".join(c.data for c in view.output()).decode()  # type: ignore[misc]
     # What the program saw: 80 columns before the viewer left, 120 once it was back.
-    assert "24 80" in screen
+    assert b"24 80" in shown
     assert "40 120" in screen
     assert view.wait(remove=True).exit_code == 0
 
@@ -190,12 +196,17 @@ def test_the_readmes_xterm_style_viewer_async(execd_url: str) -> None:
         term = await sb.jobs.start("sh", [], pty=Pty(80, 24))
         assert isinstance(term, AsyncPtyJob)
         await term.stdin.write("stty size\n")
+        shown = b""
+        async for c in term.output():  # type: ignore[misc]
+            shown += c.data
+            if b"24 80" in shown:
+                break
         view = await sb.jobs.resume(term.cursor)
         assert isinstance(view, AsyncPtyJob)
         await view.resize(120, 40)
         await view.stdin.write("stty size; exit\n")
         screen = b"".join([c.data async for c in view.output()]).decode()  # type: ignore[misc]
-        assert "24 80" in screen
+        assert b"24 80" in shown
         assert "40 120" in screen
         assert (await view.wait(remove=True)).exit_code == 0
         await sb.aclose()

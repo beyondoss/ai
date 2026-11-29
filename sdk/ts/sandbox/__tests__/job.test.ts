@@ -194,6 +194,12 @@ d("the Job handle, against a loopback execd", () => {
     // An interactive shell on a terminal.
     const term = await sb.jobs.start("sh", [], { pty: { cols: 80, rows: 24 } });
     await term.stdin.write("stty size\n");
+    // The viewer shows the screen until the program has answered.
+    let shown = "";
+    for await (const c of term.output({ encoding: "utf8" })) {
+      shown += c.data;
+      if (shown.includes("24 80")) break;
+    }
     // The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
     const cursor = term.cursor;
     // It comes back from the cursor, as the same terminal, and sizes it to its new window.
@@ -204,7 +210,7 @@ d("the Job handle, against a loopback execd", () => {
     let screen = "";
     for await (const c of view.output({ encoding: "utf8" })) screen += c.data;
     // What the program saw: 80 columns before the viewer left, 120 once it was back.
-    expect(screen).toContain("24 80");
+    expect(shown).toContain("24 80");
     expect(screen).toContain("40 120");
     expect((await view.wait({ remove: true })).exitCode).toBe(0);
   });
