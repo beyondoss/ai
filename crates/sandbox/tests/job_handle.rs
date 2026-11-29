@@ -61,6 +61,7 @@ impl Sink {
             JobEvent::Output(b, _) => format!("out:{}", String::from_utf8_lossy(b)),
             JobEvent::Gap(n) => format!("gap:{n}"),
             JobEvent::ShellExit(c) => format!("shell:{c}"),
+            JobEvent::Ended(_) => return,
         };
         self.0.lock().unwrap().push(line);
     }

@@ -95,7 +95,7 @@ offsets), `dropped` is how many bytes were lost just before it (`gaps="error"` r
 | `sb.jobs.start(command, args, *, id, idempotency_key, cwd, env, label, stdin, pty, hold, heartbeat_seconds)` | start; `pty=Pty(80, 24)` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold=True` ties the job to this connection until `keep()` (see Held jobs) |
 | `job.output(offset=, text=, gaps=)`                                                                          | the output from `offset` (default: the handle's position, or `"seen"`)                                                                                                            |
 | `job.collect(offset=, remove=)`                                                                              | `output()` to the end plus the end: a `Collected(end, output, stdout, stderr, dropped)`                                                                                           |
-| `job.wait(timeout=, remove=)`                                                                                | the end `JobEnd(exit_code, signal, status)`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills                                  |
+| `job.wait(timeout=, remove=)`                                                                                | the end `JobEnd(exit_code, signal, status, ended_at)`; memoized; never consumes output; a timeout raises `TimeoutError` (also the builtin) and never kills                        |
 | `job.info()`                                                                                                 | `JobInfo` (state, command, args, label, end, `started_at`, `ended_at`, offsets, kept, seen); `JobGoneError` once removed or reused                                                |
 | `job.kill(grace_ms=, remove=)` / `job.send_signal("SIGINT")`                                                 | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                        |
 | `job.remove()`                                                                                               | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                 |
@@ -123,8 +123,8 @@ info = job.info()                    # info.started_at; info.ended_at is None wh
 `Notify(url, token)`: the sandbox checks it (`https`, or `http` to loopback only; no userinfo; a `token68` bearer of at most 512
 bytes) and refuses the whole `keep` with an `InvalidRequestError` that names the rule and never the token (a `Notify`'s `repr`
 hides it too). A later `keep()` without `notify` removes it. A callback is a hint: a receiver learns what happened the way a
-reattach does, with `list`. Times come from the sandbox's records: `info()` has `started_at` and `ended_at`, and a `JobEnd` has no
-`ended_at`, because the wire's final frame carries none.
+reattach does, with `list`. Times come from the sandbox's records: `info()` has `started_at` and `ended_at`, and a `JobEnd` has the same
+`ended_at`, read from the end's own frame (`None` from an endpoint that does not send one, never the client's clock).
 
 ### Terminals
 
@@ -214,7 +214,7 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
   `start_held`, `read` and the many-ids forms are the wire's own ops, sent through `sb.transport.job_call` and `job_open`. The scope is
   `Sandbox.connect(url, scope=...)` or `sb.jobs.scope(name)` (default `"default"`).
 - `JobInfo` is the handle surface's (`state`, `end`, `started_at`); the wire's shape is `JobInfoWire`. The stream's last event
-  is `JobEndFrame`; `JobEnd` is how a job ended (`exit_code`, `signal` as a name, `status`).
+  is `JobEndFrame`; `JobEnd` is how a job ended (`exit_code`, `signal` as a name, `status`, `ended_at`).
 - `TimeoutError` is now also the builtin `TimeoutError`.
 - Every start carries an idempotency key: yours (1 to 128 characters of `[0-9A-Za-z._:-]`), else one generated for the call.
 - A start of an existing id is `JobExistsError`, a full disk `DiskFullError`, and a stdin write's 409 is `StdinClosedError` or `StdinGapError` (both `ConflictError`s); its 429 is waited out, not raised.

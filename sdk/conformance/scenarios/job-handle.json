@@ -1937,6 +1937,178 @@
           }
         }
       ]
+    },
+    {
+      "id": "job-handle.end-says-when-the-job-ended",
+      "description": "The end carries the time the job ended: the same epoch second `info` reports, whether the end was read by `wait` or by `collect`. It comes from the sandbox's final frame, never from the client's clock.",
+      "requires": {
+        "features": [
+          "job_handle_times"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start-a",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "he01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo done"
+          ],
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "save": {
+            "T": "ended_at"
+          },
+          "expect": {
+            "ok": {
+              "exit_code": 0,
+              "ended_at": {
+                "$gt": 1000000000
+              }
+            }
+          }
+        },
+        {
+          "id": "wait-info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "ended_at": "${T}",
+              "end": {
+                "ended_at": "${T}"
+              }
+            }
+          }
+        },
+        {
+          "id": "start-b",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "he02",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo done"
+          ],
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "collect",
+          "op": "handle_collect",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "save": {
+            "U": "end.ended_at"
+          },
+          "expect": {
+            "ok": {
+              "end": {
+                "exit_code": 0,
+                "ended_at": {
+                  "$gt": 1000000000
+                }
+              }
+            }
+          }
+        },
+        {
+          "id": "collect-info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "ended_at": "${U}"
+            }
+          }
+        },
+        {
+          "id": "start-c",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "job": "he03",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 600"
+          ],
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "remove": false,
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "killed-wait",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "save": {
+            "V": "ended_at"
+          },
+          "expect": {
+            "ok": {
+              "signal": {
+                "$re": "^SIG"
+              },
+              "ended_at": {
+                "$gt": 1000000000
+              }
+            }
+          }
+        },
+        {
+          "id": "killed-info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "c",
+          "expect": {
+            "ok": {
+              "ended_at": "${V}",
+              "end": {
+                "ended_at": "${V}"
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }

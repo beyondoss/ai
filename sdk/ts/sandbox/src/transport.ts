@@ -175,10 +175,10 @@ export type JobFrame =
   /** `bytes` of output from the requested offset are no longer kept. */
   | { type: "gap"; bytes: number }
   | { type: "shell_exit"; code: number }
-  /** Final: the shell exited with `code`. */
-  | { type: "exit"; code: number }
-  /** Final: signal `signal` killed the shell (its status is 128+`signal`). */
-  | { type: "signal"; signal: number };
+  /** Final: the shell exited with `code`; `ended` is when (epoch seconds), absent from an endpoint that does not say. */
+  | { type: "exit"; code: number; ended?: number }
+  /** Final: signal `signal` killed the shell (its status is 128+`signal`); `ended` as for `exit`. */
+  | { type: "signal"; signal: number; ended?: number };
 
 /** One request of a held job (see {@link JobOps.open}). */
 export type JobOpen =

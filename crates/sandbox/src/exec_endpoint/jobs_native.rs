@@ -849,8 +849,8 @@ impl SandboxJobs for NativeJobs<'_> {
 pub enum JobFrame {
     Event(Event),
     Heartbeat,
-    /// Final: the job ended, with an exit code or by a signal.
-    End(JobEnd),
+    /// Final: the job ended, with an exit code or by a signal, and when (epoch seconds) if the endpoint says.
+    End(JobEnd, Option<u64>),
     /// Final: the endpoint failed.
     Error(String),
 }
@@ -889,6 +889,7 @@ struct WireJobFrame {
     shell_exit: Option<i64>,
     exit_code: Option<i64>,
     signal: Option<i64>,
+    ended: Option<u64>,
     #[serde(default)]
     timed_out: bool,
     error: Option<String>,
@@ -932,14 +933,14 @@ pub fn decode_job_frame(line: &[u8]) -> Result<JobFrame, String> {
     } else if let Some(c) = w.shell_exit {
         JobFrame::Event(Event::ShellExit(wire_i32("shell_exit", c)?))
     } else if let Some(c) = w.exit_code {
-        JobFrame::End(JobEnd::Exit(wire_i32("exit_code", c)?))
+        JobFrame::End(JobEnd::Exit(wire_i32("exit_code", c)?), w.ended)
     } else if let Some(s) = w.signal {
         let s = wire_i32("signal", s)?;
         // The status `128 + s` must fit too: a signal past it is a protocol error.
         128i32
             .checked_add(s)
             .ok_or_else(|| wire_out_of_range("signal", s))?;
-        JobFrame::End(JobEnd::Signal(s))
+        JobFrame::End(JobEnd::Signal(s), w.ended)
     } else if w.timed_out {
         JobFrame::Error("the endpoint timed the job out".into())
     } else {
@@ -1187,7 +1188,7 @@ mod tests {
         assert!(decode_job_frame(br#"{"signal":4294967297}"#).is_err());
         assert_eq!(
             decode_job_frame(br#"{"signal":9}"#),
-            Ok(JobFrame::End(JobEnd::Signal(9)))
+            Ok(JobFrame::End(JobEnd::Signal(9), None))
         );
     }
 
@@ -1201,7 +1202,7 @@ mod tests {
         assert!(decode_job_frame(br#"{"shell_exit":4294967297}"#).is_err());
         assert_eq!(
             decode_job_frame(br#"{"exit_code":3}"#),
-            Ok(JobFrame::End(JobEnd::Exit(3)))
+            Ok(JobFrame::End(JobEnd::Exit(3), None))
         );
         assert!(decode_job_frame(br#"{"started":4294967297}"#).is_err());
     }

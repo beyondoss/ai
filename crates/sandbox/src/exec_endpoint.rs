@@ -263,8 +263,11 @@
 //!   frames (`stdout`, or `stderr`: "Output streams") carry the combined output in order. `{"shell_exit":
 //!   N}` follows the output read up to the shell's exit when the shell exits leaving its group alive,
 //!   once per stream. The final frame — after all output up to the job's end — is the job's status:
-//!   `{"exit_code": N}` (or `{"signal": S}` for a shell a signal killed), or `{"error"}`. An `attach` of an ended job streams
-//!   what is left from `offset` and the final frame at once.
+//!   `{"exit_code": N}` (or `{"signal": S}` for a shell a signal killed), or `{"error"}`. An `exit_code` or
+//!   `signal` frame carries `"ended": T`, the epoch second the job ended: the very value `list` reports as
+//!   `ended`, so a client has one time for the end whichever way it learned of it. An endpoint that does not
+//!   say sends no `ended`, and a client reads that as unknown (never as its own clock). An `attach` of an ended
+//!   job streams what is left from `offset` and the final frame at once.
 //! - **`read`** returns up to `max` bytes from `offset` (or from the oldest byte kept, reported in
 //!   `offset`, when that is later) as `data` in base64, and `end`, the offset of the next byte.
 //! - **`kill`** sends `SIGTERM` to each named job's group, waits up to `grace_ms` for it to empty,

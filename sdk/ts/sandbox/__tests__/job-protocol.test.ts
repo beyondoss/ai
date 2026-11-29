@@ -55,6 +55,22 @@ describe("job frames keep their stream", () => {
     });
   });
 
+  it("reads the time a final frame carries, leaves it absent when the endpoint sends none, and refuses a malformed one", () => {
+    expect(
+      decodeJobLine(line({ exit_code: 3, ended: 1700000000 })),
+    ).toMatchObject({ frame: { t: "exit", code: 3 }, ended: 1700000000 });
+    expect(
+      decodeJobLine(line({ signal: 9, ended: 1700000001 })),
+    ).toMatchObject({ frame: { t: "exit", signal: 9 }, ended: 1700000001 });
+    // Absent stays absent: never this client's clock.
+    expect(decodeJobLine(line({ exit_code: 3 })).ended).toBeUndefined();
+    for (const ended of [-1, 1.5, "1700000000", null]) {
+      expect(decodeJobLine(line({ exit_code: 0, ended })).frame).toEqual({
+        t: "bad",
+      });
+    }
+  });
+
   it("reads the mark an endpoint echoes, and says `bad` for what is not a frame", () => {
     expect(
       decodeJobLine(line({ attached: { mark: "00ff", from: 9 } })).frame,

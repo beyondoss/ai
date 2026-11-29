@@ -6,7 +6,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Generic, Sequence, TypeGuard, TypeVar
 from urllib.parse import urlsplit
 
@@ -343,10 +343,20 @@ class JobLine:
     pty: Pty | None = None
     #: Why the frame is ``bad``.
     note: str = ""
+    #: A final frame's end time (epoch seconds), when the endpoint's frame carries one.
+    ended: int | None = None
 
 
 def _bad(note: str) -> JobLine:
     return JobLine(K.Frame.BAD, note=note)
+
+
+def _with_ended(line: JobLine, obj: dict[str, Any]) -> JobLine:
+    """A final frame with its ``ended`` time: absent stays absent (never the client's clock), a malformed one is bad."""
+    if "ended" not in obj:
+        return line
+    ended = obj["ended"]
+    return replace(line, ended=ended) if _count(ended) else _bad("an ended that is not a count")
 
 
 def _count(v: Any) -> TypeGuard[int]:
@@ -426,14 +436,14 @@ def _line_of(obj: dict[str, Any], sent_key: str = "") -> JobLine:
     if _num(obj.get("exit_code")):
         code = obj["exit_code"]
         return (
-            JobLine(K.Frame.exit(code, 0))
+            _with_ended(JobLine(K.Frame.exit(code, 0)), obj)
             if _int32(code)
             else _bad("an exit_code that is not an integer")
         )
     if _num(obj.get("signal")):
         sig = obj["signal"]
         return (
-            JobLine(K.Frame.exit(0, sig))
+            _with_ended(JobLine(K.Frame.exit(0, sig)), obj)
             if _int32(sig)
             else _bad("a signal that is not an integer")
         )
