@@ -1042,6 +1042,205 @@
           }
         }
       ]
+    },
+    {
+      "id": "transport.job-attach.reconnects-through-port-not-open",
+      "description": "An endpoint that answers 502 \"port is not open\" for seconds (an execd restarting behind a front) is waited out: an attach that meets it reconnects with backoff and returns every byte of the job's output, with its exit code. A 502 that is not the front's own sandbox-gone answer ends nothing.",
+      "requires": {
+        "backend": [
+          "local-plain",
+          "debian-runas"
+        ]
+      },
+      "connect": {
+        "edge": {}
+      },
+      "setup": [
+        {
+          "id": "warm",
+          "op": "capabilities"
+        }
+      ],
+      "steps": [
+        {
+          "id": "start",
+          "op": "job_start",
+          "scope": "${SCOPE}",
+          "job": "pn01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo one; sleep 1; echo two; exit 5"
+          ],
+          "label": "",
+          "expect": {
+            "ok": {
+              "pgid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "port-closed",
+          "edge": {
+            "set": {
+              "fault": {
+                "kind": "status",
+                "status": 502,
+                "for_ms": 4000,
+                "body": "{\"sandboxId\": \"isb0000\", \"message\": \"The sandbox is running but port is not open\", \"code\": 502}"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "attach",
+          "op": "job_attach",
+          "scope": "${SCOPE}",
+          "job": "pn01",
+          "offset": 0,
+          "expect": {
+            "ok": {
+              "output_utf8": "one\ntwo\n",
+              "exit_code": 5,
+              "gap": 0
+            }
+          }
+        },
+        {
+          "id": "was-refused",
+          "edge": {
+            "reset": true
+          },
+          "expect": {
+            "ok": {
+              "faulted": {
+                "$gt": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "transport.job-write.reconnects-through-port-not-open",
+      "description": "A stdin write that meets seconds of 502 \"port is not open\" is sent again with backoff until the endpoint answers, and lands once: the bytes reach the job in order, with none lost and none twice.",
+      "requires": {
+        "backend": [
+          "local-plain",
+          "debian-runas"
+        ],
+        "features": [
+          "job_stdin"
+        ]
+      },
+      "connect": {
+        "edge": {}
+      },
+      "setup": [
+        {
+          "id": "warm",
+          "op": "capabilities"
+        }
+      ],
+      "steps": [
+        {
+          "id": "start",
+          "op": "job_start",
+          "scope": "${SCOPE}",
+          "job": "pn02",
+          "command": "cat",
+          "args": [],
+          "stdin_open": true,
+          "label": "",
+          "expect": {
+            "ok": {
+              "pgid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "w1",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "pn02",
+          "at": 0,
+          "data_b64": "b25lCg==",
+          "expect": {
+            "ok": {
+              "written": 4
+            }
+          }
+        },
+        {
+          "id": "port-closed",
+          "edge": {
+            "set": {
+              "fault": {
+                "kind": "status",
+                "status": 502,
+                "for_ms": 3000,
+                "body": "{\"sandboxId\": \"isb0000\", \"message\": \"The sandbox is running but port is not open\", \"port\": 8081, \"code\": 502}"
+              }
+            }
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "w2",
+          "op": "job_write",
+          "scope": "${SCOPE}",
+          "job": "pn02",
+          "at": 4,
+          "data_b64": "dHdvCg==",
+          "eof": true,
+          "expect": {
+            "ok": {
+              "written": 8,
+              "closed": true
+            }
+          }
+        },
+        {
+          "id": "was-refused",
+          "edge": {
+            "reset": true
+          },
+          "expect": {
+            "ok": {
+              "faulted": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "all",
+          "op": "job_read",
+          "scope": "${SCOPE}",
+          "job": "pn02",
+          "offset": 0,
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "state": "ended",
+              "code": 0,
+              "data_utf8": "one\ntwo\n"
+            }
+          }
+        }
+      ]
     }
   ]
 }

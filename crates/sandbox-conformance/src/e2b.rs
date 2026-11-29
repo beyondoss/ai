@@ -395,43 +395,7 @@ sudo chmod 700 @HOME@/bin/execd-restart"#
     }
     let url = format!("https://{PORT}-{}.e2b.app/exec", vm.id);
     // Up when the public URL answers 401 to a caller without the bearer.
-    let t = Instant::now();
-    loop {
-        let code = curl(
-            &[],
-            &[
-                "-o",
-                "/dev/null",
-                "-w",
-                "%{http_code}",
-                "-m",
-                "5",
-                "-X",
-                "POST",
-                &url,
-                "-d",
-                "{}",
-            ],
-            None,
-        )
-        .await
-        .unwrap_or_default();
-        if code == b"401" {
-            break;
-        }
-        if t.elapsed() > READY_WITHIN {
-            let log = vm
-                .run("cat /tmp/execd.log", json!({}))
-                .await
-                .map(|r| r.1)
-                .unwrap_or_default();
-            return Err(format!(
-                "e2b: execd never answered 401 at {url} (last HTTP {}): {log}",
-                String::from_utf8_lossy(&code)
-            ));
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    public_ready(&vm, &url).await?;
     if let Ok((_, log, _)) = vm.run("grep -m1 listening /tmp/execd.log", json!({})).await {
         eprintln!("e2b: {}", log.trim());
     }
@@ -439,6 +403,7 @@ sudo chmod 700 @HOME@/bin/execd-restart"#
     let host = Arc::new(E2bHost {
         vm: vm.clone(),
         launch,
+        url: url.clone(),
         bearer: Arc::new(bearer.clone()),
         own,
     });
@@ -470,6 +435,53 @@ sudo chmod 700 @HOME@/bin/execd-restart"#
     })
 }
 
+/// Wait until the public URL answers `401` to a caller without the bearer: the front sees execd's port open and execd
+/// is serving it. Within [`READY_WITHIN`], else the error carries what the VM can say of why: the last HTTP status,
+/// execd's log and the listening sockets. A restart waits for this too, so an execd the front never sees again fails
+/// the host step at once; it is never left to a client, which waits out a `502` for as long as it lasts.
+async fn public_ready(vm: &Vm, url: &str) -> Result<(), String> {
+    let t = Instant::now();
+    loop {
+        let code = curl(
+            &[],
+            &[
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "-m",
+                "5",
+                "-X",
+                "POST",
+                url,
+                "-d",
+                "{}",
+            ],
+            None,
+        )
+        .await
+        .unwrap_or_default();
+        if code == b"401" {
+            return Ok(());
+        }
+        if t.elapsed() > READY_WITHIN {
+            let log = vm
+                .run(
+                    "tail -n 40 /tmp/execd.log /tmp/execd.restart.log 2>&1; ss -ltnp 2>&1 | head -20; pgrep -fa execd",
+                    json!({}),
+                )
+                .await
+                .map(|r| r.1)
+                .unwrap_or_default();
+            return Err(format!(
+                "e2b: execd never answered 401 at {url} (last HTTP {}): {log}",
+                String::from_utf8_lossy(&code)
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// What a `host` step does inside the VM: the execd there is a root process (started by the install
 /// above), so it is signalled with `sudo`, and a new one is started with the very command that started
 /// the first (same port, root, state and jobs directories and bearer), so the URL holds and the
@@ -477,6 +489,8 @@ sudo chmod 700 @HOME@/bin/execd-restart"#
 struct E2bHost {
     vm: Arc<Vm>,
     launch: String,
+    /// The public URL of execd's port.
+    url: String,
     bearer: Arc<String>,
     /// The VM is one scenario's own, which may delete it.
     own: bool,
@@ -484,7 +498,7 @@ struct E2bHost {
 
 impl E2bHost {
     /// The server's pid is the process whose command line is exactly the binary (a keeper has
-    /// arguments); its signal and a new launch, then wait for the port to answer in the VM.
+    /// arguments); its signal and a new launch, then wait for the port to answer in the VM and at the public URL.
     async fn restart(&self, signal: &str) -> Result<Value, String> {
         let script = format!(
             "pid=$(pgrep -fx {HOME}/bin/execd | head -1)\n\
@@ -503,6 +517,7 @@ impl E2bHost {
         if c != 0 {
             return Err(format!("e2b host: exited {c}: {o}{e}"));
         }
+        public_ready(&self.vm, &self.url).await?;
         Ok(json!({}))
     }
 }

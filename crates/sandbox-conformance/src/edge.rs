@@ -10,7 +10,7 @@
 //!   token. `true` mints well, `"fail"` is a command that exits 1, `"empty"` one that prints nothing.
 //!   Without `tokens` the driver sends no bearer and the edge accepts anything.
 //! - what the edge does to a request that passed: wait `delay_ms` before it goes upstream (a sandbox
-//!   waking up), or one `fault`, applied to every request until changed.
+//!   waking up), or one `fault`, applied to every request until changed (or for `for_ms`, then it clears).
 //!
 //! A step with an `edge` key (instead of `op`) drives the edge between driver operations and answers with
 //! the counters, so a scenario can say how many requests a client made. The edge always talks to the
@@ -55,6 +55,8 @@ struct State {
     issued: u32,
     delay: Duration,
     fault: Option<Fault>,
+    /// When the fault clears itself (`fault.for_ms`); `None` keeps it until changed.
+    fault_until: Option<std::time::Instant>,
     count: Counters,
 }
 
@@ -173,6 +175,10 @@ impl Edge {
             }
             if let Some(f) = set.get("fault") {
                 st.fault = parse_fault(f);
+                st.fault_until = f
+                    .get("for_ms")
+                    .and_then(Value::as_u64)
+                    .map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
             }
         }
         let c = st.count;
@@ -308,7 +314,9 @@ async fn handle(mut sock: TcpStream, state: Arc<Mutex<State>>) {
             (
                 st.upstream.clone(),
                 st.delay,
-                st.fault.clone(),
+                st.fault
+                    .clone()
+                    .filter(|_| st.fault_until.is_none_or(|t| std::time::Instant::now() < t)),
                 st.current.clone(),
             )
         };

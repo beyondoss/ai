@@ -499,7 +499,8 @@ the driver and needs no `hello.ops`. Its keys, all optional, and its answer:
 - `expire`: the current token stops working. `true` also makes the token command print a new one;
   `{"mint": false}` leaves it printing the dead one.
 - `set`: `delay_ms` (wait this long before passing each request on: a sandbox waking up) and
-  `fault`, applied to every request until changed, `null` clearing it: `{"kind": "status", "status",
+  `fault`, applied to every request until changed (or, with `for_ms` inside the fault, for that long and then
+  cleared by the edge itself: an endpoint that is down for seconds), `null` clearing it: `{"kind": "status", "status",
   "body"}` answers that status; `{"kind": "garbage", "body", "ndjson"}` answers `200` with a body that
   is not the protocol; `{"kind": "drop"}` closes the connection without an answer; `{"kind": "hang"}`
   never answers; `{"kind": "cut", "body_bytes": N}` passes the answer's head and N bytes of its body,
