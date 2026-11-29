@@ -340,6 +340,10 @@ struct Log {
     /// The log on disk is not to be appended to until a fold rewrites it: a record was cut short, a
     /// write failed, or the log names a file that is not the one there.
     repair: bool,
+    /// [`Ledger::forget`] ran: the server is stopping and has ended every job. Nothing writes the
+    /// ledger again, so a save that was already on its way (a job's end, seen after the forget) cannot
+    /// put the table back for the next execd to find.
+    forgotten: bool,
 }
 
 impl Log {
@@ -352,6 +356,7 @@ impl Log {
             crc: 0,
             table: 0,
             repair: true,
+            forgotten: false,
         }
     }
 }
@@ -401,6 +406,9 @@ impl Ledger {
     pub fn save(&self, snapshot: impl FnOnce() -> Vec<Entry>) {
         let Some(dir) = &self.dir else { return };
         let mut st = crate::proc::locked(&self.state);
+        if st.forgotten {
+            return;
+        }
         let rows = snapshot();
         // The rows the log does not have as they now are, and the ones it has that the table does not.
         let live: HashSet<(&str, &str)> = rows
@@ -458,6 +466,9 @@ impl Ledger {
     pub fn save_whole(&self, snapshot: impl FnOnce() -> Vec<Entry>) {
         let Some(dir) = &self.dir else { return };
         let mut st = crate::proc::locked(&self.state);
+        if st.forgotten {
+            return;
+        }
         let rows = snapshot();
         self.whole(dir, &mut st, false, &rows);
     }
@@ -466,6 +477,7 @@ impl Ledger {
     pub fn forget(&self) {
         let Some(dir) = &self.dir else { return };
         let mut st = crate::proc::locked(&self.state);
+        st.forgotten = true;
         self.whole(dir, &mut st, false, &[]);
     }
 
@@ -479,6 +491,10 @@ impl Ledger {
             return Persist::Durable;
         };
         let mut st = crate::proc::locked(&self.state);
+        if st.forgotten {
+            // A start that reached here as the server stopped: its claim is not kept, so it is refused.
+            return Persist::Failed;
+        }
         let rows = snapshot();
         let written = match crate::fault::at("claim_save").as_deref() {
             Some("full") => Err(std::io::ErrorKind::StorageFull.into()),
@@ -852,6 +868,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     /// The checksum is CRC-32: the vectors every implementation agrees on, so a change that keeps "some"
@@ -861,5 +878,30 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"a"), 0xE8B7_BE43);
+    }
+
+    fn row(id: &str) -> Entry {
+        serde_json::from_value(serde_json::json!({
+            "scope": "s", "id": id, "label": "", "mark": "m", "phase": "ended", "pgid": 1,
+            "code": 143, "signal": null, "at": 1, "told": true, "kept": null,
+            "seen": 0, "started": 0,
+        }))
+        .unwrap()
+    }
+
+    /// A stop that ended every job leaves the ledger empty, and a save already on its way (a job's end
+    /// seen after the stop's forget) does not put the table back. Red when `forget` does not close the
+    /// ledger: the next execd would adopt a job the stop ended.
+    #[test]
+    fn a_save_after_the_stops_forget_leaves_the_ledger_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.save(|| vec![row("a")]);
+        assert_eq!(ledger.load().len(), 1);
+        ledger.forget();
+        ledger.save(|| vec![row("a")]);
+        ledger.save_whole(|| vec![row("a")]);
+        assert_eq!(ledger.claim(|| vec![row("a")]), Persist::Failed);
+        assert!(Ledger::at(dir.path()).load().is_empty());
     }
 }

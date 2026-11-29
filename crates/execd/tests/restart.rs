@@ -51,6 +51,27 @@ async fn until(addr: SocketAddr, id: &str, want: &str) -> Value {
     }
 }
 
+/// Wait until the ledger in `dir` holds job `id` in `phase`. A job's life change is saved after the
+/// server has seen it (off the request path), so a test that kills execd on what `list` says may kill
+/// it before the save, and the next execd then recovers an older row.
+async fn saved(dir: &std::path::Path, id: &str, phase: &str) {
+    let (id, phase) = (format!("\"id\":\"{id}\""), format!("\"phase\":\"{phase}\""));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = ["execd-jobs.json", "execd-jobs.log"].iter().any(|f| {
+            let text = String::from_utf8_lossy(&std::fs::read(dir.join(f)).unwrap_or_default())
+                .into_owned();
+            text.split("\"scope\"")
+                .any(|row| row.contains(&id) && row.contains(&phase))
+        });
+        if found {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{id} never saved as {phase}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn crash(execd: &mut Execd) {
     execd.child.kill().unwrap();
     execd.child.wait().unwrap();
@@ -70,6 +91,8 @@ async fn a_killed_execds_jobs_are_in_the_next_ones_table_with_their_status() {
     start(a1, "orphan", "sleep 300 & exit 3").await;
     assert_eq!(until(a1, "ended", "ended").await, json!(7));
     assert_eq!(until(a1, "orphan", "exited").await, json!(3));
+    saved(&s, "ended", "ended").await;
+    saved(&s, "orphan", "exited").await;
     crash(&mut first);
 
     let second = Execd::start(&settings, &[]);
@@ -106,6 +129,7 @@ async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_t
     let p1 = start(a1, "short", "exec sleep 300").await;
     let p2 = start(a1, "shell-gone", "sleep 300 & exit 5").await;
     assert_eq!(until(a1, "shell-gone", "exited").await, json!(5));
+    saved(&s, "shell-gone", "exited").await;
     // Find and kill both groups while no execd runs.
     crash(&mut first);
     for pgid in [p1, p2] {
@@ -278,10 +302,8 @@ async fn a_sigterm_to_execd_ends_every_job_even_with_a_ledger() {
     // Nothing is in the ledger for the next execd to adopt.
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    assert!(
-        state_of(a2, "live").await.is_none(),
-        "a stopped job was adopted"
-    );
+    let live = state_of(a2, "live").await;
+    assert!(live.is_none(), "a stopped job was adopted: {live:?}");
 }
 
 /// X1, X2: a client that resumes through `read` at its offset sees no gap across a crash of execd:
@@ -442,6 +464,14 @@ async fn a_forked_disks_stale_spools_are_removed_before_serving() {
     std::fs::create_dir_all(stale.join("ring")).unwrap();
     std::fs::write(stale.join("out"), vec![b'x'; 100_000]).unwrap();
     let second = Execd::start(&settings, &[]);
+    // `Execd::start` returns when the port is bound, which is before the start's recovery runs
+    // (the port is bound first; connections wait in its backlog until the accept loop starts, after
+    // the stale spools are removed). Serving is the first answer, so ask one.
+    job(
+        SocketAddr::V4(second.addr),
+        json!({"op":"list","scope":"s"}),
+    )
+    .await;
     assert!(
         !stale.exists(),
         "a spool no ledger names survived the start"
