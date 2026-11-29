@@ -103,6 +103,10 @@ pub(crate) struct Entry {
     /// execd puts it back (K6), so a start retried across the restart replays the job. `None`: an unkeyed start.
     #[serde(default)]
     pub idem: Option<Idem>,
+    /// The path of the job's cgroup, when it has one: a restart adopts it (and an execd whose ledger
+    /// does not name a job cgroup kills what runs in it). Absent for an unfenced job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<String>,
 }
 
 /// What a restart needs of a terminal: the keeper to ask (its pid is what `SO_PEERCRED` must say) and
@@ -179,6 +183,7 @@ impl Entry {
         label: &str,
         argv: &crate::jobs::Argv,
         mark: &str,
+        fence: Option<&str>,
         k: &State,
         spool: Option<&Path>,
         // Where the job's output ends, when its output was dropped and only its entry kept
@@ -228,6 +233,7 @@ impl Entry {
             command: argv.command.clone(),
             args: argv.args.clone(),
             mark: mark.to_string(),
+            fence: fence.map(str::to_string),
             phase,
             pgid,
             code,

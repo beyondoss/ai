@@ -54,6 +54,8 @@ pub(crate) struct Row<'a> {
     pub command: &'a str,
     /// When the job ended, 0 until it has.
     pub ended: u64,
+    /// The job is fenced by a cgroup: everything it started is its, wherever it went.
+    pub fenced: bool,
     pub id: &'a str,
     pub kept: bool,
     /// The kind of keeping (`background`, …); `null` for a held start.

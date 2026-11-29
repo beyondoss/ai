@@ -28,6 +28,11 @@ verify = true
 # Mutations of the kernel's decisions, each removing one guard. `execd` forwards them: its model
 # (`cargo test -p beyond-execd --features <mut> --test job_model the_mutation`) and the proof
 # (`mise run verify:kernels -- --features <mut>`, which runs here) both go red under them.
+mut_fence_claims_fenced_without_cgroup = [] # a job is reported fenced with no cgroup made for it (F1)
+mut_fence_survivors_from_scan = [] # a fenced job's members and survivors are read by a scan, not from its cgroup (F3)
+mut_fence_kill_skips_cgroup_kill = [] # a fenced job's SIGKILL is not followed by cgroup.kill (F2)
+mut_fence_end_ignores_cgroup = [] # a fenced job ends with its leader, whatever its cgroup still holds (F4)
+mut_fence_orphan_survives = [] # a job cgroup no ledger names is adopted, not killed (F5)
 mut_spawn_never_runs = [] # a spawned command never leaves `Spawning`: it is started and never runs
 mut_start_overwrites = [] # a start of a key in the table replaces it (J1)
 mut_scope_ignored = [] # a lookup by id alone, any scope (J2)

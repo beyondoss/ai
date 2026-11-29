@@ -601,7 +601,7 @@ impl Hub {
     }
 
     /// Wake `wake` whenever `path` is written.
-    fn watch(&self, path: &Path, wake: &Arc<Wake>) -> io::Result<WatchDescriptor> {
+    pub(crate) fn watch(&self, path: &Path, wake: &Arc<Wake>) -> io::Result<WatchDescriptor> {
         let wd = self
             .inner
             .fd
@@ -613,7 +613,7 @@ impl Hub {
         Ok(wd)
     }
 
-    fn unwatch(&self, wd: WatchDescriptor) {
+    pub(crate) fn unwatch(&self, wd: WatchDescriptor) {
         locked(&self.inner.wakes).remove(&wd);
         let _ = self.inner.fd.get_ref().0.rm_watch(wd);
     }

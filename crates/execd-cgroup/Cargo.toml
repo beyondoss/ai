@@ -1,0 +1,26 @@
+[package]
+name = "beyond-execd-cgroup"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The one unsafe step of execd's job fence: a child writes its own pid into its cgroup between fork and exec"
+
+[lib]
+name = "execd_cgroup"
+path = "src/lib.rs"
+
+# `Command::pre_exec` is `unsafe`, which the workspace's `unsafe_code = "forbid"` refuses and a crate
+# cannot lower. So this crate repeats the workspace lints with that one change, and holds nothing
+# but that call (no decision: `execd-jobs`' `fence` module decides, `execd` performs).
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(beyond_loom)', 'cfg(verus_only)'] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"

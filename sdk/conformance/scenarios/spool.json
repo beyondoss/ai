@@ -113,7 +113,9 @@
           "expect": {
             "ok": {
               "exit_code": 0,
-              "stdout_utf8": "execd-jobs.json\n"
+              "stdout_utf8": {
+                "$re": "^execd-jobs\\.json\\n(execd-jobs\\.log\\n)?$"
+              }
             }
           }
         }

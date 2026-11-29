@@ -31,6 +31,7 @@ mod admit;
 mod answer;
 mod exec;
 mod fault;
+mod fence;
 mod frame;
 mod http;
 /// The job table's decisions, proven in Verus (`crates/execd-jobs`); the model checks the function

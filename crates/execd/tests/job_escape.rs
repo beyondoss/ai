@@ -47,8 +47,8 @@ impl Drop for Reap {
     fn drop(&mut self) {
         for cmd in &self.0 {
             for pid in running(cmd) {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
+                let _ = std::process::Command::new("sudo")
+                    .args(["-n", "kill", "-KILL", &pid.to_string()])
                     .status();
             }
         }
@@ -212,8 +212,8 @@ async fn a_stray_holds_the_job_open(e: &Execd, id: &str, stray: &str, first: &st
 /// The other half: once the stray is gone the job ends, so nothing was left holding it open.
 async fn the_job_ends_once_the_stray_dies(e: &Execd, id: &str, stray: &str, first: &str) {
     for pid in running(stray) {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
+        let _ = std::process::Command::new("sudo")
+            .args(["-n", "kill", "-KILL", &pid.to_string()])
             .status();
     }
     nudge(e, &format!("{first}z")).await;
@@ -224,9 +224,9 @@ async fn the_job_ends_once_the_stray_dies(e: &Execd, id: &str, stray: &str, firs
 /// at once, the intermediate process exits, and the daemon is adopted by execd. The job has not
 /// ended while it runs, and it ends when the daemon is killed.
 #[tokio::test]
-async fn a_job_is_not_ended_while_its_double_forked_daemon_runs() {
+async fn a_job_is_not_ended_while_its_double_forked_daemon_runs_unfenced() {
     let _reap = Reap(vec!["sleep 81"]);
-    let e = Execd::start(&[], &[]);
+    let e = Execd::start_unfenced(&[], &[]);
     job(
         &e,
         json!({ "op": "start", "id": "daemon", "hold": false, "label": "x" }),
@@ -237,12 +237,26 @@ async fn a_job_is_not_ended_while_its_double_forked_daemon_runs() {
     the_job_ends_once_the_stray_dies(&e, "daemon", "sleep 81", "nudge-d").await;
 }
 
+#[tokio::test]
+async fn a_job_is_not_ended_while_its_double_forked_daemon_runs_fenced() {
+    let _reap = Reap(vec!["sleep 86"]);
+    let e = Execd::start_as_root(&[], &[]).expect("this test needs root or passwordless sudo");
+    job(
+        &e,
+        json!({ "op": "start", "id": "daemon", "hold": false, "label": "x" }),
+        Some("( setsid sh -c 'sleep 86 &' & ) ; true"),
+    )
+    .await;
+    a_stray_holds_the_job_open(&e, "daemon", "sleep 86", "nudge-d").await;
+    the_job_ends_once_the_stray_dies(&e, "daemon", "sleep 86", "nudge-d").await;
+}
+
 /// A grandchild that outlives its parent: the shell starts a session leader that starts the work and
 /// exits, so the only process left is two forks below the job's shell. It keeps the job alive.
 #[tokio::test]
-async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent() {
+async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent_unfenced() {
     let _reap = Reap(vec!["sleep 82"]);
-    let e = Execd::start(&[], &[]);
+    let e = Execd::start_unfenced(&[], &[]);
     job(
         &e,
         json!({ "op": "start", "id": "grand", "hold": false, "label": "x" }),
@@ -253,12 +267,27 @@ async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent() {
     the_job_ends_once_the_stray_dies(&e, "grand", "sleep 82", "nudge-g").await;
 }
 
+#[tokio::test]
+async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent_fenced() {
+    let _reap = Reap(vec!["sleep 87"]);
+    let e = Execd::start_as_root(&[], &[]).expect("this test needs root or passwordless sudo");
+    job(
+        &e,
+        json!({ "op": "start", "id": "grand", "hold": false, "label": "x" }),
+        Some("sh -c 'setsid sleep 87 &' ; true"),
+    )
+    .await;
+    a_stray_holds_the_job_open(&e, "grand", "sleep 87", "nudge-g").await;
+    the_job_ends_once_the_stray_dies(&e, "grand", "sleep 87", "nudge-g").await;
+}
+
 /// The fast path fires when nothing is left, and stands aside when execd has a child of its own: the
 /// first end is decided by the child list, the second (with a long-lived job running beside it) by
 /// the scan. Both end; the log says which decided.
 #[tokio::test]
 async fn a_quiet_end_is_decided_by_the_child_list_and_a_busy_one_by_the_scan() {
-    let e = Execd::start(&[("EXECD_LOG", "debug")], &[]);
+    // Unfenced: a fenced job's end is its cgroup's (`job_fence.rs`), not the child list's.
+    let e = Execd::start_unfenced(&[("EXECD_LOG", "debug")], &[]);
     let answered = |e: &Execd| log(e).matches("execd has no child at all").count();
     job(
         &e,
@@ -303,7 +332,8 @@ async fn a_quiet_end_is_decided_by_the_child_list_and_a_busy_one_by_the_scan() {
 /// what execd did before this existed — holds it open while that process runs.
 #[tokio::test]
 async fn a_marked_process_that_is_no_descendant_does_not_hold_the_job_open() {
-    let e = Execd::start(&[], &[]);
+    // Unfenced: the cgroup, not the mark, is what a fenced job is.
+    let e = Execd::start_unfenced(&[], &[]);
     let started = job(
         &e,
         json!({ "op": "start", "id": "m", "label": "x" }),
