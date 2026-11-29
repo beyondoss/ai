@@ -610,12 +610,21 @@ pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
         }
         _ => members(pg.id, mark, true),
     };
+    // Test-only mutant: a fenced job's kill reaches its group alone, as before the fence.
+    let others = if cfg!(feature = "mut_fence_kill_group_only") && fence.is_some() {
+        Vec::new()
+    } else {
+        others
+    };
     for pid in others {
         if let Ok(raw) = i32::try_from(pid) {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), sig);
         }
     }
-    if let (Some(f), true) = (&fence, plan.cgroup_kill) {
+    if let (Some(f), true) = (
+        &fence,
+        plan.cgroup_kill && !cfg!(feature = "mut_fence_kill_group_only"),
+    ) {
         f.kill();
     }
 }

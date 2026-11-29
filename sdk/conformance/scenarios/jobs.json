@@ -1083,28 +1083,8 @@
     },
     {
       "id": "jobs.escaped-child-is-killed",
-      "description": "A process that leaves the job's group (setsid) and clears its environment (env -i) is still the job's: kill ends it. Where the sandbox can give a job a cgroup (the probe says fenced) nothing of the job survives the kill; where it cannot (unfenced: a read-only or undelegated cgroupfs) the job is its group and its mark, the escaped child is the documented limit, and the scenario says so and cleans it up.",
+      "description": "A process that leaves the job's group (setsid) and clears its environment (env -i) is still the job's: kill ends it. The job reads its own cgroup: where execd made one for it (fenced: the job's /proc/self/cgroup names its own job-… cgroup) nothing of the job survives the kill; where it could not (unfenced: a read-only or undelegated cgroupfs, as in Docker) the job is its group and its mark, the escaped child is the documented limit, and the scenario says so and cleans it up.",
       "steps": [
-        {
-          "id": "probe",
-          "op": "exec",
-          "command": "sh",
-          "args": [
-            "-c",
-            "p=$(sed -n 's/^0:://p' /proc/self/cgroup); d=/sys/fs/cgroup$p/probe-$$\nif mkdir \"$d\" 2>/dev/null && [ -e \"$d/cgroup.kill\" ]; then rmdir \"$d\"; printf fenced; else rmdir \"$d\" 2>/dev/null; printf unfenced; fi"
-          ],
-          "expect": {
-            "ok": {
-              "exit_code": 0,
-              "stdout_utf8": {
-                "$re": "^(fenced|unfenced)$"
-              }
-            }
-          },
-          "save": {
-            "cap": "stdout_utf8"
-          }
-        },
         {
           "id": "start",
           "op": "job_start",
@@ -1113,7 +1093,7 @@
           "command": "sh",
           "args": [
             "-c",
-            "setsid env -i sleep 7771 & sleep 7772 & wait"
+            "if grep -q '/job-' /proc/self/cgroup; then echo fenced; else echo unfenced; fi\nsetsid env -i sleep 7771 & sleep 7772 & wait"
           ],
           "label": "",
           "expect": {
@@ -1122,6 +1102,27 @@
                 "$gt": 1
               }
             }
+          }
+        },
+        {
+          "id": "cap",
+          "op": "job_read",
+          "scope": "${SCOPE}",
+          "job": "fe01",
+          "offset": 0,
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "data_utf8": {
+                "$re": "^(fenced|unfenced)\n"
+              }
+            }
+          },
+          "save": {
+            "cap": "data_utf8"
           }
         },
         {
@@ -1163,7 +1164,7 @@
           "command": "sh",
           "args": [
             "-c",
-            "found=\nfor d in /proc/[0-9]*; do\n  c=$(tr '\\000' ' ' < \"$d/cmdline\" 2>/dev/null)\n  if [ \"$c\" = \"sleep 7771 \" ]; then found=\"$found ${d#/proc/}\"; fi\ndone\nif [ \"$1\" = fenced ]; then for p in $found; do echo found; done\nelse for p in $found; do kill -9 \"$p\"; done; echo unfenced; fi",
+            "found=\nfor d in /proc/[0-9]*; do\n  c=$(tr '\\000' ' ' < \"$d/cmdline\" 2>/dev/null)\n  if [ \"$c\" = \"sleep 7771 \" ]; then found=\"$found ${d#/proc/}\"; fi\ndone\ncase \"$1\" in fenced*) fenced=1;; *) fenced=;; esac\nif [ -n \"$fenced\" ]; then for p in $found; do echo found; done\nelse for p in $found; do kill -9 \"$p\"; done; echo unfenced; fi",
             "sh",
             "${cap}"
           ],

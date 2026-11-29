@@ -23,11 +23,23 @@ workspace = true
 # numbers say otherwise.
 mimalloc = ["dep:mimalloc"]
 # Mutations of `job_kernel` (the crate `execd-jobs`, which Verus proves), used only by `tests/job_model.rs`'s red runs: each removes one guard.
-mut_fence_claims_fenced_without_cgroup = ["beyond-execd-jobs/mut_fence_claims_fenced_without_cgroup"] # a job is reported fenced with no cgroup (F1)
-mut_fence_survivors_from_scan = ["beyond-execd-jobs/mut_fence_survivors_from_scan"] # a fenced job's members are read by a scan (F3)
-mut_fence_kill_skips_cgroup_kill = ["beyond-execd-jobs/mut_fence_kill_skips_cgroup_kill"] # a fenced job's SIGKILL is not followed by cgroup.kill (F2; `tests/job_fence.rs`)
-mut_fence_end_ignores_cgroup = ["beyond-execd-jobs/mut_fence_end_ignores_cgroup"] # a fenced job ends with its leader (F4; `tests/job_fence.rs`)
-mut_fence_orphan_survives = ["beyond-execd-jobs/mut_fence_orphan_survives"] # a job cgroup no ledger names is adopted (F5; `tests/job_fence.rs`)
+mut_fence_claims_fenced_without_cgroup = [
+  "beyond-execd-jobs/mut_fence_claims_fenced_without_cgroup",
+] # a job is reported fenced with no cgroup (F1)
+mut_fence_survivors_from_scan = [
+  "beyond-execd-jobs/mut_fence_survivors_from_scan",
+] # a fenced job's members are read by a scan (F3)
+mut_fence_kill_skips_cgroup_kill = [
+  "beyond-execd-jobs/mut_fence_kill_skips_cgroup_kill",
+] # a fenced job's SIGKILL is not followed by cgroup.kill (F2; `tests/job_fence.rs`)
+mut_fence_end_ignores_cgroup = [
+  "beyond-execd-jobs/mut_fence_end_ignores_cgroup",
+] # a fenced job ends with its leader (F4; `tests/job_fence.rs`)
+mut_fence_orphan_survives = [
+  "beyond-execd-jobs/mut_fence_orphan_survives",
+] # a job cgroup no ledger names is adopted (F5; `tests/job_fence.rs`)
+# A fenced job's kill signals its group alone and never `cgroup.kill`s (`jobs.escaped-child-is-killed`, `tests/job_fence.rs`)
+mut_fence_kill_group_only = []
 mut_start_overwrites = [
   "beyond-execd-jobs/mut_start_overwrites",
 ] # a start of a key in the table replaces it (J1)
