@@ -78,7 +78,7 @@ def main() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     # The handle of a job the scripted endpoint holds, built directly: the endpoint answers attaches only.
-    job = Job(JobCalls(HttpTransport(url)), "smoke", "aa", MARK, 0, 0, None, False)
+    job = Job(JobCalls(HttpTransport(url)), "smoke", "aa", MARK, 0, 0, None, None)
     got = job.collect()
     server.shutdown()
     check(got.output == OUTPUT and got.end.exit_code == 0, f"followed {got!r}")
