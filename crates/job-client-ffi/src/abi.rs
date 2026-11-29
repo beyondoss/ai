@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use crate::codec;
 
 /// The ABI's version: the layout of every record in `codec.rs`. A change to a layout bumps it.
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
 
 /// The most input one call takes. A host that passes more has a wrong length: no record here is near it.
 const MAX_IN: usize = 0x1_0000;
@@ -81,6 +81,11 @@ pub extern "C" fn jc_write_step(inp: *const u8, n: usize, out: *mut u8, cap: usi
 #[unsafe(no_mangle)]
 pub extern "C" fn jc_classify(inp: *const u8, n: usize, out: *mut u8, cap: usize) -> i32 {
     io(inp, n, out, cap, codec::classify)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn jc_authority(inp: *const u8, n: usize, out: *mut u8, cap: usize) -> i32 {
+    io(inp, n, out, cap, codec::authority)
 }
 
 #[unsafe(no_mangle)]

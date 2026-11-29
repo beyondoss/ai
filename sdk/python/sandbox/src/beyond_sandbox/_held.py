@@ -31,6 +31,8 @@ from .errors import (
     NotOfferedError,
     ProtocolError,
     SandboxError,
+    SandboxGoneError,
+    SessionEndedError,
     TimeoutError,
     TransportError,
 )
@@ -111,6 +113,16 @@ def fault_error(fault: str, status: int, detail: str, job: str) -> SandboxError:
         return ConnectError(f"job {job}: {said}")
     if fault == "auth":
         return AuthError(said, status=status or None)
+    if fault == "sandbox_gone":
+        return SandboxGoneError(
+            f"job {job}: the sandbox no longer exists" + (f" ({detail})" if detail else ""),
+            status=status or None,
+        )
+    if fault == "session_ended":
+        return SessionEndedError(
+            f"job {job}: the session has ended" + (f" ({detail})" if detail else ""),
+            status=status or None,
+        )
     return EndpointError(said, status=status) if status else ProtocolError(said)
 
 
@@ -171,11 +183,11 @@ def held(
         for a in actions:
             if isinstance(a, K.Start) and isinstance(what, Start):
                 event, refused = yield from _send(
-                    _start_open(scope, job, what, heartbeat_seconds, a.silence_ms)
+                    k, _start_open(scope, job, what, heartbeat_seconds, a.silence_ms)
                 )
             elif isinstance(a, K.OpenAttach):
                 event, refused = yield from _send(
-                    _attach_open(scope, job, what, a, heartbeat_seconds)
+                    k, _attach_open(scope, job, what, a, heartbeat_seconds)
                 )
             elif isinstance(a, K.Reconnecting):
                 if on_reconnecting is not None:
@@ -264,15 +276,17 @@ def _attach_open(
     )
 
 
-def _send(open_: Open) -> Op[tuple[bytes, str]]:
-    """Send a request and report its answer as an event, with what a refusal said."""
+def _send(k: K.Kernel, open_: Open) -> Op[tuple[bytes, str]]:
+    """Send a request and report its answer as an event, with what a refusal said. The kernel decides whose word
+    the refusal is; this only hands it the parsed body."""
     try:
         opened = yield open_
     except ConnectError as e:
         return K.Event.UNREACHED, e.detail
     except (TransportError, TimeoutError):
         return K.Event.BROKE, ""
-    return K.Event.answered(opened.status, opened.retry_after_s), opened.detail
+    authority = opened.refusal.authority(k) if opened.refusal is not None else "none"
+    return K.Event.answered(opened.status, opened.retry_after_s, authority), opened.detail
 
 
 def _send_remove(scope: str, job: str, mark: str) -> Op[tuple[bytes, str]]:

@@ -99,6 +99,9 @@ fn missing_features() -> Value {
         "job_handle_cursor": "an MCP tool call is stateless: a job is named by its id, its mark and an offset, and no tool encodes them as a cursor or resumes from one (handle_resume is not offered)",
         "job_handle_keep": "the MCP tools have no keep or seen tool (handle_keep, handle_mark_seen and output from `seen` are not offered)",
         "job_handle_remove_on_exit": "no MCP tool removes a job when its end is read: a model removes it with job_remove",
+        "job_handle_hold": "the MCP tools have no held start: a job_start is kept from the start, and there is no connection of the model's to hold it",
+        "job_handle_notify": "the MCP tools have no keep tool, so no notify to give it (and a bearer token is not something a model's tool call should carry)",
+        "job_handle_times": "the MCP job tools answer the job's state and output, not the times the sandbox recorded",
         "job_handle_gap": "job_attach reports a gap as a count in its answer; it has no gaps=error, and `job_errors` is missing too",
     })
 }

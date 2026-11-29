@@ -34,7 +34,8 @@ pub trait Connector: Send + Sync {
 }
 
 /// What a harness step (`"host": "<action>"`) does to the machine under the backend, between driver
-/// operations. A backend offers the actions it can really perform; a scenario that `requires.host`
+/// operations. `delete_sandbox` is the one action a scenario takes on a sandbox of its own (`connect.sandbox: "own"`):
+/// the backend's own delete, after which nothing answers. A backend offers the actions it can really perform; a scenario that `requires.host`
 /// one the backend lacks is **unsupported** there, never a pass.
 #[async_trait]
 pub trait Host: Send + Sync {
@@ -47,6 +48,15 @@ pub trait Host: Send + Sync {
     /// Perform `action`; its answer is the step's `ok`.
     async fn act(&self, action: &str) -> Result<Value, String>;
 }
+
+/// Starts a throwaway sandbox of a backend for one scenario to destroy (`connect.sandbox: "own"`): its URL, bearer and
+/// host are the scenario's, and dropping it deletes it.
+pub type OwnSandbox = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<crate::backends::Started, String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 /// A started backend with its driver connected and probed.
 pub struct Backend {
@@ -72,6 +82,8 @@ pub struct Backend {
     pub vars: std::collections::BTreeMap<String, String>,
     /// What a `host` step can do here; `None` for a backend whose machine the harness does not drive.
     pub host: Option<std::sync::Arc<dyn Host>>,
+    /// Starts a throwaway sandbox for a scenario with `connect.sandbox: "own"`; `None` where the backend cannot.
+    pub own: Option<OwnSandbox>,
 }
 
 impl Backend {
@@ -115,6 +127,7 @@ impl Backend {
             work: work.to_string(),
             vars: Default::default(),
             host: None,
+            own: None,
         }
     }
 }
@@ -471,11 +484,38 @@ pub async fn run_scenario_via(sc: &Value, be: &Backend, peer: Option<&Backend>) 
     // the rest share the backend's driver.
     let own;
     let mut edge = None;
+    // The sandbox a scenario with `connect.sandbox: "own"` started for itself; deleted when the scenario ends.
+    let mut own_sandbox: Option<crate::backends::Started> = None;
     let link: &dyn Link = match sc.get("connect") {
         Some(c) => {
             let mut bearer = c.get("bearer").map(|b| b.as_str().map(str::to_string));
             let mut url = c["url"].as_str().map(str::to_string);
             let mut token_cmd = None;
+            if c["sandbox"] == "own" {
+                let Some(start) = &be.own else {
+                    return all(
+                        sid,
+                        steps,
+                        Status::Skipped,
+                        "requires a sandbox of its own, which this backend cannot start",
+                    );
+                };
+                match start().await {
+                    Ok(s) => {
+                        url = Some(s.url.clone());
+                        bearer = Some(s.bearer.clone());
+                        own_sandbox = Some(s);
+                    }
+                    Err(why) => {
+                        return all(
+                            sid,
+                            steps,
+                            Status::Fail,
+                            &format!("start a sandbox of its own: {why}"),
+                        );
+                    }
+                }
+            }
             if let Some(cfg) = c.get("edge") {
                 let Some((up, up_bearer)) = be.connector.upstream() else {
                     return all(
@@ -554,7 +594,10 @@ pub async fn run_scenario_via(sc: &Value, be: &Backend, peer: Option<&Backend>) 
         if let Err(why) = run_step(
             l,
             edge.as_ref(),
-            be.host.as_deref(),
+            own_sandbox
+                .as_ref()
+                .and_then(|o| o.host.as_deref())
+                .or(be.host.as_deref()),
             s,
             &mut vars,
             &mut seq,
@@ -605,7 +648,10 @@ pub async fn run_scenario_via(sc: &Value, be: &Backend, peer: Option<&Backend>) 
                     link
                 },
                 edge.as_ref(),
-                side.host.as_deref(),
+                own_sandbox
+                    .as_ref()
+                    .and_then(|o| o.host.as_deref())
+                    .or(side.host.as_deref()),
                 step,
                 &mut vars,
                 &mut seq,

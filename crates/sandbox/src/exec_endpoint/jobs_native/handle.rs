@@ -576,9 +576,8 @@ fn fault_error(fault: Fault, status: u16, refusal: Option<Refusal>, p: &Payload)
         }
         Fault::NotOffered => predates("job marks"),
         // The backend said the session has ended: the job's sandbox went with it.
-        Fault::SessionEnded => std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
+        Fault::SessionEnded => JobError::SessionEnded {
+            text: format!(
                 "job stream: the session has ended{}",
                 if body.is_empty() {
                     String::new()
@@ -586,12 +585,11 @@ fn fault_error(fault: Fault, status: u16, refusal: Option<Refusal>, p: &Payload)
                     format!(" ({body})")
                 }
             ),
-        ),
-        // The backend said the sandbox is gone: the same error the unreachable sandbox has always ended in
-        // ("failed after ..."), now only on that answer.
-        Fault::SandboxGone => std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
+        }
+        .into_io(),
+        // The backend said the sandbox is gone: the one answer that ends a handle for an unreachable sandbox.
+        Fault::SandboxGone => JobError::SandboxGone {
+            text: format!(
                 "job stream: the sandbox no longer exists{}",
                 if body.is_empty() {
                     String::new()
@@ -599,7 +597,8 @@ fn fault_error(fault: Fault, status: u16, refusal: Option<Refusal>, p: &Payload)
                     format!(" ({body})")
                 }
             ),
-        ),
+        }
+        .into_io(),
         // A start nothing answered: the endpoint could not be reached at all.
         Fault::Transport => std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,

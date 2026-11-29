@@ -35,6 +35,7 @@ from .models import (
     JobRemoved,
     JobStart,
     JobStarted,
+    Notify,
     Pty,
     Reconnecting,
     StdinWritten,
@@ -291,10 +292,12 @@ def keep(
     num: int | None = None,
     kind: str | None = None,
     seen: int | None = None,
+    notify: Notify | None = None,
 ) -> Op[None]:
     """Hand a job to the sandbox for good (wire ``keep``): after it a closed held stream kills
-    nothing. Records ``num``, ``kind`` and ``seen`` for ``list``. (``notify`` is not offered: it carries
-    a bearer token, which this client does not hold.)"""
+    nothing. Records ``num``, ``kind`` and ``seen`` for ``list``, and ``notify`` where the sandbox reports the
+    job's state changes. A ``notify`` that fails the sandbox's grammar refuses the whole ``keep`` as
+    :class:`~beyond_sandbox.InvalidRequestError`, naming the rule and never the token."""
     check_scope(scope)
     check_id(job)
     fields: dict[str, Any] = {}
@@ -305,9 +308,13 @@ def keep(
             fields[name] = value
     if kind is not None:
         fields["kind"] = kind
+    if notify is not None:
+        fields["notify"] = {"url": notify.url, "token": notify.token}
     try:
         yield Call(_wire.job_op("keep", scope, id=job, **fields))
     except SandboxError as e:
+        if notify is not None and e.status == 400:
+            raise InvalidRequestError(e.detail, status=400) from None
         raise _gone_failure(e, job) from None
 
 

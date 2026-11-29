@@ -34,6 +34,9 @@ describe("driver without an endpoint", () => {
           "job_handle_keep",
           "job_handle_remove_on_exit",
           "job_handle_gap",
+          "job_handle_hold",
+          "job_handle_notify",
+          "job_handle_times",
         ],
       },
     });

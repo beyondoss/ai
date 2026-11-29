@@ -128,6 +128,19 @@ class Pty:
 
 
 @dataclass(frozen=True, slots=True)
+class Notify:
+    """Where the sandbox reports a kept job's state changes (wire ``notify``): ``url`` is an absolute ``https`` URL
+    (``http`` only to ``localhost``, ``127.0.0.0/8`` or ``[::1]``), at most 2048 bytes, with no userinfo and no
+    fragment; ``token`` is the bearer the sandbox sends there, 1 to 512 bytes of ``token68``. The sandbox checks the
+    grammar and refuses a ``keep`` whose ``notify`` fails it (:class:`~beyond_sandbox.InvalidRequestError`, the rule
+    named and never the token). A callback is a hint: a receiver learns what happened the way a reattach does, with
+    ``list``. The token is sent once; it never appears in a ``repr``, a log line or an error."""
+
+    url: str
+    token: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class PtyInfo:
     """A terminal job's size and whether its terminal is still held (``open`` is False once its
     keeper is gone). ``list`` and ``read`` carry it for terminal jobs only."""

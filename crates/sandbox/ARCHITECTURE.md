@@ -130,7 +130,7 @@ kernel event (a status, a frame, a cut, a tick) and does the actions it returns.
 gap or status table of its own. A cut stream is reopened at the offset the consumer has reached, asking for the mark the
 first frame named; a start is sent again with the same `idempotency_key`; a gap is told to the sink before the next
 output; and the handle ends only on the job's end, a terminal answer (`JobGone`, a refused credential, ...) or the
-caller dropping the future. A front that is down for any length of time is a `Reconnecting` log line, never an end. Only the backend's own exact answer that the sandbox is gone ends it (`says_sandbox_gone`: E2B's `502` with `{"sandboxId", "message": "The sandbox was not found", "code": 502}` naming a sandbox in the endpoint's URL; Beyond's `401` with code `session_ended`); any other 502 is a busy front. `crates/sandbox-conformance/tests/e2b_sandbox_gone.rs` deletes a real E2B VM mid-follow and shows it (opt-in, billed).
+caller dropping the future. A front that is down for any length of time is a `Reconnecting` log line, never an end. Only the backend's own exact answer that the sandbox is gone ends it (the kernel's `authority`, proven in Verus: E2B's `502` with `{"sandboxId", "message": "The sandbox was not found", "code": 502}` naming a sandbox in the endpoint's URL; Beyond's `401` with code `session_ended`); any other 502 is a busy front. The shell only parses the refusal's JSON into the fields `authority` takes. The end is a typed `JobError::SandboxGone` (or `SessionEnded`), a finer type of `NotFound`, which every SDK reports the same way (`SandboxGoneError`; the conformance `code` `sandbox_gone`). `crates/sandbox-conformance/tests/e2b_sandbox_gone.rs` deletes a real E2B VM mid-follow and shows it (opt-in, billed).
 An endpoint that does not echo a mark (`started{mark}`, `attached{mark,from}`) is refused as `Unsupported` (the kernel's
 `NotOffered`): there is no version check and no capabilities op. `JobError::classify` takes a start's and an attach's
 statuses from the kernel's `classify`. `HttpExecRunner::with_time_divisor` is test-only: it runs the handle's clock and
@@ -141,6 +141,15 @@ record, read as the `started` frame, so the kernel takes the echo (the mark, the
 the key) or refuses it with `NotOffered` and a `Kill`. It sends once: an answer that never came is the caller's error (the
 key makes calling again safe), not a cut to wait out. The handle ends at the accepted echo (`Driven::Started`) instead of
 following the job.
+
+**A held start (`StartJob::hold`).** `hold` is the wire's `hold: true`: the sandbox kills the job's group if the stream that started it closes
+before `keep`. The handle makes no decision about it. `start_held` runs `run_held` (the same kernel handle as any held start) on a
+task the handle owns (`Hold`); the first `started` event answers the start, and the task then keeps the stream open. Dropping the
+`Hold` aborts the task and closes the stream, which is how a dropped handle (or `keep`, which releases it only after the sandbox has
+recorded the keep) lets go; a stream that ends or breaks after the start is the sandbox's to decide, and the handle reports it on its
+next call. `keep_notify` is the wire's `keep` with a `notify` (the sandbox checks its grammar; a refusal is `InvalidInput`, and the
+token is never in a `Debug` or an error). The job's start and end times are the wire's `started` and `ended` in `JobInfo`: the final
+frame of a stream carries no time, so a `JobEnd` has none.
 
 **A terminal (`PtyJob`).** A job started with `.pty(size)` is a `PtyJob`: a `Job` that derefs to its plain handle and is the only one with
 `resize`. Its handle holds the terminal's latest size in a `TermSize` shared with every stream it follows. The kernel (`job_client::step`,

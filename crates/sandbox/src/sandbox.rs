@@ -6,10 +6,10 @@ use std::time::Duration;
 use crate::exec::{ChunkSink, CommandRunner, ExecOutput, ExecResult};
 use crate::exec_endpoint::HttpExecRunner;
 use crate::exec_endpoint::jobs::{
-    JobError, JobId, JobScope, JobSpec, JobStatus, PtySize, SandboxJobs,
+    JobError, JobEvent, JobId, JobScope, JobSpec, JobStatus, PtySize, SandboxJobs, Started,
 };
 use crate::fs::shell::ShellFs;
-use crate::job::{Job, Made, PtyJob};
+use crate::job::{Hold, Job, Made, PtyJob};
 use crate::token::TokenSource;
 
 /// How long [`Command`] lets a command run unless told otherwise.
@@ -73,6 +73,7 @@ impl Jobs {
                 pty: None,
                 idempotency_key: None,
             },
+            hold: false,
         }
     }
 
@@ -97,6 +98,7 @@ impl Jobs {
                 stdin: false,
                 pty: found.pty.is_some(),
                 size: None,
+                hold: None,
             },
         ))
     }
@@ -137,6 +139,7 @@ impl Jobs {
                 stdin: false,
                 pty: live.pty.is_some(),
                 size: None,
+                hold: None,
             },
         ))
     }
@@ -176,6 +179,7 @@ pub struct StartJob<'a, K = Plain> {
     scope: &'a JobScope,
     id: Option<JobId>,
     spec: JobSpec,
+    hold: bool,
 }
 
 /// A job that is not on a terminal ([`StartJob`]'s kind).
@@ -228,6 +232,7 @@ impl<'a, K> StartJob<'a, K> {
             scope: self.scope,
             id: self.id,
             spec,
+            hold: self.hold,
         }
     }
 
@@ -237,9 +242,26 @@ impl<'a, K> StartJob<'a, K> {
         self
     }
 
+    /// Tie the job to this handle's connection until [`Job::keep`]: if the connection drops first (the process ends,
+    /// the network is cut), the sandbox kills the job's group (wire `hold: true`). Default: the sandbox keeps it from
+    /// the start. The connection is held open by a background task until `keep` or the handle is dropped; a held job's
+    /// output is read with [`Job::output`], never from the held stream.
+    pub fn hold(mut self) -> Self {
+        self.hold = true;
+        self
+    }
+
     async fn start(self) -> std::io::Result<Job> {
-        let id = self.id.unwrap_or_else(JobId::fresh);
-        let started = self.jobs.start_kept(self.scope, &id, &self.spec).await?;
+        let id = self.id.clone().unwrap_or_else(JobId::fresh);
+        let (started, hold) = if self.hold {
+            let (started, hold) = self.start_held(&id).await?;
+            (started, Some(hold))
+        } else {
+            (
+                self.jobs.start_kept(self.scope, &id, &self.spec).await?,
+                None,
+            )
+        };
         Ok(Job::new(
             self.jobs.clone(),
             self.scope.clone(),
@@ -251,8 +273,47 @@ impl<'a, K> StartJob<'a, K> {
                 stdin: self.spec.stdin_open || self.spec.pty.is_some(),
                 pty: self.spec.pty.is_some(),
                 size: self.spec.pty,
+                hold,
             },
         ))
+    }
+
+    /// A held start: the stream's first event names the job, and a task keeps the stream open from then on.
+    async fn start_held(&self, id: &JobId) -> std::io::Result<(Started, Hold)> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let (jobs, scope, id, spec) = (
+            self.jobs.clone(),
+            self.scope.clone(),
+            id.clone(),
+            self.spec.clone(),
+        );
+        let task = tokio::spawn(async move {
+            let said = |r: std::io::Result<Started>| {
+                if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(r);
+                }
+            };
+            let events = |ev: JobEvent<'_>| {
+                if let JobEvent::Started(pgid, mark) = ev {
+                    said(Ok(Started {
+                        pgid,
+                        mark: mark.to_string(),
+                    }));
+                }
+            };
+            // A stream that ends or breaks after the start is the sandbox's to decide (it killed the job, or the job
+            // ended): the handle reports it on its next call. Before the start it is the start's error.
+            let r = jobs.run_held(&scope, &id, &spec, &events).await;
+            if let Err(e) = r {
+                said(Err(e));
+            }
+        });
+        let hold = Hold::new(task);
+        let started = rx
+            .await
+            .map_err(|_| std::io::Error::other("the endpoint did not report the job's start"))??;
+        Ok((started, hold))
     }
 }
 

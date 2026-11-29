@@ -22,8 +22,8 @@
 use std::sync::Mutex;
 
 use crate::exec_endpoint::jobs::{
-    EventSink, JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobScope, PtySize,
-    ReadChunk, Removal, StdinWritten, Stream, TermSize,
+    EventSink, JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobNotify, JobScope,
+    PtySize, ReadChunk, Removal, StdinWritten, Stream, TermSize,
 };
 use crate::sandbox::Jobs;
 
@@ -115,6 +115,25 @@ pub(crate) struct Made {
     /// The size this handle has set on it: the start's, or none (a handle from `get` or `resume` sets none
     /// until it resizes, so it never sends an older size over another viewer's).
     pub size: Option<PtySize>,
+    /// The connection a `hold` start keeps open until [`Job::keep`].
+    pub hold: Option<Hold>,
+}
+
+/// The connection that holds a job started with [`StartJob::hold`](crate::StartJob::hold): the held stream, driven
+/// by a task that this owns. Dropping it (a [`Job::keep`], or the handle) ends the task and closes the stream, which
+/// makes the sandbox kill the job's group unless it was kept.
+pub struct Hold(tokio::task::JoinHandle<()>);
+
+impl Hold {
+    pub(crate) fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(task)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// One job of the sandbox. See the module documentation.
@@ -127,6 +146,8 @@ pub struct Job {
     /// The latest size set on the job's terminal, for a job on one. Shared with every stream the handle follows.
     term: Option<TermSize>,
     state: Mutex<Pos>,
+    /// The held start's connection, until [`Self::keep`] releases it.
+    hold: Mutex<Option<Hold>>,
 }
 
 impl std::fmt::Debug for Job {
@@ -153,6 +174,7 @@ impl Job {
                 end: None,
                 written: at.stdin.then_some(0),
             }),
+            hold: Mutex::new(at.hold),
         }
     }
 
@@ -406,9 +428,39 @@ impl Job {
         Ok(())
     }
 
-    /// Hand the job to the sandbox for good (wire `keep`), recording `num`, `kind` and `seen`.
+    /// Hand the job to the sandbox for good (wire `keep`), recording `num`, `kind` and `seen`. A job started with
+    /// [`StartJob::hold`](crate::StartJob::hold) lives until this returns: it then outlives this handle's
+    /// connection, which is released.
     pub async fn keep(&self, num: Option<u64>, kind: &str, seen: u64) -> std::io::Result<()> {
-        self.jobs.keep(&self.scope, &self.id, num, kind, seen).await
+        self.jobs
+            .keep(&self.scope, &self.id, num, kind, seen)
+            .await?;
+        self.release();
+        Ok(())
+    }
+
+    /// [`Self::keep`] carrying `notify`: where the sandbox reports the job's state changes. A `notify` that fails the
+    /// sandbox's grammar refuses the whole `keep` ([`std::io::ErrorKind::InvalidInput`], the rule named and never the
+    /// token) and a held job stays held. A later [`Self::keep`] without it removes the notify.
+    pub async fn keep_notify(
+        &self,
+        num: u64,
+        kind: &str,
+        seen: u64,
+        notify: &JobNotify,
+    ) -> std::io::Result<()> {
+        self.jobs
+            .keep_notify(&self.scope, &self.id, num, kind, seen, notify)
+            .await?;
+        self.release();
+        Ok(())
+    }
+
+    /// Let go of the held start's connection, after the sandbox has recorded the keep: a stream closed first would
+    /// kill the job.
+    fn release(&self) {
+        let held = self.hold.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(held);
     }
 
     /// Record the offset of the output a person has been shown (wire `seen`).

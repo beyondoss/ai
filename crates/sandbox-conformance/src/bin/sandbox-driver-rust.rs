@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 /// What a scenario's `requires.features` may name (sdk/conformance/DRIVER.md): this client reads the
 /// raw stream, so it has all of them.
-const FEATURES: [&str; 16] = [
+const FEATURES: [&str; 19] = [
     "frames",
     "unbounded_stream",
     "exit_signal",
@@ -31,6 +31,9 @@ const FEATURES: [&str; 16] = [
     "job_handle_keep",
     "job_handle_remove_on_exit",
     "job_handle_gap",
+    "job_handle_hold",
+    "job_handle_notify",
+    "job_handle_times",
 ];
 
 fn config() -> Config {

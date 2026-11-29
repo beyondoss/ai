@@ -102,6 +102,9 @@ pub struct Started {
     pub lease: Option<Lease>,
     /// What a `host` step may do to this backend's machine; `None` when the harness cannot.
     pub host: Option<std::sync::Arc<dyn crate::run::Host>>,
+    /// Starts a throwaway sandbox of this backend for one scenario to destroy (`connect.sandbox: "own"`); `None`
+    /// when the backend cannot make one.
+    pub own: Option<crate::run::OwnSandbox>,
     pub(crate) _guard: Box<dyn Any + Send + Sync>,
 }
 
@@ -385,6 +388,7 @@ async fn local(
         vars: BTreeMap::new(),
         lease: None,
         host: Some(host.clone()),
+        own: None,
         _guard: Box::new(Local {
             _host: host,
             _dirs: (dir, jobs_dir, state_dir),
@@ -430,6 +434,7 @@ async fn embedded(name: &str) -> Result<Started, String> {
         vars: BTreeMap::new(),
         lease: None,
         host: None,
+        own: None,
         _guard: Box::new((mock, dir)),
     })
 }
@@ -602,6 +607,7 @@ async fn docker(name: &str, bins: &Binaries, image: &str, c: Container) -> Resul
         vars: c.vars,
         lease: None,
         host: None,
+        own: None,
         _guard: Box::new(guard),
     })
 }

@@ -8,7 +8,7 @@
 
 use job_client::step::{
     Action, Authority, Class, Event, Flow, Frame, Mark, Mode, Op, Phase, State,
-    classify as k_classify, silence_ms, step as k_step,
+    authority as k_authority, classify as k_classify, silence_ms, step as k_step,
 };
 use job_client::write::{WAction, WEvent, WPhase, WState, body_of, wstep as k_wstep};
 
@@ -53,6 +53,13 @@ impl Rd<'_> {
     }
     fn rest(&mut self) -> &[u8] {
         std::mem::take(&mut self.0)
+    }
+    /// A field: its length (u16), then its bytes.
+    fn field(&mut self) -> R<Vec<u8>> {
+        let n = self.u16()?;
+        let (head, tail) = self.0.split_at_checked(usize::from(n)).ok_or(BAD_INPUT)?;
+        self.0 = tail;
+        Ok(head.to_vec())
     }
     fn mark(&mut self) -> R<Mark> {
         let len = self.u8()?;
@@ -159,7 +166,7 @@ impl Rd<'_> {
             1 => Ok(WEvent::Answered {
                 status: self.u16()?,
                 retry_after_s: self.u32()?,
-                authority: authority(self.u8()?)?,
+                authority: authority_byte(self.u8()?)?,
                 closed: self.flag()?,
                 written: match self.u8()? {
                     0 => None,
@@ -187,7 +194,7 @@ impl Rd<'_> {
             8 => Ok(Event::Answered {
                 status: self.u16()?,
                 retry_after_s: self.u32()?,
-                authority: authority(self.u8()?)?,
+                authority: authority_byte(self.u8()?)?,
             }),
             2 => Ok(Event::Frame(self.frame()?)),
             3 => Ok(Event::Broke),
@@ -459,13 +466,32 @@ pub fn write_step(input: &[u8], out: &mut [u8]) -> R<usize> {
 }
 
 /// An answer's authority: `0` not the backend's own, `1` the sandbox is gone, `2` the session has ended.
-fn authority(b: u8) -> R<Authority> {
+fn authority_byte(b: u8) -> R<Authority> {
     match b {
         0 => Ok(Authority::NotAuthoritative),
         1 => Ok(Authority::SandboxGone),
         2 => Ok(Authority::SessionEnded),
         _ => Err(BAD_INPUT),
     }
+}
+
+/// `authority`: `[status u16, code flag u8 (then code u64 when 1), message, code_text, sandbox_id, ours]` (each of the
+/// four a u16 length and its bytes) -> `[authority u8]`: the kernel's one reading of a refusal's JSON fields, so no
+/// host decides whether an answer says the sandbox is gone or the session has ended.
+pub fn authority(input: &[u8], out: &mut [u8]) -> R<usize> {
+    let mut r = Rd(input);
+    let status = r.u16()?;
+    let code_num = match r.u8()? {
+        0 => None,
+        1 => Some(r.u64()?),
+        _ => return Err(BAD_INPUT),
+    };
+    let message = r.field()?;
+    let code_text = r.field()?;
+    let sandbox_id = r.field()?;
+    let ours = r.field()?;
+    let a = k_authority(status, &message, code_num, &code_text, &sandbox_id, &ours);
+    finish(out, &[a as u8])
 }
 
 /// `classify`: `[op, status u16, authority u8 (optional)]` -> `[class]` (0 go on, 1 retry, 2 + fault: terminal).
@@ -482,7 +508,7 @@ pub fn classify(input: &[u8], out: &mut [u8]) -> R<usize> {
     // The authority is an optional trailing byte: without it the answer is not the backend's own.
     let auth = match r.rest() {
         [] => Authority::NotAuthoritative,
-        [b] => authority(*b)?,
+        [b] => authority_byte(*b)?,
         _ => return Err(BAD_INPUT),
     };
     let v = match k_classify(op, status, auth) {

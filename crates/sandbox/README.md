@@ -63,19 +63,19 @@ async fn demo(sb: &Sandbox) -> std::io::Result<()> {
 }
 ```
 
-| call                                                                                                             | what it does                                                                                                                                   |
-| ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `jobs.start(&scope, program, args)` `.id() .cwd() .label() .env() .stdin() .pty(size) .idempotency_key() .run()` | start; a start carries an idempotency key, one per `run` unless you pass one                                                                   |
-| `job.output(from, &on_chunk)`                                                                                    | the output from `from` (default: the handle's position) to the end; each `Chunk` is `{ stream, data, offset, end, dropped }`                   |
-| `job.collect(from, remove)`                                                                                      | `output` to the end, collected: `Collected { end, output, stdout, stderr, dropped }`                                                           |
-| `job.wait(remove)`                                                                                               | the end (`JobEnd::Exit(code)` or `Signal(n)`); memoized; never consumes output. Wrap in `tokio::time::timeout`: dropping detaches, never kills |
-| `job.info()`, `job.read(offset, max)`                                                                            | the job as `list` reports it; the wire's `read`                                                                                                |
-| `job.kill(remove)`, `job.signal("SIGINT")`                                                                       | TERM, grace, KILL over the group, and what survived; one signal, no grace                                                                      |
-| `job.remove()`                                                                                                   | this incarnation, ended only: `JobError::Running` for a running job, `JobError::Gone` once it is gone or the id was reused                     |
-| `job.stdin_write(..)`, `stdin_end()`, `stdin_position()`, `stdin_write_at(at, ..)`                               | positional stdin                                                                                                                               |
-| `job.keep(num, kind, seen)`, `job.mark_seen(offset)`                                                             | hand the job to the sandbox; record what a person was shown                                                                                    |
-| `PtyJob::resize(cols, rows)`                                                                                     | set a terminal's size; the handle keeps it and sends it again after every reattach (see Terminals)                                             |
-| `job.cursor()`, `jobs.resume(&cursor)`, `jobs.get(&scope, &id)`, `jobs.remove_ended(&scope)`                     | where the handle is, as a string to keep; continue exactly there; the current incarnation of an id                                             |
+| call                                                                                                                     | what it does                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `jobs.start(&scope, program, args)` `.id() .cwd() .label() .env() .stdin() .pty(size) .hold() .idempotency_key() .run()` | start; a start carries an idempotency key, one per `run` unless you pass one; `.hold()` ties the job to this handle until `keep` (see Held jobs) |
+| `job.output(from, &on_chunk)`                                                                                            | the output from `from` (default: the handle's position) to the end; each `Chunk` is `{ stream, data, offset, end, dropped }`                     |
+| `job.collect(from, remove)`                                                                                              | `output` to the end, collected: `Collected { end, output, stdout, stderr, dropped }`                                                             |
+| `job.wait(remove)`                                                                                                       | the end (`JobEnd::Exit(code)` or `Signal(n)`); memoized; never consumes output. Wrap in `tokio::time::timeout`: dropping detaches, never kills   |
+| `job.info()`, `job.read(offset, max)`                                                                                    | the job as `list` reports it (`started`, `ended`: epoch seconds, `ended` 0 while it runs); the wire's `read`                                     |
+| `job.kill(remove)`, `job.signal("SIGINT")`                                                                               | TERM, grace, KILL over the group, and what survived; one signal, no grace                                                                        |
+| `job.remove()`                                                                                                           | this incarnation, ended only: `JobError::Running` for a running job, `JobError::Gone` once it is gone or the id was reused                       |
+| `job.stdin_write(..)`, `stdin_end()`, `stdin_position()`, `stdin_write_at(at, ..)`                                       | positional stdin                                                                                                                                 |
+| `job.keep(num, kind, seen)`, `job.keep_notify(num, kind, seen, &notify)`, `job.mark_seen(offset)`                        | hand the job to the sandbox, and say where it reports its state changes; record what a person was shown                                          |
+| `PtyJob::resize(cols, rows)`                                                                                             | set a terminal's size; the handle keeps it and sends it again after every reattach (see Terminals)                                               |
+| `job.cursor()`, `jobs.resume(&cursor)`, `jobs.get(&scope, &id)`, `jobs.remove_ended(&scope)`                             | where the handle is, as a string to keep; continue exactly there; the current incarnation of an id                                               |
 
 A cursor (`j1.scope.id.mark.offset.check`) names one incarnation at one offset, so `resume` never re-reads or skips a byte and
 never reads a later job that reused the id (`JobError::Gone`); a cursor that was cut or changed is
@@ -83,6 +83,44 @@ never reads a later job that reused the id (`JobError::Gone`); a cursor that was
 of `kill` is the wire's default of 300 ms; `NativeJobs::kill_grace` takes one. The client kernel
 (`crates/job-client`, proven in Verus) decides every reconnect, so a `JobEvent::At` tells the handle where the next byte
 is; the Rust surface keeps the wire's `SandboxJobs` below `Job` (`run_held`, `follow`, ...), which the agent uses.
+
+### Held jobs
+
+A job is the sandbox's from the start. `.hold()` makes it yours until you say otherwise: the sandbox kills the job's group if the
+connection that started it drops (the process ends, the network is cut, the handle is dropped) before `keep`. That is the tool for a
+command that must not outlive its caller. The handle owns the connection, held open by a background task, so `output`, `wait` and
+the cursor work as for any job. `keep` and `keep_notify` hand the job over for good and release it; `keep_notify` also says where the
+sandbox reports the job's state changes (a [`JobNotify`](exec_endpoint::jobs::JobNotify): the sandbox checks it and refuses the whole
+keep as `ErrorKind::InvalidInput`, naming the rule and never the token, and the `Debug` of a notify never shows it).
+
+```rust,no_run
+use beyond_sandbox::Sandbox;
+use beyond_sandbox::exec_endpoint::jobs::{JobNotify, JobScope};
+
+async fn demo(sb: &Sandbox) -> std::io::Result<()> {
+    let jobs = sb.jobs()?;
+    let scope = JobScope::named("demo").map_err(std::io::Error::from)?;
+    let job = jobs
+        .start(&scope, "sh", ["-c", "echo up; sleep 600"])
+        .hold()
+        .run()
+        .await?;
+    // ... the job dies with this handle, unless:
+    let notify = JobNotify {
+        url: "https://hooks.example.test/jobs".into(),
+        token: std::env::var("HOOK_TOKEN").unwrap_or_default(),
+    };
+    job.keep_notify(3, "dev", 0, &notify).await?;
+    let info = job.info().await?; // info.started; info.ended is 0 while it runs
+    println!("{}", info.started);
+    Ok(())
+}
+```
+
+A handle that ends because the sandbox is gone does so only on the backend's own word: `JobError::SandboxGone` (the backend says the
+sandbox no longer exists) or `JobError::SessionEnded` (the front says the session has ended). An unreachable or refusing endpoint never
+ends a handle. Times are the sandbox's records: `JobInfo` has `started` and `ended`; a `JobEnd` has no end time, because the wire's final
+frame carries none.
 
 ### Terminals
 

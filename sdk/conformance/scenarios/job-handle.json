@@ -1607,6 +1607,336 @@
           }
         }
       ]
+    },
+    {
+      "id": "job-handle.hold-keeps-nothing-until-keep",
+      "description": "A job started with `hold` is the connection's until `keep`: the sandbox does not list it as kept while the handle's connection holds it, and `keep` hands it over with its number and kind. (A job started without `hold` is kept from the start.) What the connection's loss does to a held job is the wire's, proven against the endpoint itself; here the handle must really have asked for the hold, and `keep` must release it.",
+      "requires": {
+        "features": [
+          "job_handle_hold"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start-held",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "hh01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo up; sleep 600"
+          ],
+          "hold": true,
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "held-is-not-kept",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "state": "running",
+              "kept": false,
+              "num": null
+            }
+          }
+        },
+        {
+          "id": "output-works-while-held",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "stop_after_bytes": 3,
+          "expect": {
+            "ok": {
+              "output_utf8": {
+                "$contains": "up"
+              }
+            }
+          }
+        },
+        {
+          "id": "keep",
+          "op": "handle_keep",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "num": 5,
+          "kind": "dev",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "kept",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "state": "running",
+              "kept": true,
+              "num": 5,
+              "kind": "dev"
+            }
+          }
+        },
+        {
+          "id": "start-plain",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "job": "hh02",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 600"
+          ],
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "plain-is-kept-from-the-start",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "kept": true
+            }
+          }
+        },
+        {
+          "id": "kill-held",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        },
+        {
+          "id": "kill-plain",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "b",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.keep-takes-a-notify-the-sandbox-checks",
+      "description": "`keep` takes a `notify` (where the sandbox reports the job's state changes). The sandbox checks its grammar: one that fails refuses the whole keep and records nothing; a well-formed one is recorded; a later keep without it replaces it.",
+      "requires": {
+        "features": [
+          "job_handle_notify"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "hn01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 600"
+          ],
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "refused",
+          "op": "handle_keep",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "num": 1,
+          "kind": "dev",
+          "notify": {
+            "url": "ftp://example.test/x",
+            "token": "abc123"
+          },
+          "expect": {
+            "error": {
+              "kind": "invalid_request"
+            }
+          }
+        },
+        {
+          "id": "nothing-recorded",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "num": null
+            }
+          }
+        },
+        {
+          "id": "recorded",
+          "op": "handle_keep",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "num": 1,
+          "kind": "dev",
+          "notify": {
+            "url": "http://127.0.0.1:9/hook",
+            "token": "abc123"
+          },
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "kept",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "kept": true,
+              "num": 1,
+              "kind": "dev"
+            }
+          }
+        },
+        {
+          "id": "replaced",
+          "op": "handle_keep",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "num": 2,
+          "kind": "dev",
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "replaced-info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "num": 2
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "job-handle.info-says-when-it-started-and-ended",
+      "description": "`info` carries the time the job started and, once it ended, the time it ended: epoch seconds the sandbox recorded. A running job has no end time.",
+      "requires": {
+        "features": [
+          "job_handle_times"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "ht01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "sleep 600"
+          ],
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "running",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "state": "running",
+              "started_at": {
+                "$gt": 1000000000
+              },
+              "ended_at": null
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        },
+        {
+          "id": "ended",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          },
+          "expect": {
+            "ok": {
+              "started_at": {
+                "$gt": 1000000000
+              },
+              "ended_at": {
+                "$gt": 1000000000
+              }
+            }
+          }
+        }
+      ]
     }
   ]
 }

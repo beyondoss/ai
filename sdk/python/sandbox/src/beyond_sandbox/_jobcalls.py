@@ -25,6 +25,7 @@ from .models import (
     JobRemoved,
     JobShellExit,
     JobStart,
+    Notify,
     Pty,
     Reconnecting,
     StdinWritten,
@@ -146,10 +147,11 @@ class JobCalls:
         num: int | None = None,
         kind: str | None = None,
         seen: int | None = None,
+        notify: Notify | None = None,
     ) -> None:
         """Hand a job to the sandbox for good (wire ``keep``): a closed :meth:`start_held` stream then
-        kills nothing. Records ``num``, ``kind`` and ``seen`` for :meth:`list`."""
-        drive(_jobs.keep(scope, job, num, kind, seen), self._t)
+        kills nothing. Records ``num``, ``kind`` and ``seen`` for :meth:`list`, and ``notify``."""
+        drive(_jobs.keep(scope, job, num, kind, seen, notify), self._t)
 
     def seen(self, scope: str, job: str, offset: int) -> None:
         """Record the offset of the output a person has been shown (wire ``seen``)."""
@@ -355,8 +357,9 @@ class AsyncJobCalls:
         num: int | None = None,
         kind: str | None = None,
         seen: int | None = None,
+        notify: Notify | None = None,
     ) -> None:
-        await adrive(_jobs.keep(scope, job, num, kind, seen), self._t)
+        await adrive(_jobs.keep(scope, job, num, kind, seen, notify), self._t)
 
     async def seen(self, scope: str, job: str, offset: int) -> None:
         await adrive(_jobs.seen(scope, job, offset), self._t)

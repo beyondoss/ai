@@ -1,0 +1,209 @@
+//! The rest of the public job handle against the reference endpoint: `hold` (a job that dies with its holder until
+//! `keep`), `keep_notify`, and when a job started and ended. The decisions about reaching a job are the client
+//! kernel's and are tested with it; these drive the shell around it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use beyond_sandbox::exec::CommandRunner;
+use beyond_sandbox::exec_endpoint::HttpExecRunner;
+use beyond_sandbox::exec_endpoint::jobs::{JobId, JobNotify, JobScope, JobStatus};
+use beyond_sandbox::{Job, Jobs};
+use beyond_test_support::exec_mock::{ExecMock, MockOptions};
+
+struct Rig {
+    jobs: Jobs,
+    _mock: ExecMock,
+    _dir: tempfile::TempDir,
+}
+
+async fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = ExecMock::start_with(dir.path(), MockOptions::default()).await;
+    let runner: Arc<dyn CommandRunner> = Arc::new(HttpExecRunner::new(&mock.url).unwrap());
+    Rig {
+        jobs: Jobs::over(runner).unwrap(),
+        _mock: mock,
+        _dir: dir,
+    }
+}
+
+fn scope() -> JobScope {
+    JobScope::under("/unused", "rest")
+}
+
+async fn read_all(job: &Job) -> String {
+    let text = std::sync::Mutex::new(String::new());
+    job.output(None, &|c| {
+        text.lock()
+            .unwrap()
+            .push_str(&String::from_utf8_lossy(c.data));
+    })
+    .await
+    .unwrap();
+    text.into_inner().unwrap()
+}
+
+/// Poll `f` until it gives a value, up to 15 s: wait for the thing, never race it.
+async fn until<T, F: AsyncFn() -> Option<T>>(f: F) -> T {
+    let stop = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(Instant::now() < stop, "timed out waiting");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_held_job_dies_with_its_handle_until_keep_and_keep_releases_it() {
+    let r = rig().await;
+    let sc = scope();
+    let lost_id = JobId::parse("lost").unwrap();
+    let kept_id = JobId::parse("kept").unwrap();
+
+    // Not kept: dropping the handle drops the connection, and the sandbox kills the group.
+    let lost = r
+        .jobs
+        .start(&sc, "sh", ["-c", "echo up; sleep 60"])
+        .id(lost_id.clone())
+        .hold()
+        .run()
+        .await
+        .unwrap();
+    assert!(matches!(
+        lost.info().await.unwrap().status,
+        JobStatus::Running
+    ));
+    drop(lost);
+    let ended = until(|| async {
+        let j = r.jobs.get(&sc, &lost_id).await.ok()?;
+        match j.info().await.ok()?.status {
+            s @ JobStatus::Ended(_) => Some(s),
+            _ => None,
+        }
+    })
+    .await;
+    assert!(matches!(ended, JobStatus::Ended(_)));
+
+    // Kept: dropping the handle kills nothing, and keep released the held connection.
+    let kept = r
+        .jobs
+        .start(&sc, "sh", ["-c", "echo up; sleep 60"])
+        .id(kept_id.clone())
+        .hold()
+        .run()
+        .await
+        .unwrap();
+    kept.keep(Some(3), "dev", 0).await.unwrap();
+    let info = kept.info().await.unwrap();
+    assert_eq!((info.kept, info.num), (true, Some(3)));
+    drop(kept);
+    // The close is processed by the sandbox in well under this; the job must still be there.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let again = r.jobs.get(&sc, &kept_id).await.unwrap();
+    assert!(matches!(
+        again.info().await.unwrap().status,
+        JobStatus::Running
+    ));
+    again.kill(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_held_job_is_an_ordinary_handle_while_held() {
+    let r = rig().await;
+    let job = r
+        .jobs
+        .start(&scope(), "sh", ["-c", "echo held; exit 4"])
+        .hold()
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(read_all(&job).await, "held\n");
+    assert_eq!(job.wait(false).await.unwrap().code(), 4);
+    job.keep(None, "", 0).await.unwrap(); // after the end: still fine
+}
+
+#[tokio::test]
+async fn a_start_that_fails_with_hold_leaves_nothing_held() {
+    let r = rig().await;
+    let id = JobId::parse("twice").unwrap();
+    r.jobs
+        .start(&scope(), "true", Vec::<String>::new())
+        .id(id.clone())
+        .run()
+        .await
+        .unwrap();
+    let e = r
+        .jobs
+        .start(&scope(), "true", Vec::<String>::new())
+        .id(id)
+        .hold()
+        .run()
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+}
+
+#[tokio::test]
+async fn keep_notify_records_it_and_a_refused_notify_never_says_the_token() {
+    let r = rig().await;
+    let job = r
+        .jobs
+        .start(&scope(), "sh", ["-c", "sleep 30"])
+        .run()
+        .await
+        .unwrap();
+    let token = "s3cr3t-token-value";
+    let refused = job
+        .keep_notify(
+            1,
+            "dev",
+            0,
+            &JobNotify {
+                url: "ftp://example.test/x".into(),
+                token: token.into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!refused.to_string().contains(token), "{refused}");
+    assert_eq!(job.info().await.unwrap().num, None); // the refused keep recorded nothing
+    let notify = JobNotify {
+        url: "http://127.0.0.1:9/hook".into(),
+        token: token.into(),
+    };
+    assert!(!format!("{notify:?}").contains(token));
+    job.keep_notify(1, "dev", 0, &notify).await.unwrap();
+    assert_eq!(job.info().await.unwrap().num, Some(1));
+    job.kill(false).await.unwrap();
+}
+
+#[tokio::test]
+async fn info_carries_when_the_job_started_and_ended() {
+    let r = rig().await;
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let job = r
+        .jobs
+        .start(&scope(), "sh", ["-c", "sleep 30"])
+        .run()
+        .await
+        .unwrap();
+    let running = job.info().await.unwrap();
+    assert_eq!(running.ended, 0);
+    assert!(running.started.abs_diff(before) < 5);
+    job.kill(false).await.unwrap();
+    job.wait(false).await.unwrap();
+    let ended = until(|| async {
+        let i = job.info().await.ok()?;
+        (i.ended > 0).then_some(i)
+    })
+    .await;
+    assert!(ended.ended >= ended.started);
+}

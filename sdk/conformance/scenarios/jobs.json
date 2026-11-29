@@ -6951,6 +6951,89 @@
           }
         }
       ]
+    },
+    {
+      "id": "jobs.sandbox-gone-ends-the-handle",
+      "description": "The sandbox is deleted under a held handle: the handle ends with the client kernel's SandboxGone, the one answer that ends a handle for a sandbox that cannot be reached (the backend's own word that it no longer exists). The scenario starts a sandbox of its own and deletes it with the backend's own delete, so no other scenario loses its sandbox. Repeated, the handle ends the same way.",
+      "requires": {
+        "features": [
+          "job_handle_hold",
+          "job_errors"
+        ]
+      },
+      "connect": {
+        "sandbox": "own"
+      },
+      "steps": [
+        {
+          "id": "start-held",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "sg01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "echo up; sleep 600"
+          ],
+          "hold": true,
+          "expect": {
+            "ok": {
+              "pid": {
+                "$gt": 0
+              }
+            }
+          }
+        },
+        {
+          "id": "up",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "stop_after_bytes": 3,
+          "expect": {
+            "ok": {
+              "output_utf8": {
+                "$contains": "up"
+              }
+            }
+          }
+        },
+        {
+          "id": "delete",
+          "host": "delete_sandbox"
+        },
+        {
+          "id": "ends-with-sandbox-gone",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "timeout_ms": 30000,
+          "poll": {
+            "timeout_ms": 180000,
+            "interval_ms": 500
+          },
+          "expect": {
+            "error": {
+              "kind": "not_found",
+              "code": "sandbox_gone"
+            }
+          }
+        },
+        {
+          "id": "and-again",
+          "op": "handle_wait",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "timeout_ms": 30000,
+          "expect": {
+            "error": {
+              "kind": "not_found",
+              "code": "sandbox_gone"
+            }
+          }
+        }
+      ]
     }
   ]
 }

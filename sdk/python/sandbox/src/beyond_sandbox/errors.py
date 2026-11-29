@@ -102,6 +102,17 @@ class JobGoneError(NotFoundError):
         self.id = id
 
 
+class SandboxGoneError(NotFoundError):
+    """The sandbox no longer exists, and the backend itself said so (the client kernel's ``SandboxGone``): a job
+    handle ends with this and with nothing less. An unreachable or refusing endpoint never ends a handle; only that
+    answer does."""
+
+
+class SessionEndedError(NotFoundError):
+    """The session has ended, and the front said so (the client kernel's ``SessionEnded``): the job's sandbox went
+    with it."""
+
+
 class JobExistsError(ConflictError):
     """``start`` of an id that already exists in the scope (409). The first job is left alone."""
 

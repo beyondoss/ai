@@ -1,11 +1,12 @@
-import { InvalidRequestError, JobGoneError } from "./errors.js";
+import { InvalidRequestError, JobGoneError, ProtocolError } from "./errors.js";
 import { JobCalls } from "./job-calls.js";
 import { infoOf, Job, PtyJob } from "./job.js";
-import type { JobInfo } from "./job.js";
+import type { Hold, JobInfo } from "./job.js";
 import { Kernel } from "./kernel/kernel.js";
 import type {
   HeldOptions,
   JobSpec,
+  JobStarted,
   PtySize,
   Survivor,
   Transport,
@@ -26,6 +27,13 @@ export interface JobStartOptions {
   label?: string;
   /** Keep stdin open for `job.stdin`. Default false: EOF at once. Implied by `pty`. */
   stdin?: boolean;
+  /**
+   * Tie the job to this handle's connection until {@link Job.keep}: if the connection drops first (the process ends,
+   * the network is cut), the sandbox kills the job's group (wire `hold: true`). Default false: the sandbox keeps it
+   * from the start. The connection is held open in the background until `keep()` or the job's end, so a script that
+   * never keeps a held job does not exit before it ends; `signal` aborts only the start, never a job that began.
+   */
+  hold?: boolean;
   /** Heartbeat of the start's stream, whole seconds 1 to 240. */
   heartbeatSeconds?: number;
   /** Aborts the start request. A job that already started is not killed: a retry with the same key returns it. */
@@ -104,8 +112,14 @@ export class Jobs {
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     };
     const k = await Kernel.load();
-    const s = await this.#calls.start(this.name, id, spec, req);
+    const { s, hold } = options.hold === true
+      ? await this.#startHeld(id, spec, req)
+      : {
+        s: await this.#calls.start(this.name, id, spec, req),
+        hold: undefined,
+      };
     const at = {
+      ...(hold === undefined ? {} : { hold }),
       scope: this.name,
       id,
       mark: s.mark,
@@ -119,6 +133,54 @@ export class Jobs {
     return options.pty === undefined
       ? new Job(this.#calls, k, at)
       : new PtyJob(this.#calls, k, at);
+  }
+
+  /**
+   * A held start: the stream's first frame names the job, and the stream then stays open, drained in the
+   * background, until it is released (`keep`) or the job ends. A stream the sandbox cut ends the drain; the job
+   * died with it and the handle's next call says so.
+   */
+  async #startHeld(
+    id: string,
+    spec: JobSpec,
+    req: HeldOptions,
+  ): Promise<{ s: JobStarted; hold: Hold }> {
+    // Aborts the held stream. The caller's `signal` reaches it only until the job has started.
+    const stop = new AbortController();
+    const forward = (): void => stop.abort(req.signal?.reason);
+    if (req.signal?.aborted) forward();
+    else req.signal?.addEventListener("abort", forward, { once: true });
+    const frames = this.#calls.startHeld(this.name, id, spec, {
+      ...req,
+      signal: stop.signal,
+    });
+    try {
+      for (;;) {
+        const n = await frames.next();
+        if (n.done) {
+          throw new ProtocolError(
+            "the endpoint did not report the job's start",
+          );
+        }
+        if (n.value.type !== "started") continue;
+        req.signal?.removeEventListener("abort", forward);
+        void (async () => {
+          try {
+            for (;;) if ((await frames.next()).done) return;
+          } catch {
+            // The stream ended or broke: the sandbox decides what became of the job, and the handle reports it.
+          }
+        })();
+        return {
+          s: { pgid: n.value.pgid, mark: n.value.mark },
+          hold: { release: () => stop.abort() },
+        };
+      }
+    } catch (e) {
+      req.signal?.removeEventListener("abort", forward);
+      stop.abort();
+      throw e;
+    }
   }
 
   /** The current incarnation of `id`, from offset 0. {@link JobGoneError} when there is none. */

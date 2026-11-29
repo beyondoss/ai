@@ -118,19 +118,50 @@ detaches and never kills (a job belongs to the sandbox; `sb.stream` is the one t
 stay byte offsets), `dropped` is how many bytes were lost just before it (`gaps: "error"` throws `OutputLostError`
 instead), and `stream` is `"pty"` for a terminal.
 
-| call                                                                                                          | what it does                                                                                                    |
-| ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, stdin, pty, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals)       |
-| `job.output({ from, encoding, gaps, signal })`                                                                | the output from `from` (default: the handle's position, or `"seen"`)                                            |
-| `job.collect({ from, remove })`                                                                               | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                  |
-| `job.wait({ timeoutMs, remove, signal })`                                                                     | the end `{ exitCode, signal, status }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills |
-| `job.info()`                                                                                                  | `JobInfo` (state, command, args, label, end, offsets, kept, seen); `JobGoneError` once removed or reused        |
-| `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                      | TERM, grace, KILL over the group, and what survived / one signal, no grace                                      |
-| `job.remove()`                                                                                                | this incarnation, ended only; `JobRunningError` for a running job                                               |
-| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                     | positional stdin; a handle from `get` asks the sandbox where it is first                                        |
-| `job.keep({ num, kind, seen })` / `job.markSeen(offset)`                                                      | hand the job to the sandbox for good / record what a person was shown                                           |
-| `job.cursor` / `sb.jobs.resume(cursor)`                                                                       | where this handle is, as a string to keep; resume exactly there after your own restart                          |
-| `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                              | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                   |
+| call                                                                                                                | what it does                                                                                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
+| `job.output({ from, encoding, gaps, signal })`                                                                      | the output from `from` (default: the handle's position, or `"seen"`)                                                                                                                   |
+| `job.collect({ from, remove })`                                                                                     | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                                                                                         |
+| `job.wait({ timeoutMs, remove, signal })`                                                                           | the end `{ exitCode, signal, status }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                                        |
+| `job.info()`                                                                                                        | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
+| `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                            | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
+| `job.remove()`                                                                                                      | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
+| `job.stdin.write(data)` / `.end()` / `.position()` / `.writeAt(at, data)`                                           | positional stdin; a handle from `get` asks the sandbox where it is first                                                                                                               |
+| `job.keep({ num, kind, seen, notify })` / `job.markSeen(offset)`                                                    | hand the job to the sandbox for good, and say where it reports its state changes / record what a person was shown                                                                      |
+| `job.cursor` / `sb.jobs.resume(cursor)`                                                                             | where this handle is, as a string to keep; resume exactly there after your own restart                                                                                                 |
+| `sb.jobs.get(id)`, `list()`, `removeEnded()`, `wipe({ graceMs })`, `scope(name)`                                    | the current incarnation of an id; the scope's jobs; `scope` is a view (`sb.jobs.scope("ci")`)                                                                                          |
+
+#### Held jobs
+
+A job is the sandbox's from the start. `hold: true` makes it yours until you say otherwise: the sandbox kills the job's
+group if the connection that started it drops (the process ends, the network is cut) before `keep()`. That is the tool for
+a command that must not outlive its caller. The handle keeps the connection open in the background, so a script that never
+keeps a held job does not exit before the job ends; `output()`, `wait()` and the cursor work as for any job. `keep()`
+hands the job over for good and releases the connection, and takes the agent's fields: `num` (its number in a listing),
+`kind`, `seen` (what a person was shown) and `notify`, where the sandbox reports the job's state changes.
+
+```ts
+const job = await sb.jobs.start("sh", ["-c", "echo up; sleep 600"], {
+  hold: true,
+});
+// ... the job dies with this process, unless:
+await job.keep({
+  num: 3,
+  kind: "dev",
+  notify: {
+    url: "https://hooks.example.test/jobs",
+    token: process.env.HOOK_TOKEN!,
+  },
+});
+const { startedAt, endedAt } = await job.info(); // endedAt: null while it runs
+```
+
+`notify` is `{ url, token }`: the sandbox checks it (`https`, or `http` to loopback only; no userinfo; a `token68` bearer
+of at most 512 bytes) and refuses the whole `keep` with an `InvalidRequestError` that names the rule and never the token. A
+later `keep()` without `notify` removes it. A callback is a hint: a receiver learns what happened the way a reattach does,
+with `list`. The token is sent once and is held by no handle. Times come from the sandbox's records: `info()` has
+`startedAt` and `endedAt`, and a `JobEnd` has no `endedAt`, because the wire's final frame carries none.
 
 #### Terminals
 
@@ -186,13 +217,12 @@ endpoint that does not name the job's mark (it predates marks) is `NotOfferedErr
 Job failures are typed, each a subclass of the kind it was before (`catch (e) { if (e instanceof NotFoundError) ... }` keeps
 working): `JobGoneError` (a `NotFoundError`), `JobExistsError` and `KeyConflictError` (`ConflictError`s: `start` of an id that
 exists, or a key used for another command), `JobRunningError` (a `ConflictError`), `DiskFullError` (an `IoError`: 507),
-`OutputLostError` (kind `output_lost`), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
+`OutputLostError` (kind `output_lost`), `SandboxGoneError` and `SessionEndedError` (`NotFoundError`s: the one answer that ends a handle for a sandbox it cannot reach, the backend's own word that the sandbox no longer exists or that the front's session has ended; a busy front, a refused connection or a 502 that is not that answer never ends a handle), and for stdin `StdinClosedError` (`reason: "never_opened" | "closed" | "hung_up"`),
 and `StdinGapError`. A busy endpoint (429, 502 to 504), a cut and a short write are not errors: the client kernel (`write.rs`) waits and sends the same position again, from the first byte the endpoint does not hold, until the write lands.
 
 Every wire op is one level down, under the wire's names, with nothing hidden: `sb.transport.jobs` (`open`, `list`, `read`,
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
-`read` keeps the wire's `state: "gone"`. `hold` (a job tied to the stream that started it until `keep`) and `keep`'s `notify`
-(it carries a bearer token this client does not hold) are used through that level or the Rust client, which the agent uses.
+`read` keeps the wire's `state: "gone"`.
 
 ### Errors
 

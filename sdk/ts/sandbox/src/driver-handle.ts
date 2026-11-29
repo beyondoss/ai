@@ -20,6 +20,7 @@ import { InvalidRequestError } from "./errors.js";
 import type { Job, JobEnd, JobInfo, SignalName } from "./job.js";
 import { PtyJob } from "./job.js";
 import type { Sandbox } from "./sandbox.js";
+import type { Notify } from "./transport.js";
 
 export const HANDLE_OPS = [
   "handle_start",
@@ -64,12 +65,28 @@ const infoJson = (j: JobInfo): Json => ({
   seen: j.seen,
   output_start: j.outputStart,
   output_end: j.outputEnd,
+  started_at: j.startedAt.getTime() / 1000,
+  ended_at: j.endedAt === null ? null : j.endedAt.getTime() / 1000,
 });
 
 const optInt = (req: Json, key: string): number | undefined => {
   const v = req[key];
   return v === undefined || v === null ? undefined : wireInt(req, key);
 };
+
+/** `notify: {url, token}` of a `handle_keep`. */
+function optNotify(req: Json): Notify | undefined {
+  const v = req.notify;
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "object" || Array.isArray(v)) {
+    throw invalid("`notify` must be an object");
+  }
+  const { url, token } = v as Json;
+  if (typeof url !== "string" || typeof token !== "string") {
+    throw invalid("`notify` needs a string `url` and `token`");
+  }
+  return { url, token };
+}
 
 export class Handles {
   readonly #open = new Map<string, Job>();
@@ -102,6 +119,7 @@ export class Handles {
           ...(label !== undefined ? { label } : {}),
           ...(env !== undefined ? { env } : {}),
           ...(flag(req, "stdin") ? { stdin: true } : {}),
+          ...(flag(req, "hold") ? { hold: true } : {}),
           ...(key !== undefined ? { idempotencyKey: key } : {}),
         };
         const args = Array.isArray(req.args) ? (req.args as string[]) : [];
@@ -233,10 +251,12 @@ export class Handles {
         const num = optInt(req, "num");
         const kind = optStr(req, "kind");
         const seen = optInt(req, "seen");
+        const notify = optNotify(req);
         await this.#job(req).keep({
           ...(num !== undefined ? { num } : {}),
           ...(kind !== undefined ? { kind } : {}),
           ...(seen !== undefined ? { seen } : {}),
+          ...(notify !== undefined ? { notify } : {}),
         });
         return {};
       }

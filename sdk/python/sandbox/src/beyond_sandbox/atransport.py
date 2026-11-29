@@ -63,6 +63,7 @@ class AsyncJobOpened:
     detail: str = ""
     lines: AsyncIterable[bytes] = field(default_factory=lambda: _no_lines())
     close: Callable[[], Awaitable[None]] = lambda: _nothing()
+    refusal: _wire.Refusal | None = None
 
 
 class AsyncTransport(Protocol):
@@ -473,7 +474,11 @@ class AsyncHttpTransport:
         got = await self._open_raw(body, ms, heartbeat_seconds=heartbeat_seconds)
         if isinstance(got, _Refusal):
             return AsyncJobOpened(
-                got.status, got.retry_after_s, _wire.excerpt(got.body), _no_lines()
+                got.status,
+                got.retry_after_s,
+                _wire.excerpt(got.body),
+                _no_lines(),
+                refusal=_wire.refusal_of(got.status, got.body, self.url),
             )
         if kept_start:
             # A kept job's start is one JSON answer, the same record a held start's first frame is.

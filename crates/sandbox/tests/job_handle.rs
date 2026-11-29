@@ -196,6 +196,12 @@ async fn an_answer_that_the_sandbox_is_gone_ends_the_handle_at_once() {
     let e = r.unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     assert!(e.to_string().contains("sandbox no longer exists"), "{e}");
+    // A typed condition, as the other SDKs' `SandboxGoneError`: not a job that is gone.
+    assert!(
+        matches!(JobError::of(&e), Some(JobError::SandboxGone { .. })),
+        "{e}"
+    );
+    assert_eq!(JobError::of(&e).unwrap().code(), "sandbox_gone");
     assert_eq!(lines, ["started", "out:hello"]);
     assert_eq!(front.seen.lock().unwrap().len(), 2, "never asked again");
 }
@@ -249,6 +255,10 @@ async fn a_session_that_has_ended_ends_the_handle_as_gone() {
     let e = r.unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
     assert!(e.to_string().contains("session has ended"), "{e}");
+    assert!(
+        matches!(JobError::of(&e), Some(JobError::SessionEnded { .. })),
+        "{e}"
+    );
 }
 
 /// A stdin write against the scripted endpoint: the job ops the shell sent, in order, with each write's

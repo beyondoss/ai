@@ -1,5 +1,6 @@
 import { fromBase64 } from "../bytes.js";
 import { InvalidRequestError, ProtocolError } from "../errors.js";
+import type { Refusal } from "../transport.js";
 import { KERNEL_WASM_BASE64 } from "./wasm.js";
 
 /**
@@ -18,7 +19,9 @@ export type Fault =
   | "not_offered"
   | "protocol"
   | "auth"
-  | "transport";
+  | "transport"
+  | "sandbox_gone"
+  | "session_ended";
 const FAULTS: readonly Fault[] = [
   "job_gone",
   "job_exists",
@@ -29,6 +32,16 @@ const FAULTS: readonly Fault[] = [
   "protocol",
   "auth",
   "transport",
+  "sandbox_gone",
+  "session_ended",
+];
+
+/** Whose word an answer is, as the kernel reads it (`job_client::step::Authority`). */
+export type Authority = "none" | "sandbox_gone" | "session_ended";
+const AUTHORITIES: readonly Authority[] = [
+  "none",
+  "sandbox_gone",
+  "session_ended",
 ];
 
 /** What the stream's frames said; the payload bytes stay in the shell. `mark` is hex, "" for none. */
@@ -45,7 +58,13 @@ export type KFrame =
 /** What the shell observed. */
 export type KEvent =
   | { t: "go" }
-  | { t: "answered"; status: number; retryAfterS: number }
+  | {
+    t: "answered";
+    status: number;
+    retryAfterS: number;
+    /** Whose word the answer is (`Kernel.authority`); absent: nobody's. */
+    authority?: Authority;
+  }
   | { t: "frame"; frame: KFrame }
   | { t: "broke" }
   | { t: "tick" }
@@ -176,6 +195,7 @@ interface Exports {
   jc_write_state: Call;
   jc_write_step: Call;
   jc_classify: Call;
+  jc_authority: Call;
   jc_silence_ms: Call;
   jc_cursor_of: Call;
   jc_decode_cursor: Call;
@@ -183,11 +203,13 @@ interface Exports {
 type Call = (inp: number, n: number, out: number, cap: number) => number;
 
 /** The ABI `codec.rs` lays out. A change to a layout there bumps `ABI_VERSION`, and this must follow. */
-const ABI_VERSION = 8;
+const ABI_VERSION = 9;
 /** Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor. */
 const BUF = 1024;
 const STATE = 96;
 const WSTATE = 29;
+/** The longest one field of `authority`'s input: four of them and the status fit one call's buffer. */
+const MAX_FIELD = 240;
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -319,7 +341,9 @@ function eventBytes(w: Wr, e: KEvent): void {
       w.u8(0);
       return;
     case "answered":
-      w.u8(1).u16(e.status).u32(e.retryAfterS);
+      w.u8(8).u16(e.status).u32(e.retryAfterS).u8(
+        AUTHORITIES.indexOf(e.authority ?? "none"),
+      );
       return;
     case "frame":
       w.u8(2);
@@ -625,6 +649,28 @@ export class Kernel {
         return { t: "terminal", fault };
       }
     }
+  }
+
+  /**
+   * Whose word a refusal is: the backend's own answer that the sandbox is gone, Beyond's front saying the session has
+   * ended, or neither (the kernel's `authority`, proven; this only encodes the parsed fields). A field longer than
+   * the call's buffer can hold is not any of the answers the kernel recognises, so it is left out and the answer is
+   * not authoritative: it fails closed.
+   */
+  authority(r: Refusal): Authority {
+    const enc = new TextEncoder();
+    const fields = [r.message, r.codeText, r.sandboxId, r.ours].map((f) =>
+      enc.encode(f)
+    );
+    const w = new Wr().u16(r.status);
+    if (r.code === undefined) w.u8(0);
+    else w.u8(1).u64(r.code);
+    for (const f of fields) {
+      if (f.length > MAX_FIELD) return "none";
+      w.u16(f.length).bytes(f);
+    }
+    const a = new Rd(this.call(this.x.jc_authority, Uint8Array.from(w.b))).u8();
+    return AUTHORITIES[a] ?? "none";
   }
 
   /** The dead-stream limit for a request that chose heartbeat `beatS`. */
