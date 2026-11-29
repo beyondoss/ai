@@ -707,40 +707,84 @@ async fn a_stuck_output_write_does_not_stall_an_unrelated_caller() {
     wipe(&e).await;
 }
 
-/// A job with a reader waiting runs its first small batch on the runtime (`execd_jobs::tail::tail_inline`),
-/// so a write that then takes long (held at the gate for 100 ms, then let go) marks the job slow
-/// (`tail_slow`) and every later batch of that job goes off the runtime: with the disk stuck again, an
-/// unrelated caller is still served. Red under `mut_tail_slow_never`, where the job stays inline and the
-/// second stuck write leaves `/livez` unanswered.
+/// A job with a reader attached drains on a hot lane (a thread of its own, holding a disk-writer permit).
+/// With the disk stuck again, the lane is what is stuck: an unrelated caller, and a command, are served
+/// (the same isolation as the pool's). Red under `mut_tail_write_inline`'s path only for the unwatched
+/// job; here the proof is that the runtime answers while a lane's write is held.
 #[tokio::test]
-async fn a_slow_inline_write_moves_the_tail_off_the_runtime_for_good() {
-    let gate = Gate::closed();
+async fn a_stuck_hot_lane_does_not_stall_an_unrelated_caller() {
+    let gate = Gate::answering();
     let e = Execd::start(&[("EXECD_LOG", "debug")], &[gate.env()]);
+    let a = addr(&e);
     let mut r = sh(CHATTER);
     r["job"] =
         json!({ "op": "start", "scope": SCOPE, "id": "watched", "hold": true, "label": "f" });
-    // The held start's stream is the reader the job's tail waits for.
-    let a = addr(&e);
     let reader = tokio::spawn(async move { post(a, &[], &r).await });
-    until("a first batch stuck on the disk", || async {
-        gate.held() == 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    gate.open();
-    until("the slow batch is noticed", || async {
-        e.log().contains("an inline tail batch took")
+    until("a hot lane", || async {
+        e.log().contains("hot lane taken")
     })
     .await;
     gate.close();
-    until("a batch stuck on the disk again", || async {
+    until("the lane's write stuck on the disk", || async {
         gate.held() == 1
     })
     .await;
     assert_eq!(livez_within(&e, Duration::from_secs(5)).await, Some(200));
+    let a = call(&e, sh("printf ok")).await;
+    assert_eq!((a.status, a.json()["exit_code"].as_i64()), (200, Some(0)));
+    assert_eq!(
+        gate.held(),
+        1,
+        "the lane is still stuck while the caller was served"
+    );
     gate.open();
     wipe(&e).await;
     let _ = reader.await;
+}
+
+/// Lanes are bounded (`HOT_LANES`, four) and a job over the bound keeps the pool path and its output; a lane
+/// ends, and returns its permit, when its last reader leaves.
+#[tokio::test]
+async fn hot_lanes_are_bounded_and_end_with_their_last_reader() {
+    let e = Execd::start(&[("EXECD_LOG", "debug")], &[]);
+    let mut readers = Vec::new();
+    for i in 0..6 {
+        let a = addr(&e);
+        let mut r = sh(CHATTER);
+        r["job"] = json!({ "op": "start", "scope": SCOPE, "id": format!("w{i}"), "hold": true, "label": "f" });
+        readers.push(tokio::spawn(async move { post(a, &[], &r).await }));
+    }
+    let lanes = || {
+        e.log()
+            .lines()
+            .filter(|l| l.contains("hot lane taken"))
+            .count()
+    };
+    until("four lanes", || async {
+        lanes() == execd::job_kernel::tail::HOT_LANES
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        lanes(),
+        execd::job_kernel::tail::HOT_LANES,
+        "a lane past the bound"
+    );
+    for i in 0..6 {
+        until("every job's output", || async {
+            read(&e, &format!("w{i}"), 0).await.end >= 8
+        })
+        .await;
+    }
+    for r in &readers {
+        r.abort();
+    }
+    until("every lane released", || async {
+        // Every lane taken is released (a job over the bound may take a lane another one freed).
+        e.log().matches("hot lane released").count() == lanes()
+    })
+    .await;
+    wipe(&e).await;
 }
 
 /// Ten jobs write through the eight-writer pool with the disk stuck: eight batches reach the disk
@@ -1123,37 +1167,25 @@ async fn a_job_whose_leftover_closed_its_pipes_still_ends() {
     assert_no_panic(&e);
 }
 
-/// A batch runs on the runtime only where the kernel's `tail_inline` says so, and its duration goes to
-/// `tail_slow`: a source-text check (the shell is the tail's task, with no other seam). The one inline
-/// `drain_batch` sits behind the decision, reads `INLINE_BYTES`, and nothing else in production reads a
-/// tail on the runtime but the retired path kept for its red run.
+/// A job's tail goes to a hot lane only where the kernel says so, and keeps it as the kernel says: a
+/// source-text check (the shell is the tail's task and a thread, with no other seam). Nothing in production
+/// drains a tail on the runtime but the retired path kept for its red run.
 #[test]
-fn production_runs_a_batch_inline_only_where_the_kernel_says() {
+fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
     let src = include_str!("../src/jobs.rs");
     let prod = &src[..src.find("#[cfg(test)]").expect("test module")];
-    let call = "kernel::tail::tail_inline(attached, slow, inline_done)";
+    for needle in [
+        "kernel::tail::lane_take(attached, lanes, permit.is_some())",
+        "kernel::tail::lane_keep(attached)",
+    ] {
+        assert_eq!(
+            prod.matches(needle).count(),
+            1,
+            "{needle} is not the one decision"
+        );
+    }
     assert_eq!(
-        prod.matches(call).count(),
-        1,
-        "the route is not the kernel's"
-    );
-    let inline = "self.drain_batch(1, kernel::tail::INLINE_BYTES)";
-    assert_eq!(
-        prod.matches(inline).count(),
-        1,
-        "an inline batch is not bounded"
-    );
-    let (c, i) = (prod.find(call).unwrap(), prod.find(inline).unwrap());
-    assert!(
-        i > c && i - c < 300,
-        "the inline batch is not behind the decision"
-    );
-    assert!(
-        prod.contains("kernel::tail::tail_slow(slow, us)"),
-        "a slow inline batch no longer reaches the kernel"
-    );
-    assert_eq!(
-        prod.matches("self.drain_batch(1, tail::STEP)").count(),
+        prod.matches("self.drain_batch(1)").count(),
         1,
         "another batch runs on the runtime"
     );
