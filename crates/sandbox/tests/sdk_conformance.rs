@@ -11,6 +11,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -207,82 +208,101 @@ impl Host for MockHost {
     }
 }
 
+/// One profile, over its own endpoint, work directory and state: nothing is shared with another
+/// profile, so they run side by side. Returns its tally and its failures.
+async fn run_profile(profile: Profile, files: Arc<Vec<(String, Value)>>) -> (Tally, Vec<String>) {
+    let mut failures: Vec<String> = Vec::new();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    let mut options = profile.options.clone();
+    if profile.bearer {
+        options.require_bearer = Some(BEARER.to_string());
+    }
+    let mock = if profile.local {
+        None
+    } else {
+        Some(ExecMock::start_with(&work, options).await)
+    };
+    let cfg = Config {
+        url: mock.as_ref().map(|m| m.url.clone()).unwrap_or_default(),
+        bearer: profile.bearer.then(|| BEARER.to_string()),
+        token_cmd: None,
+        caps: profile.caps,
+        jobs_root: Some(work.join(".jobs")),
+    };
+    let mut be = Backend::open(
+        profile.name,
+        Box::new(Reconnect(cfg, profile.local)),
+        profile.bearer,
+        &work.to_string_lossy(),
+    )
+    .await;
+    be.work = work.to_string_lossy().into_owned();
+    // The in-process endpoint is execd itself: the harness restarts it and kills its keepers.
+    if let Some(m) = &mock {
+        be.host = Some(std::sync::Arc::new(MockHost(m.clone())));
+    }
+    let mut tally = Tally::default();
+    for (_, file) in files.iter() {
+        let suite = file["suite"].as_str().unwrap();
+        if !profile.suites.is_empty() && !profile.suites.contains(&suite) {
+            continue;
+        }
+        if profile.without.contains(&suite) {
+            continue;
+        }
+        for sc in file["scenarios"].as_array().unwrap() {
+            let checks = run_scenario(sc, &be).await;
+            for c in &checks {
+                match c.status {
+                    Status::Fail => {
+                        failures.push(format!("[{}] {}: {}", profile.name, c.id, c.detail))
+                    }
+                    Status::KnownDefect => {
+                        println!("[{}] known defect: {}: {}", profile.name, c.id, c.detail)
+                    }
+                    Status::Skipped | Status::Unsupported if !c.detail.is_empty() => {
+                        println!("[{}] {:?}: {}: {}", profile.name, c.status, c.detail, c.id)
+                    }
+                    _ => {}
+                }
+            }
+            tally.add(&checks);
+        }
+    }
+    println!(
+        "== {}: {} checks passed, {} failed, {} known defects, {} unsupported, {} skipped",
+        profile.name,
+        tally.passed,
+        tally.failed,
+        tally.known_defect,
+        tally.unsupported,
+        tally.skipped,
+    );
+    (tally, failures)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reference_agent_passes_every_scenario() {
-    let files = load();
+    let files = Arc::new(load());
     let mut grand = Tally::default();
     let mut grand_failures: Vec<String> = Vec::new();
-    for profile in profiles() {
-        let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().canonicalize().unwrap();
-        let mut options = profile.options.clone();
-        if profile.bearer {
-            options.require_bearer = Some(BEARER.to_string());
-        }
-        let mock = if profile.local {
-            None
-        } else {
-            Some(ExecMock::start_with(&work, options).await)
-        };
-        let cfg = Config {
-            url: mock.as_ref().map(|m| m.url.clone()).unwrap_or_default(),
-            bearer: profile.bearer.then(|| BEARER.to_string()),
-            token_cmd: None,
-            caps: profile.caps,
-            jobs_root: Some(work.join(".jobs")),
-        };
-        let mut be = Backend::open(
-            profile.name,
-            Box::new(Reconnect(cfg, profile.local)),
-            profile.bearer,
-            &work.to_string_lossy(),
-        )
-        .await;
-        be.work = work.to_string_lossy().into_owned();
-        // The in-process endpoint is execd itself: the harness restarts it and kills its keepers.
-        if let Some(m) = &mock {
-            be.host = Some(std::sync::Arc::new(MockHost(m.clone())));
-        }
-        let mut tally = Tally::default();
-        for (_, file) in &files {
-            let suite = file["suite"].as_str().unwrap();
-            if !profile.suites.is_empty() && !profile.suites.contains(&suite) {
-                continue;
-            }
-            if profile.without.contains(&suite) {
-                continue;
-            }
-            for sc in file["scenarios"].as_array().unwrap() {
-                let checks = run_scenario(sc, &be).await;
-                for c in &checks {
-                    match c.status {
-                        Status::Fail => grand_failures
-                            .push(format!("[{}] {}: {}", profile.name, c.id, c.detail)),
-                        Status::KnownDefect => {
-                            println!("[{}] known defect: {}: {}", profile.name, c.id, c.detail)
-                        }
-                        Status::Skipped | Status::Unsupported if !c.detail.is_empty() => {
-                            println!("[{}] {:?}: {}: {}", profile.name, c.status, c.detail, c.id)
-                        }
-                        _ => {}
-                    }
-                }
-                tally.add(&checks);
-            }
-        }
-        println!(
-            "== {}: {} checks passed, {} failed, {} known defects, {} unsupported, {} skipped",
-            profile.name,
-            tally.passed,
-            tally.failed,
-            tally.known_defect,
-            tally.unsupported,
-            tally.skipped,
-        );
+    // The profiles are independent, so the wall time is the slowest one, not their sum.
+    let runs: Vec<_> = profiles()
+        .into_iter()
+        .map(|profile| {
+            let local = profile.local;
+            let files = files.clone();
+            (local, tokio::spawn(run_profile(profile, files)))
+        })
+        .collect();
+    for (local, run) in runs {
+        let (tally, failures) = run.await.unwrap();
+        grand_failures.extend(failures);
         grand.known_defect += tally.known_defect;
         // A transport that owns no jobs does not offer the job ops: the scenarios that use them are
         // unsupported for it, and for no other profile.
-        if !profile.local {
+        if !local {
             grand.unsupported += tally.unsupported;
         }
         grand.passed += tally.passed;
