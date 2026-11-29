@@ -22,8 +22,8 @@
 use std::sync::Mutex;
 
 use crate::exec_endpoint::jobs::{
-    EventSink, JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobNotify, JobScope,
-    PtySize, ReadChunk, Removal, StdinWritten, Stream, TermSize,
+    JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobNotify, JobScope, PtySize,
+    ReadChunk, Removal, StdinWritten, Stream, TermSize,
 };
 use crate::sandbox::Jobs;
 
@@ -88,6 +88,9 @@ pub struct Chunk<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Collected {
     pub end: JobEnd,
+    /// When it ended: epoch seconds, as the sandbox's final frame says it (the time `info` reports);
+    /// `None` from an endpoint whose final frame carries none.
+    pub ended_at: Option<u64>,
     /// Both streams, in order.
     pub output: Vec<u8>,
     pub stdout: Vec<u8>,
@@ -101,6 +104,7 @@ pub struct Collected {
 struct Pos {
     position: u64,
     end: Option<JobEnd>,
+    ended_at: Option<u64>,
     written: Option<u64>,
 }
 
@@ -172,6 +176,7 @@ impl Job {
             state: Mutex::new(Pos {
                 position: at.position,
                 end: None,
+                ended_at: None,
                 written: at.stdin.then_some(0),
             }),
             hold: Mutex::new(at.hold),
@@ -228,6 +233,12 @@ impl Job {
         c.map(|c| job_client::encode(&c)).unwrap_or_default()
     }
 
+    /// When the job ended, as the end this handle saw said it: epoch seconds, the `ended` of [`Self::info`].
+    /// `None` until this handle has seen the end, and from an endpoint whose final frame carries no time.
+    pub fn ended_at(&self) -> Option<u64> {
+        self.pos().ended_at
+    }
+
     /// The furthest offset this handle delivered.
     pub fn position(&self) -> u64 {
         self.pos().position
@@ -253,6 +264,7 @@ impl Job {
         let start = from.unwrap_or_else(|| self.position());
         // The kernel's count of where the next output starts, and the loss waiting for the next chunk.
         let at = Mutex::new((start, 0u64));
+        let ended = Mutex::new(None);
         let sink = |e: JobEvent<'_>| match e {
             JobEvent::At(a) => at.lock().unwrap_or_else(|p| p.into_inner()).0 = a,
             JobEvent::Gap(n) => at.lock().unwrap_or_else(|p| p.into_inner()).1 = n,
@@ -276,6 +288,7 @@ impl Job {
                     dropped,
                 });
             }
+            JobEvent::Ended(t) => *ended.lock().unwrap_or_else(|p| p.into_inner()) = Some(t),
             JobEvent::Started(..) | JobEvent::Attached { .. } | JobEvent::ShellExit(_) => {}
         };
         let end = self
@@ -291,7 +304,11 @@ impl Job {
                 &sink,
             )
             .await?;
-        self.pos().end = Some(end);
+        {
+            let mut p = self.pos();
+            p.end = Some(end);
+            p.ended_at = ended.into_inner().unwrap_or_else(|p| p.into_inner());
+        }
         // A loss no byte followed.
         let (offset, dropped) = *at.lock().unwrap_or_else(|p| p.into_inner());
         if dropped > 0 {
@@ -330,6 +347,7 @@ impl Job {
         let a = acc.into_inner().unwrap_or_else(|p| p.into_inner());
         Ok(Collected {
             end,
+            ended_at: self.ended_at(),
             output: a.output,
             stdout: a.stdout,
             stderr: a.stderr,
@@ -344,7 +362,12 @@ impl Job {
         if !remove && let Some(end) = self.pos().end {
             return Ok(end);
         }
-        let none: EventSink<'_> = &|_| {};
+        let ended = Mutex::new(None);
+        let sink = |e: JobEvent<'_>| {
+            if let JobEvent::Ended(t) = e {
+                *ended.lock().unwrap_or_else(|p| p.into_inner()) = Some(t);
+            }
+        };
         let end = self
             .jobs
             .follow_marked(
@@ -355,10 +378,14 @@ impl Job {
                 false,
                 remove,
                 self.term.as_ref(),
-                none,
+                &sink,
             )
             .await?;
-        self.pos().end = Some(end);
+        {
+            let mut p = self.pos();
+            p.end = Some(end);
+            p.ended_at = ended.into_inner().unwrap_or_else(|p| p.into_inner());
+        }
         Ok(end)
     }
 

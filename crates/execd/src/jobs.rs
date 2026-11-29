@@ -3231,7 +3231,7 @@ async fn follow(
         changed.mark_unchanged();
         enum Next {
             Frame(Bytes),
-            End(i32, Option<i32>),
+            End(i32, Option<i32>, u64),
             Wait,
             Missing,
         }
@@ -3276,19 +3276,24 @@ async fn follow(
                         shell_told = true;
                         Next::Frame(frame::json(&json!({ "shell_exit": c })))
                     }
-                    Follow::End(c, signal) => Next::End(c, signal),
+                    // The end time is the one `info` and `list` report: one read of the kernel's phase.
+                    Follow::End(c, signal) => Next::End(c, signal, j.k.ended_at()),
                     Follow::Wait => Next::Wait,
                 }
             }
         };
         match next {
             Next::Frame(f) => sink.put(f).await?,
-            Next::End(c, signal) => {
-                // As a stream reports it: `signal` in place of `exit_code` for a death by signal.
-                let last = match signal {
+            Next::End(c, signal, ended) => {
+                // As a stream reports it: `signal` in place of `exit_code` for a death by signal, and
+                // `ended`, the epoch second `info` and `list` give, once the job has one.
+                let mut last = match signal {
                     Some(s) => json!({ "signal": s }),
                     None => json!({ "exit_code": c }),
                 };
+                if ended > 0 {
+                    last["ended"] = json!(ended);
+                }
                 sink.put_final(frame::json(&last)).await?;
                 return Ok(StreamEnd::Finished);
             }

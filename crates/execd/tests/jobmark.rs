@@ -218,3 +218,25 @@ async fn an_id_is_one_to_sixty_four_of_lowercase_digits_dash_and_underscore() {
         assert_eq!(s, 400, "{bad:?} accepted");
     }
 }
+
+/// The final frame of a job stream carries `ended`, the epoch second `list` reports: one time, one source,
+/// for an exit and for a death by signal. Red on a binary whose final frame carries no time.
+#[tokio::test]
+async fn the_final_frame_carries_the_time_list_reports() {
+    let execd = Execd::start(&[], &[]);
+    let addr = SocketAddr::V4(execd.addr);
+    for (id, cmd, key) in [
+        ("e1", &["sh", "-c", "printf hi"][..], "exit_code"),
+        ("e2", &["sh", "-c", "kill -9 $$"][..], "signal"),
+    ] {
+        start(addr, id, cmd).await;
+        wait_ended(addr, id).await;
+        let listed = listed(addr, id).await.unwrap();
+        let ended = listed["ended"].as_u64().unwrap();
+        assert!(ended > 1_000_000_000, "{listed}");
+        let f = attach(addr, id, json!({})).await.frames();
+        let last = f.last().unwrap();
+        assert!(last[key].is_i64(), "{last}");
+        assert_eq!(last["ended"].as_u64(), Some(ended), "{last}");
+    }
+}

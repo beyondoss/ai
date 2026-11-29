@@ -105,7 +105,7 @@ pub(crate) fn on_event(shared: &JobShared, link: &SandboxLink, event: JobEvent<'
     match event {
         // Started means the output is live from here: what `bash`'s idle window measures.
         JobEvent::Started(..) => shared.track(kill_hook(link)),
-        JobEvent::Attached { .. } | JobEvent::At(_) => {}
+        JobEvent::Attached { .. } | JobEvent::At(_) | JobEvent::Ended(_) => {}
         JobEvent::Output(bytes, _) => shared.append(bytes),
         JobEvent::Gap(n) => shared.append_gap(n),
         JobEvent::ShellExit(code) => shared.orphaned(
@@ -206,7 +206,6 @@ async fn keep_foreground(shared: &JobShared, link: &SandboxLink) {
     {
         Ok(()) => link.kept.store(true, Ordering::Relaxed),
         Err(e) => {
-            eprintln!("KEEPFAIL {e}");
             tracing::warn!(
                 job = %link.id, error = %e,
                 "could not keep a long foreground command; it stays held by its stream"

@@ -920,6 +920,15 @@ impl World {
                     }
                 }
                 let code = if job.kind == Kind::Gate { 5 } else { 7 };
+                // The final frame also says when the job ended: the time, then the status alone.
+                let last = last.map(|mut f| {
+                    let ended = f.as_object_mut().and_then(|o| o.remove("ended"));
+                    assert!(
+                        ended.is_some_and(|t| t.as_u64().is_some_and(|t| t > 0)),
+                        "{f}"
+                    );
+                    f
+                });
                 ensure!(
                     last == Some(json!({ "exit_code": code })),
                     "a held job's final frame: {last:?}"

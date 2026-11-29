@@ -39,6 +39,16 @@ const SHARP: [(&str, &str); 4] = [
     ("EXECD_JOBS_ENDED_MAX", "1"),
 ];
 
+/// A final frame without its `ended` (the epoch second `list` reports), which it must carry.
+fn without_ended(mut f: Value) -> Value {
+    let ended = f.as_object_mut().and_then(|o| o.remove("ended"));
+    assert!(
+        ended.is_some_and(|t| t.as_u64().is_some_and(|t| t > 0)),
+        "no end time in {f}"
+    );
+    f
+}
+
 fn addr(e: &Execd) -> SocketAddr {
     SocketAddr::V4(e.addr)
 }
@@ -295,7 +305,7 @@ async fn an_attached_stream_holds_its_job_past_every_deadline() {
     assert!(gaps.is_empty(), "the held stream got a gap: {gaps:?}");
     assert_eq!(out.len(), N, "the held stream lost output");
     assert!(out.iter().all(|&b| b == b'x'));
-    assert_eq!(last, json!({ "exit_code": 0 }));
+    assert_eq!(without_ended(last), json!({ "exit_code": 0 }));
     drop(st);
     // The stream is gone, so is the veto: the job is reaped (entry deadline 1 ms).
     until_state(a, "h", "gone").await;
@@ -345,7 +355,7 @@ async fn an_attach_mid_decision_is_never_reaped() {
     let (status, (out, gaps, last)) = attach.await.unwrap();
     assert_eq!(status, 200);
     assert_eq!(
-        last,
+        without_ended(last.clone()),
         json!({ "exit_code": 0 }),
         "the parked attach ended with {last} (sweep said: {line})"
     );
@@ -686,7 +696,7 @@ async fn a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart() {
     assert_eq!(frames.len(), 3, "{frames:?}");
     assert_eq!(frames[0]["attached"]["from"], 0);
     assert_eq!(frames[1], json!({ "gap": N }));
-    assert_eq!(frames[2], json!({ "exit_code": 3 }));
+    assert_eq!(without_ended(frames[2].clone()), json!({ "exit_code": 3 }));
     let row = list(a).await.into_iter().find(|j| j["id"] == "t").unwrap();
     assert_eq!(
         (row["outputStart"].clone(), row["outputEnd"].clone()),

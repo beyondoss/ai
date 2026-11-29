@@ -123,7 +123,7 @@ instead), and `stream` is `"pty"` for a terminal.
 | `sb.jobs.start(command, args, { id, idempotencyKey, cwd, env, label, stdin, pty, hold, heartbeatSeconds, signal })` | start; `pty: { cols, rows }` returns a `PtyJob`, the one handle with `resize(cols, rows)` (see Terminals); `hold: true` ties the job to this connection until `keep()` (see Held jobs) |
 | `job.output({ from, encoding, gaps, signal })`                                                                      | the output from `from` (default: the handle's position, or `"seen"`)                                                                                                                   |
 | `job.collect({ from, remove })`                                                                                     | `output()` to the end plus the end: `{ end, output, stdout, stderr, dropped }`                                                                                                         |
-| `job.wait({ timeoutMs, remove, signal })`                                                                           | the end `{ exitCode, signal, status }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                                        |
+| `job.wait({ timeoutMs, remove, signal })`                                                                           | the end `{ exitCode, signal, status, endedAt }`; memoized; never consumes output; a timeout (`TimeoutError`) never kills                                                               |
 | `job.info()`                                                                                                        | `JobInfo` (state, command, args, label, end, `startedAt`, `endedAt`, offsets, kept, seen); `JobGoneError` once removed or reused                                                       |
 | `job.kill({ graceMs, remove })` / `job.signal("SIGINT")`                                                            | TERM, grace, KILL over the group, and what survived / one signal, no grace                                                                                                             |
 | `job.remove()`                                                                                                      | this incarnation, ended only; `JobRunningError` for a running job                                                                                                                      |
@@ -161,7 +161,7 @@ const { startedAt, endedAt } = await job.info(); // endedAt: null while it runs
 of at most 512 bytes) and refuses the whole `keep` with an `InvalidRequestError` that names the rule and never the token. A
 later `keep()` without `notify` removes it. A callback is a hint: a receiver learns what happened the way a reattach does,
 with `list`. The token is sent once and is held by no handle. Times come from the sandbox's records: `info()` has
-`startedAt` and `endedAt`, and a `JobEnd` has no `endedAt`, because the wire's final frame carries none.
+`startedAt` and `endedAt`, and a `JobEnd` has the same `endedAt`, read from the end's own frame (`null` from an endpoint that does not send one, never the client's clock).
 
 #### Terminals
 

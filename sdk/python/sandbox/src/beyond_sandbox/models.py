@@ -261,11 +261,13 @@ class JobEndFrame:
 
     code: int
     signal: int | None = None
+    #: When the job ended (epoch seconds), as the frame says it; None from an endpoint that does not say.
+    ended: int | None = None
 
     @classmethod
-    def of(cls, code: int, signal: int, killed: bool) -> JobEndFrame:
+    def of(cls, code: int, signal: int, killed: bool, ended: int | None = None) -> JobEndFrame:
         """The end the kernel delivered: an exit with ``code``, or (``killed``) ``signal`` killed the shell."""
-        return cls(128 + signal, signal) if killed else cls(code)
+        return cls(128 + signal, signal, ended) if killed else cls(code, None, ended)
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +318,9 @@ class JobEnd:
     exit_code: int | None
     signal: str | None
     status: int
+    #: When the job ended: the time ``info`` reports, from the end's own frame; None from an endpoint that does
+    #: not say.
+    ended_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

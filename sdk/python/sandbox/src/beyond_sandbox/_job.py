@@ -37,19 +37,24 @@ def signal_name(n: int) -> str:
     return _SIGNALS.get(n, f"SIG{n}")
 
 
+def _at(seconds: int | None) -> datetime | None:
+    return None if not seconds else datetime.fromtimestamp(seconds, tz=timezone.utc)
+
+
 def end_of(frame: JobEndFrame) -> JobEnd:
+    at = _at(frame.ended)
     if frame.signal is not None:
-        return JobEnd(None, signal_name(frame.signal), frame.code)
-    return JobEnd(frame.code, None, frame.code)
+        return JobEnd(None, signal_name(frame.signal), frame.code, at)
+    return JobEnd(frame.code, None, frame.code, at)
 
 
 def info_of(w: JobInfoWire) -> JobInfo:
     end: JobEnd | None = None
     if w.code is not None:
         end = (
-            JobEnd(None, signal_name(w.signal), w.code)
+            JobEnd(None, signal_name(w.signal), w.code, _at(w.ended))
             if w.signal is not None
-            else JobEnd(w.code, None, w.code)
+            else JobEnd(w.code, None, w.code, _at(w.ended))
         )
     return JobInfo(
         id=w.id,

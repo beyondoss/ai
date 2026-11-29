@@ -67,7 +67,12 @@ def _b64(b: bytes) -> str:
 
 
 def _end(e: JobEnd) -> Result:
-    return {"exit_code": e.exit_code, "signal": e.signal, "status": e.status}
+    return {
+        "exit_code": e.exit_code,
+        "signal": e.signal,
+        "status": e.status,
+        "ended_at": None if e.ended_at is None else e.ended_at.timestamp(),
+    }
 
 
 def _info(j: JobInfo) -> Result:

@@ -114,6 +114,10 @@ function faultError(
 }
 
 /** Wait `ms`, or until `abort` settles. */
+/** A final frame's end time, when the endpoint said one: absent stays absent. */
+const endedOf = (l: { ended?: number } | undefined): { ended?: number } =>
+  l?.ended === undefined ? {} : { ended: l.ended };
+
 const sleep = (ms: number, abort: Promise<void>): Promise<void> =>
   Promise.race([
     new Promise<void>((resolve) => {
@@ -339,8 +343,8 @@ export async function* held(
           case "deliverExit":
             if (a.dropped > 0) yield { type: "gap", bytes: a.dropped };
             yield a.killed
-              ? { type: "signal", signal: a.signal }
-              : { type: "exit", code: a.code };
+              ? { type: "signal", signal: a.signal, ...endedOf(line) }
+              : { type: "exit", code: a.code, ...endedOf(line) };
             ev = { t: "exitTaken" };
             break;
           case "sleep":

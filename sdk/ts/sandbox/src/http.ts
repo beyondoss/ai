@@ -1322,11 +1322,21 @@ export interface JobLine {
   pgid?: number;
   /** A `started` frame's terminal size (the shell keeps it; the kernel is told only whether one was echoed). */
   pty?: PtySize;
+  /** A final frame's end time (epoch seconds), when the endpoint's frame carries one. */
+  ended?: number;
   /** Why the frame is `bad`. */
   note?: string;
 }
 
 const bad = (note: string): JobLine => ({ frame: { t: "bad" }, note });
+
+/** A final frame with its `ended` time: absent stays absent (never the client's clock), a malformed one is `bad`. */
+function withEnded(line: JobLine, v: Record<string, unknown>): JobLine {
+  if (v.ended === undefined) return line;
+  return typeof v.ended === "number" && wireCount(v.ended)
+    ? { ...line, ended: v.ended }
+    : bad("an ended that is not a count");
+}
 
 /** A non-negative integer of the wire: a byte count or an offset. */
 const wireCount = (v: unknown): v is number =>
@@ -1419,14 +1429,12 @@ export function decodeJobLine(line: Uint8Array, sentKey?: string): JobLine {
       : bad("a shell_exit that is not an integer");
   }
   if (typeof v.exit_code === "number") {
-    return int32(v.exit_code)
-      ? { frame: { t: "exit", code: v.exit_code, signal: 0 } }
-      : bad("an exit_code that is not an integer");
+    if (!int32(v.exit_code)) return bad("an exit_code that is not an integer");
+    return withEnded({ frame: { t: "exit", code: v.exit_code, signal: 0 } }, v);
   }
   if (typeof v.signal === "number") {
-    return int32(v.signal)
-      ? { frame: { t: "exit", code: 0, signal: v.signal } }
-      : bad("a signal that is not an integer");
+    if (!int32(v.signal)) return bad("a signal that is not an integer");
+    return withEnded({ frame: { t: "exit", code: 0, signal: v.signal } }, v);
   }
   if (v.timed_out === true) return bad("the endpoint timed the job out");
   return { frame: { t: "heartbeat" } };

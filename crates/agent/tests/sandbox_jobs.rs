@@ -113,7 +113,7 @@ fn recorder(heard: &Mutex<Heard>) -> impl Fn(JobEvent<'_>) + Send + Sync + '_ {
         let mut h = heard.lock().unwrap();
         match e {
             JobEvent::Started(pgid, _) => h.started = Some(pgid),
-            JobEvent::Attached { .. } | JobEvent::At(_) => {}
+            JobEvent::Attached { .. } | JobEvent::At(_) | JobEvent::Ended(_) => {}
             JobEvent::Output(b, _) => h.output.extend_from_slice(b),
             JobEvent::Gap(n) => h.gaps += n,
             JobEvent::ShellExit(c) => h.shell_exit = Some(c),

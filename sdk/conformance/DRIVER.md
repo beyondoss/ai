@@ -421,27 +421,27 @@ whose `requires.features` names a feature that the driver's `hello.features` lac
 `hello.missing`. A driver that lists no `features` lacks them all. A feature marks a
 scenario whose point is something a driver's transport cannot show, however the outcome reads:
 
-| feature                     | the scenario needs                                                                                                                       |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `frames`                    | the stream's own frames (heartbeats, splitting of output into frames), not only its final answer                                         |
-| `unbounded_stream`          | a stream longer than any retention window: output beyond 8 MiB arrives whole, with no head lost                                          |
-| `exit_signal`               | a kill by signal N told apart from an exit of 128+N (`signal` in place of `exit_code`; for jobs, `signal` beside `code`)                 |
-| `exec_env`                  | a command's own `env` on `exec` and `job_start`                                                                                          |
-| `job_streams`               | a job's stderr told from its stdout: `stderr_ranges` in `job_read`, `stderr_b64` in `job_attach`                                         |
-| `job_stdin`                 | `job_start`'s `stdin_open` and `job_write`                                                                                               |
-| `job_signal_op`             | `job_signal`                                                                                                                             |
-| `job_errors`                | `error.code`: the typed job errors above                                                                                                 |
-| `job_marks`                 | `mark` on `job_start`, `job_start_held`, `job_list` and `job_attach`; `output`, `marks`; `command`, `args`, `output_start`, `output_end` |
-| `job_options`               | `job_start_held`, `job_keep`, `job_seen`, `grace_ms` on `job_kill` and `job_wipe`, `heartbeat_seconds`                                   |
-| `job_pty`                   | `pty` on `job_start` and `job_start_held`, `job_resize`, and `pty` in `job_list` and `job_read`                                          |
-| `job_start_key`             | `idempotency_key` on `job_start` and `job_start_held`                                                                                    |
-| `job_handle_cursor`         | `handle_resume`, and `cursor` in the handle results                                                                                      |
-| `job_handle_keep`           | `handle_keep`, `handle_mark_seen`, and `from: "seen"` on `handle_output`                                                                 |
-| `job_handle_remove_on_exit` | `remove` on `handle_wait` and `handle_collect`                                                                                           |
-| `job_handle_gap`            | `gaps: "error"` on `handle_output`, and output the sandbox no longer holds                                                               |
-| `job_handle_hold`           | `hold` on `handle_start`                                                                                                                 |
-| `job_handle_notify`         | `notify` on `handle_keep`                                                                                                                |
-| `job_handle_times`          | `started_at` and `ended_at` in `handle_info`                                                                                             |
+| feature                     | the scenario needs                                                                                                                                        |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `frames`                    | the stream's own frames (heartbeats, splitting of output into frames), not only its final answer                                                          |
+| `unbounded_stream`          | a stream longer than any retention window: output beyond 8 MiB arrives whole, with no head lost                                                           |
+| `exit_signal`               | a kill by signal N told apart from an exit of 128+N (`signal` in place of `exit_code`; for jobs, `signal` beside `code`)                                  |
+| `exec_env`                  | a command's own `env` on `exec` and `job_start`                                                                                                           |
+| `job_streams`               | a job's stderr told from its stdout: `stderr_ranges` in `job_read`, `stderr_b64` in `job_attach`                                                          |
+| `job_stdin`                 | `job_start`'s `stdin_open` and `job_write`                                                                                                                |
+| `job_signal_op`             | `job_signal`                                                                                                                                              |
+| `job_errors`                | `error.code`: the typed job errors above                                                                                                                  |
+| `job_marks`                 | `mark` on `job_start`, `job_start_held`, `job_list` and `job_attach`; `output`, `marks`; `command`, `args`, `output_start`, `output_end`                  |
+| `job_options`               | `job_start_held`, `job_keep`, `job_seen`, `grace_ms` on `job_kill` and `job_wipe`, `heartbeat_seconds`                                                    |
+| `job_pty`                   | `pty` on `job_start` and `job_start_held`, `job_resize`, and `pty` in `job_list` and `job_read`                                                           |
+| `job_start_key`             | `idempotency_key` on `job_start` and `job_start_held`                                                                                                     |
+| `job_handle_cursor`         | `handle_resume`, and `cursor` in the handle results                                                                                                       |
+| `job_handle_keep`           | `handle_keep`, `handle_mark_seen`, and `from: "seen"` on `handle_output`                                                                                  |
+| `job_handle_remove_on_exit` | `remove` on `handle_wait` and `handle_collect`                                                                                                            |
+| `job_handle_gap`            | `gaps: "error"` on `handle_output`, and output the sandbox no longer holds                                                                                |
+| `job_handle_hold`           | `hold` on `handle_start`                                                                                                                                  |
+| `job_handle_notify`         | `notify` on `handle_keep`                                                                                                                                 |
+| `job_handle_times`          | `started_at` and `ended_at` in `handle_info`, and `ended_at` in the end of `handle_wait`, `handle_collect` and `handle_output` (equal to `handle_info`'s) |
 
 A scenario with `"connect": {"sandbox": "own"}` runs against a throwaway sandbox that the harness starts for it (a
 fresh driver is connected to it), so it may destroy it: the `delete_sandbox` host step is the backend's own delete of

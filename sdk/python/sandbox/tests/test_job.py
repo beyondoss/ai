@@ -164,6 +164,16 @@ def test_a_terminal_job_has_one_stream_and_resizes(execd_url: str) -> None:
     assert {c.stream for c in again.output()} == {"pty"}
 
 
+def test_the_end_says_when_the_job_ended_the_same_time_info_reports(execd_url: str) -> None:
+    sb = scoped(execd_url)
+    job = sb.jobs.start("sh", ["-c", "exit 0"])
+    end = job.wait()
+    assert end.ended_at is not None and end.ended_at.timestamp() > 1_000_000_000
+    info = job.info()
+    assert info.ended_at == end.ended_at
+    assert info.end is not None and info.end.ended_at == end.ended_at
+
+
 def test_the_readmes_xterm_style_viewer(execd_url: str) -> None:
     sb = scoped(execd_url)
     # An interactive shell on a terminal.

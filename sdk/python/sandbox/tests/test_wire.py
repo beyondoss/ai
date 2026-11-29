@@ -352,6 +352,16 @@ def test_job_frames_keep_their_stream_and_the_stdin_echo() -> None:
     assert (plain.pgid, plain.frame) == (7, K.Frame.started("ab", False))
 
 
+def test_a_final_frame_keeps_its_time_and_an_absent_one_stays_absent() -> None:
+    assert _wire.decode_job_line(b'{"exit_code":3,"ended":1700000000}').ended == 1700000000
+    assert _wire.decode_job_line(b'{"signal":9,"ended":1700000001}').ended == 1700000001
+    # Absent stays absent: never this client's clock.
+    assert _wire.decode_job_line(b'{"exit_code":3}').ended is None
+    for bad in (b"-1", b"1.5", b'"1700000000"', b"null", b"true"):
+        line = _wire.decode_job_line(b'{"exit_code":0,"ended":' + bad + b"}")
+        assert line.frame == K.Frame.BAD, bad
+
+
 def test_a_line_is_one_fact_and_a_line_it_cannot_hold_is_bad() -> None:
     f = _wire.decode_job_line
     assert f(b"").frame == K.Frame.HEARTBEAT == f(b'{"seq":1}').frame

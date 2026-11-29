@@ -512,7 +512,17 @@ async fn a_job_reports_the_signal_that_killed_it_and_not_an_exit_of_the_same_num
         let mut r = job("attach", id);
         r["stream"] = json!(true);
         let frames = post(addr, &[], &r).await.frames();
-        assert_eq!(frames.last(), Some(&last), "{id}: {frames:?}");
+        // Beside its status the final frame carries the time `list` reports as `ended`.
+        let mut got = frames.last().cloned().unwrap();
+        let ended = got.as_object_mut().unwrap().remove("ended");
+        assert_eq!(Some(&got), Some(&last), "{id}: {frames:?}");
+        let listed_ended = listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id)
+            .map(|j| j["ended"].clone());
+        assert_eq!(ended, listed_ended, "{id}: {frames:?}");
     }
     server.shutdown().await;
 }
