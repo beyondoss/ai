@@ -707,6 +707,86 @@ async fn a_stuck_output_write_does_not_stall_an_unrelated_caller() {
     wipe(&e).await;
 }
 
+/// A job with a reader attached drains on a hot lane (a thread of its own, holding a disk-writer permit).
+/// With the disk stuck again, the lane is what is stuck: an unrelated caller, and a command, are served
+/// (the same isolation as the pool's). Red under `mut_tail_write_inline`'s path only for the unwatched
+/// job; here the proof is that the runtime answers while a lane's write is held.
+#[tokio::test]
+async fn a_stuck_hot_lane_does_not_stall_an_unrelated_caller() {
+    let gate = Gate::answering();
+    let e = Execd::start(&[("EXECD_LOG", "debug")], &[gate.env()]);
+    let a = addr(&e);
+    let mut r = sh(CHATTER);
+    r["job"] =
+        json!({ "op": "start", "scope": SCOPE, "id": "watched", "hold": true, "label": "f" });
+    let reader = tokio::spawn(async move { post(a, &[], &r).await });
+    until("a hot lane", || async {
+        e.log().contains("hot lane taken")
+    })
+    .await;
+    gate.close();
+    until("the lane's write stuck on the disk", || async {
+        gate.held() == 1
+    })
+    .await;
+    assert_eq!(livez_within(&e, Duration::from_secs(5)).await, Some(200));
+    let a = call(&e, sh("printf ok")).await;
+    assert_eq!((a.status, a.json()["exit_code"].as_i64()), (200, Some(0)));
+    assert_eq!(
+        gate.held(),
+        1,
+        "the lane is still stuck while the caller was served"
+    );
+    gate.open();
+    wipe(&e).await;
+    let _ = reader.await;
+}
+
+/// Lanes are bounded (`HOT_LANES`, four) and a job over the bound keeps the pool path and its output; a lane
+/// ends, and returns its permit, when its last reader leaves.
+#[tokio::test]
+async fn hot_lanes_are_bounded_and_end_with_their_last_reader() {
+    let e = Execd::start(&[("EXECD_LOG", "debug")], &[]);
+    let mut readers = Vec::new();
+    for i in 0..6 {
+        let a = addr(&e);
+        let mut r = sh(CHATTER);
+        r["job"] = json!({ "op": "start", "scope": SCOPE, "id": format!("w{i}"), "hold": true, "label": "f" });
+        readers.push(tokio::spawn(async move { post(a, &[], &r).await }));
+    }
+    let lanes = || {
+        e.log()
+            .lines()
+            .filter(|l| l.contains("hot lane taken"))
+            .count()
+    };
+    until("four lanes", || async {
+        lanes() == execd::job_kernel::tail::HOT_LANES
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        lanes(),
+        execd::job_kernel::tail::HOT_LANES,
+        "a lane past the bound"
+    );
+    for i in 0..6 {
+        until("every job's output", || async {
+            read(&e, &format!("w{i}"), 0).await.end >= 8
+        })
+        .await;
+    }
+    for r in &readers {
+        r.abort();
+    }
+    until("every lane released", || async {
+        // Every lane taken is released (a job over the bound may take a lane another one freed).
+        e.log().matches("hot lane released").count() == lanes()
+    })
+    .await;
+    wipe(&e).await;
+}
+
 /// Ten jobs write through the eight-writer pool with the disk stuck: eight batches reach the disk
 /// and two other jobs log that they wait for a slot; opening the disk serves every one, and the most
 /// batches ever on the disk at once (counted by the seam, exactly) is eight. Red: without the
@@ -1085,4 +1165,28 @@ async fn a_job_whose_leftover_closed_its_pipes_still_ends() {
     .await;
     assert_eq!(read(&e, "left", 0).await.data, b"hi\n");
     assert_no_panic(&e);
+}
+
+/// A job's tail goes to a hot lane only where the kernel says so, and keeps it as the kernel says: a
+/// source-text check (the shell is the tail's task and a thread, with no other seam). Nothing in production
+/// drains a tail on the runtime but the retired path kept for its red run.
+#[test]
+fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
+    let src = include_str!("../src/jobs.rs");
+    let prod = &src[..src.find("#[cfg(test)]").expect("test module")];
+    for needle in [
+        "kernel::tail::lane_take(attached, lanes, permit.is_some())",
+        "kernel::tail::lane_keep(attached)",
+    ] {
+        assert_eq!(
+            prod.matches(needle).count(),
+            1,
+            "{needle} is not the one decision"
+        );
+    }
+    assert_eq!(
+        prod.matches("self.drain_batch(1)").count(),
+        1,
+        "another batch runs on the runtime"
+    );
 }

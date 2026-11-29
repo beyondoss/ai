@@ -233,13 +233,49 @@ impl Stream {
     }
 }
 
+/// What a write to a job's files wakes: the tail's task on the runtime (`notified`), or, while the job has a hot
+/// lane, the lane's thread (`park`), which sleeps on a condition variable and needs no runtime to wake. A wake
+/// that finds nothing to read is harmless, and one that arrives while the tail is busy is kept (a flag, a permit),
+/// so none is lost.
+#[derive(Default)]
+pub(crate) struct Wake {
+    notify: Notify,
+    flag: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl Wake {
+    /// A file was written.
+    pub fn signal(&self) {
+        self.notify.notify_one();
+        *locked(&self.flag) = true;
+        self.cv.notify_one();
+    }
+
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    /// Block the calling thread until the next [`Self::signal`] (one that came since the last call counts).
+    pub fn park(&self) {
+        let mut f = locked(&self.flag);
+        while !*f {
+            f = self
+                .cv
+                .wait(f)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *f = false;
+    }
+}
+
 /// The read side of a job's spool: both files, each from its own offset.
 pub(crate) struct Tail {
     streams: [Stream; 2],
     buf: Vec<u8>,
     warned: bool,
     /// Woken when a file of this job is written.
-    pub wake: Arc<Notify>,
+    pub wake: Arc<Wake>,
     hub: Arc<Hub>,
     wds: [WatchDescriptor; 2],
 }
@@ -251,7 +287,7 @@ impl Tail {
             Stream::open(&spool.access().join("out"), start, 0)?,
             Stream::open(&spool.access().join("err"), start, 1)?,
         ];
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(Wake::default());
         let wds = [
             hub.watch(&spool.access().join("out"), &wake)?,
             hub.watch(&spool.access().join("err"), &wake)?,
@@ -274,7 +310,8 @@ impl Tail {
     /// Read both files, a buffer from each in turn so neither starves the other, and hand each
     /// piece to `sink` (`stderr` for the `err` file). `sink` returns `false` to stop (the job is
     /// gone); then so does this. At most `rounds` rounds per call, so a job writing flat out gives
-    /// the caller a turn between batches. Blocking: the sink writes the ring's chunks and journal,
+    /// the caller a turn between batches.
+    /// Blocking: the sink writes the ring's chunks and journal,
     /// and this punches the files.
     pub fn drain_batch(
         &mut self,
@@ -282,24 +319,31 @@ impl Tail {
         mut sink: impl FnMut(&[u8], bool) -> bool,
     ) -> Drained {
         for _ in 0..rounds {
-            let mut any = false;
+            // A read that filled its buffer may have left bytes behind; one that did not reached the
+            // end of its file. A round with no full read has therefore read both files to their ends
+            // (a byte written after is a new event for the hub), so the batch is idle without one more
+            // round of empty reads.
+            let mut full = false;
             for (i, s) in self.streams.iter_mut().enumerate() {
                 let n = match s.file.read_at(&mut self.buf, s.off) {
                     Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        full = true;
+                        continue;
+                    }
                     Err(_) => 0,
                 };
                 if n == 0 {
                     continue;
                 }
-                any = true;
+                full |= n == self.buf.len();
                 s.off += n as u64;
                 if !sink(&self.buf[..n], i == 1) {
                     return Drained::Stopped;
                 }
                 s.punch(&mut self.warned);
             }
-            if !any {
+            if !full {
                 return Drained::Idle;
             }
         }
@@ -492,7 +536,7 @@ impl AsRawFd for Fd {
 
 struct Inner {
     fd: AsyncFd<Fd>,
-    wakes: Mutex<HashMap<WatchDescriptor, Arc<Notify>>>,
+    wakes: Mutex<HashMap<WatchDescriptor, Arc<Wake>>>,
 }
 
 impl Inner {
@@ -506,9 +550,9 @@ impl Inner {
                         if e.mask.contains(AddWatchFlags::IN_Q_OVERFLOW) {
                             // Events were lost: every tail reads to its end, which is all a wake
                             // asks of it.
-                            wakes.values().for_each(|n| n.notify_one());
+                            wakes.values().for_each(|n| n.signal());
                         } else if let Some(n) = wakes.get(&e.wd) {
-                            n.notify_one();
+                            n.signal();
                         }
                     }
                 }
@@ -557,7 +601,7 @@ impl Hub {
     }
 
     /// Wake `wake` whenever `path` is written.
-    pub(crate) fn watch(&self, path: &Path, wake: &Arc<Notify>) -> io::Result<WatchDescriptor> {
+    pub(crate) fn watch(&self, path: &Path, wake: &Arc<Wake>) -> io::Result<WatchDescriptor> {
         let wd = self
             .inner
             .fd
