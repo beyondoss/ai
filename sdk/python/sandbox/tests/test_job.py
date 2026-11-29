@@ -172,7 +172,8 @@ def test_the_readmes_xterm_style_viewer(execd_url: str) -> None:
     term.stdin.write("stty size\n")
     # The viewer shows the screen until the program has answered.
     shown = b""
-    for c in term.output():  # type: ignore[misc]
+    for c in term.output():
+        assert isinstance(c.data, bytes)
         shown += c.data
         if b"24 80" in shown:
             break
@@ -197,7 +198,8 @@ def test_the_readmes_xterm_style_viewer_async(execd_url: str) -> None:
         assert isinstance(term, AsyncPtyJob)
         await term.stdin.write("stty size\n")
         shown = b""
-        async for c in term.output():  # type: ignore[misc]
+        async for c in term.output():
+            assert isinstance(c.data, bytes)
             shown += c.data
             if b"24 80" in shown:
                 break
