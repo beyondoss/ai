@@ -148,8 +148,9 @@ task the handle owns (`Hold`); the first `started` event answers the start, and 
 `Hold` aborts the task and closes the stream, which is how a dropped handle (or `keep`, which releases it only after the sandbox has
 recorded the keep) lets go; a stream that ends or breaks after the start is the sandbox's to decide, and the handle reports it on its
 next call. `keep_notify` is the wire's `keep` with a `notify` (the sandbox checks its grammar; a refusal is `InvalidInput`, and the
-token is never in a `Debug` or an error). The job's start and end times are the wire's `started` and `ended` in `JobInfo`: the final
-frame of a stream carries no time, so a `JobEnd` has none.
+token is never in a `Debug` or an error). The job's start and end times are the wire's `started` and `ended` in `JobInfo`. The final
+frame of a stream carries the same `ended`: it reaches a sink as `JobEvent::Ended(secs)` just before the end is returned, and a
+`Job` keeps it as `ended_at()` (and `Collected::ended_at`). An endpoint that sends none reads as `None`, never as this client's clock.
 
 **A terminal (`PtyJob`).** A job started with `.pty(size)` is a `PtyJob`: a `Job` that derefs to its plain handle and is the only one with
 `resize`. Its handle holds the terminal's latest size in a `TermSize` shared with every stream it follows. The kernel (`job_client::step`,

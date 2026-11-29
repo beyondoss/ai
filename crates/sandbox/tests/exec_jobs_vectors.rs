@@ -54,7 +54,7 @@ fn job_streams_decode_as_the_vectors_say() {
                 JobFrame::Event(Event::Gap(n)) => gap += n,
                 JobFrame::Event(Event::ShellExit(c)) => shell.push(c),
                 JobFrame::Heartbeat => {}
-                JobFrame::End(e) => end = Some(e),
+                JobFrame::End(e, _) => end = Some(e),
                 JobFrame::Error(e) => error = Some(e),
             }
         }

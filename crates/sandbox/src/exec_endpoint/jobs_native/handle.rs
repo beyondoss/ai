@@ -108,6 +108,8 @@ struct Payload {
     asked_pty: bool,
     echoed_stdin: bool,
     echoed_pty: bool,
+    /// The final frame's time (epoch seconds), when it carries one.
+    ended: Option<u64>,
 }
 
 pub(super) fn draw() -> u32 {
@@ -229,6 +231,9 @@ pub(super) async fn drive_to(
                 } => {
                     if dropped > 0 {
                         events(JobEvent::Gap(dropped));
+                    }
+                    if let Some(t) = payload.ended {
+                        events(JobEvent::Ended(t));
                     }
                     end = Some(if signal != 0 {
                         JobEnd::Signal(signal)
@@ -508,8 +513,14 @@ async fn read(reader: &mut Option<Conn>, limit: Duration, p: &mut Payload) -> Ev
             p.error = Some(e);
             KFrame::Bad
         }
-        Ok(JobFrame::End(JobEnd::Exit(code))) => KFrame::Exit { code, signal: 0 },
-        Ok(JobFrame::End(JobEnd::Signal(signal))) => KFrame::Exit { code: 0, signal },
+        Ok(JobFrame::End(JobEnd::Exit(code), ended)) => {
+            p.ended = ended;
+            KFrame::Exit { code, signal: 0 }
+        }
+        Ok(JobFrame::End(JobEnd::Signal(signal), ended)) => {
+            p.ended = ended;
+            KFrame::Exit { code: 0, signal }
+        }
         Ok(JobFrame::Event(Event::Started(pgid, mark, stdin, echoed, key))) => {
             p.pgid = pgid;
             p.key = key;

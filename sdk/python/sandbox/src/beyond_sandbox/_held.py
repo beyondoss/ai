@@ -219,7 +219,7 @@ def held(
             elif isinstance(a, K.DeliverExit):
                 if a.dropped:
                     yield Emit(JobGap(a.dropped))
-                yield Emit(JobEndFrame.of(a.code, a.signal, a.killed))
+                yield Emit(JobEndFrame.of(a.code, a.signal, a.killed, line.ended if line else None))
                 event = K.Event.EXIT_TAKEN
             elif isinstance(a, K.Sleep):
                 yield Sleep(a.until_ms, limit.ends_ms)

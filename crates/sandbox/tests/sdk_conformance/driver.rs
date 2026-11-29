@@ -842,7 +842,10 @@ impl Driver {
                 }
             }
             JobEvent::Gap(n) => *gaps.lock().unwrap() += n,
-            JobEvent::At(_) | JobEvent::Started(..) | JobEvent::ShellExit(_) => {}
+            JobEvent::At(_)
+            | JobEvent::Started(..)
+            | JobEvent::ShellExit(_)
+            | JobEvent::Ended(_) => {}
         };
         let end = NativeJobs::over(self.http()?)
             .follow_opts(
@@ -1203,8 +1206,9 @@ impl Driver {
 
 // ---- the public Job handle ---------------------------------------------------------------------------
 
-fn end_json(e: JobEnd) -> Value {
+fn end_json(e: JobEnd, ended_at: Option<u64>) -> Value {
     json!({
+        "ended_at": ended_at,
         "exit_code": match e { JobEnd::Exit(c) => json!(c), JobEnd::Signal(_) => Value::Null },
         "signal": e.signal().map(signal_name),
         "status": e.code(),
@@ -1214,8 +1218,8 @@ fn end_json(e: JobEnd) -> Value {
 fn info_json(j: &beyond_sandbox::exec_endpoint::jobs::JobInfo) -> Value {
     let (state, code) = state_of(j.status);
     let end = code.map(|c| match j.signal {
-        Some(n) => json!({ "exit_code": Value::Null, "signal": signal_name(n), "status": c }),
-        None => json!({ "exit_code": c, "signal": Value::Null, "status": c }),
+        Some(n) => json!({ "exit_code": Value::Null, "signal": signal_name(n), "status": c, "ended_at": (j.ended > 0).then_some(j.ended) }),
+        None => json!({ "exit_code": c, "signal": Value::Null, "status": c, "ended_at": (j.ended > 0).then_some(j.ended) }),
     });
     json!({
         "id": j.id.as_str(), "state": state, "mark": j.mark, "command": j.command, "args": j.args,
@@ -1337,7 +1341,7 @@ impl Driver {
                     .await
                     .map_err(e)?;
                 Ok(json!({
-                    "end": end_json(c.end), "output_b64": b64(&c.output),
+                    "end": end_json(c.end, c.ended_at), "output_b64": b64(&c.output),
                     "stdout_b64": b64(&c.stdout), "stderr_b64": b64(&c.stderr),
                     "dropped": c.dropped, "cursor": job.cursor(),
                 }))
@@ -1350,7 +1354,8 @@ impl Driver {
                         .map_err(|_| err("timeout", "the job did not end in time"))?,
                     None => job.wait(remove).await,
                 };
-                Ok(end_json(end.map_err(e)?))
+                let end = end.map_err(e)?;
+                Ok(end_json(end, job.ended_at()))
             }
             "handle_info" => Ok(info_json(&job.info().await.map_err(e)?)),
             "handle_kill" => {
@@ -1496,7 +1501,7 @@ impl Driver {
             .unwrap()
             .extend(body.as_object().unwrap().clone());
         if let Some(e) = end {
-            v["end"] = end_json(e);
+            v["end"] = end_json(e, job.ended_at());
         }
         Ok(v)
     }

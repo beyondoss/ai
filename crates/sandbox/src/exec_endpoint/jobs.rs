@@ -561,6 +561,10 @@ pub enum JobEvent<'a> {
     Gap(u64),
     /// The shell exited with this status, leaving processes of its group running.
     ShellExit(i32),
+    /// When the job ended, as the final frame says it: epoch seconds, the time `list` reports as `ended`.
+    /// Sent just before the end is returned, and not at all by an endpoint whose final frame carries no
+    /// time: it is never read from this client's clock.
+    Ended(u64),
 }
 
 /// Where a job's events go.

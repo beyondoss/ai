@@ -151,7 +151,8 @@ empty, and records the end. Each of those is a state change that notify calls ba
 The supervisor keeps the shell's real wait status, not only a number: when a signal killed the shell the job records `signal: S`
 beside `code` 128 + S, set in the same step as `shell_exit` or the end, so no reader can see a code without its signal. `read` and
 `list` answer `signal` only for such a job (absent for an exit, even of 137), and the job stream's final frame is `{"signal": S}`
-in place of `{"exit_code": 128 + S}`, as a one-shot stream's is. A job stopped by `kill` therefore reports the signal that
+in place of `{"exit_code": 128 + S}`, as a one-shot stream's is. Either final frame also carries `"ended"`, the epoch second
+`list` reports (one read of the same kernel phase), so a client learns the end's time from the end itself. A job stopped by `kill` therefore reports the signal that
 killed its shell (15, or 9 after the grace). Nothing is persisted: a job lives in the table and is gone with execd.
 
 **How the two answers are written** (`src/answer.rs`). `list` and `read` serialize their answer straight into one `Vec<u8>`, one
