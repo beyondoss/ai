@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use crate::exec_endpoint::jobs::{
     EventSink, JOB_SIGNALS, JobEnd, JobError, JobEvent, JobId, JobInfo, JobScope, PtySize,
-    ReadChunk, Removal, StdinWritten, Stream,
+    ReadChunk, Removal, StdinWritten, Stream, TermSize,
 };
 use crate::sandbox::Jobs;
 
@@ -110,7 +110,11 @@ pub(crate) struct Made {
     pub pid: u32,
     pub position: u64,
     pub stdin: bool,
+    /// The job is on a terminal.
     pub pty: bool,
+    /// The size this handle has set on it: the start's, or none (a handle from `get` or `resume` sets none
+    /// until it resizes, so it never sends an older size over another viewer's).
+    pub size: Option<PtySize>,
 }
 
 /// One job of the sandbox. See the module documentation.
@@ -120,7 +124,8 @@ pub struct Job {
     id: JobId,
     mark: String,
     pid: u32,
-    pty: bool,
+    /// The latest size set on the job's terminal, for a job on one. Shared with every stream the handle follows.
+    term: Option<TermSize>,
     state: Mutex<Pos>,
 }
 
@@ -142,7 +147,7 @@ impl Job {
             id,
             mark: at.mark,
             pid: at.pid,
-            pty: at.pty,
+            term: at.pty.then(|| TermSize::new(at.size)),
             state: Mutex::new(Pos {
                 position: at.position,
                 end: None,
@@ -169,10 +174,19 @@ impl Job {
         self.pid
     }
 
-    /// Whether the job runs on a terminal: its output is one stream (reported as `Stdout`), and
-    /// [`Self::resize`] applies.
+    /// Whether the job runs on a terminal: its output is one stream (reported as `Stdout`). A handle of one is
+    /// a [`PtyJob`] ([`Self::into_pty`]).
     pub fn is_terminal(&self) -> bool {
-        self.pty
+        self.term.is_some()
+    }
+
+    /// This handle as a terminal's: `Err` of the handle itself when the job is not on one.
+    pub fn into_pty(self) -> Result<PtyJob, Box<Job>> {
+        if self.term.is_some() {
+            Ok(PtyJob(self))
+        } else {
+            Err(Box::new(self))
+        }
     }
 
     fn pos(&self) -> std::sync::MutexGuard<'_, Pos> {
@@ -251,6 +265,7 @@ impl Job {
                 Some(&self.mark),
                 true,
                 remove,
+                self.term.as_ref(),
                 &sink,
             )
             .await?;
@@ -317,6 +332,7 @@ impl Job {
                 Some(&self.mark),
                 false,
                 remove,
+                self.term.as_ref(),
                 none,
             )
             .await?;
@@ -400,17 +416,6 @@ impl Job {
         self.jobs.seen(&self.scope, &self.id, offset).await
     }
 
-    /// Set a terminal job's size (wire `resize`). Absolute, so a retry changes nothing.
-    pub async fn resize(&self, cols: u64, rows: u64) -> std::io::Result<PtySize> {
-        let size = PtySize::new(cols, rows).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "pty: cols and rows are integers from 1 to 1024",
-            )
-        })?;
-        self.jobs.resize(&self.scope, &self.id, size).await
-    }
-
     /// Append `data` to the job's stdin at the handle's position. Its decisions (a retry, a busy answer, a
     /// gap, the 128 KiB limit) are the client kernel's (`job_client::write`).
     pub async fn stdin_write(&self, data: &[u8]) -> std::io::Result<()> {
@@ -446,5 +451,94 @@ impl Job {
             .await?;
         self.pos().written = Some(w.written);
         Ok(w)
+    }
+}
+
+/// A job on a terminal: a [`Job`] whose output is one stream and whose stdin is the terminal's input, and the
+/// only handle with [`Self::resize`]. It keeps the latest size it set and sends it again after every
+/// reattach, before any output (the client kernel's `ResizeOnOpen`), so a terminal that was resized while its
+/// stream was down is the size its viewer left it at.
+///
+/// ```no_run
+/// # async fn demo(jobs: &beyond_sandbox::Jobs) -> std::io::Result<()> {
+/// use beyond_sandbox::exec_endpoint::jobs::{JobScope, PtySize};
+/// let scope = JobScope::named("demo").map_err(std::io::Error::from)?;
+/// let size = PtySize::new(80, 24).ok_or(std::io::ErrorKind::InvalidInput)?;
+/// let term = jobs.start(&scope, "bash", ["-l"]).pty(size).run().await?;
+/// // The viewer goes away; the terminal keeps running. Its window grows meanwhile.
+/// let cursor = term.cursor();
+/// term.resize(120, 40).await?;
+/// // The viewer comes back, from the cursor it kept: the stream sends 120x40 before any output.
+/// let term = jobs.resume(&cursor).await?.into_pty().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+/// term.output(None, &|c| print!("{}", String::from_utf8_lossy(c.data))).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct PtyJob(Job);
+
+impl std::ops::Deref for PtyJob {
+    type Target = Job;
+    fn deref(&self) -> &Job {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PtyJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PtyJob {
+    /// The plain handle.
+    pub fn into_job(self) -> Job {
+        self.0
+    }
+
+    /// Set the terminal's size (wire `resize`), absolute, so a retry changes nothing; it is also the size every
+    /// later attach of this handle sends first. `cols` and `rows` are from 1 to 1024, else `InvalidInput` and
+    /// nothing is sent. Whether and when the size goes out now is the client kernel's: a stream that is
+    /// reopening sends it at its reattach instead.
+    pub async fn resize(&self, cols: u64, rows: u64) -> std::io::Result<PtySize> {
+        use job_client::step::{Action, Event, Mark, Mode, State, step};
+        let size = PtySize::new(cols, rows).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pty: cols and rows are integers from 1 to 1024",
+            )
+        })?;
+        let Some(term) = self.0.term.as_ref() else {
+            return Err(std::io::Error::other("a terminal handle holds its size"));
+        };
+        term.set(size);
+        // One handle, no stream: asked of the kernel as the one that holds the job and is not reopening.
+        let at = State::for_attach(
+            Mark::none(),
+            0,
+            Mode::Follow,
+            false,
+            0,
+            true,
+            size.cols,
+            size.rows,
+        );
+        let (_, actions) = step(
+            at,
+            Event::Resize {
+                cols: size.cols,
+                rows: size.rows,
+            },
+            0,
+            0,
+        );
+        let mut set = None;
+        for a in actions {
+            if let Action::Resize { cols, rows } = a
+                && let Some(z) = PtySize::new(u64::from(cols), u64::from(rows))
+            {
+                set = Some(self.0.jobs.resize(&self.0.scope, &self.0.id, z).await?);
+            }
+        }
+        set.ok_or_else(|| std::io::Error::other("the client kernel sent no resize"))
     }
 }

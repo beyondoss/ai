@@ -13,6 +13,8 @@ import {
 } from "../src/errors.js";
 import { HttpTransport } from "../src/http.js";
 import { JobCalls } from "../src/job-calls.js";
+import { Job, PtyJob } from "../src/job.js";
+import { Kernel } from "../src/kernel/kernel.js";
 import type { JobFrame } from "../src/transport.js";
 import { MARK, markServer } from "./held-server.js";
 import type { Script } from "./held-server.js";
@@ -262,5 +264,78 @@ describe("a start nothing answers", () => {
       (e: unknown) => e,
     );
     expect(err).toBeInstanceOf(ConnectError);
+  });
+});
+
+describe("a terminal handle keeps its size across a cut", () => {
+  it("sends the size it was last given at the reattach, before the output that follows", async () => {
+    const { s, jobs } = await rig({ output: "0123456789", cutAfter: [3] });
+    const k = await Kernel.load();
+    const job = new PtyJob(jobs, k, {
+      scope: "s",
+      id: "aa",
+      mark: MARK,
+      pid: 0,
+      position: 0,
+      stdin: true,
+      pty: { cols: 80, rows: 24 },
+    });
+    const seen: Array<{ text: string; at: bigint }> = [];
+    // The stream is cut after 3 bytes and waits at least 125 ms before it reopens: the size is set meanwhile.
+    const setLater = setTimeout(() => void job.resize(120, 40), 80);
+    for await (const c of job.output()) {
+      seen.push({ text: text(c.data), at: process.hrtime.bigint() });
+    }
+    clearTimeout(setLater);
+    expect(seen.map((c) => c.text).join("")).toBe("0123456789");
+    // The first attach sent the size the handle was made with; the resize went out at once; the reattach sent
+    // the latest again.
+    expect(s.resizes.map((r) => [r.cols, r.rows])).toEqual([
+      [80, 24],
+      [120, 40],
+      [120, 40],
+    ]);
+    expect(s.attaches.length).toBe(2);
+    // ... and it was on the server before the reattach's output reached the consumer.
+    const reattach = s.resizes[2]!;
+    expect(seen.slice(1).every((c) => c.at > reattach.at)).toBe(true);
+  });
+
+  it("a plain job's handle never sends a size", async () => {
+    const { s, jobs } = await rig({ output: "abc", cutAfter: [1] });
+    const k = await Kernel.load();
+    const job = new Job(jobs, k, {
+      scope: "s",
+      id: "aa",
+      mark: MARK,
+      pid: 0,
+      position: 0,
+      stdin: undefined,
+      pty: undefined,
+    });
+    let out = "";
+    for await (const c of job.output()) out += text(c.data);
+    expect(out).toBe("abc");
+    expect(s.resizes).toEqual([]);
+  });
+
+  it("a handle from get sets no size until it resizes: it never sends an older one over another viewer's", async () => {
+    const { s, jobs } = await rig({ output: "abcdef", cutAfter: [2] });
+    const k = await Kernel.load();
+    const job = new PtyJob(jobs, k, {
+      scope: "s",
+      id: "aa",
+      mark: MARK,
+      pid: 0,
+      position: 0,
+      stdin: undefined,
+      pty: { cols: 0, rows: 0 },
+    });
+    let out = "";
+    for await (const c of job.output()) out += text(c.data);
+    expect(out).toBe("abcdef");
+    expect(s.resizes).toEqual([]);
+    await job.resize(90, 33);
+    expect(s.resizes.map((r) => [r.cols, r.rows])).toEqual([[90, 33]]);
   });
 });

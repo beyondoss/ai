@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use beyond_sandbox::exec_endpoint::HttpExecRunner;
 use beyond_sandbox::exec_endpoint::jobs::{
-    JobEnd, JobError, JobEvent, JobId, JobScope, JobSpec, SandboxJobs,
+    JobEnd, JobError, JobEvent, JobId, JobScope, JobSpec, PtySize, SandboxJobs, TermSize,
 };
 use beyond_sandbox::exec_endpoint::jobs_native::NativeJobs;
 use beyond_test_support::job_front::{JobFront, Reply, Script};
@@ -428,4 +428,112 @@ async fn a_kept_start_that_asked_for_stdin_is_refused_when_the_echo_says_it_was_
     let e = kept(&front, &s).await.unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
     assert_eq!(front.seen.lock().unwrap().last().unwrap()["op"], "kill");
+}
+
+/// A terminal handle's stream sends the handle's latest size after every attach, before it delivers the output
+/// that follows, and a size set while the stream was down is the one it sends (the kernel's `ResizeOnOpen`).
+#[tokio::test]
+async fn a_terminal_stream_sends_the_handles_latest_size_after_every_attach_before_any_output() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let term = Arc::new(TermSize::new(PtySize::new(80, 24)));
+    let (l, t) = (log.clone(), term.clone());
+    let front = JobFront::start(script(move |i, job| {
+        let op = job["op"].as_str().unwrap_or_default();
+        match op {
+            "resize" => {
+                l.lock()
+                    .unwrap()
+                    .push(format!("resize {}x{}", job["cols"], job["rows"]));
+                Reply::Stream(vec![format!(
+                    r#"{{"cols":{},"rows":{}}}"#,
+                    job["cols"], job["rows"]
+                )])
+            }
+            _ if i == 0 => {
+                l.lock().unwrap().push("attach".into());
+                // The consumer resizes while the stream is being cut.
+                t.set(PtySize::new(120, 40).unwrap());
+                Reply::Stream(vec![attached(0), out("a")])
+            }
+            _ => {
+                l.lock().unwrap().push("attach".into());
+                Reply::Stream(vec![attached(1), out("b"), r#"{"exit_code":0}"#.into()])
+            }
+        }
+    }))
+    .await;
+    let runner = HttpExecRunner::new(&front.url)
+        .unwrap()
+        .with_sandbox_id("abc123")
+        .with_time_divisor(1000);
+    let jobs = NativeJobs::over(&runner);
+    let seen = log.clone();
+    let sink = move |e: JobEvent<'_>| {
+        if let JobEvent::Output(b, _) = e {
+            seen.lock()
+                .unwrap()
+                .push(format!("out:{}", String::from_utf8_lossy(b)));
+        }
+    };
+    let end = jobs
+        .follow_marked(
+            &JobScope::named("s").unwrap(),
+            &JobId::parse("aa").unwrap(),
+            0,
+            Some(MARK),
+            true,
+            false,
+            Some(&term),
+            &sink,
+        )
+        .await
+        .unwrap();
+    assert_eq!(end, JobEnd::Exit(0));
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "attach",
+            "resize 80x24",
+            "out:a",
+            "attach",
+            "resize 120x40",
+            "out:b"
+        ]
+    );
+}
+
+/// A stream with no terminal sends no size, whatever the consumer does.
+#[tokio::test]
+async fn a_stream_that_is_not_on_a_terminal_never_sends_a_size() {
+    let front = JobFront::start(script(|i, _| match i {
+        0 => Reply::Stream(vec![attached(0), out("a")]),
+        _ => Reply::Stream(vec![attached(1), out("b"), r#"{"exit_code":0}"#.into()]),
+    }))
+    .await;
+    let runner = HttpExecRunner::new(&front.url)
+        .unwrap()
+        .with_sandbox_id("abc123")
+        .with_time_divisor(1000);
+    let end = NativeJobs::over(&runner)
+        .follow_marked(
+            &JobScope::named("s").unwrap(),
+            &JobId::parse("aa").unwrap(),
+            0,
+            Some(MARK),
+            true,
+            false,
+            None,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(end, JobEnd::Exit(0));
+    assert!(
+        front
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|j| j["op"] == "attach")
+    );
 }

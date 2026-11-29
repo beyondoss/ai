@@ -18,7 +18,7 @@ fn an_input_past_the_bound_is_refused_not_read() {
 
 #[test]
 fn a_long_cursor_within_the_bound_is_a_bad_cursor_not_a_crash() {
-    let mut input = vec![0u8, 0, 0, 0, 0, 0];
+    let mut input = vec![0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     input.extend(std::iter::repeat_n(b'a', 60_000));
     let mut out = [0u8; 128];
     assert_eq!(
@@ -29,7 +29,7 @@ fn a_long_cursor_within_the_bound_is_a_bad_cursor_not_a_crash() {
 
 #[test]
 fn the_abi_version_is_the_one_the_codecs_speak() {
-    assert_eq!(jc_abi_version(), 7);
+    assert_eq!(jc_abi_version(), 8);
 }
 
 #[test]

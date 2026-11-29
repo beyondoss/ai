@@ -14,7 +14,7 @@ from typing import Any, Callable, Sequence
 
 from . import _kernel, _wire
 from ._drive import Call, Emit, Op, Sleep
-from ._held import Attach, Start, held
+from ._held import Attach, Start, Term, held
 from .errors import (
     AuthError,
     ConflictError,
@@ -268,6 +268,7 @@ def follow(
     on_reconnecting: Callable[[Reconnecting], None] | None = None,
     timeout: float | None = None,
     remove: bool = False,
+    term: Term | None = None,
 ) -> Op[None]:
     """Emits the job's events, the first a :class:`~beyond_sandbox.JobAttached` and the last a
     :class:`~beyond_sandbox.JobEndFrame`. A job that does not exist, or whose mark is not ``mark``, is
@@ -280,7 +281,7 @@ def follow(
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise InvalidRequestError("`offset` must be a non-negative integer")
     check_timeout(timeout)
-    what = Attach(offset, mark or "", output, remove)
+    what = Attach(offset, mark or "", output, remove, term)
     return held(scope, job, what, heartbeat_seconds, on_reconnecting, timeout)
 
 

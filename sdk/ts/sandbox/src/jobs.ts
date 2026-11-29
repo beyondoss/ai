@@ -112,7 +112,9 @@ export class Jobs {
       pid: s.pgid,
       position: 0,
       stdin: options.stdin === true || options.pty !== undefined,
-      pty: options.pty !== undefined,
+      pty: options.pty === undefined
+        ? undefined
+        : { cols: options.pty.cols, rows: options.pty.rows },
     };
     return options.pty === undefined
       ? new Job(this.#calls, k, at)
@@ -133,7 +135,8 @@ export class Jobs {
       pid: 0,
       position: 0,
       stdin: undefined,
-      pty: w.pty !== undefined,
+      // A handle that was not the one to set the size sets none, so it never sends an older one over another viewer's.
+      pty: w.pty === undefined ? undefined : { cols: 0, rows: 0 },
     };
     return w.pty === undefined
       ? new Job(this.#calls, k, at)
@@ -167,7 +170,8 @@ export class Jobs {
       pid: 0,
       position: c.offset,
       stdin: undefined,
-      pty: w.pty !== undefined,
+      // A handle that was not the one to set the size sets none, so it never sends an older one over another viewer's.
+      pty: w.pty === undefined ? undefined : { cols: 0, rows: 0 },
     };
     return w.pty === undefined
       ? new Job(this.#calls, k, at)

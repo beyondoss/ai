@@ -46,6 +46,16 @@ from .models import (
 )
 
 
+@dataclass(slots=True)
+class Term:
+    """The latest size a terminal handle set, shared by the handle and every stream it follows with (0 and 0: none
+    known). The stream hands it to the kernel after every wait, so a size set while it was down is the one the
+    reattach sends."""
+
+    cols: int = 0
+    rows: int = 0
+
+
 @dataclass(frozen=True, slots=True)
 class Start:
     """A job to start: the command, held by the stream (``hold``) or kept from the start."""
@@ -73,6 +83,8 @@ class Attach:
     output: bool = True
     #: Remove this incarnation once its end was taken (the kernel's remove-on-exit-read).
     remove: bool = False
+    #: The job is on a terminal: the size its handle holds.
+    term: Term | None = None
 
 
 def fault_error(fault: str, status: int, detail: str, job: str) -> SandboxError:
@@ -122,6 +134,13 @@ def held(
         key_sent=isinstance(what, Start) and bool(what.key),
         kept=isinstance(what, Start) and not what.hold,
         beat_s=heartbeat_seconds or 0,
+        term=isinstance(what, Attach) and what.term is not None,
+        cols=(what.pty.cols if what.pty else 0)
+        if isinstance(what, Start)
+        else (what.term.cols if what.term else 0),
+        rows=(what.pty.rows if what.pty else 0)
+        if isinstance(what, Start)
+        else (what.term.rows if what.term else 0),
     )
     try:
         state = (
@@ -137,6 +156,9 @@ def held(
     line: _wire.JobLine | None = None
     refused = ""
     event: bytes | None = K.Event.GO
+    # The event that follows `event` when an action asks for two (a wait: the terminal's size, then the tick).
+    then: bytes | None = None
+    term = what.term if isinstance(what, Attach) else None
     while True:
         read = event is None
         if limit.passed():
@@ -189,7 +211,17 @@ def held(
                 event = K.Event.EXIT_TAKEN
             elif isinstance(a, K.Sleep):
                 yield Sleep(a.until_ms, limit.ends_ms)
-                event = K.Event.TICK
+                # The wait ends with the handle's latest size, so a size set while the stream was down is the
+                # one the reattach sends, and then with the tick.
+                if term is None:
+                    event = K.Event.TICK
+                else:
+                    event, then = K.Event.resize(term.cols, term.rows), K.Event.TICK
+            elif isinstance(a, K.Resize):
+                # The terminal's size, set where the kernel says (after an attach, or at once). A refusal is
+                # not the handle's to act on: a job that ended or a terminal that hung up shows on the stream.
+                with contextlib.suppress(SandboxError):
+                    yield Call(_wire.job_op("resize", scope, id=job, cols=a.cols, rows=a.rows))
             elif isinstance(a, K.Fail):
                 note = line.note if line is not None and read else ""
                 raise fault_error(a.fault, a.status, note or refused, job)
@@ -199,6 +231,8 @@ def held(
                 if not (isinstance(what, Attach) and what.remove):
                     raise ProtocolError("the kernel asked for a remove that was not requested")
                 event, refused = yield from _send_remove(scope, job, a.mark)
+        if event is None and then is not None:
+            event, then = then, None
 
 
 def _start_open(

@@ -5105,6 +5105,169 @@
       ]
     },
     {
+      "id": "jobs.pty.resize-on-reattach",
+      "description": "A terminal handle keeps the latest size it set and sends it again when it reattaches, before it delivers any output: after another client changed the size while nobody was attached, the program is told the handle's size (SIGWINCH) as soon as the stream is back, and its answer follows what it printed meanwhile.",
+      "requires": {
+        "features": [
+          "job_pty"
+        ]
+      },
+      "steps": [
+        {
+          "id": "start",
+          "op": "handle_start",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "job": "rz01",
+          "command": "sh",
+          "args": [
+            "-c",
+            "trap \"stty size\" WINCH; echo ready; while :; do sleep 0.05; done"
+          ],
+          "pty": {
+            "cols": 80,
+            "rows": 24
+          },
+          "expect": {
+            "ok": {
+              "pty": {
+                "cols": 80,
+                "rows": 24
+              }
+            }
+          }
+        },
+        {
+          "id": "ready",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "stop_after_bytes": 7,
+          "expect": {
+            "ok": {
+              "output_utf8": {
+                "$contains": "ready"
+              }
+            }
+          }
+        },
+        {
+          "id": "resize",
+          "op": "handle_resize",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "cols": 100,
+          "rows": 30,
+          "expect": {
+            "ok": {}
+          }
+        },
+        {
+          "id": "told",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "stop_after_bytes": 8,
+          "expect": {
+            "ok": {
+              "output_utf8": {
+                "$contains": "30 100"
+              }
+            }
+          }
+        },
+        {
+          "id": "other-client-resizes",
+          "op": "job_resize",
+          "scope": "${SCOPE}",
+          "job": "rz01",
+          "cols": 50,
+          "rows": 20,
+          "expect": {
+            "ok": {
+              "cols": 50,
+              "rows": 20
+            }
+          }
+        },
+        {
+          "id": "told-while-detached",
+          "op": "job_read",
+          "scope": "${SCOPE}",
+          "job": "rz01",
+          "offset": 0,
+          "expect": {
+            "ok": {
+              "data_utf8": {
+                "$contains": "20 50\r\n"
+              }
+            }
+          },
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          }
+        },
+        {
+          "id": "reattach",
+          "op": "handle_output",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "stop_after_bytes": 7,
+          "expect": {
+            "ok": {
+              "output_utf8": {
+                "$contains": "20 50"
+              }
+            }
+          }
+        },
+        {
+          "id": "the-handle-sets-its-size-first",
+          "op": "job_read",
+          "scope": "${SCOPE}",
+          "job": "rz01",
+          "offset": 0,
+          "expect": {
+            "ok": {
+              "data_utf8": {
+                "$contains": "20 50\r\n30 100\r\n"
+              }
+            }
+          },
+          "poll": {
+            "timeout_ms": 8000,
+            "interval_ms": 50
+          }
+        },
+        {
+          "id": "info",
+          "op": "handle_info",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "pty": {
+                "cols": 100,
+                "rows": 30
+              }
+            }
+          }
+        },
+        {
+          "id": "kill",
+          "op": "handle_kill",
+          "scope": "${SCOPE}",
+          "h": "a",
+          "expect": {
+            "ok": {
+              "survivors": []
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "jobs.pty.resize-bounds",
       "description": "A size outside 1 to 1024 is invalid_request and changes nothing; the same job then takes 1024 by 1024.",
       "requires": {

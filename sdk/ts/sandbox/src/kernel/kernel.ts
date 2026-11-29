@@ -52,7 +52,8 @@ export type KEvent =
   | { t: "exitTaken" }
   | { t: "close" }
   | { t: "deadline" }
-  | { t: "unreached" };
+  | { t: "unreached" }
+  | { t: "resize"; cols: number; rows: number };
 
 /** What the shell does. */
 export type KAction =
@@ -76,7 +77,8 @@ export type KAction =
   | { t: "remove"; mark: string }
   | { t: "fail"; fault: Fault; status: number; offset: number }
   | { t: "finish" }
-  | { t: "detached" };
+  | { t: "detached" }
+  | { t: "resize"; cols: number; rows: number };
 
 /** The typed failure of a stdin write, in the order `job_client::write::WFault` declares them. */
 export type WFault =
@@ -156,6 +158,11 @@ export interface Policy {
   kept?: boolean;
   /** The heartbeat the request chose, whole seconds; 0 for the default. */
   beatS?: number;
+  /** The job is on a terminal (an attach; a start says it with `ptyOpen`). */
+  term?: boolean;
+  /** The size the handle holds: the start's, or the latest it set; 0 and 0 (the default) when it holds none. */
+  cols?: number;
+  rows?: number;
 }
 
 interface Exports {
@@ -176,10 +183,10 @@ interface Exports {
 type Call = (inp: number, n: number, out: number, cap: number) => number;
 
 /** The ABI `codec.rs` lays out. A change to a layout there bumps `ABI_VERSION`, and this must follow. */
-const ABI_VERSION = 7;
-/** Room for any one call's input or answer: a state (91 B) and an event (45 B at most), or a cursor. */
+const ABI_VERSION = 8;
+/** Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor. */
 const BUF = 1024;
-const STATE = 91;
+const STATE = 96;
 const WSTATE = 29;
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
@@ -336,6 +343,9 @@ function eventBytes(w: Wr, e: KEvent): void {
     case "unreached":
       w.u8(9);
       return;
+    case "resize":
+      w.u8(10).u16(e.cols).u16(e.rows);
+      return;
   }
 }
 
@@ -394,6 +404,8 @@ function readAction(r: Rd): KAction {
       return { t: "kill" };
     case 13:
       return { t: "shellExit", code: r.i32() };
+    case 15:
+      return { t: "resize", cols: r.u16(), rows: r.u16() };
     case 10:
       return { t: "reconnecting", attempts: r.u32(), sinceMs: r.u64("time") };
     default:
@@ -462,7 +474,9 @@ export class Kernel {
   stateForStart(key: bigint, p: Policy = {}): KState {
     const w = new Wr().u64(key).u8(p.watch ? 1 : 0).u8(p.removeOnExit ? 1 : 0)
       .u32(p.beatS ?? 0).u8(p.stdinOpen ? 1 : 0).u8(p.ptyOpen ? 1 : 0)
-      .u8(p.keySent ? 1 : 0).u8(p.kept ? 1 : 0);
+      .u8(p.keySent ? 1 : 0).u8(p.kept ? 1 : 0).u16(p.cols ?? 0).u16(
+        p.rows ?? 0,
+      );
     return this.state(
       this.call(this.x.jc_state_for_start, Uint8Array.from(w.b)),
     );
@@ -472,7 +486,7 @@ export class Kernel {
   stateForAttach(mark: string, offset: number, p: Policy = {}): KState {
     const w = new Wr().mark(mark).u64(offset).u8(p.watch ? 1 : 0).u8(
       p.removeOnExit ? 1 : 0,
-    ).u32(p.beatS ?? 0);
+    ).u32(p.beatS ?? 0).u8(p.term ? 1 : 0).u16(p.cols ?? 0).u16(p.rows ?? 0);
     return this.state(
       this.call(this.x.jc_state_for_attach, Uint8Array.from(w.b)),
     );
@@ -482,7 +496,7 @@ export class Kernel {
   stateForCursor(cursor: string, p: Policy = {}): KState {
     const w = new Wr().u8(p.watch ? 1 : 0).u8(p.removeOnExit ? 1 : 0).u32(
       p.beatS ?? 0,
-    );
+    ).u8(p.term ? 1 : 0).u16(p.cols ?? 0).u16(p.rows ?? 0);
     w.bytes(new TextEncoder().encode(cursor));
     return this.state(
       this.call(this.x.jc_state_for_cursor, Uint8Array.from(w.b)),

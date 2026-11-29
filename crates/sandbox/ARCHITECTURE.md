@@ -142,6 +142,15 @@ the key) or refuses it with `NotOffered` and a `Kill`. It sends once: an answer 
 key makes calling again safe), not a cut to wait out. The handle ends at the accepted echo (`Driven::Started`) instead of
 following the job.
 
+**A terminal (`PtyJob`).** A job started with `.pty(size)` is a `PtyJob`: a `Job` that derefs to its plain handle and is the only one with
+`resize`. Its handle holds the terminal's latest size in a `TermSize` shared with every stream it follows. The kernel (`job_client::step`,
+`ResizeOnOpen`, the row `Z`) decides where that size goes: `State::for_attach` is told the terminal and the size, every accepted
+`attached` echo returns `Resize{cols, rows}` first (so before any output the stream carries), a resize while the stream reopens is held,
+and the shell hands the handle's latest size to the kernel as `Event::Resize` at the end of each wait, before the tick. `PtyJob::resize` builds a
+one-handle state and asks the kernel what to send, and sends it (the wire's `resize`, absolute, so a send twice changes nothing); the
+shell sends nothing of its own. A handle from `get` or `resume` holds no size until it resizes, so it never sends an older size over
+another viewer's.
+
 **A stdin write (`write_stdin`)** is driven by the kernel's `job_client::write::wstep` (proven in Verus; see
 `crates/job-client`). The shell sends the data from the position the kernel names, turns the answer into an event
 (status, `Retry-After`, the `written` and `closed` of the body, the `error` text which the kernel reads) and does the

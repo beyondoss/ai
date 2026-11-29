@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import builtins
 import uuid
-from typing import AsyncIterator, Callable, Generator, Literal, Sequence, overload
+from typing import Any, AsyncIterator, Callable, Generator, Literal, Sequence, overload
 
-from . import _jobs
+from . import _jobs, _wire
+from . import _kernel as K
+from ._held import Term
 from ._job import Shaper, cursor_of, info_of, split_cursor
 from ._jobcalls import AsyncJobCalls, JobCalls
 from .atransport import AsyncJobTransport
@@ -64,7 +66,7 @@ class _Handle:
         pid: int,
         position: int,
         stdin: bool | None,
-        pty: bool,
+        pty: Term | None,
     ) -> None:
         self.id = job
         self.scope = scope
@@ -73,7 +75,8 @@ class _Handle:
         #: The incarnation of the id this handle names.
         self.mark = mark
         self._position = position
-        self._pty = pty
+        #: The terminal's latest size, for a job on one: shared with every stream this handle follows.
+        self._term = pty
         self._end: JobEnd | None = None
         self._written: int | None = 0 if stdin else None
 
@@ -144,7 +147,7 @@ class Job(_Handle):
         pid: int,
         position: int,
         stdin: bool | None,
-        pty: bool,
+        pty: Term | None,
     ) -> None:
         super().__init__(scope, job, mark, pid, position, stdin, pty)
         self._calls = calls
@@ -171,7 +174,7 @@ class Job(_Handle):
             if offset is None
             else _count("offset", offset)
         )
-        shaper = Shaper(text, gaps, self._pty, start)
+        shaper = Shaper(text, gaps, self._term is not None, start)
         frames = self._calls.follow(
             self.scope,
             self.id,
@@ -179,6 +182,7 @@ class Job(_Handle):
             heartbeat_seconds=heartbeat_seconds,
             mark=self.mark,
             on_reconnecting=on_reconnecting,
+            term=self._term,
         )
         try:
             for ev in frames:
@@ -195,9 +199,11 @@ class Job(_Handle):
         """:meth:`output` to the end plus :meth:`wait`, in one result. ``remove=True`` deletes this incarnation
         once the end was taken."""
         start = self._position if offset is None else _count("offset", offset)
-        shaper = Shaper(False, "report", self._pty, start)
+        shaper = Shaper(False, "report", self._term is not None, start)
         acc = _Acc()
-        frames = self._calls.follow(self.scope, self.id, start, mark=self.mark, remove=remove)
+        frames = self._calls.follow(
+            self.scope, self.id, start, mark=self.mark, remove=remove, term=self._term
+        )
         try:
             for ev in frames:
                 for c in shaper.take(ev):
@@ -216,9 +222,16 @@ class Job(_Handle):
         if self._end is not None and not remove:
             return self._end
         frames = self._calls.follow(
-            self.scope, self.id, 0, mark=self.mark, output=False, timeout=timeout, remove=remove
+            self.scope,
+            self.id,
+            0,
+            mark=self.mark,
+            output=False,
+            timeout=timeout,
+            remove=remove,
+            term=self._term,
         )
-        shaper = Shaper(False, "report", self._pty, 0)
+        shaper = Shaper(False, "report", self._term is not None, 0)
         try:
             for ev in frames:
                 shaper.take(ev)
@@ -271,12 +284,37 @@ class Job(_Handle):
         return w
 
 
+def _resize_actions(job: _Handle, cols: int, rows: int) -> builtins.list[K.Resize]:
+    """What the kernel says to send for a size set now: one handle, no stream, asked of it as the one that
+    holds the job and is not reopening. The size is the handle's latest first, so a stream reopened later
+    sends it."""
+    _wire.check_pty(Pty(cols, rows))
+    if job._term is not None:
+        job._term.cols, job._term.rows = cols, rows
+    k = K.load()
+    at = k.state_for_attach("", 0, K.Policy(term=True, cols=cols, rows=rows))
+    _, actions = k.step(at, K.Event.resize(cols, rows), K.now_ms(), 0)
+    return [a for a in actions if isinstance(a, K.Resize)]
+
+
+def _held_term(pty: Any) -> Term | None:
+    """A terminal handle from ``get`` or ``resume`` holds no size until it sets one, so it never sends an older
+    one over another viewer's."""
+    return None if pty is None else Term()
+
+
 class PtyJob(Job):
-    """A job on a terminal: its output is one stream (``"pty"``) and stdin is the terminal's input."""
+    """A job on a terminal: its output is one stream (``"pty"``) and stdin is the terminal's input. It keeps the
+    latest size it set and sends it again after every reattach, before any output (the client kernel's
+    ``ResizeOnOpen``): a terminal whose window changed while its stream was down is the size its viewer left."""
 
     def resize(self, cols: int, rows: int) -> None:
-        """Set the terminal's size. Absolute, so a retry changes nothing."""
-        self._calls.resize(self.scope, self.id, cols, rows)
+        """Set the terminal's size. Absolute, so a retry changes nothing; it is also the size every later attach
+        of this handle sends first. ``cols`` and ``rows`` are integers from 1 to 1024, else
+        :class:`~beyond_sandbox.InvalidRequestError` and nothing is sent. Whether the size goes out now is the
+        kernel's: a stream that is reopening sends it at its reattach instead."""
+        for action in _resize_actions(self, cols, rows):
+            self._calls.resize(self.scope, self.id, action.cols, action.rows)
 
 
 class _Acc:
@@ -401,7 +439,7 @@ class Jobs:
             s.pgid,
             0,
             stdin or pty is not None,
-            pty is not None,
+            None if pty is None else Term(pty.cols, pty.rows),
         )
 
     def get(self, id: str) -> Job:  # noqa: A002
@@ -409,7 +447,7 @@ class Jobs:
         for w in self._calls.list(self.name):
             if w.id == id:
                 cls = Job if w.pty is None else PtyJob
-                return cls(self._calls, self.name, id, w.mark, 0, 0, None, w.pty is not None)
+                return cls(self._calls, self.name, id, w.mark, 0, 0, None, _held_term(w.pty))
         raise JobGoneError(f"job {id} does not exist in {self.name}", id=id)
 
     def resume(self, cursor: str) -> Job:
@@ -420,7 +458,7 @@ class Jobs:
         for w in self._calls.list(scope):
             if w.id == job and w.mark == mark:
                 cls = Job if w.pty is None else PtyJob
-                return cls(self._calls, scope, job, mark, 0, offset, None, w.pty is not None)
+                return cls(self._calls, scope, job, mark, 0, offset, None, _held_term(w.pty))
         raise _gone(scope, job, "it was removed, or the id names another job now")
 
     def list(self) -> builtins.list[JobInfo]:
@@ -482,7 +520,7 @@ class AsyncJob(_Handle):
         pid: int,
         position: int,
         stdin: bool | None,
-        pty: bool,
+        pty: Term | None,
     ) -> None:
         super().__init__(scope, job, mark, pid, position, stdin, pty)
         self._calls = calls
@@ -505,7 +543,7 @@ class AsyncJob(_Handle):
             if offset is None
             else _count("offset", offset)
         )
-        shaper = Shaper(text, gaps, self._pty, start)
+        shaper = Shaper(text, gaps, self._term is not None, start)
         frames = self._calls.follow(
             self.scope,
             self.id,
@@ -513,6 +551,7 @@ class AsyncJob(_Handle):
             heartbeat_seconds=heartbeat_seconds,
             mark=self.mark,
             on_reconnecting=on_reconnecting,
+            term=self._term,
         )
         try:
             async for ev in frames:
@@ -528,9 +567,11 @@ class AsyncJob(_Handle):
 
     async def collect(self, *, offset: int | None = None, remove: bool = False) -> Collected:
         start = self._position if offset is None else _count("offset", offset)
-        shaper = Shaper(False, "report", self._pty, start)
+        shaper = Shaper(False, "report", self._term is not None, start)
         acc = _Acc()
-        frames = self._calls.follow(self.scope, self.id, start, mark=self.mark, remove=remove)
+        frames = self._calls.follow(
+            self.scope, self.id, start, mark=self.mark, remove=remove, term=self._term
+        )
         try:
             async for ev in frames:
                 for c in shaper.take(ev):
@@ -547,9 +588,16 @@ class AsyncJob(_Handle):
         if self._end is not None and not remove:
             return self._end
         frames = self._calls.follow(
-            self.scope, self.id, 0, mark=self.mark, output=False, timeout=timeout, remove=remove
+            self.scope,
+            self.id,
+            0,
+            mark=self.mark,
+            output=False,
+            timeout=timeout,
+            remove=remove,
+            term=self._term,
         )
-        shaper = Shaper(False, "report", self._pty, 0)
+        shaper = Shaper(False, "report", self._term is not None, 0)
         try:
             async for ev in frames:
                 shaper.take(ev)
@@ -598,7 +646,8 @@ class AsyncPtyJob(AsyncJob):
     """:class:`PtyJob` for asyncio."""
 
     async def resize(self, cols: int, rows: int) -> None:
-        await self._calls.resize(self.scope, self.id, cols, rows)
+        for action in _resize_actions(self, cols, rows):
+            await self._calls.resize(self.scope, self.id, action.cols, action.rows)
 
 
 async def _aclose(frames: AsyncIterator[object]) -> None:
@@ -687,14 +736,14 @@ class AsyncJobs:
             s.pgid,
             0,
             stdin or pty is not None,
-            pty is not None,
+            None if pty is None else Term(pty.cols, pty.rows),
         )
 
     async def get(self, id: str) -> AsyncJob:  # noqa: A002
         for w in await self._calls.list(self.name):
             if w.id == id:
                 cls = AsyncJob if w.pty is None else AsyncPtyJob
-                return cls(self._calls, self.name, id, w.mark, 0, 0, None, w.pty is not None)
+                return cls(self._calls, self.name, id, w.mark, 0, 0, None, _held_term(w.pty))
         raise JobGoneError(f"job {id} does not exist in {self.name}", id=id)
 
     async def resume(self, cursor: str) -> AsyncJob:
@@ -702,7 +751,7 @@ class AsyncJobs:
         for w in await self._calls.list(scope):
             if w.id == job and w.mark == mark:
                 cls = AsyncJob if w.pty is None else AsyncPtyJob
-                return cls(self._calls, scope, job, mark, 0, offset, None, w.pty is not None)
+                return cls(self._calls, scope, job, mark, 0, offset, None, _held_term(w.pty))
         raise _gone(scope, job, "it was removed, or the id names another job now")
 
     async def list(self) -> builtins.list[JobInfo]:

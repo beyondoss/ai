@@ -414,3 +414,58 @@ def test_a_deadline_that_is_not_a_number_of_seconds_is_refused(rig: Any) -> None
         with pytest.raises(InvalidRequestError):
             list(r.jobs.follow("s", "aa", timeout=bad))
     assert list(r.jobs.follow("s", "aa", timeout=30))[-1] == JobEndFrame(0)
+
+
+# ---- a terminal handle keeps its size across a cut ----------------------------------------------
+
+
+def _raw(data: bytes | str) -> bytes:
+    return data if isinstance(data, bytes) else data.encode()
+
+
+def test_a_terminal_handle_sends_the_size_it_was_last_given_at_the_reattach_before_the_output(
+    rig: Any,
+) -> None:
+    import threading
+    import time
+
+    from beyond_sandbox._held import Term
+    from beyond_sandbox.jobs import PtyJob
+
+    r = rig(Script("0123456789", cut_after=[3]))
+    job = PtyJob(r.jobs, "s", "aa", MARK, 0, 0, True, Term(80, 24))
+    seen: list[tuple[str, int]] = []
+    # The stream is cut after 3 bytes and waits at least 125 ms before it reopens: the size is set meanwhile.
+    timer = threading.Timer(0.08, lambda: job.resize(120, 40))
+    timer.start()
+    for c in job.output():
+        seen.append((_raw(c.data).decode(), time.perf_counter_ns()))
+    timer.join()
+    assert "".join(t for t, _ in seen) == "0123456789"
+    # The first attach sent the size the handle was made with; the resize went out at once; the reattach sent
+    # the latest again, before the output that followed reached the consumer.
+    assert [(c, rw) for c, rw, _ in r.server.resizes] == [(80, 24), (120, 40), (120, 40)]
+    assert len(r.server.attaches) == 2
+    reattach = r.server.resizes[2][2]
+    assert all(at > reattach for _, at in seen[1:])
+
+
+def test_a_plain_handle_never_sends_a_size(rig: Any) -> None:
+    from beyond_sandbox.jobs import Job
+
+    r = rig(Script("abc", cut_after=[1]))
+    job = Job(r.jobs, "s", "aa", MARK, 0, 0, None, None)
+    assert b"".join(_raw(c.data) for c in job.output()) == b"abc"
+    assert r.server.resizes == []
+
+
+def test_a_handle_from_get_sets_no_size_until_it_resizes(rig: Any) -> None:
+    from beyond_sandbox._held import Term
+    from beyond_sandbox.jobs import PtyJob
+
+    r = rig(Script("abcdef", cut_after=[2]))
+    job = PtyJob(r.jobs, "s", "aa", MARK, 0, 0, None, Term())
+    assert b"".join(_raw(c.data) for c in job.output()) == b"abcdef"
+    assert r.server.resizes == []
+    job.resize(90, 33)
+    assert [(c, rw) for c, rw, _ in r.server.resizes] == [(90, 33)]

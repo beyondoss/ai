@@ -34,6 +34,12 @@
 //! - M11 nothing else ends the handle as `SandboxGone` or `SessionEnded`: not a cut, a tick, a busy
 //!   answer, silence, or any answer that is not authoritative.
 //! - M13 a heartbeat, a chunk or a gap on a streaming handle never ends it.
+//! - M14 the terminal's size is on the server before any output is delivered: every delivery finds the
+//!   server's terminal at the latest size the consumer set, however many times the stream was cut, the
+//!   consumer resized while it was down, or another client changed the size while nobody was attached.
+//! - M15 a resize is sent only to a stream that is there: never while the stream reopens or after the job
+//!   ended, never for a handle that holds no terminal, never for a size outside the bounds, and never by a
+//!   start's echo (the start carried the size).
 //! - Witnesses (`sometimes`): the handle finishes after delivering the exit and removing the job; the front
 //!   stays down past the notice threshold and the handle still streams again; the caller's deadline ends it;
 //!   it ends `JobGone` when the id was reused; a gap is delivered in a chunk and with the exit; it reattaches
@@ -117,6 +123,10 @@ struct St {
     reattached: bool,
     ended: Option<Ended>,
     bad: u32,
+    /// The server's terminal size.
+    srv: (u16, u16),
+    /// The size the consumer last set: the environment's fact about what the handle must hold.
+    latest: (u16, u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,6 +148,8 @@ const B_GIVEUP: u32 = 1 << 8;
 const B_AUTH_ONE: u32 = 1 << 9;
 const B_AUTH_ONLY: u32 = 1 << 10;
 const B_LIVE_ENDS: u32 = 1 << 11;
+const B_SIZE: u32 = 1 << 12;
+const B_RESIZE: u32 = 1 << 13;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum A {
@@ -173,6 +185,12 @@ enum A {
     Reuse,
     /// The jitter draw.
     Draw(u32),
+    /// The consumer sets the terminal to `SIZES[i]`.
+    Resize(usize),
+    /// The consumer asks for a size outside the bounds.
+    ResizeBad,
+    /// Another client sets the server's terminal to `INTRUDER` while the handle (which holds the job) has no stream.
+    Intrude,
 }
 
 struct Cfg {
@@ -181,9 +199,30 @@ struct Cfg {
     remove_on_exit: bool,
     /// The endpoint predates marks.
     legacy: bool,
+    /// The consumer's resizes: none, of a handle that holds no terminal, or of a terminal's.
+    resize: Rz,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rz {
+    Off,
+    Plain,
+    Term,
+}
+
+/// The terminal's size when the job starts.
+const SIZE0: (u16, u16) = (80, 24);
+/// The sizes the consumer sets.
+const SIZES: [(u16, u16); 2] = [(100, 30), (80, 24)];
+/// The size another client sets while nobody is attached.
+const INTRUDER: (u16, u16) = (50, 20);
+
 impl Cfg {
+    /// The terminal the handle is built with.
+    fn pty(&self) -> Option<(u16, u16)> {
+        (self.resize == Rz::Term).then_some(SIZE0)
+    }
+
     fn init(&self) -> St {
         let (c, slot, held, incs) = match self.flow {
             Flow::Start => (
@@ -193,16 +232,27 @@ impl Cfg {
                     self.remove_on_exit,
                     0,
                     false,
+                    self.pty().is_some(),
                     false,
                     false,
-                    false,
+                    self.pty().map_or(0, |p| p.0),
+                    self.pty().map_or(0, |p| p.1),
                 ),
                 None,
                 None,
                 0,
             ),
             _ => (
-                State::for_attach(mark_of(0), 0, self.mode, self.remove_on_exit, 0),
+                State::for_attach(
+                    mark_of(0),
+                    0,
+                    self.mode,
+                    self.remove_on_exit,
+                    0,
+                    self.pty().is_some(),
+                    self.pty().map_or(0, |p| p.0),
+                    self.pty().map_or(0, |p| p.1),
+                ),
                 Some(Job {
                     inc: 0,
                     base: 0,
@@ -235,6 +285,8 @@ impl Cfg {
             reattached: false,
             ended: None,
             bad: 0,
+            srv: SIZE0,
+            latest: SIZE0,
         }
     }
 
@@ -286,7 +338,23 @@ impl Cfg {
                     s.conn = None;
                     s.in_flight = false;
                 }
+                Action::Resize { cols, rows } => {
+                    // M15: a resize goes only to a stream that is there, and is the size the consumer set.
+                    let asked = matches!(ev, Event::Resize { .. })
+                        && matches!(before.phase, Phase::Idle | Phase::Streaming);
+                    let at_open = matches!(ev, Event::Frame(Frame::Attached { .. }))
+                        && before.phase == Phase::Confirming
+                        && before.flow == Flow::Attach;
+                    if self.resize != Rz::Term || !(asked || at_open) || (cols, rows) != s.latest {
+                        s.bad |= B_RESIZE;
+                    }
+                    s.srv = (cols, rows);
+                }
                 Action::Deliver { at, len, dropped } => {
+                    if self.resize == Rz::Term && s.srv != s.latest {
+                        // M14: the terminal is not at the size the consumer set.
+                        s.bad |= B_SIZE;
+                    }
                     let k = conn_before
                         .clone()
                         .expect("a delivery without a connection");
@@ -423,6 +491,22 @@ impl Model for Cfg {
         }
         out.push(A::Close);
         out.push(A::Deadline);
+        // The terminal.
+        if self.resize != Rz::Off && s.held.is_some() {
+            for i in 0..SIZES.len() {
+                out.push(A::Resize(i));
+            }
+            out.push(A::ResizeBad);
+        }
+        if self.resize == Rz::Term
+            && s.slot.is_some()
+            && s.held.is_some()
+            && s.conn.is_none()
+            && !s.in_flight
+            && s.srv != INTRUDER
+        {
+            out.push(A::Intrude);
+        }
         // The shell's first request.
         if s.c.phase == Phase::Idle {
             out.push(A::Draw(0));
@@ -476,6 +560,19 @@ impl Model for Cfg {
     fn next_state(&self, s: &St, a: A) -> Option<St> {
         let mut n = s.clone();
         match a {
+            A::Resize(i) => {
+                let (cols, rows) = SIZES[i];
+                if self.resize == Rz::Term {
+                    n.latest = (cols, rows);
+                }
+                self.feed(&mut n, Event::Resize { cols, rows }, 0, 0);
+            }
+            A::ResizeBad => {
+                self.feed(&mut n, Event::Resize { cols: 0, rows: 5 }, 0, 0);
+            }
+            A::Intrude => {
+                n.srv = INTRUDER;
+            }
             A::Draw(d) => {
                 // Both ends of the jitter range are tried at every wait: see `Tick`.
                 self.feed(&mut n, Event::Go, 0, d);
@@ -666,6 +763,14 @@ impl Model for Cfg {
                 "M13 a heartbeat, chunk or gap on a streaming handle never ends it",
                 B_LIVE_ENDS
             ),
+            always!(
+                "M14 the terminal is at the size the consumer set before any output is delivered",
+                B_SIZE
+            ),
+            always!(
+                "M15 a resize goes only to a stream that is there, for a terminal, in bounds",
+                B_RESIZE
+            ),
         ];
         if self.legacy {
             p.push(Property::<Self>::sometimes(
@@ -685,14 +790,16 @@ impl Model for Cfg {
                 |_, s| s.ended == Some(Ended::Finished),
             ));
         }
-        p.push(Property::<Self>::sometimes(
-            "W3 the front is down past the notice and the handle streams again",
-            |_, s| {
-                s.peak > job_client::step::RECONNECTING_AFTER
-                    && s.reattached
-                    && s.c.phase == Phase::Streaming
-            },
-        ));
+        if self.resize == Rz::Off {
+            p.push(Property::<Self>::sometimes(
+                "W3 the front is down past the notice and the handle streams again",
+                |_, s| {
+                    s.peak > job_client::step::RECONNECTING_AFTER
+                        && s.reattached
+                        && s.c.phase == Phase::Streaming
+                },
+            ));
+        }
         if self.flow == Flow::Start {
             p.push(Property::<Self>::sometimes(
                 "W11 a start nothing answered ends with Transport",
@@ -738,6 +845,17 @@ impl Model for Cfg {
                 },
             ));
         }
+        if self.resize == Rz::Term {
+            p.push(Property::<Self>::sometimes(
+                "W13 a size set while the stream was down is on the server after the reattach",
+                |_, s| {
+                    s.reattached
+                        && s.c.phase == Phase::Streaming
+                        && s.latest != SIZE0
+                        && s.srv == s.latest
+                },
+            ));
+        }
         p.push(Property::<Self>::sometimes(
             "W7 the handle reattaches after a cut and streams",
             |_, s| s.reattached && s.c.phase == Phase::Streaming,
@@ -752,6 +870,8 @@ impl Cfg {
         match n.created_key {
             None => {
                 n.created_key = Some(key);
+                // The start carried the terminal's size: the job is born at it.
+                n.srv = SIZE0;
                 n.slot = Some(Job {
                     inc: n.incs,
                     base: 0,
@@ -787,7 +907,7 @@ impl Cfg {
                 Req::Start { .. } => Event::Frame(Frame::Started {
                     mark: mark_of(k.inc),
                     stdin: false,
-                    pty: false,
+                    pty: self.resize == Rz::Term,
                     key: false,
                 }),
                 _ => Event::Frame(Frame::Attached {
@@ -815,7 +935,10 @@ impl Cfg {
 }
 
 fn check(cfg: Cfg) -> usize {
-    let checker = cfg.checker().target_max_depth(44).spawn_bfs().join();
+    // A terminal's model multiplies the states by the sizes, so it explores the depth the size rows need
+    // (a cut, a resize while down, a reattach, output), not the twelve failed opens of `W3`.
+    let depth = if cfg.resize == Rz::Off { 44 } else { 26 };
+    let checker = cfg.checker().target_max_depth(depth).spawn_bfs().join();
     checker.assert_properties();
     checker.unique_state_count()
 }
@@ -827,6 +950,7 @@ fn the_model_attach_follow_remove() {
         mode: Mode::Follow,
         remove_on_exit: true,
         legacy: false,
+        resize: Rz::Off,
     });
     eprintln!("attach/follow/remove: {n} states");
 }
@@ -838,6 +962,7 @@ fn the_model_attach_watch_keep() {
         mode: Mode::Watch,
         remove_on_exit: false,
         legacy: false,
+        resize: Rz::Off,
     });
     eprintln!("attach/watch/keep: {n} states");
 }
@@ -849,6 +974,7 @@ fn the_model_start_follow() {
         mode: Mode::Follow,
         remove_on_exit: true,
         legacy: false,
+        resize: Rz::Off,
     });
     eprintln!("start/follow/remove: {n} states");
 }
@@ -860,8 +986,45 @@ fn the_model_legacy_endpoint() {
         mode: Mode::Follow,
         remove_on_exit: false,
         legacy: true,
+        resize: Rz::Off,
     });
     eprintln!("legacy: {n} states");
+}
+
+#[test]
+fn the_model_terminal_attach() {
+    let n = check(Cfg {
+        flow: Flow::Attach,
+        mode: Mode::Follow,
+        remove_on_exit: false,
+        legacy: false,
+        resize: Rz::Term,
+    });
+    eprintln!("terminal/attach/follow: {n} states");
+}
+
+#[test]
+fn the_model_terminal_start() {
+    let n = check(Cfg {
+        flow: Flow::Start,
+        mode: Mode::Follow,
+        remove_on_exit: false,
+        legacy: false,
+        resize: Rz::Term,
+    });
+    eprintln!("terminal/start/follow: {n} states");
+}
+
+#[test]
+fn the_model_plain_job_takes_no_size() {
+    let n = check(Cfg {
+        flow: Flow::Attach,
+        mode: Mode::Follow,
+        remove_on_exit: false,
+        legacy: false,
+        resize: Rz::Plain,
+    });
+    eprintln!("plain/attach/follow: {n} states");
 }
 
 #[test]

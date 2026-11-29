@@ -9,7 +9,7 @@ use crate::exec_endpoint::jobs::{
     JobError, JobId, JobScope, JobSpec, JobStatus, PtySize, SandboxJobs,
 };
 use crate::fs::shell::ShellFs;
-use crate::job::{Job, Made};
+use crate::job::{Job, Made, PtyJob};
 use crate::token::TokenSource;
 
 /// How long [`Command`] lets a command run unless told otherwise.
@@ -59,6 +59,7 @@ impl Jobs {
         S: Into<String>,
     {
         StartJob {
+            kind: std::marker::PhantomData,
             jobs: self,
             scope,
             id: None,
@@ -95,6 +96,7 @@ impl Jobs {
                 position: 0,
                 stdin: false,
                 pty: found.pty.is_some(),
+                size: None,
             },
         ))
     }
@@ -134,6 +136,7 @@ impl Jobs {
                 position: c.offset(),
                 stdin: false,
                 pty: live.pty.is_some(),
+                size: None,
             },
         ))
     }
@@ -165,15 +168,25 @@ impl std::ops::Deref for Jobs {
     }
 }
 
-/// A kept job as [`Jobs::start`] builds it. Configure it, then [`run`](Self::run).
-pub struct StartJob<'a> {
+/// A kept job as [`Jobs::start`] builds it. Configure it, then [`run`](Self::run): a [`Job`], or a [`PtyJob`]
+/// once [`pty`](Self::pty) was asked for.
+pub struct StartJob<'a, K = Plain> {
+    kind: std::marker::PhantomData<K>,
     jobs: &'a Jobs,
     scope: &'a JobScope,
     id: Option<JobId>,
     spec: JobSpec,
 }
 
-impl StartJob<'_> {
+/// A job that is not on a terminal ([`StartJob`]'s kind).
+#[derive(Clone, Copy, Debug)]
+pub struct Plain;
+
+/// A job on a terminal ([`StartJob`]'s kind once [`StartJob::pty`] was asked for).
+#[derive(Clone, Copy, Debug)]
+pub struct OnTerminal;
+
+impl<'a, K> StartJob<'a, K> {
     /// The job's name in its scope (omitted: a fresh one). An id that exists is [`JobError::Exists`].
     pub fn id(mut self, id: JobId) -> Self {
         self.id = Some(id);
@@ -204,10 +217,18 @@ impl StartJob<'_> {
         self
     }
 
-    /// Run on a terminal of this size; its output is one stream and stdin is the terminal's input.
-    pub fn pty(mut self, size: PtySize) -> Self {
-        self.spec.pty = Some(size);
-        self
+    /// Run on a terminal of this size; its output is one stream and stdin is the terminal's input. What
+    /// [`run`](StartJob::run) returns is then a [`PtyJob`], the one handle that can [`resize`](PtyJob::resize).
+    pub fn pty(self, size: PtySize) -> StartJob<'a, OnTerminal> {
+        let mut spec = self.spec;
+        spec.pty = Some(size);
+        StartJob {
+            kind: std::marker::PhantomData,
+            jobs: self.jobs,
+            scope: self.scope,
+            id: self.id,
+            spec,
+        }
     }
 
     /// The start's idempotency key (see [`JobSpec::idempotency_key`]); omitted, one is generated for each `run`.
@@ -216,8 +237,7 @@ impl StartJob<'_> {
         self
     }
 
-    /// Start the kept job; returns its handle once it runs.
-    pub async fn run(self) -> std::io::Result<Job> {
+    async fn start(self) -> std::io::Result<Job> {
         let id = self.id.unwrap_or_else(JobId::fresh);
         let started = self.jobs.start_kept(self.scope, &id, &self.spec).await?;
         Ok(Job::new(
@@ -230,8 +250,25 @@ impl StartJob<'_> {
                 position: 0,
                 stdin: self.spec.stdin_open || self.spec.pty.is_some(),
                 pty: self.spec.pty.is_some(),
+                size: self.spec.pty,
             },
         ))
+    }
+}
+
+impl StartJob<'_, Plain> {
+    /// Start the kept job; returns its handle once it runs.
+    pub async fn run(self) -> std::io::Result<Job> {
+        self.start().await
+    }
+}
+
+impl StartJob<'_, OnTerminal> {
+    /// Start the kept job on its terminal; returns its handle once it runs.
+    pub async fn run(self) -> std::io::Result<PtyJob> {
+        self.start().await?.into_pty().map_err(|_| {
+            std::io::Error::other("job start: a terminal was asked for and the handle holds none")
+        })
     }
 }
 

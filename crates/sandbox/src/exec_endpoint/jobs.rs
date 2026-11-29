@@ -180,6 +180,34 @@ impl PtySize {
     }
 }
 
+/// The latest size a terminal handle set, shared by the handle and by every stream it follows with: the stream
+/// keeps it across cuts and sends it after each reattach (the client kernel's `Z1`). `0` is none known.
+#[derive(Debug, Default)]
+pub struct TermSize(std::sync::atomic::AtomicU32);
+
+impl TermSize {
+    /// A terminal of this size, or of none known.
+    pub fn new(size: Option<PtySize>) -> Self {
+        let t = Self::default();
+        if let Some(s) = size {
+            t.set(s);
+        }
+        t
+    }
+
+    /// The latest size set, `(0, 0)` when none was.
+    pub fn get(&self) -> (u16, u16) {
+        let v = self.0.load(std::sync::atomic::Ordering::Acquire);
+        ((v >> 16) as u16, (v & 0xffff) as u16)
+    }
+
+    /// Record `size` as the latest.
+    pub fn set(&self, size: PtySize) {
+        let v = (u32::from(size.cols) << 16) | u32::from(size.rows);
+        self.0.store(v, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// A terminal job's size as `list` and `read` report it, and whether its terminal is still held
 /// (`open` is false once its keeper is gone).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +611,8 @@ pub trait SandboxJobs: Send + Sync {
     /// error and nothing is streamed) and whether to carry output (`false`: a status-only attach, which
     /// starts at the job's current end). The first event is [`JobEvent::Attached`]. `remove` deletes this
     /// incarnation once its end was taken (the client kernel's remove-on-exit-read), and never another's.
+    /// `term` is the terminal handle's latest size (`None`: the job is not on a terminal, or the caller is
+    /// not its handle): the stream sends it after every attach, before any output.
     #[allow(clippy::too_many_arguments)] // the request's parts, each used once
     async fn follow_marked(
         &self,
@@ -592,6 +622,7 @@ pub trait SandboxJobs: Send + Sync {
         mark: Option<&str>,
         output: bool,
         remove: bool,
+        term: Option<&TermSize>,
         events: EventSink<'_>,
     ) -> std::io::Result<JobEnd>;
 

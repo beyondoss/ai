@@ -136,10 +136,10 @@ done
 '''
 
 [tasks."test:job-client-model-mutants"]
-description = "The step model (crates/job-client/tests/step_model.rs) under each step mutation it can reach, and the write model (tests/write_model.rs) under each write mutation it can reach: every run must go red. Under it the model (M10, M11) also goes red for mut_gone_ignored and mut_gone_on_silence, and M13 for mut_heartbeat_ends. The mutations no model state reaches (an offset near u64::MAX, the classification rows, the wait cap, the silence limit) are Verus's alone. Pairs with `verify:job-client-mutants`."
+description = "The step model (crates/job-client/tests/step_model.rs) under each step mutation it can reach, and the write model (tests/write_model.rs) under each write mutation it can reach: every run must go red. Under it the model (M10, M11) also goes red for mut_gone_ignored and mut_gone_on_silence, and M13 for mut_heartbeat_ends. The mutations no model state reaches (an offset near u64::MAX, the classification rows, the wait cap, the silence limit, `mut_resize_after_attached`: the size still precedes every delivery) are Verus's alone. Pairs with `verify:job-client-mutants`."
 run = '''
 set -u
-for m in mut_reattach_from_zero mut_gap_not_counted mut_trailing_gap_dropped mut_echo_mark_unchecked mut_echo_skipped mut_reattach_after_exit mut_remove_on_exit_frame mut_remove_unscoped mut_exit_taken_stalls mut_backoff_never_reopens mut_start_fresh_key mut_start_lost_gives_up mut_unanswered_start_retries mut_heartbeat_ends mut_watch_delivers mut_close_removes mut_gives_up_on_budget mut_gone_ignored mut_gone_on_silence; do
+for m in mut_reattach_from_zero mut_gap_not_counted mut_trailing_gap_dropped mut_echo_mark_unchecked mut_echo_skipped mut_reattach_after_exit mut_remove_on_exit_frame mut_remove_unscoped mut_exit_taken_stalls mut_backoff_never_reopens mut_start_fresh_key mut_start_lost_gives_up mut_unanswered_start_retries mut_heartbeat_ends mut_watch_delivers mut_close_removes mut_gives_up_on_budget mut_gone_ignored mut_gone_on_silence mut_resize_dropped_on_reopen mut_resize_not_sent_now mut_resize_held_sent mut_resize_ended_sent mut_resize_stale_size mut_resize_invalid_taken mut_resize_on_plain_job mut_resize_on_start_echo; do
   if cargo test -p beyond-job-client --locked --features "$m" --test step_model >/dev/null 2>&1; then
     echo "model stayed green under $m" >&2; exit 1
   fi

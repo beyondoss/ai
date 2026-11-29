@@ -255,6 +255,12 @@ pub struct State {
     pub until_ms: u64,
     /// The heartbeat the request chose, whole seconds; 0 for the default.
     pub beat_s: u32,
+    /// The handle holds a terminal's job: only a terminal takes a size. Never changes.
+    pub term: bool,
+    /// The latest size set on the terminal, as the handle knows it: columns and rows, both `0` when no size
+    /// is known (a handle that was not told one, or that holds no terminal). Only [`Event::Resize`] changes it.
+    pub cols: u16,
+    pub rows: u16,
 }
 
 /// What the stream's frames said, already decoded by the shell's codec. Payload bytes stay in the shell.
@@ -318,6 +324,8 @@ pub enum Event {
     Close,
     /// The caller's deadline passed. The shell owns the clock for it; the kernel only obeys.
     Deadline,
+    /// The consumer set the terminal's size.
+    Resize { cols: u16, rows: u16 },
 }
 
 /// What the shell does.
@@ -355,6 +363,8 @@ pub enum Action {
     Finish,
     /// Finish: the consumer stopped.
     Detached,
+    /// Set the terminal's size to this (the wire's `resize`, absolute, so a send twice changes nothing).
+    Resize { cols: u16, rows: u16 },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -398,6 +408,28 @@ pub open spec fn wf(s: State) -> bool {
     &&& (s.phase is Streaming || s.phase is ExitHeld) ==> s.flow is Attach
     &&& s.phase is Confirming ==> !(s.flow is Remove)
     &&& s.phase is Idle ==> !(s.flow is Remove)
+    &&& size_ok(s)
+}
+
+/// A terminal's columns and rows are each 1 to 1024.
+pub open spec fn in_bounds(cols: int, rows: int) -> bool {
+    1 <= cols && cols <= 1024 && 1 <= rows && rows <= 1024
+}
+
+/// The held size is both zero (none known) or inside the bounds, and only a terminal holds one.
+pub open spec fn size_ok(s: State) -> bool {
+    &&& (s.cols == 0) == (s.rows == 0)
+    &&& s.cols > 0 ==> (s.term && in_bounds(s.cols as int, s.rows as int))
+}
+
+/// How many actions a reattach's echo sends for the terminal's size: one when the handle knows it (Z1).
+pub open spec fn resent(s: State) -> int {
+    if s.term && s.cols > 0 { 1 } else { 0 }
+}
+
+/// A handle that holds the job and whose stream is not reopening: a request about the job goes out now.
+pub open spec fn sends_now(s: State) -> bool {
+    s.phase is Idle || s.phase is Streaming
 }
 
 /// The events the shell builds are well formed: a mark in a frame is at most 32 bytes.
@@ -790,8 +822,8 @@ pub open spec fn post_surface(s: State, ev: Event, s2: State, out: Seq<Action>) 
     }
     &&& (s.phase is Confirming && s.flow is Start && s2.phase is Streaming) ==> (out.len() == 1 && out[0] is Started)
     &&& (s.phase is Confirming && s.flow is Attach && s2.phase is Streaming) ==> {
-        &&& s.announced ==> out.len() == 0
-        &&& !s.announced ==> (out.len() == 1 && out[0] is Attached)
+        &&& s.announced ==> out.len() == resent(s)
+        &&& !s.announced ==> (out.len() == resent(s) + 1 && out[resent(s)] is Attached)
     }
     &&& (s.phase is Confirming && s.flow is Start && s.stdin_open && is_started_frame(ev) && !echo_stdin(ev)
         && echo_mark(ev).len > 0 && (s.mark.len == 0 || echo_mark(ev) == s.mark)) ==> fails_with(out, Fault::NotOffered)
@@ -1038,6 +1070,58 @@ pub open spec fn post_only_these_end(s: State, ev: Event, s2: State, out: Seq<Ac
     }
 }
 
+/// Z: the terminal's size. A handle that holds a terminal's job keeps the latest size it was given and sends
+/// it where the sandbox must have it.
+///
+/// - Z1 open: every reattach's accepted echo sends the held size first, before anything else the step does
+///   and so before any output the stream carries (a delivery only ever comes from a step that began
+///   streaming, which comes later).
+/// - Z2 now: a valid resize of a handle that holds the job and is not reopening is sent at once, and is
+///   the held size. It is also the completeness of the refusal in Z5: every valid size is taken.
+/// - Z3 held: while the stream reopens, or after the job ended, the size is kept and nothing is sent.
+/// - Z4 last wins: the held size is the last valid size given, and a step that is not a resize leaves it.
+/// - Z5 bounds: a size outside 1 to 1024, or any resize of a handle that is not a terminal's, or one
+///   that holds no job yet (a start), changes nothing and sends nothing.
+/// - Z6 plain: a handle that is not a terminal's holds no size and never sends one.
+/// - Z7 start: a start's echo sends none: the start carried the size.
+/// - Z8 only these: a resize is sent only by Z1 or Z2, and it is the held size, never an older one.
+pub open spec fn post_resize(s: State, ev: Event, s2: State, out: Seq<Action>) -> bool {
+    &&& s2.term == s.term
+    &&& (!(ev is Resize) ==> (s2.cols == s.cols && s2.rows == s.rows))
+    &&& (!s.term ==> (s2.cols == 0 && s2.rows == 0))
+    // Z2, Z3, Z4.
+    &&& (ev is Resize && s.term && !(s.flow is Start) && !(s.phase is Done)
+        && in_bounds(ev->Resize_cols as int, ev->Resize_rows as int)) ==> {
+        &&& s2.cols == ev->Resize_cols && s2.rows == ev->Resize_rows
+        &&& sends_now(s) ==> out == seq![Action::Resize { cols: ev->Resize_cols, rows: ev->Resize_rows }]
+        &&& !sends_now(s) ==> out.len() == 0
+    }
+    // Z5.
+    &&& (ev is Resize && !(s.term && !(s.flow is Start) && !(s.phase is Done)
+        && in_bounds(ev->Resize_cols as int, ev->Resize_rows as int))) ==> {
+        &&& s2 == s
+        &&& out.len() == 0
+    }
+    // Z1.
+    &&& (s.phase is Confirming && s.flow is Attach && s2.phase is Streaming && s.term && s.cols > 0) ==> {
+        &&& out.len() >= 1
+        &&& out[0] == (Action::Resize { cols: s.cols, rows: s.rows })
+    }
+    // Z7.
+    &&& (s.phase is Confirming && s.flow is Start) ==> forall|i: int| 0 <= i < out.len() ==> !(#[trigger] out[i] is Resize)
+    // Z6, Z8.
+    &&& forall|i: int| 0 <= i < out.len() ==> match #[trigger] out[i] {
+        Action::Resize { cols, rows } => {
+            &&& s.term
+            &&& cols == s2.cols && rows == s2.rows
+            &&& in_bounds(cols as int, rows as int)
+            &&& ((ev is Resize && sends_now(s)) || (i == 0 && s.phase is Confirming && s.flow is Attach
+                && s2.phase is Streaming && ev is Frame))
+        },
+        _ => true,
+    }
+}
+
 /// Everything `step` promises.
 pub open spec fn step_post(s: State, ev: Event, now: u64, s2: State, out: Seq<Action>) -> bool {
     &&& wf(s2)
@@ -1056,6 +1140,7 @@ pub open spec fn step_post(s: State, ev: Event, now: u64, s2: State, out: Seq<Ac
     &&& post_end(s, ev, s2, out)
     &&& post_only_these_end(s, ev, s2, out)
     &&& post_unreached(s, ev, s2, out)
+    &&& post_resize(s, ev, s2, out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1494,6 +1579,54 @@ fn open_action(s: State, draw_key: u64) -> (r: (State, Vec<Action>))
 // The step, one function per phase.
 // ---------------------------------------------------------------------------------------------
 
+/// The consumer set the terminal's size. A handle that holds a terminal's job (not a start's, which holds
+/// none yet) and is given a size inside the bounds keeps it, as the latest, and sends it at once unless its
+/// stream is reopening or the job ended: then it is sent by the echo that confirms the reattach (Z1).
+fn resize(s: State, cols: u16, rows: u16) -> (r: (State, Vec<Action>))
+    requires
+        wf(s),
+        !(s.phase is Done),
+    ensures
+        wf(r.0),
+        (s.term && !(s.flow is Start) && in_bounds(cols as int, rows as int)) ==> {
+            &&& r.0 == (State { cols, rows, ..s })
+            &&& sends_now(s) ==> r.1@ == seq![Action::Resize { cols, rows }]
+            &&& !sends_now(s) ==> r.1@.len() == 0
+        },
+        !(s.term && !(s.flow is Start) && in_bounds(cols as int, rows as int)) ==> (r.0 == s && r.1@.len() == 0),
+{
+    let mut out = Vec::new();
+    let in_range = if cfg!(feature = "mut_resize_invalid_taken") {
+        cols <= 1024 && rows <= 1024
+    } else {
+        1 <= cols && cols <= 1024 && 1 <= rows && rows <= 1024
+    };
+    if !s.term || matches!(s.flow, Flow::Start) || !in_range {
+        return (s, out);
+    }
+    let mut t = s;
+    if !cfg!(feature = "mut_resize_stale_size") {
+        t.cols = cols;
+        t.rows = rows;
+    }
+    let live = matches!(s.phase, Phase::Idle) || matches!(s.phase, Phase::Streaming);
+    let ended = matches!(s.phase, Phase::ExitHeld) || matches!(s.phase, Phase::Removing)
+        || (matches!(s.phase, Phase::Backoff) && matches!(s.flow, Flow::Remove));
+    let send = if cfg!(feature = "mut_resize_not_sent_now") {
+        false
+    } else if cfg!(feature = "mut_resize_held_sent") {
+        !ended
+    } else if cfg!(feature = "mut_resize_ended_sent") {
+        live || ended
+    } else {
+        live
+    };
+    if send {
+        out.push(Action::Resize { cols, rows });
+    }
+    (t, out)
+}
+
 #[allow(unused_variables)]
 /// A close or the caller's deadline, from any phase but done: detach (a close never removes or kills), or
 /// fail with `Deadline` carrying the cursor.
@@ -1521,6 +1654,7 @@ fn step_close(s: State, ev: Event, now: u64) -> (r: (State, Vec<Action>))
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     let open = matches!(s.phase, Phase::Starting) || matches!(s.phase, Phase::Opening)
         || matches!(s.phase, Phase::Confirming) || matches!(s.phase, Phase::Streaming)
@@ -1544,6 +1678,7 @@ fn step_idle(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Action
         s.phase is Idle,
         !(ev is Close),
         !(ev is Deadline),
+        !(ev is Resize),
     ensures
         wf(r.0),
         post_offsets(s, ev, r.0, r.1@),
@@ -1562,6 +1697,7 @@ fn step_idle(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Action
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     if matches!(ev, Event::Go) {
         return open_action(s, draw as u64);
@@ -1576,6 +1712,7 @@ fn step_backoff(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Act
         s.phase is Backoff,
         !(ev is Close),
         !(ev is Deadline),
+        !(ev is Resize),
     ensures
         wf(r.0),
         post_offsets(s, ev, r.0, r.1@),
@@ -1594,6 +1731,7 @@ fn step_backoff(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Act
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     if matches!(ev, Event::Tick) {
         if now >= s.until_ms {
@@ -1631,6 +1769,7 @@ fn step_request(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Act
         s.phase is Starting || s.phase is Opening || s.phase is Removing,
         !(ev is Close),
         !(ev is Deadline),
+        !(ev is Resize),
     ensures
         wf(r.0),
         post_offsets(s, ev, r.0, r.1@),
@@ -1649,6 +1788,7 @@ fn step_request(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Act
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     let s = mark_reached(s, ev);
     match ev {
@@ -1705,6 +1845,7 @@ fn step_request(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Act
 }
 
 /// The stream is open and its first frame has not come: it must be the echo.
+#[verifier::rlimit(100)]
 fn step_confirming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Action>))
     requires
         wf(s),
@@ -1712,6 +1853,7 @@ fn step_confirming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<
         s.phase is Confirming,
         !(ev is Close),
         !(ev is Deadline),
+        !(ev is Resize),
     ensures
         wf(r.0),
         post_offsets(s, ev, r.0, r.1@),
@@ -1730,6 +1872,7 @@ fn step_confirming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     match ev {
         Event::Frame(f) => match f {
@@ -1745,10 +1888,21 @@ fn step_confirming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<
                 } else {
                     let t = streaming(s, mark, from - s.offset);
                     let mut out = Vec::new();
+                    // Z1: the size goes first, so before any output the stream carries.
+                    let resend = s.term && s.cols > 0 && !cfg!(feature = "mut_resize_dropped_on_reopen");
+                    if resend && !cfg!(feature = "mut_resize_after_attached") {
+                        out.push(Action::Resize { cols: s.cols, rows: s.rows });
+                    }
                     if !s.announced || cfg!(feature = "mut_attached_repeated") {
                         if !cfg!(feature = "mut_attached_not_told") {
                             out.push(Action::Attached { mark, from });
                         }
+                    }
+                    if resend && cfg!(feature = "mut_resize_after_attached") {
+                        out.push(Action::Resize { cols: s.cols, rows: s.rows });
+                    }
+                    if cfg!(feature = "mut_resize_on_plain_job") && !s.term {
+                        out.push(Action::Resize { cols: 80, rows: 24 });
                     }
                     (t, out)
                 }
@@ -1769,6 +1923,10 @@ fn step_confirming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<
                 } else {
                     let t = streaming(s, mark, 0);
                     let mut out = Vec::new();
+                    // Z7: the start carried the size, so the echo sends none.
+                    if cfg!(feature = "mut_resize_on_start_echo") && s.term && s.cols > 0 {
+                        out.push(Action::Resize { cols: s.cols, rows: s.rows });
+                    }
                     out.push(Action::Started { mark, stdin, pty });
                     (t, out)
                 }
@@ -1789,6 +1947,7 @@ fn step_streaming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<A
         s.phase is Streaming,
         !(ev is Close),
         !(ev is Deadline),
+        !(ev is Resize),
     ensures
         wf(r.0),
         post_offsets(s, ev, r.0, r.1@),
@@ -1807,6 +1966,7 @@ fn step_streaming(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<A
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     match ev {
         Event::Frame(f) => match f {
@@ -1902,6 +2062,7 @@ fn step_exit_held(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<A
         s.phase is ExitHeld,
         !(ev is Close),
         !(ev is Deadline),
+        !(ev is Resize),
     ensures
         wf(r.0),
         post_offsets(s, ev, r.0, r.1@),
@@ -1920,6 +2081,7 @@ fn step_exit_held(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<A
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     match ev {
         Event::ExitTaken => {
@@ -1978,12 +2140,16 @@ pub fn step(s: State, ev: Event, now: u64, draw: u32) -> (r: (State, Vec<Action>
         post_only_these_end(s, ev, r.0, r.1@),
         post_unreached(s, ev, r.0, r.1@),
         post_surface(s, ev, r.0, r.1@),
+        post_resize(s, ev, r.0, r.1@),
 {
     if matches!(s.phase, Phase::Done) {
         return (s, Vec::new());
     }
     if matches!(ev, Event::Close) || matches!(ev, Event::Deadline) {
         return step_close(s, ev, now);
+    }
+    if let Event::Resize { cols, rows } = ev {
+        return resize(s, cols, rows);
     }
     let r = match s.phase {
         Phase::Idle => step_idle(s, ev, now, draw),
@@ -2108,6 +2274,44 @@ pub proof fn lemma_unreachable_never_ends(s: State, ev: Event, now: u64, s2: Sta
 {
 }
 
+/// Z-complete (the completeness partner of Z5's refusals): a valid size given to a terminal handle that holds
+/// the job is always taken as the latest, and is sent at once unless the stream reopens or the job ended, so
+/// a retry of the same resize never meets a refusal. Stateless: no fairness is assumed.
+pub proof fn lemma_resize_complete(s: State, ev: Event, now: u64, s2: State, out: Seq<Action>)
+    requires
+        wf(s),
+        s.term,
+        !(s.flow is Start),
+        !(s.phase is Done),
+        ev is Resize,
+        in_bounds(ev->Resize_cols as int, ev->Resize_rows as int),
+        step_post(s, ev, now, s2, out),
+    ensures
+        s2.cols == ev->Resize_cols && s2.rows == ev->Resize_rows,
+        sends_now(s) ==> out == seq![Action::Resize { cols: ev->Resize_cols, rows: ev->Resize_rows }],
+{
+}
+
+/// Z-open: the step that begins streaming a terminal's reattach sends the held size first and delivers no
+/// output; every delivery comes from a step that began already streaming, so the size is on its way before
+/// any output is handed over.
+pub proof fn lemma_resize_before_output(s: State, ev: Event, now: u64, s2: State, out: Seq<Action>)
+    requires
+        wf(s),
+        wf_ev(ev),
+        s.phase is Confirming,
+        s.flow is Attach,
+        s2.phase is Streaming,
+        s.term,
+        s.cols > 0,
+        step_post(s, ev, now, s2, out),
+    ensures
+        out.len() >= 1,
+        out[0] == (Action::Resize { cols: s.cols, rows: s.rows }),
+        forall|i: int| 0 <= i < out.len() ==> !is_delivery(#[trigger] out[i]),
+{
+}
+
 } // verus!
 
 impl Mark {
@@ -2117,8 +2321,19 @@ impl Mark {
     }
 }
 
+/// The `(term, cols, rows)` a handle starts with, from what a host hands over: `on` says the job is on a terminal,
+/// and `cols` by `rows` is the size the handle holds (a size outside 1 to 1024 is none: both 0).
+fn term_fields(on: bool, cols: u16, rows: u16) -> (bool, u16, u16) {
+    if on && (1..=1024).contains(&cols) && (1..=1024).contains(&rows) {
+        (true, cols, rows)
+    } else {
+        (on, 0, 0)
+    }
+}
+
 impl State {
-    /// A handle that starts a job. `key` is the shell's handle for the idempotency key it holds.
+    /// A handle that starts a job. `key` is the shell's handle for the idempotency key it holds. `pty_open` is
+    /// the start asking for a terminal, of `cols` by `rows`.
     #[allow(clippy::too_many_arguments)] // one start policy, a flag per echo it must see
     pub fn for_start(
         key: u64,
@@ -2129,7 +2344,10 @@ impl State {
         pty_open: bool,
         key_sent: bool,
         kept: bool,
+        cols: u16,
+        rows: u16,
     ) -> State {
+        let (term, cols, rows) = term_fields(pty_open, cols, rows);
         State {
             phase: Phase::Idle,
             flow: Flow::Start,
@@ -2149,17 +2367,26 @@ impl State {
             since_ms: 0,
             until_ms: 0,
             beat_s,
+            term,
+            cols,
+            rows,
         }
     }
 
-    /// A handle that attaches to an incarnation (`mark`, or any at all when its length is 0) at `offset`.
+    /// A handle that attaches to an incarnation (`mark`, or any at all when its length is 0) at `offset`. `term`
+    /// says the job is on a terminal, and `cols` by `rows` is the size the handle last set (0 and 0: none).
+    #[allow(clippy::too_many_arguments)] // one attach policy
     pub fn for_attach(
         mark: Mark,
         offset: u64,
         mode: Mode,
         remove_on_exit: bool,
         beat_s: u32,
+        term: bool,
+        cols: u16,
+        rows: u16,
     ) -> State {
+        let (term, cols, rows) = term_fields(term, cols, rows);
         State {
             phase: Phase::Idle,
             flow: Flow::Attach,
@@ -2179,13 +2406,34 @@ impl State {
             since_ms: 0,
             until_ms: 0,
             beat_s,
+            term,
+            cols,
+            rows,
         }
     }
 
     /// A handle that resumes the incarnation and offset a cursor names.
-    pub fn for_cursor(c: &crate::Cursor, mode: Mode, remove_on_exit: bool, beat_s: u32) -> State {
+    #[allow(clippy::too_many_arguments)] // one attach policy, and the cursor
+    pub fn for_cursor(
+        c: &crate::Cursor,
+        mode: Mode,
+        remove_on_exit: bool,
+        beat_s: u32,
+        term: bool,
+        cols: u16,
+        rows: u16,
+    ) -> State {
         let mark = Mark::from_bytes(c.mark()).unwrap_or(Mark { len: 0, b: [0; 32] });
-        State::for_attach(mark, c.offset(), mode, remove_on_exit, beat_s)
+        State::for_attach(
+            mark,
+            c.offset(),
+            mode,
+            remove_on_exit,
+            beat_s,
+            term,
+            cols,
+            rows,
+        )
     }
 }
 
@@ -2310,7 +2558,7 @@ mod tests {
     #[test]
     fn a_handle_resumed_from_a_cursor_reopens_at_its_offset_and_mark() {
         let c = crate::Cursor::from_parts("sess-1", "a1b2c3", "00ff1a", 4096).unwrap();
-        let s = State::for_cursor(&c, Mode::Follow, false, 0);
+        let s = State::for_cursor(&c, Mode::Follow, false, 0, false, 0, 0);
         let (s, acts) = step(s, Event::Go, 0, 0);
         assert_eq!(s.phase, Phase::Opening);
         assert_eq!(

@@ -9,6 +9,7 @@ import contextlib
 import json
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,6 +55,8 @@ class Server:
         self.attaches: list[dict[str, Any]] = []
         self.starts: list[dict[str, Any]] = []
         self.kills: list[dict[str, Any]] = []
+        #: Every ``resize`` request: columns, rows and the time it arrived.
+        self.resizes: list[tuple[int, int, int]] = []
         self.beats: list[str | None] = []
         self._cuts = list(script.cut_after)
         self._refuse = list(script.refuse)
@@ -96,6 +99,9 @@ class Server:
                 }
                 return self._json(h, 200, echo)
             return self._stream(h, 0, True, job.get("idempotency_key"))
+        if job["op"] == "resize":
+            self.resizes.append((job["cols"], job["rows"], time.perf_counter_ns()))
+            return self._json(h, 200, {"cols": job["cols"], "rows": job["rows"]})
         if job["op"] == "kill":
             self.kills.append(job)
             return self._json(h, 200, {"survivors": []})
