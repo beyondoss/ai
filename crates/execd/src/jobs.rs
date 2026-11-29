@@ -26,9 +26,9 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nix::sys::signal::Signal;
@@ -2322,6 +2322,8 @@ struct Tailing {
     /// The unfinished chunk, on disk beside the ring ([`Journal`]).
     journal: Mutex<Journal>,
     done: tokio_util::sync::CancellationToken,
+    /// An inline batch of this job's tail ran long: the tail stays off the runtime ([`kernel::tail::tail_slow`]).
+    slow: AtomicBool,
 }
 
 impl Tailing {
@@ -2338,6 +2340,7 @@ impl Tailing {
             tail: Mutex::new(tail),
             journal: Mutex::new(journal),
             done: tokio_util::sync::CancellationToken::new(),
+            slow: AtomicBool::new(false),
         });
         let task = t.clone();
         let handle = tokio::spawn(async move {
@@ -2364,13 +2367,36 @@ impl Tailing {
     /// batch of [`tail::ROUNDS`] rounds at a time, each batch holding one of [`crate::DISK_WRITERS`]
     /// permits, so a slow disk stalls this job's tail and nobody else and the threads are bounded
     /// however many jobs write. A batch that finds no permit waits for one (logged at debug).
+    ///
+    /// One exception, the kernel's ([`kernel::tail::tail_inline`]): a job with a stream open, whose inline
+    /// batches were never slow, reads its first [`kernel::tail::INLINE_BYTES`] per stream on the runtime,
+    /// without the hop to a writer thread and back (the wait that decides a terminal's echo). Everything
+    /// after that first round is the off-runtime path above, so a burst, a job nobody waits on and a
+    /// slow disk never hold the runtime for more than that one small round.
     async fn flush(self: &Arc<Self>) -> bool {
+        let mut inline_done = 0;
         loop {
+            let slow = self.slow.load(Ordering::Relaxed);
+            let attached = locked(&self.cell).streams > 0;
             let drained = if cfg!(feature = "mut_tail_write_inline") {
                 // The path this replaced, kept only so its red run survives: the batch on the
                 // runtime, one round at a time (`tests/faults.rs`
                 // `a_stuck_output_write_does_not_stall_an_unrelated_caller`).
-                self.drain_batch(1)
+                self.drain_batch(1, tail::STEP)
+            } else if kernel::tail::tail_inline(attached, slow, inline_done) {
+                inline_done += 1;
+                let began = Instant::now();
+                let drained = self.drain_batch(1, kernel::tail::INLINE_BYTES);
+                let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let slow = kernel::tail::tail_slow(slow, us);
+                if slow {
+                    self.slow.store(true, Ordering::Relaxed);
+                    crate::log_debug!(
+                        "an inline tail batch took {us} us; this job's tail runs off the runtime from now on mark={}",
+                        locked(&self.cell).mark
+                    );
+                }
+                drained
             } else {
                 let slot = match self.ctx.disk_slots.try_acquire() {
                     Ok(slot) => slot,
@@ -2387,7 +2413,8 @@ impl Tailing {
                     }
                 };
                 let this = self.clone();
-                let drained = proc::off_runtime(move || this.drain_batch(tail::ROUNDS)).await;
+                let drained =
+                    proc::off_runtime(move || this.drain_batch(tail::ROUNDS, tail::STEP)).await;
                 drop(slot);
                 drained
             };
@@ -2404,10 +2431,10 @@ impl Tailing {
         }
     }
 
-    fn drain_batch(&self, rounds: usize) -> Drained {
+    fn drain_batch(&self, rounds: usize, read: usize) -> Drained {
         let mut tail = locked(&self.tail);
         let mut gated = false;
-        tail.drain_batch(rounds, |data, stderr| {
+        tail.drain_batch(rounds, read, |data, stderr| {
             if !gated {
                 gated = true;
                 tail_gate();

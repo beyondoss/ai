@@ -44,7 +44,7 @@ use tokio::sync::Notify;
 use crate::proc::locked;
 
 /// Bytes read at once, and the step in which read bytes are returned to the filesystem.
-const STEP: usize = 64 * 1024;
+pub(crate) const STEP: usize = 64 * 1024;
 
 /// One job's spool directory, named relative to its held base (`spool::Base`): its files are made
 /// through a descriptor of the directory itself, and every later open goes through the base's
@@ -274,32 +274,42 @@ impl Tail {
     /// Read both files, a buffer from each in turn so neither starves the other, and hand each
     /// piece to `sink` (`stderr` for the `err` file). `sink` returns `false` to stop (the job is
     /// gone); then so does this. At most `rounds` rounds per call, so a job writing flat out gives
-    /// the caller a turn between batches. Blocking: the sink writes the ring's chunks and journal,
+    /// the caller a turn between batches. Each read takes at most `read` bytes (at most [`STEP`]).
+    /// Blocking: the sink writes the ring's chunks and journal,
     /// and this punches the files.
     pub fn drain_batch(
         &mut self,
         rounds: usize,
+        read: usize,
         mut sink: impl FnMut(&[u8], bool) -> bool,
     ) -> Drained {
         for _ in 0..rounds {
-            let mut any = false;
+            let want = read.min(STEP);
+            // A read that filled its buffer may have left bytes behind; one that did not reached the
+            // end of its file. A round with no full read has therefore read both files to their ends
+            // (a byte written after is a new event for the hub), so the batch is idle without one more
+            // round of empty reads.
+            let mut full = false;
             for (i, s) in self.streams.iter_mut().enumerate() {
-                let n = match s.file.read_at(&mut self.buf, s.off) {
+                let n = match s.file.read_at(&mut self.buf[..want], s.off) {
                     Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        full = true;
+                        continue;
+                    }
                     Err(_) => 0,
                 };
                 if n == 0 {
                     continue;
                 }
-                any = true;
+                full |= n == want;
                 s.off += n as u64;
                 if !sink(&self.buf[..n], i == 1) {
                     return Drained::Stopped;
                 }
                 s.punch(&mut self.warned);
             }
-            if !any {
+            if !full {
                 return Drained::Idle;
             }
         }

@@ -707,6 +707,42 @@ async fn a_stuck_output_write_does_not_stall_an_unrelated_caller() {
     wipe(&e).await;
 }
 
+/// A job with a reader waiting runs its first small batch on the runtime (`execd_jobs::tail::tail_inline`),
+/// so a write that then takes long (held at the gate for 100 ms, then let go) marks the job slow
+/// (`tail_slow`) and every later batch of that job goes off the runtime: with the disk stuck again, an
+/// unrelated caller is still served. Red under `mut_tail_slow_never`, where the job stays inline and the
+/// second stuck write leaves `/livez` unanswered.
+#[tokio::test]
+async fn a_slow_inline_write_moves_the_tail_off_the_runtime_for_good() {
+    let gate = Gate::closed();
+    let e = Execd::start(&[("EXECD_LOG", "debug")], &[gate.env()]);
+    let mut r = sh(CHATTER);
+    r["job"] =
+        json!({ "op": "start", "scope": SCOPE, "id": "watched", "hold": true, "label": "f" });
+    // The held start's stream is the reader the job's tail waits for.
+    let a = addr(&e);
+    let reader = tokio::spawn(async move { post(a, &[], &r).await });
+    until("a first batch stuck on the disk", || async {
+        gate.held() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    gate.open();
+    until("the slow batch is noticed", || async {
+        e.log().contains("an inline tail batch took")
+    })
+    .await;
+    gate.close();
+    until("a batch stuck on the disk again", || async {
+        gate.held() == 1
+    })
+    .await;
+    assert_eq!(livez_within(&e, Duration::from_secs(5)).await, Some(200));
+    gate.open();
+    wipe(&e).await;
+    let _ = reader.await;
+}
+
 /// Ten jobs write through the eight-writer pool with the disk stuck: eight batches reach the disk
 /// and two other jobs log that they wait for a slot; opening the disk serves every one, and the most
 /// batches ever on the disk at once (counted by the seam, exactly) is eight. Red: without the
@@ -1085,4 +1121,40 @@ async fn a_job_whose_leftover_closed_its_pipes_still_ends() {
     .await;
     assert_eq!(read(&e, "left", 0).await.data, b"hi\n");
     assert_no_panic(&e);
+}
+
+/// A batch runs on the runtime only where the kernel's `tail_inline` says so, and its duration goes to
+/// `tail_slow`: a source-text check (the shell is the tail's task, with no other seam). The one inline
+/// `drain_batch` sits behind the decision, reads `INLINE_BYTES`, and nothing else in production reads a
+/// tail on the runtime but the retired path kept for its red run.
+#[test]
+fn production_runs_a_batch_inline_only_where_the_kernel_says() {
+    let src = include_str!("../src/jobs.rs");
+    let prod = &src[..src.find("#[cfg(test)]").expect("test module")];
+    let call = "kernel::tail::tail_inline(attached, slow, inline_done)";
+    assert_eq!(
+        prod.matches(call).count(),
+        1,
+        "the route is not the kernel's"
+    );
+    let inline = "self.drain_batch(1, kernel::tail::INLINE_BYTES)";
+    assert_eq!(
+        prod.matches(inline).count(),
+        1,
+        "an inline batch is not bounded"
+    );
+    let (c, i) = (prod.find(call).unwrap(), prod.find(inline).unwrap());
+    assert!(
+        i > c && i - c < 300,
+        "the inline batch is not behind the decision"
+    );
+    assert!(
+        prod.contains("kernel::tail::tail_slow(slow, us)"),
+        "a slow inline batch no longer reaches the kernel"
+    );
+    assert_eq!(
+        prod.matches("self.drain_batch(1, tail::STEP)").count(),
+        1,
+        "another batch runs on the runtime"
+    );
 }

@@ -54,6 +54,7 @@
 use vstd::prelude::*;
 
 pub mod keeper;
+pub mod tail;
 
 verus! {
 

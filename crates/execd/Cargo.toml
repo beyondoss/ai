@@ -104,6 +104,24 @@ mut_replay_refuses_started = [
 mut_replay_waits_forever = [
   "beyond-execd-jobs/mut_replay_waits_forever",
 ]
+mut_tail_inline_unattached = [
+  "beyond-execd-jobs/mut_tail_inline_unattached",
+] # a batch runs on the runtime for a job nobody waits on (TR1)
+mut_tail_inline_after_slow = [
+  "beyond-execd-jobs/mut_tail_inline_after_slow",
+] # a job whose inline batch was slow keeps running its batches on the runtime (TR1)
+mut_tail_inline_unbounded = [
+  "beyond-execd-jobs/mut_tail_inline_unbounded",
+] # every round of a flush runs on the runtime, a burst included (TR1)
+mut_tail_never_inline = [
+  "beyond-execd-jobs/mut_tail_never_inline",
+] # a job with a stream open never runs a batch inline (TR2, the liveness partner of TR1)
+mut_tail_slow_forgets = [
+  "beyond-execd-jobs/mut_tail_slow_forgets",
+] # a fast batch after a slow one makes the job inline-able again (TR3)
+mut_tail_slow_never = [
+  "beyond-execd-jobs/mut_tail_slow_never",
+] # a slow inline batch never marks the job slow (TR3)
 mut_follow_waits_after_end = [
   "beyond-execd-jobs/mut_follow_waits_after_end",
 ] # a stream never sends its final frame (L2)

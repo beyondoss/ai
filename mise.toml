@@ -124,6 +124,17 @@ for m in mut_id_length_unbounded mut_id_any_byte mut_id_rejects_dash mut_mark_ig
 done
 '''
 
+[tasks."verify:execd-jobs-tail-mutants"]
+description = "crates/execd-jobs under each of the tail route's six mut_* features (TR1 to TR3): every proof must go red (a Verus verification failure, not a build error). Pairs with `verify:kernels`, which must be green without a feature."
+run = '''
+set -u
+for m in mut_tail_inline_unattached mut_tail_inline_after_slow mut_tail_inline_unbounded mut_tail_never_inline mut_tail_slow_forgets mut_tail_slow_never ; do
+  out=$(KERNEL_CRATES=crates/execd-jobs .github/scripts/verify-kernels.sh --features "$m" 2>&1) && { echo "proof stayed green under $m" >&2; exit 1; }
+  line=$(grep -E "verification results:: .* [1-9][0-9]* errors" <<<"$out") || { echo "$m: failed without a Verus verification result (build error?)" >&2; exit 1; }
+  echo "red under $m: $line"
+done
+'''
+
 [tasks."verify:start-key-mutants"]
 description = "crates/execd-jobs under each of the start key's seventeen mut_* features (K1-K16): every proof must go red (a Verus verification failure, not a build error). The execd tests (crates/execd/tests/startkey.rs) go red under the same features. Pairs with `verify:kernels`, which must be green without a feature."
 run = '''
