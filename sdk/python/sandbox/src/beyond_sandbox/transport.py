@@ -69,6 +69,8 @@ class JobOpened:
     #: What a refusal said, for the error that reports it.
     detail: str = ""
     lines: Iterable[bytes] = ()
+    #: The parsed fields of a refusal's body, for the kernel to tell whose word it is. None on a success.
+    refusal: _wire.Refusal | None = None
     #: Release the connection.
     close: Callable[[], None] = lambda: None
 
@@ -493,7 +495,12 @@ class HttpTransport:
         )
         got = self._open_raw(body, ms, heartbeat_seconds=heartbeat_seconds)
         if isinstance(got, _Refusal):
-            return JobOpened(got.status, got.retry_after_s, _wire.excerpt(got.body))
+            return JobOpened(
+                got.status,
+                got.retry_after_s,
+                _wire.excerpt(got.body),
+                refusal=_wire.refusal_of(got.status, got.body, self.url),
+            )
         if kept_start:
             # A kept job's start is one JSON answer, the same record a held start's first frame is.
             try:

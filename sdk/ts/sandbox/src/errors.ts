@@ -159,6 +159,15 @@ export class JobGoneError extends NotFoundError {
   }
 }
 
+/**
+ * The sandbox no longer exists, and the backend itself said so (the client kernel's `SandboxGone`): a job handle
+ * ends with this and with nothing less. An unreachable or refusing endpoint never ends a handle; only that answer does.
+ */
+export class SandboxGoneError extends NotFoundError {}
+
+/** The session has ended, and the front said so (the client kernel's `SessionEnded`): the job's sandbox went with it. */
+export class SessionEndedError extends NotFoundError {}
+
 /** `start` of an id that already exists in the scope (409). The first job is left alone. */
 export class JobExistsError extends ConflictError {
   readonly id: string;

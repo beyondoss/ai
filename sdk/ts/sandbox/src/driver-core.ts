@@ -43,6 +43,8 @@ import {
   JobRunningError,
   KeyConflictError,
   SandboxError,
+  SandboxGoneError,
+  SessionEndedError,
   StdinClosedError,
   StdinGapError,
 } from "./errors.js";
@@ -175,6 +177,9 @@ export class Driver {
               "job_handle_keep",
               "job_handle_remove_on_exit",
               "job_handle_gap",
+              "job_handle_hold",
+              "job_handle_notify",
+              "job_handle_times",
             ],
           },
         };
@@ -620,6 +625,8 @@ function heartbeat(req: Json): { heartbeatSeconds?: number } {
 /** The job condition of an error, by its class (DRIVER.md, `job_errors`). */
 function codeOf(e: SandboxError): string | undefined {
   if (e instanceof JobGoneError) return "job_gone";
+  if (e instanceof SandboxGoneError) return "sandbox_gone";
+  if (e instanceof SessionEndedError) return "session_ended";
   if (e instanceof JobExistsError) return "job_exists";
   if (e instanceof KeyConflictError) return "key_conflict";
   if (e instanceof DiskFullError) return "disk_full";

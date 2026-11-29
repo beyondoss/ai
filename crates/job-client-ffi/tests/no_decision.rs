@@ -52,7 +52,7 @@ fn body<'a>(code: &'a str, signature: &str) -> &'a str {
 
 /// What this crate may call as a method: the codec's own plumbing. A decision is a method (`max`, `min`,
 /// `then`, `cmp`, `saturating_sub`, `clamp`, `contains`, `is_empty`...), so none of them is here.
-const METHODS: [&str; 43] = [
+const METHODS: [&str; 45] = [
     // The reader's and writer's own helpers (`codec.rs`), each a decode of one tagged field.
     "u8",
     "u16",
@@ -97,6 +97,8 @@ const METHODS: [&str; 43] = [
     "as_mut_ptr",
     "to_string",
     "checked_sub",
+    "field",
+    "to_vec",
 ];
 
 /// Macros: `vec!` builds an answer; every other (`matches!`, `assert!`, `debug_assert!`) can decide.
@@ -340,7 +342,7 @@ fn every_export_is_one_call_into_the_codec() {
         seen += 1;
     }
     assert_eq!(
-        seen, 13,
+        seen, 14,
         "an export was added or removed: update this test with it"
     );
 }
@@ -368,7 +370,7 @@ fn only_the_kernel_is_called_and_it_is_the_only_dependency() {
         );
         rest = &rest[at + path.len()..];
     }
-    // The one `use` of the kernel's step module: its types, and the three proven functions.
+    // The one `use` of the kernel's step module: its types, and its proven functions.
     let uses = src
         .split("use job_client::step::{")
         .nth(1)
@@ -394,6 +396,7 @@ fn only_the_kernel_is_called_and_it_is_the_only_dependency() {
         "Op",
         "Phase",
         "State",
+        "authority as k_authority",
         "classify as k_classify",
         "silence_ms",
         "step as k_step",

@@ -226,6 +226,14 @@ fn parse_frames(mut b: &[u8]) -> Result<(i64, String, String), String> {
 }
 
 pub async fn start(name: &str) -> Result<Started, String> {
+    let mut started = start_vm(name, false).await?;
+    // A scenario that deletes its sandbox starts one of its own: the shared one is every driver's.
+    started.own = Some(std::sync::Arc::new(|| Box::pin(start_vm("own", true))));
+    Ok(started)
+}
+
+/// One VM running execd. `own`: it belongs to a single scenario, which may delete it (`delete_sandbox`).
+async fn start_vm(name: &str, own: bool) -> Result<Started, String> {
     let key = key().ok_or("the e2b backend needs E2B_API_KEY in the environment")?;
     let tag = std::env::var("E2B_EXECD_VERSION").unwrap_or_else(|_| DEFAULT_TAG.into());
     let t0 = Instant::now();
@@ -432,6 +440,7 @@ sudo chmod 700 @HOME@/bin/execd-restart"#
         vm: vm.clone(),
         launch,
         bearer: Arc::new(bearer.clone()),
+        own,
     });
     Ok(Started {
         name: name.into(),
@@ -456,6 +465,7 @@ sudo chmod 700 @HOME@/bin/execd-restart"#
             }
         })),
         host: Some(host),
+        own: None,
         _guard: Box::new(vm),
     })
 }
@@ -468,6 +478,8 @@ struct E2bHost {
     vm: Arc<Vm>,
     launch: String,
     bearer: Arc<String>,
+    /// The VM is one scenario's own, which may delete it.
+    own: bool,
 }
 
 impl E2bHost {
@@ -498,11 +510,29 @@ impl E2bHost {
 #[async_trait::async_trait]
 impl crate::run::Host for E2bHost {
     fn actions(&self) -> &'static [&'static str] {
-        &["restart_execd", "crash_execd", "kill_keepers"]
+        if self.own {
+            &[
+                "restart_execd",
+                "crash_execd",
+                "kill_keepers",
+                "delete_sandbox",
+            ]
+        } else {
+            &["restart_execd", "crash_execd", "kill_keepers"]
+        }
     }
 
     async fn act(&self, action: &str) -> Result<Value, String> {
         match action {
+            // The backend's own delete: the VM, and with it the endpoint, are gone. Idempotent (a VM already
+            // gone answers 404), and the guard's delete at the end of the cell finds nothing to do.
+            "delete_sandbox" if self.own => {
+                let vm = self.vm.clone();
+                tokio::task::spawn_blocking(move || delete(&vm.key, &vm.id))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({}))
+            }
             "restart_execd" => self.restart("-HUP").await,
             "crash_execd" => self.restart("-KILL").await,
             "kill_keepers" => {

@@ -188,6 +188,24 @@ export type JobOpen =
     | { op: "attach"; offset: number; mark: string; output?: boolean }
   );
 
+/**
+ * The fields of a refusal's JSON body that the kernel reads to tell the backend's own word (the sandbox is gone, the
+ * session has ended) from a busy front. The shell only parses them; a field that is not there is `""` (`code`:
+ * undefined).
+ */
+export interface Refusal {
+  status: number;
+  message: string;
+  /** The body's `code` when it is a number. */
+  code?: number;
+  /** The body's `code` when it is a string. */
+  codeText: string;
+  /** The body's `sandboxId`. */
+  sandboxId: string;
+  /** The sandbox this endpoint is configured for; `""` when it names none. */
+  ours: string;
+}
+
 /** The answer to one {@link JobOpen}. */
 export interface JobOpened {
   /** The HTTP status. */
@@ -196,6 +214,8 @@ export interface JobOpened {
   retryAfterS: number;
   /** What a refusal said, for the error that reports it. */
   detail: string;
+  /** The parsed fields of a refusal's body, for the kernel to tell whose word it is. Absent on a success. */
+  refusal?: Refusal;
   /**
    * The stream's lines, each without its newline, when the status is a success. It throws
    * `TransportError` or `TimeoutError` when the stream is cut or silent for `silenceMs`, and
@@ -292,16 +312,27 @@ export interface ReqOptions {
 }
 
 /**
- * What `keep` records. Wire names. (`notify` is left out on purpose: it carries a bearer token the
- * callback is authenticated with, which an SDK handle must not hold; the agent uses it through its
- * own client.)
+ * Where the sandbox reports a kept job's state changes (wire `notify`): `url` is an absolute `https` URL (`http` only
+ * to `localhost`, `127.0.0.0/8` or `[::1]`), at most 2048 bytes, with no userinfo and no fragment; `token` is the
+ * bearer the sandbox sends there, 1 to 512 bytes of `token68`. The sandbox checks the grammar and refuses a `keep`
+ * whose `notify` fails it ({@link InvalidRequestError}, the rule named and never the token). A callback is a hint: a
+ * receiver learns what happened the way a reattach does, with `list`. The token is sent once and is never held by a
+ * handle, a log line or an error.
  */
+export interface Notify {
+  url: string;
+  token: string;
+}
+
+/** What `keep` records. Wire names. */
 export interface KeepFields {
   /** The job's number in the agent's listing; absent: nobody's numbered job, only kept. */
   num?: number;
   kind?: string;
   /** The offset of the output a person has been shown. */
   seen?: number;
+  /** Where to report this job's state changes. A later `keep` without it removes it. */
+  notify?: Notify;
 }
 
 /**

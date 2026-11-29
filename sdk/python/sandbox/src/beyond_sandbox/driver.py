@@ -39,6 +39,8 @@ from .errors import (
     JobRunningError,
     KeyConflictError,
     ProtocolError,
+    SandboxGoneError,
+    SessionEndedError,
     StdinClosedError,
     StdinGapError,
 )
@@ -68,7 +70,8 @@ FEATURES = [
     "frames", "unbounded_stream", "exit_signal", "exec_env", "job_streams", "job_stdin",
     "job_signal_op", "job_errors", "job_options", "job_marks", "job_pty",
     "job_signal_op", "job_errors", "job_options", "job_start_key", "job_handle_cursor",
-    "job_handle_keep", "job_handle_remove_on_exit", "job_handle_gap",
+    "job_handle_keep", "job_handle_remove_on_exit", "job_handle_gap", "job_handle_hold",
+    "job_handle_notify", "job_handle_times",
 ]  # fmt: skip
 
 OPS = [
@@ -848,6 +851,10 @@ def _code(e: SandboxError) -> str | None:
     """The job condition of an error, by its class (DRIVER.md, ``job_errors``)."""
     if isinstance(e, JobGoneError):
         return "job_gone"
+    if isinstance(e, SandboxGoneError):
+        return "sandbox_gone"
+    if isinstance(e, SessionEndedError):
+        return "session_ended"
     if isinstance(e, JobExistsError):
         return "job_exists"
     if isinstance(e, KeyConflictError):

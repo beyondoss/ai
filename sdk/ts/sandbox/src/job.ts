@@ -18,6 +18,7 @@ import type {
   JobFrame,
   JobInfoWire,
   JobState,
+  Notify,
   Survivor,
 } from "./transport.js";
 
@@ -110,9 +111,18 @@ export interface KillOptions {
 }
 
 export interface KeepOptions {
+  /** The job's number in a listing (the agent's); absent: only kept. */
   num?: number;
   kind?: string;
+  /** The offset of the output a person has been shown. */
   seen?: number;
+  /** Where the sandbox reports this job's state changes (see {@link Notify}). */
+  notify?: Notify;
+}
+
+/** The connection that holds a job started with `hold: true`: closing it (before `keep`) kills the job's group. */
+export interface Hold {
+  release(): void;
 }
 
 /** A job as `list` and `info` report it. */
@@ -297,6 +307,8 @@ export class Job {
   #position: number;
   #end: JobEnd | undefined;
   #written: number | undefined;
+  /** The connection a `hold: true` start keeps open until {@link Job.keep}. */
+  #hold: Hold | undefined;
 
   /** @internal The terminal's size cell: a terminal handle's alone. */
   protected get size(): TermCell {
@@ -316,9 +328,12 @@ export class Job {
       stdin: boolean | undefined;
       /** The terminal's size this handle holds (0 and 0: a terminal whose size it was not told). */
       pty: TermCell | undefined;
+      /** The connection a `hold: true` start holds: released by {@link Job.keep}. */
+      hold?: Hold;
     },
   ) {
     this.calls = calls;
+    this.#hold = at.hold;
     this.kernel = kernel;
     this.scope = at.scope;
     this.id = at.id;
@@ -592,9 +607,17 @@ export class Job {
     }
   }
 
-  /** Hand the job to the sandbox for good (wire `keep`), recording `num`, `kind` and `seen`. */
+  /**
+   * Hand the job to the sandbox for good (wire `keep`), recording `num`, `kind` and `seen`, and `notify` where
+   * the sandbox reports its state changes. A job started with `hold: true` lives until this resolves: it then
+   * outlives this handle's connection, which is released. Kept again, the latest `keep` governs (one without
+   * `notify` removes it).
+   */
   async keep(options: KeepOptions = {}): Promise<void> {
     await this.calls.keep(this.scope, this.id, options);
+    // Only after the sandbox has recorded it: a stream closed first would kill the job.
+    this.#hold?.release();
+    this.#hold = undefined;
   }
 
   /** Record the offset of the output a person has been shown (wire `seen`), for `output({ from: "seen" })`. */

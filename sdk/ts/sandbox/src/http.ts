@@ -33,6 +33,7 @@ import {
   type KeepFields,
   type PtyInfo,
   type PtySize,
+  type Refusal,
   type RemoveOptions,
   type RemoveResult,
   type ReqOptions,
@@ -613,6 +614,50 @@ function errorText(e: unknown): string {
  * decoded (enough for 400 4-byte characters), so a multi-MiB error body cannot
  * force a full-body decode + `Array.from`.
  */
+/**
+ * The sandbox id an E2B endpoint URL names: its host is exactly `<port>-<id>.e2b.app`, the port digits and the id
+ * lowercase letters and digits. Any other host names none (`""`).
+ */
+export function e2bSandboxId(url: string): string {
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return "";
+  }
+  const m = /^(\d+)-([a-z0-9]+)\.e2b\.app$/.exec(host);
+  return m?.[2] ?? "";
+}
+
+/**
+ * A refusal's body as the fields the client kernel reads (`Kernel.authority`). This only parses: a body that is
+ * not a JSON object, or a field of another type, is a field that is not there.
+ */
+export function refusalOf(
+  status: number,
+  body: Uint8Array,
+  url: string,
+): Refusal {
+  let said: Record<string, unknown> = {};
+  try {
+    const v: unknown = JSON.parse(text(body));
+    if (isRecord(v)) said = v;
+  } catch {
+    // not JSON: no fields
+  }
+  const { message, code, sandboxId } = said;
+  return {
+    status,
+    message: typeof message === "string" ? message : "",
+    ...(typeof code === "number" && Number.isSafeInteger(code) && code >= 0
+      ? { code }
+      : {}),
+    codeText: typeof code === "string" ? code : "",
+    sandboxId: typeof sandboxId === "string" ? sandboxId : "",
+    ours: e2bSandboxId(url),
+  };
+}
+
 export function excerpt(body: Uint8Array): string {
   const prefix = body.subarray(0, Math.min(body.length, 1600));
   let out = "";
@@ -938,6 +983,7 @@ class HttpJobs implements JobOps {
           retryAfterS:
             Number.parseInt(ex.res.headers.get("retry-after") ?? "", 10) || 0,
           detail: excerpt(r.body),
+          refusal: refusalOf(status, r.body, this.t.url),
           lines: (async function*() {})(),
           close: () => {},
         };
@@ -1066,17 +1112,28 @@ class HttpJobs implements JobOps {
     fields: KeepFields,
     req?: ReqOptions,
   ): Promise<void> {
-    await this.call(
-      id,
-      "other",
-      this.job("keep", scope, {
+    try {
+      await this.call(
         id,
-        ...(fields.num !== undefined ? { num: fields.num } : {}),
-        ...(fields.kind !== undefined ? { kind: fields.kind } : {}),
-        ...(fields.seen !== undefined ? { seen: fields.seen } : {}),
-      }),
-      req,
-    );
+        "other",
+        this.job("keep", scope, {
+          id,
+          ...(fields.num !== undefined ? { num: fields.num } : {}),
+          ...(fields.kind !== undefined ? { kind: fields.kind } : {}),
+          ...(fields.seen !== undefined ? { seen: fields.seen } : {}),
+          ...(fields.notify !== undefined
+            ? { notify: { url: fields.notify.url, token: fields.notify.token } }
+            : {}),
+        }),
+        req,
+      );
+    } catch (e) {
+      // A `notify` that fails the grammar refuses the whole `keep`, and says which rule (never the token).
+      if (e instanceof EndpointError && e.status === 400) {
+        throw new InvalidRequestError(e.detail, { cause: e });
+      }
+      throw e;
+    }
   }
 
   async seen(

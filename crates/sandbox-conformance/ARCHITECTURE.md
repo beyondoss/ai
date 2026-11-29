@@ -122,8 +122,9 @@ inspects only a 16 KiB prefix (beyondoss/beyond#563, #564).
 A local backend's execd is a process the harness owns, so it offers the `host` steps (DRIVER.md, Host steps): `restart_execd`
 (SIGHUP, execd's restart; then start another on the same port, root, job and state directories) and `kill_keepers` (SIGKILL the terminal keepers
 whose spool is under the backend's own job directory, `EXECD_JOBS_DIR`; each local backend now has its own job and state, `EXECD_STATE_DIR`, directories). A
-backend that cannot do an action a scenario `requires.host`s reports that scenario unsupported. The container backends, `e2b`
-and `beyond` offer none: nothing supervises the endpoint's process there.
+backend that cannot do an action a scenario `requires.host`s reports that scenario unsupported. The container backends and `beyond` offer none: nothing supervises the endpoint's process there. `e2b` offers the three on its shared VM, which signals execd as root and starts a new one.
+
+`e2b` can also start a sandbox of its own for one scenario (`connect.sandbox: "own"`, `Started::own`): a throwaway VM with a fresh driver connected to it, which the scenario may delete with `delete_sandbox` (the backend's own delete) to see how a handle ends when its sandbox is gone (`jobs.sandbox-gone-ends-the-handle`). The shared VM is every driver's, so a scenario never deletes it; the own VM is deleted when the scenario ends, whatever its outcome (its guard, and the reaper).
 
 A backend's extra directories are variables (`${RO}`, `${LOCKED}`, `${TINY}`) that a scenario names in `requires.vars`; the
 `environments` suite is skipped, visibly, everywhere else.

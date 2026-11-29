@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, Sequence, TypeGuard, TypeVar
+from urllib.parse import urlsplit
 
 from . import _kernel as K
 from .errors import (
@@ -138,6 +139,60 @@ def too_large(url: str, cap: int) -> TooLargeError:
         f"exec endpoint {url}: the response exceeded the {cap}-byte cap and was discarded; the "
         "command ran, but its output is too large to return; narrow it (e.g. pipe through "
         "`head`) rather than re-running it unchanged"
+    )
+
+
+def e2b_sandbox_id(url: str) -> str:
+    """The sandbox id an E2B endpoint URL names: its host is exactly ``<port>-<id>.e2b.app``, the port digits and
+    the id lowercase letters and digits. Any other host names none (``""``)."""
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    m = re.fullmatch(r"([0-9]+)-([a-z0-9]+)\.e2b\.app", host)
+    return m.group(2) if m else ""
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """The fields of a refusal's JSON body that the kernel reads to tell the backend's own word (the sandbox is gone,
+    the session has ended) from a busy front. The shell only parses them; a field that is not there is ``""``
+    (``code``: None)."""
+
+    status: int
+    message: str = ""
+    #: The body's ``code`` when it is a number.
+    code: int | None = None
+    #: The body's ``code`` when it is a string.
+    code_text: str = ""
+    #: The body's ``sandboxId``.
+    sandbox_id: str = ""
+    #: The sandbox this endpoint is configured for; ``""`` when it names none.
+    ours: str = ""
+
+    def authority(self, k: K.Kernel) -> str:
+        return k.authority(
+            self.status, self.message, self.code, self.code_text, self.sandbox_id, self.ours
+        )
+
+
+def refusal_of(status: int, body: bytes, url: str) -> Refusal:
+    """A refusal's body as the fields the client kernel reads. A body that is not a JSON object, or a field of
+    another type, is a field that is not there."""
+    try:
+        said = json.loads(body)
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        said = {}
+    message, code, sandbox_id = said.get("message"), said.get("code"), said.get("sandboxId")
+    return Refusal(
+        status,
+        message if isinstance(message, str) else "",
+        code if isinstance(code, int) and not isinstance(code, bool) and code >= 0 else None,
+        code if isinstance(code, str) else "",
+        sandbox_id if isinstance(sandbox_id, str) else "",
+        e2b_sandbox_id(url),
     )
 
 

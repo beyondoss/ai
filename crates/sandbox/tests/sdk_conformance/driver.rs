@@ -16,7 +16,8 @@ use base64::Engine as _;
 use beyond_sandbox::exec::CommandRunner;
 use beyond_sandbox::exec_endpoint::HttpExecRunner;
 use beyond_sandbox::exec_endpoint::jobs::{
-    JobEnd, JobError, JobEvent, JobId, JobScope, JobSpec, JobStatus, PtyInfo, PtySize, Stream,
+    JobEnd, JobError, JobEvent, JobId, JobNotify, JobScope, JobSpec, JobStatus, PtyInfo, PtySize,
+    Stream,
 };
 use beyond_sandbox::exec_endpoint::jobs_native::NativeJobs;
 use beyond_sandbox::fs::shell::{Capabilities, SearchEngine};
@@ -252,6 +253,23 @@ fn u64_arg(req: &Value, key: &str) -> Result<Option<u64>, Value> {
             .as_u64()
             .map(Some)
             .ok_or_else(|| err("invalid_request", format!("`{key}` must be a count"))),
+    }
+}
+
+/// `notify: {url, token}` of a `handle_keep`.
+fn notify_arg(req: &Value) -> Result<Option<JobNotify>, Value> {
+    match &req["notify"] {
+        Value::Null => Ok(None),
+        v => match (v["url"].as_str(), v["token"].as_str()) {
+            (Some(url), Some(token)) => Ok(Some(JobNotify {
+                url: url.to_string(),
+                token: token.to_string(),
+            })),
+            _ => Err(err(
+                "invalid_request",
+                "`notify` must be an object with a string `url` and `token`",
+            )),
+        },
     }
 }
 
@@ -501,7 +519,8 @@ impl Driver {
                     "frames", "unbounded_stream", "exit_signal", "exec_env", "job_streams",
                     "job_stdin", "job_signal_op", "job_errors", "job_options", "job_marks", "job_pty",
                     "job_start_key", "job_handle_cursor", "job_handle_keep",
-                    "job_handle_remove_on_exit", "job_handle_gap"
+                    "job_handle_remove_on_exit", "job_handle_gap", "job_handle_hold",
+                    "job_handle_notify", "job_handle_times"
                 ],
             }));
         }
@@ -1204,6 +1223,8 @@ fn info_json(j: &beyond_sandbox::exec_endpoint::jobs::JobInfo) -> Value {
         "pty": j.pty.map(|p| json!({ "cols": p.size.cols, "rows": p.size.rows })),
         "end": end, "kept": j.kept, "num": j.num, "kind": j.kind, "seen": j.seen,
         "output_start": j.output_start, "output_end": j.output_end,
+        "started_at": j.started,
+        "ended_at": (j.ended > 0).then_some(j.ended),
     })
 }
 
@@ -1250,6 +1271,9 @@ impl Driver {
                 }
                 if flag(req, "stdin")? {
                     start = start.stdin();
+                }
+                if flag(req, "hold")? {
+                    start = start.hold();
                 }
                 let pty = pty_arg(req)?;
                 if let Some(k) = opt_str(req, "idempotency_key")? {
@@ -1337,15 +1361,24 @@ impl Driver {
             "handle_signal" => Ok(json!({ "sent": job.signal(str_arg(req, "name")?).await
                 .map_err(e)? })),
             "handle_remove" => job.remove().await.map(|()| json!({})).map_err(e),
-            "handle_keep" => job
-                .keep(
+            "handle_keep" => {
+                let (num, kind, seen) = (
                     u64_arg(req, "num")?,
                     opt_str(req, "kind")?.unwrap_or(""),
                     u64_arg(req, "seen")?.unwrap_or(0),
-                )
-                .await
+                );
+                match notify_arg(req)? {
+                    // `keep_notify` numbers the job: an un-numbered keep with a notify is the caller's mistake.
+                    Some(n) => {
+                        let num =
+                            num.ok_or_else(|| err("invalid_request", "a `notify` needs a `num`"))?;
+                        job.keep_notify(num, kind, seen, &n).await
+                    }
+                    None => job.keep(num, kind, seen).await,
+                }
                 .map(|()| json!({}))
-                .map_err(e),
+                .map_err(e)
+            }
             "handle_mark_seen" => job
                 .mark_seen(
                     u64_arg(req, "offset")?

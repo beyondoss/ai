@@ -64,6 +64,7 @@ pub async fn start(name: &str) -> Result<Started, String> {
         vars: BTreeMap::new(),
         lease: None,
         host: None,
+        own: None,
         _guard: Box::new(()),
     })
 }

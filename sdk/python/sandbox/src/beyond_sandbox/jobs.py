@@ -17,7 +17,9 @@ handle from :attr:`Job.cursor` with :meth:`Jobs.resume`. Every wire op, under it
 
 from __future__ import annotations
 
+import asyncio
 import builtins
+import threading
 import uuid
 from typing import Any, AsyncIterator, Callable, Generator, Literal, Sequence, overload
 
@@ -33,6 +35,8 @@ from .models import (
     Collected,
     JobEnd,
     JobInfo,
+    JobStarted,
+    Notify,
     Pty,
     Reconnecting,
     StdinWritten,
@@ -67,6 +71,7 @@ class _Handle:
         position: int,
         stdin: bool | None,
         pty: Term | None,
+        hold: _Hold | _AsyncHold | None = None,
     ) -> None:
         self.id = job
         self.scope = scope
@@ -79,6 +84,8 @@ class _Handle:
         self._term = pty
         self._end: JobEnd | None = None
         self._written: int | None = 0 if stdin else None
+        #: The connection a ``hold=True`` start keeps open until :meth:`keep`.
+        self._hold = hold
 
     @property
     def cursor(self) -> str:
@@ -100,6 +107,69 @@ def _signal_ok(name: str) -> str:
 
 def _gone(scope: str, job: str, why: str) -> JobGoneError:
     return JobGoneError(f"job {job} is gone: {why}", id=job)
+
+
+def _started(frames: Generator[Any, None, None]) -> JobStarted:
+    """The job's start, read off a held stream."""
+    for f in frames:
+        if isinstance(f, JobStarted):
+            return f
+    raise ProtocolError("the endpoint did not report the job's start")
+
+
+async def _astarted(frames: AsyncIterator[Any]) -> JobStarted:
+    async for f in frames:
+        if isinstance(f, JobStarted):
+            return f
+    raise ProtocolError("the endpoint did not report the job's start")
+
+
+class _Hold:
+    """The connection a ``hold=True`` start keeps open: the held stream, drained on a daemon thread (its frames are
+    not the caller's: output is read with ``output()``) until :meth:`release` or the job's end. The stream closing
+    before ``keep`` is what kills the job's group, so the thread is a daemon: a process that ends takes the job
+    with it, which is what holding is."""
+
+    def __init__(self, frames: Generator[Any, None, None]) -> None:
+        self._stop = threading.Event()
+        self._frames = frames
+        threading.Thread(target=self._drain, name="beyond-job-hold", daemon=True).start()
+
+    def _drain(self) -> None:
+        try:
+            for _ in self._frames:
+                if self._stop.is_set():
+                    break
+        except Exception:
+            # The stream ended or broke: the sandbox decides what became of the job, and the handle reports it.
+            pass
+        finally:
+            self._frames.close()
+
+    def release(self) -> None:
+        """Let the connection go: it closes when the stream next speaks (a heartbeat at the latest)."""
+        self._stop.set()
+
+
+class _AsyncHold:
+    """:class:`_Hold` for asyncio: the held stream drained by a task, which :meth:`release` cancels."""
+
+    def __init__(self, frames: AsyncIterator[Any]) -> None:
+        self._task = asyncio.ensure_future(self._drain(frames))
+
+    @staticmethod
+    async def _drain(frames: AsyncIterator[Any]) -> None:
+        try:
+            async for _ in frames:
+                pass
+        except Exception:
+            # The stream ended or broke: the sandbox decides what became of the job, and the handle reports it.
+            pass
+        finally:
+            await _aclose(frames)
+
+    def release(self) -> None:
+        self._task.cancel()
 
 
 # ---- sync ---------------------------------------------------------------------------------------------------
@@ -148,8 +218,9 @@ class Job(_Handle):
         position: int,
         stdin: bool | None,
         pty: Term | None,
+        hold: _Hold | None = None,
     ) -> None:
-        super().__init__(scope, job, mark, pid, position, stdin, pty)
+        super().__init__(scope, job, mark, pid, position, stdin, pty, hold)
         self._calls = calls
         self.stdin = JobStdin(self)
 
@@ -268,10 +339,22 @@ class Job(_Handle):
         _removed(r.running, r.mismatch, self.id)
 
     def keep(
-        self, *, num: int | None = None, kind: str | None = None, seen: int | None = None
+        self,
+        *,
+        num: int | None = None,
+        kind: str | None = None,
+        seen: int | None = None,
+        notify: Notify | None = None,
     ) -> None:
-        """Hand the job to the sandbox for good (wire ``keep``), recording ``num``, ``kind`` and ``seen``."""
-        self._calls.keep(self.scope, self.id, num=num, kind=kind, seen=seen)
+        """Hand the job to the sandbox for good (wire ``keep``), recording ``num``, ``kind`` and ``seen``, and
+        ``notify`` where the sandbox reports its state changes. A job started with ``hold=True`` lives until this
+        returns: it then outlives this handle's connection, which is released. Kept again, the latest ``keep``
+        governs (one without ``notify`` removes it)."""
+        self._calls.keep(self.scope, self.id, num=num, kind=kind, seen=seen, notify=notify)
+        # Only after the sandbox has recorded it: a stream closed first would kill the job.
+        if self._hold is not None:
+            self._hold.release()
+            self._hold = None
 
     def mark_seen(self, offset: int) -> None:
         """Record the offset of the output a person has been shown (wire ``seen``)."""
@@ -376,6 +459,7 @@ class Jobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> PtyJob: ...
 
@@ -392,6 +476,7 @@ class Jobs:
         env: dict[str, str] | None = ...,
         label: str = ...,
         stdin: bool = ...,
+        hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> Job: ...
 
@@ -407,6 +492,7 @@ class Jobs:
         label: str = "",
         stdin: bool = False,
         pty: Pty | None = None,
+        hold: bool = False,
         heartbeat_seconds: int | None = None,
     ) -> Job:
         """Start a job the sandbox keeps from the start: it outlives your process and your connection. ``id`` is
@@ -415,31 +501,60 @@ class Jobs:
         your whole program return the same job (the same id with another command is
         :class:`~beyond_sandbox.KeyConflictError`). An id that exists is :class:`~beyond_sandbox.JobExistsError`; a
         full disk is :class:`~beyond_sandbox.DiskFullError`. ``stdin=True`` keeps stdin open for ``job.stdin``;
-        ``pty`` runs it on a terminal (its output is one stream, ``"pty"``) and returns a :class:`PtyJob`."""
+        ``pty`` runs it on a terminal (its output is one stream, ``"pty"``) and returns a :class:`PtyJob`.
+
+        ``hold=True`` ties the job to this handle's connection until :meth:`Job.keep`: if the connection drops first
+        (the process ends, the network is cut), the sandbox kills the job's group (wire ``hold: true``). The connection
+        is held open on a background daemon thread until ``keep()`` or the job's end."""
         job = id if id is not None else _new_id()
-        s = self._calls.start(
-            self.name,
-            job,
-            command,
-            args,
-            cwd=cwd,
-            label=label,
-            env=env,
-            stdin_open=stdin,
-            heartbeat_seconds=heartbeat_seconds,
-            pty=pty,
-            idempotency_key=idempotency_key,
-        )
+        held: _Hold | None = None
+        if hold:
+            frames = self._calls.start_held(
+                self.name,
+                job,
+                command,
+                args,
+                cwd=cwd,
+                label=label,
+                env=env,
+                stdin_open=stdin,
+                heartbeat_seconds=heartbeat_seconds,
+                pty=pty,
+                idempotency_key=idempotency_key,
+            )
+            try:
+                s = _started(frames)
+            except BaseException:
+                frames.close()
+                raise
+            held = _Hold(frames)
+            mark, pgid = s.mark, s.pgid
+        else:
+            k = self._calls.start(
+                self.name,
+                job,
+                command,
+                args,
+                cwd=cwd,
+                label=label,
+                env=env,
+                stdin_open=stdin,
+                heartbeat_seconds=heartbeat_seconds,
+                pty=pty,
+                idempotency_key=idempotency_key,
+            )
+            mark, pgid = k.mark, k.pgid
         cls = Job if pty is None else PtyJob
         return cls(
             self._calls,
             self.name,
             job,
-            s.mark,
-            s.pgid,
+            mark,
+            pgid,
             0,
             stdin or pty is not None,
             None if pty is None else Term(pty.cols, pty.rows),
+            held,
         )
 
     def get(self, id: str) -> Job:  # noqa: A002
@@ -521,8 +636,9 @@ class AsyncJob(_Handle):
         position: int,
         stdin: bool | None,
         pty: Term | None,
+        hold: _AsyncHold | None = None,
     ) -> None:
-        super().__init__(scope, job, mark, pid, position, stdin, pty)
+        super().__init__(scope, job, mark, pid, position, stdin, pty, hold)
         self._calls = calls
         self.stdin = AsyncJobStdin(self)
 
@@ -628,9 +744,18 @@ class AsyncJob(_Handle):
         _removed(r.running, r.mismatch, self.id)
 
     async def keep(
-        self, *, num: int | None = None, kind: str | None = None, seen: int | None = None
+        self,
+        *,
+        num: int | None = None,
+        kind: str | None = None,
+        seen: int | None = None,
+        notify: Notify | None = None,
     ) -> None:
-        await self._calls.keep(self.scope, self.id, num=num, kind=kind, seen=seen)
+        """As :meth:`Job.keep`."""
+        await self._calls.keep(self.scope, self.id, num=num, kind=kind, seen=seen, notify=notify)
+        if self._hold is not None:
+            self._hold.release()
+            self._hold = None
 
     async def mark_seen(self, offset: int) -> None:
         await self._calls.seen(self.scope, self.id, offset)
@@ -679,6 +804,7 @@ class AsyncJobs:
         cwd: str | None = ...,
         env: dict[str, str] | None = ...,
         label: str = ...,
+        hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> AsyncPtyJob: ...
 
@@ -695,6 +821,7 @@ class AsyncJobs:
         env: dict[str, str] | None = ...,
         label: str = ...,
         stdin: bool = ...,
+        hold: bool = ...,
         heartbeat_seconds: int | None = ...,
     ) -> AsyncJob: ...
 
@@ -710,33 +837,59 @@ class AsyncJobs:
         label: str = "",
         stdin: bool = False,
         pty: Pty | None = None,
+        hold: bool = False,
         heartbeat_seconds: int | None = None,
     ) -> AsyncJob:
-        """As :meth:`Jobs.start`."""
+        """As :meth:`Jobs.start`. A held start's connection is drained by a task until ``keep()`` or the job's end."""
         job = id if id is not None else _new_id()
-        s = await self._calls.start(
-            self.name,
-            job,
-            command,
-            args,
-            cwd=cwd,
-            label=label,
-            env=env,
-            stdin_open=stdin,
-            heartbeat_seconds=heartbeat_seconds,
-            pty=pty,
-            idempotency_key=idempotency_key,
-        )
+        held: _AsyncHold | None = None
+        if hold:
+            frames = self._calls.start_held(
+                self.name,
+                job,
+                command,
+                args,
+                cwd=cwd,
+                label=label,
+                env=env,
+                stdin_open=stdin,
+                heartbeat_seconds=heartbeat_seconds,
+                pty=pty,
+                idempotency_key=idempotency_key,
+            )
+            try:
+                s = await _astarted(frames)
+            except BaseException:
+                await _aclose(frames)
+                raise
+            held = _AsyncHold(frames)
+            mark, pgid = s.mark, s.pgid
+        else:
+            k = await self._calls.start(
+                self.name,
+                job,
+                command,
+                args,
+                cwd=cwd,
+                label=label,
+                env=env,
+                stdin_open=stdin,
+                heartbeat_seconds=heartbeat_seconds,
+                pty=pty,
+                idempotency_key=idempotency_key,
+            )
+            mark, pgid = k.mark, k.pgid
         cls = AsyncJob if pty is None else AsyncPtyJob
         return cls(
             self._calls,
             self.name,
             job,
-            s.mark,
-            s.pgid,
+            mark,
+            pgid,
             0,
             stdin or pty is not None,
             None if pty is None else Term(pty.cols, pty.rows),
+            held,
         )
 
     async def get(self, id: str) -> AsyncJob:  # noqa: A002

@@ -267,6 +267,9 @@ class Scripted:
     def state_for_attach(self, mark: str, offset: int, p: K.Policy) -> bytes:
         return b"s"
 
+    def authority(self, *_: Any) -> str:
+        return "none"
+
     def step(
         self, state: bytes, event: bytes, now_ms: int, draw: int
     ) -> tuple[bytes, list[K.Action]]:
@@ -279,18 +282,18 @@ def test_the_shell_obeys_the_kernel_even_against_what_the_endpoint_said(
 ) -> None:
     r = rig(Script("0123456789"))  # a healthy 200 stream
     open_ = K.OpenAttach(0, "", 30_000)
-    stub = Scripted({0: [open_], 1: [K.Fail("job_gone", 0, 0)]})  # go -> open; answered -> fail
+    stub = Scripted({0: [open_], 8: [K.Fail("job_gone", 0, 0)]})  # go -> open; answered -> fail
     monkeypatch.setattr(K, "_loaded", stub)
     with pytest.raises(JobGoneError):
         list(r.jobs.follow("s", "aa"))
-    assert [e[0] for e in stub.events] == [0, 1]
+    assert [e[0] for e in stub.events] == [0, 8]
 
 
 def test_the_shell_neither_retries_nor_counts_when_the_kernel_finishes_on_a_busy_answer(
     rig: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     r = rig(Script("abc", refuse=[(429, {"Retry-After": "0"})]))
-    stub = Scripted({0: [K.OpenAttach(0, "", 30_000)], 1: [K.Finish()]})
+    stub = Scripted({0: [K.OpenAttach(0, "", 30_000)], 8: [K.Finish()]})
     monkeypatch.setattr(K, "_loaded", stub)
     assert list(r.jobs.follow("s", "aa")) == []
     assert len(r.server.attaches) == 1
@@ -303,7 +306,7 @@ def test_the_shell_delivers_exactly_the_gap_and_the_frame_the_kernel_names(
     stub = Scripted(
         {
             0: [K.OpenAttach(0, "", 30_000)],
-            1: [],  # answered: read on
+            8: [],  # answered: read on
             2: [K.Deliver(at=3, len=3, dropped=7)],  # a frame (the echo, the output...): deliver it
         }
     )

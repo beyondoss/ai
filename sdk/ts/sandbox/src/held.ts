@@ -9,6 +9,8 @@ import {
   KeyConflictError,
   NotOfferedError,
   ProtocolError,
+  SandboxGoneError,
+  SessionEndedError,
   TimeoutError,
   TransportError,
 } from "./errors.js";
@@ -96,6 +98,18 @@ function faultError(
       return new AuthError(said);
     case "transport":
       return new ConnectError(`job ${id}: ${said}`);
+    case "sandbox_gone":
+      return new SandboxGoneError(
+        `job ${id}: the sandbox no longer exists${
+          detail === "" ? "" : ` (${detail})`
+        }`,
+      );
+    case "session_ended":
+      return new SessionEndedError(
+        `job ${id}: the session has ended${
+          detail === "" ? "" : ` (${detail})`
+        }`,
+      );
   }
 }
 
@@ -191,6 +205,10 @@ export async function* held(
       t: "answered",
       status: conn.status,
       retryAfterS: conn.retryAfterS,
+      // The kernel decides whose word a refusal is; this only hands it the parsed body.
+      ...(conn.refusal === undefined
+        ? {}
+        : { authority: k.authority(conn.refusal) }),
     };
   };
 

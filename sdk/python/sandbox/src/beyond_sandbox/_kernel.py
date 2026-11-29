@@ -25,7 +25,7 @@ from typing import Union
 from .errors import ProtocolError
 
 #: The ABI ``codec.rs`` lays out. A change to a layout there bumps ``ABI_VERSION`` in ``abi.rs``.
-ABI_VERSION = 8
+ABI_VERSION = 9
 #: Room for any one call's input or answer: a state (96 B) and an event (45 B at most), or a cursor.
 _BUF = 1024
 _STATE = 96
@@ -41,7 +41,15 @@ FAULTS = (
     "protocol",
     "auth",
     "transport",
+    "sandbox_gone",
+    "session_ended",
 )
+
+#: Whose word an answer is, as the kernel reads it (``job_client::step::Authority``), in its declared order.
+AUTHORITIES = ("none", "sandbox_gone", "session_ended")
+
+#: The longest one field of ``authority``'s input: four of them and the status fit one call's buffer.
+MAX_FIELD = 240
 
 #: The kernel's ``WFault`` for a stdin write, in its declared order.
 WRITE_FAULTS = (
@@ -115,8 +123,9 @@ class Event:
     GO = b"\0"
 
     @staticmethod
-    def answered(status: int, retry_after_s: int) -> bytes:
-        return b"\1" + struct.pack("<HI", status, retry_after_s)
+    def answered(status: int, retry_after_s: int, authority: str = "none") -> bytes:
+        """The request was answered. ``authority`` is whose word it is (:meth:`Kernel.authority`)."""
+        return b"\x08" + struct.pack("<HIB", status, retry_after_s, AUTHORITIES.index(authority))
 
     @staticmethod
     def succeeded() -> bytes:
@@ -426,6 +435,7 @@ class Kernel:
             "jc_write_state",
             "jc_write_step",
             "jc_classify",
+            "jc_authority",
             "jc_silence_ms",
             "jc_cursor_of",
             "jc_decode_cursor",
@@ -528,6 +538,28 @@ class Kernel:
         if tag == 1:
             return Class("retry")
         return Class("terminal", FAULTS[r.u8()])
+
+    def authority(
+        self,
+        status: int,
+        message: str,
+        code: int | None,
+        code_text: str,
+        sandbox_id: str,
+        ours: str,
+    ) -> str:
+        """Whose word a refusal is: the backend's own answer that the sandbox is gone (``"sandbox_gone"``),
+        Beyond's front saying the session has ended (``"session_ended"``), or neither (``"none"``). The kernel's
+        ``authority``, proven; this only encodes the parsed fields. A field longer than the call's buffer holds is
+        none of the answers the kernel recognises, so the answer is not authoritative: it fails closed."""
+        fields = [f.encode("utf-8") for f in (message, code_text, sandbox_id, ours)]
+        if any(len(f) > MAX_FIELD for f in fields):
+            return "none"
+        data = struct.pack("<H", status)
+        data += b"\0" if code is None else b"\1" + struct.pack("<Q", code)
+        for f in fields:
+            data += struct.pack("<H", len(f)) + f
+        return AUTHORITIES[self._call("jc_authority", data)[0]]
 
     def silence_ms(self, beat_s: int) -> int:
         return _Rd(self._call("jc_silence_ms", struct.pack("<I", beat_s))).take("<Q")

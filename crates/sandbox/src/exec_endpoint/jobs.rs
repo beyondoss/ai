@@ -295,6 +295,11 @@ pub enum JobError {
     Running { text: String },
     /// Output was lost (past the sandbox's retained window) and the caller asked for an error.
     OutputLost { text: String },
+    /// The sandbox no longer exists, and the backend itself said so (the client kernel's `SandboxGone`): a job handle
+    /// ends with this and with nothing less. An unreachable or refusing endpoint never ends a handle.
+    SandboxGone { text: String },
+    /// The session has ended, and the front said so (the client kernel's `SessionEnded`): the job's sandbox went with it.
+    SessionEnded { text: String },
 }
 
 impl JobError {
@@ -375,13 +380,15 @@ impl JobError {
             Self::Conflict { .. } => "conflict",
             Self::Running { .. } => "job_running",
             Self::OutputLost { .. } => "output_lost",
+            Self::SandboxGone { .. } => "sandbox_gone",
+            Self::SessionEnded { .. } => "session_ended",
         }
     }
 
     /// The conformance error `kind` it is a finer type of.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Gone { .. } => "not_found",
+            Self::Gone { .. } | Self::SandboxGone { .. } | Self::SessionEnded { .. } => "not_found",
             Self::DiskFull { .. } => "io",
             Self::OutputLost { .. } => "output_lost",
             _ => "conflict",
@@ -395,7 +402,7 @@ impl JobError {
             AlreadyExists, BrokenPipe, InvalidData, InvalidInput, NotFound, StorageFull, TimedOut,
         };
         match self {
-            Self::Gone { .. } => NotFound,
+            Self::Gone { .. } | Self::SandboxGone { .. } | Self::SessionEnded { .. } => NotFound,
             Self::Exists { .. } | Self::KeyConflict { .. } => AlreadyExists,
             Self::DiskFull { .. } => StorageFull,
             Self::StdinClosed {
@@ -423,6 +430,8 @@ impl JobError {
             | Self::StdinGap { text }
             | Self::Conflict { text }
             | Self::Running { text }
+            | Self::SandboxGone { text }
+            | Self::SessionEnded { text }
             | Self::OutputLost { text } => text,
         }
     }

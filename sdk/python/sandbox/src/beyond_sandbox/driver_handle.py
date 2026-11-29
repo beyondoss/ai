@@ -9,7 +9,7 @@ from typing import Any
 
 from .errors import InvalidRequestError
 from .jobs import AsyncJob, AsyncPtyJob, Job, PtyJob
-from .models import Collected, JobEnd, JobInfo, Pty
+from .models import Collected, JobEnd, JobInfo, Notify, Pty
 
 Result = dict[str, Any]
 
@@ -76,6 +76,8 @@ def _info(j: JobInfo) -> Result:
         "label": j.label, "pty": None if j.pty is None else {"cols": j.pty.cols, "rows": j.pty.rows},
         "end": None if j.end is None else _end(j.end), "kept": j.kept, "num": j.num,
         "kind": j.kind, "seen": j.seen, "output_start": j.output_start, "output_end": j.output_end,
+        "started_at": j.started_at.timestamp(),
+        "ended_at": None if j.ended_at is None else j.ended_at.timestamp(),
     }  # fmt: skip
 
 
@@ -114,7 +116,22 @@ def _start_kw(req: dict[str, Any]) -> dict[str, Any]:
         kw["env"] = dict(env)
     if _flag(req, "stdin"):
         kw["stdin"] = True
+    if _flag(req, "hold"):
+        kw["hold"] = True
     return kw
+
+
+def _notify(req: dict[str, Any]) -> Notify | None:
+    v = req.get("notify")
+    if v is None:
+        return None
+    if (
+        not isinstance(v, dict)
+        or not isinstance(v.get("url"), str)
+        or not isinstance(v.get("token"), str)
+    ):
+        raise InvalidRequestError("`notify` must be an object with a string `url` and `token`")
+    return Notify(v["url"], v["token"])
 
 
 class _Output:
@@ -265,7 +282,12 @@ class Handles:
             j.remove()
             return {}
         if op == "handle_keep":
-            j.keep(num=_opt_int(req, "num"), kind=_opt_str(req, "kind"), seen=_opt_int(req, "seen"))
+            j.keep(
+                num=_opt_int(req, "num"),
+                kind=_opt_str(req, "kind"),
+                seen=_opt_int(req, "seen"),
+                notify=_notify(req),
+            )
             return {}
         if op == "handle_mark_seen":
             j.mark_seen(_int(req, "offset"))
@@ -370,7 +392,10 @@ class AsyncHandles:
             return {}
         if op == "handle_keep":
             await j.keep(
-                num=_opt_int(req, "num"), kind=_opt_str(req, "kind"), seen=_opt_int(req, "seen")
+                num=_opt_int(req, "num"),
+                kind=_opt_str(req, "kind"),
+                seen=_opt_int(req, "seen"),
+                notify=_notify(req),
             )
             return {}
         if op == "handle_mark_seen":
