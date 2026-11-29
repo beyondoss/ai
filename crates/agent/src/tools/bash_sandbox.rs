@@ -206,7 +206,6 @@ async fn keep_foreground(shared: &JobShared, link: &SandboxLink) {
     {
         Ok(()) => link.kept.store(true, Ordering::Relaxed),
         Err(e) => {
-            eprintln!("KEEPFAIL {e}");
             tracing::warn!(
                 job = %link.id, error = %e,
                 "could not keep a long foreground command; it stays held by its stream"

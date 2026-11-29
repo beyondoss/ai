@@ -102,6 +102,29 @@ impl Sandbox {
             .len()
     }
 
+    /// Wait until the sandbox records every job of the session as ended. A process that is dead is
+    /// not yet a job that has ended: the sandbox's supervisor reaps it and writes its end a moment
+    /// later, and a reopen that lists the jobs in that moment finds a running job to stop.
+    async fn all_ended(&self) -> bool {
+        let jobs = self.runner.clone().sandbox_jobs().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if jobs
+                .list(&self.scope)
+                .await
+                .unwrap()
+                .iter()
+                .all(|j| j.status.ended())
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Kill whatever a failed assertion left behind.
     async fn wipe(&self) {
         let _ = self
@@ -347,6 +370,7 @@ async fn a_foreground_command_dies_with_its_replica() {
         wait_dead(pid).await,
         "a yielded command outlived its replica"
     );
+    assert!(sb.all_ended().await, "the sandbox never recorded its end");
     let b = sb.replica(EndPolicy::KeepRunning);
     assert_eq!(
         reattach(&b.jobs, sb.runner.clone()).await,
