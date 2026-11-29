@@ -480,6 +480,14 @@ async fn a_forked_disks_stale_spools_are_removed_before_serving() {
     std::fs::create_dir_all(stale.join("ring")).unwrap();
     std::fs::write(stale.join("out"), vec![b'x'; 100_000]).unwrap();
     let second = Execd::start(&settings, &[]);
+    // `Execd::start` returns when the port is bound, which is before the start's recovery runs
+    // (the port is bound first; connections wait in its backlog until the accept loop starts, after
+    // the stale spools are removed). Serving is the first answer, so ask one.
+    job(
+        SocketAddr::V4(second.addr),
+        json!({"op":"list","scope":"s"}),
+    )
+    .await;
     assert!(
         !stale.exists(),
         "a spool no ledger names survived the start"
