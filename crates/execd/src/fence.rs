@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use nix::sys::inotify::WatchDescriptor;
 use crate::tail::Wake;
+use nix::sys::inotify::WatchDescriptor;
 
 use crate::job_kernel::fence as kernel;
 use crate::proc::locked;
