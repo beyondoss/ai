@@ -34,6 +34,17 @@ d("the Job handle, against a loopback execd", () => {
     expect(await sb.jobs.list()).toEqual([]);
   });
 
+  it("the end says when the job ended, the same time info reports", async () => {
+    const sb = await connect(scope());
+    const job = await sb.jobs.start("sh", ["-c", "exit 0"]);
+    const end = await job.wait();
+    expect(end.endedAt).toBeInstanceOf(Date);
+    expect(end.endedAt!.getTime()).toBeGreaterThan(1_000_000_000_000);
+    const info = await job.info();
+    expect(info.endedAt).toEqual(end.endedAt);
+    expect(info.end?.endedAt).toEqual(end.endedAt);
+  });
+
   it("chunks carry offsets, streams and the cursor resumes where it stopped", async () => {
     const sb = await connect(scope());
     const job = await sb.jobs.start("sh", [
@@ -84,7 +95,12 @@ d("the Job handle, against a loopback execd", () => {
     expect((await job.info()).state).toBe("running");
     await job.signal("SIGKILL");
     const end = await job.wait();
-    expect(end).toEqual({ exitCode: null, signal: "SIGKILL", status: 137 });
+    expect(end).toEqual({
+      exitCode: null,
+      signal: "SIGKILL",
+      status: 137,
+      endedAt: expect.any(Date),
+    });
     expect(await job.wait()).toBe(end);
   });
 

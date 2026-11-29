@@ -48,6 +48,7 @@ const endJson = (e: JobEnd): Json => ({
   exit_code: e.exitCode,
   signal: e.signal,
   status: e.status,
+  ended_at: e.endedAt === null ? null : e.endedAt.getTime() / 1000,
 });
 
 const infoJson = (j: JobInfo): Json => ({

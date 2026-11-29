@@ -207,3 +207,74 @@ async fn info_carries_when_the_job_started_and_ended() {
     .await;
     assert!(ended.ended >= ended.started);
 }
+
+/// The README's xterm-style viewer, line for line: the viewer reads until the program has answered `stty size` before it
+/// leaves, so what it resizes afterwards cannot race the first answer; the terminal outlives it, and the handle
+/// sets its size on the way back.
+#[tokio::test]
+async fn the_readmes_xterm_style_viewer_waits_for_the_first_answer() {
+    use beyond_sandbox::exec_endpoint::jobs::PtySize;
+    let r = rig().await;
+    let jobs = &r.jobs;
+    let scope = scope();
+    let size = PtySize::new(80, 24).unwrap();
+    // An interactive shell on a terminal.
+    let term = jobs
+        .start(&scope, "sh", Vec::<String>::new())
+        .pty(size)
+        .run()
+        .await
+        .unwrap();
+    term.stdin_write(b"stty size\n").await.unwrap();
+    // The viewer shows the screen until the program has answered. Dropping `output` detaches; the terminal runs on.
+    let shown = std::sync::Mutex::new(Vec::new());
+    let answered = tokio::sync::Notify::new();
+    let show = |c: beyond_sandbox::Chunk<'_>| {
+        let mut s = shown.lock().unwrap();
+        s.extend_from_slice(c.data);
+        if s.windows(5).any(|w| w == b"24 80") {
+            answered.notify_one();
+        }
+    };
+    tokio::select! {
+        ended = term.output(None, &show) => { ended.unwrap(); panic!("the terminal ended before it answered"); }
+        () = answered.notified() => {}
+    }
+    // The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
+    let cursor = term.cursor();
+    // It comes back from the cursor, as the same terminal, and sizes it to its new window.
+    let view = jobs.resume(&cursor).await.unwrap().into_pty().ok().unwrap();
+    view.resize(120, 40).await.unwrap();
+    view.stdin_write(b"stty size; exit\n").await.unwrap();
+    let mut screen = Vec::new();
+    let screen_sink = std::sync::Mutex::new(&mut screen);
+    view.output(None, &|c| {
+        screen_sink.lock().unwrap().extend_from_slice(c.data)
+    })
+    .await
+    .unwrap();
+    assert!(String::from_utf8_lossy(&shown.lock().unwrap()).contains("24 80"));
+    assert!(
+        String::from_utf8_lossy(&screen).contains("40 120"),
+        "{}",
+        String::from_utf8_lossy(&screen)
+    );
+}
+
+/// The end of a job carries the time `info` reports, and an endpoint that sends none reads as `None`.
+#[tokio::test]
+async fn the_end_says_when_the_job_ended_as_info_does() {
+    let r = rig().await;
+    let job = r
+        .jobs
+        .start(&scope(), "sh", ["-c", "true"])
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(job.ended_at(), None, "nothing seen yet");
+    job.wait(false).await.unwrap();
+    let at = job.ended_at().expect("the final frame's time");
+    let info = job.info().await.unwrap();
+    assert!(at > 1_000_000_000);
+    assert_eq!(at, info.ended);
+}

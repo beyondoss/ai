@@ -1321,7 +1321,10 @@ impl SandboxMcp {
                     h.at += n;
                     h.gap += n;
                 }
-                JobEvent::At(_) | JobEvent::Started(..) | JobEvent::ShellExit(_) => {}
+                JobEvent::At(_)
+                | JobEvent::Started(..)
+                | JobEvent::ShellExit(_)
+                | JobEvent::Ended(_) => {}
             }
         };
         let t = self.target().await?;

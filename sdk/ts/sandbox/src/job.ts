@@ -40,6 +40,8 @@ export interface JobEnd {
   signal: string | null;
   /** The shell's status as the wire reports it: the exit code, or 128 plus the signal number. */
   status: number;
+  /** When the job ended: the time `info` reports, from the end's own frame; `null` from an endpoint that does not say. */
+  endedAt: Date | null;
 }
 
 /** A piece of a job's output. `T` is `Uint8Array`, or `string` with `encoding: "utf8"`. */
@@ -204,15 +206,24 @@ export function signalName(n: number): string {
   return SIGNAL_NAMES[n] ?? `SIG${n}`;
 }
 
+const endedAtOf = (s: number | undefined): Date | null =>
+  s === undefined || s <= 0 ? null : new Date(s * 1000);
+
 function endOfFrame(f: JobFrame): JobEnd | undefined {
   if (f.type === "exit") {
-    return { exitCode: f.code, signal: null, status: f.code };
+    return {
+      exitCode: f.code,
+      signal: null,
+      status: f.code,
+      endedAt: endedAtOf(f.ended),
+    };
   }
   if (f.type === "signal") {
     return {
       exitCode: null,
       signal: signalName(f.signal),
       status: 128 + f.signal,
+      endedAt: endedAtOf(f.ended),
     };
   }
   return undefined;
@@ -223,8 +234,18 @@ export function infoOf(w: JobInfoWire): JobInfo {
   let end: JobEnd | null = null;
   if (w.code !== null) {
     end = w.signal !== undefined
-      ? { exitCode: null, signal: signalName(w.signal), status: w.code }
-      : { exitCode: w.code, signal: null, status: w.code };
+      ? {
+        exitCode: null,
+        signal: signalName(w.signal),
+        status: w.code,
+        endedAt: endedAtOf(w.ended),
+      }
+      : {
+        exitCode: w.code,
+        signal: null,
+        status: w.code,
+        endedAt: endedAtOf(w.ended),
+      };
   }
   return {
     id: w.id,

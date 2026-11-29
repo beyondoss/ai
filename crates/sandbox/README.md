@@ -119,8 +119,8 @@ async fn demo(sb: &Sandbox) -> std::io::Result<()> {
 
 A handle that ends because the sandbox is gone does so only on the backend's own word: `JobError::SandboxGone` (the backend says the
 sandbox no longer exists) or `JobError::SessionEnded` (the front says the session has ended). An unreachable or refusing endpoint never
-ends a handle. Times are the sandbox's records: `JobInfo` has `started` and `ended`; a `JobEnd` has no end time, because the wire's final
-frame carries none.
+ends a handle. Times are the sandbox's records: `JobInfo` has `started` and `ended`; the end's own time is `Job::ended_at()` (and `Collected::ended_at`), the same epoch second, read from the final frame:
+`None` from an endpoint that sends none, never this client's clock.
 
 ### Terminals
 
@@ -139,6 +139,20 @@ let size = PtySize::new(80, 24).ok_or(std::io::ErrorKind::InvalidInput)?;
 // An interactive shell on a terminal.
 let term = jobs.start(&scope, "sh", Vec::<String>::new()).pty(size).run().await?;
 term.stdin_write(b"stty size\n").await?;
+// The viewer shows the screen until the program has answered. Dropping `output` detaches; the terminal runs on.
+let shown = std::sync::Mutex::new(Vec::new());
+let answered = tokio::sync::Notify::new();
+let show = |c: beyond_sandbox::Chunk<'_>| {
+    let mut s = shown.lock().unwrap();
+    s.extend_from_slice(c.data);
+    if s.windows(5).any(|w| w == b"24 80") {
+        answered.notify_one();
+    }
+};
+tokio::select! {
+    ended = term.output(None, &show) => { ended?; }
+    () = answered.notified() => {}
+}
 // The viewer goes away (a closed tab, a dropped connection); the terminal runs on. It keeps its cursor.
 let cursor = term.cursor();
 // It comes back from the cursor, as the same terminal, and sizes it to its new window.
@@ -148,7 +162,7 @@ view.stdin_write(b"stty size; exit\n").await?;
 let mut screen = Vec::new();
 let screen_sink = std::sync::Mutex::new(&mut screen);
 view.output(None, &|c| screen_sink.lock().unwrap().extend_from_slice(c.data)).await?;
-// `screen` has "24 80" (the program before the viewer left) and "40 120" (once it was back).
+// `shown` has "24 80" (the program before the viewer left), and `screen`, read on from the cursor, has "40 120".
 # Ok(())
 # }
 ```

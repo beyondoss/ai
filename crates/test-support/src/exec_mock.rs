@@ -1681,7 +1681,7 @@ async fn stream_job(
         changed.mark_unchanged();
         enum Next {
             Frame(Value),
-            End(i32, Option<i32>),
+            End(i32, Option<i32>, u64),
             Wait,
             Missing,
         }
@@ -1707,7 +1707,7 @@ async fn stream_job(
                         shell_told = true;
                         Next::Frame(json!({ "shell_exit": c }))
                     } else if let Some(c) = j.end {
-                        Next::End(c, j.signal)
+                        Next::End(c, j.signal, j.ended)
                     } else {
                         Next::Wait
                     }
@@ -1716,11 +1716,16 @@ async fn stream_job(
         };
         match next {
             Next::Frame(f) => gone = wr.write_all(&chunk(&f)).await.is_err(),
-            Next::End(c, signal) => {
-                let mut tail = chunk(&match signal {
+            Next::End(c, signal, ended) => {
+                // The end carries the same time `list` reports, once the job has one.
+                let mut last = match signal {
                     Some(s) => json!({ "signal": s }),
                     None => json!({ "exit_code": c }),
-                });
+                };
+                if ended > 0 {
+                    last["ended"] = json!(ended);
+                }
+                let mut tail = chunk(&last);
                 tail.extend_from_slice(b"0\r\n\r\n");
                 let _ = wr.write_all(&tail).await;
                 let _ = wr.shutdown().await;
