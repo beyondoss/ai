@@ -23,6 +23,23 @@ workspace = true
 # numbers say otherwise.
 mimalloc = ["dep:mimalloc"]
 # Mutations of `job_kernel` (the crate `execd-jobs`, which Verus proves), used only by `tests/job_model.rs`'s red runs: each removes one guard.
+mut_fence_claims_fenced_without_cgroup = [
+  "beyond-execd-jobs/mut_fence_claims_fenced_without_cgroup",
+] # a job is reported fenced with no cgroup (F1)
+mut_fence_survivors_from_scan = [
+  "beyond-execd-jobs/mut_fence_survivors_from_scan",
+] # a fenced job's members are read by a scan (F3)
+mut_fence_kill_skips_cgroup_kill = [
+  "beyond-execd-jobs/mut_fence_kill_skips_cgroup_kill",
+] # a fenced job's SIGKILL is not followed by cgroup.kill (F2; `tests/job_fence.rs`)
+mut_fence_end_ignores_cgroup = [
+  "beyond-execd-jobs/mut_fence_end_ignores_cgroup",
+] # a fenced job ends with its leader (F4; `tests/job_fence.rs`)
+mut_fence_orphan_survives = [
+  "beyond-execd-jobs/mut_fence_orphan_survives",
+] # a job cgroup no ledger names is adopted (F5; `tests/job_fence.rs`)
+# A fenced job's kill signals its group alone and never `cgroup.kill`s (`jobs.escaped-child-is-killed`, `tests/job_fence.rs`)
+mut_fence_kill_group_only = []
 mut_start_overwrites = [
   "beyond-execd-jobs/mut_start_overwrites",
 ] # a start of a key in the table replaces it (J1)
@@ -346,6 +363,8 @@ base64.workspace = true
 # The notify timing kernel: when a callback is owed, retried or given up. Every endpoint drives the
 # same pure function.
 beyond-exec-notify = { path = "../exec-notify", version = "0.1.0" }
+# The one `unsafe` step of the job fence: a child writes itself into its cgroup between fork and exec.
+beyond-execd-cgroup = { path = "../execd-cgroup", version = "0.1.0" }
 # The job table's decisions (`execd::job_kernel`), written inside `verus!` and proven there.
 beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
 # The job output ring's decisions (`execd::ring`), written inside `verus!` and proven there.

@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::answer;
 use crate::exec::{self, Cut, Sink};
+use crate::fence;
 use crate::frame::{self, FRAME_MAX};
 use crate::http::{self, Line, Request, Resp};
 use crate::job_kernel::{
@@ -65,6 +66,10 @@ pub(crate) type JobCell = Arc<Mutex<Job>>;
 pub(crate) struct Job {
     /// What every process of the job carries in its environment ([`proc::JOB_MARK_ENV`]).
     mark: String,
+    /// The path of the job's cgroup when it is fenced by one (`crate::fence`); `None`: unfenced, its
+    /// processes are its group's and those carrying its mark. Saved in the ledger, so a restart
+    /// adopts the cgroup.
+    fence: Option<String>,
     /// Which spawn its process group is, for a signal by number ([`proc::Pg`]); 0 before the spawn.
     sp: u64,
     label: String,
@@ -193,6 +198,7 @@ impl Jobs {
                     &j.label,
                     &j.argv,
                     &j.mark,
+                    j.fence.as_deref(),
                     &j.k,
                     j.spool.as_ref().map(Spool::dir),
                     j.tombstoned.then(|| j.out.end()),
@@ -831,6 +837,7 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         kept: j.k.kept(),
         kind: j.k.kind(),
         label: &j.label,
+        fenced: j.fence.is_some(),
         mark: &j.mark,
         num: j.k.num(),
         output_end: j.out.end(),
@@ -913,6 +920,8 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
         })
         .collect();
     stop_jobs(&targets, grace).await;
+    // The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here).
+    fence::release_all(targets.iter().map(|(_, m)| m.as_str()));
     targets.len()
 }
 
@@ -1745,6 +1754,7 @@ async fn launch_term(
     size: Size,
     out: std::fs::File,
     dir: &Path,
+    procs: Option<std::fs::File>,
 ) -> Result<TermLead, (u16, &'static str)> {
     // A cap on open terminals (a test's way to the 503 without filling the machine's ptys).
     let max = ctx.opts.terminals_max.map(|m| m as u64);
@@ -1775,6 +1785,10 @@ async fn launch_term(
     k.stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::inherit());
+    // The keeper is born in the job's cgroup, and so is the session it starts.
+    if let Some(p) = procs {
+        execd_cgroup::enter_on_spawn(&mut k, p);
+    }
     let mut keeper = proc::spawn(&mut k).map_err(|e| {
         crate::log_warn!("cannot start a terminal's keeper: {e}");
         (500, "cannot start the terminal")
@@ -1848,6 +1862,18 @@ async fn launch_term(
     })
 }
 
+/// Spawn `cmd` as a job's leader: born in its cgroup when it has one (`procs` is the cgroup's
+/// `cgroup.procs`), so nothing it starts is ever outside it.
+fn spawn_fenced(
+    cmd: &mut std::process::Command,
+    procs: Option<std::fs::File>,
+) -> std::io::Result<proc::Proc> {
+    if let Some(p) = procs {
+        execd_cgroup::enter_on_spawn(cmd, p);
+    }
+    proc::spawn(cmd)
+}
+
 /// Start a job: its own process group, its output kept under the retention, its end recorded once
 /// the group is empty.
 async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
@@ -1906,6 +1932,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                 // starts of one id cannot both run.
                 let cell = Arc::new(Mutex::new(Job {
                     mark: proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed)),
+                    fence: None,
                     sp: 0,
                     label: job.label.clone(),
                     argv: Argv {
@@ -1977,6 +2004,31 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     });
     let mark = locked(&cell).mark.clone();
     cmd.env(proc::JOB_MARK_ENV, &mark);
+    // The job's cgroup, which its first process is born into (`crate::fence`): every process it
+    // ever starts is the job's wherever it goes. Where one cannot be made the job runs unfenced,
+    // says so, and keeps the group-plus-mark membership; the reason is logged once.
+    let mut fence_guard = fence::Guard {
+        mark: &mark,
+        keep: false,
+    };
+    let mut procs = None;
+    let mut fence_path = None;
+    if let Ok(f) = fence::create(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
+        match f.procs_for_child() {
+            Ok(p) => {
+                procs = Some(p);
+                fence_path = Some(f.path());
+            }
+            Err(e) => {
+                crate::log_warn!("jobs are not fenced by a cgroup: cannot open cgroup.procs: {e}");
+                fence::release(&mark);
+            }
+        }
+    }
+    // F1: the job is fenced exactly when a cgroup was made and its first process will be born in it.
+    if kernel::fence::is_fenced(procs.is_some()) {
+        locked(&cell).fence = fence_path;
+    }
     // The job's output goes where the kernel says (S1): its spool files, which the job inherits
     // and which outlive execd, read by a tail that wakes on each write. A terminal's output is one
     // stream: its keeper writes `out` and nothing writes `err` (`kernel::sinks`).
@@ -2027,7 +2079,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     }
     let lead = match (pty, keeper_out, &spool_dir) {
         (Some(size), Some(out), Some(dir)) => {
-            match launch_term(ctx, req, &mut cmd, size, out, dir).await {
+            match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {
                 Ok(t) => Lead::Term(t),
                 Err((status, why)) => {
                     ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
@@ -2035,7 +2087,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                 }
             }
         }
-        _ => match proc::spawn(&mut cmd) {
+        _ => match spawn_fenced(&mut cmd, procs) {
             Ok(p) => Lead::Proc(p),
             Err(e) => {
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
@@ -2044,6 +2096,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             }
         },
     };
+    fence_guard.keep = true;
     // The child has its own copies of the write ends; execd holds none.
     drop(cmd);
     if crate::fault::at("after_spawn").as_deref() == Some("exit") {
@@ -2116,7 +2169,15 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     }
 
     let opened = job.stdin_open || pty.is_some();
-    let first_frame = started_json(pgid, &mark, opened, pty, job.idempotency_key.as_deref());
+    let fenced = locked(&cell).fence.is_some();
+    let first_frame = started_json(
+        pgid,
+        &mark,
+        fenced,
+        opened,
+        pty,
+        job.idempotency_key.as_deref(),
+    );
     if job.hold {
         let (resp, out) = http::stream_response();
         let seq = ctx.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -2239,7 +2300,15 @@ async fn replay_job(
         (j.mark.clone(), pty)
     };
     let opened = job.stdin_open || pty.is_some();
-    let first = started_json(pgid, &mark, opened, pty, job.idempotency_key.as_deref());
+    let fenced = locked(&cell).fence.is_some();
+    let first = started_json(
+        pgid,
+        &mark,
+        fenced,
+        opened,
+        pty,
+        job.idempotency_key.as_deref(),
+    );
     if job.hold {
         let (resp, out) = http::stream_response();
         let ctx2 = ctx.clone();
@@ -2273,11 +2342,12 @@ async fn replay_job(
 fn started_json(
     pgid: i32,
     mark: &str,
+    fenced: bool,
     opened: bool,
     pty: Option<Size>,
     key: Option<&str>,
 ) -> Value {
-    let mut body = json!({ "started": pgid, "mark": mark });
+    let mut body = json!({ "started": pgid, "mark": mark, "fenced": fenced });
     if opened {
         body["stdin"] = json!(true);
     }
@@ -2570,8 +2640,9 @@ async fn supervise_after(
     let pgid = pg.id;
     let mark = locked(cell).mark.clone();
     // This server spawned the job, so its processes are this process's descendants and an empty
-    // child list answers the end without a `/proc` scan (`proc::job_gone_owned`).
-    let mut exits = proc::ChildEvents::new();
+    // child list answers the end without a `/proc` scan (`proc::job_gone_owned`); a fenced job's
+    // end is its cgroup's (`populated 0`, which the kernel notifies).
+    let mut exits = proc::Waiter::new(&ctx.tails, &mark);
     if !proc::job_gone_owned(pgid, &mark, false).await {
         // What the shell printed goes before `shell_exit`: it is in the files already, so read to
         // their ends. The tail goes on, the group lives.
@@ -2602,6 +2673,9 @@ async fn supervise_after(
         // descriptor (ARCHITECTURE.md, Bounds), and a read opens the file once a read.
         locked(cell).out.close_pack();
     }
+    drop(exits);
+    // Nothing is left in the job's cgroup: it goes.
+    fence::release(&mark);
     // The end is observable from here on: notify calls back.
     let mut ended = false;
     {
@@ -2650,6 +2724,14 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
     let base = spool_base(ctx);
     let mut adopted: Vec<std::path::PathBuf> = Vec::new();
     for e in ctx.jobs.ledger.load() {
+        // The job's cgroup, if the ledger names one that is still there: its members are the job's,
+        // wherever they went. A job whose cgroup is gone is unfenced from here.
+        let held = e.fence.as_deref().and_then(|p| fence::adopt(&e.mark, p));
+        let fence_path = if may_be_alive(e.phase) {
+            held.map(|f| f.path())
+        } else {
+            e.fence.clone()
+        };
         let alive = may_be_alive(e.phase) && !proc::job_members(saved_pgid(&e), &e.mark).is_empty();
         // A terminal's keeper, asked while its group lives: it answers (and is the keeper this
         // execd must trust: its pid and uid are checked) or it is gone, and it may have left the
@@ -2673,6 +2755,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         let (mut state, how, sweep) =
             kernel::recover(e.state(), alive, keeper, epoch(), e.idem.is_some());
         if how == Recovery::Drop {
+            fence::release(&e.mark);
             continue;
         }
         // The shell's status a keeper left, for a group that outlived the shell.
@@ -2690,6 +2773,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             // mark, and its answer is lost. Never leave them running unseen (K11). A process still between its
             // fork and its exec carries execd's environment, not the mark, so the sweep looks again until a pass
             // finds none.
+            // Its cgroup, whole, if it made one; then whatever carries the mark.
+            fence::release(&e.mark);
             for _ in 0..SWEEP_PASSES {
                 let marked = proc::job_members(0, &e.mark);
                 if marked.is_empty() {
@@ -2724,6 +2809,10 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         } else {
             None
         };
+        // A job that does not come back as running holds no cgroup.
+        if pg.is_none() {
+            fence::release(&e.mark);
+        }
         // The job's spool, which the old execd made and the ledger names, and which the job still
         // writes: the ring is rebuilt from it and its files are read from where execd stopped.
         let spool = pg.and_then(|_| {
@@ -2758,6 +2847,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         }
         let cell: JobCell = Arc::new(Mutex::new(Job {
             mark: e.mark.clone(),
+            fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),
             label: e.label.clone(),
             argv: Argv {
@@ -2840,6 +2930,16 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                     tokio::spawn(supervise_adopted(ctx.clone(), cell, key, pg, tail));
                 }
             }
+        }
+    }
+    // F5: a job cgroup of this ledger that no entry came back for belongs to a job nobody can find or
+    // end: what runs in it is killed and it is removed, so nothing runs unseen.
+    if ctx.jobs.ledger.enabled() {
+        let n = fence::sweep_orphans(&fence::owner(ctx.opts.state_dir.as_deref()), &|m| {
+            fence::of(m).is_some()
+        });
+        if n > 0 {
+            crate::log_warn!("killed {n} job cgroup(s) the ledger did not name");
         }
     }
     // A spool no job in the table owns (its job ended, or was removed, before the restart, or whose
@@ -2963,8 +3063,8 @@ async fn supervise_adopted(
     tail: Option<(Arc<Tailing>, tokio::task::JoinHandle<()>)>,
 ) {
     let mark = locked(&cell).mark.clone();
-    let mut exits = proc::ChildEvents::new();
-    // The scan is the only answer here: a previous execd spawned this group, so its processes are
+    let mut exits = proc::Waiter::new(&ctx.tails, &mark);
+    // The scan (or the cgroup) is the only answer here: a previous execd spawned this group, so its processes are
     // not this process's descendants and an empty child list says nothing about them.
     while !proc::job_gone(pg.id, &mark, false).await {
         let wake = exits.next().await;
@@ -2972,6 +3072,8 @@ async fn supervise_adopted(
             break;
         }
     }
+    drop(exits);
+    fence::release(&mark);
     if let Some((t, task)) = tail {
         t.done.cancel();
         let _ = task.await;
@@ -3261,6 +3363,7 @@ mod retention_policy_tests {
         k.phase = phase;
         Job {
             mark: "m".into(),
+            fence: None,
             sp: 1,
             label: String::new(),
             argv: Argv::default(),
@@ -3544,6 +3647,7 @@ mod answer_tests {
         let mut entry = json!({
             "id": id,
             "mark": j.mark,
+            "fenced": j.fence.is_some(),
             "command": j.argv.command,
             "args": j.argv.args,
             "outputStart": j.out.base,
@@ -3592,6 +3696,7 @@ mod answer_tests {
         k.phase = kernel::Phase::Running { pgid: 4242 };
         Job {
             mark: "0123456789abcdef".into(),
+            fence: None,
             sp: 1,
             label: "migration".into(),
             argv: Argv {

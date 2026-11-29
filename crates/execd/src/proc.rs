@@ -27,7 +27,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -36,6 +36,7 @@ use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 use tokio::sync::{oneshot, watch};
 
+use crate::fence;
 use crate::job_kernel;
 use crate::wire_kernel as wire;
 
@@ -445,10 +446,16 @@ pub(crate) fn new_job_mark(seq: u64) -> String {
     format!("{:016x}{seq:x}", h.finish())
 }
 
-/// The live (non-zombie) processes of a job: its process group's members and everything that
-/// carries its mark, wherever it has gone. By reading `/proc`.
+/// The live (non-zombie) processes of a job. A fenced job's are what its cgroup holds, wherever
+/// they have gone and whatever they did to their environment; an unfenced job's are its process
+/// group's members and everything that carries its mark, by reading `/proc` (F3: the kernel says
+/// which).
 pub(crate) fn job_members(pgid: i32, mark: &str) -> Vec<u32> {
-    members(pgid, mark, false)
+    let fence = fence::of(mark);
+    match job_kernel::fence::members_source(fence.is_some()) {
+        job_kernel::fence::Source::Cgroup => fence.map_or_else(Vec::new, |f| f.members()),
+        job_kernel::fence::Source::Scan => members(pgid, mark, false),
+    }
 }
 
 /// The scan behind [`job_members`]; `strays_only` keeps just the marked processes that have left
@@ -463,9 +470,14 @@ pub(crate) async fn job_members_async(pgid: i32, mark: &str) -> Vec<u32> {
     off_runtime(move || job_members(pgid, &mark)).await
 }
 
-/// Whether a job has no live process, for a caller that is already off the runtime. Where execd
-/// is the subreaper a group that exists is alive (a zombie is collected at once).
+/// Whether a job has no live process, for a caller that is already off the runtime. A fenced job
+/// asks its cgroup. Where execd is the subreaper a group that exists is alive (a zombie is
+/// collected at once).
 pub(crate) fn job_empty(pgid: i32, mark: &str) -> bool {
+    if let Some(f) = fence::of(mark) {
+        // The leader has exited once its group is gone (a zombie is still in it, until reaped).
+        return job_kernel::fence::job_ended(true, !group_exists(pgid), f.empty());
+    }
     if group_exists(pgid) && SUBREAPER.load(Ordering::Relaxed) {
         return false;
     }
@@ -501,10 +513,29 @@ fn group_alive(pgid: i32, precise: bool) -> bool {
 /// This is the answer for a job this server did **not** spawn — a restart's adoption — whose
 /// processes are not its descendants. A job this server spawned asks [`job_gone_owned`] instead.
 pub(crate) async fn job_gone(pgid: i32, mark: &str, precise: bool) -> bool {
+    if let Some(f) = fence::of(mark) {
+        // The leader is a member of the cgroup, so an empty cgroup says it has gone too.
+        return fenced_gone(&f, leader_gone(pgid)).await;
+    }
     if group_alive(pgid, precise) {
         return false;
     }
     job_gone_by_scan(pgid, mark).await
+}
+
+/// F4 for a fenced job: its leader has exited and its cgroup is empty. The cgroup is read off the
+/// runtime's threads (a file in a cgroupfs may be slow under pressure).
+async fn fenced_gone(f: &Arc<fence::Fence>, leader_exited: bool) -> bool {
+    let f = f.clone();
+    off_runtime(move || job_kernel::fence::job_ended(true, leader_exited, f.empty())).await
+}
+
+/// Whether the leader `pid` is gone: no such process, or a zombie.
+fn leader_gone(pid: i32) -> bool {
+    u32::try_from(pid)
+        .ok()
+        .and_then(|p| Scratch::new(None).stat(p))
+        .is_none_or(|(state, _, _)| !is_live(state))
 }
 
 /// [`job_gone`] for a job this server spawned: its processes are this process's descendants, so a
@@ -528,6 +559,10 @@ pub(crate) async fn job_gone(pgid: i32, mark: &str, precise: bool) -> bool {
 /// it never takes this path (`jobs::supervise_adopted` calls [`job_gone`]).
 ///
 pub(crate) async fn job_gone_owned(pgid: i32, mark: &str, precise: bool) -> bool {
+    if let Some(f) = fence::of(mark) {
+        // This server reaped the leader before it asked (`supervise`).
+        return fenced_gone(&f, true).await;
+    }
     if group_alive(pgid, precise) {
         return false;
     }
@@ -545,18 +580,60 @@ async fn job_gone_by_scan(pgid: i32, mark: &str) -> bool {
         return true;
     }
     let mark = mark.to_string();
-    off_runtime(move || job_members(pgid, &mark).is_empty()).await
+    off_runtime(move || {
+        // `/proc` is read directory batch by batch, not at one instant, so a scan that runs while the
+        // job forks can miss a process: the batch listed its parent, which has exited by the time it
+        // is read, and the child was born after the listing. A daemon that double-forked is exactly
+        // that chain (the arm64 flake of `a_job_is_not_ended_while_its_double_forked_daemon_runs`:
+        // the scan read "empty" while the daemon's `sleep` ran). A process the first scan missed was
+        // born during it, so it is alive when the second one starts and is found; an empty answer is
+        // believed only when a scan that began after the first one ended agrees.
+        let empty = job_members(pgid, &mark).is_empty() && job_members(pgid, &mark).is_empty();
+        job_kernel::fence::job_ended(false, true, empty)
+    })
+    .await
 }
 
-/// `sig` to the job's group, and to each process that carries its mark and has left the group:
-/// every process of the job hears it exactly once (a `SIGINT` handler counts deliveries).
+/// `sig` to the job's group, and to every other process of the job: every process of the job hears
+/// it exactly once (a `SIGINT` handler counts deliveries). A fenced job's others are the cgroup's
+/// members outside the group, and a `SIGKILL` is followed by `cgroup.kill`, which leaves the cgroup
+/// empty whatever forked meanwhile (F2); an unfenced job's are what carries its mark.
 pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
     let _no_reaping = no_reaping();
     signal_held_group(pg, sig);
-    for pid in members(pg.id, mark, true) {
+    let fence = fence::of(mark);
+    let plan = job_kernel::fence::kill_plan(fence.is_some(), sig == Signal::SIGKILL);
+    let others = match (&fence, plan.from_cgroup) {
+        (Some(f), true) => {
+            let mut scratch = Scratch::new(None);
+            f.members()
+                .into_iter()
+                .filter(|&pid| {
+                    // In the group: the group signal has it.
+                    scratch
+                        .stat(pid)
+                        .is_some_and(|(_, _, pgrp)| wire::is_member(pg.id, pgrp, true, true))
+                })
+                .collect()
+        }
+        _ => members(pg.id, mark, true),
+    };
+    // Test-only mutant: a fenced job's kill reaches its group alone, as before the fence.
+    let others = if cfg!(feature = "mut_fence_kill_group_only") && fence.is_some() {
+        Vec::new()
+    } else {
+        others
+    };
+    for pid in others {
         if let Ok(raw) = i32::try_from(pid) {
             let _ = nix::sys::signal::kill(Pid::from_raw(raw), sig);
         }
+    }
+    if let (Some(f), true) = (
+        &fence,
+        plan.cgroup_kill && !cfg!(feature = "mut_fence_kill_group_only"),
+    ) {
+        f.kill();
     }
 }
 
@@ -805,6 +882,30 @@ pub(crate) struct ChildEvents(watch::Receiver<u64>);
 /// How long a waiter sleeps without a collection before it looks anyway: as long as a heartbeat,
 /// the delay the protocol already tolerates for a silent stream, and rare enough to cost nothing.
 pub(crate) const GROUP_FALLBACK: Duration = Duration::from_secs(5);
+
+/// What a job's supervisor waits on between looks: a fenced job's cgroup events (the kernel says
+/// when it empties; nothing is scanned), else the reaper's collections.
+pub(crate) enum Waiter {
+    Children(ChildEvents),
+    Cgroup(fence::Watch),
+}
+
+impl Waiter {
+    /// Create one before the first check, so a change that races the check is kept.
+    pub fn new(hub: &Arc<crate::tail::Hub>, mark: &str) -> Self {
+        match fence::of(mark) {
+            Some(f) => Self::Cgroup(fence::Watch::new(hub, f)),
+            None => Self::Children(ChildEvents::new()),
+        }
+    }
+
+    pub async fn next(&mut self) -> Wake {
+        match self {
+            Self::Children(c) => c.next().await,
+            Self::Cgroup(w) => w.next().await,
+        }
+    }
+}
 
 impl ChildEvents {
     pub fn new() -> Self {

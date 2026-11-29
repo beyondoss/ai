@@ -498,6 +498,7 @@ dependencies = [
  "base64 0.22.1",
  "beyond-agent",
  "beyond-exec-notify",
+ "beyond-execd-cgroup",
  "beyond-execd-jobs",
  "beyond-execd-ring",
  "beyond-execd-wire",
@@ -523,6 +524,10 @@ dependencies = [
  "tokio",
  "tokio-util",
 ]
+
+[[package]]
+name = "beyond-execd-cgroup"
+version = "0.1.0"
 
 [[package]]
 name = "beyond-execd-jobs"

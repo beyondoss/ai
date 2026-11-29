@@ -224,6 +224,17 @@ impl Execd {
         settings: &[(&str, &str)],
         env: &[(&str, &str)],
     ) -> Option<Self> {
+        Self::start_as_root_with(root, &[], settings, env)
+    }
+
+    /// [`Self::start_as_root_in`], with `wrap` between `sudo`'s shell and execd: `wrap` is a command
+    /// prefix whose last word runs execd as `$0` (`unshare -m sh -c '...; exec "$0"'`).
+    pub fn start_as_root_with(
+        root: Option<&std::path::Path>,
+        wrap: &[&str],
+        settings: &[(&str, &str)],
+        env: &[(&str, &str)],
+    ) -> Option<Self> {
         if !Self::can_be_root() {
             eprintln!("SKIPPED: this test needs root (or passwordless sudo), and has neither");
             return None;
@@ -249,6 +260,7 @@ impl Execd {
         preserve(&mut cmd, &[&settings[..], env].concat());
         cmd.args(["sh", "-c", "echo $$ > \"$0\"; exec \"$@\""])
             .arg(&pidfile)
+            .args(wrap)
             .arg(BIN)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -290,6 +302,15 @@ impl Execd {
             .unwrap();
         me.root_pid = Some(root_pid);
         Some(me)
+    }
+
+    /// [`Self::start_as_root`] in a mount namespace where cgroupfs is read-only, so execd can make no
+    /// cgroup for a job: the jobs are unfenced and are a group plus its mark, as on a sandbox with no
+    /// delegated cgroup. For the tests of that membership rule.
+    pub fn start_unfenced(settings: &[(&str, &str)], env: &[(&str, &str)]) -> Self {
+        const RO: &str = "mount --bind /sys/fs/cgroup /sys/fs/cgroup && mount -o remount,bind,ro /sys/fs/cgroup && exec \"$0\"";
+        Self::start_as_root_with(None, &["unshare", "-m", "sh", "-c", RO], settings, env)
+            .expect("this test needs root or passwordless sudo")
     }
 
     pub fn url(&self) -> String {
