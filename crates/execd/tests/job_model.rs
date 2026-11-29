@@ -2003,6 +2003,7 @@ fn production_calls_the_kernel() {
         "kernel::remaining(",
         "kernel::closes(",
         "kernel::write_gate(",
+        "kernel::fence::is_fenced(",
         "kernel::resizable(",
         "kernel::size_ok(",
         "kernel::sinks(",
@@ -2019,6 +2020,27 @@ fn production_calls_the_kernel() {
     ] {
         assert!(prod.contains(needle), "jobs.rs no longer calls {needle}");
     }
+    // The cgroup fence's decisions (F2 to F5) are the kernel's too: the process shell and the fence's I/O call them.
+    let strip_tests = |src: &'static str| {
+        src.find("#[cfg(test)]\n#[allow(")
+            .map_or(src, |i| &src[..i])
+            .to_string()
+    };
+    let proc_src = strip_tests(include_str!("../src/proc.rs"));
+    for needle in [
+        "job_kernel::fence::members_source(",
+        "job_kernel::fence::kill_plan(",
+        "job_kernel::fence::job_ended(",
+    ] {
+        assert!(
+            proc_src.contains(needle),
+            "proc.rs no longer calls {needle}"
+        );
+    }
+    assert!(
+        strip_tests(include_str!("../src/fence.rs")).contains("kernel::orphan_action("),
+        "fence.rs no longer calls the kernel's orphan_action"
+    );
     // K9, K10: a keyed start's claim is durable before anything is spawned, and the kernel says whether to spawn.
     // The claim is written off the runtime and awaited (`Ctx::claim_jobs`, `Ledger::claim`), then given to the kernel's
     // `launch`: the three steps stay in this order, and a claim nobody wrote still refuses the start.
@@ -2028,7 +2050,9 @@ fn production_calls_the_kernel() {
     let intent = prod
         .find("kernel::launch(claim)")
         .expect("the keyed start's claim goes through the kernel's launch");
-    let spawn = prod.find("proc::spawn(&mut cmd)").expect("the spawn");
+    let spawn = prod
+        .find("spawn_fenced(&mut cmd, procs)")
+        .expect("the spawn");
     assert!(
         claim < intent,
         "the claim is given to the kernel before it is written"

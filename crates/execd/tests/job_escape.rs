@@ -239,16 +239,16 @@ async fn a_job_is_not_ended_while_its_double_forked_daemon_runs_unfenced() {
 
 #[tokio::test]
 async fn a_job_is_not_ended_while_its_double_forked_daemon_runs_fenced() {
-    let _reap = Reap(vec!["sleep 81"]);
+    let _reap = Reap(vec!["sleep 86"]);
     let e = Execd::start_as_root(&[], &[]).expect("this test needs root or passwordless sudo");
     job(
         &e,
         json!({ "op": "start", "id": "daemon", "hold": false, "label": "x" }),
-        Some("( setsid sh -c 'sleep 81 &' & ) ; true"),
+        Some("( setsid sh -c 'sleep 86 &' & ) ; true"),
     )
     .await;
-    a_stray_holds_the_job_open(&e, "daemon", "sleep 81", "nudge-d").await;
-    the_job_ends_once_the_stray_dies(&e, "daemon", "sleep 81", "nudge-d").await;
+    a_stray_holds_the_job_open(&e, "daemon", "sleep 86", "nudge-d").await;
+    the_job_ends_once_the_stray_dies(&e, "daemon", "sleep 86", "nudge-d").await;
 }
 
 /// A grandchild that outlives its parent: the shell starts a session leader that starts the work and
@@ -269,16 +269,16 @@ async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent_unfenced() {
 
 #[tokio::test]
 async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent_fenced() {
-    let _reap = Reap(vec!["sleep 82"]);
+    let _reap = Reap(vec!["sleep 87"]);
     let e = Execd::start_as_root(&[], &[]).expect("this test needs root or passwordless sudo");
     job(
         &e,
         json!({ "op": "start", "id": "grand", "hold": false, "label": "x" }),
-        Some("sh -c 'setsid sleep 82 &' ; true"),
+        Some("sh -c 'setsid sleep 87 &' ; true"),
     )
     .await;
-    a_stray_holds_the_job_open(&e, "grand", "sleep 82", "nudge-g").await;
-    the_job_ends_once_the_stray_dies(&e, "grand", "sleep 82", "nudge-g").await;
+    a_stray_holds_the_job_open(&e, "grand", "sleep 87", "nudge-g").await;
+    the_job_ends_once_the_stray_dies(&e, "grand", "sleep 87", "nudge-g").await;
 }
 
 /// The fast path fires when nothing is left, and stands aside when execd has a child of its own: the

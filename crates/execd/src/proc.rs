@@ -581,7 +581,15 @@ async fn job_gone_by_scan(pgid: i32, mark: &str) -> bool {
     }
     let mark = mark.to_string();
     off_runtime(move || {
-        job_kernel::fence::job_ended(false, true, job_members(pgid, &mark).is_empty())
+        // `/proc` is read directory batch by batch, not at one instant, so a scan that runs while the
+        // job forks can miss a process: the batch listed its parent, which has exited by the time it
+        // is read, and the child was born after the listing. A daemon that double-forked is exactly
+        // that chain (the arm64 flake of `a_job_is_not_ended_while_its_double_forked_daemon_runs`:
+        // the scan read "empty" while the daemon's `sleep` ran). A process the first scan missed was
+        // born during it, so it is alive when the second one starts and is found; an empty answer is
+        // believed only when a scan that began after the first one ended agrees.
+        let empty = job_members(pgid, &mark).is_empty() && job_members(pgid, &mark).is_empty();
+        job_kernel::fence::job_ended(false, true, empty)
     })
     .await
 }

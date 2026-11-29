@@ -2012,17 +2012,22 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         keep: false,
     };
     let mut procs = None;
+    let mut fence_path = None;
     if let Ok(f) = fence::create(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
         match f.procs_for_child() {
             Ok(p) => {
                 procs = Some(p);
-                locked(&cell).fence = Some(f.path());
+                fence_path = Some(f.path());
             }
             Err(e) => {
                 crate::log_warn!("jobs are not fenced by a cgroup: cannot open cgroup.procs: {e}");
                 fence::release(&mark);
             }
         }
+    }
+    // F1: the job is fenced exactly when a cgroup was made and its first process will be born in it.
+    if kernel::fence::is_fenced(procs.is_some()) {
+        locked(&cell).fence = fence_path;
     }
     // The job's output goes where the kernel says (S1): its spool files, which the job inherits
     // and which outlive execd, read by a tail that wakes on each write. A terminal's output is one
