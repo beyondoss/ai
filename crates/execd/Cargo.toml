@@ -121,6 +121,24 @@ mut_replay_refuses_started = [
 mut_replay_waits_forever = [
   "beyond-execd-jobs/mut_replay_waits_forever",
 ]
+mut_tail_lane_unattached = [
+  "beyond-execd-jobs/mut_tail_lane_unattached",
+] # a lane is taken for a job nobody watches (TR1)
+mut_tail_lane_over_bound = [
+  "beyond-execd-jobs/mut_tail_lane_over_bound",
+] # lanes are taken past the bound (TR1)
+mut_tail_lane_no_permit = [
+  "beyond-execd-jobs/mut_tail_lane_no_permit",
+] # a lane is taken with no disk-writer permit held (TR1)
+mut_tail_lane_never = [
+  "beyond-execd-jobs/mut_tail_lane_never",
+] # a job with a reader never takes a lane (TR2, the liveness partner of TR1)
+mut_tail_lane_keeps_detached = [
+  "beyond-execd-jobs/mut_tail_lane_keeps_detached",
+] # a lane keeps its permit after the last reader left (TR3)
+mut_tail_lane_drops_attached = [
+  "beyond-execd-jobs/mut_tail_lane_drops_attached",
+] # a lane is released while a reader is attached (TR3)
 mut_follow_waits_after_end = [
   "beyond-execd-jobs/mut_follow_waits_after_end",
 ] # a stream never sends its final frame (L2)

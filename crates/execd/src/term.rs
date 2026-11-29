@@ -339,6 +339,32 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
         }
     }
 
+    // The bytes execd asked to write go to the master: once it takes them, the kernel is told they
+    // landed and execd is told how many have. Tried as soon as a write arrives (the master is
+    // almost always writable, and a typed key waits on this), and again whenever the poll says the
+    // master can take more.
+    macro_rules! land {
+        () => {{
+            if let Some((data, at)) = pending.as_mut() {
+                match rustix::io::write(&master, &data[*at..]) {
+                    Ok(n) if n > 0 => {
+                        *at += n;
+                        let done = *at >= data.len();
+                        if done {
+                            pending = None;
+                        }
+                        if event!(KEv::Landed { n: n as u64 }, &[]) {
+                            return finish();
+                        }
+                        send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
+                    }
+                    Ok(_) | Err(Errno::AGAIN | Errno::INTR) => {}
+                    Err(_) => pending = None,
+                }
+            }
+        }};
+    }
+
     loop {
         // What to wait for. A fd with nothing to say costs nothing: there is no timeout. The master
         // is read once the session holds the slave (before that it may report a hangup), and not once
@@ -429,24 +455,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
         // The terminal printed something: into the spool, in order.
         if ready && (!r_master.is_empty() || matches!(k.shell, Shell::Reaped { .. }) && !k.drained)
         {
-            if r_master.contains(PollFlags::OUT)
-                && let Some((data, at)) = pending.as_mut()
-            {
-                match rustix::io::write(&master, &data[*at..]) {
-                    Ok(n) if n > 0 => {
-                        *at += n;
-                        let done = *at >= data.len();
-                        if done {
-                            pending = None;
-                        }
-                        if event!(KEv::Landed { n: n as u64 }, &[]) {
-                            break;
-                        }
-                        send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
-                    }
-                    Ok(_) | Err(Errno::AGAIN | Errno::INTR) => {}
-                    Err(_) => pending = None,
-                }
+            if r_master.contains(PollFlags::OUT) {
+                land!();
             }
             // Drain what is there; EAGAIN and EIO are events.
             loop {
@@ -549,7 +559,15 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         ) {
                             return finish();
                         }
-                        send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
+                        // `land!` tells execd when something landed; otherwise a duplicate or an
+                        // empty write is still answered with what has.
+                        let before = k.written;
+                        if ready && !k.eio {
+                            land!();
+                        }
+                        if before == k.written {
+                            send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
+                        }
                     }
                     Ok(Some((RESIZE, p))) if p.len() == 4 => {
                         let size = Size {

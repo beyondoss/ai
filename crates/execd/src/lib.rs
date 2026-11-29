@@ -21,7 +21,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -114,6 +114,9 @@ pub const ENDED_ENTRY_MS: u64 = 24 * 60 * 60 * 1000;
 /// wait behind unrelated writes. Anything past the pool waits its turn (a job's spool file holds
 /// what it wrote meanwhile), so the bound can delay a write but never drop one.
 pub const DISK_WRITERS: usize = 8;
+
+// Hot lanes hold at most half the writers (`execd_jobs::tail::HOT_LANES`).
+const _: () = assert!(job_kernel::tail::HOT_LANES * 2 <= DISK_WRITERS);
 
 /// Descriptors one request in flight holds at most (measured on the binary: a stream or a one-shot
 /// 3, a job start 4: the connection's socket and two pipes or spool files).
@@ -491,7 +494,9 @@ pub(crate) struct Ctx {
     /// Requests in flight, server-wide: the sum of every connection's own count.
     pub in_flight: admit::InFlightCount,
     /// Permits for the [`DISK_WRITERS`] blocking disk jobs at once (see [`Ctx::disk_turn`]).
-    pub disk_slots: tokio::sync::Semaphore,
+    pub disk_slots: Arc<tokio::sync::Semaphore>,
+    /// Hot lanes held now (`execd_jobs::tail::lane_take`).
+    pub hot_lanes: AtomicUsize,
     /// Bumped whenever [`Handle::activity`] may have changed (shared with `jobs`).
     pub activity: Arc<tokio::sync::watch::Sender<u64>>,
 }
@@ -682,7 +687,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         .as_deref()
         .map_or_else(ledger::Ledger::disabled, ledger::Ledger::at);
     let ledger_on = ledger.enabled();
-    let disk_slots = tokio::sync::Semaphore::new(DISK_WRITERS);
+    let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
     let ctx = Arc::new(Ctx {
         opts,
         scrub,
@@ -697,6 +702,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         next_seq: AtomicU64::new(0),
         in_flight: admit::InFlightCount::new(),
         disk_slots,
+        hot_lanes: AtomicUsize::new(0),
         activity,
     });
     // The reaper collects every command's exit (see `proc`); it runs before the first can start.

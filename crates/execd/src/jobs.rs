@@ -2392,6 +2392,8 @@ struct Tailing {
     /// The unfinished chunk, on disk beside the ring ([`Journal`]).
     journal: Mutex<Journal>,
     done: tokio_util::sync::CancellationToken,
+    /// What a write to the job's files wakes (the task, or its hot lane's thread).
+    wake: Arc<tail::Wake>,
 }
 
 impl Tailing {
@@ -2408,12 +2410,19 @@ impl Tailing {
             tail: Mutex::new(tail),
             journal: Mutex::new(journal),
             done: tokio_util::sync::CancellationToken::new(),
+            wake: wake.clone(),
         });
         let task = t.clone();
         let handle = tokio::spawn(async move {
             loop {
                 if !task.flush().await {
                     return;
+                }
+                // A reader is waiting for this job's bytes: the next ones go through a lane of its own.
+                match task.hot().await {
+                    Some(true) => continue,
+                    Some(false) => return,
+                    None => {}
                 }
                 tokio::select! {
                     () = wake.notified() => {}
@@ -2428,12 +2437,102 @@ impl Tailing {
         (t, handle)
     }
 
+    /// The hot lane (the kernel's [`kernel::tail::lane_take`] and [`kernel::tail::lane_keep`]): while a stream
+    /// is open on the job and a lane is free, a thread of its own, holding one disk-writer permit, drains
+    /// this tail each time a file is written. It sleeps on a condition variable the hub signals, so a write
+    /// reaches the ring with no hop to a pool thread and no wait for a permit (the cost that decides a
+    /// terminal's echo). A stuck disk stalls that thread and nobody else, as on the pool. It ends, and
+    /// returns its permit, when the last reader leaves (this task notices on the server's activity) or the job
+    /// ends. `None`: no lane was taken. `Some(true)`: the lane ended, go on. `Some(false)`: the job is over.
+    async fn hot(self: &Arc<Self>) -> Option<bool> {
+        let attached = locked(&self.cell).streams > 0;
+        // An ended job has nothing more to wait for: the task's last read is the pool's.
+        if !attached || self.done.is_cancelled() {
+            return None;
+        }
+        let lanes = self.ctx.hot_lanes.fetch_add(1, Ordering::AcqRel);
+        let permit = self.ctx.disk_slots.clone().try_acquire_owned().ok();
+        if !kernel::tail::lane_take(attached, lanes, permit.is_some()) {
+            self.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let Some(permit) = permit else {
+            self.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        };
+        crate::log_debug!("hot lane taken mark={}", locked(&self.cell).mark);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let lane = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("execd-lane".into())
+            .spawn(move || {
+                let end = lane.run_lane();
+                crate::log_debug!("hot lane released mark={}", locked(&lane.cell).mark);
+                drop(permit);
+                lane.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
+                let _ = tx.send(end);
+            });
+        if spawned.is_err() {
+            // `permit` and the count went with the closure that never ran.
+            self.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let mut activity = self.ctx.activity.subscribe();
+        let mut told = false;
+        loop {
+            tokio::select! {
+                r = &mut rx => return match r {
+                    Ok(None) => Some(true),
+                    Ok(Some(kept)) => Some(kept),
+                    Err(_) => Some(false),
+                },
+                () = self.done.cancelled(), if !told => {
+                    told = true;
+                    self.wake.signal();
+                }
+                _ = activity.changed() => {
+                    // A reader may have left: the lane asks the kernel.
+                    if locked(&self.cell).streams == 0 {
+                        self.wake.signal();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The lane's thread: read to the ends, sleep until a file is written, and on each wake keep the lane only
+    /// as the kernel says. `None`: the last reader left. `Some(kept)`: the job ended (its last read was made)
+    /// or was removed (`kept` false).
+    fn run_lane(&self) -> Option<bool> {
+        loop {
+            let kept = loop {
+                match step_after(self.drain_batch(tail::ROUNDS)) {
+                    TailStep::Again => {}
+                    TailStep::Stop(kept) => break kept,
+                }
+            };
+            if !kept {
+                return Some(false);
+            }
+            if self.done.is_cancelled() {
+                return Some(true);
+            }
+            self.wake.park();
+            let attached = locked(&self.cell).streams > 0;
+            if !kernel::tail::lane_keep(attached) && !self.done.is_cancelled() {
+                return None;
+            }
+        }
+    }
+
     /// Read what the files hold into the ring. `false`: the job was removed, so nothing is kept.
     ///
     /// The reads and every disk write behind them (chunks, journal, punching) run off the runtime, a
     /// batch of [`tail::ROUNDS`] rounds at a time, each batch holding one of [`crate::DISK_WRITERS`]
     /// permits, so a slow disk stalls this job's tail and nobody else and the threads are bounded
-    /// however many jobs write. A batch that finds no permit waits for one (logged at debug).
+    /// however many jobs write. A batch that finds no permit waits for one (logged at debug). A job with a
+    /// reader attached has a hot lane instead ([`Self::hot`]): the same reads and writes, on a thread that
+    /// is already awake and already holds its permit.
     async fn flush(self: &Arc<Self>) -> bool {
         loop {
             let drained = if cfg!(feature = "mut_tail_write_inline") {

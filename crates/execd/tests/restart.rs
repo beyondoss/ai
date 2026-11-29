@@ -51,6 +51,34 @@ async fn until(addr: SocketAddr, id: &str, want: &str) -> Value {
     }
 }
 
+/// The ledger on disk holds `code` for job `id`. A job is observable (`list`) the moment its state
+/// changes and saved a write later, so a test that crashes execd and asserts the status it saw waits
+/// for the write: what a crash may lose is only the status nobody could have read from disk yet (the
+/// lost code, R3).
+async fn saved(dir: &std::path::Path, id: &str, code: i32) {
+    let id_at = format!("\"id\":\"{id}\"");
+    let want = format!("\"code\":{code}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut found = false;
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let bytes = std::fs::read(f.path()).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            for row in text.split("\"scope\"") {
+                found |= row.contains(&id_at) && row.contains(&want);
+            }
+        }
+        if found {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{id}'s code {code} never reached the ledger"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn crash(execd: &mut Execd) {
     execd.child.kill().unwrap();
     execd.child.wait().unwrap();
@@ -70,6 +98,8 @@ async fn a_killed_execds_jobs_are_in_the_next_ones_table_with_their_status() {
     start(a1, "orphan", "sleep 300 & exit 3").await;
     assert_eq!(until(a1, "ended", "ended").await, json!(7));
     assert_eq!(until(a1, "orphan", "exited").await, json!(3));
+    saved(&s, "ended", 7).await;
+    saved(&s, "orphan", 3).await;
     crash(&mut first);
 
     let second = Execd::start(&settings, &[]);
@@ -106,6 +136,7 @@ async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_t
     let p1 = start(a1, "short", "exec sleep 300").await;
     let p2 = start(a1, "shell-gone", "sleep 300 & exit 5").await;
     assert_eq!(until(a1, "shell-gone", "exited").await, json!(5));
+    saved(&s, "shell-gone", 5).await;
     // Find and kill both groups while no execd runs.
     crash(&mut first);
     for pgid in [p1, p2] {
@@ -312,7 +343,14 @@ async fn a_client_resumes_at_its_offset_across_a_crash_with_no_gap() {
     std::thread::sleep(Duration::from_millis(300));
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    let (after, ranges) = read_all(a2, "w").await;
+    // The new execd's tail reads what was written meanwhile a moment after it is up.
+    let (after, ranges) = loop {
+        let (d, r) = read_all(a2, "w").await;
+        if d.len() > before.0.len() {
+            break (d, r);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert!(
         after.len() > before.0.len() && after.starts_with(&before.0),
         "the new execd's answer does not begin with the old one's ({} then {} bytes)",

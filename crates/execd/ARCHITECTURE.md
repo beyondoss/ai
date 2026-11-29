@@ -244,7 +244,8 @@ timeout, so an idle terminal costs no wakeups, and holds one 64 KiB buffer and a
 
 The keeper owns the **input count** (`written`): execd sends `Write{at, bytes}`, the keeper plans it with the kernel's
 `stdin_plan` (bytes below `written` are skipped) and answers `Written{n}`, so a write retried across a restart of execd lands
-once. On the shell's exit the keeper drains the master, writes `<spool>/status` (aside and renamed) and sends `Exit`, then ends
+once. The keeper tries the write on the master as soon as the frame arrives (the master is almost always writable) and
+answers once, with the count that landed; a master that cannot take it yet is written when `poll` says it can. On the shell's exit the keeper drains the master, writes `<spool>/status` (aside and renamed) and sends `Exit`, then ends
 when the master reads `EIO` (no slave open anywhere). A restarted execd asks each saved terminal's keeper (`recover`: the
 ledger entry has the keeper's pid and the size): an answer is adopted open at the keeper's size; none is hung up
 (`pty.open: false`; input and resize 409), and a dead keeper's `status` is the shell's real code where a plain job's is lost.
@@ -664,7 +665,7 @@ restart for every spool no recovered job names (`Spool::retain` over `<jobs>/exe
 **The stable directory is a trust boundary.** Its name is predictable and the jobs directory is shared (`/var/tmp` is world-writable), while execd (root) deletes inside it. `JobsDir::open` makes it non-recursively with mode `0700` and, every start, `lstat`s it: a real directory (never a link), owned by execd's uid, mode `0700`; anything else is refused and execd does not start (fail closed, logged). The directory is opened once (`O_DIRECTORY|O_NOFOLLOW`) and checked with `fstat` on the descriptor, and that descriptor is the only handle used afterwards: `Spool::create` makes a job's directory and files with `mkdirat` and `openat(O_NOFOLLOW|O_CREAT|O_EXCL)`, `Spool::at` and `Spool::retain` open and remove by name relative to it, and the opens that remain path-based (the tail, the journal, the ring) go through `/proc/self/fd/<n>` of the job's own held directory. A link swapped in at the stable directory's name after start is never followed (`a_link_swapped_in_after_start_is_not_followed`). The ledger still records the real name. A process that plants a link or a directory there gets a refusal, and nothing outside is touched.
 
 **The tail.** One task per job reads each file from its own offset into the job's ring (offsets, stderr labels and retention
-are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and does all of it (reads, chunk and journal writes, punching) on a thread off the runtime (`proc::off_runtime`), 16 rounds per batch, so a slow disk stalls that job's tail and no connection. Backpressure is the spool file itself: the job writes to disk, never to the tail, so a tail that falls behind lets the file grow (and the job is never slowed), one batch in flight per job. A file gives
+are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and does all of it (reads, chunk and journal writes, punching) on a thread off the runtime (`proc::off_runtime`), 16 rounds per batch, so a slow disk stalls that job's tail and no connection (one exception, below: a hot lane for a job with a reader attached). Backpressure is the spool file itself: the job writes to disk, never to the tail, so a tail that falls behind lets the file grow (and the job is never slowed), one batch in flight per job. A file gives
 no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's tail on `IN_MODIFY`: a write reaches the ring
 as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
 wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
@@ -1064,6 +1065,19 @@ spool file is the queue, written by the job itself, so a slow disk makes the tai
 file grow, and never blocks another connection. A tail that finds no turn waits for one (logged at
 debug).
 
+One exception, decided by the kernel (`execd_jobs::tail::lane_take` and `lane_keep`, TR1 to TR3): a job with a
+stream open, while fewer than `HOT_LANES` = 4 lanes are held server-wide and a writer turn is free, drains on a
+**hot lane**: a thread of its own (`Tailing::hot`, `run_lane`) that holds one of the eight turns for as long as
+the reader is attached and sleeps on a condition variable the hub signals when a file is written. A write
+reaches the ring with no hop to a pool thread and no wait for a turn (the hop is the largest single wait of
+a keystroke, below). Nothing runs on the runtime: a stuck write stalls that thread and nobody else, as on the
+pool (`a_stuck_hot_lane_does_not_stall_an_unrelated_caller`). The lane ends, and returns its turn, when the last
+reader leaves or the job ends; a job over the bound, or with no free turn, uses the pool as before
+(`hot_lanes_are_bounded_and_end_with_their_last_reader`). Order, offsets, the journal's append before a punch,
+and what a replay after a crash returns are the same on both paths: one drainer per job at a time, the same
+cursors in the same order. A batch that read no full buffer has read both files to their ends and is idle
+without a further round of empty reads.
+
 The pool is a constant, not a knob. It bounds disk queue depth — how many writes are outstanding
 against the disk at once — not CPU, because each writer is a blocking thread that spends its time in
 `write`; eight is the depth the measurements above and every shipped default were taken at. There is
@@ -1291,6 +1305,38 @@ Before, that was more than half a core spent for as long as the dev server lived
 zero, and the reference mock spends five times as much. That version walked the kernel's `children` files, which need `CONFIG_PROC_CHILDREN`; the Fargate (6.1.188) and E2B (6.1.158)
 kernels do not have it, so there it fell back to reading `/proc` on every `SIGCHLD`. It is replaced; see "Reaping without
 `/proc`".
+
+### A terminal's keystroke echo
+
+One key written into a terminal running `cat`, timed from the `write` request until the echo arrives on the
+attached stream (loopback, one container pinned to four cores, `n = 200` per run, 20 warm-up rounds, builds
+interleaved per iteration with a forwarding daemon that keeps no durable output). The key's path, p50 in
+microseconds from the client's send, before the change: the request reaches `write_term` at 54; the keeper
+has the frame at 72, wrote the master at 83, read the echo at 93, wrote it to the spool at 98; the hub
+wakes the tail at 115; the batch starts on a writer thread at 158 (the hop: 38 us p50, 139 us p95 from the
+permit to the first read); the frame is built at 173 and sent at 175; the client has it at 200. The
+constraint is that hop, then the request itself. Three changes, each on that path and none of them a
+decision the kernel does not make:
+
+- a job with a reader attached drains on a hot lane (the kernel's `lane_take` and `lane_keep`, above), already
+  awake and already holding its writer turn: the hop is gone;
+- a batch that read no full buffer is idle without one more round of empty reads (that round was a second,
+  empty hop to a writer thread for every echo);
+- the keeper writes a key to the master as soon as the frame arrives instead of after one more `poll`, and
+  answers once (it answered twice: before the write, and after it).
+
+p50 / p95 in milliseconds, three runs (a loaded host: `ps -eLo stat | grep -c '^R'` 4 to 19 at the start of a
+run, so only the order inside a run means anything):
+
+| run | forwarding daemon | execd before  | execd after   |
+| --- | ----------------- | ------------- | ------------- |
+| 1   | 0.413 / 0.676     | 0.452 / 0.695 | 0.357 / 0.605 |
+| 2   | 0.224 / 0.398     | 0.239 / 0.406 | 0.184 / 0.312 |
+| 3   | 0.125 / 0.194     | 0.156 / 0.230 | 0.119 / 0.167 |
+
+`true` (start to exit, p50 ms, after / before: 1.094 / 1.151, 1.015 / 1.057 when execd2 ran the new build
+second and first, 0.626 / 0.674) and `echo hi`'s first byte (1.006 / 1.070, 0.564 / 0.602, 0.554 / 0.579): no
+change beyond the harness's own position effect.
 
 ### What the fence costs and saves (`benches/fence_reads.py`, `benches/fence_latency.py`)
 

@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::tail::Wake;
 use nix::sys::inotify::WatchDescriptor;
-use tokio::sync::Notify;
 
 use crate::job_kernel::fence as kernel;
 use crate::proc::locked;
@@ -39,7 +39,7 @@ const ROOT: &str = "/sys/fs/cgroup";
 pub(crate) struct Fence {
     dir: PathBuf,
     /// Woken when `cgroup.events` changes.
-    changed: Arc<Notify>,
+    changed: Arc<Wake>,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Fence>>> {
@@ -120,7 +120,7 @@ pub(crate) fn create(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
         }
         Ok(Arc::new(Fence {
             dir,
-            changed: Arc::new(Notify::new()),
+            changed: Arc::new(Wake::default()),
         }))
     })();
     match made {
@@ -154,7 +154,7 @@ pub(crate) fn adopt(mark: &str, path: &str) -> Option<Arc<Fence>> {
     }
     let f = Arc::new(Fence {
         dir,
-        changed: Arc::new(Notify::new()),
+        changed: Arc::new(Wake::default()),
     });
     locked(registry()).insert(mark.to_string(), f.clone());
     Some(f)
@@ -176,7 +176,7 @@ pub(crate) fn sweep_orphans(owner: &str, adopted: &dyn Fn(&str) -> bool) -> usiz
         if kernel::orphan_action(adopted(mark)) == kernel::Orphan::Kill {
             let f = Fence {
                 dir: e.path(),
-                changed: Arc::new(Notify::new()),
+                changed: Arc::new(Wake::default()),
             };
             f.kill_and_remove();
             killed += 1;
