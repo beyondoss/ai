@@ -10,30 +10,32 @@ variables alone ([Configuration](#configuration)).
 
 ## Modules
 
-| file                | role                                                                                                                                                                                          |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/lib.rs`        | `Options`, the `Observer` trait, `serve` and `Handle`, and the derived limits                                                                                                                 |
-| `src/main.rs`       | the binary: bearer sources and the environment scrub, fail-closed start, subreaper, signals                                                                                                   |
-| `src/config.rs`     | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                   |
-| `src/log.rs`        | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                        |
-| `src/fault.rs`      | the test knob `EXECD_TEST_FAULT` (debug builds only): where a keyed start's claim write fails, where execd exits after the spawn, where the ledger's append is cut short or its fold is split |
-| `src/runas.rs`      | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                               |
-| `src/admit.rs`      | the count of requests in flight and its admission against `max_in_flight` (one compare-and-swap; loom models)                                                                                 |
-| `src/http.rs`       | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                |
-| `src/term.rs`       | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                 |
-| `src/exec.rs`       | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                     |
-| `src/jobs.rs`       | jobs: the table, the supervisor, job streams                                                                                                                                                  |
-| `src/ring.rs`       | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                    |
-| `crates/execd-ring` | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                   |
-| `crates/execd-jobs` | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                             |
-| `crates/execd-wire` | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them |
-| `src/notify.rs`     | notify: the sender that drives the `exec-notify` kernel                                                                                                                                       |
-| `src/proc.rs`       | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                      |
-| `src/spool.rs`      | the jobs directory: where a kept job's retained output lives, the hole-punch probe and punch, and stale-directory cleanup                                                                     |
-| `src/tail.rs`       | a job's output spool: the two `O_APPEND` files its stdout and stderr go to, execd's tail of them (woken by one `inotify`), and the spool's directory                                          |
-| `src/ledger.rs`     | the jobs ledger: the one typed value kept across a restart of execd — the table as one file and a log of the changes since, appended per life change and folded when it outgrows the table    |
-| `src/frame.rs`      | streaming frame encoding                                                                                                                                                                      |
-| `src/answer.rs`     | the `list` and `read` answers, serialized straight into one buffer: their shapes, and how their bytes are pinned                                                                              |
+| file                  | role                                                                                                                                                                                          |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/lib.rs`          | `Options`, the `Observer` trait, `serve` and `Handle`, and the derived limits                                                                                                                 |
+| `src/main.rs`         | the binary: bearer sources and the environment scrub, fail-closed start, subreaper, signals                                                                                                   |
+| `src/config.rs`       | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                   |
+| `src/log.rs`          | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                        |
+| `src/fault.rs`        | the test knob `EXECD_TEST_FAULT` (debug builds only): where a keyed start's claim write fails, where execd exits after the spawn, where the ledger's append is cut short or its fold is split |
+| `src/runas.rs`        | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                               |
+| `src/admit.rs`        | the count of requests in flight and its admission against `max_in_flight` (one compare-and-swap; loom models)                                                                                 |
+| `src/http.rs`         | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                |
+| `src/term.rs`         | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                 |
+| `src/exec.rs`         | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                     |
+| `src/jobs.rs`         | jobs: the table, the supervisor, job streams                                                                                                                                                  |
+| `src/ring.rs`         | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                    |
+| `crates/execd-ring`   | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                   |
+| `crates/execd-jobs`   | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                             |
+| `crates/execd-wire`   | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them |
+| `src/notify.rs`       | notify: the sender that drives the `exec-notify` kernel                                                                                                                                       |
+| `src/proc.rs`         | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                      |
+| `src/fence.rs`        | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                   |
+| `crates/execd-cgroup` | the one `unsafe` step of the fence: the child writes itself into its cgroup between `fork` and `exec` (`pre_exec`)                                                                            |
+| `src/spool.rs`        | the jobs directory: where a kept job's retained output lives, the hole-punch probe and punch, and stale-directory cleanup                                                                     |
+| `src/tail.rs`         | a job's output spool: the two `O_APPEND` files its stdout and stderr go to, execd's tail of them (woken by one `inotify`), and the spool's directory                                          |
+| `src/ledger.rs`       | the jobs ledger: the one typed value kept across a restart of execd — the table as one file and a log of the changes since, appended per life change and folded when it outgrows the table    |
+| `src/frame.rs`        | streaming frame encoding                                                                                                                                                                      |
+| `src/answer.rs`       | the `list` and `read` answers, serialized straight into one buffer: their shapes, and how their bytes are pinned                                                                              |
 
 ## Configuration
 
@@ -320,7 +322,7 @@ A stream is bound to the job it attached to (`bound`): after that job is removed
 
 `remove`, and `kill` with `remove` or `wipe`, check a job (`removable`, which may await its group) and take it later. The take is bound to the job checked (J10, `takes`, `Table::take` with the shell's `Arc::ptr_eq`): if the key was freed and started again in between, the successor stays, signalled by nobody and checked by nobody. So does the spawn failure's take, which names the cell it created.
 
-**The mark on the wire.** A job's mark (`EXECD_JOB_MARK`, its spool directory's name) names one incarnation of an id, and the wire says it, so a client never mistakes a later job that reused the id for the one it knew. `start` answers `{"started": pgid, "mark": m}` and a held start's first frame is `{"started": pgid, "mark": m}`; `list` carries each job's `mark`, `command`, `args` (never the environment; the ledger keeps them too), `outputStart` and `outputEnd`. `attach` answers first with `{"attached": {"mark": m, "from": n}}` (`from` is the request's `offset`); it takes an optional `mark`, and a job whose mark differs is refused as `404 no such job` (`mark_ok`, M1, then `attach_plan`, M4; the refusal is not a state, so the retry with the right mark streams, M4-live). `attach` with `"output": false` is status-only: it starts at the output's current end whatever `offset` it names (`from`, M6) and sends no byte and no gap, only the shell's exit and the end (`stream_next`, M7, applied at every frame). `remove` takes an optional `marks` (id to mark) and answers `{"running": [ids], "mismatch": [ids]}`: a job whose mark is not the one named stays (M2) and is reported as a mismatch, a job whose group is not empty stays and is reported as running (M3), an id with no job is in neither, and the retry with the right mark takes it (M2-live). A start's id is 1 to 64 bytes of `[0-9a-z_-]` (`id_ok`, I1, I2; `400` otherwise). This is a clean break: execd used to accept any id. `list` reports each job's argv (`command`, `args`), which the 0600 ledger stores, within the job's scope; never its environment, and past `LIST_ENDED_MAX` ended rows it answers the count it left out as `"more"` ("The `list` bound", under retention). Every decision above is in `execd-jobs`, proven in Verus with a mutant per row (`mise run verify:execd-jobs-mark-mutants`); `job_model` runs them over the table (`M1`, `M3`, `M7` red under `mut_mark_ignored`, `mut_remove_ignores_mark`, `mut_attach_ignores_mark`, `mut_running_unreported`, `mut_status_only_streams`, `mut_status_only_sends`) and `tests/jobmark.rs` drives them against the binary.
+**The mark on the wire.** A job's mark (`EXECD_JOB_MARK`, its spool directory's name) names one incarnation of an id, and the wire says it, so a client never mistakes a later job that reused the id for the one it knew. `start` answers `{"started": pgid, "mark": m, "fenced": f}` and a held start's first frame is the same value (`fenced`: the job has a cgroup of its own, see "The job's cgroup" in the process model; an additive field, which a client that does not know it ignores); `list` carries each job's `mark`, `fenced`, `command`, `args` (never the environment; the ledger keeps them too), `outputStart` and `outputEnd`. `attach` answers first with `{"attached": {"mark": m, "from": n}}` (`from` is the request's `offset`); it takes an optional `mark`, and a job whose mark differs is refused as `404 no such job` (`mark_ok`, M1, then `attach_plan`, M4; the refusal is not a state, so the retry with the right mark streams, M4-live). `attach` with `"output": false` is status-only: it starts at the output's current end whatever `offset` it names (`from`, M6) and sends no byte and no gap, only the shell's exit and the end (`stream_next`, M7, applied at every frame). `remove` takes an optional `marks` (id to mark) and answers `{"running": [ids], "mismatch": [ids]}`: a job whose mark is not the one named stays (M2) and is reported as a mismatch, a job whose group is not empty stays and is reported as running (M3), an id with no job is in neither, and the retry with the right mark takes it (M2-live). A start's id is 1 to 64 bytes of `[0-9a-z_-]` (`id_ok`, I1, I2; `400` otherwise). This is a clean break: execd used to accept any id. `list` reports each job's argv (`command`, `args`), which the 0600 ledger stores, within the job's scope; never its environment, and past `LIST_ENDED_MAX` ended rows it answers the count it left out as `"more"` ("The `list` bound", under retention). Every decision above is in `execd-jobs`, proven in Verus with a mutant per row (`mise run verify:execd-jobs-mark-mutants`); `job_model` runs them over the table (`M1`, `M3`, `M7` red under `mut_mark_ignored`, `mut_remove_ignores_mark`, `mut_attach_ignores_mark`, `mut_running_unreported`, `mut_status_only_streams`, `mut_status_only_sends`) and `tests/jobmark.rs` drives them against the binary.
 
 A client frees a job with `remove`, `kill` with `remove` or `wipe`; a job no client frees is bounded by the retention below.
 
@@ -820,15 +822,17 @@ What the spec and the conformance verifier assume, and what holds:
 - No `no_new_privs`: it would break `sudo` in a sandbox image that wants it.
 - A one-shot or a stream is killed by its process group. A command that leaves its group (`timeout`, `setsid`, a daemon) survives
   the kill of its timeout, a disconnect and the shutdown sweep, with or without `EXECD_RUN_AS`.
-- A _job_ is its process group plus every process that carries `EXECD_JOB_MARK=<token>` (the job's own, set in its environment and
-  inherited), so `kill`, `wipe`, `survivors` and the job's end cover what `timeout`, `setsid` and a double fork took out of the
-  group. The mark is found by reading `/proc/<pid>/environ`: a process that clears its environment (`env -i`, a sanitizing wrapper), or
-  one of another uid when execd is not root, is not found, and a job that holds only such a process reads as ended. A cgroup per job
-  would close that; execd does not own one, and the second kill path it needs is not taken until a real escape of the scan shows up.
-  The end of a job this server spawned is decided without that read where the kernel's child list answers it (Process model,
-  "The end of a job"): sound for everything that inherited the mark, blind to a mark that came from outside execd's tree, and
-  The state before this change is kept as the test-only mutant `mut_end_scan_always` (the scan alone), which is how the before
-  column and the red runs are taken; it is not a shipped switch. `tests/job_escape.rs` pins it.
+- Where execd cannot make a cgroup for a job (a read-only, missing or undelegated cgroupfs; Docker without a cgroup namespace;
+  a kernel without `cgroup.kill`) the job is **unfenced** and is what a job always was: its process group plus every process
+  that carries `EXECD_JOB_MARK=<token>` (its environment, read from `/proc/<pid>/environ`). A process that leaves the group
+  _and_ clears its environment (`setsid env -i cmd`, `sudo`), or one of another uid when execd is not root, is not found by
+  an unfenced job's `kill`, `wipe`, survivors or end. That is the limit, it is reported (`fenced: false` on `start` and
+  `list`, and one log line at the first such start), and it is closed by the cgroup, not by a better scan: see "The job's
+  cgroup" in the process model. The end of an unfenced job this server spawned is decided without the `/proc` read where the
+  kernel's child list answers it (Process model, "The end of a job"): sound for everything that inherited the mark, blind to
+  a mark that came from outside execd's tree. The state before that change is kept as the test-only mutant
+  `mut_end_scan_always` (the scan alone), which is how the before column and the red runs are taken; it is not a shipped
+  switch. `tests/job_escape.rs` pins it (unfenced).
 - A capability held by execd as an _ambient_ capability would reach the commands (`EXECD_RUN_AS` from a non-root execd with ambient
   `CAP_SETUID`): run execd as root, or with those capabilities permitted and effective only.
 
@@ -872,7 +876,31 @@ each and a job's `trap` running on each.
   whose orphans go to init) every check reads `/proc`. A group that is gone is never signalled again, because its number may be
   reused. No kernel feature is needed: the children files (`CONFIG_PROC_CHILDREN`) that an earlier version walked are absent
   from the Fargate and E2B kernels, and are not used.
-- **The end of a job.** A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
+- **The job's cgroup (the fence).** Each job is born into a cgroup of its own, `<base>/job-<owner>-<mark>`, where `<base>` is
+  execd's own cgroup (`/proc/self/cgroup`; in a Beyond guest, under `/sys/fs/cgroup/workload`) and `<owner>` a hash of the state
+  directory, so a restart finds its own and sweeps only its own. No controller is enabled on these children, so membership,
+  `cgroup.kill` and `cgroup.events` (all core files) are all it takes, the no-internal-processes rule does not apply, and the
+  memory limits of the cgroup above still cover every job. The child enters it before it execs: it writes `0` to the
+  cgroup's `cgroup.procs` in a `pre_exec` closure (`crates/execd-cgroup`, the only `unsafe` in execd, because `std::process`
+  has no `CLONE_INTO_CGROUP`; the descriptor is opened before the fork and the closure makes one `write`), so no process of
+  the job exists outside it, and a failed write fails the start. A terminal's keeper is born in it and its session inherits
+  it. What every operation asks, and who answers it (`execd-jobs::fence`, Verus, F1 to F5; the shell here only reads and writes
+  the files):
+
+  | operation               | fenced (a cgroup was made)                                                                                          | unfenced (none could be)                                |
+  | ----------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+  | `fenced` (F1)           | `true`, on `start`, `list` and the ledger                                                                           | `false`; the reason is logged once                      |
+  | members, survivors (F3) | `cgroup.procs`                                                                                                      | the group's members and every process carrying the mark |
+  | signal (F2)             | the group, then each member outside it; `SIGKILL` then `cgroup.kill`, which leaves the cgroup empty whatever forked | the group, then each marked process outside it          |
+  | end (F4)                | the leader has exited and `cgroup.events` says `populated 0`; the kernel notifies the file (one `inotify` instance) | the group is gone and nothing carries the mark          |
+  | restart (F5)            | the ledger records the path; the new execd adopts the cgroup, and kills and removes one its ledger does not name    | the group and the mark, as ever                         |
+
+  A job that ended removes its cgroup (`rmdir` once empty, `fence::release`), and a stop of execd (`SIGTERM`) removes every
+  job's; a `SIGHUP` restart keeps them with the jobs. The end waits on `cgroup.events` through the server's one `inotify`
+  instance (`tail::Hub`), with the 5 s tick as the backstop for a watch that cannot be made, so an idle fenced job costs no
+  wake-ups and an end follows the last exit by the kernel's notification, not a scan. `fenced` reads the job's own record, so
+  a job adopted after a restart whose cgroup is gone reports `false` from then on and falls back to the scan.
+- **The end of a job.** (An unfenced job; a fenced job's end is its cgroup's, above.) A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
   `job_gone_owned` for a job this server spawned). The mark is read from `/proc/<pid>/environ`, one `openat` and one read per
   process on the box: measured at 679 file opens of a 13.0 ms cycle over 329 processes, 1 483 and 28.7 ms over 731, while
   `list` and `read` did not move (`benches/proc_scan.py`). So where execd is the subreaper it answers the common end from the
@@ -1262,6 +1290,35 @@ Before, that was more than half a core spent for as long as the dev server lived
 zero, and the reference mock spends five times as much. That version walked the kernel's `children` files, which need `CONFIG_PROC_CHILDREN`; the Fargate (6.1.188) and E2B (6.1.158)
 kernels do not have it, so there it fell back to reading `/proc` on every `SIGCHLD`. It is replaced; see "Reaping without
 `/proc`".
+
+### What the fence costs and saves (`benches/fence_reads.py`, `benches/fence_latency.py`)
+
+The fence replaces a `/proc` read per process with one read of `cgroup.events` wherever a job's end or members are asked.
+Read syscalls execd makes per job cycle (start, end, remove; `syscr` of execd, n = 30 cycles, a release build of `main`
+before and of this change after, 2026-11-28, same host):
+
+| box             | before, idle | after, idle | before, one long-lived job | after, one long-lived job |
+| --------------- | ------------ | ----------- | -------------------------- | ------------------------- |
+| 622 processes   | 20           | 22          | 1 603                      | 22                        |
+| 1 314 processes | 20           | 22          | 4 367                      | 22                        |
+
+Idle, a cycle costs two reads more (`cgroup.events`, twice); busy, which is where the child list could not answer and the
+scan ran, it no longer grows with the box (before: about 2.5 reads for every process visible, the number the "busy `/proc`"
+section above removed from the common case and this removes from the rest).
+
+Latency, p50 / p95 in ms, n = 30 per cell, `benches/fence_latency.py`, a start-to-end-to-remove cycle and a `kill` of a job
+holding a shell and a `setsid` sleep (the `kill` includes the 20 ms poll that waits for the job to empty), then the time
+from the answer to a `read` that says `ended`. **This host was loaded** (load average 18 to 22, 17 to 22 runnable threads,
+well past the 4 a latency measurement asks for), and the same binary ranged from 3 to 15 ms p50 on the cycle between runs,
+so these numbers show that nothing got slower by more than the noise, not what it costs:
+
+| cell (box of 1 600 processes) | before p50 / p95           | after p50 / p95            |
+| ----------------------------- | -------------------------- | -------------------------- |
+| cycle                         | 3.1 / 3.3 to 9.8 / 16.4    | 4.4 / 4.9 to 11.4 / 20.8   |
+| `kill`                        | 133 / 198 to 179 / 348     | 127 / 257 to 133 / 166     |
+| end after `kill`              | 0.17 / 0.26 to 0.20 / 0.37 | 0.18 / 0.29 to 0.18 / 0.22 |
+
+(Each cell is the range over the two interleaved runs.) The number that does not depend on the load is the read count above.
 
 ### Memory
 

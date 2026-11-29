@@ -1,0 +1,297 @@
+//! A job is fenced by its own cgroup: every process it starts is the job's, whatever it does to its
+//! group, its session or its environment (`crate::fence`, `job_kernel::fence`, F1 to F5). These tests
+//! run execd as root (the CI's and this host's `sudo -n`) so it can make a cgroup, and fail when it
+//! cannot: a test that lacks its environment never skips.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Execd;
+use support::http::post;
+
+const SCOPE: &str = "fence";
+
+/// Live (non-zombie) processes whose command line is exactly `cmd`.
+fn running(cmd: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let line: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_default()
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let zombie = stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+        if line.join(" ") == cmd && !zombie {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Kills (as root: execd's jobs are) what a failed assertion would leave running.
+struct Reap(Vec<&'static str>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        for cmd in &self.0 {
+            for pid in running(cmd) {
+                let _ = std::process::Command::new("sudo")
+                    .args(["-n", "kill", "-KILL", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+}
+
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn root(settings: &[(&str, &str)]) -> Execd {
+    Execd::start_as_root(settings, &[]).expect("this test needs root or passwordless sudo")
+}
+
+async fn job_at(addr: SocketAddr, op: Value, script: Option<&str>) -> Value {
+    let mut op = op;
+    op["scope"] = json!(SCOPE);
+    let mut body = json!({ "command": "true", "job": op });
+    if let Some(s) = script {
+        body["command"] = json!("sh");
+        body["args"] = json!(["-c", s]);
+    }
+    let a = post(addr, &[], &body).await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    a.json()
+}
+
+async fn job(e: &Execd, op: Value, script: Option<&str>) -> Value {
+    job_at(SocketAddr::V4(e.addr), op, script).await
+}
+
+async fn start(e: &Execd, id: &str, script: &str) -> Value {
+    job(
+        e,
+        json!({ "op": "start", "id": id, "hold": false, "label": "x" }),
+        Some(script),
+    )
+    .await
+}
+
+async fn row(e: &Execd, id: &str) -> Value {
+    let l = job(e, json!({ "op": "list" }), None).await;
+    l["jobs"]
+        .as_array()
+        .and_then(|a| a.iter().find(|j| j["id"] == id).cloned())
+        .unwrap_or_else(|| panic!("no job {id}: {l}"))
+}
+
+async fn until_ended(e: &Execd, id: &str, within: Duration) -> Duration {
+    let t = Instant::now();
+    while row(e, id).await["state"] != "ended" {
+        assert!(t.elapsed() < within, "job {id} did not end in {within:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    t.elapsed()
+}
+
+/// The report's headline: a process that leaves its group (`setsid`) and clears its environment
+/// (`env -i`) carries nothing a scan can find, and used to survive a kill that answered
+/// `survivors: []`.
+#[tokio::test]
+async fn a_job_that_leaves_its_group_and_clears_its_environment_is_still_killed() {
+    let _reap = Reap(vec!["/bin/sleep 777"]);
+    let e = root(&[]);
+    let started = start(&e, "a", "setsid env -i /bin/sleep 777 & sleep 778 & wait").await;
+    assert_eq!(started["fenced"], json!(true), "{started}");
+    until("the escaped sleep", || {
+        !running("/bin/sleep 777").is_empty()
+    })
+    .await;
+
+    let k = job(
+        &e,
+        json!({ "op": "kill", "ids": ["a"], "grace_ms": 200 }),
+        None,
+    )
+    .await;
+    assert_eq!(k["survivors"], json!([]), "{k}");
+    assert!(
+        running("/bin/sleep 777").is_empty(),
+        "the kill answered {k} and left /bin/sleep 777 running"
+    );
+    let r = row(&e, "a").await;
+    assert_eq!(r["state"], "ended", "{r}");
+    assert_eq!(r["fenced"], json!(true));
+}
+
+/// A double fork and a daemon, with the environment cleared: the job is still running while the
+/// daemon is, and ends at once (not at a tick) when the daemon dies.
+#[tokio::test]
+async fn a_daemon_with_a_clean_environment_holds_the_job_open_and_its_death_ends_it() {
+    let _reap = Reap(vec!["/bin/sleep 771"]);
+    let e = root(&[]);
+    start(&e, "d", "( setsid env -i /bin/sleep 771 & ) ; true").await;
+    until("the daemon", || !running("/bin/sleep 771").is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        row(&e, "d").await["state"],
+        "exited",
+        "ended with a daemon running"
+    );
+    for pid in running("/bin/sleep 771") {
+        std::process::Command::new("sudo")
+            .args(["-n", "kill", "-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+    }
+    // The kernel says the cgroup is empty and execd hears it: well under the 5 s backstop tick.
+    let took = until_ended(&e, "d", Duration::from_secs(2)).await;
+    println!("the end followed the daemon's death by {took:?}");
+}
+
+/// `timeout` and `env -i` together, a wipe, and a descendant's own descendants.
+#[tokio::test]
+async fn a_wipe_kills_a_clean_environment_child_of_a_child() {
+    let _reap = Reap(vec!["/bin/sleep 772"]);
+    let e = root(&[]);
+    start(
+        &e,
+        "w",
+        "timeout 60 env -i /bin/sh -c '/bin/sleep 772 & wait' & wait",
+    )
+    .await;
+    until("the sleep", || !running("/bin/sleep 772").is_empty()).await;
+    let r = job(&e, json!({ "op": "wipe", "grace_ms": 200 }), None).await;
+    assert_eq!(r["survivors"], json!([]), "{r}");
+    assert!(
+        running("/bin/sleep 772").is_empty(),
+        "wipe left it running: {r}"
+    );
+}
+
+/// Where execd cannot make a cgroup (here: cgroupfs mounted read-only in execd's mount namespace)
+/// the job is unfenced, says so, and has what a job always had: its group and its mark. What
+/// carries the mark is killed; what cleared its environment and left the group is the limit.
+#[tokio::test]
+async fn on_a_read_only_cgroupfs_a_job_is_unfenced_and_keeps_the_group_and_mark_rule() {
+    let _reap = Reap(vec!["/bin/sleep 775", "sleep 776"]);
+    let e = Execd::start_unfenced(&[], &[]);
+    let started = start(&e, "u", "setsid sleep 776 & sleep 775").await;
+    assert_eq!(started["fenced"], json!(false), "{started}");
+    assert_eq!(row(&e, "u").await["fenced"], json!(false));
+    assert!(
+        e.log().contains("jobs are not fenced by a cgroup"),
+        "the reason was not logged: {}",
+        e.log()
+    );
+    until("both sleeps", || {
+        !running("sleep 776").is_empty() && !running("sleep 775").is_empty()
+    })
+    .await;
+    // Today's behaviour: the marked process that left the group is found and killed.
+    let k = job(
+        &e,
+        json!({ "op": "kill", "ids": ["u"], "grace_ms": 200 }),
+        None,
+    )
+    .await;
+    assert_eq!(k["survivors"], json!([]), "{k}");
+    assert!(running("sleep 776").is_empty() && running("sleep 775").is_empty());
+}
+
+fn sudo(args: &[&str]) {
+    let st = std::process::Command::new("sudo")
+        .arg("-n")
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(st.success(), "sudo {args:?}: {st:?}");
+}
+
+/// A restart (a crash, here) keeps the job's cgroup: the new execd adopts it, reports the job fenced,
+/// and kills what had cleared its environment (F5, the adopt half). A job cgroup its ledger does not
+/// name is killed at the next start (F5, the orphan half).
+#[tokio::test]
+async fn a_restart_adopts_the_job_cgroup_and_kills_one_nobody_names() {
+    let _reap = Reap(vec!["/bin/sleep 779", "/bin/sleep 780"]);
+    let state = tempfile::tempdir().unwrap();
+    // Not the temp dir itself (root's execd makes `ledger` in it and is the only one to write there).
+    std::fs::set_permissions(
+        state.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o777),
+    )
+    .unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let first = root(&settings);
+    start(&first, "r", "setsid env -i /bin/sleep 779 & sleep 300").await;
+    start(&first, "gone", "setsid env -i /bin/sleep 780 & sleep 301").await;
+    until("both escaped sleeps", || {
+        !running("/bin/sleep 779").is_empty() && !running("/bin/sleep 780").is_empty()
+    })
+    .await;
+    // The crash: execd dies, its jobs do not.
+    sudo(&["kill", "-KILL", &first.pid().to_string()]);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !running("/bin/sleep 779").is_empty(),
+        "the job died with execd"
+    );
+
+    let second = root(&settings);
+    let r = row(&second, "r").await;
+    assert_eq!(r["fenced"], json!(true), "{r}");
+    assert_eq!(r["state"], "running", "{r}");
+    let k = job(
+        &second,
+        json!({ "op": "kill", "ids": ["r"], "grace_ms": 200 }),
+        None,
+    )
+    .await;
+    assert_eq!(k["survivors"], json!([]), "{k}");
+    assert!(
+        running("/bin/sleep 779").is_empty(),
+        "the adopted job's escaped child lives: {k}"
+    );
+    assert!(!running("/bin/sleep 780").is_empty());
+
+    // Another crash, and the ledger loses its rows: the job's cgroup is nobody's.
+    sudo(&["kill", "-KILL", &second.pid().to_string()]);
+    drop(second);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sudo(&[
+        "rm",
+        "-f",
+        ledger.join("execd-jobs.json").to_str().unwrap(),
+        ledger.join("execd-jobs.log").to_str().unwrap(),
+    ]);
+    assert!(!running("/bin/sleep 780").is_empty());
+    let third = root(&settings);
+    until("the orphan's death", || {
+        running("/bin/sleep 780").is_empty()
+    })
+    .await;
+    assert!(
+        third
+            .log()
+            .contains("job cgroup(s) the ledger did not name"),
+        "{}",
+        third.log()
+    );
+}
