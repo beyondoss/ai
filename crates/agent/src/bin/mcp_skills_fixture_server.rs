@@ -27,6 +27,12 @@
 //! - `MCP_SKILLS_FIXTURE_LOG=<path>`: append `<method> <uri>` per request, so a test can prove what
 //!   was (and was not) fetched, and when the server was started at all.
 //! - `MCP_SKILLS_FIXTURE_NO_EXTENSION=1`: don't declare the extension (`skills/*` → -32601).
+//! - `MCP_SKILLS_FIXTURE_NO_DIRECTORY_READ=1`: declare the extension with empty settings, i.e.
+//!   without the `directoryRead` promise — so `resources/directory/read` is not offered (-32601) and
+//!   a host must not call it.
+//! - `MCP_SKILLS_FIXTURE_DIR_DRIFT=1`: `resources/directory/read` of `skill://git-workflow/references`
+//!   drops `GUIDE.md` (every manifest still lists it) and gains `LIVE-ONLY.md` (no manifest does).
+//! - `MCP_SKILLS_FIXTURE_DIR_PAGE_SIZE=<n>`: page `resources/directory/read` at `n` children.
 //! - `MCP_SKILLS_FIXTURE_VERSION=2`: serve a changed `git-workflow` `SKILL.md` (with an honest new
 //!   manifest), to prove a stale cached manifest is refreshed rather than trusted.
 //! - `MCP_SKILLS_FIXTURE_LATE_FLAG=<path>`: while that file exists, `skill://late/SKILL.md` is
@@ -415,6 +421,15 @@ fn extension_declared() -> bool {
     std::env::var("MCP_SKILLS_FIXTURE_NO_EXTENSION").as_deref() != Ok("1")
 }
 
+/// Whether the extension is declared with `directoryRead: true` (the spec's one setting), promising
+/// `resources/directory/read` for every directory in the skill namespaces. Setting
+/// `MCP_SKILLS_FIXTURE_NO_DIRECTORY_READ=1` declares the extension without it, so a test can prove
+/// the host then never calls the method.
+fn directory_read_declared() -> bool {
+    extension_declared()
+        && std::env::var("MCP_SKILLS_FIXTURE_NO_DIRECTORY_READ").as_deref() != Ok("1")
+}
+
 /// Whether a `subscriptions/listen` stream asked for `resourcesListChanged`, and whether the client
 /// fell back to the legacy `initialize` handshake (where `list_changed` is unrequested).
 static LISTEN_RESOURCES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -423,7 +438,11 @@ static LEGACY_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 fn capabilities() -> Value {
     let mut caps = json!({ "tools": {}, "resources": { "listChanged": true } });
     if extension_declared() {
-        caps["extensions"] = json!({ (SKILLS_EXTENSION_ID): {} });
+        let settings = match directory_read_declared() {
+            true => json!({ "directoryRead": true }),
+            false => json!({}),
+        };
+        caps["extensions"] = json!({ (SKILLS_EXTENSION_ID): settings });
     }
     caps
 }
@@ -444,6 +463,72 @@ fn log(method: &str, params: &Value) {
 
 fn invalid_params(message: String) -> Result<Value, (i64, String)> {
     Err((-32602, message))
+}
+
+/// Whether `MCP_SKILLS_FIXTURE_DIR_DRIFT=1`: the live directory listing of
+/// `skill://git-workflow/references` drops `GUIDE.md` (which every manifest still promises) and gains
+/// `LIVE-ONLY.md` (which no manifest lists) — the two directions the spec's stale-snapshot rules
+/// distinguish.
+fn dir_drift() -> bool {
+    std::env::var("MCP_SKILLS_FIXTURE_DIR_DRIFT").as_deref() == Ok("1")
+}
+
+/// The direct children of `uri`, as `resources/directory/read` reports them; `None` when `uri` is not
+/// a directory this server serves (a file, or nothing at all — both `-32602`).
+fn dir_children(uri: &str) -> Option<Vec<Value>> {
+    let prefix = format!("{}/", uri.trim_end_matches('/'));
+    let all = skills();
+    let mut children: Vec<(String, bool)> = Vec::new();
+    let mut any = false;
+    for file in all.iter().flat_map(|s| s.files.iter()) {
+        let Some(rest) = file.uri.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        any = true;
+        let child = match rest.split_once('/') {
+            Some((sub, _)) => (format!("{prefix}{sub}"), true),
+            None => (file.uri.to_string(), false),
+        };
+        if !children.contains(&child) {
+            children.push(child);
+        }
+    }
+    // `docs://unlisted/notes.md` is a resource too, under a directory of its own.
+    if let Some(rest) = "docs://unlisted/notes.md".strip_prefix(&prefix)
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
+        any = true;
+        children.push(("docs://unlisted/notes.md".to_string(), false));
+    }
+    if dir_drift() && uri.trim_end_matches('/') == "skill://git-workflow/references" {
+        children.retain(|(uri, _)| uri != "skill://git-workflow/references/GUIDE.md");
+        children.push((
+            "skill://git-workflow/references/LIVE-ONLY.md".to_string(),
+            false,
+        ));
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    children.sort();
+    Some(
+        children
+            .into_iter()
+            .map(|(uri, directory)| {
+                let name = uri.rsplit('/').next().unwrap_or(&uri).to_string();
+                let mime = match directory {
+                    true => "inode/directory",
+                    false => "text/markdown",
+                };
+                json!({ "uri": uri, "name": name, "mimeType": mime })
+            })
+            .collect(),
+    )
 }
 
 fn handle(method: &str, params: &Value) -> Result<Value, (i64, String)> {
@@ -527,6 +612,11 @@ fn handle(method: &str, params: &Value) -> Result<Value, (i64, String)> {
             if uri == "skill://git-workflow/unlisted.md" {
                 return Ok(json!({ "contents": [{ "uri": uri, "text": "UNLISTED-BODY" }] }));
             }
+            // Served by drift mode's live directory listing, and deliberately absent from every
+            // manifest: a host acting on git-workflow must refuse it without ever reading it.
+            if uri == "skill://git-workflow/references/LIVE-ONLY.md" {
+                return Ok(json!({ "contents": [{ "uri": uri, "text": "LIVE-ONLY-BODY" }] }));
+            }
             for skill in &all {
                 for file in &skill.files {
                     if file.uri == uri {
@@ -541,6 +631,42 @@ fn handle(method: &str, params: &Value) -> Result<Value, (i64, String)> {
                 }
             }
             invalid_params(format!("unknown resource {uri}"))
+        }
+        "resources/directory/read" if directory_read_declared() => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(children) = dir_children(uri) else {
+                return invalid_params(format!("not a directory: {uri}"));
+            };
+            let (ttl, scope) = cache_hints();
+            // `MCP_SKILLS_FIXTURE_DIR_PAGE_SIZE=<n>`: one page per n children, cursor-paged.
+            let size = std::env::var("MCP_SKILLS_FIXTURE_DIR_PAGE_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| *n > 0);
+            let start = match (size, params.get("cursor").and_then(Value::as_str)) {
+                (Some(_), Some(cursor)) => cursor.parse::<usize>().unwrap_or(0),
+                _ => 0,
+            };
+            let end = match size {
+                Some(size) => (start + size).min(children.len()),
+                None => children.len(),
+            };
+            let page = children
+                .get(start.min(children.len())..end)
+                .unwrap_or_default();
+            let mut result = json!({
+                "resultType": "complete",
+                "ttlMs": ttl,
+                "cacheScope": scope,
+                "resources": page,
+            });
+            if end < children.len() {
+                result["nextCursor"] = json!(end.to_string());
+            }
+            Ok(result)
         }
         "skills/list" if extension_declared() => {
             let (ttl, scope) = cache_hints();

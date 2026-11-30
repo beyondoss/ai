@@ -104,6 +104,7 @@ mod mcp_sandbox_connector;
 mod mcp_sandbox_stdio;
 mod mcp_skills;
 mod mcp_skills_approval;
+mod mcp_skills_directory;
 mod mcp_skills_integrity;
 mod mcp_skills_listing;
 mod mcp_skills_resume;

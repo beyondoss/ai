@@ -15,9 +15,10 @@
 //!   here. The body is fetched when the skill is loaded and not before.
 //! - **One loading tool per server**, `mcp__<server>__skill__read` (`McpSkillTool`). It is the
 //!   host's skill-loading path: a `SKILL.md` URI loads (activates) the skill, a file URI reads a file
-//!   of an already-loaded skill, a directory URI lists one from the held manifest. Being per server is
-//!   what binds every read to the skill's own origin (a skill served by A can never cause a
-//!   `resources/read` against B), and it rides the existing machinery for free: the
+//!   of an already-loaded skill, a directory URI lists one — from the server's own live listing
+//!   (`resources/directory/read`) when it declared `directoryRead`, else from the held manifest.
+//!   Being per server is what binds every read to the skill's own origin (a skill served by A can
+//!   never cause a `resources/read` against B), and it rides the existing machinery for free: the
 //!   `mcp__<server>__` prefix is what `set_mcp_enabled` gates on, and the tool owns the server's
 //!   reapable [`McpConnection`](super::mcp) like every other tool of that server.
 //! - **Every read is verified** against the entry it was loaded under: byte length and SHA-256 of
@@ -71,6 +72,11 @@ pub const SKILLS_EXTENSION_ID: &str = "io.modelcontextprotocol/skills";
 
 /// Upper bound on `skills/list` pages: a server whose cursor never ends must not wedge a connect.
 const MAX_LIST_PAGES: usize = 64;
+
+/// Upper bound on `resources/directory/read` pages of one listing, and on the children kept from it —
+/// a cursor loop or a directory that never ends must not wedge a tool call.
+const MAX_DIR_PAGES: usize = 32;
+const MAX_DIR_CHILDREN: usize = 2000;
 
 /// How long a `/skill:name` expansion may wait on the server before the message goes through with an
 /// error note instead. Expansion sits on the command path, where an unresponsive server would
@@ -316,6 +322,29 @@ pub(crate) fn declared(client: &McpClient) -> bool {
         .peer_info()
         .and_then(|info| info.capabilities.extensions.clone())
         .is_some_and(|ext| ext.contains_key(SKILLS_EXTENSION_ID))
+}
+
+/// Whether the server declared the extension's one setting, `directoryRead` — its promise to answer
+/// [`DIRECTORY_READ_METHOD`] for every directory in the skill namespaces it serves. The spec allows a
+/// client to call that method only against a server that has declared it.
+fn directory_read(client: &McpClient) -> bool {
+    client
+        .peer_info()
+        .and_then(|info| info.capabilities.extensions.clone())
+        .and_then(|ext| ext.get(SKILLS_EXTENSION_ID).cloned())
+        .and_then(|settings| settings.get("directoryRead").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// `resources/directory/read`: one directory's direct children, as the server currently sees them.
+const DIRECTORY_READ_METHOD: &str = "resources/directory/read";
+
+/// One child of a directory, as [`DIRECTORY_READ_METHOD`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirChild {
+    uri: String,
+    /// `mimeType: "inode/directory"` — descend by listing this one in turn.
+    directory: bool,
 }
 
 /// One server's skills listing, as last fetched.
@@ -961,6 +990,142 @@ impl ServerSkills {
         ))
     }
 
+    /// What the server currently says one directory of a skill holds — [`DIRECTORY_READ_METHOD`],
+    /// paged. Only ever called for a server that declared `directoryRead`, which the spec requires
+    /// before the method may be used at all.
+    ///
+    /// The error carries whether the server answered `-32602` (Invalid params): its "that URI is not a
+    /// directory I serve", which is not a failure but an answer this host acts on.
+    async fn live_dir(
+        &self,
+        client: &McpClient,
+        dir: &str,
+    ) -> Result<Vec<DirChild>, (String, bool)> {
+        let mut children: Vec<DirChild> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_DIR_PAGES {
+            let mut params = json!({ "uri": dir });
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = custom_request_typed(client, DIRECTORY_READ_METHOD, params).await?;
+            let list = page
+                .get("resources")
+                .and_then(Value::as_array)
+                .ok_or_else(|| (format!("`{dir}`: result has no `resources` array"), false))?;
+            for child in list {
+                let Some(uri) = child.get("uri").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen.insert(uri.to_string()) {
+                    continue;
+                }
+                children.push(DirChild {
+                    uri: uri.to_string(),
+                    directory: child.get("mimeType").and_then(Value::as_str)
+                        == Some("inode/directory"),
+                });
+                if children.len() >= MAX_DIR_CHILDREN {
+                    break;
+                }
+            }
+            if children.len() >= MAX_DIR_CHILDREN {
+                break;
+            }
+            cursor = page
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        children.sort_by(|a, b| a.uri.cmp(&b.uri));
+        Ok(children)
+    }
+
+    /// The server's live view of one directory of a loaded skill, with the manifest still governing
+    /// what may be read: a child the held entry does not list is named as changed and unreadable,
+    /// never offered as a file of the skill ([`McpSkillTool::read_file`] would refuse it anyway).
+    fn render_live_dir(&self, entry: &SkillEntry, dir: &str, children: &[DirChild]) -> String {
+        let prefix = format!("{dir}/");
+        let held: HashSet<&str> = entry.files.iter().map(|f| f.uri.as_str()).collect();
+        let (mut listed, mut unlisted): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+        let mut live_files: HashSet<&str> = HashSet::new();
+        let mut live_dirs: Vec<&str> = Vec::new();
+        for child in children {
+            let rel = child.uri.strip_prefix(&prefix).unwrap_or(&child.uri);
+            let name = match child.directory {
+                true => format!("{rel}/"),
+                false => rel.to_string(),
+            };
+            // A subdirectory is part of the snapshot when the manifest holds a file under it.
+            let inside = format!("{}/", child.uri);
+            let known = match child.directory {
+                true => held
+                    .iter()
+                    .any(|f| f.starts_with(inside.as_str()) || *f == child.uri),
+                false => held.contains(child.uri.as_str()),
+            };
+            match (known, child.directory) {
+                (true, true) => {
+                    live_dirs.push(child.uri.as_str());
+                    listed.push(name)
+                }
+                (true, false) => {
+                    live_files.insert(child.uri.as_str());
+                    listed.push(name)
+                }
+                (false, _) => unlisted.push(name),
+            }
+        }
+        // Manifest files of this directory the server no longer reports, as paths relative to it —
+        // the same names the listing above uses.
+        let mut gone: Vec<&str> = held
+            .iter()
+            .filter(|f| f.starts_with(prefix.as_str()))
+            .filter(|f| !live_files.contains(**f))
+            .filter(|f| !live_dirs.iter().any(|d| f.starts_with(&format!("{d}/"))))
+            .map(|f| f.trim_start_matches(prefix.as_str()))
+            .collect();
+        gone.sort_unstable();
+
+        let mut blocks: Vec<String> = Vec::new();
+        if !listed.is_empty() {
+            blocks.push(listed.join("\n"));
+        }
+        if !unlisted.is_empty() {
+            blocks.push(format!(
+                "Listed by the server but not in your loaded snapshot (the skill has changed; \
+                 load `{}` again to refresh and re-approve it — these are not readable under the \
+                 snapshot you hold):\n{}",
+                entry.uri,
+                unlisted.join("\n")
+            ));
+        }
+        if !gone.is_empty() {
+            blocks.push(format!(
+                "In your snapshot but no longer served (a read would fail; load `{}` again to \
+                 refresh):\n{}",
+                entry.uri,
+                gone.join("\n")
+            ));
+        }
+        format!(
+            "Directory {dir} of skill `{}` (MCP server `{}`) — the server's live listing, which may \
+             be ahead of or behind your loaded snapshot:\n{}\n",
+            entry.name(),
+            self.server,
+            match (blocks.is_empty(), listed.is_empty()) {
+                (true, _) => "(empty)".to_string(),
+                // A plain name list follows the header directly; a section needs its own paragraph.
+                (false, false) => blocks.join("\n\n"),
+                (false, true) => format!("\n{}", blocks.join("\n\n")),
+            }
+        )
+    }
+
     /// One call of the loading tool, on behalf of `session`. See [`McpSkillTool`]'s description.
     async fn handle(
         &self,
@@ -995,6 +1160,33 @@ impl ServerSkills {
         if let Some((entry, listed)) = session.owner(&self.server, uri) {
             if listed {
                 return self.read_file(&entry, uri).await;
+            }
+            // A directory of a loaded skill. A server that declared `directoryRead` is asked what it
+            // currently holds, which is the freshest view of the skill's directories. The manifest
+            // still governs what may be read — see [`Self::render_live_dir`]. A server that did not
+            // declare it must not be asked at all.
+            let live = match self.client().await {
+                Ok(client) if directory_read(&client) => Some(self.live_dir(&client, uri).await),
+                _ => None,
+            };
+            match live {
+                Some(Ok(children)) => {
+                    return Ok(text_output(self.render_live_dir(&entry, uri, &children)));
+                }
+                // `-32602` is the server saying this URI is not a directory it serves: the manifest
+                // path below names that failure precisely, so it is not a "live listing failed".
+                Some(Err((_, true))) | None => {}
+                Some(Err((e, false))) => {
+                    return Ok(text_output(match self.list_dir(&entry, uri) {
+                        Some(listing) => format!(
+                            "{listing}\n\n(the server's live listing of `{uri}` failed: {e})"
+                        ),
+                        None => format!(
+                            "`{uri}` could not be listed from skill `{}`: {e}",
+                            entry.uri
+                        ),
+                    }));
+                }
             }
             if let Some(listing) = self.list_dir(&entry, uri) {
                 return Ok(text_output(listing));
