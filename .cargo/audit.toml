@@ -3,99 +3,26 @@
 # The advisories ignored below are ALL transitively pinned by dependencies we cannot bump from this
 # repo, and each has been assessed for actual exposure. They are listed individually (not blanket
 # `informational` suppression) so a NEW advisory still fails the audit. Re-evaluate when the upstream
-# pins move — chiefly when `pingora` publishes past 0.9 (it is the latest published release as of
-# this writing) and when `beyond-slipstream` relaxes its `async-nats ^0.46` requirement.
+# pins move — chiefly when `nkeys` moves past `ed25519-dalek ^2` (the only `curve25519-dalek 4.x`
+# holder we cannot reach) and when the pingora-core chain moves past `prometheus` 0.13.
 [advisories]
 ignore = [
-  # rustls-webpki 0.102.8: reachable panic in CRL parsing; name-constraint acceptance bugs (URI /
-  # wildcard); CRL distribution-point matching; acceptance of distrusted intermediates (0382).
-  # Pulled ONLY by async-nats 0.46 (pinned by beyond-slipstream `^0.46`). Not exposed, checked in
-  # the async-nats 0.46.0 source: it names webpki 0.102 in two places only. `connector.rs` builds a
-  # `ServerName` (a rustls-pki-types type, no verification), and `tls.rs` calls
-  # `anchor_from_trusted_cert` to parse trust anchors out of certificate files the CALLER passes
-  # (`ConnectOptions::add_root_certificates`). Neither beyond-slipstream nor the gateway passes
-  # any, so that call never runs; the system roots async-nats loads instead (`load_native_certs`)
-  # go to `RootCertStore::add_parsable_certificates` in rustls. The handshake and every chain, CRL
-  # and name check run in tokio-rustls -> rustls 0.23 -> rustls-webpki 0.103.16 (patched), which
-  # is also what the client- and provider-facing TLS use. The 0.102 code with these bugs
-  # (verification, CRLs, name constraints) is linked but not called.
+  # curve25519-dalek 4.1.3: scalar multiplication can return a wrong result in the AVX-512 backend
+  # (0620). Pulled only by `ed25519-dalek ^2` holders — nkeys 0.4.5 (async-nats 0.53's default
+  # `nkeys` feature, in through beyond-slipstream 0.11) and our own x25519-dalek 2/ed25519-dalek 2
+  # deps. Moving ours to dalek 3/5 does not clear it: nkeys pins `ed25519-dalek ^2` and keeps
+  # curve25519-dalek 4.x in the graph on its own, so the fix is upstream (nkeys on ed25519-dalek 3,
+  # or async-nats dropping nkeys from its default features).
   #
-  # If that changes (a caller passes root certificates, or async-nats verifies through 0.102), the
-  # exposure is MITM of the NATS connection. That is wider than the deny-set: the same KV bucket
-  # carries the allowance and capture entries and the live signing keys (`signing_key.*`), so a
-  # MITM that is accepted could add a trusted signing key or drop deny entries, as well as stream
-  # tenant traffic. The distrusted-intermediates bug (0382) would matter when a CA the root
-  # programs distrust is still in the system roots. Fix path: a beyond-slipstream release on
-  # async-nats >= 0.47 (uses rustls-webpki 0.103+).
-  "RUSTSEC-2026-0382",
-  "RUSTSEC-2026-0104",
-  "RUSTSEC-2026-0098",
-  "RUSTSEC-2026-0099",
-  "RUSTSEC-2026-0049",
-
-  # zstd 0.13.3 / zstd-safe 7.2.4: RUSTSEC-2026-0391 and 0395..0406. Pulled ONLY by pingora 0.9
-  # (pingora-core, pingora-header-serde; pingora-cache and pingora-proxy through them), which pins
-  # `zstd ^0.13` and `zstd-safe ^7.1`; the patched lines are zstd >= 0.14.3 and zstd-safe >= 8.2.0.
-  # beyond-agent-core is already on zstd 0.14.3, and zstd-sys is at 2.1.2 (RUSTSEC-2026-0410
-  # fixed, no ignore). Upstream: https://github.com/cloudflare/pingora/issues/1072 and
-  # https://github.com/cloudflare/pingora/pull/1073 (open, unreleased). REMOVE every entry in this
-  # block when pingora releases with zstd >= 0.14.3 / zstd-safe >= 8.2.0, and bump pingora.
-  #
-  # Exposure, checked in the pingora 0.9.0 sources. pingora's only zstd call sites are
-  #   pingora-core  protocols/http/compression/zstd.rs:41,61,66,92  zstd::stream::write::Encoder
-  #                 ::new / ::with_dictionary, write_all, do_finish   (downstream response compression)
-  #   pingora-header-serde  thread_zstd.rs:106-113,138,148,159,170  CCtx::create / ::compress /
-  #                 ::compress_using_cdict, DCtx::create / ::decompress / ::decompress_using_ddict,
-  #                 CDict::create, DDict::create (one-shot calls on thread-local contexts)
-  #                 dict.rs:25  zstd::dict::from_files (dictionary training, `dict::train`)
-  # and neither is reached by the gateway:
-  #  - Response compression: the gateway does not override `init_downstream_modules`, so pingora's
-  #    default installs `ResponseCompressionBuilder::enable(0)`, which is disabled (level 0:
-  #    `Algorithm::compressor` returns None, compression/mod.rs:471). Nothing in crates/gateway
-  #    names a compression module or `adjust_level`.
-  #  - Header serialization: only `CacheMeta::serialize/deserialize` (pingora-cache meta.rs:890-900)
-  #    reach pingora-header-serde, and their only in-tree callers are the `MemCache` storage
-  #    (memory.rs:301-445). The gateway never uses `MemCache`; its one pingora cache storage is
-  #    `NoStore` (crates/gateway/src/drain.rs:85-130, enabled at :140), which stores nothing.
-  #    `set_compression_dict_*` and `dict::train` are never called.
-  #  - Cargo features: zstd-safe 7.2.4 is built with arrays, legacy, std, zdict_builder only. The
-  #    `experimental`, `seekable` and `zstdmt` features are off.
-  #
-  # Per advisory (API: pingora call site: verdict, all unreachable):
-  #  0391 zstd::stream::raw::{Encoder,Decoder}::with_context: none; pingora uses Encoder::new /
-  #       ::with_dictionary, which build their own context (zstd-0.13.3 stream/write/mod.rs:174-190).
-  #  0395 CCtx::set_parameter with CParameter::StableInBuffer: none; the parameter is
-  #       `experimental`-gated (zstd-safe lib.rs:651) and off.
-  #  0396, 0398, 0405 zstd_safe::seekable::*: none; module is `seekable`-gated (lib.rs:30) and off.
-  #  0397 OutBuffer::around_pos: none (pingora and zstd 0.13.3 never call it).
-  #  0399 CCtx::init_using_cdict, DCtx::init_using_ddict: none; `experimental`-gated and off.
-  #  0400 DCtx::decompress / decompress_using_ddict: CALLED (header-serde thread_zstd.rs:138-170),
-  #       but the trigger is a one-shot call on a context that has an unfinished stream. Those
-  #       contexts are private thread-locals used only for one-shot calls; pingora never calls
-  #       decompress_stream or compress_stream, so no stream can be open on them.
-  #  0401 zstd_safe::train_from_buffer: only through dict::train (dict.rs:25), never called outside
-  #       pingora's own tests, and the sample sizes would be file lengths, not attacker input.
-  #  0402, 0404 CCtx::try_clone, DCtx::try_clone: none; `experimental`-gated and off.
-  #  0403 DCtx::decompress_stream: none; pingora uses no zstd decoder outside its tests.
-  #  0406 CCtx::load_dictionary / ref_cdict / ref_prefix / set_parameter etc. while a multithreaded
-  #       frame is unfinished: needs CParameter::NbWorkers > 0, which requires the `zstdmt`
-  #       feature (lib.rs:2233); off. Encoder::with_dictionary loads the dictionary into a fresh
-  #       context.
-  # If the gateway ever enables response compression, a cache storage that serializes metadata, or
-  # a zstd feature above, re-check this block.
-  "RUSTSEC-2026-0391",
-  "RUSTSEC-2026-0395",
-  "RUSTSEC-2026-0396",
-  "RUSTSEC-2026-0397",
-  "RUSTSEC-2026-0398",
-  "RUSTSEC-2026-0399",
-  "RUSTSEC-2026-0400",
-  "RUSTSEC-2026-0401",
-  "RUSTSEC-2026-0402",
-  "RUSTSEC-2026-0403",
-  "RUSTSEC-2026-0404",
-  "RUSTSEC-2026-0405",
-  "RUSTSEC-2026-0406",
+  # Not exposed. For 4.0.0-4.1.3 the buggy backend is only COMPILED by a nightly rustc (the AVX-512
+  # code is then selected at runtime on a CPU with avx512ifma+avx512vl). Every artifact we build is
+  # stable — workspace `rust-version` is 1.92, mise pins the stable 1.92 toolchain, and no cargo
+  # config, CI job, Dockerfile or mise task passes `--cfg curve25519_dalek_backend`,
+  # `-C target-cpu=native` or `+avx512ifma` — so the AVX-512 backend is in no build we ship. Even if
+  # it were, the surface here is narrow: x-only multiplication (all of our x25519-dalek grant/notify
+  # key agreement) is unaffected, and the ed25519 path is nkeys verifying a NATS credential's
+  # signature against a key from our own config, never an attacker-chosen Edwards/Ristretto point.
+  "RUSTSEC-2026-0620",
 
   # protobuf 2.28.0: DoS via uncontrolled recursion when PARSING protobuf. Pulled by prometheus
   # 0.13 (both our direct dep — kept at 0.13 to share pingora-core's default registry — and

@@ -413,9 +413,10 @@ serde.workspace = true
 serde_json.workspace = true
 # The digest of a keyed start's spec (`jobs::spec_digest`).
 sha2 = "0.10"
-# Not `workspace = true`: the workspace holds tokio below 1.54 for pingora (the gateway), a cap an
-# embedder of this crate should not inherit. 1.53.3 is the advisory floor (#506); caret, no ceiling.
-tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+# Not `workspace = true`: this crate's own floor, so an embedder inherits `execd`'s tokio range and
+# not the workspace's `full` feature set. The workspace ceiling that held this at <1.54 is gone
+# (pingora 0.9.1 fixed the zero-capacity buffered reader, #1059); 1.53.3 is the advisory floor (#506).
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 
 # Permutation models of the admission counter (`src/admit.rs`); only under `--cfg beyond_loom`
