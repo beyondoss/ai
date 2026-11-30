@@ -80,9 +80,10 @@ jsonschema = { version = "0.47", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
-# Held below 1.54: pingora-core 0.9 passes capacity 0 to `BufReader::with_capacity`, which tokio
-# 1.54 asserts against (every gateway accept panics). Lift once a pingora release fixes it.
-tokio = { version = ">=1.53.3, <1.54", features = ["full"] }
+# 1.54 asserts on a zero-capacity `BufReader::with_capacity`, which pingora-core 0.9.0 passed on
+# every gateway accept; pingora 0.9.1 fixed that (#1059), so the ceiling that held the workspace at
+# <1.54 is gone. The floor stays at the 1.53.3 advisory line (#506).
+tokio = { version = "1.54", features = ["full"] }
 # `CancellationToken` for cooperative run/turn/tool abort. A standalone sync primitive — no runtime is
 # entered to construct or await it — so the core stays executor-agnostic.
 tokio-util = "0.7"

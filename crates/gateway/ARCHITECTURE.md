@@ -2571,7 +2571,7 @@ the same timing, a `signing_key.{kid}` entry (a new key is trusted, a deleted on
   (`RECONNECT_BACKOFF_MAX`), then resumes strictly after its saved revision and replays what it
   missed (or rescans if the history was compacted). Once NATS is reachable again, the change lands
   within one backoff step, at most 30s plus the connect. A connection that dies silently is
-  detected by the NATS client's own ping (async-nats 0.46 pings every 60s and drops the connection
+  detected by the NATS client's own ping (async-nats 0.53 pings every 60s and drops the connection
   at the third tick with two pings unanswered, so within about three minutes), and until then the
   set is stale. `/readyz` reports `degraded` while the deny watcher is disconnected.
 - **A stream already in flight runs to completion and is billed exactly.** Deny and allowance are
@@ -3352,8 +3352,8 @@ Two deliberate non-cases, plus one same-provider retry:
   error. Better diagnostics than an exhausted retry loop produces.
 
 **Bodies pingora cannot replay.** Pingora's retry replays its request buffer, which is
-`BODY_BUF_LIMIT` = 64 KiB, a private constant with no knob (checked against pingora 0.9.0 and main,
-2026-09-30; upstream PR cloudflare/pingora#816 would lift it). Past it pingora sends no body on a
+`BODY_BUF_LIMIT` = 64 KiB, a private constant with no knob (checked against pingora 0.9.1,
+2026-11-30, and main, 2026-09-30; upstream PR cloudflare/pingora#816 would lift it). Past it pingora sends no body on a
 retry and never calls `request_body_filter`, so its own retry would hand the next upstream headers
 for a body it never writes.
 
