@@ -16,7 +16,9 @@
 //!
 //! With `SERVE_LATENCY_BIN_A`/`_B` set, the two binaries run **interleaved** (A, B, A, B per
 //! iteration) so drift on a shared host lands on both. With neither set, the bench runs the binary
-//! cargo built for it.
+//! cargo built for it. `serve_latency_ratio.py <bench stdout>` turns an A/B run into B/A ratios per
+//! metric; run it on an A=B run (the same binary twice) to read the noise floor before judging a
+//! change. Timings are only trustworthy on a quiet dedicated box (see `perf-results/baseline.md`).
 //!
 //! Scenarios: `open_new`, `ttft`, `stream`, `stream_stdio`, `resume_cold`, `resume_warm`,
 //! `turn_at_n`. Knobs (all optional): `SERVE_LATENCY_ITERS` (30), `SERVE_LATENCY_SCENARIOS`
