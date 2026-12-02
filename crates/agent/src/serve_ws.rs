@@ -3109,7 +3109,7 @@ where
 fn frame_as_value(frame: &OutFrame) -> Option<Value> {
     match frame {
         OutFrame::Value(v) => Some(v.clone()),
-        OutFrame::Raw(b) => serde_json::from_slice(b).ok(),
+        OutFrame::Raw(b) | OutFrame::Reply(b) => serde_json::from_slice(b).ok(),
     }
 }
 

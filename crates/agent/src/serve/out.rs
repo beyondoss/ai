@@ -83,6 +83,9 @@ impl OutTx {
 pub(crate) enum OutFrame {
     Value(Value),
     Raw(Bytes),
+    /// A successful `response` already serialized to its final bytes (`get_messages`: a whole
+    /// transcript, built without a `Value` tree). A reply like any other ([`Self::is_reply`]).
+    Reply(Bytes),
 }
 
 impl From<Value> for OutFrame {
@@ -96,11 +99,16 @@ impl OutFrame {
     /// the session's turn. A reply belongs to the connection that asked: it is never replayed to one
     /// that attaches later (see [`OutFanout::turn`]).
     pub(super) fn is_reply(&self) -> bool {
-        matches!(
-            self,
-            OutFrame::Value(v)
-                if matches!(v.get("type").and_then(Value::as_str), Some("response" | "ack"))
-        )
+        match self {
+            OutFrame::Value(v) => {
+                matches!(
+                    v.get("type").and_then(Value::as_str),
+                    Some("response" | "ack")
+                )
+            }
+            OutFrame::Reply(_) => true,
+            OutFrame::Raw(_) => false,
+        }
     }
 }
 
@@ -187,6 +195,9 @@ pub(crate) const CONN_BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct ConnTx {
     pub(super) tx: mpsc::UnboundedSender<(OutFrame, usize)>,
     pub(super) backlog: Arc<std::sync::atomic::AtomicUsize>,
+    /// How far past [`CONN_BACKLOG_MAX_BYTES`] the backlog may run: the size of the one oversized
+    /// frame admitted into an empty backlog (see [`Self::send_line`]), until it is received.
+    pub(super) slack: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) dropped: CancellationToken,
     /// Whether this connection is also sent the `committed` marker (see [`OutFanout::broadcast_commit`]).
     /// Only the SSE stream asks: a WebSocket client's frames are exactly what they were.
@@ -197,20 +208,23 @@ pub(crate) struct ConnTx {
 pub(crate) struct ConnRx {
     pub(super) rx: mpsc::UnboundedReceiver<(OutFrame, usize)>,
     pub(super) backlog: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) slack: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A network connection's output channel: see [`ConnTx`].
 pub(crate) fn conn_channel() -> (ConnTx, ConnRx) {
     let (tx, rx) = mpsc::unbounded_channel();
     let backlog = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slack = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     (
         ConnTx {
             tx,
             backlog: backlog.clone(),
+            slack: slack.clone(),
             dropped: CancellationToken::new(),
             marks: false,
         },
-        ConnRx { rx, backlog },
+        ConnRx { rx, backlog, slack },
     )
 }
 
@@ -245,10 +259,26 @@ impl ConnTx {
             return Err(());
         }
         let len = line.len();
-        let queued = self.backlog.fetch_add(len, Ordering::Relaxed);
-        if queued + len > CONN_BACKLOG_MAX_BYTES
-            || self.tx.send((OutFrame::Raw(line), len)).is_err()
-        {
+        // One frame larger than the cap is admitted, but only into an empty backlog: a `get_messages`
+        // reply carries the whole transcript, which may exceed the cap on its own, and refusing it
+        // would leave that client unable to ever fetch its history. Nothing else is queued at that
+        // moment, so a connection pins at most one transcript plus the cap (live frames that follow
+        // are charged against `cap + slack` until the transcript is received); a second get_messages
+        // while the first is unsent finds the backlog non-empty and is refused as before.
+        let admitted = if len > CONN_BACKLOG_MAX_BYTES {
+            let first = self
+                .backlog
+                .compare_exchange(0, len, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+            if first {
+                self.slack.store(len, Ordering::Relaxed);
+            }
+            first
+        } else {
+            let queued = self.backlog.fetch_add(len, Ordering::Relaxed);
+            queued + len <= CONN_BACKLOG_MAX_BYTES + self.slack.load(Ordering::Relaxed)
+        };
+        if !admitted || self.tx.send((OutFrame::Raw(line), len)).is_err() {
             self.dropped.cancel();
             return Err(());
         }
@@ -270,6 +300,9 @@ impl ConnRx {
     /// The next queued frame, or `None` once every [`ConnTx`] is gone.
     pub(crate) async fn recv(&mut self) -> Option<OutFrame> {
         let (frame, charged) = self.rx.recv().await?;
+        if charged > CONN_BACKLOG_MAX_BYTES {
+            self.slack.store(0, Ordering::Relaxed);
+        }
         self.backlog.fetch_sub(charged, Ordering::Relaxed);
         Some(frame)
     }
@@ -414,6 +447,28 @@ impl OutFanout {
         self.history_ids = Arc::new(ids.to_vec());
     }
 
+    /// Publish the history a session opened with (restored off disk) and catch up every connection
+    /// already attached. A connection attaches the moment the session is pinned, before the session
+    /// has opened its store, so it registered against an empty history and was seeded nothing;
+    /// seeding it here, under the same lock `broadcast` takes and before the session sends any frame,
+    /// keeps the catch-up ahead of everything live — exactly what [`add_with_catchup`](Self::add_with_catchup)
+    /// gives every later connection. Nothing is sent for an empty history.
+    pub(crate) fn restore_history(
+        &mut self,
+        messages: Arc<Vec<agent_core::Message>>,
+        ids: &[String],
+    ) {
+        self.set_history(messages, ids);
+        if self.history.is_empty() {
+            return;
+        }
+        if let Ok(line) = self.catchup_line(None) {
+            for (_, sink) in &self.sinks {
+                sink.seed(OutFrame::Raw(line.clone()));
+            }
+        }
+    }
+
     /// Register a connection's sink, **seeding it with the committed history first** so the new
     /// connection receives its backlog ahead of any live frame.
     ///
@@ -438,7 +493,7 @@ impl OutFanout {
     /// *attach* (a client reconnecting), never on the hot event path.
     pub(crate) fn add_with_catchup(&mut self, tx: OutSink) -> u64 {
         let data = if !self.history.is_empty() || self.recording {
-            messages_payload(&self.history, &self.history_ids, None).ok()
+            self.catchup_line(None).ok()
         } else {
             None
         };
@@ -455,24 +510,29 @@ impl OutFanout {
         since: Option<&str>,
     ) -> Result<u64, String> {
         let data = if !self.history.is_empty() || self.recording || since.is_some() {
-            Some(messages_payload(&self.history, &self.history_ids, since)?)
+            Some(self.catchup_line(since)?)
         } else {
             None
         };
         Ok(self.add_seeded(tx, data))
     }
 
-    fn add_seeded(&mut self, tx: OutSink, data: Option<Value>) -> u64 {
-        if let Some(data) = data {
-            tx.seed(OutFrame::Value(json!({
-                "type": "catchup",
-                "data": data,
-                // The turn in flight, if any, follows as replayed frames — unless it outgrew the
-                // recorder, in which case say so rather than hand the client a turn with a hole in
-                // it (see `turn_truncated`).
-                "turn_in_flight": self.recording,
-                "turn_truncated": self.turn_truncated,
-            })));
+    /// The turn in flight, if any, follows the catch-up as replayed frames — unless it outgrew the
+    /// recorder, in which case the frame says so rather than hand the client a turn with a hole in it
+    /// (see `turn_truncated`).
+    fn catchup_line(&self, since: Option<&str>) -> Result<Bytes, String> {
+        catchup_line(
+            &self.history,
+            &self.history_ids,
+            since,
+            self.recording,
+            self.turn_truncated,
+        )
+    }
+
+    fn add_seeded(&mut self, tx: OutSink, catchup: Option<Bytes>) -> u64 {
+        if let Some(line) = catchup {
+            tx.seed(OutFrame::Raw(line));
         }
         // The session's open MCP App views, each in its place: a view opened by a tool call in the
         // turn being replayed goes right after that call's `tool_start`, so a renderer never sees a
@@ -978,5 +1038,63 @@ mod tests {
         fanout.add_with_catchup(OutSink::Bounded(tx));
         fanout.broadcast(sized_frame(0, 256));
         assert!(!dropped.is_cancelled() && !fanout.is_empty());
+    }
+
+    fn reply_frame(len: usize) -> OutFrame {
+        OutFrame::Value(json!({ "type": "response", "data": "x".repeat(len) }))
+    }
+
+    #[test]
+    fn a_reply_larger_than_the_cap_is_admitted_when_the_backlog_is_empty() {
+        let (tx, mut rx) = conn_channel();
+        let dropped = tx.dropped();
+        assert!(
+            tx.try_send(reply_frame(CONN_BACKLOG_MAX_BYTES + 1024))
+                .is_ok()
+        );
+        assert!(
+            !dropped.is_cancelled(),
+            "a transcript bigger than the cap must be deliverable"
+        );
+        assert!(rx.rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn an_oversized_reply_is_refused_when_anything_is_already_queued() {
+        let (tx, _rx) = conn_channel();
+        let dropped = tx.dropped();
+        assert!(tx.try_send(sized_frame(0, 1024)).is_ok());
+        assert!(
+            tx.try_send(reply_frame(CONN_BACKLOG_MAX_BYTES + 1024))
+                .is_err()
+        );
+        assert!(dropped.is_cancelled());
+    }
+
+    #[test]
+    fn live_frames_behind_an_oversized_reply_still_fit_and_the_allowance_ends_with_it() {
+        let (tx, mut rx) = conn_channel();
+        assert!(
+            tx.try_send(reply_frame(CONN_BACKLOG_MAX_BYTES + 1024))
+                .is_ok()
+        );
+        assert!(
+            tx.try_send(sized_frame(0, CONN_BACKLOG_MAX_BYTES / 2))
+                .is_ok()
+        );
+        // Received: the backlog and the allowance are back to zero.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            rx.recv().await.unwrap();
+            rx.recv().await.unwrap();
+        });
+        assert_eq!(tx.backlog.load(Ordering::Relaxed), 0);
+        assert_eq!(tx.slack.load(Ordering::Relaxed), 0);
+        assert!(
+            tx.try_send(reply_frame(CONN_BACKLOG_MAX_BYTES + 1024))
+                .is_ok()
+        );
     }
 }

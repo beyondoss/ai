@@ -286,3 +286,39 @@ async fn reattach_replays_the_in_flight_turn_not_just_committed_history() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// The first connection to a session resumed from disk is caught up like any re-attach.
+///
+/// Regression: the restored history was first published from the idle loop's housekeeping, after the
+/// opening connection had already attached, so `add_with_catchup` saw an empty history and seeded
+/// nothing — the client had to guess it was on a resumed session and ask for `get_messages`.
+#[tokio::test]
+async fn first_connection_to_a_session_resumed_from_disk_is_caught_up() {
+    const SID: &str = "reattachcatchup5";
+    let dir = tempfile::tempdir().unwrap();
+    let dir_s = dir.path().to_str().unwrap();
+    let (base, _requests) = spawn_model_server(vec![turn_text(COMMITTED)]);
+    let (mut child1, port1) = serve_ws_child(&base, dir_s);
+    let mut ws1 = ws_connect(port1, Some(SID)).await;
+    ws_send(
+        &mut ws1,
+        json!({ "type": "prompt", "id": "p1", "message": "first" }),
+    )
+    .await;
+    ws_read_until_response(&mut ws1, "prompt").await;
+    drop(ws1);
+    let _ = child1.kill();
+    let _ = child1.wait();
+
+    let (mut child2, port2) = serve_ws_child(&base, dir_s);
+    let mut ws2 = ws_connect(port2, Some(SID)).await;
+    let first = ws_next_frame(&mut ws2).await.expect("a first frame");
+    assert_eq!(
+        first["type"], "catchup",
+        "the first connection to a resumed session must be seeded with its history: {first}"
+    );
+    assert!(first["data"]["messages"].to_string().contains(COMMITTED));
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+}

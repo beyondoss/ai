@@ -1219,7 +1219,16 @@ async fn setup_runtime(
     //
     // Cheap enough to call every pass: `Session::messages` is an `Arc`, so an unchanged transcript costs
     // one pointer comparison. Only a genuine change pays for `active_ids()`.
-    let last_history: Arc<Vec<agent_core::Message>> = Arc::new(Vec::new());
+    //
+    // Seeded with what `Persistence::open` restored, and published to the fanout right here, before
+    // the session announces itself or runs a command. A connection attaches as soon as the session
+    // is pinned — before the session has even opened its store — so for it the history is empty at
+    // registration; `restore_history` catches it up now, under the fanout's lock, ahead of any frame
+    // the session sends. Left to the first idle pass, the first connection to a resumed session
+    // never got a `catchup`.
+    let last_history: Arc<Vec<agent_core::Message>> = session.messages.clone();
+    lock_ignoring_poison(out_conn)
+        .restore_history(last_history.clone(), &persistence.active_message_ids());
     // MCP App view state kept beside the session (see `mcp_apps::Sidecar`): the attached view
     // context and the view replay store. Loaded when the session here changes (startup, a switch, a
     // fork or clone) and rewritten when either moves, so both survive a daemon restart — sealed with
