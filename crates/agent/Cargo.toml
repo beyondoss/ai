@@ -384,6 +384,13 @@ harness = false
 name = "serve_runtime"
 harness = false
 
+# End-to-end single-session latency of the real `agent serve` binary: open, time-to-first-delta,
+# stream throughput, cold/warm resume and per-turn cost at history N, with interleaved A/B binaries
+# (`SERVE_LATENCY_BIN_A`/`_B`). Custom harness: percentile tables with agent CPU per op.
+[[bench]]
+name = "serve_latency"
+harness = false
+
 # Subagent `Worktree::create` scaled by the parent's untracked-file count, local and remote (an
 # injected per-exec hop over `ShellFs`). Custom harness: a scaling table with exec counts.
 [[bench]]
