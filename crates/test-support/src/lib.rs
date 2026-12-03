@@ -96,14 +96,14 @@ fn read_more(stream: &mut TcpStream, buf: &mut Vec<u8>) -> bool {
 /// Drain an HTTP/1.1 chunked body starting at `cursor`. The gateway's catalog walk (and OpenAI
 /// `stream_options` injection) strips `Content-Length` and forwards `transfer-encoding: chunked`,
 /// so a mock that only honors `Content-Length` returns on headers and never sees the body.
-fn read_chunked_body(stream: &mut TcpStream, buf: &mut Vec<u8>, mut cursor: usize) {
+fn read_chunked_body(stream: &mut TcpStream, buf: &mut Vec<u8>, mut cursor: usize) -> bool {
     loop {
         let size_end = loop {
             if let Some(i) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
                 break cursor + i;
             }
             if !read_more(stream, buf) {
-                return;
+                return false;
             }
         };
         let size_line = std::str::from_utf8(&buf[cursor..size_end]).unwrap_or("");
@@ -113,17 +113,17 @@ fn read_chunked_body(stream: &mut TcpStream, buf: &mut Vec<u8>, mut cursor: usiz
             // Last chunk, then optional trailers, then a terminating blank line.
             loop {
                 if buf[cursor..].windows(4).any(|w| w == b"\r\n\r\n") {
-                    return;
+                    return true;
                 }
                 if !read_more(stream, buf) {
-                    return;
+                    return false;
                 }
             }
         }
         let chunk_end = size_end + 2 + size + 2; // CRLF after size, data, CRLF after data
         while buf.len() < chunk_end {
             if !read_more(stream, buf) {
-                return;
+                return false;
             }
         }
         cursor = chunk_end;
@@ -131,9 +131,16 @@ fn read_chunked_body(stream: &mut TcpStream, buf: &mut Vec<u8>, mut cursor: usiz
 }
 
 fn read_http_request(stream: &mut TcpStream) -> String {
+    read_http_request_complete(stream).0
+}
+
+/// [`read_http_request`], also saying whether the whole request (headers and full body) arrived before
+/// the peer closed. A peer killed mid-send leaves a truncated one, which is not a request at all.
+fn read_http_request_complete(stream: &mut TcpStream) -> (String, bool) {
     let mut buf = Vec::new();
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let mut complete = true;
             let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
             // Keep reading until the full body has arrived, then return the WHOLE raw request
             // (headers + body) so callers can assert on both (e.g. a swapped-in pool key).
@@ -141,7 +148,7 @@ fn read_http_request(stream: &mut TcpStream) -> String {
                 l.strip_prefix("transfer-encoding:")
                     .is_some_and(|v| v.split(',').any(|e| e.trim() == "chunked"))
             }) {
-                read_chunked_body(stream, &mut buf, pos + 4);
+                complete = read_chunked_body(stream, &mut buf, pos + 4);
             } else {
                 let len = headers
                     .lines()
@@ -152,11 +159,12 @@ fn read_http_request(stream: &mut TcpStream) -> String {
                     .unwrap_or(0);
                 let need = pos + 4 + len;
                 while buf.len() < need && read_more(stream, &mut buf) {}
+                complete = buf.len() >= need;
             }
-            return String::from_utf8_lossy(&buf).into_owned();
+            return (String::from_utf8_lossy(&buf).into_owned(), complete);
         }
         if !read_more(stream, &mut buf) {
-            return String::from_utf8_lossy(&buf).into_owned();
+            return (String::from_utf8_lossy(&buf).into_owned(), false);
         }
     }
 }
@@ -207,7 +215,13 @@ fn accept_scripted(
         // Drain the *whole* request before answering. Closing a socket with unread data in its
         // receive buffer makes the kernel send an RST instead of a FIN, which discards whatever the
         // peer had not yet read — including the response just written.
-        let req = read_http_request(&mut stream);
+        let (req, complete) = read_http_request_complete(&mut stream);
+        // A client killed mid-send (a replica taken down while its session-title request was on
+        // the wire) leaves a truncated request: the title marker may be cut off, and it must not
+        // be recorded as a model call or take a scripted turn.
+        if !complete {
+            continue;
+        }
         if is_session_title_request(&req) {
             *title_counts()
                 .lock()
