@@ -50,7 +50,7 @@ pub(super) struct SegLog {
 
 /// Read buffer for a replay: a whole transcript is read once, front to back, so a buffer that
 /// holds many lines costs far fewer `read` calls than the 8 KiB default.
-const READ_BUF: usize = 256 * 1024;
+const READ_BUF: usize = 64 * 1024;
 
 impl Log {
     /// The path this session is addressed by: the `.jsonl` file, or the session directory.
