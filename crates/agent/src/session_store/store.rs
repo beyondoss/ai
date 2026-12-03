@@ -44,7 +44,7 @@ pub struct SessionStore {
     /// [`Self::persist`].
     pub(super) cuts_seen: u64,
     /// Every known node (message), by id — spans the whole tree, not just the active path.
-    pub(super) nodes: HashMap<String, Node>,
+    pub(super) nodes: NodeMap,
     /// Ids of the messages on the currently active path, root-first, parallel to `Session.messages`.
     /// `append_new` chains new messages' `parent_id` off `active.last()`; `rewrite` replaces this
     /// wholesale (a fresh linear chain) while preserving every id NOT in it (see the module doc's
@@ -117,7 +117,7 @@ impl SessionStore {
             persisted: 0,
             written: CompactionProvenance::default(),
             cuts_seen: agent_core::cut_watermark(),
-            nodes: HashMap::new(),
+            nodes: NodeMap::default(),
             active: Vec::new(),
             branch_summary_details: HashMap::new(),
             model_changes: HashMap::new(),
@@ -161,7 +161,7 @@ impl SessionStore {
         let mut log = Log::open(path, id_hint, layout, read_only)?;
         let path = log.path().to_path_buf();
         let mut meta: Option<SessionMeta> = None;
-        let mut nodes: HashMap<String, Node> = HashMap::new();
+        let mut nodes = NodeMap::default();
         // The active tip, updated in *file order* by whichever kind of entry sets it: a `Message`
         // entry always becomes the new tip (an append always continues the active chain), and a `Leaf`
         // entry redirects it to `target_id`. Tracking one variable this way — rather than remembering
@@ -189,7 +189,7 @@ impl SessionStore {
         // The active tip at the moment each tree node was read, by node id: where a node whose parent
         // never made it into the tree (an unreadable line) is re-chained once the scan is done — see
         // `rechain_orphans`.
-        let mut tip_at_read: HashMap<String, Option<String>> = HashMap::new();
+        let mut tip_at_read: TipMap = TipMap::default();
         // Whether the last line read was a whole, readable entry, and whether the scan stopped on a
         // read error rather than at the end — what decides `trim_torn_tail` below.
         let mut last_line_ok = true;

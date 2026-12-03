@@ -23,6 +23,7 @@ mod journal_key;
 mod labels;
 mod layout;
 mod listing_search;
+mod load_fidelity;
 mod lock;
 mod persist;
 mod repo;
