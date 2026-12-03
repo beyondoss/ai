@@ -984,6 +984,16 @@ Error exits (no session mutation for the failed turn):
   pre-dispatch checkpoint Err ──► Err(Checkpoint(..))           [the `tool_use` turn could not be made durable;
                                                                  no tool runs, each call answered as not run]
 
+**The prompt checkpoint overlaps the first request.** The user's prompt is checkpointed before the
+model's answer can matter, not before the request is sent: the first iteration starts the write and the
+model request together (`join`), and `run_turn_once` holds the first event of the response (and every
+one after it) until the write has finished, written or failed (`PromptGate`). A delta, `tool_use` or
+session mutation therefore never exists before the prompt is durable, and tool dispatch still passes the
+unchanged fail-closed checkpoint. The checkpoint reads the session untouched: nothing mutates it while
+the join runs, and the cancel, model-switch scrub, step-ceiling and compaction paths that come first
+flush the write before they act. A cancel or error during the join still waits for the write. About 3 ms
+of fsync leaves the time to first token (3.18 of 4.36 ms agent-side on a c8i.4xlarge).
+
 **Wrap-up at the step ceiling (`step_budget.rs`).** With a `max_steps` ceiling, when a tool-results
 turn uses the last allowed step, the per-call `limit` grows by `WRAP_UP_STEPS` (5) and the same turn
 gets a block telling the model to stop cleanly: no new code and no finishing a change in progress, fix

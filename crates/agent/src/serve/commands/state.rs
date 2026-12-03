@@ -123,15 +123,15 @@ pub(in crate::serve) fn get_session_stats_frame(
 
 /// The `get_messages` response over a given transcript: the live session while idle, the fanout's
 /// committed-history snapshot while a run or compaction holds `&mut session` (the same
-/// [`messages_payload`] either way — one payload shape).
+/// [`write_messages_payload`] either way — one payload shape).
 pub(in crate::serve) fn get_messages_frame(
     id: Option<String>,
     since: Option<&str>,
     messages: &[agent_core::Message],
     msg_ids: &[String],
 ) -> OutFrame {
-    match messages_payload(messages, msg_ids, since) {
-        Ok(data) => response(id, "get_messages", true, Some(data), None),
+    match get_messages_line(id.as_deref(), messages, msg_ids, since) {
+        Ok(line) => OutFrame::Reply(line),
         Err(e) => response(id, "get_messages", false, None, Some(&e)),
     }
 }

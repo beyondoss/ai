@@ -24,42 +24,95 @@ use crate::serve::*;
 ///
 /// `leaf_id` is the active-tip id `get_tree`'s response also carries, so a client fetching the
 /// transcript needn't issue a second `get_tree` just to learn the tip.
-pub(super) fn messages_payload(
+pub(super) fn write_messages_payload(
+    out: &mut Vec<u8>,
     messages: &[agent_core::Message],
     msg_ids: &[String],
     since: Option<&str>,
-) -> Result<Value, String> {
-    let mut messages = serde_json::to_value(messages).unwrap_or(Value::Null);
-    if let Value::Array(arr) = &mut messages
-        && arr.len() == msg_ids.len()
-    {
-        for (m, mid) in arr.iter_mut().zip(msg_ids) {
-            if let Value::Object(obj) = m {
-                obj.insert("id".into(), json!(mid));
-            }
-        }
-    }
-    if let Some(since) = since {
-        // `idx` indexes `msg_ids` (the active *tree path*, which includes non-message `Custom` entries),
-        // but the slice below applies to `messages` (LLM messages only). The two align 1:1 exactly when
-        // the tagging above ran — i.e. `arr.len() == msg_ids.len()`. When they don't, an `idx` past
-        // `messages`' end would make `split_off(idx + 1)` panic, so fold that into the unmatched branch
-        // rather than slicing blindly.
-        let tagged = matches!(&messages, Value::Array(arr) if arr.len() == msg_ids.len());
-        match msg_ids
+) -> Result<(), String> {
+    // `idx` indexes `msg_ids` (the active *tree path*, which includes non-message `Custom` entries),
+    // but the slice applies to `messages` (LLM messages only). The two align 1:1 exactly when
+    // tagging is possible — i.e. the lengths match. When they don't, a `since` is folded into the
+    // unmatched branch rather than slicing blindly.
+    let tagged = messages.len() == msg_ids.len();
+    let start = match since {
+        None => 0,
+        Some(since) => msg_ids
             .iter()
             .position(|mid| mid == since)
             .filter(|_| tagged)
-        {
-            Some(idx) => {
-                if let Value::Array(arr) = &mut messages {
-                    *arr = arr.split_off(idx + 1);
-                }
-            }
-            None => return Err(format!("no message with id {since} in this session")),
-        }
+            .map(|idx| idx + 1)
+            .ok_or_else(|| format!("no message with id {since} in this session"))?,
+    };
+    // Straight to bytes, only the slice the client is owed: no `Value` tree, and nothing serialized
+    // just to be split off. Each message leads with its tree id, when tagged.
+    #[derive(serde::Serialize)]
+    struct Tagged<'a> {
+        id: &'a str,
+        #[serde(flatten)]
+        message: &'a agent_core::Message,
     }
-    Ok(json!({ "messages": messages, "leaf_id": msg_ids.last() }))
+    out.extend_from_slice(b"{\"messages\":[");
+    for (n, message) in messages[start..].iter().enumerate() {
+        if n > 0 {
+            out.push(b',');
+        }
+        let res = if tagged {
+            let id = &msg_ids[start + n];
+            serde_json::to_writer(&mut *out, &Tagged { id, message })
+        } else {
+            serde_json::to_writer(&mut *out, message)
+        };
+        res.map_err(|e| format!("failed to serialize messages: {e}"))?;
+    }
+    out.extend_from_slice(b"],\"leaf_id\":");
+    match msg_ids.last() {
+        Some(id) => serde_json::to_writer(&mut *out, id),
+        None => serde_json::to_writer(&mut *out, &()),
+    }
+    .map_err(|e| format!("failed to serialize messages: {e}"))?;
+    out.push(b'}');
+    Ok(())
+}
+
+/// The `catchup` frame an attaching connection is seeded with, as final bytes: `data` is the
+/// [`write_messages_payload`] payload, written once, in place.
+pub(super) fn catchup_line(
+    messages: &[agent_core::Message],
+    msg_ids: &[String],
+    since: Option<&str>,
+    turn_in_flight: bool,
+    turn_truncated: bool,
+) -> Result<Bytes, String> {
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(b"{\"type\":\"catchup\",\"data\":");
+    write_messages_payload(&mut out, messages, msg_ids, since)?;
+    out.extend_from_slice(b",\"turn_in_flight\":");
+    out.extend_from_slice(if turn_in_flight { b"true" } else { b"false" });
+    out.extend_from_slice(b",\"turn_truncated\":");
+    out.extend_from_slice(if turn_truncated { b"true" } else { b"false" });
+    out.push(b'}');
+    Ok(Bytes::from(out))
+}
+
+/// The successful `get_messages` response as final bytes ([`OutFrame::Reply`]).
+pub(super) fn get_messages_line(
+    id: Option<&str>,
+    messages: &[agent_core::Message],
+    msg_ids: &[String],
+    since: Option<&str>,
+) -> Result<Bytes, String> {
+    let mut out = Vec::with_capacity(64 * 1024);
+    out.extend_from_slice(b"{\"type\":\"response\",");
+    if let Some(id) = id {
+        out.extend_from_slice(b"\"id\":");
+        let _ = serde_json::to_writer(&mut out, id);
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"command\":\"get_messages\",\"success\":true,\"data\":");
+    write_messages_payload(&mut out, messages, msg_ids, since)?;
+    out.push(b'}');
+    Ok(Bytes::from(out))
 }
 
 /// Serialize one [`OutFrame`] to its final JSON line (no trailing newline), as [`bytes::Bytes`]. `Raw`
@@ -71,7 +124,7 @@ pub(super) fn messages_payload(
 /// body for HTTP POST).
 pub(crate) fn frame_to_line(frame: OutFrame) -> Option<Bytes> {
     match frame {
-        OutFrame::Raw(line) => Some(line),
+        OutFrame::Raw(line) | OutFrame::Reply(line) => Some(line),
         OutFrame::Value(v) => match serde_json::to_string(&v) {
             Ok(line) => Some(Bytes::from(line)),
             Err(e) => {
@@ -334,4 +387,121 @@ pub(super) fn event_frame(ev: AgentEvent) -> Option<OutFrame> {
 pub(super) async fn write_frame(out: &mut tokio::io::Stdout, line: &[u8]) -> std::io::Result<()> {
     out.write_all(line).await?;
     out.flush().await
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+    use agent_core::{ContentBlock, Message};
+
+    /// The payload as it was built before the bytes path: the whole transcript through a `Value`
+    /// tree, `id`s inserted, the tail split off. Kept only as the oracle the bytes must equal.
+    fn reference(
+        messages: &[Message],
+        msg_ids: &[String],
+        since: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut messages = serde_json::to_value(messages).unwrap_or(Value::Null);
+        if let Value::Array(arr) = &mut messages
+            && arr.len() == msg_ids.len()
+        {
+            for (m, mid) in arr.iter_mut().zip(msg_ids) {
+                if let Value::Object(obj) = m {
+                    obj.insert("id".into(), json!(mid));
+                }
+            }
+        }
+        if let Some(since) = since {
+            let tagged = matches!(&messages, Value::Array(arr) if arr.len() == msg_ids.len());
+            match msg_ids
+                .iter()
+                .position(|mid| mid == since)
+                .filter(|_| tagged)
+            {
+                Some(idx) => {
+                    if let Value::Array(arr) = &mut messages {
+                        *arr = arr.split_off(idx + 1);
+                    }
+                }
+                None => return Err(format!("no message with id {since} in this session")),
+            }
+        }
+        Ok(json!({ "messages": messages, "leaf_id": msg_ids.last() }))
+    }
+
+    fn fixture() -> (Vec<Message>, Vec<String>) {
+        let msgs = vec![
+            Message::user("hello \"quoted\" \u{1F600}\n"),
+            Message::assistant(vec![
+                ContentBlock::text("sure"),
+                ContentBlock::tool_use("t1", "bash", json!({"command": "ls", "n": 1.5})),
+            ])
+            .with_model_id("m"),
+            Message::tool_result("t1", "out", false),
+            Message::user("again").with_aborted(),
+        ];
+        let ids = (0..msgs.len()).map(|i| format!("id{i}")).collect();
+        (msgs, ids)
+    }
+
+    fn new(m: &[Message], ids: &[String], since: Option<&str>) -> Result<Value, String> {
+        let mut out = Vec::new();
+        write_messages_payload(&mut out, m, ids, since)?;
+        Ok(serde_json::from_slice(&out).unwrap())
+    }
+
+    #[test]
+    fn the_bytes_payload_equals_the_value_payload() {
+        let (m, ids) = fixture();
+        for since in [None, Some("id0"), Some("id1"), Some("id3"), Some("nope")] {
+            assert_eq!(
+                new(&m, &ids, since),
+                reference(&m, &ids, since),
+                "{since:?}"
+            );
+        }
+        // Mismatched lengths: untagged, and a `since` is an error.
+        let short = &ids[..2];
+        for since in [None, Some("id0")] {
+            assert_eq!(
+                new(&m, short, since),
+                reference(&m, short, since),
+                "{since:?}"
+            );
+        }
+        // Nothing at all.
+        assert_eq!(new(&[], &[], None), reference(&[], &[], None));
+    }
+
+    #[test]
+    fn the_frames_equal_the_value_frames() {
+        let (m, ids) = fixture();
+        for since in [None, Some("id1")] {
+            let data = reference(&m, &ids, since).unwrap();
+            let line = get_messages_line(Some("c1"), &m, &ids, since).unwrap();
+            let want = response(
+                Some("c1".into()),
+                "get_messages",
+                true,
+                Some(data.clone()),
+                None,
+            );
+            let OutFrame::Value(want) = want else {
+                panic!()
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&line).unwrap(), want);
+            let line = catchup_line(&m, &ids, since, true, false).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&line).unwrap(),
+                json!({"type":"catchup","data":data,"turn_in_flight":true,"turn_truncated":false})
+            );
+        }
+        let line = get_messages_line(None, &m, &ids, None).unwrap();
+        assert!(
+            serde_json::from_slice::<Value>(&line)
+                .unwrap()
+                .get("id")
+                .is_none()
+        );
+    }
 }

@@ -802,10 +802,26 @@ impl SessionLoop {
                 h.tick().await;
             }
             let life_beat = life.clone();
-            loop {
+            // The checkpoint write in flight, if any. It owns `persistence` (taken by
+            // `take_for_blocking`) until it completes, and is polled by its own arm below so `run`
+            // keeps being polled meanwhile: the model request goes out while the fsync runs.
+            // Everything that reads or writes `persistence` is guarded on this being `None`.
+            let mut inflight: Option<InflightCheckpoint> = None;
+            let run_result = loop {
                 tokio::select! {
                     biased;
                     r = &mut run => break r,
+                    // The write finished (it acked the agent inside): restore `persistence`.
+                    (p, r) = async { match inflight.as_mut() {
+                        Some(w) => w.await,
+                        None => std::future::pending().await,
+                    } }, if inflight.is_some() => {
+                        inflight = None;
+                        self.persistence = p;
+                        if let Err(e) = r {
+                            tracing::warn!(error = %e, "mid-run checkpoint failed to persist");
+                        }
+                    }
                     // A `/skill:` steer's expansion finished: queue it, and anything that
                     // arrived after it, in order.
                     Some(done) = self.steer_done_rx.recv() => {
@@ -827,39 +843,30 @@ impl SessionLoop {
                     // right after this loop, below, before it can leak into some later, unrelated
                     // turn — see that drain's own comment for why "harmless, the final persist
                     // is a superset" isn't quite true on its own.
-                    Some((messages, provenance, edited, cuts, ack)) = self.checkpoint_rx.recv() => {
+                    // Taken only once the previous write has completed (guard), so writes stay
+                    // ordered and at most one is in flight.
+                    Some((messages, provenance, edited, cuts, ack)) = self.checkpoint_rx.recv(), if inflight.is_none() => {
                         // The agent is waiting on the acknowledgement before it dispatches
                         // the next tool, and acts on a failure — the tool does not run (see
                         // `ChannelCheckpoint`). Sent only once the write is done.
-                        let (p, r) = write_then_ack(
+                        inflight = Some(Box::pin(write_then_ack(
                             persist_messages_blocking(self.persistence.take_for_blocking(), messages, provenance, edited, cuts),
                             ack,
-                        )
-                        .await;
-                        self.persistence = p;
-                        // Note this deliberately does *not* republish the fanout's catch-up
-                        // history, even though a perfectly good snapshot is right here. The
-                        // catch-up's contract is base-plus-frames: `history` is the transcript
-                        // as of this run's start and `OutFanout::turn` is every frame since, so
-                        // a reconnecting client reconstructs exactly what a never-dropped one
-                        // saw. Advancing `history` here would put a mid-turn-committed message
-                        // in the catch-up *and* again in the replayed frames — rendered twice.
-                        // See `sync_history!`, which republishes once the run is over.
-                        //
-                        // Logged, not tracked in `persist_error`: the unconditional final
-                        // persist below re-persists the whole session fresh regardless, so
-                        // this checkpoint's own outcome never affects what's reported to the
-                        // client — only worth knowing about here for operational visibility.
-                        if let Err(e) = r {
-                            tracing::warn!(error = %e, "mid-run checkpoint failed to persist");
-                        }
+                        )));
+                        // Failure is logged by the completion arm, not tracked in `persist_error`:
+                        // the unconditional final persist below re-persists the whole session
+                        // fresh, so this checkpoint's own outcome never affects what's reported
+                        // to the client. The catch-up history is deliberately not republished
+                        // here (base-plus-frames; see `sync_history!`).
                     }
                     // After the checkpoint arm (`biased`), so the assistant's `tool_use` is on
                     // disk before the task record that answers it.
-                    Some((kind, data)) = self.mcp_task_rx.recv() => {
+                    Some((kind, data)) = self.mcp_task_rx.recv(), if inflight.is_none() => {
                         journal_mcp(&mut self.persistence, &kind, data);
                     }
-                    maybe_line = self.input_rx.recv(), if prompt.stdin_open => match maybe_line {
+                    // Not read while a write is in flight: the commands answered here read
+                    // `persistence`.
+                    maybe_line = self.input_rx.recv(), if prompt.stdin_open && inflight.is_none() => match maybe_line {
                         Some(l) => {
                             let l = l.trim();
                             if l.is_empty() {
@@ -1188,7 +1195,17 @@ impl SessionLoop {
                         }
                     }
                 }
+            };
+            // The run can end (or be cancelled) with a write still in flight: await it and
+            // restore `persistence` before anything after this touches it.
+            if let Some(w) = inflight.take() {
+                let (p, r) = w.await;
+                self.persistence = p;
+                if let Err(e) = r {
+                    tracing::warn!(error = %e, "mid-run checkpoint failed to persist");
+                }
             }
+            run_result
         };
         // Fix 4: the run has now actually gone idle — `run_events_steered`'s future only
         // resolves once the whole run (including tool cleanup) has stopped touching
