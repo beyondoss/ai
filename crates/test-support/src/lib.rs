@@ -140,15 +140,14 @@ fn read_http_request_complete(stream: &mut TcpStream) -> (String, bool) {
     let mut buf = Vec::new();
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let mut complete = true;
             let headers = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
             // Keep reading until the full body has arrived, then return the WHOLE raw request
             // (headers + body) so callers can assert on both (e.g. a swapped-in pool key).
-            if headers.lines().any(|l| {
+            let complete = if headers.lines().any(|l| {
                 l.strip_prefix("transfer-encoding:")
                     .is_some_and(|v| v.split(',').any(|e| e.trim() == "chunked"))
             }) {
-                complete = read_chunked_body(stream, &mut buf, pos + 4);
+                read_chunked_body(stream, &mut buf, pos + 4)
             } else {
                 let len = headers
                     .lines()
@@ -159,8 +158,8 @@ fn read_http_request_complete(stream: &mut TcpStream) -> (String, bool) {
                     .unwrap_or(0);
                 let need = pos + 4 + len;
                 while buf.len() < need && read_more(stream, &mut buf) {}
-                complete = buf.len() >= need;
-            }
+                buf.len() >= need
+            };
             return (String::from_utf8_lossy(&buf).into_owned(), complete);
         }
         if !read_more(stream, &mut buf) {
