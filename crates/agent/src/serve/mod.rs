@@ -801,12 +801,24 @@ pub async fn serve(cfg: ServeConfig) -> Result<Option<Signal>, Box<dyn std::erro
         // the full per-event line clone the fan-out path no longer pays now that `Raw` is `Bytes`.
         let mut scratch: Vec<u8> = Vec::new();
         while let Some(frame) = conn_rx.recv().await {
-            let Some(line) = frame_to_line(frame) else {
-                continue;
-            };
+            // This frame plus whatever is already queued behind it (bounded), as one write and one
+            // flush. A lone frame goes out at once: nothing waits for company.
             scratch.clear();
-            scratch.extend_from_slice(&line);
-            scratch.push(b'\n');
+            let mut frames = 0usize;
+            let mut next = Some(frame);
+            while let Some(frame) = next.take() {
+                if let Some(line) = frame_to_line(frame) {
+                    scratch.extend_from_slice(&line);
+                    scratch.push(b'\n');
+                    frames += 1;
+                }
+                if frames < WRITE_BATCH_MAX_FRAMES && scratch.len() < WRITE_BATCH_MAX_BYTES {
+                    next = conn_rx.try_recv().ok();
+                }
+            }
+            if scratch.is_empty() {
+                continue;
+            }
             if let Err(e) = write_frame(&mut out, &scratch).await {
                 eprintln!("serve: stdout write failed, shutting down writer: {e}");
                 break;

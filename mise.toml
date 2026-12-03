@@ -329,6 +329,10 @@ run = "cargo bench --bench unit"
 description = "A-1 end-to-end bench: real gateway binary + nats-server + mock upstream over HTTP."
 run = "cargo bench --bench e2e"
 
+[tasks."bench:serve-latency"]
+description = "End-to-end single-session latency of the real `agent serve` over WebSocket/NDJSON vs a loopback mock: open, ttft overhead, stream, resume cold/warm, turn at history N (p50/p95/p99 + agent CPU). A/B: SERVE_LATENCY_BIN_A / SERVE_LATENCY_BIN_B."
+run = "cargo bench -p beyond-agent --bench serve_latency"
+
 [tasks."bench:decode"]
 description = "divan micro-bench of the SSE decode hot path (framing + per-dialect decode + pipeline): timing + native allocation counts."
 run = "cargo bench -p beyond-agent-core --bench decode"

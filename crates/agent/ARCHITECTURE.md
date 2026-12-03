@@ -4517,6 +4517,14 @@ a run's worth of ~1 MB `get_messages` replies slipped past the cap (fifty were c
   pings and its commands kept running, but it never received another frame, never reconnected, and its
   session counted as attached forever.
 
+**One flush per burst, never a wait.** The WebSocket send task and the stdout writer take a frame with
+`ConnRx::recv`, then whatever is already queued behind it with `ConnRx::try_recv` (at most
+`WRITE_BATCH_MAX_FRAMES` frames or `WRITE_BATCH_MAX_BYTES` bytes), feed them all and flush once: a
+burst costs one socket write instead of one per frame (`tungstenite`'s flush was ~20% of a WebSocket
+stream's CPU; stdout paid a blocking-pool write per line). There is no timer: a lone frame is the whole
+batch and goes out at once. `try_recv` releases each frame's bytes from the backlog exactly as `recv`
+does, so the cap above counts the same either way. Accepted TCP sockets set `TCP_NODELAY`.
+
 `tests/serve_slow_client.rs` pins both halves end to end: a reading client gets every frame of a
 3000-delta burst, and a client that stops reading during a 24 MiB turn sees its socket close and
 re-attaches.
