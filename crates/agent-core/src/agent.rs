@@ -297,6 +297,13 @@ type ToolCallResult = (String, Vec<ImageSource>, bool, bool);
 /// flowing that layer deliberately stops retrying (a mid-stream drop there would replay partial
 /// output), so this is the only place that can recover from this failure class today. A rate limit or
 /// overload is not counted against this: it gets [`crate::rate_limit::RateLimitRetry`]'s time budget.
+/// Opens when the user-prompt checkpoint has finished (written or failed; it is best-effort).
+/// `run_turn_once` awaits it before applying or emitting the first event of the model's response,
+/// so the request can be in flight while the write is, but nothing derived from the response is
+/// observable (a delta, a `tool_use`, a session mutation) until the prompt is durable. `Shared` so
+/// a mid-stream retry attempt sees it open too.
+type PromptGate = futures::future::Shared<futures::channel::oneshot::Receiver<()>>;
+
 const MAX_MID_STREAM_RETRIES: u32 = 3;
 /// Base of the exponential backoff between mid-stream retries (`BASE · 2^(attempt-1)`). Mirrors
 /// `client.rs`'s shape but kept separate — a different layer, a different failure class, no shared state.
@@ -878,7 +885,13 @@ impl Agent {
         // called: a crash here must not lose it, exactly the exposure `CheckpointHook`'s own doc
         // comment used to call out (the very first turn of a run was the one point a crash lost the
         // user's own submitted prompt entirely).
-        let _ = self.checkpoint_guarded(session).await;
+        //
+        // Deferred, not skipped: the checkpoint overlaps the first model request (see
+        // `PromptGate`) — the request is in flight while the write is, and nothing the model says
+        // surfaces until the write is durable. Everything between here and that request that
+        // could change the session or take long (cancel, a model-switch scrub, compaction, the step
+        // ceiling) flushes it first, so the snapshot is still the session as of the prompt.
+        let mut prompt_pending = true;
         // Set once we've already compacted to recover from a context-overflow *error* this turn, so a
         // second overflow gives up instead of looping. Reset after each turn that lands cleanly — which
         // is sound for this flag precisely because both arms that read it (`Err(e) if
@@ -951,6 +964,9 @@ impl Agent {
         let mut compactions_seen = session.compaction.compactions;
         loop {
             if cancel.is_cancelled() {
+                if std::mem::take(&mut prompt_pending) {
+                    let _ = self.checkpoint_guarded(session).await;
+                }
                 close_out_pending_cancellation(session, &current_model);
                 // A deliberate beyond design choice, not a port of pi: a message queued via
                 // `push`/`push_steer` shortly before (or during) cancellation is discarded here rather
@@ -976,6 +992,9 @@ impl Agent {
             // equivalent) is applied at the same turn boundary a graceful stop is checked — before the
             // next request is built, never mid-turn.
             if let Some(switch) = steering.take_model_switch() {
+                if std::mem::take(&mut prompt_pending) {
+                    let _ = self.checkpoint_guarded(session).await;
+                }
                 current_model = switch.model.clone();
                 // The same cross-model scrub the run start applies (see there): turns the previous
                 // model produced — this run's included — carry thinking signatures and combined
@@ -1029,6 +1048,9 @@ impl Agent {
                 });
             }
             if crate::stop_kernel::limit_reached(steps_this_call, budget.limit) {
+                if std::mem::take(&mut prompt_pending) {
+                    let _ = self.checkpoint_guarded(session).await;
+                }
                 let limit = budget.limit.unwrap_or(0);
                 // The configured ceiling, not the wrap-up-extended one: callers match on it.
                 let err = Error::MaxSteps(self.max_steps.unwrap_or(limit));
@@ -1047,6 +1069,21 @@ impl Agent {
             //
             // Masking old tool output comes first: when it frees enough to get back under the
             // trigger, no summary is needed this time (see `mask_tool_output`).
+            if prompt_pending
+                && ((self.compaction.enabled
+                    && compaction::should_compact(session, &self.compaction))
+                    || (!self.compaction.enabled
+                        && compaction::is_hard_overflow(
+                            session,
+                            &self.compaction,
+                            last_stop_reason,
+                            self.max_tokens,
+                        )))
+            {
+                // Compaction (masking, then possibly a model call) is about to rewrite the session.
+                let _ = self.checkpoint_guarded(session).await;
+                prompt_pending = false;
+            }
             if self.compaction.enabled
                 && compaction::should_compact(session, &self.compaction)
                 && !self.mask_tool_output(session, &mut sink)
@@ -1121,9 +1158,26 @@ impl Agent {
             // `emit` borrows `sink` for the turn; bind the result, then drop the borrow before handling
             // an error so the terminal `Error` event can go out through `sink`.
             let mut partial_turn: Option<Turn> = None;
-            let turn_result = {
+            let turn_result = if std::mem::take(&mut prompt_pending) {
+                // The prompt checkpoint and the model request run together. `run_turn` holds every
+                // model-derived event until the gate opens, and the join waits for the checkpoint
+                // whatever the turn does (error, cancel), so no path leaves the write behind.
+                let (tx, rx) = futures::channel::oneshot::channel::<()>();
+                let gate: PromptGate = futures::FutureExt::shared(rx);
+                let snapshot: &Session = session;
+                let ckpt = async {
+                    let _ = self.checkpoint_guarded(snapshot).await;
+                    let _ = tx.send(());
+                };
+                let turn = async {
+                    let mut emit = |ev: AgentEvent| sink(ev);
+                    self.run_turn(req, &mut emit, &cancel, &mut partial_turn, Some(gate))
+                        .await
+                };
+                futures::future::join(ckpt, turn).await.1
+            } else {
                 let mut emit = |ev: AgentEvent| sink(ev);
-                self.run_turn(req, &mut emit, &cancel, &mut partial_turn)
+                self.run_turn(req, &mut emit, &cancel, &mut partial_turn, None)
                     .await
             };
             let mut turn = match turn_result {
@@ -2417,6 +2471,7 @@ impl Agent {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
         partial_out: &mut Option<Turn>,
+        gate: Option<PromptGate>,
     ) -> Result<Turn> {
         use crate::rate_limit::{BUDGET_EXHAUSTED, Throttle, classify, retry_hint};
         let mut attempt = 0u32;
@@ -2424,7 +2479,7 @@ impl Agent {
         let mut throttled: Option<(std::time::Instant, u32)> = None;
         loop {
             let e = match self
-                .run_turn_once(req.clone(), emit, cancel, partial_out)
+                .run_turn_once(req.clone(), emit, cancel, partial_out, gate.clone())
                 .await
             {
                 Ok(turn) => return Ok(turn),
@@ -2500,8 +2555,10 @@ impl Agent {
         emit: &mut (dyn FnMut(AgentEvent) + Send),
         cancel: &CancellationToken,
         partial_out: &mut Option<Turn>,
+        gate: Option<PromptGate>,
     ) -> Result<Turn> {
         *partial_out = None;
+        let mut gate = gate;
         // The request-side half of the before/after-provider-request pair (see
         // `AgentHooks::before_provider_request`'s own doc comment) — called once per attempt, including
         // every mid-stream retry (`run_turn` calls this fresh each time), immediately before the
@@ -2568,6 +2625,18 @@ impl Agent {
                     return Err(e);
                 }
                 Some(Some(Ok(ev))) => {
+                    // The first model-derived event waits for the prompt checkpoint (see
+                    // `PromptGate`); a cancel while waiting aborts the turn with nothing applied.
+                    if let Some(g) = gate.take() {
+                        match select(g, cancelled.as_mut()).await {
+                            Either::Left(_) => {}
+                            Either::Right(((), _)) => {
+                                let mut turn = acc.finish();
+                                turn.stop_reason = StopReason::Aborted;
+                                return Ok(turn);
+                            }
+                        }
+                    }
                     // `apply` only borrows, so `ev` is still ours to move into `emit` afterward — no
                     // clone needed on this per-delta hot path (see `Accumulator::apply`'s doc comment).
                     acc.apply(&ev);
@@ -2616,7 +2685,7 @@ impl Agent {
         // loop's own call to `run_turn`.
         let mut discarded_partial = None;
         let turn = self
-            .run_turn(req, &mut |_| {}, cancel, &mut discarded_partial)
+            .run_turn(req, &mut |_| {}, cancel, &mut discarded_partial, None)
             .await?;
         if turn.stop_reason == StopReason::Aborted {
             return Err(Error::Cancelled);
@@ -12218,6 +12287,170 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
             session.messages.len(),
             6,
             "sanity: final count after the text turn"
+        );
+    }
+
+    /// A checkpoint that blocks its `block_call`th call (1-based) until released, logging entry (with
+    /// the snapshot's length and last role) and completion into a log shared with the event sink.
+    struct BlockingCheckpoint {
+        log: Arc<std::sync::Mutex<Vec<String>>>,
+        calls: std::sync::atomic::AtomicUsize,
+        block_call: usize,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl CheckpointHook for BlockingCheckpoint {
+        async fn checkpoint(&self, session: &Session) -> std::result::Result<(), String> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let last = session.messages.last().map(|m| m.role);
+            self.log.lock().unwrap().push(format!(
+                "ckpt{n}-enter len={} last={last:?}",
+                session.messages.len()
+            ));
+            if n == self.block_call {
+                self.release.notified().await;
+            }
+            self.log.lock().unwrap().push(format!("ckpt{n}-done"));
+            Ok(())
+        }
+    }
+
+    type Log = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn blocking_agent(
+        mock: Arc<MockTransport>,
+        tools: ToolRegistry,
+        block_call: usize,
+    ) -> (Agent, Log, Arc<tokio::sync::Notify>) {
+        let log: Log = Arc::default();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = Agent::new(mock, "claude-opus-4-8")
+            .with_tools(tools)
+            .with_max_steps(8)
+            .with_checkpoint_hook(Arc::new(BlockingCheckpoint {
+                log: log.clone(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                block_call,
+                release: release.clone(),
+            }));
+        (agent, log, release)
+    }
+
+    fn logged(log: &Log) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    /// Invariants 1 and 3: the model request goes out while the prompt checkpoint is in flight, but
+    /// no model-derived event reaches the sink until it completes; and the checkpoint saw the
+    /// session as of the prompt (one user message), not anything streamed.
+    #[tokio::test]
+    async fn no_model_event_surfaces_before_the_prompt_checkpoint_completes() {
+        let mock = Arc::new(MockTransport::new(vec![turn::text("hello")]));
+        let (agent, log, release) = blocking_agent(mock.clone(), ToolRegistry::new(), 1);
+        let mut session = Session::new();
+        session.user("go");
+        let sink_log = log.clone();
+        {
+            let fut = agent.run_events(&mut session, move |e| {
+                if matches!(e, AgentEvent::Stream(_)) {
+                    sink_log.lock().unwrap().push("stream".into());
+                }
+            });
+            tokio::pin!(fut);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut fut)
+                    .await
+                    .is_err(),
+                "the run must wait on the blocked prompt checkpoint"
+            );
+            assert_eq!(mock.calls(), 1, "the request is in flight during the write");
+            assert_eq!(
+                logged(&log),
+                vec!["ckpt1-enter len=1 last=Some(User)"],
+                "zero model events while the checkpoint is blocked"
+            );
+            release.notify_one();
+            fut.await.unwrap();
+            let l = logged(&log);
+            assert_eq!(l[0], "ckpt1-enter len=1 last=Some(User)");
+            assert_eq!(
+                l[1], "ckpt1-done",
+                "every stream event follows the write: {l:?}"
+            );
+            assert!(l[2..].iter().any(|e| e == "stream"), "{l:?}");
+        }
+        assert_eq!(session.messages.len(), 2);
+    }
+
+    /// Invariant 2: the pre-dispatch checkpoint still gates the tool.
+    #[tokio::test]
+    async fn the_pre_dispatch_checkpoint_still_gates_the_tool() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(RanTool(ran.clone())));
+        let mock = Arc::new(MockTransport::new(vec![
+            turn::tool_call("tu_1", "effect", "{}"),
+            turn::text("done"),
+        ]));
+        let (agent, _log, release) = blocking_agent(mock, tools, 2);
+        let mut session = Session::new();
+        session.user("go");
+        let fut = agent.run_events(&mut session, |_| {});
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut fut)
+                .await
+                .is_err()
+        );
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the tool ran before its tool_use was durable"
+        );
+        release.notify_one();
+        fut.await.unwrap();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Invariant 4: a cancel while the prompt checkpoint is in flight still waits for it, applies
+    /// no model event, and ends `Cancelled`.
+    #[tokio::test]
+    async fn cancel_mid_prompt_checkpoint_still_awaits_the_write() {
+        let mock = Arc::new(MockTransport::new(vec![turn::text("hello")]));
+        let (agent, log, release) = blocking_agent(mock, ToolRegistry::new(), 1);
+        let mut session = Session::new();
+        session.user("go");
+        let cancel = CancellationToken::new();
+        let sink_log = log.clone();
+        let fut = agent.run_events_cancellable(
+            &mut session,
+            move |e| {
+                if matches!(e, AgentEvent::Stream(_)) {
+                    sink_log.lock().unwrap().push("stream".into());
+                }
+            },
+            cancel.clone(),
+        );
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut fut)
+                .await
+                .is_err()
+        );
+        cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut fut)
+                .await
+                .is_err(),
+            "the run must not return with the write still outstanding"
+        );
+        release.notify_one();
+        assert!(matches!(fut.await, Err(Error::Cancelled)));
+        let l = logged(&log);
+        assert!(l.contains(&"ckpt1-done".to_string()), "{l:?}");
+        assert!(
+            !l.contains(&"stream".to_string()),
+            "no model event after cancel: {l:?}"
         );
     }
 
