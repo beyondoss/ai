@@ -119,8 +119,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::serve::session_kernel as kernel;
 use crate::serve::{
-    OutFanout, OutFrame, OutSink, ServeConfig, SharedOutConn, Signal, UpstreamHttp2, conn_channel,
-    WRITE_BATCH_MAX_BYTES, WRITE_BATCH_MAX_FRAMES, conn_channel_marked, frame_to_line, lock_ignoring_poison, serve_session,
+    OutFanout, OutFrame, OutSink, ServeConfig, SharedOutConn, Signal, UpstreamHttp2,
+    WRITE_BATCH_MAX_BYTES, WRITE_BATCH_MAX_FRAMES, conn_channel, conn_channel_marked,
+    frame_to_line, lock_ignoring_poison, serve_session,
 };
 use crate::service::{Refusal, ServiceSession, Shards};
 use crate::session_store::{

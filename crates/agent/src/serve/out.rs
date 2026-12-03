@@ -912,7 +912,10 @@ mod tests {
             .unwrap();
         tx.send_line(sized_line(0, 100)).unwrap();
         assert_eq!(frame_number(&rt.block_on(rx.recv()).unwrap()), 0);
-        assert!(rx.try_recv().is_none(), "a lone frame has nothing behind it");
+        assert!(
+            rx.try_recv().is_none(),
+            "a lone frame has nothing behind it"
+        );
         assert_eq!(tx.backlog.load(Ordering::Relaxed), 0);
         for i in 1..=200 {
             tx.send_line(sized_line(i, 100)).unwrap();
