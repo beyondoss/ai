@@ -120,7 +120,7 @@ use tokio_util::sync::CancellationToken;
 use crate::serve::session_kernel as kernel;
 use crate::serve::{
     OutFanout, OutFrame, OutSink, ServeConfig, SharedOutConn, Signal, UpstreamHttp2, conn_channel,
-    conn_channel_marked, frame_to_line, lock_ignoring_poison, serve_session,
+    WRITE_BATCH_MAX_BYTES, WRITE_BATCH_MAX_FRAMES, conn_channel_marked, frame_to_line, lock_ignoring_poison, serve_session,
 };
 use crate::service::{Refusal, ServiceSession, Shards};
 use crate::session_store::{
@@ -1198,16 +1198,35 @@ impl Supervisor {
                         biased;
                         // A closed `conn_rx` means this connection's sink was removed (teardown) — stop.
                         frame = conn_rx.recv() => match frame {
-                            Some(frame) => if let Some(line) = frame_to_line(frame) {
-                                // `line` is already valid UTF-8 (built from a `String`); `try_from` only
-                                // re-validates — no copy — to hand the same `Bytes` to a text frame.
-                                match Utf8Bytes::try_from(line) {
-                                    Ok(text) => if sink.send(Message::Text(text)).await.is_err() {
-                                        break;
-                                    },
-                                    Err(e) => eprintln!("serve: non-utf8 output frame skipped: {e}"),
+                            Some(frame) => {
+                                // Feed this frame and whatever is already queued behind it (bounded),
+                                // then flush once: a burst costs one socket write, a lone frame
+                                // still goes out at once — nothing waits for company.
+                                let (mut frames, mut bytes) = (0usize, 0usize);
+                                let mut next = Some(frame);
+                                let mut failed = false;
+                                while let Some(frame) = next.take() {
+                                    if let Some(line) = frame_to_line(frame) {
+                                        bytes += line.len();
+                                        frames += 1;
+                                        // `line` is already valid UTF-8 (built from a `String`);
+                                        // `try_from` only re-validates — no copy.
+                                        match Utf8Bytes::try_from(line) {
+                                            Ok(text) => if sink.feed(Message::Text(text)).await.is_err() {
+                                                failed = true;
+                                                break;
+                                            },
+                                            Err(e) => eprintln!("serve: non-utf8 output frame skipped: {e}"),
+                                        }
+                                    }
+                                    if frames < WRITE_BATCH_MAX_FRAMES && bytes < WRITE_BATCH_MAX_BYTES {
+                                        next = conn_rx.try_recv();
+                                    }
                                 }
-                            },
+                                if failed || sink.flush().await.is_err() {
+                                    break;
+                                }
+                            }
                             None => break,
                         },
                         ctrl = ctrl_rx.recv() => {
@@ -1632,7 +1651,14 @@ pub use tls::load_acceptor as load_tls_acceptor;
 /// gives up on a failed accept: see [`accept_retrying`]. `transport` names the listener in the log.
 async fn accept_tcp(transport: &str, listener: &Option<TcpListener>) -> TcpStream {
     match listener {
-        Some(l) => accept_retrying(transport, || async { l.accept().await.map(|(s, _)| s) }).await,
+        Some(l) => {
+            let stream =
+                accept_retrying(transport, || async { l.accept().await.map(|(s, _)| s) }).await;
+            // Frames are flushed whole (a burst as one write), so there is nothing for Nagle to
+            // coalesce; with it on, a small frame can sit behind the peer's delayed ACK.
+            let _ = stream.set_nodelay(true);
+            stream
+        }
         None => std::future::pending().await,
     }
 }

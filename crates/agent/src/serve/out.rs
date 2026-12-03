@@ -273,7 +273,22 @@ impl ConnRx {
         self.backlog.fetch_sub(charged, Ordering::Relaxed);
         Some(frame)
     }
+
+    /// The next frame already queued, without waiting; `None` when the queue is empty (or closed).
+    /// Charges the backlog exactly as [`Self::recv`] does, so a writer that drains a burst before
+    /// flushing once still releases each frame's bytes as it takes it.
+    pub(crate) fn try_recv(&mut self) -> Option<OutFrame> {
+        let (frame, charged) = self.rx.try_recv().ok()?;
+        self.backlog.fetch_sub(charged, Ordering::Relaxed);
+        Some(frame)
+    }
 }
+
+/// Most frames a writer takes from its queue between flushes (see [`ConnRx::try_recv`]).
+pub(crate) const WRITE_BATCH_MAX_FRAMES: usize = 64;
+/// Most bytes a writer takes from its queue between flushes. A frame that crosses it still goes out
+/// in the batch; the next frame starts a new one.
+pub(crate) const WRITE_BATCH_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 pub(crate) struct OutFanout {
@@ -842,9 +857,13 @@ mod tests {
 
     /// A live frame of `len` bytes, numbered so a receiver can check order.
     fn sized_frame(i: usize, len: usize) -> OutFrame {
+        OutFrame::Raw(sized_line(i, len))
+    }
+
+    fn sized_line(i: usize, len: usize) -> Bytes {
         let mut line = format!("{i:08}").into_bytes();
         line.resize(len, b'x');
-        OutFrame::Raw(Bytes::from(line))
+        Bytes::from(line)
     }
 
     fn frame_number(frame: &OutFrame) -> usize {
@@ -880,6 +899,31 @@ mod tests {
             got.push(frame_number(&frame));
         }
         assert_eq!(got, (0..fits).collect::<Vec<_>>());
+    }
+
+    /// The writers' batching: a lone frame comes from `recv` alone (`try_recv` finds nothing, so
+    /// nothing waits for company); a burst is drained complete and in order by `try_recv`, each
+    /// frame releasing its bytes from the backlog as it is taken.
+    #[test]
+    fn a_burst_drains_whole_and_in_order_and_a_lone_frame_needs_no_company() {
+        let (tx, mut rx) = conn_channel();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        tx.send_line(sized_line(0, 100)).unwrap();
+        assert_eq!(frame_number(&rt.block_on(rx.recv()).unwrap()), 0);
+        assert!(rx.try_recv().is_none(), "a lone frame has nothing behind it");
+        assert_eq!(tx.backlog.load(Ordering::Relaxed), 0);
+        for i in 1..=200 {
+            tx.send_line(sized_line(i, 100)).unwrap();
+        }
+        assert_eq!(tx.backlog.load(Ordering::Relaxed), 200 * 100);
+        let mut got = vec![frame_number(&rt.block_on(rx.recv()).unwrap())];
+        while let Some(frame) = rx.try_recv() {
+            got.push(frame_number(&frame));
+        }
+        assert_eq!(got, (1..=200).collect::<Vec<_>>());
+        assert_eq!(tx.backlog.load(Ordering::Relaxed), 0);
     }
 
     #[test]
