@@ -1608,3 +1608,62 @@ fn invalid_utf8_on_stdin_while_idle_ends_the_session_gracefully_instead_of_crash
         "invalid UTF-8 on stdin must end the session gracefully, not crash: {status:?}"
     );
 }
+
+/// The prompt checkpoint's write is held up for 1.5 s (a slow disk, simulated). The session loop must
+/// keep driving the run while that write is in flight on the blocking pool: the model request is on
+/// the wire long before the write finishes, yet no event reaches the client until it is durable. A
+/// loop that awaits the write inline stops polling the run, so the request only goes out after.
+#[test]
+fn the_model_request_goes_out_while_the_prompt_checkpoint_write_is_in_flight() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("s.jsonl").to_string_lossy().into_owned();
+    let (base, bodies) = spawn_model_server(vec![turn_text("done")]);
+    let bin = env!("CARGO_BIN_EXE_agent");
+    let mut child = serve_cmd(bin, &base, &session_file)
+        .env("BEYOND_AI_AGENT_TEST_SLOW_CHECKPOINT_MS", "1500")
+        .spawn_guarded();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = common::child_frames(&mut child);
+    // `ready` precedes the prompt; the write's clock starts at the prompt.
+    let ready = stdout.next_frame(Duration::from_secs(30)).unwrap();
+    assert_eq!(ready["type"], "ready", "{ready:#?}");
+    let t0 = Instant::now();
+    writeln!(stdin, "{}", json!({ "type": "prompt", "message": "go" })).unwrap();
+    stdin.flush().unwrap();
+
+    let sent_at = loop {
+        if !bodies.lock().unwrap().is_empty() {
+            break t0.elapsed();
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "the model request never went out"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(
+        sent_at < Duration::from_millis(1000),
+        "the model request waited for the checkpoint write ({sent_at:?}): the loop is not polling the run \
+         while the write is in flight"
+    );
+    // No model-derived event before the write is durable.
+    loop {
+        let f = stdout.next_frame(Duration::from_secs(30)).unwrap();
+        let kind = f["event"]["kind"].as_str().unwrap_or("");
+        if f["type"] == "event" && kind.contains("delta") {
+            assert!(
+                t0.elapsed() >= Duration::from_millis(1400),
+                "a delta reached the client before the checkpoint was durable: {f:#?}"
+            );
+        }
+        if f["type"] == "response" && f["command"] == "prompt" {
+            assert_eq!(f["success"], true, "{f:#?}");
+            break;
+        }
+    }
+    drop(stdin);
+    child.wait().unwrap();
+    let on_disk = std::fs::read_to_string(&session_file).unwrap();
+    assert!(on_disk.contains("done"), "{on_disk}");
+}
