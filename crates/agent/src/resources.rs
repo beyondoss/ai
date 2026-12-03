@@ -4,7 +4,7 @@
 //! the project's own `AGENTS.md`/`CLAUDE.md` files, any discovered skills, and the current date/cwd —
 //! the context a coding agent needs to behave like it belongs in *this* repo.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -644,6 +644,76 @@ pub async fn claude_file_via(
     None
 }
 
+/// A directory's `AGENTS.md`/`CLAUDE.md` file names as of the listing taken when its identity was
+/// `(ino, mtime)`.
+type Candidates = (Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+
+struct CachedListing {
+    ino: u64,
+    mtime: std::time::SystemTime,
+    found: Candidates,
+}
+
+/// Listings shared by every session in this process. A directory's mtime changes whenever an entry is
+/// created, removed or renamed in it, which is exactly what the case-insensitive name match depends
+/// on, so one `stat` stands in for open + `getdents` + close of a directory that may hold thousands of
+/// entries (`~`, a checkout's parent). File *contents* are never cached: the chosen file is read anew.
+static LISTINGS: Mutex<Option<HashMap<PathBuf, CachedListing>>> = Mutex::new(None);
+
+/// Most directories remembered; past it the map is dropped and refilled, so it cannot grow without
+/// bound in a daemon that serves many cwds.
+const MAX_LISTINGS: usize = 1024;
+
+/// A listing is only trusted when its mtime is this much older than the moment it was taken: a file
+/// created in the same timestamp tick as the listing would leave the mtime unchanged (the "racy"
+/// window), so a young directory is simply listed again next time.
+const LISTING_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `dir`'s `AGENTS.md` and `CLAUDE.md` (first match of each, case-insensitive), or `None` when the
+/// directory cannot be listed. Same answer as listing it fresh every time; see [`LISTINGS`].
+fn context_candidates(dir: &Path) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let started = std::time::SystemTime::now();
+    let meta = fs::metadata(dir).ok().filter(fs::Metadata::is_dir)?;
+    let (ino, mtime) = (meta.ino(), meta.modified().ok()?);
+    let join = |c: &Candidates| {
+        (
+            c.0.as_ref().map(|n| dir.join(n)),
+            c.1.as_ref().map(|n| dir.join(n)),
+        )
+    };
+    if let Ok(g) = LISTINGS.lock()
+        && let Some(hit) = g.as_ref().and_then(|m| m.get(dir))
+        && hit.ino == ino
+        && hit.mtime == mtime
+    {
+        return Some(join(&hit.found));
+    }
+    let mut found: Candidates = (None, None);
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if lower == "agents.md" && found.0.is_none() {
+            found.0 = Some(name);
+        } else if lower == "claude.md" && found.1.is_none() {
+            found.1 = Some(name);
+        }
+    }
+    let out = join(&found);
+    if started
+        .duration_since(mtime)
+        .is_ok_and(|age| age >= LISTING_SETTLE)
+        && let Ok(mut g) = LISTINGS.lock()
+    {
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= MAX_LISTINGS {
+            m.clear();
+        }
+        m.insert(dir.to_path_buf(), CachedListing { ino, mtime, found });
+    }
+    Some(out)
+}
+
 /// Pick this directory's context file: `AGENTS.md` if it reads cleanly and is non-empty, else
 /// `CLAUDE.md` under the same conditions (matched case-insensitively). A directory we can't even list
 /// yields nothing.
@@ -670,16 +740,7 @@ pub async fn claude_file_via(
 /// this isn't something to narrow down to match — it can only recognize a project-instruction file pi
 /// would miss, never the reverse.
 fn load_context_file_from_dir(dir: &Path) -> Option<(String, String)> {
-    let mut agents: Option<PathBuf> = None;
-    let mut claude: Option<PathBuf> = None;
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if lower == "agents.md" && agents.is_none() {
-            agents = Some(entry.path());
-        } else if lower == "claude.md" && claude.is_none() {
-            claude = Some(entry.path());
-        }
-    }
+    let (agents, claude) = context_candidates(dir)?;
     for candidate in [agents, claude].into_iter().flatten() {
         match fs::read_to_string(&candidate) {
             Ok(body) if !body.trim().is_empty() => {
@@ -1838,6 +1899,54 @@ mod tests {
             agents: &[],
             disk_overrides: true,
         }
+    }
+
+    fn age_dir(dir: &Path, secs: u64) {
+        let f = std::fs::File::open(dir).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn cached(dir: &Path) -> bool {
+        LISTINGS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(dir))
+    }
+
+    #[test]
+    fn a_cached_listing_still_sees_files_added_removed_or_recased_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // A directory younger than the settle window is never trusted: listed every time.
+        assert!(load_context_file_from_dir(d).is_none());
+        assert!(!cached(d), "a young directory must not be cached");
+
+        age_dir(d, 3600);
+        assert!(load_context_file_from_dir(d).is_none());
+        assert!(cached(d), "an old directory is cached after its listing");
+        assert!(load_context_file_from_dir(d).is_none(), "served from cache");
+
+        // Added later: the directory's mtime moves, the cache misses, the file is seen.
+        std::fs::write(d.join("claude.md"), "from claude").unwrap();
+        assert_eq!(load_context_file_from_dir(d).unwrap().1, "from claude");
+
+        // Settle again, then add the preferred name: AGENTS.md wins as it always did.
+        age_dir(d, 3600);
+        assert_eq!(load_context_file_from_dir(d).unwrap().1, "from claude");
+        assert!(cached(d));
+        std::fs::write(d.join("Agents.MD"), "from agents").unwrap();
+        assert_eq!(load_context_file_from_dir(d).unwrap().1, "from agents");
+
+        // Removed later, and contents edited in place (no directory change at all).
+        age_dir(d, 3600);
+        assert_eq!(load_context_file_from_dir(d).unwrap().1, "from agents");
+        std::fs::write(d.join("Agents.MD"), "edited").unwrap();
+        age_dir(d, 3600);
+        assert_eq!(load_context_file_from_dir(d).unwrap().1, "edited");
+        std::fs::remove_file(d.join("Agents.MD")).unwrap();
+        assert_eq!(load_context_file_from_dir(d).unwrap().1, "from claude");
     }
 
     #[test]
