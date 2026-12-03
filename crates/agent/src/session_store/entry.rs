@@ -339,6 +339,12 @@ pub(super) enum NodeContent {
 /// One node in the in-memory tree index: an entry's parent link and its content. Spans the *whole*
 /// file (every branch), not just the active path — built once on [`SessionStore::open`]/`create` and
 /// kept in sync by every mutating method, so a branch can be materialized without re-reading the file.
+/// The tree index. Ids are the session's own opaque strings, hashed on every insert, parent hop and
+/// path walk of a load; a fast per-process-seeded hasher beats SipHash several times over for them.
+pub(super) type NodeMap = HashMap<String, Node, foldhash::fast::RandomState>;
+/// The tip in effect when each node was read (see `rechain_orphans`).
+pub(super) type TipMap = HashMap<String, Option<String>, foldhash::fast::RandomState>;
+
 #[derive(Clone)]
 pub(super) struct Node {
     pub(super) parent_id: Option<String>,
@@ -436,7 +442,7 @@ pub(super) fn branch_summary_message(summary: &str) -> Message {
 /// what `serve` sent the model. Only journal entries `journal` accepts count; custom entries are
 /// otherwise invisible here.
 pub(super) fn materialize(
-    nodes: &HashMap<String, Node>,
+    nodes: &NodeMap,
     path: &[String],
     journal: &crate::mcp_resume::JournalAuth,
 ) -> Vec<Message> {
@@ -469,7 +475,7 @@ pub(super) fn materialize(
     messages
 }
 
-pub(super) fn path_from_root(nodes: &HashMap<String, Node>, tip: Option<&str>) -> Vec<String> {
+pub(super) fn path_from_root(nodes: &NodeMap, tip: Option<&str>) -> Vec<String> {
     let mut rev = Vec::new();
     let mut visited = HashSet::new();
     let mut cur = tip.map(str::to_string);
@@ -494,10 +500,7 @@ pub(super) fn path_from_root(nodes: &HashMap<String, Node>, tip: Option<&str>) -
 /// Runs after the whole scan, not per line: a full rewrite writes off-path nodes in no particular
 /// order, so a parent can legitimately come after its child in the file. Only the in-memory index is
 /// re-chained; the file is left as written, and every open derives the same tree from it.
-pub(super) fn rechain_orphans(
-    nodes: &mut HashMap<String, Node>,
-    tip_at_read: &HashMap<String, Option<String>>,
-) {
+pub(super) fn rechain_orphans(nodes: &mut NodeMap, tip_at_read: &TipMap) {
     let orphans: Vec<String> = nodes
         .iter()
         .filter(|(_, node)| {
@@ -569,7 +572,7 @@ pub(super) fn trim_torn_tail(path: &Path) -> std::io::Result<()> {
 /// after a restore — accepted as a documented edge case rather than the fuller (and here unwarranted)
 /// fix of threading these changes through the same per-branch chain messages use.
 pub(super) fn change_at<'a, V>(
-    nodes: &HashMap<String, Node>,
+    nodes: &NodeMap,
     changes: &'a HashMap<Option<String>, V>,
     target_id: &str,
 ) -> Option<&'a V> {

@@ -48,6 +48,10 @@ pub(super) struct SegLog {
     pub(super) superseded: bool,
 }
 
+/// Read buffer for a replay: a whole transcript is read once, front to back, so a buffer that
+/// holds many lines costs far fewer `read` calls than the 8 KiB default.
+const READ_BUF: usize = 64 * 1024;
+
 impl Log {
     /// The path this session is addressed by: the `.jsonl` file, or the session directory.
     pub(super) fn path(&self) -> &Path {
@@ -175,7 +179,10 @@ impl Log {
     /// end, `Ok(Some(oversized))` per line, the bytes in `buf`.
     pub(super) fn lines(&self) -> std::io::Result<LogReader> {
         match self {
-            Log::File { path, .. } => Ok(LogReader::File(BufReader::new(File::open(path)?))),
+            Log::File { path, .. } => Ok(LogReader::File(BufReader::with_capacity(
+                READ_BUF,
+                File::open(path)?,
+            ))),
             Log::Segmented(s) => Ok(LogReader::Seg(s.open_reader()?)),
         }
     }

@@ -127,6 +127,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 # (`grep-regex`), and glob matching (`globset`). `grep` links ripgrep's searcher in-process rather
 # than shelling out to `rg` (what pi does) — so it handles non-UTF-8/binary files correctly and skips
 # the subprocess spawn. `regex` remains for `regex::escape` (literal mode) and `find`'s needs.
+foldhash = "0.2"
 globset = "0.4"
 grep-regex = "0.1"
 grep-searcher = "0.1"

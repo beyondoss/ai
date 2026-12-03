@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -42,7 +41,7 @@ pub(super) const JOURNAL_KEY_LOCK_WAIT: std::time::Duration = std::time::Duratio
 /// pre-suffix name (`legacy_journal_key_path`) is carried over rather than replaced.
 pub(super) fn make_journal_key(
     log: &Log,
-    nodes: &HashMap<String, Node>,
+    nodes: &NodeMap,
 ) -> Option<crate::mcp_resume::JournalAuth> {
     use crate::mcp_resume::JournalAuth;
     use std::io::{Seek, SeekFrom};

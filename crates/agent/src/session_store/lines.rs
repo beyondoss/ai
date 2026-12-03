@@ -23,6 +23,9 @@ use super::*;
 /// genuinely unparseable JSON all fall straight through to the original error — this is a targeted
 /// repair for one known corruption, not a generally permissive parse.
 pub(super) fn parse_entry_lenient(path: &Path, line: &str) -> Result<Entry, serde_json::Error> {
+    if let Some(entry) = parse_message_line(line) {
+        return Ok(entry);
+    }
     let original_err = match serde_json::from_str::<Entry>(line) {
         Ok(entry) => return Ok(entry),
         Err(e) => e,
@@ -54,6 +57,45 @@ pub(super) fn parse_entry_lenient(path: &Path, line: &str) -> Result<Entry, serd
         );
     })
     .ok_or(original_err)
+}
+
+/// The fast path for the line every transcript is made of: a message written by [`write_line_ref`] /
+/// [`EntryRef`], `{"type":"message","id":"..","parent_id":null|"..","timestamp":N,<message fields>}`.
+///
+/// Reading it as an [`Entry`] flattens the message into the tree fields, which makes serde buffer the
+/// whole line into a generic tree and replay it into [`Message`]: every string is parsed, copied into
+/// the tree, then copied again. Here the three small leading fields are read by hand and the line is
+/// deserialized straight into a [`Message`], which skips the keys it does not own — the same value, in
+/// one pass. Anything that is not exactly that shape (a legacy line without an id, escapes in an id,
+/// another key order, a message that needs the lenient repairs below) returns `None` and takes the
+/// general path, so a line that parses at all parses to the same entry either way.
+pub(super) fn parse_message_line(line: &str) -> Option<Entry> {
+    let rest = line.strip_prefix(r#"{"type":"message","id":""#)?;
+    let (id, rest) = rest.split_once('"')?;
+    let rest = rest.strip_prefix(r#","parent_id":"#)?;
+    let (parent_id, rest) = match rest.strip_prefix("null") {
+        Some(rest) => (None, rest),
+        None => {
+            let (parent, rest) = rest.strip_prefix('"')?.split_once('"')?;
+            (Some(parent), rest)
+        }
+    };
+    if id.contains('\\') || parent_id.is_some_and(|p| p.contains('\\')) {
+        return None;
+    }
+    let rest = rest.strip_prefix(r#","timestamp":"#)?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let timestamp = rest.get(..digits)?.parse().ok()?;
+    if !rest[digits..].starts_with(',') {
+        return None;
+    }
+    let message = serde_json::from_str::<Message>(line).ok()?;
+    Some(Entry::Message {
+        id: Some(id.to_string()),
+        parent_id: parent_id.map(str::to_string),
+        timestamp,
+        message,
+    })
 }
 
 /// A message (or message edit) written by a newer build, holding a content block or stop reason this
@@ -174,7 +216,7 @@ pub(super) fn read_capped_line_limited(
             None => available,
         };
         saw_any_byte = true;
-        let (chunk, hit_newline) = match available.iter().position(|&b| b == b'\n') {
+        let (chunk, hit_newline) = match memchr::memchr(b'\n', available) {
             Some(pos) => (&available[..pos], true),
             None => (available, false),
         };
