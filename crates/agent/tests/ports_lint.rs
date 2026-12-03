@@ -74,6 +74,7 @@ const ALLOWED: &[(&str, usize)] = &[
     ("agent/tests/common/mod.rs", 1),
     ("agent/tests/serve_service_mode.rs", 2),
     ("agent/tests/serve_service_tls.rs", 1),
+    ("agent/benches/serve_latency.rs", 1),
     ("agent/benches/serve_runtime.rs", 1),
     ("fleet-sim/src/replica.rs", 2),
     // The execd benchmark starts each server on port 0 and reads the port from its sockets.

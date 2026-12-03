@@ -128,6 +128,7 @@ impl Spawn<'_> {
         let mut cmd = Command::new(&self.bin.path);
         cmd.arg("serve");
         if self.listen {
+            // port-0: the child binds it, keeps it, and announces the port it got.
             cmd.args(["--listen", "127.0.0.1:0"]);
         }
         cmd.args([
@@ -709,7 +710,7 @@ async fn open_new(ctx: &Ctx) {
     let mut rec: Option<PerfRec> = None;
     for round in 0..ctx.iters + 3 {
         if round == 3 {
-            rec = PerfRec::start(procs[0].1.pid, &"open_new".to_string());
+            rec = PerfRec::start(procs[0].1.pid, "open_new");
         }
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let before = cpu_ticks(p.pid);
@@ -766,7 +767,7 @@ async fn ttft(ctx: &Ctx, listen: bool) {
     let mut rec: Option<PerfRec> = None;
     for round in 0..ctx.iters + 5 {
         if round == 5 {
-            rec = PerfRec::start(procs[0].1.pid, &tag.to_string());
+            rec = PerfRec::start(procs[0].1.pid, tag);
         }
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let link = &mut links[i];
@@ -839,7 +840,7 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
     let mut rec: Option<PerfRec> = None;
     for round in 0..ctx.iters + 2 {
         if round == 2 {
-            rec = PerfRec::start(procs[0].1.pid, &tag.to_string());
+            rec = PerfRec::start(procs[0].1.pid, tag);
         }
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let link = &mut links[i];
