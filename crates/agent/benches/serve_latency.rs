@@ -18,7 +18,10 @@
 //! iteration) so drift on a shared host lands on both. With neither set, the bench runs the binary
 //! cargo built for it. `serve_latency_ratio.py <bench stdout>` turns an A/B run into B/A ratios per
 //! metric; run it on an A=B run (the same binary twice) to read the noise floor before judging a
-//! change. Timings are only trustworthy on a quiet dedicated box (see `perf-results/baseline.md`).
+//! change. In `stream`, the headline columns are client-side from the prompt send (first delta,
+//! last delta). `per-delta` is mock write -> client read: it starts at the mock's first write, so
+//! any deliberate hold before the model's first event (the prompt-checkpoint gate) is inside it and
+//! it is not a user-facing latency; read it as in-flight queueing only. Timings are only trustworthy on a quiet dedicated box (see `perf-results/baseline.md`).
 //!
 //! Scenarios: `open_new`, `ttft`, `stream`, `stream_stdio`, `resume_cold`, `resume_warm`,
 //! `turn_at_n`. Knobs (all optional): `SERVE_LATENCY_ITERS` (30), `SERVE_LATENCY_SCENARIOS`
@@ -834,6 +837,9 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
         links.push(link);
     }
     let mut lat: Vec<Series> = procs.iter().map(|_| Series::default()).collect();
+    // Client-side, from the prompt send: the user-visible numbers (a turn per sample).
+    let mut e2e_last: Vec<Series> = procs.iter().map(|_| Series::default()).collect();
+    let mut e2e_first: Vec<Series> = procs.iter().map(|_| Series::default()).collect();
     let mut rate: Vec<Vec<f64>> = procs.iter().map(|_| Vec::new()).collect();
     let mut drain: Vec<Vec<f64>> = procs.iter().map(|_| Vec::new()).collect();
     let msg = format!("go BENCH_STREAM={deltas} end");
@@ -845,6 +851,7 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let link = &mut links[i];
             let before = cpu_ticks(p.pid);
+            let sent_at = Instant::now();
             link.send(prompt_cmd(round as u64, &msg)).await;
             let (mut n, mut t_first, mut t_last) = (0u64, None, Instant::now());
             let mut per = Vec::with_capacity(deltas as usize);
@@ -870,6 +877,10 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
                     .max(1e-6);
                 rate[i].push(n as f64 / span);
                 drain[i].push(ms(done.duration_since(t_last)));
+                e2e_first[i]
+                    .ms
+                    .push(ms(t_first.unwrap().duration_since(sent_at)));
+                e2e_last[i].ms.push(ms(t_last.duration_since(sent_at)));
                 lat[i].ms.extend(per);
                 lat[i].cpu_ticks += after - before;
                 lat[i].ops += n;
@@ -880,9 +891,9 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
     drop(rec);
     header(
         &format!(
-            "stream ({t}): {deltas} deltas/turn as fast as the mock writes; per-delta = mock write -> client read"
+            "stream ({t}): {deltas} deltas/turn as fast as the mock writes; p50/p95/p99 = prompt sent -> last delta at the client (what the user waits for)"
         ),
-        "deltas/s p50 | agent cpu us/delta | turn-end after last delta p50 ms",
+        "prompt->first delta p50 ms | per-delta p50 ms | per-delta p95 ms | deltas/s p50 | agent cpu us/delta | turn-end after last delta p50 ms",
     );
     for (i, (bin, ..)) in procs.iter().enumerate() {
         let med = |v: &mut Vec<f64>| {
@@ -891,9 +902,12 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
         };
         row(
             bin.label,
-            &lat[i],
+            &e2e_last[i],
             &format!(
-                "{:.0} | {:.1} | {:.2}",
+                "{:.2} | {:.2} | {:.2} | {:.0} | {:.1} | {:.2}",
+                e2e_first[i].pct(0.5),
+                lat[i].pct(0.5),
+                lat[i].pct(0.95),
                 med(&mut rate[i]),
                 lat[i].cpu_ms_per_op() * 1e3,
                 med(&mut drain[i])
