@@ -16,7 +16,9 @@
 //!
 //! With `SERVE_LATENCY_BIN_A`/`_B` set, the two binaries run **interleaved** (A, B, A, B per
 //! iteration) so drift on a shared host lands on both. With neither set, the bench runs the binary
-//! cargo built for it.
+//! cargo built for it. `serve_latency_ratio.py <bench stdout>` turns an A/B run into B/A ratios per
+//! metric; run it on an A=B run (the same binary twice) to read the noise floor before judging a
+//! change. Timings are only trustworthy on a quiet dedicated box (see `perf-results/baseline.md`).
 //!
 //! Scenarios: `open_new`, `ttft`, `stream`, `stream_stdio`, `resume_cold`, `resume_warm`,
 //! `turn_at_n`. Knobs (all optional): `SERVE_LATENCY_ITERS` (30), `SERVE_LATENCY_SCENARIOS`
@@ -126,6 +128,7 @@ impl Spawn<'_> {
         let mut cmd = Command::new(&self.bin.path);
         cmd.arg("serve");
         if self.listen {
+            // port-0: the child binds it, keeps it, and announces the port it got.
             cmd.args(["--listen", "127.0.0.1:0"]);
         }
         cmd.args([
@@ -707,7 +710,7 @@ async fn open_new(ctx: &Ctx) {
     let mut rec: Option<PerfRec> = None;
     for round in 0..ctx.iters + 3 {
         if round == 3 {
-            rec = PerfRec::start(procs[0].1.pid, &"open_new".to_string());
+            rec = PerfRec::start(procs[0].1.pid, "open_new");
         }
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let before = cpu_ticks(p.pid);
@@ -764,7 +767,7 @@ async fn ttft(ctx: &Ctx, listen: bool) {
     let mut rec: Option<PerfRec> = None;
     for round in 0..ctx.iters + 5 {
         if round == 5 {
-            rec = PerfRec::start(procs[0].1.pid, &tag.to_string());
+            rec = PerfRec::start(procs[0].1.pid, tag);
         }
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let link = &mut links[i];
@@ -837,7 +840,7 @@ async fn stream(ctx: &Ctx, listen: bool, deltas: u64) {
     let mut rec: Option<PerfRec> = None;
     for round in 0..ctx.iters + 2 {
         if round == 2 {
-            rec = PerfRec::start(procs[0].1.pid, &tag.to_string());
+            rec = PerfRec::start(procs[0].1.pid, tag);
         }
         for (i, (_, p, _, _)) in procs.iter().enumerate() {
             let link = &mut links[i];
