@@ -82,7 +82,10 @@ fn a_reopened_session_is_the_session_that_was_written() {
     // Usage restored from the file, not re-estimated: the newest message carrying one.
     let (_, again) = repo.open_id(&store.meta().id.clone()).unwrap();
     assert_eq!(again.last_input_tokens, session.last_input_tokens);
-    assert_eq!(again.last_usage_message_count, session.last_usage_message_count);
+    assert_eq!(
+        again.last_usage_message_count,
+        session.last_usage_message_count
+    );
 }
 
 #[test]

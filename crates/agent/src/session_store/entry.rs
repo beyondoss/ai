@@ -500,10 +500,7 @@ pub(super) fn path_from_root(nodes: &NodeMap, tip: Option<&str>) -> Vec<String> 
 /// Runs after the whole scan, not per line: a full rewrite writes off-path nodes in no particular
 /// order, so a parent can legitimately come after its child in the file. Only the in-memory index is
 /// re-chained; the file is left as written, and every open derives the same tree from it.
-pub(super) fn rechain_orphans(
-    nodes: &mut NodeMap,
-    tip_at_read: &TipMap,
-) {
+pub(super) fn rechain_orphans(nodes: &mut NodeMap, tip_at_read: &TipMap) {
     let orphans: Vec<String> = nodes
         .iter()
         .filter(|(_, node)| {
