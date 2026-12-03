@@ -155,11 +155,14 @@ impl agent_core::CheckpointHook for ChannelCheckpoint {
     }
 }
 
+/// A checkpoint write (and its ack) the session loop polls as a `select!` arm instead of awaiting inline.
+pub(super) type InflightCheckpoint =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (Persistence, std::io::Result<()>)> + Send>>;
+
 /// Perform a checkpoint write, then — only then — acknowledge it with the write's result. The one
 /// place that ordering lives (both checkpoint arms go through it), so the agent can never be told a
-/// checkpoint is durable before the write finished. In the session loop as it stands the order is
-/// also forced by the loop itself — the run is not polled while an arm awaits its write — but that
-/// is an accident of structure a future change could undo; this is the contract.
+/// checkpoint is durable before the write finished. The session loop polls this future beside `run` (it no longer pauses `run`), so the order is this
+/// function's contract alone.
 pub(super) async fn write_then_ack<T>(
     write: impl std::future::Future<Output = (T, std::io::Result<()>)>,
     ack: tokio::sync::oneshot::Sender<Result<(), String>>,
