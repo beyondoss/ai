@@ -135,3 +135,5 @@ mut_tail_lane_no_permit = [] # a lane is taken with no disk-writer permit held (
 mut_tail_lane_never = [] # a job with a reader never takes a lane (TR2, the liveness partner of TR1)
 mut_tail_lane_keeps_detached = [] # a lane keeps its permit after the last reader left (TR3)
 mut_tail_lane_drops_attached = [] # a lane is released while a reader is attached (TR3)
+mut_retire_counts_before_close = [] # a retire reads the requests in flight and shuts intake only at its answer, so a request admitted between is not counted (RT1)
+mut_commit_ignores_token = [] # a commit is granted whatever the gate holds, a reopened or expired token included (RT3)

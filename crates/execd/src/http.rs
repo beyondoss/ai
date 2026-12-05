@@ -31,6 +31,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Ctx, Route, RouteBody};
+use execd_jobs::retire::Admit;
 
 /// A response body: one buffer, or a stream of frames fed through a bounded channel.
 pub(crate) enum Body {
@@ -404,9 +405,9 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             if let Some(hook) = ctx.opts.route_hook.as_ref().filter(|_| !is_health(&req)) {
                 if !authorized(&ctx, req.headers()) {
                     crate::log_info!("request kind=auth status=401");
-                    let guard = InFlight::enter(&tracked, &ctx);
+                    let guard = InFlight::enter(&tracked, &ctx).ok();
                     let resp = error_response(401, "unauthorized");
-                    return Ok::<_, Infallible>(resp.map(|b| Tracked::own(b, Some(guard))));
+                    return Ok::<_, Infallible>(resp.map(|b| Tracked::own(b, guard)));
                 }
                 match hook(req) {
                     Route::Claimed(answer) => {
@@ -419,20 +420,11 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             // The health paths are not work: they neither count nor keep a connection awake.
             let guard = if is_health(&req) {
                 None
-            } else if let Some(max) = ctx.opts.max_in_flight {
-                let Some(guard) = InFlight::enter_within(&tracked, &ctx, max) else {
-                    crate::log_warn!("request kind=overload status=503 limit={max}");
-                    let mut resp = error_response(
-                        503,
-                        &format!("too many requests in flight (limit {max}); retry shortly"),
-                    );
-                    resp.headers_mut()
-                        .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
-                    return Ok(resp.map(|b| Tracked::own(b, None)));
-                };
-                Some(guard)
             } else {
-                Some(InFlight::enter(&tracked, &ctx))
+                match InFlight::enter(&tracked, &ctx) {
+                    Ok(guard) => Some(guard),
+                    Err(refused) => return Ok(refused.map(|b| Tracked::own(b, None))),
+                }
             };
             let resp = route(ctx, req, checked).await;
             // The guard rides the body: a stream is in flight until its last frame is written.
@@ -521,23 +513,34 @@ impl ConnActivity {
 struct InFlight(Arc<ConnActivity>, Arc<Ctx>);
 
 impl InFlight {
-    /// [`Self::enter`] unless `max` requests are in flight already ([`crate::admit`]).
-    fn enter_within(a: &Arc<ConnActivity>, ctx: &Arc<Ctx>, max: usize) -> Option<Self> {
-        if !ctx.in_flight.enter_within(max) {
-            return None;
+    /// Counted on the connection (for its idle timeout) and on the server ([`crate::Handle::activity`]),
+    /// by the one guard, so the two cannot disagree. Refused, holding nothing, when the server is
+    /// retiring (`503`, RT1: [`crate::admit`]) or [`crate::Options::max_in_flight`] are in already.
+    fn enter(a: &Arc<ConnActivity>, ctx: &Arc<Ctx>) -> Result<Self, Resp> {
+        match ctx.in_flight.enter(ctx.now_ms(), ctx.opts.max_in_flight) {
+            Admit::In => {}
+            Admit::Retiring => {
+                crate::log_warn!("request kind=retiring status=503");
+                let mut resp = error_response(503, "the server is retiring");
+                resp.headers_mut()
+                    .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Admit::Full => {
+                let max = ctx.opts.max_in_flight.unwrap_or(0);
+                crate::log_warn!("request kind=overload status=503 limit={max}");
+                let mut resp = error_response(
+                    503,
+                    &format!("too many requests in flight (limit {max}); retry shortly"),
+                );
+                resp.headers_mut()
+                    .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+                return Err(resp);
+            }
         }
         a.in_flight.fetch_add(1, Ordering::AcqRel);
         ctx.activity_changed();
-        Some(Self(a.clone(), ctx.clone()))
-    }
-
-    /// Counted on the connection (for its idle timeout) and on the server ([`crate::Handle::activity`]),
-    /// by the one guard, so the two cannot disagree.
-    fn enter(a: &Arc<ConnActivity>, ctx: &Arc<Ctx>) -> Self {
-        a.in_flight.fetch_add(1, Ordering::AcqRel);
-        ctx.in_flight.enter();
-        ctx.activity_changed();
-        Self(a.clone(), ctx.clone())
+        Ok(Self(a.clone(), ctx.clone()))
     }
 }
 

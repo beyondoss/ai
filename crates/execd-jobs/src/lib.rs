@@ -55,6 +55,7 @@ use vstd::prelude::*;
 
 pub mod fence;
 pub mod keeper;
+pub mod retire;
 pub mod tail;
 
 verus! {

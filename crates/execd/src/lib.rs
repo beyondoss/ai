@@ -152,6 +152,9 @@ pub type Authorizer = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
 /// Answers a `job` op this server does not implement: `Some((status, body))`, or `None` for the
 /// usual 400. See [`Options::job_op_hook`].
+/// [`Options::foreign_work`].
+pub type ForeignWork = Arc<dyn Fn() -> Result<usize, String> + Send + Sync>;
+
 pub type JobOpHook = Arc<dyn Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync>;
 
 /// The request a [`RouteHook`] is shown: method, path, headers and a body that has not been read.
@@ -294,6 +297,10 @@ pub struct Options {
     /// only for an unknown op, after authentication and request parsing, never for one execd handles.
     /// It is synchronous and runs on the server's own thread, so it must be quick and must not block.
     pub job_op_hook: Option<JobOpHook>,
+    /// The embedder's own count of live work execd's table does not hold (a process that outlived a
+    /// hard kill of the server), read by `retire` after intake is shut: `Err` answers `500` and
+    /// reopens. `None` counts none.
+    pub foreign_work: Option<ForeignWork>,
     /// The binary a terminal's keeper is started from: execd's own, run in keeper mode. Default
     /// `/proc/self/exe`; a host that embeds execd in a process that does not call [`helper_main`]
     /// first (a test binary) names the `execd` binary here.
@@ -349,6 +356,7 @@ impl Options {
             observer: None,
             idle_timeout: None,
             job_op_hook: None,
+            foreign_work: None,
             helper_exe: None,
             terminals_max: None,
             max_in_flight: None,
@@ -378,6 +386,7 @@ impl std::fmt::Debug for Options {
             .field("observer", &self.observer.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .field("job_op_hook", &self.job_op_hook.is_some())
+            .field("foreign_work", &self.foreign_work.is_some())
             .field("route_hook", &self.route_hook.is_some())
             .finish()
     }
@@ -510,6 +519,11 @@ impl Ctx {
         } else {
             crate::ring::Layout::PerChunk
         }
+    }
+
+    /// The server's clock in ms (from [`Self::epoch`]), for the retirement lease.
+    pub fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub fn activity_changed(&self) {
@@ -700,7 +714,12 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         client: tokio::sync::OnceCell::new(),
         epoch: Instant::now(),
         next_seq: AtomicU64::new(0),
-        in_flight: admit::InFlightCount::new(),
+        // A fresh first token per start: a token from before a restart never names a gate after it.
+        in_flight: admit::InFlightCount::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64),
+        ),
         disk_slots,
         hot_lanes: AtomicUsize::new(0),
         activity,
