@@ -943,6 +943,10 @@ pub(crate) fn fuzz_job(job: &Value) -> bool {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct JobReq {
+    /// `commit`, `reopen`: the token a `retire` answered.
+    token: Option<u64>,
+    /// `retire`: how long an idle answer holds intake shut with nobody committing or reopening.
+    lease_ms: Option<u64>,
     op: String,
     scope: String,
     id: String,
@@ -1590,6 +1594,28 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 Err(_) => answer::failed(),
             }
         }
+        "retire" => retire(ctx, job.lease_ms),
+        "commit" => {
+            let Some(token) = job.token else {
+                return http::error_response(400, "commit needs a token");
+            };
+            if ctx.in_flight.commit(token, ctx.now_ms()) {
+                http::json_response(200, &json!({ "committed": true }))
+            } else {
+                http::json_response(
+                    409,
+                    &json!({ "committed": false, "error": "the token no longer holds intake" }),
+                )
+            }
+        }
+        "reopen" => {
+            let Some(token) = job.token else {
+                return http::error_response(400, "reopen needs a token");
+            };
+            let opened = ctx.in_flight.reopen(token);
+            ctx.activity_changed();
+            http::json_response(200, &json!({ "reopened": opened }))
+        }
         other => {
             // An op this server does not implement: the embedder's, if it has a hook.
             let hooked = ctx
@@ -1602,6 +1628,53 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 Some((status, body)) => http::json_response(status, &body),
                 None => http::error_response(400, &format!("unknown job op {other:?}")),
             }
+        }
+    }
+}
+
+/// The default and the ceiling of a `retire`'s lease: an idle answer nobody commits or reopens
+/// reopens on its own after this.
+const RETIRE_LEASE_MS: u64 = 10 * 60 * 1000;
+const RETIRE_LEASE_MAX_MS: u64 = 60 * 60 * 1000;
+
+/// `retire` (RT1, RT2, RT4; the decisions are `execd_jobs::retire`'s): shut intake and count the other
+/// requests in one step, then, with intake shut, the jobs that have not ended and the embedder's
+/// foreign work. `{"idle": true, "token": T}` keeps intake shut under `T` for the lease;
+/// `{"idle": false, "work": N}` has reopened it. A foreign count that fails reopens and answers `500`.
+fn retire(ctx: &Arc<Ctx>, lease_ms: Option<u64>) -> Resp {
+    let lease = lease_ms
+        .unwrap_or(RETIRE_LEASE_MS)
+        .clamp(1, RETIRE_LEASE_MAX_MS);
+    let (token, others) = ctx.in_flight.close();
+    let (jobs, _, _) = ctx.jobs.alive();
+    let foreign = match ctx.opts.foreign_work.as_ref().map(|f| f()) {
+        None => 0,
+        Some(Ok(n)) => n,
+        Some(Err(e)) => {
+            ctx.in_flight.reopen(token);
+            ctx.activity_changed();
+            return http::error_response(500, &format!("cannot count foreign work: {e}"));
+        }
+    };
+    let verdict = ctx.in_flight.settle(
+        token,
+        ctx.now_ms(),
+        lease,
+        others,
+        jobs as u64,
+        foreign as u64,
+    );
+    ctx.activity_changed();
+    match verdict {
+        execd_jobs::retire::Verdict::Idle { token } => {
+            crate::log_info!("retire idle token={token} lease_ms={lease}");
+            http::json_response(
+                200,
+                &json!({ "idle": true, "token": token, "lease_ms": lease }),
+            )
+        }
+        execd_jobs::retire::Verdict::Busy { work } => {
+            http::json_response(200, &json!({ "idle": false, "work": work }))
         }
     }
 }
