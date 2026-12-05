@@ -154,11 +154,16 @@ impl Intake {
 
     /// RT1: shut intake under a fresh token and read, in the same step, the requests in flight. The
     /// caller is itself one of them (the retire request), so `others` does not count it. Any token the
-    /// gate held is dropped: a second retire supersedes the first.
+    /// gate held is dropped: a second retire supersedes the first, except a committed one, which only
+    /// its own `reopen` opens (its settle answers busy and leaves it).
     pub fn close(&mut self) -> (r: (u64, u64))
         ensures
             r.0 == old(self).next,
-            final(self).gate == (Gate::Closing { token: r.0 }),
+            // A committed gate stays committed (the delete is on its way); any other is shut under the new token.
+            final(self).gate == match old(self).gate {
+                Gate::Committed { token } => Gate::Committed { token },
+                _ => Gate::Closing { token: r.0 },
+            },
             r.1 == if old(self).in_flight > 0 { (old(self).in_flight - 1) as u64 } else { 0 },
             final(self).in_flight == old(self).in_flight,
             final(self).next == if old(self).next < u64::MAX { (old(self).next + 1) as u64 } else { 0 },
@@ -170,7 +175,12 @@ impl Intake {
             // The count is read and intake left open: what is admitted before the settle is not counted.
             return (token, others);
         }
-        self.gate = Gate::Closing { token };
+        match self.gate {
+            Gate::Committed { .. } => {},
+            _ => {
+                self.gate = Gate::Closing { token };
+            },
+        }
         (token, others)
     }
 
