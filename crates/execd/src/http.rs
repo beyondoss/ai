@@ -423,10 +423,16 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             } else {
                 match InFlight::enter(&tracked, &ctx) {
                     Ok(guard) => Some(guard),
-                    Err(refused) => return Ok(refused.map(|b| Tracked::own(b, None))),
+                    Err(Admit::Retiring) => {
+                        // Intake is shut: only the host's `commit` and `reopen` are served, uncounted (they are
+                        // not work, and the gate is what they act on); everything else is `503`.
+                        let resp = route(ctx, req, checked, true).await;
+                        return Ok(resp.map(|b| Tracked::own(b, None)));
+                    }
+                    Err(_) => return Ok(overloaded(&ctx).map(|b| Tracked::own(b, None))),
                 }
             };
-            let resp = route(ctx, req, checked).await;
+            let resp = route(ctx, req, checked, false).await;
             // The guard rides the body: a stream is in flight until its last frame is written.
             Ok(resp.map(|b| Tracked::own(b, guard)))
         }
@@ -515,33 +521,29 @@ struct InFlight(Arc<ConnActivity>, Arc<Ctx>);
 impl InFlight {
     /// Counted on the connection (for its idle timeout) and on the server ([`crate::Handle::activity`]),
     /// by the one guard, so the two cannot disagree. Refused, holding nothing, when the server is
-    /// retiring (`503`, RT1: [`crate::admit`]) or [`crate::Options::max_in_flight`] are in already.
-    fn enter(a: &Arc<ConnActivity>, ctx: &Arc<Ctx>) -> Result<Self, Resp> {
+    /// retiring (RT1: [`crate::admit`]) or [`crate::Options::max_in_flight`] are in already.
+    fn enter(a: &Arc<ConnActivity>, ctx: &Arc<Ctx>) -> Result<Self, Admit> {
         match ctx.in_flight.enter(ctx.now_ms(), ctx.opts.max_in_flight) {
             Admit::In => {}
-            Admit::Retiring => {
-                crate::log_warn!("request kind=retiring status=503");
-                let mut resp = error_response(503, "the server is retiring");
-                resp.headers_mut()
-                    .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
-                return Err(resp);
-            }
-            Admit::Full => {
-                let max = ctx.opts.max_in_flight.unwrap_or(0);
-                crate::log_warn!("request kind=overload status=503 limit={max}");
-                let mut resp = error_response(
-                    503,
-                    &format!("too many requests in flight (limit {max}); retry shortly"),
-                );
-                resp.headers_mut()
-                    .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
-                return Err(resp);
-            }
+            refused => return Err(refused),
         }
         a.in_flight.fetch_add(1, Ordering::AcqRel);
         ctx.activity_changed();
         Ok(Self(a.clone(), ctx.clone()))
     }
+}
+
+/// The answer to a request the cap refused: `503` with `retry-after: 1`.
+fn overloaded(ctx: &Ctx) -> Resp {
+    let max = ctx.opts.max_in_flight.unwrap_or(0);
+    crate::log_warn!("request kind=overload status=503 limit={max}");
+    let mut resp = error_response(
+        503,
+        &format!("too many requests in flight (limit {max}); retry shortly"),
+    );
+    resp.headers_mut()
+        .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+    resp
 }
 
 impl Drop for InFlight {
@@ -615,7 +617,9 @@ impl HttpBody for Tracked {
     }
 }
 
-async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool) -> Resp {
+/// `retiring`: admission refused the request because intake is shut; only a `commit` or `reopen`
+/// job op is served, anything else is `503 the server is retiring`.
+async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool, retiring: bool) -> Resp {
     let (parts, body) = req.into_parts();
     // The one unauthenticated answer, and only to a read: it says the process is up and nothing
     // else. `/healthz` is the same answer under the common name. A POST to either path is an exec request like any other, and is authenticated.
@@ -670,6 +674,20 @@ async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool) -> Resp
             return error_response(400, &format!("bad request: {e}"));
         }
     };
+    if retiring
+        && !req
+            .job
+            .as_ref()
+            .and_then(|j| j.get("op"))
+            .and_then(Value::as_str)
+            .is_some_and(|op| matches!(op, "commit" | "reopen"))
+    {
+        crate::log_warn!("request kind=retiring status=503");
+        let mut resp = error_response(503, "the server is retiring");
+        resp.headers_mut()
+            .insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+        return resp;
+    }
     req.beat = beat_of(&parts.headers, ctx.opts.heartbeat);
     if let Some(env) = req.env.take().filter(|_| req.runs_command()) {
         match parse_env(&env) {

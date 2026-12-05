@@ -19,6 +19,9 @@
 //! | [`Intake::commit`] | only a token whose gate never reopened, inside its lease (RT3) |
 //! | [`Intake::reopen`] | the token's gate opens; any other token is a no-op |
 
+// Verus takes `x = x + 1` with its overflow guard, not `+=`.
+#![allow(clippy::assign_op_pattern)]
+
 use vstd::prelude::*;
 
 verus! {
