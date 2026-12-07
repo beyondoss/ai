@@ -79,7 +79,16 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 # the provider must be installed explicitly rather than inferred. `ring`, matching `crates/gateway`'s
 # own pin, so there is exactly one crypto implementation in the tree instead of `ring` plus the
 # `aws-lc-sys` C blob reqwest's default `rustls` feature would drag in.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+#
+# The `<0.23.48` ceiling is deliberate, and it caps the whole 0.23 line in the lock. 0.23.48
+# deprecates `crypto::ring::default_provider()` — the install in `tls.rs` and in `crates/execd`'s
+# `notify.rs` — and ships no ring replacement for it, so taking it means either a local
+# `#[allow(deprecated)]` (the lint is a build failure under CI's `-D warnings`) or a provider that
+# does post-quantum, i.e. the `aws-lc-sys` C blob this pin exists to keep out. It also reorders
+# ring's key-exchange groups to prefer P-384 over X25519, a handshake cost on every TLS connection
+# here. Both are benchmarked decisions, not side effects of a version bump. 0.23.47 is the release
+# that carries the TLS 1.3 early-data fix (GHSA-2mjx-qc3c-rqvc) this ceiling must not skip.
+rustls = { version = "0.23, <0.23.48", default-features = false, features = ["ring"] }
 
 # Compresses the Codex SSE-fallback request body (`codex_websocket`'s HTTP/SSE path, used when the live
 # WebSocket transport above can't be used for a turn) — matches pi's own `zstdCompressSync` call in

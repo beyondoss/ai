@@ -35,6 +35,10 @@ ignore = [
   "RUSTSEC-2025-0134", # rustls-pemfile (via rustls-native-certs <- pingora-rustls / async-nats)
   "RUSTSEC-2024-0388", # derivative (proc-macro, build time only; via pingora-core 0.9)
   "RUSTSEC-2024-0449", # unsafe-libyaml (via serde_yaml 0.9, used by beyond-agent and pingora-core 0.9)
+  # chrono 0.4 (RUSTSEC-2026-0543, unmaintained since 2026-09-14). Nothing here names chrono: it
+  # arrives through pingora-core 0.9's own use and through `oauth2` behind rmcp's `auth` feature,
+  # so neither can be dropped from the graph without upstream moving off it (jiff/time).
+  "RUSTSEC-2026-0543",
 ]
 
 # Unsound advisories (a safe API that can cause UB) are not vulnerabilities, so `cargo audit` would
