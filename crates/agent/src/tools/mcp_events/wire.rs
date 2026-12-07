@@ -630,6 +630,15 @@ impl Conn {
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(resp);
         }
+        // A challenge naming another scheme cannot be satisfied by a refreshed `Bearer` token.
+        let challenge = resp
+            .headers()
+            .get(http::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if let Some(refusal) = crate::tools::mcp_oauth::refusal_without_bearer(challenge) {
+            return Err(RpcError::local(refusal));
+        }
         let fresh = auth
             .after_rejection(sent.as_deref())
             .await
@@ -1842,9 +1851,9 @@ mod tests {
         assert!(kept.get("$host").is_none());
     }
 
-    /// A loopback server answering 401 to any request without `Bearer fresh`, 200 otherwise;
-    /// records each request's `Authorization`.
-    async fn bearer_server() -> (String, Arc<Mutex<Vec<String>>>) {
+    /// A loopback server answering 401 (its `WWW-Authenticate` line is `challenge`) to any request
+    /// without `Bearer fresh`, 200 otherwise; records each request's `Authorization`.
+    async fn challenge_server(challenge: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = beyond_test_support::ports::tokio_listener().await;
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1863,16 +1872,22 @@ mod tests {
                         .unwrap_or_default()
                         .to_owned();
                     record.lock().unwrap().push(auth.clone());
-                    let reply: &[u8] = if auth == "bearer fresh" {
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    let reply = if auth == "bearer fresh" {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
                     } else {
-                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\n{challenge}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
                     };
-                    let _ = stream.write_all(reply).await;
+                    let _ = stream.write_all(reply.as_bytes()).await;
                 });
             }
         });
         (url, seen)
+    }
+
+    async fn bearer_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        challenge_server("WWW-Authenticate: Bearer\r\n").await
     }
 
     fn bearer(token: &str) -> Vec<(http::HeaderName, http::HeaderValue)> {
@@ -1926,6 +1941,42 @@ mod tests {
             e.message
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_direct_events_request_whose_401_requires_dpop_is_refused_without_a_token_request() {
+        // The same rule as the transport path: a challenge naming no `Bearer` cannot be met by a
+        // refreshed Bearer token, so the authorization server is not asked.
+        agent_core::ensure_provider();
+        let (url, seen) = challenge_server("WWW-Authenticate: DPoP realm=\"mcp\"\r\n").await;
+        let refreshes = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = refreshes.clone();
+        let auth = crate::tools::mcp_oauth::ServerAuth::fake("stale", move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("fresh".into())
+        });
+        let e = Conn::send(
+            &reqwest::Client::new(),
+            &url,
+            &bearer("stale"),
+            Some(&auth),
+            "2026-07-28",
+            "events/list",
+            &json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.message.contains("requires `DPoP` authentication"),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            refreshes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no authorization-server call"
+        );
+        assert_eq!(*seen.lock().unwrap(), ["bearer stale"], "no retry");
     }
 
     #[tokio::test]

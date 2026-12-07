@@ -176,6 +176,9 @@ pub struct OAuthFixture {
     pub challenge_with_json_body: Arc<AtomicBool>,
     /// Appended to every `WWW-Authenticate` challenge (a hostile server's extra parameters).
     pub challenge_extra: Arc<Mutex<Option<String>>>,
+    /// The scheme every `WWW-Authenticate` challenge names (default `Bearer`): a server that
+    /// requires another one — `DPoP`, whose RFC 9449 profile the DPoP extension defines — sends it.
+    pub challenge_scheme: Arc<Mutex<Option<String>>>,
     /// With `reject_with_json_body`: this `error.message` instead of the default.
     pub reject_message: Arc<Mutex<Option<String>>>,
     /// Answer every `tools/call` 401, whatever token it carries — a login the server keeps
@@ -248,6 +251,7 @@ impl OAuthFixture {
             reject_with_json_body: Arc::default(),
             challenge_with_json_body: Arc::default(),
             challenge_extra: Arc::default(),
+            challenge_scheme: Arc::default(),
             reject_message: Arc::default(),
             reject_calls: Arc::default(),
             sessions: Arc::default(),
@@ -436,6 +440,16 @@ impl Shared {
             .is_some_and(|token| self.fixture.issued.lock().unwrap().contains(token))
     }
 
+    /// The scheme this fixture's 401 challenges name: `challenge_scheme`, else `Bearer`.
+    fn scheme(&self) -> String {
+        self.fixture
+            .challenge_scheme
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "Bearer".to_owned())
+    }
+
     /// 401 for a request whose token is not valid: with a `WWW-Authenticate` challenge, or (when
     /// `reject_with_json_body`) an `application/json` JSON-RPC error answering `id` and no challenge.
     fn unauthorized(&self, stream: &mut TcpStream, id: &Value) {
@@ -452,7 +466,8 @@ impl Shared {
             .unwrap();
             let challenge = if self.fixture.challenge_with_json_body.load(Ordering::SeqCst) {
                 format!(
-                    "WWW-Authenticate: Bearer resource=\"{}/mcp\"{}\r\n",
+                    "WWW-Authenticate: {} resource=\"{}/mcp\"{}\r\n",
+                    self.scheme(),
                     self.base,
                     self.fixture
                         .challenge_extra
@@ -475,7 +490,8 @@ impl Shared {
             stream,
             "401 Unauthorized",
             &format!(
-                "WWW-Authenticate: Bearer resource=\"{}/mcp\"{}\r\n",
+                "WWW-Authenticate: {} resource=\"{}/mcp\"{}\r\n",
+                self.scheme(),
                 self.base,
                 self.fixture
                     .challenge_extra

@@ -16,7 +16,11 @@
 //!   fail).
 //! - **One rule for what triggers it:** any 401 from a server with a login — with or without a
 //!   `WWW-Authenticate` challenge, whatever its body — on rmcp's path ([`OAuthHttp`]) and on the
-//!   direct `events/*` path alike. For a server with a login every POST is answered by
+//!   direct `events/*` path alike. The exception is a challenge that names schemes and no `Bearer`
+//!   (`WWW-Authenticate: DPoP realm="mcp"`, what a server requiring DPoP-bound tokens sends,
+//!   RFC 9449 §7.1): no refreshed Bearer token can satisfy it, so it is refused at once —
+//!   [`refusal_without_bearer`] — naming the scheme, with no authorization-server call and no
+//!   retry. For a server with a login every POST is answered by
 //!   `mcp_wire::HttpClient::post_bounded`, which decides from the status (rmcp's own client would
 //!   read a 401 carrying a JSON-RPC error body as an ordinary error response). A 403
 //!   (`InsufficientScope`) never refreshes: a refresh does not widen scopes.
@@ -671,6 +675,61 @@ impl rmcp::transport::auth::OAuthHttpClient for RecordingOAuthHttp {
     }
 }
 
+/// The authentication schemes a `WWW-Authenticate` header names, in order (RFC 7235: a
+/// comma-separated challenge list, each opening with its scheme and continuing with parameters).
+/// A scheme is the token that opens the header or follows a comma **outside a quoted string** and
+/// is not a parameter itself (`name=value`). Empty for a bare 401, or a header naming none.
+fn challenge_schemes(header: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    for (i, c) in header.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(&header[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&header[start..]);
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, part)| {
+            let part = part.trim_start();
+            let scheme: String = part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(*c))
+                .collect();
+            // `name=value` after a comma carries on the challenge before it; a scheme never has
+            // one.
+            let parameter = i > 0 && part[scheme.len()..].trim_start().starts_with('=');
+            (!scheme.is_empty() && !parameter).then_some(scheme)
+        })
+        .collect()
+}
+
+/// The server's 401 when **no** refresh can help: its challenge names schemes (`DPoP`, `Basic`) and
+/// not `Bearer`, so a `Bearer` token — fresh or held — is what it refuses. `None` for a bare 401, a
+/// challenge listing `Bearer` among its schemes (a refresh may still work), or one that names no
+/// scheme. The error text is the whole message, the challenge fenced as server text.
+pub(crate) fn refusal_without_bearer(challenge: &str) -> Option<String> {
+    let schemes = challenge_schemes(challenge);
+    if schemes.is_empty() || schemes.iter().any(|s| s.eq_ignore_ascii_case("bearer")) {
+        return None;
+    }
+    let schemes = schemes.join("`, `");
+    Some(format!(
+        "HTTP 401 Unauthorized (WWW-Authenticate: {}): the server requires `{schemes}` \
+         authentication, and {} sends `Bearer` access tokens only — a token refresh cannot change \
+         the scheme it asks for",
+        crate::tools::mcp_wire::fenced_server_message(challenge),
+        crate::PROGRAM,
+    ))
+}
+
 /// Whether an error from the streamable-HTTP client is the server's 401 — with or without a
 /// `WWW-Authenticate` challenge (only one carrying it becomes rmcp's `AuthRequired`; a bare one is
 /// rmcp's `"HTTP 401 …"` response error, or a status error on the standalone stream).
@@ -744,7 +803,16 @@ impl<C: StreamableHttpClient<Error = reqwest::Error>> OAuthHttp<C> {
         };
         let sent = auth.token().await;
         match call(sent.clone()).await {
+            // A challenge naming no `Bearer` is the server requiring another scheme: a refresh
+            // would spend an authorization-server call to send a token it has already refused.
             Err(e) if is_unauthorized(&e) => {
+                if let StreamableHttpError::AuthRequired(a) = &e
+                    && let Some(refusal) = refusal_without_bearer(&a.www_authenticate_header)
+                {
+                    return Err(StreamableHttpError::UnexpectedServerResponse(
+                        refusal.into(),
+                    ));
+                }
                 match auth.after_rejection(sent.as_deref()).await {
                     // Once: a second 401 is the server's answer — with what fixes it, since a
                     // refreshed token was refused too and only a new login can help.
@@ -1380,6 +1448,96 @@ mod tests {
 
     const CHALLENGE: &str =
         "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"admin\"\r\n";
+
+    #[test]
+    fn challenge_schemes_reads_each_challenge_and_no_parameter_as_one() {
+        assert_eq!(challenge_schemes(""), Vec::<String>::new());
+        assert_eq!(challenge_schemes("Bearer"), ["Bearer"]);
+        assert_eq!(
+            challenge_schemes("Bearer error=\"invalid_token\", error_description=\"a, b\""),
+            ["Bearer"],
+            "a comma inside a quoted string does not start a challenge"
+        );
+        assert_eq!(challenge_schemes("DPoP realm=\"mcp\""), ["DPoP"]);
+        assert_eq!(
+            challenge_schemes("Bearer realm=\"a\", DPoP realm=\"b\""),
+            ["Bearer", "DPoP"],
+            "and a second challenge's scheme is read, not its parameters"
+        );
+        assert_eq!(
+            challenge_schemes("DPoP algs=\"ES256,PS256\", error=\"x\""),
+            ["DPoP"]
+        );
+    }
+
+    #[test]
+    fn only_a_challenge_without_bearer_is_refused() {
+        assert!(refusal_without_bearer("").is_none(), "a bare 401 refreshes");
+        assert!(refusal_without_bearer("Bearer realm=\"mcp\"").is_none());
+        assert!(
+            refusal_without_bearer("Bearer realm=\"mcp\", DPoP realm=\"mcp\"").is_none(),
+            "a Bearer challenge alongside DPoP keeps the refresh"
+        );
+        let refusal = refusal_without_bearer("DPoP realm=\"mcp\", error=\"invalid_token\"")
+            .expect("DPoP alone is refused");
+        assert!(refusal.contains("`DPoP`"), "{refusal}");
+        assert!(refusal.contains("`Bearer` access tokens only"), "{refusal}");
+        assert!(
+            refusal.contains("<mcp_server_message untrusted>") && refusal.contains("realm='mcp'"),
+            "the challenge is kept, fenced as server text: {refusal}"
+        );
+        assert!(refusal.contains("token refresh cannot change"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_401_requiring_dpop_is_refused_at_once_without_a_token_request_or_a_retry() {
+        // A server that sets `dpop_bound_access_tokens_required` answers a Bearer-only client with
+        // `WWW-Authenticate: DPoP`; no refresh can produce the proof it asks for.
+        let (url, seen) = endpoint(
+            "401 Unauthorized",
+            "WWW-Authenticate: DPoP realm=\"mcp\", error=\"invalid_token\"\r\n\
+             Content-Type: application/json\r\n\r\n\
+             {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"DPoP required\"}}",
+        )
+        .await;
+        let refreshes = Arc::new(AtomicU32::new(0));
+        let counter = refreshes.clone();
+        let auth = ServerAuth::fake("stale", move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok("fresh".into())
+        });
+        let e = client(auth)
+            .post_message(url.into(), tools_list(), None, None, HashMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("requires `DPoP` authentication"), "{e}");
+        assert!(
+            !e.contains("mcp-login"),
+            "a new login cannot change the scheme: {e}"
+        );
+        assert_eq!(
+            refreshes.load(Ordering::SeqCst),
+            0,
+            "no authorization-server call"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "no retry");
+    }
+
+    #[tokio::test]
+    async fn a_401_offering_bearer_beside_dpop_still_refreshes_and_retries() {
+        let (url, seen) = endpoint(
+            "401 Unauthorized",
+            "WWW-Authenticate: DPoP realm=\"mcp\", Bearer realm=\"mcp\"\r\n",
+        )
+        .await;
+        let auth = ServerAuth::fake("stale", || Ok("fresh".into()));
+        client(auth)
+            .post_message(url.into(), tools_list(), None, None, HashMap::new())
+            .await
+            .expect("the retried Bearer token is accepted");
+        assert_eq!(*seen.lock().unwrap(), ["bearer stale", "bearer fresh"]);
+    }
 
     #[tokio::test]
     async fn a_403_never_refreshes_and_an_mcp_login_server_is_told_the_scope_and_the_command() {

@@ -98,6 +98,36 @@ fn a_login_refused_with_a_bare_challenge_names_mcp_login_on_the_tool_error() {
     );
 }
 
+#[test]
+fn a_server_that_requires_dpop_is_told_apart_from_a_login_it_refused() {
+    // A server whose protected-resource metadata sets `dpop_bound_access_tokens_required` answers a
+    // Bearer-only client `WWW-Authenticate: DPoP` (RFC 9449 §7.1; the ext-auth DPoP extension). No
+    // rendered or refreshed Bearer token satisfies it, so the call fails at once naming the scheme —
+    // not with the token request and the `mcp-login` advice a refused login gets.
+    let (home, fixture) = logged_in();
+    *fixture.challenge_scheme.lock().unwrap() = Some("DPoP".to_owned());
+    fixture.reject_calls.store(true, Ordering::SeqCst);
+    let rejected_before = fixture.rejected_calls.load(Ordering::SeqCst);
+    let bodies = run(home.path(), vec![echo("toolu_1", "one"), turn_text("done")]);
+    let (text, is_error) = result_of(&bodies, 1, "toolu_1");
+    assert!(is_error, "{text}");
+    assert!(text.contains("requires `DPoP` authentication"), "{text}");
+    assert!(
+        !text.contains("mcp-login"),
+        "a new login cannot change the scheme: {text}"
+    );
+    assert_eq!(
+        fixture.refresh_grants.load(Ordering::SeqCst),
+        0,
+        "no token request"
+    );
+    assert_eq!(
+        fixture.rejected_calls.load(Ordering::SeqCst) - rejected_before,
+        1,
+        "one request, no retry"
+    );
+}
+
 /// A static-key server's 401, with `reject_with_json_body` set and these extra controls applied
 /// before the second call: the second call's tool error.
 fn static_key_rejection(configure: impl FnOnce(&OAuthFixture)) -> String {
