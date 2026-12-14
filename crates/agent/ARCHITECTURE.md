@@ -5942,6 +5942,10 @@ the task, not the connection or the process, as the unit of work.
   took its tasks with it: the respawned process answers `-32602`, which ends the call.
 - **Waiting.** A single wait between polls is the server's `pollIntervalMs`, capped by the remainder
   of the task's latest `ttlMs` and by 60 s.
+- **A task already over at creation.** A `CreateTaskResult`'s seed status may be any valid one,
+  `completed` and `failed` included. The seed is a `Task`, not a `DetailedTask`, so the `result` or
+  `error` still only exists on `tasks/get`: the client asks, but at once — the first wait is zero,
+  not the suggested `pollIntervalMs` — and every later wait honours the interval as usual.
 - **Cancel on abort.** Dropping an in-flight call cancels its task through the connection's _current_
   client, redialing for it if there is none. An abort during a redial still reaches a server that
   keeps tasks across its own restart.

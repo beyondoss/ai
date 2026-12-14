@@ -321,6 +321,83 @@ fn serve_completed_task_with_is_error_is_a_tool_error_not_a_failure() {
     );
 }
 
+/// The seed status the spec allows in a `CreateTaskResult` need not be `working`: a server may hand
+/// back a task that is already `completed`. Its `result` still only exists on `tasks/get` (the seed
+/// is a `Task`, not a `DetailedTask`), so the client must ask — but at once, not after the 10 s
+/// `pollIntervalMs` this fixture suggests for work in progress. One poll, and its result is in hand.
+#[test]
+fn serve_a_task_completed_at_creation_is_retrieved_at_once() {
+    let env = Env::new(json!({}));
+    let frames = env.serve_prompt(vec![
+        turn_tool_use("toolu_i", "mcp__t__instant_done_task", "{}"),
+        turn_text("done"),
+    ]);
+    let end = only_tool_end(&frames);
+    assert_eq!(end["is_error"], false, "{end}");
+    assert!(
+        end["result"].as_str().unwrap().contains("instant-done"),
+        "the completed seed's result reaches the model: {end}"
+    );
+    let gets = env.methods("tasks/get");
+    assert_eq!(
+        gets.len(),
+        1,
+        "one poll, and it carries the result: {gets:?}"
+    );
+    let call = env
+        .methods("tools/call")
+        .into_iter()
+        .find(|m| m["params"]["name"] == "instant_done_task")
+        .expect("tools/call instant_done_task");
+    let t = |m: &Value| m["t_ms"].as_u64().unwrap();
+    assert!(
+        t(&gets[0]) < t(&call) + 2_000,
+        "a seed already `completed` is asked for at once, not after its 10 s pollIntervalMs: \
+         call {} get {}",
+        t(&call),
+        t(&gets[0])
+    );
+    assert!(
+        env.methods("tasks/cancel").is_empty(),
+        "a completed task is not cancelled: {:?}",
+        env.wire()
+    );
+}
+
+/// The same for `failed`: the JSON-RPC error is only on `tasks/get`, so the one poll is made — at
+/// once — and its error is what the model is told.
+#[test]
+fn serve_a_task_failed_at_creation_surfaces_its_error_from_the_first_poll() {
+    let env = Env::new(json!({}));
+    let frames = env.serve_prompt(vec![
+        turn_tool_use("toolu_f", "mcp__t__instant_fail_task", "{}"),
+        turn_text("done"),
+    ]);
+    let end = only_tool_end(&frames);
+    assert_eq!(end["is_error"], true, "{end}");
+    assert!(
+        end["result"]
+            .as_str()
+            .unwrap()
+            .contains("instant-failed-on-purpose"),
+        "{end}"
+    );
+    let gets = env.methods("tasks/get");
+    assert_eq!(gets.len(), 1, "{gets:?}");
+    let call = env
+        .methods("tools/call")
+        .into_iter()
+        .find(|m| m["params"]["name"] == "instant_fail_task")
+        .expect("tools/call instant_fail_task");
+    let t = |m: &Value| m["t_ms"].as_u64().unwrap();
+    assert!(
+        t(&gets[0]) < t(&call) + 2_000,
+        "a seed already `failed` is asked for at once: call {} get {}",
+        t(&call),
+        t(&gets[0])
+    );
+}
+
 /// A `-32602` from `tasks/get` (task expired / purged) ends the call with an error naming the cause.
 #[test]
 fn serve_task_not_found_mid_poll_ends_the_call_with_an_error() {

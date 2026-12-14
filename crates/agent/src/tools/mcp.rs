@@ -64,7 +64,8 @@
 //! `resultType: "task"`, we poll `tasks/get` (honoring the latest `pollIntervalMs`, bounded only by
 //! the task's `ttlMs`), fulfill in-task `inputRequests` via `tasks/update` (each key once), surface
 //! `statusMessage` as [`ToolProgress`], and best-effort `tasks/cancel` if the tool future is dropped
-//! mid-poll or the TTL elapses.
+//! mid-poll or the TTL elapses. A seed the server already reports terminal is asked for at once: its
+//! `result` or `error` only exists on `tasks/get`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -2196,6 +2197,7 @@ async fn drive_tool_call(
                     status_message: task.status_message.clone(),
                     cancel_on_drop: true,
                     fresh: true,
+                    terminal_at_creation: task.status.is_terminal(),
                 };
                 return await_task(conn, client, host, record, seed, progress)
                     .await
@@ -2532,6 +2534,11 @@ struct TaskSeed {
     /// A task just created (journal its record) rather than one resumed from the journal, whose
     /// record is already there: a restart must not append another per pending task.
     fresh: bool,
+    /// The creating result already reported a terminal status (`completed`, `failed`,
+    /// `cancelled` — the spec lets the seed carry any valid one), so the work is done and its
+    /// result or error is all that is missing: the first `tasks/get` goes out at once instead of
+    /// after a `pollIntervalMs` suggested for work still in progress.
+    terminal_at_creation: bool,
 }
 
 /// Consecutive connection losses one task survives; the next one fails the call.
@@ -2601,7 +2608,8 @@ fn journal(progress: Option<&ToolProgress>, record: &McpTaskRecord, snapshot: &s
 /// `pollIntervalMs`. The only backstop is the task's own `ttlMs` (latest value, counted from
 /// creation), which the spec lets a client treat as the point the task is no longer usable; a
 /// `null` TTL polls until the turn is aborted. A single wait is capped by the TTL's remainder and
-/// [`MAX_POLL_SLEEP`].
+/// [`MAX_POLL_SLEEP`]. A seed that already arrived terminal is not waited for at all — the first
+/// poll's wait is zero — because only `tasks/get` carries the seed's `result` or `error`.
 ///
 /// An `inputRequests` key is answered once. `tasks/update` is acknowledged eventually-consistently,
 /// so the next poll can still list a key we already answered; re-asking would show the user the
@@ -2641,6 +2649,9 @@ async fn await_task(
     let mut answered: HashSet<String> = record.answered.iter().cloned().collect();
     let mut pending_update: Option<(Vec<String>, InputResponses)> = None;
     let mut losses: u32 = 0;
+    // A seed the server already called terminal has nothing left to wait for: the first poll's
+    // wait is zero, and every later one honours the interval as usual.
+    let mut due = seed.terminal_at_creation.then_some(Duration::ZERO);
     let lost = |losses: u32, e: &ServiceError| {
         TaskFailure::ConnectionLost(format!(
             "mcp task `{task_id}` on `{server_name}`/`{remote_name}`: connection lost {losses} times in a row, giving up: {e}"
@@ -2685,7 +2696,9 @@ async fn await_task(
             }
         }
 
-        let mut wait = Duration::from_millis(poll_ms).min(MAX_POLL_SLEEP);
+        let mut wait = due
+            .take()
+            .unwrap_or_else(|| Duration::from_millis(poll_ms).min(MAX_POLL_SLEEP));
         if let Some(ttl) = record.ttl_ms {
             let ttl = Duration::from_millis(ttl);
             let elapsed = created.elapsed();
@@ -2846,6 +2859,7 @@ impl McpCatalog {
             status_message: None,
             cancel_on_drop: false,
             fresh: false,
+            terminal_at_creation: false,
         };
         let client = dial_with_backoff(&conn).await.map_err(|e| {
             ResumeError::Unreachable(format!("mcp server `{server}` is not reachable: {e}"))
