@@ -24,6 +24,11 @@
 //!   `inputRequests` for three more polls after its `tasks/update` — the eventually-consistent ack the
 //!   spec allows — so a client that does not deduplicate keys asks the user twice.
 //! - `iserror_task`: `completed` with an `isError: true` tool result (not `failed`).
+//! - `instant_done_task` / `instant_fail_task`: the `CreateTaskResult` itself already says
+//!   `completed` / `failed` — the spec allows any valid status there — with a 10 s `pollIntervalMs`,
+//!   so a client that waits an interval before its first poll is visible in the log. The status, its
+//!   `result` / `error` payload are only ever returned by `tasks/get`, exactly as the spec splits
+//!   `Task` from `DetailedTask`.
 //! - `vanish_task`: the first poll answers `-32602` (task expired).
 //! - `crash_task`: the server process exits on the first poll.
 //! - `ttl_task`: `ttlMs: 400`, never leaves `working`.
@@ -78,6 +83,8 @@ enum Kind {
     Poll,
     LazyAsk,
     IsError,
+    InstantDone,
+    InstantFail,
     Vanish,
     Crash,
     Ttl,
@@ -174,6 +181,7 @@ impl Server {
             }
             "tools/list" => Ok(json!({ "tools": [
                 tool("plain"), tool("poll_task"), tool("lazy_ask_task"), tool("iserror_task"),
+                tool("instant_done_task"), tool("instant_fail_task"),
                 tool("vanish_task"), tool("crash_task"), tool("ttl_task"), tool("blip_task"),
                 tool("gated_task"), tool("sample_task"), tool("ttl_shift_task"),
                 tool("gated_ttl_task"), tool("drop_update_task"), tool("durable_ask_task"),
@@ -225,6 +233,8 @@ impl Server {
             "poll_task" => Kind::Poll,
             "lazy_ask_task" => Kind::LazyAsk,
             "iserror_task" => Kind::IsError,
+            "instant_done_task" => Kind::InstantDone,
+            "instant_fail_task" => Kind::InstantFail,
             "vanish_task" => Kind::Vanish,
             "crash_task" => Kind::Crash,
             "ttl_task" => Kind::Ttl,
@@ -269,9 +279,19 @@ impl Server {
             keep_gated(&self.tasks);
         }
         // A long interval for `ttl_task`, so only a client that caps its wait by the TTL notices
-        // the TTL on time.
-        let interval = if kind == Kind::Ttl { 10_000 } else { 60 };
-        let mut created = task_json(&task_id, "working", ttl_for(kind), interval);
+        // the TTL on time, and for the instant tasks, whose seed status alone says the work is
+        // over: a client that still sleeps the interval before asking is visible in the log.
+        let seed_status = match kind {
+            Kind::InstantDone => "completed",
+            Kind::InstantFail => "failed",
+            _ => "working",
+        };
+        let interval = if matches!(kind, Kind::Ttl | Kind::InstantDone | Kind::InstantFail) {
+            10_000
+        } else {
+            60
+        };
+        let mut created = task_json(&task_id, seed_status, ttl_for(kind), interval);
         created["resultType"] = json!("task");
         created["statusMessage"] = json!("created");
         created
@@ -357,6 +377,19 @@ impl Server {
                     "content": [{ "type": "text", "text": "tool-level-error" }],
                     "isError": true,
                 });
+                v
+            }
+            Kind::InstantDone => {
+                let mut v = task_json(task_id, "completed", ttl, 10_000);
+                v["result"] = json!({
+                    "content": [{ "type": "text", "text": "instant-done" }],
+                    "isError": false,
+                });
+                v
+            }
+            Kind::InstantFail => {
+                let mut v = task_json(task_id, "failed", ttl, 10_000);
+                v["error"] = json!({ "code": -32000, "message": "instant-failed-on-purpose" });
                 v
             }
             Kind::Poll if polls < 4 => {
