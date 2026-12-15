@@ -61,7 +61,7 @@ Optional tool arguments are omit-or-value in the schema (no JSON `null`). Tools 
 ## Configuration
 
 Run `sandbox-mcp --catalog` to print the version 1 JSON catalog offline. Its
-`tools` match the guest tools served over MCP without a local root.
+`tools` match the guest tools served over MCP without a local root. When given an absolute `SANDBOX_LOCAL_ROOT` the catalog also includes `upload` and `download`.
 `private_traffic` indicates support for a separate ingress credential.
 
 Launch without arguments to serve. Set `SANDBOX_TRAFFIC_TOKEN` for a private

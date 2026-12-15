@@ -482,9 +482,9 @@ fn job_id(s: &str) -> Result<JobId, ToolError> {
 // ---- the server -----------------------------------------------------------------------------
 
 impl SandboxMcp {
-    /// Guest-only tool schemas for clients that bind a target after discovery.
-    pub fn guest_tools() -> Vec<rmcp::model::Tool> {
-        Self::router(false).list_all()
+    /// The tools advertised for a connection with the given transfer policy.
+    pub fn catalog(local_root: bool) -> Vec<rmcp::model::Tool> {
+        Self::router(local_root).list_all()
     }
 
     fn router(local: bool) -> ToolRouter<Self> {

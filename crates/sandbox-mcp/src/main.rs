@@ -6,8 +6,10 @@ use tokio_util::sync::CancellationToken;
 
 fn main() {
     if std::env::args().skip(1).eq(["--catalog"]) {
+        let local = std::env::var_os("SANDBOX_LOCAL_ROOT")
+            .is_some_and(|v| std::path::Path::new(&v).is_absolute());
         let catalog = serde_json::json!({
-            "version": 1, "private_traffic": true, "tools": SandboxMcp::guest_tools(),
+            "version": 1, "private_traffic": true, "tools": SandboxMcp::catalog(local),
         });
         if serde_json::to_writer(std::io::stdout().lock(), &catalog).is_err() {
             std::process::exit(1);

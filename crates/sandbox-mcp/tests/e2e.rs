@@ -990,22 +990,28 @@ async fn upload_and_download_copy_trees_below_the_local_root_only() {
 
 #[tokio::test]
 async fn offline_catalog_matches_the_guest_session() {
-    let output = tokio::process::Command::new(BIN)
-        .env_clear()
-        .arg("--catalog")
-        .output()
-        .await
-        .unwrap();
-    assert!(output.status.success());
-    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(catalog["version"], 1);
-    assert_eq!(catalog["private_traffic"], true);
-    let client = connect("http://127.0.0.1:1").await;
-    let mut tools = client.peer().list_all_tools().await.unwrap();
-    tools.sort_by_key(|t| t.name.clone());
-    let mut offline = catalog["tools"].as_array().unwrap().clone();
-    offline.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
-    assert_eq!(json!(offline), json!(tools));
+    for transfer in [false, true] {
+        let mut catalog_cmd = tokio::process::Command::new(BIN);
+        catalog_cmd.env_clear();
+        let mut live = server_command("http://127.0.0.1:1");
+        if transfer {
+            for cmd in [&mut catalog_cmd, &mut live] {
+                cmd.env("SANDBOX_LOCAL_ROOT", std::env::temp_dir());
+            }
+        }
+        let output = catalog_cmd.arg("--catalog").output().await.unwrap();
+        assert!(output.status.success());
+        let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(catalog["version"], 1);
+        assert_eq!(catalog["private_traffic"], true);
+        let client = ().serve(TokioChildProcess::new(live).unwrap()).await.unwrap();
+        let mut tools = client.peer().list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), if transfer { 18 } else { 16 });
+        tools.sort_by_key(|t| t.name.clone());
+        let mut offline = catalog["tools"].as_array().unwrap().clone();
+        offline.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
+        assert_eq!(json!(offline), json!(tools));
+    }
 }
 
 #[tokio::test]
