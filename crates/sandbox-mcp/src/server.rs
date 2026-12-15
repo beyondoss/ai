@@ -937,7 +937,14 @@ impl SandboxMcp {
                 Ok(false) => {
                     return Err(ToolError::new(
                         "conflict",
-                        format!("{} changed since it was read; nothing was written", a.path),
+                        if create_only {
+                            format!(
+                                "{} already exists. create_only prevented replacement. Read the file before editing.",
+                                a.path
+                            )
+                        } else {
+                            format!("{} changed since it was read; nothing was written", a.path)
+                        },
                     ));
                 }
                 Err(FsError::Backend(m))

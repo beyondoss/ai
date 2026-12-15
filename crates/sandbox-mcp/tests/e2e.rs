@@ -247,6 +247,12 @@ async fn write_file_guarded_by_the_mtime_from_stat_refuses_a_lost_update() {
         .await;
         assert_eq!(error_kind(&r), "conflict");
 
+        let detail = r.structured_content.as_ref().unwrap()["error"]["detail"]
+            .as_str()
+            .unwrap();
+        assert!(detail.contains("already exists") && detail.contains("create_only"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
+
         // The mtime stat returns is fractional, and writing against it works.
         let st = call(peer, "stat", json!({"path": f})).await;
         let m = ok(&st)["mtime"].as_f64().unwrap();
