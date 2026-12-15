@@ -60,7 +60,13 @@ Optional tool arguments are omit-or-value in the schema (no JSON `null`). Tools 
 
 ## Configuration
 
-Environment variables only, as `execd` does; there are no flags.
+Run `sandbox-mcp --catalog` to print the version 1 JSON catalog offline. Its
+`tools` match the guest tools served over MCP without a local root.
+`private_traffic` indicates support for a separate ingress credential.
+
+Launch without arguments to serve. Set `SANDBOX_TRAFFIC_TOKEN` for a private
+Beyond endpoint. This sends `Beyond-Traffic-Access-Token` alongside the
+execution bearer. Use a trusted HTTPS endpoint. Redirects are refused.
 
 | variable                       | meaning                                                                                               |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------- |

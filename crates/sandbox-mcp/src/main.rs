@@ -5,6 +5,15 @@ use sandbox_mcp::{Config, SandboxMcp, config, http};
 use tokio_util::sync::CancellationToken;
 
 fn main() {
+    if std::env::args().skip(1).eq(["--catalog"]) {
+        let catalog = serde_json::json!({
+            "version": 1, "private_traffic": true, "tools": SandboxMcp::guest_tools(),
+        });
+        if serde_json::to_writer(std::io::stdout().lock(), &catalog).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().len() > 1 {
         eprint!("{}", config::USAGE);
         std::process::exit(2);

@@ -1,13 +1,11 @@
-//! The configuration: environment variables, read once at startup. There are no flags (execd's
-//! rule): an MCP client launches this server from a config file that already has an `env` block,
-//! and a second place to say the same thing is a second place to get it wrong.
+//! Connection settings come only from environment variables. --catalog runs offline.
 //!
 //! An empty variable is unset. A value that does not parse is an error naming the variable.
 
 use serde_json::Value;
 
 /// Where the bearer token comes from.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub enum Token {
     /// The endpoint takes no bearer.
     None,
@@ -27,10 +25,12 @@ pub struct CapsOverride {
 }
 
 /// What the environment asked for.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct Config {
     pub url: String,
     pub token: Token,
+    /// Optional private Beyond ingress credential. Never a tool argument.
+    pub traffic_token: Option<String>,
     pub jobs_scope: String,
     pub caps: CapsOverride,
     /// `SANDBOX_MCP_LISTEN`: serve streamable HTTP here instead of stdio.
@@ -41,10 +41,23 @@ pub struct Config {
     pub local_root: Option<std::path::PathBuf>,
 }
 
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(redacted)")
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Config(redacted)")
+    }
+}
+
 pub const USAGE: &str = "\
-sandbox-mcp takes no arguments; it is configured by environment variables:
+sandbox-mcp --catalog prints guest tool schemas offline. Start without arguments to serve using:
 
   SANDBOX_URL                  the sandbox's exec endpoint, e.g. http://127.0.0.1:8080 (required)
+  SANDBOX_TRAFFIC_TOKEN        private Beyond traffic credential sent only to the configured endpoint
   SANDBOX_TOKEN                the bearer token the endpoint wants
   SANDBOX_TOKEN_CMD            a shell command whose stdout is a fresh token (run again after a 401);
                                not together with SANDBOX_TOKEN
@@ -117,6 +130,7 @@ impl Config {
         Ok(Self {
             url,
             token,
+            traffic_token: get("SANDBOX_TRAFFIC_TOKEN"),
             jobs_scope,
             caps,
             listen: get("SANDBOX_MCP_LISTEN"),

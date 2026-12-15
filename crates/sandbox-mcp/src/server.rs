@@ -482,6 +482,20 @@ fn job_id(s: &str) -> Result<JobId, ToolError> {
 // ---- the server -----------------------------------------------------------------------------
 
 impl SandboxMcp {
+    /// Guest-only tool schemas for clients that bind a target after discovery.
+    pub fn guest_tools() -> Vec<rmcp::model::Tool> {
+        Self::router(false).list_all()
+    }
+
+    fn router(local: bool) -> ToolRouter<Self> {
+        let mut r = Self::tool_router();
+        if !local {
+            r.remove_route("upload");
+            r.remove_route("download");
+        }
+        r
+    }
+
     pub fn new(config: Config) -> Self {
         let local_root_unset = config.local_root.is_none();
         Self {
@@ -489,14 +503,7 @@ impl SandboxMcp {
                 config,
                 target: Mutex::new(None),
             }),
-            tool_router: {
-                let mut r = Self::tool_router();
-                if local_root_unset {
-                    r.remove_route("upload");
-                    r.remove_route("download");
-                }
-                r
-            },
+            tool_router: Self::router(!local_root_unset),
         }
     }
 
@@ -509,6 +516,9 @@ impl SandboxMcp {
         }
         let c = &self.inner.config;
         let mut http = HttpExec::new(&c.url).map_err(ToolError::invalid)?;
+        if let Some(token) = &c.traffic_token {
+            http = http.with_header("Beyond-Traffic-Access-Token", token.as_str());
+        }
         match &c.token {
             Token::None => {}
             Token::Fixed(t) => http = http.bearer(TokenSource::fixed(t.clone())),

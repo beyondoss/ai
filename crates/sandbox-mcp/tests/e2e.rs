@@ -22,6 +22,7 @@ fn server_command(url: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(BIN);
     for k in [
         "SANDBOX_TOKEN",
+        "SANDBOX_TRAFFIC_TOKEN",
         "SANDBOX_TOKEN_CMD",
         "SANDBOX_CAPS",
         "SANDBOX_MCP_LISTEN",
@@ -985,4 +986,53 @@ async fn upload_and_download_copy_trees_below_the_local_root_only() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn offline_catalog_matches_the_guest_session() {
+    let output = tokio::process::Command::new(BIN)
+        .env_clear()
+        .arg("--catalog")
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(catalog["version"], 1);
+    assert_eq!(catalog["private_traffic"], true);
+    let client = connect("http://127.0.0.1:1").await;
+    let mut tools = client.peer().list_all_tools().await.unwrap();
+    tools.sort_by_key(|t| t.name.clone());
+    let mut offline = catalog["tools"].as_array().unwrap().clone();
+    offline.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
+    assert_eq!(json!(offline), json!(tools));
+}
+
+#[tokio::test]
+async fn private_exec_sends_both_credentials_and_refuses_redirects() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::timeout,
+    };
+    timeout(DEADLINE,async {
+        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        let mut cmd=server_command(&url);
+        cmd.env("SANDBOX_TOKEN","test-exec").env("SANDBOX_TRAFFIC_TOKEN","test-ingress");
+        let client=().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+        let request=async {
+            let (stream,_)=listener.accept().await.unwrap();
+            let mut reader=BufReader::new(stream);
+            let mut headers=String::new();
+            while !headers.ends_with("\r\n\r\n"){assert!(reader.read_line(&mut headers).await.unwrap()>0);}
+            let headers=headers.to_ascii_lowercase();
+            assert!(headers.contains("\r\nauthorization: bearer test-exec\r\n"));
+            assert!(headers.contains("\r\nbeyond-traffic-access-token: test-ingress\r\n"));
+            reader.get_mut().write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert!(timeout(Duration::from_millis(500),listener.accept()).await.is_err());
+        };
+        let (result,())=tokio::join!(call(client.peer(),"exec",json!({"command":"true"})),request);
+        assert_eq!(result.is_error,Some(true));
+    }).await.unwrap();
 }
