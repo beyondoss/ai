@@ -353,8 +353,8 @@ pub struct JobAttachArgs {
     /// false: only wait for the job's end and report how it ended; no output is carried and
     /// `from` is where the output ends now. Default true.
     output: Opt<bool>,
-    /// The longest to wait for the job to end, in milliseconds. Default 30000. At that point the
-    /// call returns what it has with `state` running: call again from `next_offset`.
+    /// Milliseconds to wait for completion after attachment (default 30000). The initial
+    /// acknowledgment has a separate 10 second deadline. If still running, resume from `next_offset`.
     timeout_ms: Opt<u64>,
     /// The most output bytes to return. Default 131072.
     max: Opt<u64>,
@@ -1316,11 +1316,13 @@ impl SandboxMcp {
         let heard = std::sync::Mutex::new(Heard::default());
         // Enough output is a reason to answer: the caller attaches again from `next_offset`.
         let full = tokio::sync::Notify::new();
+        let acknowledged = tokio::sync::Notify::new();
         let sink = |ev: JobEvent<'_>| {
             let mut h = heard.lock().unwrap_or_else(|e| e.into_inner());
             match ev {
                 JobEvent::Attached { mark, from } => {
                     h.attached = Some((mark.to_string(), from));
+                    acknowledged.notify_one();
                     h.at = from;
                 }
                 JobEvent::Output(b, st) => {
@@ -1365,7 +1367,19 @@ impl SandboxMcp {
                 _ => ToolError::from(e),
             })?),
             () = full.notified() => None,
-            () = tokio::time::sleep(wait) => None,
+            // Short polls must allow the marked job to be identified first.
+            // A missed acknowledgment tells us nothing about the job state.
+            result = async {
+                tokio::time::timeout(Duration::from_secs(10), acknowledged.notified()).await?;
+                tokio::time::sleep(wait).await;
+                Ok::<(), tokio::time::error::Elapsed>(())
+            } => {
+                result.map_err(|_| ToolError::new(
+                    "timeout",
+                    "No job acknowledgment within 10 seconds. Retry job_attach with the same id, mark and offset.",
+                ))?;
+                None
+            },
         };
         let h = heard.into_inner().unwrap_or_else(|e| e.into_inner());
         let Some((mark, started)) = h.attached else {

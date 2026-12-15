@@ -1048,3 +1048,57 @@ async fn private_exec_sends_both_credentials_and_refuses_redirects() {
         assert_eq!(result.is_error,Some(true));
     }).await.unwrap();
 }
+
+/// The job wait starts only once the remote endpoint acknowledges the mark.
+/// A cold connection can easily take longer than a short status poll.
+#[tokio::test]
+async fn slow_handshake_does_not_consume_job_wait() {
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let server = execd::serve(
+            beyond_test_support::ports::tokio_listener().await,
+            execd::Options::new(root.path()),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let first = connect(&format!("http://{addr}/exec")).await;
+        let started = call(
+            first.peer(),
+            "job_start",
+            json!({"command":"echo ready; sleep 15"}),
+        )
+        .await;
+        let id = ok(&started)["id"].clone();
+        let mark = ok(&started)["mark"].clone();
+        first.cancel().await.unwrap();
+
+        let listener = beyond_test_support::ports::tokio_listener().await;
+        let url = format!("http://{}/exec", listener.local_addr().unwrap());
+        let slow = tokio::spawn(async move {
+            loop {
+                let (mut downstream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let mut upstream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                });
+            }
+        });
+        let client = connect(&url).await;
+        let answer = call(
+            client.peer(),
+            "job_attach",
+            json!({"id":id,"mark":mark,"timeout_ms":200}),
+        )
+        .await;
+        let cleanup = call(client.peer(), "job_kill", json!({"ids":[id],"remove":true})).await;
+        slow.abort();
+        assert_eq!(ok(&cleanup)["survivors"], json!([]));
+        assert_eq!(ok(&answer)["mark"], mark);
+        assert_eq!(ok(&answer)["state"], "running");
+        assert_eq!(ok(&answer)["content"], "ready\n");
+        client.cancel().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
