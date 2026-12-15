@@ -148,6 +148,19 @@ impl Capabilities {
             }
             Err(e) => return Err(e),
         };
+        // The script ends in true even when optional programs are missing.
+        // A killed or timed-out shell gave us only a prefix. Do not cache it.
+        if r.timed_out {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "file capability probe timed out",
+            ));
+        }
+        if r.code != Some(0) {
+            return Err(std::io::Error::other(
+                "file capability probe did not finish",
+            ));
+        }
         let out = r.stdout_text();
         let has = |name: &str| out.lines().any(|l| l.trim() == name);
         Ok(Self {
@@ -2613,6 +2626,22 @@ mod tests {
     async fn a_probe_that_ran_but_answered_too_much_reads_as_absent() {
         let fs = ShellFs::connect(Arc::new(TooBig)).await.unwrap();
         assert!(!fs.capabilities().await.unwrap().rg);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_probe_never_caches_partial_output() {
+        for timed_out in [true, false] {
+            let fs = ShellFs::connect(Arc::new(Canned(ExecResult {
+                timed_out,
+                stdout: b"rg\n".to_vec(),
+                ..ExecResult::default()
+            })))
+            .await
+            .unwrap();
+            let err = fs.capabilities().await.unwrap_err();
+            assert_eq!(err.kind() == std::io::ErrorKind::TimedOut, timed_out);
+            assert!(fs.caps.get().is_none());
+        }
     }
 
     #[tokio::test]
