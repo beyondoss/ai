@@ -1099,10 +1099,13 @@ impl HttpExecRunner {
                 // An idle connection to the endpoint is closed after 30 s and never probed with TCP
                 // keepalives: once a job is unheld (exec notify), nothing may keep the sandbox awake.
                 reqwest::Client::builder()
+                    // The execution origin is fixed. Redirects can replay a command
+                    // and forward private traffic headers to another origin.
+                    .redirect(reqwest::redirect::Policy::none())
                     .pool_idle_timeout(Duration::from_secs(30))
                     .tcp_keepalive(None)
                     .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
+                    .map_err(|_| "could not construct execution client".to_string())?
             },
             headers: Vec::new(),
             auth: None,

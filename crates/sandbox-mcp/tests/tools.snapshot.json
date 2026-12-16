@@ -129,7 +129,7 @@
           "type": "string"
         },
         "timeout_ms": {
-          "description": "The longest to wait for the job to end, in milliseconds. Default 30000. At that point the\ncall returns what it has with `state` running: call again from `next_offset`.",
+          "description": "Milliseconds to wait for completion after attachment (default 30000). The initial\nacknowledgment has a separate 10 second deadline. If still running, resume from `next_offset`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

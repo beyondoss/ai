@@ -132,10 +132,11 @@ impl<T: JsonSchema> JsonSchema for Opt<T> {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UploadArgs {
-    /// A directory or file of this machine, relative to the server's local root. A directory
-    /// uploads its contents; a file uploads that file.
+    /// Relative path in the authorized local folder. A directory uploads its contents.
+    /// Use `.` only when copying the whole authorized folder.
     local: String,
-    /// The sandbox directory to put it in (absolute; created if missing).
+    /// Absolute destination directory in the sandbox. Use the requested project path,
+    /// never the filesystem root `/`. Missing directories are created.
     remote_dir: String,
     /// When `local` is a directory: upload only these entries of it, each by its own name.
     only: Opt<Vec<String>>,
@@ -353,8 +354,8 @@ pub struct JobAttachArgs {
     /// false: only wait for the job's end and report how it ended; no output is carried and
     /// `from` is where the output ends now. Default true.
     output: Opt<bool>,
-    /// The longest to wait for the job to end, in milliseconds. Default 30000. At that point the
-    /// call returns what it has with `state` running: call again from `next_offset`.
+    /// Milliseconds to wait for completion after attachment (default 30000). The initial
+    /// acknowledgment has a separate 10 second deadline. If still running, resume from `next_offset`.
     timeout_ms: Opt<u64>,
     /// The most output bytes to return. Default 131072.
     max: Opt<u64>,
@@ -482,6 +483,20 @@ fn job_id(s: &str) -> Result<JobId, ToolError> {
 // ---- the server -----------------------------------------------------------------------------
 
 impl SandboxMcp {
+    /// The tools advertised for a connection with the given transfer policy.
+    pub fn catalog(local_root: bool) -> Vec<rmcp::model::Tool> {
+        Self::router(local_root).list_all()
+    }
+
+    fn router(local: bool) -> ToolRouter<Self> {
+        let mut r = Self::tool_router();
+        if !local {
+            r.remove_route("upload");
+            r.remove_route("download");
+        }
+        r
+    }
+
     pub fn new(config: Config) -> Self {
         let local_root_unset = config.local_root.is_none();
         Self {
@@ -489,14 +504,7 @@ impl SandboxMcp {
                 config,
                 target: Mutex::new(None),
             }),
-            tool_router: {
-                let mut r = Self::tool_router();
-                if local_root_unset {
-                    r.remove_route("upload");
-                    r.remove_route("download");
-                }
-                r
-            },
+            tool_router: Self::router(!local_root_unset),
         }
     }
 
@@ -509,6 +517,9 @@ impl SandboxMcp {
         }
         let c = &self.inner.config;
         let mut http = HttpExec::new(&c.url).map_err(ToolError::invalid)?;
+        if let Some(token) = &c.traffic_token {
+            http = http.with_header("Beyond-Traffic-Access-Token", token.as_str());
+        }
         match &c.token {
             Token::None => {}
             Token::Fixed(t) => http = http.bearer(TokenSource::fixed(t.clone())),
@@ -927,7 +938,14 @@ impl SandboxMcp {
                 Ok(false) => {
                     return Err(ToolError::new(
                         "conflict",
-                        format!("{} changed since it was read; nothing was written", a.path),
+                        if create_only {
+                            format!(
+                                "{} already exists. create_only prevented replacement. Read the file before editing.",
+                                a.path
+                            )
+                        } else {
+                            format!("{} changed since it was read; nothing was written", a.path)
+                        },
                     ));
                 }
                 Err(FsError::Backend(m))
@@ -1299,11 +1317,13 @@ impl SandboxMcp {
         let heard = std::sync::Mutex::new(Heard::default());
         // Enough output is a reason to answer: the caller attaches again from `next_offset`.
         let full = tokio::sync::Notify::new();
+        let acknowledged = tokio::sync::Notify::new();
         let sink = |ev: JobEvent<'_>| {
             let mut h = heard.lock().unwrap_or_else(|e| e.into_inner());
             match ev {
                 JobEvent::Attached { mark, from } => {
                     h.attached = Some((mark.to_string(), from));
+                    acknowledged.notify_one();
                     h.at = from;
                 }
                 JobEvent::Output(b, st) => {
@@ -1348,7 +1368,19 @@ impl SandboxMcp {
                 _ => ToolError::from(e),
             })?),
             () = full.notified() => None,
-            () = tokio::time::sleep(wait) => None,
+            // Short polls must allow the marked job to be identified first.
+            // A missed acknowledgment tells us nothing about the job state.
+            result = async {
+                tokio::time::timeout(Duration::from_secs(10), acknowledged.notified()).await?;
+                tokio::time::sleep(wait).await;
+                Ok::<(), tokio::time::error::Elapsed>(())
+            } => {
+                result.map_err(|_| ToolError::new(
+                    "timeout",
+                    "No job acknowledgment within 10 seconds. Retry job_attach with the same id, mark and offset.",
+                ))?;
+                None
+            },
         };
         let h = heard.into_inner().unwrap_or_else(|e| e.into_inner());
         let Some((mark, started)) = h.attached else {

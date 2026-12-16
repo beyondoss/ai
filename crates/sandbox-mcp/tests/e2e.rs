@@ -22,6 +22,7 @@ fn server_command(url: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(BIN);
     for k in [
         "SANDBOX_TOKEN",
+        "SANDBOX_TRAFFIC_TOKEN",
         "SANDBOX_TOKEN_CMD",
         "SANDBOX_CAPS",
         "SANDBOX_MCP_LISTEN",
@@ -245,6 +246,12 @@ async fn write_file_guarded_by_the_mtime_from_stat_refuses_a_lost_update() {
         )
         .await;
         assert_eq!(error_kind(&r), "conflict");
+
+        let detail = r.structured_content.as_ref().unwrap()["error"]["detail"]
+            .as_str()
+            .unwrap();
+        assert!(detail.contains("already exists") && detail.contains("create_only"));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
 
         // The mtime stat returns is fractional, and writing against it works.
         let st = call(peer, "stat", json!({"path": f})).await;
@@ -981,6 +988,114 @@ async fn upload_and_download_copy_trees_below_the_local_root_only() {
             .await;
             assert_eq!(error_kind(&r), "invalid_request", "{bad}");
         }
+        client.cancel().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn offline_catalog_matches_the_guest_session() {
+    for transfer in [false, true] {
+        let mut catalog_cmd = tokio::process::Command::new(BIN);
+        catalog_cmd.env_clear();
+        let mut live = server_command("http://127.0.0.1:1");
+        if transfer {
+            for cmd in [&mut catalog_cmd, &mut live] {
+                cmd.env("SANDBOX_LOCAL_ROOT", std::env::temp_dir());
+            }
+        }
+        let output = catalog_cmd.arg("--catalog").output().await.unwrap();
+        assert!(output.status.success());
+        let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(catalog["version"], 1);
+        assert_eq!(catalog["private_traffic"], true);
+        let client = ().serve(TokioChildProcess::new(live).unwrap()).await.unwrap();
+        let mut tools = client.peer().list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), if transfer { 18 } else { 16 });
+        tools.sort_by_key(|t| t.name.clone());
+        let mut offline = catalog["tools"].as_array().unwrap().clone();
+        offline.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
+        assert_eq!(json!(offline), json!(tools));
+    }
+}
+
+#[tokio::test]
+async fn private_exec_sends_both_credentials_and_refuses_redirects() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        time::timeout,
+    };
+    timeout(DEADLINE,async {
+        let listener = beyond_test_support::ports::tokio_listener().await;
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        let mut cmd=server_command(&url);
+        cmd.env("SANDBOX_TOKEN","test-exec").env("SANDBOX_TRAFFIC_TOKEN","test-ingress");
+        let client=().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+        let request=async {
+            let (stream,_)=listener.accept().await.unwrap();
+            let mut reader=BufReader::new(stream);
+            let mut headers=String::new();
+            while !headers.ends_with("\r\n\r\n"){assert!(reader.read_line(&mut headers).await.unwrap()>0);}
+            let headers=headers.to_ascii_lowercase();
+            assert!(headers.contains("\r\nauthorization: bearer test-exec\r\n"));
+            assert!(headers.contains("\r\nbeyond-traffic-access-token: test-ingress\r\n"));
+            reader.get_mut().write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            assert!(timeout(Duration::from_millis(500),listener.accept()).await.is_err());
+        };
+        let (result,())=tokio::join!(call(client.peer(),"exec",json!({"command":"true"})),request);
+        assert_eq!(result.is_error,Some(true));
+    }).await.unwrap();
+}
+
+/// The job wait starts only once the remote endpoint acknowledges the mark.
+/// A cold connection can easily take longer than a short status poll.
+#[tokio::test]
+async fn slow_handshake_does_not_consume_job_wait() {
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let server = execd::serve(
+            beyond_test_support::ports::tokio_listener().await,
+            execd::Options::new(root.path()),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let first = connect(&format!("http://{addr}/exec")).await;
+        let started = call(
+            first.peer(),
+            "job_start",
+            json!({"command":"echo ready; sleep 15"}),
+        )
+        .await;
+        let id = ok(&started)["id"].clone();
+        let mark = ok(&started)["mark"].clone();
+        first.cancel().await.unwrap();
+
+        let listener = beyond_test_support::ports::tokio_listener().await;
+        let url = format!("http://{}/exec", listener.local_addr().unwrap());
+        let slow = tokio::spawn(async move {
+            loop {
+                let (mut downstream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let mut upstream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                });
+            }
+        });
+        let client = connect(&url).await;
+        let answer = call(
+            client.peer(),
+            "job_attach",
+            json!({"id":id,"mark":mark,"timeout_ms":200}),
+        )
+        .await;
+        let cleanup = call(client.peer(), "job_kill", json!({"ids":[id],"remove":true})).await;
+        slow.abort();
+        assert_eq!(ok(&cleanup)["survivors"], json!([]));
+        assert_eq!(ok(&answer)["mark"], mark);
+        assert_eq!(ok(&answer)["state"], "running");
+        assert_eq!(ok(&answer)["content"], "ready\n");
         client.cancel().await.unwrap();
     })
     .await
