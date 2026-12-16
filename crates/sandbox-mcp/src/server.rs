@@ -132,10 +132,11 @@ impl<T: JsonSchema> JsonSchema for Opt<T> {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UploadArgs {
-    /// A directory or file of this machine, relative to the server's local root. A directory
-    /// uploads its contents; a file uploads that file.
+    /// Relative path in the authorized local folder. A directory uploads its contents.
+    /// Use `.` only when copying the whole authorized folder.
     local: String,
-    /// The sandbox directory to put it in (absolute; created if missing).
+    /// Absolute destination directory in the sandbox. Use the requested project path,
+    /// never the filesystem root `/`. Missing directories are created.
     remote_dir: String,
     /// When `local` is a directory: upload only these entries of it, each by its own name.
     only: Opt<Vec<String>>,

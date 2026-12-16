@@ -41,7 +41,7 @@
       "additionalProperties": false,
       "properties": {
         "local": {
-          "description": "A directory or file of this machine, relative to the server's local root. A directory\nuploads its contents; a file uploads that file.",
+          "description": "Relative path in the authorized local folder. A directory uploads its contents.\nUse `.` only when copying the whole authorized folder.",
           "type": "string"
         },
         "only": {
@@ -52,7 +52,7 @@
           "type": "array"
         },
         "remote_dir": {
-          "description": "The sandbox directory to put it in (absolute; created if missing).",
+          "description": "Absolute destination directory in the sandbox. Use the requested project path,\nnever the filesystem root `/`. Missing directories are created.",
           "type": "string"
         }
       },
