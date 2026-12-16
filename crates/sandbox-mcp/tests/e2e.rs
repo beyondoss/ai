@@ -1024,11 +1024,10 @@ async fn offline_catalog_matches_the_guest_session() {
 async fn private_exec_sends_both_credentials_and_refuses_redirects() {
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
         time::timeout,
     };
     timeout(DEADLINE,async {
-        let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = beyond_test_support::ports::tokio_listener().await;
         let url=format!("http://{}",listener.local_addr().unwrap());
         let mut cmd=server_command(&url);
         cmd.env("SANDBOX_TOKEN","test-exec").env("SANDBOX_TRAFFIC_TOKEN","test-ingress");
