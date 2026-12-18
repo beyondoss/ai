@@ -2,7 +2,8 @@
 //!
 //! [`Rest`](super::rest::Rest) hands every `/v1` answer (and `/openapi.json`, `/livez`, `/healthz`) here:
 //! the operation is found by method and templated path; the status must be documented; every header the
-//! document names for it must be present (an integer where the document says integer); the body's media
+//! document marks `required` must be present, and any documented header that is sent must match (an integer
+//! where the document says integer); the body's media
 //! type must be one the response lists; a JSON body, and each NDJSON frame, must match the response schema;
 //! an error's `code` must be in the response's `x-error-codes`. A call to a path or method the document does
 //! not have (a 404/405 probe) is checked as the generic `Error`. A mismatch panics with the operation, the
@@ -163,8 +164,14 @@ pub fn begin(
         panic!("{label}: status {status} is not documented (documented: {known:?})")
     });
     for (name, spec) in resp["headers"].as_object().into_iter().flatten() {
-        let got = header(headers, name)
-            .unwrap_or_else(|| panic!("{label}: documented header {name} is missing"));
+        // A header the document marks `required` is on every such answer; any other is checked when sent.
+        let Some(got) = header(headers, name) else {
+            assert!(
+                spec["required"] != true,
+                "{label}: required header {name} is missing"
+            );
+            continue;
+        };
         if spec["schema"]["type"] == "integer" {
             assert!(
                 got.parse::<i64>().is_ok(),

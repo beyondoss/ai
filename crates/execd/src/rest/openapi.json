@@ -145,7 +145,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -293,7 +294,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -381,7 +383,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -458,7 +461,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -539,7 +543,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -666,7 +671,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -753,7 +759,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -900,7 +907,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1067,7 +1075,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1089,7 +1098,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1184,11 +1194,12 @@
             },
             "headers": {
               "Retry-After": {
-                "description": "Seconds to wait before retrying (`job_starting`).",
+                "description": "With `job_starting` only (the process is about to exist): seconds to wait before retrying. `job_ended` has none: a retry cannot succeed.",
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": false
               }
             },
             "x-error-codes": [
@@ -1224,7 +1235,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1342,7 +1354,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1392,20 +1405,23 @@
                 "description": "Strong validator; send it as `If-Match`.",
                 "schema": {
                   "type": "string"
-                }
+                },
+                "required": true
               },
               "Accept-Ranges": {
                 "schema": {
                   "type": "string",
                   "example": "bytes"
                 },
-                "description": "Always `bytes`."
+                "description": "Always `bytes`.",
+                "required": true
               },
               "Content-Length": {
                 "schema": {
                   "type": "integer"
                 },
-                "description": "The file's size."
+                "description": "The file's size.",
+                "required": true
               }
             }
           },
@@ -1424,14 +1440,16 @@
                 "description": "Strong validator; send it as `If-Match`.",
                 "schema": {
                   "type": "string"
-                }
+                },
+                "required": true
               },
               "Content-Range": {
                 "schema": {
                   "type": "string",
                   "example": "bytes 0-99/1000"
                 },
-                "description": "The range and the file's size."
+                "description": "The range and the file's size.",
+                "required": true
               }
             }
           },
@@ -1442,7 +1460,8 @@
                 "description": "Strong validator; send it as `If-Match`.",
                 "schema": {
                   "type": "string"
-                }
+                },
+                "required": true
               }
             }
           },
@@ -1528,7 +1547,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1597,7 +1617,8 @@
                 "description": "Strong validator; send it as `If-Match`.",
                 "schema": {
                   "type": "string"
-                }
+                },
+                "required": true
               }
             }
           },
@@ -1615,7 +1636,8 @@
                 "description": "Strong validator; send it as `If-Match`.",
                 "schema": {
                   "type": "string"
-                }
+                },
+                "required": true
               }
             }
           },
@@ -1703,7 +1725,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1819,7 +1842,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -1858,7 +1882,8 @@
                 "description": "Strong validator; send it as `If-Match`.",
                 "schema": {
                   "type": "string"
-                }
+                },
+                "required": true
               }
             }
           },
@@ -1930,7 +1955,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -2066,7 +2092,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -2241,7 +2268,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -2345,7 +2373,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -2479,7 +2508,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             },
             "x-error-codes": [
@@ -2625,7 +2655,8 @@
                 "schema": {
                   "type": "integer",
                   "example": 1
-                }
+                },
+                "required": true
               }
             }
           },
