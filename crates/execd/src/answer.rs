@@ -169,5 +169,5 @@ pub(crate) fn body<T: Serialize>(body: &T, capacity: usize) -> Result<Bytes, Err
 /// raises an error on a `Vec` write only through I/O, which a `Vec` does not do, and every key is a
 /// `&'static str` — but a half-written answer must never be sent as if it were whole.
 pub(crate) fn failed() -> crate::http::Resp {
-    crate::http::error_response(500, "the answer could not be written")
+    crate::refused::Refused::Failed.resp()
 }
