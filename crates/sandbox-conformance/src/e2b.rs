@@ -20,7 +20,7 @@ use tokio::process::Command;
 
 use crate::backends::Started;
 
-const API: &str = "https://api.e2b.dev";
+pub(crate) const API: &str = "https://api.e2b.dev";
 /// The VM's hard lifetime: set at create time, and set again from now at the start of every cell (see
 /// [`Vm::lease`]), so it dies by itself even if nothing kills it, and no cell runs on a VM that expires
 /// before the cell's budget ([`CELL_SECS`]) is up.
@@ -45,7 +45,17 @@ pub fn key() -> Option<String> {
 }
 
 /// `curl` with headers handed over as a config on stdin, so no secret is in a process listing.
-async fn curl(
+pub(crate) async fn curl(
+    headers: &[(&str, &str)],
+    args: &[&str],
+    stdin_body: Option<&std::path::Path>,
+) -> Result<Vec<u8>, String> {
+    curl_for(120, headers, args, stdin_body).await
+}
+
+/// [`curl`] with its own time limit in seconds (an upload of a build layer takes longer than a call).
+pub(crate) async fn curl_for(
+    max_secs: u64,
     headers: &[(&str, &str)],
     args: &[&str],
     stdin_body: Option<&std::path::Path>,
@@ -55,7 +65,7 @@ async fn curl(
         cfg.push_str(&format!("header = \"{k}: {v}\"\n"));
     }
     let mut c = Command::new("curl");
-    c.args(["-sS", "-m", "120", "-K", "-"])
+    c.args(["-sS", "-m", &max_secs.to_string(), "-K", "-"])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -84,8 +94,9 @@ async fn curl(
     Ok(out.stdout)
 }
 
-struct Vm {
-    id: String,
+/// A running E2B VM. Dropping it deletes it, and takes its id off the reaper registry.
+pub struct Vm {
+    pub id: String,
     envd_token: String,
     key: String,
 }
@@ -132,7 +143,7 @@ fn delete(key: &str, id: &str) {
 
 impl Vm {
     /// Set the VM's remaining lifetime to [`LIFETIME_SECS`] from now; the budget the caller then has.
-    async fn lease(&self) -> Result<Duration, String> {
+    pub async fn lease(&self) -> Result<Duration, String> {
         let body = curl(
             &[
                 ("X-API-Key", &self.key),
@@ -161,9 +172,41 @@ impl Vm {
         Ok(Duration::from_secs(CELL_SECS))
     }
 
+    /// Put a local file at `remote` (an absolute path in the VM, as the VM's user) through envd's files endpoint.
+    pub async fn upload(&self, local: &std::path::Path, remote: &str) -> Result<(), String> {
+        curl_for(
+            600,
+            &[("X-Access-Token", &self.envd_token)],
+            &[
+                "-f",
+                "-X",
+                "POST",
+                &format!(
+                    "https://49983-{}.e2b.app/files?path={remote}&username=user",
+                    self.id
+                ),
+                "-F",
+                &format!("file=@{};filename=upload", local.display()),
+            ],
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Run a script in the VM through envd's process API (Connect, server-streaming). Returns
     /// (exit code, stdout, stderr).
     async fn run(&self, script: &str, envs: Value) -> Result<(i64, String, String), String> {
+        self.run_for(120, script, envs).await
+    }
+
+    /// [`Self::run`] with the call's own time limit in seconds.
+    pub async fn run_for(
+        &self,
+        max_secs: u64,
+        script: &str,
+        envs: Value,
+    ) -> Result<(i64, String, String), String> {
         let req = serde_json::to_vec(
             &json!({"process": {"cmd": "/bin/bash", "args": ["-c", script], "envs": envs}}),
         )
@@ -174,7 +217,8 @@ impl Vm {
         let mut f = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
         f.write_all(&framed).map_err(|e| e.to_string())?;
         let url = format!("https://49983-{}.e2b.app/process.Process/Start", self.id);
-        let body = curl(
+        let body = curl_for(
+            max_secs,
             &[
                 ("X-Access-Token", &self.envd_token),
                 ("Content-Type", "application/connect+json"),
@@ -225,31 +269,22 @@ fn parse_frames(mut b: &[u8]) -> Result<(i64, String, String), String> {
     ))
 }
 
-pub async fn start(name: &str) -> Result<Started, String> {
-    let mut started = start_vm(name, false).await?;
-    // A scenario that deletes its sandbox starts one of its own: the shared one is every driver's.
-    started.own = Some(std::sync::Arc::new(|| Box::pin(start_vm("own", true))));
-    Ok(started)
-}
-
-/// One VM running execd. `own`: it belongs to a single scenario, which may delete it (`delete_sandbox`).
-async fn start_vm(name: &str, own: bool) -> Result<Started, String> {
-    let key = key().ok_or("the e2b backend needs E2B_API_KEY in the environment")?;
-    let tag = std::env::var("E2B_EXECD_VERSION").unwrap_or_else(|_| DEFAULT_TAG.into());
-    let t0 = Instant::now();
+/// Create a VM from `template` with the hard lifetime, and put it on the reaper registry at once: from
+/// here it costs money until it is deleted, and the guard (its `Drop`) owns that.
+pub async fn create_vm(key: &str, template: &str, metadata: Value) -> Result<Arc<Vm>, String> {
     let resp = curl(
-        &[("X-API-Key", &key), ("Content-Type", "application/json")],
+        &[("X-API-Key", key), ("Content-Type", "application/json")],
         &[
             "-X",
             "POST",
             &format!("{API}/sandboxes"),
             "-d",
             &json!({
-                "templateID": std::env::var("E2B_TEMPLATE").unwrap_or_else(|_| "base".into()),
+                "templateID": template,
                 "timeout": LIFETIME_SECS,
                 "secure": true,
                 "allow_internet_access": true,
-                "metadata": {"beyond-conformance": std::process::id().to_string()},
+                "metadata": metadata,
             })
             .to_string(),
         ],
@@ -264,18 +299,37 @@ async fn start_vm(name: &str, own: bool) -> Result<Started, String> {
             resp.to_string().chars().take(300).collect::<String>()
         ));
     };
-    // From here the VM costs money until it is deleted: the guard owns that.
     crate::reaper::watch_sandbox(id);
     let vm = Arc::new(Vm {
         id: id.into(),
         envd_token: tok.into(),
-        key,
+        key: key.into(),
     });
     eprintln!(
         "e2b: sandbox {} created ({} s lifetime)",
         vm.id, LIFETIME_SECS
     );
+    Ok(vm)
+}
 
+pub async fn start(name: &str) -> Result<Started, String> {
+    let mut started = start_vm(name, false).await?;
+    // A scenario that deletes its sandbox starts one of its own: the shared one is every driver's.
+    started.own = Some(std::sync::Arc::new(|| Box::pin(start_vm("own", true))));
+    Ok(started)
+}
+
+/// One VM running execd. `own`: it belongs to a single scenario, which may delete it (`delete_sandbox`).
+async fn start_vm(name: &str, own: bool) -> Result<Started, String> {
+    let key = key().ok_or("the e2b backend needs E2B_API_KEY in the environment")?;
+    let tag = std::env::var("E2B_EXECD_VERSION").unwrap_or_else(|_| DEFAULT_TAG.into());
+    let t0 = Instant::now();
+    let vm = create_vm(
+        &key,
+        &std::env::var("E2B_TEMPLATE").unwrap_or_else(|_| "base".into()),
+        json!({"beyond-conformance": std::process::id().to_string()}),
+    )
+    .await?;
     let bearer = {
         use std::fmt::Write as _;
         let mut raw = [0u8; 24];
