@@ -296,9 +296,17 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
     });
     let mut _hold = f
         .rest
-        .open("POST", "/", &[("Content-Type", "application/json")], held.to_string().as_bytes())
+        .open(
+            "POST",
+            "/",
+            &[("Content-Type", "application/json")],
+            held.to_string().as_bytes(),
+        )
         .await;
-    let first = _hold.next(Duration::from_secs(10)).await.expect("held start answers");
+    let first = _hold
+        .next(Duration::from_secs(10))
+        .await
+        .expect("held start answers");
     assert!(first["started"].is_u64(), "a started frame: {first:?}");
     let before = f
         .rest
@@ -306,7 +314,10 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
         .await
         .json()["jobs"]
         .clone();
-    assert_eq!(before[0]["kept"], false, "a held job starts unkept: {before:?}");
+    assert_eq!(
+        before[0]["kept"], false,
+        "a held job starts unkept: {before:?}"
+    );
 
     let addr: SocketAddr = f.execd.addr.into();
     let tok = format!("Bearer {BEARER}");
@@ -371,7 +382,11 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
         "the job was signalled or stopped"
     );
     assert_eq!(jobs[0]["kept"], false, "the job was patched");
-    assert_eq!(Value::Array(jobs.clone()), before, "an unauthenticated call changed the job's row");
+    assert_eq!(
+        Value::Array(jobs.clone()),
+        before,
+        "an unauthenticated call changed the job's row"
+    );
 
     // The same job answers the right bearer: the 401s were about the bearer.
     let a = f.rest.call("GET", "/v1/jobs/keepme", &[], b"").await;
@@ -464,12 +479,12 @@ async fn errors_from_every_area_have_the_one_shape() {
     assert_error(&a, 400, "invalid_request");
     let a = f.rest.call("DELETE", "/v1/jobs", &[], b"").await; // no scope: refused, not a wipe
     assert_error(&a, 400, "invalid_request");
+    // A PATCH body is validated before the job is looked up: an invalid body on a missing job is a 400.
     let a = f
         .rest
         .json("PATCH", "/v1/jobs/nope", &json!({ "kept": false }))
         .await;
-    assert!(a.status == 400 || a.status == 404, "{}", a.status);
-    assert!(a.json()["error"]["code"].is_string());
+    assert_error(&a, 400, "invalid_request");
 
     // files
     let a = f
@@ -534,10 +549,10 @@ async fn errors_from_every_area_have_the_one_shape() {
     assert_error(&a, 404, "not_found");
     let a = f.rest.call("GET", "/v1/exec", &[], b"").await;
     assert_error(&a, 405, "method_not_allowed");
-    assert!(
-        a.header("allow").unwrap().contains("POST"),
-        "{:?}",
-        a.header("allow")
+    assert_eq!(
+        a.header("allow"),
+        Some("POST"),
+        "the one method /v1/exec takes"
     );
 }
 
@@ -818,10 +833,13 @@ async fn an_h2c_stream_beats_and_hanging_up_kills_the_group() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(
-        frame
-            .into_data()
-            .is_ok_and(|d| String::from_utf8_lossy(&d).contains("stdout"))
+    let data = frame.into_data().expect("a data frame");
+    let first: Value = serde_json::from_slice(data.strip_suffix(b"\n").unwrap_or(&data))
+        .expect("one NDJSON frame");
+    assert_eq!(
+        first,
+        json!({ "stdout": base64::engine::general_purpose::STANDARD.encode("ready\n") }),
+        "the first frame is exactly the command's first output"
     );
     let pid = read_pid(&pidfile).await;
     assert!(!gone(pid));

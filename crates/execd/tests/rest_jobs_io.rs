@@ -342,11 +342,14 @@ async fn rpc_attach(f: &Fix, id: &str, extra: Value) -> Stream {
     s
 }
 
-/// A callback receiver on loopback that answers `200` to everything and records it.
+/// A callback receiver on loopback that records every hit and answers `200`, unless [`Receiver::script`] says
+/// otherwise for that path.
 #[derive(Clone)]
 struct Receiver {
     base: String,
     hits: Arc<Mutex<Vec<Hit>>>,
+    /// Per path, the statuses to answer the next hits with, in order; once empty, `200`.
+    script: Arc<Mutex<std::collections::HashMap<String, std::collections::VecDeque<u16>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -364,9 +367,13 @@ impl Receiver {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let hits: Arc<Mutex<Vec<Hit>>> = Arc::default();
         let sink = hits.clone();
+        let script: Arc<Mutex<std::collections::HashMap<String, std::collections::VecDeque<u16>>>> =
+            Arc::default();
+        let scripted = script.clone();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = listener.accept().await {
                 let sink = sink.clone();
+                let scripted = scripted.clone();
                 tokio::spawn(async move {
                     let mut raw = Vec::new();
                     let mut buf = [0u8; 4096];
@@ -404,6 +411,12 @@ impl Receiver {
                             n.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
                         })
                     };
+                    let status = scripted
+                        .lock()
+                        .unwrap()
+                        .get_mut(&path)
+                        .and_then(std::collections::VecDeque::pop_front)
+                        .unwrap_or(200);
                     sink.lock().unwrap().push(Hit {
                         method,
                         path,
@@ -413,14 +426,23 @@ impl Receiver {
                     });
                     let _ = sock
                         .write_all(
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            format!("HTTP/1.1 {status} Scripted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .as_bytes(),
                         )
                         .await;
                     let _ = sock.shutdown().await;
                 });
             }
         });
-        Self { base, hits }
+        Self { base, hits, script }
+    }
+
+    /// The next hits at `path` are answered with these statuses, in order.
+    fn script(&self, path: &str, statuses: &[u16]) {
+        self.script
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), statuses.iter().copied().collect());
     }
 
     fn url(&self, path: &str) -> String {
@@ -851,6 +873,53 @@ async fn follow_heartbeats_follow_keepalive_ping_interval() {
     }
 }
 
+/// `started` is the job's process group: the shell the job runs is its group's leader, and `/proc` says so.
+/// row: 3
+#[tokio::test]
+async fn started_is_the_jobs_process_group() {
+    let f = start().await;
+    for (via, id) in [(Via::Rest, "pg1"), (Via::Rpc, "pg2")] {
+        let s = start_job(
+            &f,
+            via,
+            id,
+            "echo $$; read l",
+            json!({ "stdin_open": true }),
+        )
+        .await;
+        let pgid = s["started"].as_u64().unwrap();
+        until!(
+            "the job to print its pid",
+            all_output(&f, id).await.ends_with(b"\n")
+        );
+        let pid: u64 = String::from_utf8(all_output(&f, id).await)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            pgid,
+            pid,
+            "{via_name}: started is the leader's pid",
+            via_name = if via == Via::Rest { "REST" } else { "RPC" }
+        );
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after_comm = stat.rsplit_once(')').unwrap().1;
+        let pgrp: u64 = after_comm
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            pgrp, pgid,
+            "/proc says the process is in the group `started` names"
+        );
+        assert_eq!(put(&f, via, id, 0, b"\n", false).await.0, 200);
+        wait_ended(&f, id).await;
+    }
+}
+
 // ---- row 9: stdin ---------------------------------------------------------------------------
 
 /// One write, REST or RPC: `(status, document)`.
@@ -869,6 +938,7 @@ async fn put(f: &Fix, via: Via, id: &str, at: u64, data: &[u8], eof: bool) -> (u
     (a.status, a.json())
 }
 
+/// Parity: the loop below runs every write through REST (`w1`) and the RPC (`w2`) and compares the answers.
 /// row: 9
 #[tokio::test]
 async fn stdin_is_positional_idempotent_and_reaches_the_job() {
@@ -1140,24 +1210,27 @@ async fn a_terminal_merges_its_streams_and_knows_its_size() {
     assert_eq!(outs[0], b"outerr30 100\r\n");
     assert_eq!(outs[0], outs[1]);
     assert_eq!(starts[0]["fenced"], starts[1]["fenced"]);
-    // Input to a terminal is typed, not piped.
-    start_job(
-        &f,
-        Via::Rest,
-        "p3",
-        "read l; stty size; exit 3",
-        json!({ "pty": { "cols": 90, "rows": 20 } }),
-    )
-    .await;
-    let a = stdin(&f, "p3", &["at=0"], b"go\n").await;
+    // Input to a terminal is typed, not piped: the tty echoes it, and `stty size` reports `rows cols`.
+    let mut typed = Vec::new();
+    for (via, id) in [(Via::Rest, "p3"), (Via::Rpc, "p4")] {
+        start_job(
+            &f,
+            via,
+            id,
+            "read l; stty size; exit 3",
+            json!({ "pty": { "cols": 90, "rows": 20 } }),
+        )
+        .await;
+        let (status, doc) = put(&f, via, id, 0, b"go\n", false).await;
+        assert_eq!((status, doc), (200, json!({ "written": 3 })), "{id}");
+        assert_eq!(wait_ended(&f, id).await["code"], json!(3), "{id}");
+        typed.push(all_output(&f, id).await);
+    }
     assert_eq!(
-        (a.status, a.json()),
-        (200, json!({ "written": 3 })),
-        "{}",
-        text(&a)
+        typed[0], b"go\r\n20 90\r\n",
+        "the echo of the typed line, then the size"
     );
-    assert_eq!(wait_ended(&f, "p3").await["code"], json!(3));
-    assert!(String::from_utf8_lossy(&all_output(&f, "p3").await).contains("20 90"));
+    assert_eq!(typed[0], typed[1], "REST and RPC typed the same bytes");
 }
 
 /// row: 10
@@ -1543,6 +1616,22 @@ async fn kept_false_is_400_and_keeping_is_one_way() {
     let a = patch(&f, "ke", &[], &json!({ "kept": true, "num": 1 })).await;
     assert_eq!(a.status, 200, "{}", text(&a));
     assert_eq!(a.json()["num"], json!(1));
+    // The RPC's `keep` is the same one-way mark (it has no way to un-keep, so `kept:false` has no RPC peer), and
+    // it too marks an ended job.
+    start_job(&f, Via::Rpc, "ke2", "exit 0", json!({})).await;
+    wait_ended(&f, "ke2").await;
+    let r = rpc_job(
+        &f,
+        json!({ "op": "keep", "scope": "", "id": "ke2", "num": 1 }),
+    )
+    .await;
+    assert_eq!((r.status, r.json()), (200, json!({})));
+    let r = row(&f, "ke2", "").await;
+    assert_eq!(
+        (r["kept"].clone(), r["num"].clone()),
+        (json!(true), json!(1)),
+        "{r}"
+    );
 }
 
 // ---- row 13: seen ---------------------------------------------------------------------------
@@ -1681,7 +1770,7 @@ async fn setting_seen_keeps_an_existing_notify_where_the_rpc_keep_drops_it() {
 /// row: 17
 #[tokio::test]
 async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
-    let f = start().await;
+    let f = start_embedded().await;
     let rx = Receiver::new().await;
     start_job(
         &f,
@@ -1719,6 +1808,13 @@ async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
         .await;
     assert_eq!(w.status, 200, "{}", text(&w));
     until!("the callback at the job's end", rx.at("/cb").len() == 2);
+    wait_ended(&f, "cb").await;
+    until!("nothing is owed", f.owed() == 0);
+    assert_eq!(
+        rx.at("/cb").len(),
+        2,
+        "the proof of reach and the end, no more"
+    );
     for h in rx.at("/cb") {
         assert_eq!(h.method, "POST");
         assert_eq!(h.auth.as_deref(), Some("Bearer tok-SECRET.1~+/="));
@@ -1741,6 +1837,13 @@ async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
     until!("the first callback", rx.at("/cr").len() == 1);
     assert_eq!(put(&f, Via::Rpc, "cr", 0, b"\n", false).await.0, 200);
     until!("the end callback", rx.at("/cr").len() == 2);
+    wait_ended(&f, "cr").await;
+    until!("nothing is owed", f.owed() == 0);
+    assert_eq!(
+        rx.at("/cr").len(),
+        2,
+        "the proof of reach and the end, no more"
+    );
     let h = &rx.at("/cr")[1];
     assert_eq!(h.auth.as_deref(), Some("Bearer tok-SECRET.1~+/="));
     assert_eq!(
@@ -1779,6 +1882,23 @@ async fn notify_null_removes_it() {
         "a removed notify called back at the end"
     );
     assert_eq!(rx.total(), 1);
+    // The RPC removes a notify by a `keep` without one: the same outcome, by state.
+    start_job(&f, Via::Rpc, "nr2", "read l", json!({ "stdin_open": true })).await;
+    let keep = json!({ "op": "keep", "scope": "", "id": "nr2", "notify": { "url": rx.url("/nr2"), "token": "t2" } });
+    assert_eq!(rpc_job(&f, keep).await.status, 200);
+    until!("the first callback", rx.at("/nr2").len() == 1);
+    let a = rpc_job(&f, json!({ "op": "keep", "scope": "", "id": "nr2" })).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(row(&f, "nr2", "").await["notify"], Value::Null);
+    assert_eq!(put(&f, Via::Rpc, "nr2", 0, b"\n", false).await.0, 200);
+    wait_ended(&f, "nr2").await;
+    assert_eq!(f.owed(), 0, "a removed notify still owes a callback (RPC)");
+    assert_eq!(
+        rx.at("/nr2").len(),
+        1,
+        "a removed notify called back at the end (RPC)"
+    );
+    assert_eq!(rx.total(), 2);
 }
 
 /// row: 17
@@ -1899,12 +2019,147 @@ async fn the_notify_token_is_never_shown_or_logged() {
     );
 }
 
+/// The notify retry table (exec-notify's `notify-retry.json`): a `5xx` answer is retried after `d(1)·(1-u/2)` of
+/// at most one second, and a `2xx` ends the count; a `404` stops at once, with no retry. The same through a
+/// notify set by REST `PATCH` and one set by the RPC's `keep`, on one server. "Done" is by state: once the
+/// receiver has the count and `callbacks_owed` is `0`, the count is exact.
+/// row: 17
+#[tokio::test]
+async fn a_5xx_callback_is_retried_and_a_404_is_not() {
+    let f = start_embedded().await;
+    let rx = Receiver::new().await;
+    for (via, id, path) in [(Via::Rest, "rt1", "/rt-rest"), (Via::Rpc, "rt2", "/rt-rpc")] {
+        rx.script(path, &[503]);
+        start_job(&f, via, id, "read l", json!({ "stdin_open": true })).await;
+        let notify = json!({ "url": rx.url(path), "token": "tok-rt" });
+        match via {
+            Via::Rest => assert_eq!(
+                patch(&f, id, &[], &json!({ "notify": notify }))
+                    .await
+                    .status,
+                200
+            ),
+            Via::Rpc => {
+                let keep = json!({ "op": "keep", "scope": "", "id": id, "notify": notify });
+                assert_eq!(rpc_job(&f, keep).await.status, 200);
+            }
+        }
+        // The 503, then the retry the table schedules within a second, answered 200.
+        until!("the retry after a 503", rx.at(path).len() == 2);
+        until!("the count to settle", f.owed() == 0);
+        assert_eq!(
+            rx.at(path).len(),
+            2,
+            "a 200 ends the count: no third attempt"
+        );
+        for h in rx.at(path) {
+            assert_eq!(h.auth.as_deref(), Some("Bearer tok-rt"));
+            assert_eq!(
+                h.body,
+                json!({ "type": "job_ended", "scope": "", "id": id })
+            );
+        }
+        // The job's end is a new count: one attempt, answered 200.
+        assert_eq!(put(&f, via, id, 0, b"\n", false).await.0, 200);
+        wait_ended(&f, id).await;
+        until!("the end callback", rx.at(path).len() == 3);
+        until!("the count to settle", f.owed() == 0);
+        assert_eq!(rx.at(path).len(), 3, "{id}: the 503, its retry, the end");
+    }
+    for (via, id, path) in [
+        (Via::Rest, "rt3", "/rt-404-rest"),
+        (Via::Rpc, "rt4", "/rt-404-rpc"),
+    ] {
+        rx.script(path, &[404]);
+        start_job(&f, via, id, "read l", json!({ "stdin_open": true })).await;
+        let notify = json!({ "url": rx.url(path), "token": "tok-rt" });
+        match via {
+            Via::Rest => assert_eq!(
+                patch(&f, id, &[], &json!({ "notify": notify }))
+                    .await
+                    .status,
+                200
+            ),
+            Via::Rpc => {
+                let keep = json!({ "op": "keep", "scope": "", "id": id, "notify": notify });
+                assert_eq!(rpc_job(&f, keep).await.status, 200);
+            }
+        }
+        until!("the 404", rx.at(path).len() == 1);
+        until!("a 404 settles the count", f.owed() == 0);
+        assert_eq!(rx.at(path).len(), 1, "{id}: a 404 is not retried");
+        assert_eq!(put(&f, via, id, 0, b"\n", false).await.0, 200);
+        wait_ended(&f, id).await;
+        until!("the end callback", rx.at(path).len() == 2);
+        until!("the count to settle", f.owed() == 0);
+        assert_eq!(
+            rx.at(path).len(),
+            2,
+            "{id}: the 404, then the end's own attempt"
+        );
+    }
+}
+
 // ---- K1, K3 ---------------------------------------------------------------------------------
+
+/// A `PATCH {seen}` after a `PATCH {notify}` leaves the row's notify alone (absent field = unchanged), and the
+/// same two in the other order end with the notify too. Each round awaits the first answer before the second is
+/// sent, so the order is the one named: even rounds `seen` then `notify`, odd rounds `notify` then `seen`.
+/// row: K1
+#[tokio::test]
+async fn seen_after_notify_keeps_the_notify_in_either_order() {
+    let f = start_embedded().await;
+    let rx = Receiver::new().await;
+    start_job(
+        &f,
+        Via::Rest,
+        "k1s",
+        "read l",
+        json!({ "stdin_open": true }),
+    )
+    .await;
+    let rounds = 20;
+    for r in 0..rounds {
+        let path = format!("/s{r}");
+        let nb = json!({ "notify": { "url": rx.url(&path), "token": "tok-k1" } });
+        let sb = json!({ "seen": r });
+        let (first, second) = if r % 2 == 0 { (&sb, &nb) } else { (&nb, &sb) };
+        let a = patch(&f, "k1s", &[], first).await;
+        assert_eq!(a.status, 200, "round {r}: {}", text(&a));
+        let b = patch(&f, "k1s", &[], second).await;
+        assert_eq!(b.status, 200, "round {r}: {}", text(&b));
+        let want = json!({ "url": rx.url(&path) });
+        assert_eq!(
+            b.json()["notify"],
+            want,
+            "round {r}: the second answer's row"
+        );
+        assert_eq!(
+            row(&f, "k1s", "").await["notify"],
+            want,
+            "round {r}: the row after both"
+        );
+        assert_eq!(row(&f, "k1s", "").await["seen"], json!(r), "round {r}");
+    }
+    let last = format!("/s{}", rounds - 1);
+    assert_eq!(stdin(&f, "k1s", &["at=0"], b"\n").await.status, 200);
+    wait_ended(&f, "k1s").await;
+    until!(
+        "the end callback at the last notify",
+        rx.at(&last).len() == 2
+    );
+    until!("nothing is owed", f.owed() == 0);
+    assert_eq!(
+        rx.at(&last).len(),
+        2,
+        "the proof of reach and the end, no more"
+    );
+}
 
 /// row: K1
 #[tokio::test]
 async fn concurrent_notify_and_seen_patches_never_lose_the_notify() {
-    let f = start().await;
+    let f = start_embedded().await;
     let rx = Receiver::new().await;
     start_job(&f, Via::Rest, "k1", "read l", json!({ "stdin_open": true })).await;
     let rounds = 30;
@@ -1913,15 +2168,34 @@ async fn concurrent_notify_and_seen_patches_never_lose_the_notify() {
         let s0 = json!({ "seen": r * 3 });
         let s1 = json!({ "seen": r * 3 + 1 });
         let s2 = json!({ "seen": r * 3 + 2 });
-        let (a, b, c, d) = tokio::join!(
-            patch(&f, "k1", &[], &nb),
-            patch(&f, "k1", &[], &s0),
-            patch(&f, "k1", &[], &s1),
-            patch(&f, "k1", &[], &s2)
-        );
-        for x in [&a, &b, &c, &d] {
+        // `join!` polls its futures in order, so the order they are written in is the order the requests start:
+        // alternate which comes first so `seen` is sometimes sent ahead of `notify`, sometimes behind.
+        let answers = if r % 2 == 0 {
+            let (a, b, c, d) = tokio::join!(
+                patch(&f, "k1", &[], &nb),
+                patch(&f, "k1", &[], &s0),
+                patch(&f, "k1", &[], &s1),
+                patch(&f, "k1", &[], &s2)
+            );
+            [a, b, c, d]
+        } else {
+            let (b, c, d, a) = tokio::join!(
+                patch(&f, "k1", &[], &s0),
+                patch(&f, "k1", &[], &s1),
+                patch(&f, "k1", &[], &s2),
+                patch(&f, "k1", &[], &nb)
+            );
+            [a, b, c, d]
+        };
+        for x in &answers {
             assert_eq!(x.status, 200, "round {r}: {}", text(x));
         }
+        // Whatever the interleaving, the row names a notify: no `seen` cleared it.
+        assert_ne!(
+            row(&f, "k1", "").await["notify"],
+            Value::Null,
+            "round {r}: a seen PATCH cleared the notify"
+        );
     }
     // The last notify-carrying PATCH set /r{last}; no seen-only PATCH can have cleared it.
     let last = format!("/r{}", rounds - 1);
@@ -1933,6 +2207,13 @@ async fn concurrent_notify_and_seen_patches_never_lose_the_notify() {
     until!(
         "the end callback at the last notify's url",
         rx.at(&last).len() == 2
+    );
+    wait_ended(&f, "k1").await;
+    until!("nothing is owed", f.owed() == 0);
+    assert_eq!(
+        rx.at(&last).len(),
+        2,
+        "the proof of reach and the end, no more"
     );
     for r in 0..rounds - 1 {
         assert!(
@@ -1949,7 +2230,7 @@ async fn concurrent_notify_and_seen_patches_never_lose_the_notify() {
 #[tokio::test]
 async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
     let f = start().await;
-    let mut ended_seen = 0;
+    let (mut delivered, mut ended_seen) = (0, 0);
     for i in 0..40 {
         let id = format!("race{i}");
         start_job(
@@ -1965,10 +2246,27 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
             send_signal(&f, Via::Rest, &id, "SIGTERM")
         );
         assert_eq!(w.status, 200, "{}", text(&w));
+        // The job exists afterwards, and now a signal is deterministically refused as ended.
+        let r = wait_ended(&f, &id).await;
+        let killed = r["signal"] == json!(15) && r["code"] == json!(143);
+        let exited = r["code"] == json!(0) && r.get("signal").is_none();
+        assert!(
+            killed || exited,
+            "round {i}: ended neither killed by TERM nor by its own exit: {r}"
+        );
         match s.status {
-            204 => assert!(s.body.is_empty(), "a 204 has no body: {}", text(&s)),
+            // Delivered to a live process: it was killed, or it had already decided to exit.
+            204 => {
+                assert!(s.body.is_empty(), "a 204 has no body: {}", text(&s));
+                delivered += 1;
+            }
+            // Refused as ended: the signal reached nothing, so the job cannot have been killed by it.
             409 => {
                 assert_error(&s, 409, "job_ended");
+                assert!(
+                    exited,
+                    "round {i}: 409 job_ended, yet the job was killed by the signal: {r}"
+                );
                 ended_seen += 1;
             }
             other => panic!(
@@ -1976,10 +2274,9 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
                 text(&s)
             ),
         }
-        // The job exists afterwards, and now a signal is deterministically refused as ended.
-        wait_ended(&f, &id).await;
         let a = send_signal(&f, Via::Rest, &id, "SIGTERM").await;
         assert_error(&a, 409, "job_ended");
     }
+    assert_eq!(delivered + ended_seen, 40);
     eprintln!("signals that lost the race: {ended_seen} of 40");
 }

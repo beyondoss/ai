@@ -77,7 +77,11 @@ impl Rest {
             wr
         });
         let mut raw = Vec::new();
-        let _ = rd.read_to_end(&mut raw).await;
+        // A server that never answers is a failure, not a hang.
+        tokio::time::timeout(Duration::from_secs(30), rd.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path}: no answer within 30 s"))
+            .ok();
         let _ = writer.await;
         parse(&raw)
     }
