@@ -1,0 +1,3782 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "execd",
+    "version": "1",
+    "description": "Run commands, manage long-lived jobs and read and write files inside a sandbox. Every route needs `Authorization: Bearer <token>` (except the probes). Errors on `/v1` are `{\"error\":{\"code\",\"message\"}}`: branch on `code`. A command that fails is not a failed request: read `exit_code`. Any `503` is retryable after `Retry-After`. A request to an unknown `/v1` path is `404 not_found`; a wrong method is `405 method_not_allowed` with `Allow`. Binary values in JSON are standard padded base64; where the body is the bytes (files, job stdin) it is raw."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "exec",
+      "description": "Run a command and get its answer."
+    },
+    {
+      "name": "jobs",
+      "description": "Long-lived commands: start, watch, feed, signal, stop."
+    },
+    {
+      "name": "files",
+      "description": "Files and trees, read and written exactly."
+    },
+    {
+      "name": "rpc",
+      "description": "The original JSON protocol."
+    },
+    {
+      "name": "meta",
+      "description": "Discovery and probes."
+    }
+  ],
+  "paths": {
+    "/v1/exec": {
+      "post": {
+        "operationId": "exec",
+        "tags": [
+          "exec"
+        ],
+        "summary": "Run a command and get its output",
+        "description": "Runs `command` as the leader of a new process group. One-shot: waits and answers one JSON document with exact stdout/stderr bytes; a failing command is still `200` (read `exit_code`). `stream:true`: answers NDJSON frames as output arrives. Hanging up kills the group. If the command outlasts one heartbeat the `200` is committed early and the document follows leading spaces; a result that cannot be returned then arrives as its error body under that `200`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/keepalive"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The command ran. One-shot: `ExecResult`. `stream:true`: NDJSON frames (`Frame`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecResult"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/Frame"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid: bad base64 `stdin`, `stdin` with `stream:true`, an `env` rule broken, a wrong type, an unknown member. Error codes: `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "422": {
+            "description": "The command ran but its output was over the 16 MiB cap and was discarded; narrow the output. Error codes: `output_too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "output_too_large"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/jobs": {
+      "post": {
+        "operationId": "startJob",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Start a job",
+        "description": "Starts a long-lived command that outlives the request. Retry-safe with `Idempotency-Key`: the same key, command and id replays the first answer (`201`, same body); the same key for a different command or id is `409 key_conflict`. `hold:true` answers an NDJSON stream whose first frame is the started object, then the job's output frames; it dies with the connection unless kept. A command that cannot spawn is `500 spawn_failed` and no job is left. Jobs live in a scope; `id` is unique within one. Default `\"\"`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Makes the start safe to retry.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9A-Za-z._:-]{1,128}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/keepalive"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobStartRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Started (or replayed). `JobStarted`; with `hold:true`, NDJSON whose first frame is that object and the rest are `Frame`s.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobStarted"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/Frame"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. Error codes: `invalid_job_id`, `invalid_idempotency_key`, `invalid_pty`, `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_job_id",
+              "invalid_idempotency_key",
+              "invalid_pty",
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "409": {
+            "description": "The id or key conflicts. Error codes: `job_exists`, `key_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_exists",
+              "key_conflict"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "500": {
+            "description": "The command could not be spawned; the message says why. Error codes: `spawn_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "spawn_failed"
+            ]
+          },
+          "503": {
+            "description": "No terminal is free, or the server is full or retiring. Error codes: `no_terminal_free`, `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "no_terminal_free",
+              "overloaded",
+              "retiring"
+            ]
+          },
+          "507": {
+            "description": "No disk to record the job. Error codes: `disk_full`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "disk_full"
+            ]
+          }
+        }
+      },
+      "get": {
+        "operationId": "listJobs",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "List jobs",
+        "description": "Every running job in the scope, plus the newest 512 ended ones (`more` counts the rest). Rows are in start order. Jobs live in a scope; `id` is unique within one. Default `\"\"`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The jobs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query. Error codes: `invalid_request`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "delete": {
+        "operationId": "wipeJobs",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Stop and remove every job in a scope",
+        "description": "SIGTERM, wait `grace_ms`, SIGKILL, then remove every job in the scope. `scope` must be present, even empty.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scopeRequired"
+          },
+          {
+            "$ref": "#/components/parameters/graceMs"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done. Jobs that outlived the kill are listed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Survivors"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`scope` is missing. Error codes: `missing_scope`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_scope"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/jobId"
+        }
+      ],
+      "get": {
+        "operationId": "getJob",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Get one job",
+        "description": "The job's row, even when the 512-row list cap leaves it out of the list. Poll `state` to learn whether it is done.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The row.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchJob",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Change a job's attributes",
+        "description": "Keep a held job, record how much output was seen, set or clear the end-of-job callback, label it, or resize its terminal. Absent member = unchanged, so setting `seen` never drops `notify`. Setting `notify` triggers one proof-of-reach callback at once, then one when the job ends. The body is validated before the job is looked up.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated row.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid value; `kept:false` is refused (keeping is one-way). Error codes: `invalid_pty`, `invalid_notify`, `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_pty",
+              "invalid_notify",
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "409": {
+            "description": "The job has ended (a resize), or it has no terminal. Error codes: `job_ended`, `no_terminal`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_ended",
+              "no_terminal"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteJob",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Stop (if running) and remove a job",
+        "description": "SIGTERM, wait `grace_ms`, SIGKILL, then remove the job and its output. Removing an ended job succeeds. With `mark`, only that incarnation is touched. A survivor keeps the job and answers `409 survivors`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/graceMs"
+          },
+          {
+            "$ref": "#/components/parameters/mark"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The job is gone."
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "409": {
+            "description": "The job was left alone. Error codes: `survivors`, `mark_mismatch`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "survivors",
+              "mark_mismatch"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}/output": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/jobId"
+        }
+      ],
+      "get": {
+        "operationId": "readJobOutput",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Read or follow a job's output",
+        "description": "Reads from `offset` (up to `max` bytes) as one JSON document, or with `follow=true` streams NDJSON `Frame`s from `offset` until the job ends (first frame `attached`). `follow=true&output=false` waits for the end only. Closing a follow never kills the job. A missing job is `404`, never an empty document.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "First byte to read (clamped up to the oldest retained byte).",
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max",
+            "in": "query",
+            "required": false,
+            "description": "At most this many bytes (default 128 KiB).",
+            "schema": {
+              "type": "integer",
+              "default": 131072,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "required": false,
+            "description": "Stream NDJSON until the job ends.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "output",
+            "in": "query",
+            "required": false,
+            "description": "With `follow`: `false` sends no output, only the end.",
+            "schema": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          {
+            "$ref": "#/components/parameters/mark"
+          },
+          {
+            "$ref": "#/components/parameters/keepalive"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`JobOutput`; with `follow=true`, NDJSON frames.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobOutput"
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/Frame"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A malformed number or boolean. Error codes: `invalid_request`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job, or `mark` names another incarnation. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}/stdin": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/jobId"
+        }
+      ],
+      "post": {
+        "operationId": "writeJobStdin",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Write to a job's stdin",
+        "description": "The body is the raw bytes (at most 128 KiB). Writes are positional and idempotent: `at` is the stream position of the first byte; bytes below `written` are skipped; a write ahead of `written` waits for the earlier bytes (up to `timeout_ms`, else 30 s) then `409 gap`. On `timeout_ms` expiry mid-pipe the answer is `200` with `written` short of `at+length`. At most 16 writes wait per job. The job must have been started with `stdin_open` or `pty`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "required": false,
+            "description": "Stream position of the first byte.",
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            }
+          },
+          {
+            "name": "eof",
+            "in": "query",
+            "required": false,
+            "description": "Close stdin after this write.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "timeout_ms",
+            "in": "query",
+            "required": false,
+            "description": "Bounds the wait.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Accepted. `written` is the stream position now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StdinResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A terminal has no end of input (`eof=true`): write 0x04. Error codes: `terminal_has_no_eof`, `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "terminal_has_no_eof",
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "409": {
+            "description": "The write cannot land. Error codes: `no_stdin`, `stdin_closed`, `gap`, `terminal_hung_up`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "no_stdin",
+              "stdin_closed",
+              "gap",
+              "terminal_hung_up"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "description": "Too many writes already wait on this job. Error codes: `too_many_writes`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_many_writes"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}/signal": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/jobId"
+        }
+      ],
+      "post": {
+        "operationId": "signalJob",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Send a signal to a job",
+        "description": "Signals the job's group and every process marked as its member. No grace, no wait: use it to interrupt (`SIGINT`) or reload (`SIGHUP`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Signal"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "The signal was delivered."
+          },
+          "400": {
+            "description": "Not one of the seven signals. Error codes: `unsupported_signal`, `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unsupported_signal",
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "409": {
+            "description": "The job has ended; nothing was signalled. Error codes: `job_ended`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_ended"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/jobs/{id}/stop": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/jobId"
+        }
+      ],
+      "post": {
+        "operationId": "stopJob",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Stop a job but keep its output",
+        "description": "SIGTERM, wait up to `grace_ms`, then SIGKILL. The job stays so you can read its last output; use `DELETE` to remove it. Stopping an ended job succeeds.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Stop"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stopped. Survivors, if any.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Survivors"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not valid. Error codes: `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "404": {
+            "description": "No such job. Error codes: `job_not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "job_not_found"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/files": {
+      "get": {
+        "operationId": "readFile",
+        "tags": [
+          "files"
+        ],
+        "summary": "Read a file",
+        "description": "The file's exact bytes, streamed, with an `ETag`. `Range: bytes=a-b` reads part of it (`206`).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "description": "A single byte range.",
+            "schema": {
+              "type": "string",
+              "example": "bytes=0-99"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bytes.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it as `If-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string",
+                  "example": "bytes"
+                },
+                "description": "Always `bytes`."
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "The file's size."
+              }
+            }
+          },
+          "206": {
+            "description": "The requested range.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it as `If-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string",
+                  "example": "bytes 0-99/1000"
+                },
+                "description": "The range and the file's size."
+              }
+            }
+          },
+          "400": {
+            "description": "No `path`, or the path is a directory. Error codes: `missing_path`, `is_directory`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "is_directory"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such file. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "416": {
+            "description": "The range is outside the file; `Content-Range: bytes */<size>`. Error codes: `range_not_satisfiable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "range_not_satisfiable"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "put": {
+        "operationId": "writeFile",
+        "tags": [
+          "files"
+        ],
+        "summary": "Write a file atomically",
+        "description": "Writes the body to a temp file and renames it into place, keeping an existing file's mode and making missing parent directories. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "Write only if the file's ETag is this.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "`*`: create only.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "*"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replaced an existing file. The new stat.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stat"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it as `If-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created. The new stat.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stat"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it as `If-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No `path`, or the path is a directory or runs through a file. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "is_directory",
+              "not_a_directory",
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "412": {
+            "description": "`If-Match` or `If-None-Match` did not hold. Error codes: `precondition_failed`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "precondition_failed"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteFile",
+        "tags": [
+          "files"
+        ],
+        "summary": "Delete a file or directory",
+        "description": "Removes the path itself (a symlink is removed, never its target). A non-empty directory needs `recursive=true`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          },
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "description": "Required for a non-empty directory.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "description": "No `path`. Error codes: `missing_path`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such path. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "description": "A non-empty directory without `recursive=true`. Error codes: `directory_not_empty`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "directory_not_empty"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/files/stat": {
+      "get": {
+        "operationId": "statFile",
+        "tags": [
+          "files"
+        ],
+        "summary": "Describe a path",
+        "description": "Kind, size, mtime, mode, whether it is writable, and an etag for `If-Match`. A dangling symlink is `404`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The path's stat.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stat"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it as `If-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No `path`, or the path runs through a file. Error codes: `missing_path`, `not_a_directory`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "not_a_directory"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such path. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/files/list": {
+      "get": {
+        "operationId": "listFiles",
+        "tags": [
+          "files"
+        ],
+        "summary": "List a directory",
+        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          },
+          {
+            "name": "glob",
+            "in": "query",
+            "required": false,
+            "description": "Filter entries; `!x` excludes.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "depth",
+            "in": "query",
+            "required": false,
+            "description": "How deep to descend.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many entries.",
+            "schema": {
+              "type": "integer",
+              "default": 1000,
+              "minimum": 1,
+              "maximum": 10000
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The entries.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No `path`, a bad glob, a malformed number, a `limit` outside 1 to 10000 (never clamped), or the path runs through a file. Error codes: `missing_path`, `invalid_query`, `invalid_request`, `not_a_directory`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "invalid_query",
+              "invalid_request",
+              "not_a_directory"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such path. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/files/search": {
+      "get": {
+        "operationId": "searchFiles",
+        "tags": [
+          "files"
+        ],
+        "summary": "Search file contents",
+        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": true,
+            "description": "The pattern.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "literal",
+            "in": "query",
+            "required": false,
+            "description": "Treat `q` as plain text.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "ignore_case",
+            "in": "query",
+            "required": false,
+            "description": "Case-insensitive.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "glob",
+            "in": "query",
+            "required": false,
+            "description": "Only matching files; `!x` excludes.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Context lines before a match.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "Context lines after a match.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "At most this many lines.",
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "minimum": 1,
+              "maximum": 10000
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileSearch"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No `path` or `q`, a bad regex or glob, or a malformed number or out-of-range `limit`. Error codes: `missing_path`, `invalid_query`, `invalid_request`, `not_a_directory`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "invalid_query",
+              "invalid_request",
+              "not_a_directory"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such path. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/files/archive": {
+      "get": {
+        "operationId": "readArchive",
+        "tags": [
+          "files"
+        ],
+        "summary": "Download a tree as a tar",
+        "description": "Streams `path` as `application/x-tar`, chunked, keeping modes and mtimes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tar stream.",
+            "content": {
+              "application/x-tar": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No `path`, or the path runs through a file. Error codes: `missing_path`, `not_a_directory`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "not_a_directory"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such path. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "put": {
+        "operationId": "writeArchive",
+        "tags": [
+          "files"
+        ],
+        "summary": "Upload a tar into a directory",
+        "description": "All or nothing: the tar is staged, checked against the target, then applied; a dropped connection or a failure leaves the target untouched. It merges into an existing directory, keeping other files, and keeps modes and mtimes.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-tar": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Applied."
+          },
+          "400": {
+            "description": "No `path`, the tar is unreadable or unsafe (`..`, absolute path, through a symlink), or the path runs through a file. Error codes: `missing_path`, `invalid_archive`, `not_a_directory`, `invalid_request`, `unknown_field`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "missing_path",
+              "invalid_archive",
+              "not_a_directory",
+              "invalid_request",
+              "unknown_field"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "permission_denied"
+            ]
+          },
+          "404": {
+            "description": "No such path. Error codes: `not_found`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "description": "The tar puts a file over a directory or the reverse. Error codes: `archive_conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "archive_conflict"
+            ]
+          },
+          "413": {
+            "description": "The request body is over the server's limit. Error codes: `too_large`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "too_large"
+            ]
+          },
+          "503": {
+            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
+            "x-error-codes": [
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/": {
+      "post": {
+        "operationId": "rpc",
+        "tags": [
+          "rpc"
+        ],
+        "summary": "The RPC: exec and every job operation in one JSON envelope",
+        "description": "The original protocol, unchanged: any `POST` to a path outside `/v1/` is this. Without `job` it is `POST /v1/exec`'s one-shot or stream. With a `job` object, `job.op` picks the operation: `start` (starts a job), `attach` (follow output), `read`, `write` (stdin), `signal`, `resize`, `keep` (hand a held job over; sets `notify`), `seen`, `kill`, `wipe`, `remove`, `list`. The `/v1` routes cover the same jobs with one resource per job and one error shape; prefer them. Differences you will meet here: errors are `{\"error\":\"<sentence>\"}`; `read` of a missing job is `200` with `state:\"gone\"`; unknown members are ignored; `kill`, `signal` and `remove` take `ids` and skip unknown ones silently. Hold-open answers are NDJSON (`Frame`).",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RpcRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer: `ExecResult` (exec), the op's JSON document, or NDJSON frames (`stream:true`, a held `start`, `attach`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Depends on the op: `{exit_code,stdout,stderr}`, `{started,mark,fenced,...}`, a `read` document, `{written}`, `{sent}`, `{survivors}`, `{running,mismatch}`, `{jobs,more?}`, `{}`."
+                }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/Frame"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request: malformed body, bad job member, bad id, pty, key, base64, env or notify.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`no such job`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`the job exists`, `key_conflict`, a stdin conflict (`gap`, `stdin is closed`) with `written`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request or write too large.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The command ran but its output exceeded the response cap.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many writes waiting on this job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A job could not spawn or be recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is full or retiring.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "Disk full.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RpcError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "tags": [
+          "meta"
+        ],
+        "summary": "This document",
+        "description": "The contract for every route: `/v1`, the RPC and the probes. Same bearer as every other route.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "This OpenAPI document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          }
+        }
+      }
+    },
+    "/livez": {
+      "get": {
+        "operationId": "livez",
+        "tags": [
+          "meta"
+        ],
+        "summary": "Liveness probe",
+        "description": "`GET` or `HEAD`. No bearer; served even while retiring or overloaded.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Alive.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "tags": [
+          "meta"
+        ],
+        "summary": "Health probe",
+        "description": "`GET` or `HEAD`. No bearer; served even while retiring or overloaded.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Alive.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The token execd was started with."
+      }
+    },
+    "parameters": {
+      "scope": {
+        "name": "scope",
+        "in": "query",
+        "required": false,
+        "description": "The job namespace; `id` is unique within one. Default `\"\"`.",
+        "schema": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "scopeRequired": {
+        "name": "scope",
+        "in": "query",
+        "required": true,
+        "description": "The scope to act on. Must be present, even empty: a bare `DELETE /v1/jobs` is `400 missing_scope`.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "jobId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "The job's id.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-z_-]{1,64}$"
+        }
+      },
+      "keepalive": {
+        "name": "Keepalive-Ping-Interval",
+        "in": "header",
+        "required": false,
+        "description": "Seconds between heartbeats on a stream (or leading spaces on a long one-shot). Out of range or absent: 5.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        }
+      },
+      "graceMs": {
+        "name": "grace_ms",
+        "in": "query",
+        "required": false,
+        "description": "Wait this long after SIGTERM before SIGKILL.",
+        "schema": {
+          "type": "integer",
+          "default": 300,
+          "minimum": 0
+        }
+      },
+      "mark": {
+        "name": "mark",
+        "in": "query",
+        "required": false,
+        "description": "The incarnation (`mark`) the caller means; another incarnation under the same id is left alone.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "path": {
+        "name": "path",
+        "in": "query",
+        "required": true,
+        "description": "Absolute, or relative to execd's root. Symlinks are followed. Runs as the identity commands run as.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "description": "Stable machine-readable code; branch on this."
+              },
+              "message": {
+                "type": "string",
+                "description": "For humans. Never quotes a value from the request."
+              },
+              "written": {
+                "type": "integer",
+                "description": "`gap`, `stdin_closed`, `terminal_hung_up`: bytes of stdin accepted so far."
+              },
+              "survivors": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Survivor"
+                },
+                "description": "`survivors`: the processes that outlived the stop."
+              }
+            }
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Every `/v1` error. Code-specific members sit inside `error`."
+      },
+      "RpcError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The sentence."
+          },
+          "code": {
+            "type": "string",
+            "description": "Present on `key_conflict`."
+          },
+          "written": {
+            "type": "integer",
+            "description": "Present on a 409 from `write`."
+          },
+          "closed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "description": "The RPC's error body (not the `/v1` shape)."
+      },
+      "Survivor": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "pids"
+        ],
+        "additionalProperties": false
+      },
+      "Survivors": {
+        "type": "object",
+        "properties": {
+          "survivors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Survivor"
+            },
+            "description": "Jobs with a process still alive after the grace and the kill. Empty when everything died."
+          }
+        },
+        "required": [
+          "survivors"
+        ],
+        "additionalProperties": false
+      },
+      "ExecRequest": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The program to run (no shell unless you name one)."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "description": "Arguments."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory. Default: execd's root."
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Environment. At most 128 variables, 32768 bytes in all; names match `[A-Za-z_][A-Za-z0-9_]*`, at most 256 bytes, not starting `EXECD_`; values hold no NUL."
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Kills the whole process group at the deadline. Default: none.",
+            "minimum": 0
+          },
+          "stdin": {
+            "type": "string",
+            "description": "Standard base64 (padded). One-shot only: with `stream:true` it is `400 invalid_request` and nothing runs."
+          },
+          "stream": {
+            "type": "boolean",
+            "description": "`true` answers with NDJSON frames (`application/x-ndjson`) instead of one JSON document.",
+            "default": false
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      },
+      "ExecResult": {
+        "type": "object",
+        "properties": {
+          "exit_code": {
+            "type": "integer",
+            "description": "The shell's code, or 128+S when signal S killed it. 124 on `timeout_ms`; 127 or 126 when it could not start (stderr says why)."
+          },
+          "stdout": {
+            "type": "string",
+            "description": "Standard base64, exact bytes.",
+            "format": "byte"
+          },
+          "stderr": {
+            "type": "string",
+            "description": "Standard base64, exact bytes.",
+            "format": "byte"
+          }
+        },
+        "required": [
+          "exit_code",
+          "stdout",
+          "stderr"
+        ],
+        "additionalProperties": false
+      },
+      "Frame": {
+        "type": "object",
+        "properties": {
+          "stdout": {
+            "type": "string",
+            "description": "Output bytes, base64. Never empty."
+          },
+          "stderr": {
+            "type": "string",
+            "description": "Output bytes, base64. Never empty."
+          },
+          "shell_exit": {
+            "type": "integer",
+            "description": "The shell exited but its process group still has a live member."
+          },
+          "exit_code": {
+            "type": "integer",
+            "description": "Final frame: the command exited."
+          },
+          "signal": {
+            "type": "integer",
+            "description": "Final frame: this signal killed it."
+          },
+          "timed_out": {
+            "type": "boolean",
+            "description": "Final frame: `timeout_ms` hit; the group is already killed."
+          },
+          "ended": {
+            "type": "integer",
+            "description": "Final job frame: epoch second the job ended."
+          },
+          "error": {
+            "type": "string",
+            "description": "Final job frame: `the job is gone` (removed while followed)."
+          },
+          "started": {
+            "type": "integer",
+            "description": "First frame of a held start: the process group id."
+          },
+          "mark": {
+            "type": "string",
+            "description": "Held start: the incarnation id."
+          },
+          "fenced": {
+            "type": "boolean"
+          },
+          "stdin": {
+            "type": "boolean"
+          },
+          "pty": {
+            "$ref": "#/components/schemas/Pty"
+          },
+          "key": {
+            "type": "string"
+          },
+          "attached": {
+            "type": "object",
+            "properties": {
+              "mark": {
+                "type": "string"
+              },
+              "from": {
+                "type": "integer",
+                "description": "The offset the stream starts at."
+              }
+            },
+            "required": [
+              "mark",
+              "from"
+            ],
+            "additionalProperties": false,
+            "description": "First frame of a follow."
+          },
+          "gap": {
+            "type": "integer",
+            "description": "This many bytes before the next frame were already dropped; the stream goes on after them."
+          }
+        },
+        "description": "One NDJSON line. A frame with no known member is a heartbeat (`{}`); ignore unknown members. Exactly one final frame (`exit_code`, `signal` or `timed_out` for exec; `exit_code` or `signal` with `ended`, or `error`, for a job), then the body ends. Closing an exec or held-start connection kills the group; closing a follow never does."
+      },
+      "Pty": {
+        "type": "object",
+        "properties": {
+          "cols": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1024
+          }
+        },
+        "required": [
+          "cols",
+          "rows"
+        ],
+        "additionalProperties": false,
+        "description": "Terminal size, 1 to 1024 each."
+      },
+      "PtyState": {
+        "type": "object",
+        "properties": {
+          "cols": {
+            "type": "integer"
+          },
+          "rows": {
+            "type": "integer"
+          },
+          "open": {
+            "type": "boolean",
+            "description": "False once the terminal hung up."
+          }
+        },
+        "additionalProperties": false,
+        "description": "A terminal job's size and state."
+      },
+      "Notify": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "`https`, or `http` to localhost / 127.0.0.0/8 / [::1]. At most 2048 bytes; no fragment or userinfo."
+          },
+          "token": {
+            "type": "string",
+            "description": "Sent as `Authorization: Bearer <token>`. token68 characters, 1 to 512 bytes. Never echoed."
+          }
+        },
+        "required": [
+          "url",
+          "token"
+        ],
+        "additionalProperties": false,
+        "description": "On job end (and once when set, to prove reach) execd POSTs `{\"type\":\"job_ended\",\"scope\":\"..\",\"id\":\"..\"}` here, retrying for about 12 minutes."
+      },
+      "JobStartRequest": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "1 to 64 characters of `[0-9a-z_-]`. Callers name jobs.",
+            "pattern": "^[0-9a-z_-]{1,64}$"
+          },
+          "command": {
+            "type": "string",
+            "description": "The program to run."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "As in `ExecRequest`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Free text, echoed in the job row.",
+            "default": ""
+          },
+          "stdin_open": {
+            "type": "boolean",
+            "description": "Keep stdin open for `POST /v1/jobs/{id}/stdin`. Default: `/dev/null`. Ignored with `pty`.",
+            "default": false
+          },
+          "pty": {
+            "$ref": "#/components/schemas/Pty"
+          },
+          "hold": {
+            "type": "boolean",
+            "description": "`true`: answer as an NDJSON stream whose first frame is the started object, and the job dies with the connection unless kept (`PATCH {\"kept\":true}`). `false`: the job is kept from the start.",
+            "default": false
+          }
+        },
+        "required": [
+          "id",
+          "command"
+        ],
+        "additionalProperties": false
+      },
+      "JobStarted": {
+        "type": "object",
+        "properties": {
+          "started": {
+            "type": "integer",
+            "description": "The job's process group id."
+          },
+          "mark": {
+            "type": "string",
+            "description": "This incarnation's id; pass it as `mark` to guard against id reuse."
+          },
+          "fenced": {
+            "type": "boolean",
+            "description": "The job runs in its own cgroup, so no child escapes it."
+          },
+          "stdin": {
+            "type": "boolean",
+            "description": "Present and true when the job takes input (`stdin_open` or `pty`)."
+          },
+          "pty": {
+            "$ref": "#/components/schemas/Pty"
+          },
+          "key": {
+            "type": "string",
+            "description": "The `Idempotency-Key`, echoed."
+          }
+        },
+        "required": [
+          "started",
+          "mark",
+          "fenced"
+        ],
+        "additionalProperties": false
+      },
+      "Job": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "label": {
+            "type": "string"
+          },
+          "mark": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "exited",
+              "ended"
+            ],
+            "description": "`exited`: the shell is gone but its group is not empty. `ended`: nothing left."
+          },
+          "code": {
+            "type": "integer",
+            "description": "Exit code (128+S when signalled); null while running.",
+            "nullable": true
+          },
+          "signal": {
+            "type": "integer",
+            "description": "Present when a signal killed the shell."
+          },
+          "started": {
+            "type": "integer",
+            "description": "Epoch seconds."
+          },
+          "ended": {
+            "type": "integer",
+            "description": "Epoch seconds; 0 until ended."
+          },
+          "fenced": {
+            "type": "boolean"
+          },
+          "kept": {
+            "type": "boolean",
+            "description": "One-way: a kept job outlives a held connection."
+          },
+          "kind": {
+            "type": "string",
+            "nullable": true
+          },
+          "num": {
+            "type": "integer",
+            "nullable": true
+          },
+          "outputStart": {
+            "type": "integer",
+            "description": "First retained output byte."
+          },
+          "outputEnd": {
+            "type": "integer",
+            "description": "Next output byte."
+          },
+          "seen": {
+            "type": "integer",
+            "description": "Offset the caller marked as read."
+          },
+          "pty": {
+            "$ref": "#/components/schemas/PtyState"
+          },
+          "notify": {
+            "nullable": true,
+            "allOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "url"
+                ],
+                "additionalProperties": false,
+                "description": "The callback URL; the token is never returned."
+              }
+            ],
+            "description": "The callback set, or null."
+          }
+        },
+        "required": [
+          "id",
+          "command",
+          "args",
+          "label",
+          "mark",
+          "state",
+          "code",
+          "started",
+          "ended",
+          "fenced",
+          "kept",
+          "kind",
+          "num",
+          "outputStart",
+          "outputEnd",
+          "seen",
+          "notify"
+        ],
+        "additionalProperties": false,
+        "description": "A job's row."
+      },
+      "JobList": {
+        "type": "object",
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Job"
+            }
+          },
+          "more": {
+            "type": "integer",
+            "description": "Ended rows left out (only the newest 512 ended jobs are listed). Absent when 0. `GET /v1/jobs/{id}` still answers for them."
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "additionalProperties": false
+      },
+      "JobPatch": {
+        "type": "object",
+        "properties": {
+          "kept": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "Keep the job when a held connection closes. One-way: `false` is `400 invalid_request`."
+          },
+          "seen": {
+            "type": "integer",
+            "description": "How much output the caller has been shown."
+          },
+          "num": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "notify": {
+            "nullable": true,
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Notify"
+              }
+            ],
+            "description": "Set the callback, or `null` to remove it. Absent: unchanged."
+          },
+          "pty": {
+            "$ref": "#/components/schemas/Pty"
+          }
+        },
+        "additionalProperties": false,
+        "description": "Absent member = unchanged. Validated before the job is looked up."
+      },
+      "JobOutput": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "exited",
+              "ended"
+            ]
+          },
+          "code": {
+            "type": "integer",
+            "nullable": true
+          },
+          "signal": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Where `data` starts: the requested offset, clamped up to the oldest retained byte."
+          },
+          "end": {
+            "type": "integer",
+            "description": "The next output byte; read from here to continue."
+          },
+          "data": {
+            "type": "string",
+            "description": "Standard base64, exact bytes.",
+            "format": "byte"
+          },
+          "stderr_ranges": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "description": "`[start,len]` absolute ranges of `data`'s window that came from stderr. At most 1024; absent when none."
+          },
+          "pty": {
+            "$ref": "#/components/schemas/PtyState"
+          }
+        },
+        "required": [
+          "state",
+          "code",
+          "offset",
+          "end",
+          "data"
+        ],
+        "additionalProperties": false,
+        "description": "A window of the job's output."
+      },
+      "Signal": {
+        "type": "object",
+        "properties": {
+          "signal": {
+            "type": "string",
+            "enum": [
+              "SIGHUP",
+              "SIGINT",
+              "SIGQUIT",
+              "SIGUSR1",
+              "SIGUSR2",
+              "SIGTERM",
+              "SIGKILL"
+            ]
+          }
+        },
+        "required": [
+          "signal"
+        ],
+        "additionalProperties": false
+      },
+      "Stop": {
+        "type": "object",
+        "properties": {
+          "grace_ms": {
+            "type": "integer",
+            "description": "SIGTERM, wait this long for the group to empty, then SIGKILL.",
+            "default": 300,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "StdinResult": {
+        "type": "object",
+        "properties": {
+          "written": {
+            "type": "integer",
+            "description": "Bytes of stdin accepted so far (a stream position)."
+          },
+          "closed": {
+            "type": "boolean",
+            "description": "True once stdin is closed."
+          }
+        },
+        "required": [
+          "written"
+        ],
+        "additionalProperties": false
+      },
+      "Stat": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The request's `path`, as written."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "file",
+              "directory",
+              "other"
+            ],
+            "description": "Describes the target; symlinks are followed."
+          },
+          "size": {
+            "type": "integer",
+            "description": "Bytes."
+          },
+          "mtime": {
+            "type": "string",
+            "description": "RFC 3339 UTC, nanoseconds.",
+            "format": "date-time"
+          },
+          "mode": {
+            "type": "string",
+            "description": "Four octal digits, e.g. `0755`.",
+            "pattern": "^[0-7]{4}$"
+          },
+          "writable": {
+            "type": "boolean",
+            "description": "By the identity commands run as."
+          },
+          "etag": {
+            "type": "string",
+            "description": "Quoted strong ETag; also the `ETag` header. Send it as `If-Match`."
+          },
+          "symlink": {
+            "type": "string",
+            "description": "The link text, when the path itself is a symlink."
+          }
+        },
+        "required": [
+          "path",
+          "kind",
+          "size",
+          "mtime",
+          "mode",
+          "writable",
+          "etag"
+        ],
+        "additionalProperties": false
+      },
+      "FileList": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Relative to the requested directory, sorted by byte order."
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "file",
+                    "directory",
+                    "other"
+                  ]
+                },
+                "size": {
+                  "type": "integer"
+                },
+                "symlink": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "kind",
+                "size"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "`limit` cut the list."
+          }
+        },
+        "required": [
+          "entries",
+          "truncated"
+        ],
+        "additionalProperties": false
+      },
+      "FileSearch": {
+        "type": "object",
+        "properties": {
+          "matches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Relative to the requested directory (as requested when it is a file)."
+                },
+                "line": {
+                  "type": "integer",
+                  "description": "1-based."
+                },
+                "text": {
+                  "type": "string",
+                  "description": "Clipped at 500 characters plus a `… [truncated]` suffix."
+                },
+                "is_match": {
+                  "type": "boolean",
+                  "description": "False for a context line."
+                }
+              },
+              "required": [
+                "path",
+                "line",
+                "text",
+                "is_match"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Sorted by (path, line)."
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "matches",
+          "truncated"
+        ],
+        "additionalProperties": false
+      },
+      "RpcRequest": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Required on every request, job ops included (any value; job ops other than `start` ignore it)."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Exec and stream: kills the group. Job `write`: bounds the wait. Ignored elsewhere."
+          },
+          "stdin": {
+            "type": "string",
+            "description": "One-shot only, base64."
+          },
+          "stream": {
+            "type": "boolean",
+            "description": "Only the literal `true` streams."
+          },
+          "job": {
+            "type": "object",
+            "description": "Makes this a job op. A non-object falls through to a plain exec.",
+            "properties": {
+              "op": {
+                "type": "string",
+                "enum": [
+                  "start",
+                  "attach",
+                  "read",
+                  "write",
+                  "signal",
+                  "resize",
+                  "keep",
+                  "seen",
+                  "kill",
+                  "wipe",
+                  "remove",
+                  "list"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "default": ""
+              },
+              "id": {
+                "type": "string"
+              },
+              "ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "hold": {
+                "type": "boolean"
+              },
+              "label": {
+                "type": "string"
+              },
+              "stdin_open": {
+                "type": "boolean"
+              },
+              "pty": {
+                "$ref": "#/components/schemas/Pty"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "description": "1 to 128 bytes of `[0-9A-Za-z._:-]`."
+              },
+              "offset": {
+                "type": "integer"
+              },
+              "max": {
+                "type": "integer"
+              },
+              "mark": {
+                "type": "string"
+              },
+              "marks": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "output": {
+                "type": "boolean"
+              },
+              "at": {
+                "type": "integer"
+              },
+              "data": {
+                "type": "string",
+                "description": "base64"
+              },
+              "eof": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": "string"
+              },
+              "cols": {
+                "type": "integer"
+              },
+              "rows": {
+                "type": "integer"
+              },
+              "num": {
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "seen": {
+                "type": "integer"
+              },
+              "notify": {
+                "$ref": "#/components/schemas/Notify"
+              },
+              "remove": {
+                "type": "boolean"
+              },
+              "grace_ms": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "description": "The RPC envelope. Unknown members are ignored (unlike `/v1`)."
+      }
+    }
+  }
+}
