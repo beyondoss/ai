@@ -36,7 +36,7 @@ feedback, constraints).
 |---|---|---|
 | `POST /v1/exec` | J1 run a command; J2 with `"stream":true` | RPC one-shot/stream, `exec.rs` |
 
-Body: `command` (required), `args`, `cwd`, `env`, `timeout_ms`, `stdin` (base64; one-shot only), `stream`. Each is an
+Body: `command` (required), `args`, `cwd`, `env`, `timeout_ms`, `stdin` (base64; one-shot only: with `stream:true` it is `400 invalid_request` and nothing runs, where the RPC's stream drops it silently, INVENTORY-RPC limitation 6), `stream`. Each is an
 existing RPC field with the same rules (env limits, base64, timeout kills the group). Responses as the RPC:
 `200 {"exit_code","stdout","stderr"}`; NDJSON frames when streaming; hang-up kills the group.
 
