@@ -89,7 +89,7 @@ symlinks, and every operation runs as the identity commands run as (`EXECD_RUN_A
 
 File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
 the run-as user; `409 directory_not_empty` (DELETE without `recursive=true`); `412 precondition_failed` (`If-Match` /
-`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob). All in the standard error shape.
+`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob); `400 invalid_archive` (unreadable tar). All in the standard error shape.
 
 Not built, with reasons:
 
@@ -145,7 +145,7 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
 | K2 | `DELETE ?mark=`: stop and remove only that incarnation, atomically | Check, kill, remove as three steps kills a job restarted under the same id in between | INVENTORY-RPC §5.11, known limitation "a mark does not protect kill against ID reuse" | kernel event, Verus, model with the ID-reuse interleaving |
 | K3 | per-job `signal`/`stop` outcome reason (`sent` / `ended` / `absent`) | A post-hoc table lookup races the job ending | `Ev::Signal` returns only the `sent` list | kernel return value, Verus + mutant |
 | K4 | `If-Match`/`If-None-Match` write commit | Compare-and-set across concurrent writers | ShellFs's stat-then-write has a wider race (INVENTORY-FILES §2) | per-path lock + commit kernel; model with world (disk, external writer) separate from execd's belief; proves one winner among REST writers, documents no guarantee against writers outside execd |
-| K5 | Archive upload is all-or-nothing | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | extract into a sibling temp dir, rename into place; test kills the connection mid-upload |
+| K5 | Archive upload is all-or-nothing | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | extract into a sibling temp dir, rename into place, under the path's write lock (K4) held until commit or cleanup, so the next write to the path observes the final state (tests sync on it, not on time); corrupt tar → `400 invalid_archive` |
 
 ## Open implementation questions (answered by measurement or the tests, not here)
 
