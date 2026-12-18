@@ -1518,6 +1518,74 @@ async fn unsupported_ended_and_unknown_signal_requests() {
     assert_eq!((r.status, r.json()), (200, json!({ "sent": [] })));
 }
 
+/// A start held between its claim and its spawn: the row exists, its process does not. A signal is
+/// `409 job_starting` + `Retry-After: 1` (not `404`: the row answers `GET`), the RPC's answer is
+/// unchanged (`200 {"sent":[]}`), and once the start is released the job runs and takes the signal.
+///
+/// row: 11
+#[tokio::test]
+async fn a_signal_before_the_process_exists_is_409_job_starting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hold = tmp.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let fault = tmp.path().join("fault");
+    std::fs::write(&fault, format!("start_before_spawn={}\n", hold.display())).unwrap();
+    let execd = Execd::start(
+        &[],
+        &[
+            ("EXECD_BEARER", BEARER),
+            ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
+        ],
+    );
+    let rest = Rest::new(execd.addr.into(), Some(BEARER));
+    probe(&rest).await;
+    let f = Fix {
+        execd: Some(execd),
+        embedded: None,
+        rest: rest.clone(),
+    };
+    let starting = tokio::spawn(async move {
+        rest.json(
+            "POST",
+            "/v1/jobs",
+            &json!({ "id": "st", "command": "sh", "args": ["-c", "sleep 60"] }),
+        )
+        .await
+    });
+    // The row is visible while the start is held: 200, never 404.
+    let deadline = Instant::now() + T;
+    loop {
+        let a = f.rest.call("GET", &u("st", "", &[]), &[], b"").await;
+        if a.status == 200 {
+            break;
+        }
+        assert_eq!(a.status, 404, "{}", text(&a));
+        assert!(Instant::now() < deadline, "the row never appeared");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let a = send_signal(&f, Via::Rest, "st", "SIGTERM").await;
+    assert_error(&a, 409, "job_starting");
+    assert_eq!(a.header("retry-after"), Some("1"));
+    assert_eq!(
+        f.rest.call("GET", &u("st", "", &[]), &[], b"").await.status,
+        200,
+        "the row answers while the signal is refused"
+    );
+    let r = send_signal(&f, Via::Rpc, "st", "SIGTERM").await;
+    assert_eq!((r.status, r.json()), (200, json!({ "sent": [] })));
+    // Release the start: the job runs, and now takes the signal.
+    std::fs::remove_file(&hold).unwrap();
+    let started = starting.await.unwrap();
+    assert_eq!(started.status, 201, "{}", text(&started));
+    assert_eq!(row(&f, "st", "").await["state"], "running");
+    assert_delivered(
+        &send_signal(&f, Via::Rest, "st", "SIGKILL").await,
+        Via::Rest,
+        "st",
+    );
+    wait_ended(&f, "st").await;
+}
+
 // ---- row 12: kept ---------------------------------------------------------------------------
 
 async fn held(f: &Fix, via: Via, id: &str, script: &str) -> (Stream, u64) {

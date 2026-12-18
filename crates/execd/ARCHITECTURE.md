@@ -95,7 +95,7 @@ REST code is read from a sentence. A start answers `201` (held: the same first N
 table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `null`, never the token), also for a job the list's
 512-ended-row bound leaves out. Three routes call the kernel's functions instead of an RPC op: `PATCH` is `jobs::patch_job` (one
 `Ev::Patch`, an absent `notify` is left alone, `null` clears), `signal` is `jobs::signal_job` (`204` when sent, `409 job_ended`
-when the kernel refused as ended, `404` when the table has no job or it has no group yet) and `DELETE` is `jobs::delete_job` (the
+when the kernel refused as ended, `409 job_starting` with `Retry-After: 1` when the kernel refused it as absent (the row exists, the process is not spawned yet: `Refused::Starting`, not rendered by the RPC, whose `signal` skips the id), `404` when the table has no job) and `DELETE` is `jobs::delete_job` (the
 mark is checked against the very job stopped and taken, under its lock).
 
 ### Files (`rest/files.rs`, `rest/fsops.rs`, `file_kernel.rs`, `rest/pathlock.rs`)
@@ -539,7 +539,7 @@ that is red when it is deleted (`tests/retention.rs`, the `mut_retention_*` / `m
 **The attach window.** `attach` used to decide (`attach_plan`, under the job's lock) and register its stream later
 (`Watching::new` in the spawned stream task), so a sweep could see `streams == 0` between the two. The stream is now registered in
 the critical section that computes `from` (`Watching::open`, handed to `stream_job`), and an attach that finds its cell already
-`removed` answers `404`. Two debug-only fault seams (`fault::park`, `attach_after_decide`, `attach_before_decide`) park an attach
+`removed` answers `404`. Debug-only fault seams (`fault::park`, `start_before_spawn` holds a start between its claim and its spawn, `attach_after_decide`, `attach_before_decide`) park an attach
 on each side of that lock so the race is forced, not hoped for: `an_attach_mid_decision_is_never_reaped` (red under
 `mut_attach_registers_late`) and `an_attach_that_loses_to_a_take_is_404` (red under `mut_attach_ignores_removed`).
 

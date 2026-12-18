@@ -35,6 +35,8 @@ pub(crate) enum Refused {
     HungUp { written: Option<u64> },
     NoTerminal,
     Ended,
+    /// The job's row exists but its process is not spawned yet (a start in flight): nothing to signal.
+    Starting,
     TooLarge,
     TooManyWrites,
     NoPty,
@@ -64,7 +66,8 @@ impl Refused {
             | Self::NoStdin
             | Self::HungUp { .. }
             | Self::NoTerminal
-            | Self::Ended => 409,
+            | Self::Ended
+            | Self::Starting => 409,
             Self::TooLarge => 413,
             Self::TooManyWrites => 429,
             Self::NoPty => 503,
@@ -92,6 +95,7 @@ impl Refused {
             Self::HungUp { .. } => "terminal_hung_up",
             Self::NoTerminal => "no_terminal",
             Self::Ended => "job_ended",
+            Self::Starting => "job_starting",
             Self::TooLarge => "too_large",
             Self::TooManyWrites => "too_many_writes",
             Self::NoPty => "no_terminal_free",
@@ -121,6 +125,7 @@ impl Refused {
             Self::NoTerminal => "the job has no terminal".into(),
             Self::Ended if cfg!(feature = "mut_refused_sentence_renamed") => "the job is over".into(),
             Self::Ended => "the job has ended".into(),
+            Self::Starting => "the job has not started yet".into(),
             Self::TooLarge => "write too large".into(),
             Self::TooManyWrites => "too many writes waiting on this job".into(),
             Self::NoPty => "no pseudo-terminal is free".into(),
@@ -140,7 +145,7 @@ impl Refused {
 
     /// `Retry-After` seconds of a refusal that is "try again".
     pub(crate) fn retry_after(&self) -> Option<u32> {
-        matches!(self, Self::TooManyWrites | Self::NoPty)
+        matches!(self, Self::TooManyWrites | Self::NoPty | Self::Starting)
             .then_some(1)
             .filter(|_| !cfg!(feature = "mut_retry_after_dropped"))
     }
@@ -220,6 +225,7 @@ mod tests {
             (Refused::HungUp { written: None }, 409, r#"{"error":"the terminal hung up"}"#),
             (Refused::NoTerminal, 409, r#"{"error":"the job has no terminal"}"#),
             (Refused::Ended, 409, r#"{"error":"the job has ended"}"#),
+            (Refused::Starting, 409, r#"{"error":"the job has not started yet"}"#),
             (Refused::TooLarge, 413, r#"{"error":"write too large"}"#),
             (Refused::TooManyWrites, 429, r#"{"error":"too many writes waiting on this job"}"#),
             (Refused::NoPty, 503, r#"{"error":"no pseudo-terminal is free"}"#),
