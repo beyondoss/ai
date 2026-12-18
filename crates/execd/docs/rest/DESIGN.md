@@ -21,13 +21,14 @@ feedback, constraints).
 | Prefix | `/v1/` | Today every POST path is exec (`http.rs:637`); a prefix is the one namespace no real client posts exec to. Jakob: Stripe, GitHub. |
 | Errors | `{"error":{"code":"job_not_found","message":"..."}}`, one shape on every `/v1` route | DOET feedback: a stable `code` to branch on and a `message` for humans. Jakob: Stripe. Replaces today's two shapes (`"sentence"` vs `"code"`). |
 | Statuses | `404` missing, `409` state conflict, `400` invalid input, `413` too large, `422` command ran but its answer can't be returned, `429`/`503` + `Retry-After` | One meaning per status, unlike today (`read` of a missing job is `200 gone`, `attach` is `404`). |
+| Generic codes | `400 invalid_request` (malformed body, wrong types; Stripe's name), `400 unknown_field`, `401 unauthorized`, `404 not_found` (no such `/v1` route; there is no `/v1` health copy), `405 method_not_allowed` + `Allow`, `422 output_too_large` (also delivered as the body under an early-committed `200`), `503 overloaded` / `retiring` + `Retry-After` | One name per meaning across every area |
 | Command outcome | HTTP status is the request's outcome; `exit_code` in the body is the command's | DOET: a failing command is not a failed request. Unavoidable for long runs: headers are committed before the end (heartbeat). |
 | Binary in JSON | Standard padded base64 (`stdout`, `stderr`, `stdin`, job output) | JSON can't carry bytes; exactness is the job (J1, J4). Wherever the body *is* the bytes (files, job stdin), it's raw `application/octet-stream`. |
 | Streams | NDJSON, today's frame vocabulary, chosen by an explicit visible parameter (`stream` in a POST body, `follow` in a GET query) | DOET signifier: the choice shows up in the schema. An `Accept` header is invisible to agents reading the spec. One frame vocabulary for RPC and REST: one decoder. |
 | Heartbeats | `Keepalive-Ping-Interval` header, as today | Silent command ≠ hung connection (J2). No new knob. |
 | Scope | `?scope=` query on every job route, default `""` | Scope is the job namespace (`id` is unique per scope). Simple users never see it (progressive disclosure); the URL still names one resource. |
 | Unknown fields | `400 unknown_field` | DOET constraint: today a typo (`"timeout"`) silently changes behaviour (INVENTORY-RPC §5.3). Strict input is free for a new surface. |
-| Contract | `GET /openapi.json` (root), generated from the REST handlers' Rust types; describes `/v1` and the RPC | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
+| Contract | `GET /openapi.json` (root), generated from the REST handlers' Rust types; describes `/v1` and the RPC (`POST /`) | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
 
 ## Exec
 
@@ -56,6 +57,13 @@ Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route 
 | `DELETE /v1/jobs/{id}` | J6 make it gone | `kill remove:true` / `remove` | Stops it if running (`grace_ms` query), then removes. `mark=` = RPC `marks`. A survivor → `409` with `survivors`, job kept (fail loud). |
 | `DELETE /v1/jobs?scope=S&grace_ms=G` | J6 clean a scope | `wipe` | `grace_ms` default 300 as today. `scope` must be present, even empty: a bare `DELETE /v1/jobs` is `400`. DOET constraint against an accidental wipe of the default scope. |
 
+Job error codes (standard shape): `400 invalid_job_id`, `invalid_idempotency_key`, `invalid_pty`, `unsupported_signal`,
+`invalid_notify`, `terminal_has_no_eof`, `missing_scope`, `unknown_field`, `invalid_request` (malformed JSON or wrong types); `404 job_not_found` (also an `attach`/`read`
+`mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`),
+`no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
+`429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
+`overloaded` (+`Retry-After`); `507 disk_full`.
+
 Notify callbacks (J7): unchanged wire, retry table and redaction; set through `PATCH notify`.
 
 Cut:
@@ -80,9 +88,29 @@ symlinks, and every operation runs as the identity commands run as (`EXECD_RUN_A
 | `GET /v1/files/search?path=&q=` | J12 find text | MCP `search`, ShellFs `search`, Beyond `/files/search` | Structured hits with text and context; regex default, `literal`, `ignore_case`, `glob`, `before`/`after`, `limit`. |
 | `GET /v1/files/archive?path=` / `PUT /v1/files/archive?path=` | J9/J10 move a whole tree in or out | MCP `upload`/`download`, `sandbox/src/bulk.rs` | Today tar crosses as base64 in 16 MiB exec chunks. A streamed `application/x-tar` body is the job. Modes and mtimes kept, as bulk.rs does. |
 
+Response shapes (exact; tests assert these and nothing looser):
+
+- **Stat object** (`GET /v1/files/stat`, `PUT` response body): `{"path","kind","size","mtime","mode","writable","etag"}` plus
+  `"symlink":"<link text>"` when the path itself is a symlink. `kind` ∈ `file|directory|other`, describing the target (paths
+  follow symlinks); a dangling symlink is `404`. `mtime` is RFC 3339 UTC with nanoseconds (the timestamp format Beyond's APIs
+  use; precision so an agent can compare). `mode` is a 4-digit octal string, `"0755"` (what `chmod` and `ls` users read;
+  `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header.
+- **List** (`GET /v1/files/list`): `{"entries":[{"path","kind","size","symlink"?}],"truncated"}`. `path` relative to the
+  requested directory (`a/b.rs` under `depth`/`glob`), sorted by byte order. Without `glob`, depth 1; with `glob`, unlimited
+  unless `depth` is given. `limit` default 1000 (sandbox-mcp `list_dir`), max 10000 (`fs.rs` `HARD_CAP`). Hidden entries
+  included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`). A glob without `/`
+  matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs).
+- **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
+  by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
+  `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.
+- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object.
+  `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
+  `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
+- **Symlinks on write/delete**: `PUT` writes through a symlink (ShellFs); `DELETE` removes the link itself, never its target.
+
 File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
 the run-as user; `409 directory_not_empty` (DELETE without `recursive=true`); `412 precondition_failed` (`If-Match` /
-`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob). All in the standard error shape.
+`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob); `400 invalid_archive` (unreadable or unsafe tar); `409 archive_conflict`; `400 missing_path` (no `path` parameter); `400 not_a_directory` (a path through a file); `403 permission_denied` also for a write the run-as user may not make; `412` for `If-Match` on a missing file; `416` carries `Content-Range: bytes */<size>`. All in the standard error shape.
 
 Not built, with reasons:
 
@@ -125,6 +153,20 @@ Deliberately not on REST, and still served by the RPC exactly as today:
 - **`retire`/`commit`/`reopen`**: host lifecycle controls (INVENTORY-RPC §4), not user jobs. Putting them on a discoverable REST surface would advertise a way for any bearer holder to shut intake.
 - **`job_op_hook`**: an embedder extension for unknown `job.op` values. It only means something on the RPC's tagged union. An embedder adds REST routes with the existing `route_hook`.
 - **Multi-id `kill`/`signal`/`remove`**: cut above. The scope DELETE covers "all", N parallel calls cover "some".
+
+## New decisions: kernels, proofs, models
+
+REST calls the existing job kernel for everything except these. Each new decision is a pure function in a product
+kernel (`execd-jobs` or a new file kernel), called by production and by its model, with a Verus proof where the kernel
+is proven, a mutant red in a test calling the real kernel, and the model run in the same change.
+
+| # | Decision | Why it can't live in a handler | Evidence of the race | Check |
+|---|---|---|---|---|
+| K1 | `PATCH` keep with `notify` keep/set/clear | Read-current-then-`keep` loses a concurrent PATCH's notify | RPC `keep` without `notify` clears it, decided in the handler (`jobs.rs:1776`) | kernel event + Stateright model of concurrent PATCHes |
+| K2 | `DELETE ?mark=`: stop and remove only that incarnation, atomically | Check, kill, remove as three steps kills a job restarted under the same id in between | INVENTORY-RPC §5.11, known limitation "a mark does not protect kill against ID reuse" | kernel event, Verus, model with the ID-reuse interleaving |
+| K3 | per-job `signal`/`stop` outcome reason (`sent` / `ended` / `absent`) | A post-hoc table lookup races the job ending | `Ev::Signal` returns only the `sent` list | kernel return value, Verus + mutant |
+| K4 | `If-Match`/`If-None-Match` write commit | Compare-and-set across concurrent writers | ShellFs's stat-then-write has a wider race (INVENTORY-FILES §2) | per-path lock + commit kernel; model with world (disk, external writer) separate from execd's belief; proves one winner among REST writers, documents no guarantee against writers outside execd |
+| K5 | Archive upload is all-or-nothing, merging into the target like `bulk.rs` (which extracts over an existing dir, so a caller's other files survive) | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | stage the whole archive in a sibling dir, check it against the target (a file over a dir → `409 archive_conflict`), then apply by renames. Any failure before apply leaves the target untouched. Apply is journaled in the state dir and rolled forward on restart (fault-injection test via `EXECD_TEST_FAULT`). Held under the path's write lock (K4) until commit or cleanup, so the next write to the path observes the final state: tests sync on it, not on time. Corrupt or unsafe tar (`..`, absolute, through a symlink) → `400 invalid_archive` |
 
 ## Open implementation questions (answered by measurement or the tests, not here)
 
