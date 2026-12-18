@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::http::{Answer, request, send};
+use super::http::{Answer, parse, request, send};
 
 /// A server's address and, when it has one, the bearer every request carries.
+#[derive(Clone)]
 pub struct Rest {
     pub addr: SocketAddr,
     bearer: Option<String>,
@@ -47,6 +48,34 @@ impl Rest {
         let all = self.with_auth(headers);
         let refs: Vec<(&str, &str)> = all.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
         send(self.addr, method, path, &refs, body).await
+    }
+
+    /// [`Self::call`] for a body the server may refuse before reading it all (a missing route, a refused or
+    /// oversized upload): the server answers and closes, so the write is allowed to break and the answer is
+    /// still read. A `PUT`/`PATCH` with no body says `Content-Length: 0`.
+    pub async fn call_big(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Answer {
+        let mut all = self.with_auth(headers);
+        if body.is_empty() && matches!(method, "PUT" | "PATCH") {
+            all.push(("Content-Length".to_string(), "0".to_string()));
+        }
+        let refs: Vec<(&str, &str)> = all.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let sock = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let (mut rd, mut wr) = sock.into_split();
+        let bytes = request(method, path, &refs, body);
+        let writer = tokio::spawn(async move {
+            let _ = wr.write_all(&bytes).await;
+            wr
+        });
+        let mut raw = Vec::new();
+        let _ = rd.read_to_end(&mut raw).await;
+        let _ = writer.await;
+        parse(&raw)
     }
 
     /// JSON body with `Content-Type: application/json`.
@@ -287,5 +316,38 @@ pub fn assert_error(a: &Answer, status: u16, code: &str) {
         "a non-empty error message in {body}"
     );
     assert_eq!(err.len(), 2, "error members in {body}");
+    assert_eq!(v.as_object().unwrap().len(), 1, "body members in {body}");
+}
+
+/// [`assert_error`] for an error that carries extra members inside its `error` object (`written`,
+/// `survivors`): each `(name, value)` must be present with exactly that value, and no other member may be.
+pub fn assert_error_with(a: &Answer, status: u16, code: &str, extras: &[(&str, Value)]) {
+    let body = String::from_utf8_lossy(&a.body);
+    assert_eq!(a.status, status, "status of {body}");
+    let ct = a.header("content-type").unwrap_or("");
+    assert!(
+        ct.starts_with("application/json"),
+        "error Content-Type {ct:?}: {body}"
+    );
+    let v = a.json();
+    let err = v
+        .get("error")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("an error object in {body}"));
+    assert_eq!(
+        err.get("code").and_then(Value::as_str),
+        Some(code),
+        "error code in {body}"
+    );
+    assert!(
+        err.get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|m| !m.is_empty()),
+        "a non-empty error message in {body}"
+    );
+    for (k, want) in extras {
+        assert_eq!(err.get(*k), Some(want), "error member {k} in {body}");
+    }
+    assert_eq!(err.len(), 2 + extras.len(), "error members in {body}");
     assert_eq!(v.as_object().unwrap().len(), 1, "body members in {body}");
 }

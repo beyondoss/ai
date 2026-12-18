@@ -18,7 +18,8 @@
 //!   the RPC's `list` row, and a job the list leaves out (past the 512 ended rows) is still a `200`.
 //! - A bad body (not JSON, a missing `command`, a wrong type, an env rule) is `400 invalid_request`;
 //!   a spawn failure is `500 spawn_failed` and its message is the RPC's error sentence.
-//! - `PATCH {"kept":true}` answers `200`; its body is not asserted here.
+//! - A job row (`GET /v1/jobs`, `GET /v1/jobs/{id}`, the `PATCH` answer) is the RPC `list` row plus `notify`
+//!   (`null` when none is set; DESIGN.md "Job response shapes"): `PATCH {"kept":true}` answers `200` with that row.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
@@ -221,6 +222,24 @@ fn assert_started(v: &Value, extra: &[&str]) {
         "mark in {v}"
     );
     assert!(v["fenced"].is_boolean(), "fenced in {v}");
+}
+
+/// An RPC `list` answer as REST shows it: the same rows, each with `"notify": null` (no test here sets one).
+fn as_rest_rows(mut list: Value) -> Value {
+    for row in list["jobs"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().insert("notify".into(), Value::Null);
+    }
+    list
+}
+
+/// The `200` answer of `PATCH {"kept":true}` is the job's row: exactly the RPC row, `kept` now true, `notify` null.
+async fn assert_kept_row(f: &Fix, a: &Answer, scope: &str, id: &str) {
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_json(a);
+    let mut want = f.rpc_row(scope, id).await.unwrap();
+    assert_eq!(want["kept"], true, "{id}: the RPC row says kept");
+    want.as_object_mut().unwrap().insert("notify".into(), Value::Null);
+    assert_eq!(a.json(), want, "{id}: the PATCH answer is the job row");
 }
 
 fn assert_json(a: &Answer) {
@@ -919,7 +938,7 @@ async fn keeping_a_held_job_first_means_the_hang_up_kills_nothing() {
                     &json!({ "kept": true }),
                 )
                 .await;
-            assert_eq!(k.status, 200, "{}", String::from_utf8_lossy(&k.body));
+            assert_kept_row(&f, &k, "", &kept).await;
         } else {
             f.rpc_ok(json!({ "op": "keep", "scope": "", "id": kept }))
                 .await;
@@ -1236,7 +1255,7 @@ async fn a_held_replay_streams_from_offset_zero() {
         .rest
         .json("PATCH", "/v1/jobs/hr", &json!({ "kept": true }))
         .await;
-    assert_eq!(k.status, 200);
+    assert_kept_row(&f, &k, "", "hr").await;
     drop(first);
     let mut again = open_held(&f, "", &body, &key).await;
     assert_eq!(again.status, 201);
@@ -1300,8 +1319,8 @@ async fn list_and_get_rows_are_the_rpc_list_rows_field_for_field() {
     assert_eq!(l.status, 200, "{}", String::from_utf8_lossy(&l.body));
     assert_json(&l);
     let rest = l.json();
-    let rpc = f.rpc_list("").await;
-    assert_eq!(rest, rpc, "the collection is the RPC's list answer");
+    let rpc = as_rest_rows(f.rpc_list("").await);
+    assert_eq!(rest, rpc, "the collection is the RPC's list answer, rows with `notify`");
     assert_eq!(
         rest.as_object().unwrap().len(),
         1,
@@ -1322,6 +1341,7 @@ async fn list_and_get_rows_are_the_rpc_list_rows_field_for_field() {
         "kind",
         "label",
         "mark",
+        "notify",
         "num",
         "outputEnd",
         "outputStart",
@@ -1332,6 +1352,7 @@ async fn list_and_get_rows_are_the_rpc_list_rows_field_for_field() {
     .into_iter()
     .collect();
     for row in rows {
+        assert_eq!(row["notify"], Value::Null, "no notify set");
         let id = row["id"].as_str().unwrap();
         let g = f.row("", id).await;
         assert_eq!(g.status, 200, "{id}");
@@ -1394,7 +1415,7 @@ async fn scopes_are_isolated_in_list_and_get() {
         assert_eq!(ids, want, "scope {scope:?}");
         assert_eq!(
             l.json(),
-            f.rpc_list(scope).await,
+            as_rest_rows(f.rpc_list(scope).await),
             "scope {scope:?} against the RPC"
         );
     }
@@ -1438,7 +1459,11 @@ async fn list_shows_the_newest_512_ended_rows_and_counts_the_rest_in_more() {
     let v = l.json();
     assert_eq!(v["jobs"].as_array().unwrap().len(), 512);
     assert_eq!(v["more"], 8);
-    assert_eq!(v, f.rpc_list("").await, "the same rows and the same `more`");
+    assert_eq!(
+        v,
+        as_rest_rows(f.rpc_list("").await),
+        "the same rows and the same `more`"
+    );
     // A job the list leaves out is still a job.
     let shown: BTreeSet<String> = v["jobs"]
         .as_array()
@@ -1905,6 +1930,8 @@ async fn delete_honours_grace_ms_and_a_job_that_will_not_die_is_409_survivors_an
             .as_str()
             .is_some_and(|m| !m.is_empty())
     );
+    assert_eq!(v["error"].as_object().unwrap().len(), 3, "code, message, survivors: {v}");
+    assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
     let list = v["error"]["survivors"].as_array().unwrap();
     assert_eq!(list.len(), 1, "{v}");
     assert_eq!(list[0]["id"], "sv");

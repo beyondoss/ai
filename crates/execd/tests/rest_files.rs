@@ -1,13 +1,19 @@
 //! `/v1/files*` against the real binary (DESIGN.md "Files"; tracker rows 18-25).
 //!
-//! Every test does something only the REST routes can: a request to `/v1/files...`, its status, the
-//! `{"error":{"code","message"}}` body, and the effect on disk read back with `std::fs`. Where the RPC
-//! (`POST /exec`) can do the same job (`cat`, `stat`, `rg`, `tar`), the same test asks it too and
-//! compares what each saw. One leg runs execd as root with `EXECD_RUN_AS=nobody`.
+//! Every test does something only the REST routes can: a request to `/v1/files...`, its exact status,
+//! the `{"error":{"code","message"}}` body, and the effect on disk read back with `std::fs`. Bodies are the
+//! DESIGN.md "Response shapes", member for member: the stat object (`mode` is `"0755"`, `mtime` RFC 3339 with
+//! nanoseconds, `symlink` when the path is a link), `{"entries":[{"path","kind","size","symlink"?}],"truncated"}`,
+//! `{"matches":[{"path","line","text","is_match"}],"truncated"}`, `PUT` `201`/`200` with the stat object,
+//! `DELETE` and archive `PUT` `204`. Where the RPC (`POST /`) can do the same job (`cat`, `stat`, `rg`, `tar`),
+//! the same test asks it too and compares what each saw. Two legs run execd as root with `EXECD_RUN_AS=nobody`.
 //!
-//! The design fixes no body shape for stat/list/search; the shapes used here are named at the top of
-//! each helper (`stat`: `{kind,size,mtime,mode,writable,etag}`; `list`: `{entries:[{name,kind,size}],
-//! truncated}`; `search`: `{hits|matches:[{path,line,text,is_match}],truncated}`).
+//! Where the design leaves a case open, one answer is asserted and named here:
+//! - the stat object's and a `PUT` answer's `path` is the path as the request wrote it;
+//! - a directory's `size` (stat, list) is what the filesystem says (`st_size`), as in ShellFs;
+//! - a search's `path` is relative to the requested directory; when the root is a file it is the path as requested;
+//! - a missing `q` and an unparsable `glob` are `400 invalid_query`; an unparsable `depth`, `limit`, `before` or
+//!   `after` is `400 invalid_request` (a query that does not parse, DESIGN.md "Generic codes").
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
@@ -25,7 +31,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
-use support::http::{Answer, post, request};
+use support::http::{Answer, request};
+use support::rest::{Rest, assert_error};
 
 // ---------------------------------------------------------------------------------------------
 // Harness
@@ -36,6 +43,7 @@ struct Fx {
     #[allow(dead_code)]
     e: Execd,
     addr: SocketAddr,
+    rest: Rest,
     /// execd's root (`EXECD_ROOT`); `work` is under it.
     top: PathBuf,
     work: PathBuf,
@@ -57,6 +65,9 @@ impl Fx {
             Execd::can_be_root(),
             "this test needs root or passwordless sudo"
         );
+        // `/var/tmp`, not the default temp dir under `~/.cache`: the run-as user (`nobody`) cannot traverse
+        // `~/.cache`, so a root under it would be unreachable to the very identity under test. An accepted
+        // exception to "scratch in ~/.cache"; the directory is removed (as root) when the fixture drops.
         let keep = tempfile::tempdir_in("/var/tmp").unwrap();
         std::fs::set_permissions(keep.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let top = keep.path().to_path_buf();
@@ -71,6 +82,7 @@ impl Fx {
         std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
         Self {
             addr: SocketAddr::V4(e.addr),
+            rest: Rest::new(e.addr.into(), None),
             e,
             top,
             work,
@@ -92,11 +104,7 @@ impl Fx {
     }
 
     async fn call(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
-        let mut h = headers.to_vec();
-        if body.is_empty() && method == "PUT" {
-            h.push(("Content-Length", "0"));
-        }
-        send_tolerant(self.addr, method, target, &h, body).await
+        self.rest.call_big(method, target, headers, body).await
     }
     async fn get(&self, route: &str, params: &[(&str, &str)], headers: &[(&str, &str)]) -> Answer {
         self.call("GET", &target(route, params), headers, b"").await
@@ -117,12 +125,10 @@ impl Fx {
 
     /// Run `script` under `sh -c` through the RPC: its exit code and stdout bytes.
     async fn exec(&self, script: &str) -> (i64, Vec<u8>) {
-        let a = post(
-            self.addr,
-            &[],
-            &json!({"command":"sh","args":["-c",script],"timeout_ms":60_000}),
-        )
-        .await;
+        let a = self
+            .rest
+            .rpc(&json!({"command":"sh","args":["-c",script],"timeout_ms":60_000}))
+            .await;
         assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
         let v = a.json();
         let out = base64::engine::general_purpose::STANDARD
@@ -149,22 +155,6 @@ impl Drop for Fx {
     }
 }
 
-/// [`send`], but a server that answers before it has read the body (and closes) is not a panic.
-async fn send_tolerant(addr: SocketAddr, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let (mut rd, mut wr) = sock.into_split();
-    let bytes = request(method, target, headers, body);
-    let writer = tokio::spawn(async move {
-        let _ = wr.write_all(&bytes).await;
-        wr
-    });
-    let mut raw = Vec::new();
-    let _ = rd.read_to_end(&mut raw).await;
-    let _ = writer.await;
-    support::http::parse(&raw)
-}
-
 fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
@@ -188,36 +178,101 @@ fn target(route: &str, params: &[(&str, &str)]) -> String {
     format!("{route}?{}", q.join("&"))
 }
 
-/// The standard error body on a `/v1` route: status, stable `code`, human `message`.
+/// The standard error body on a `/v1` route: status, stable `code`, human `message`, nothing else.
 fn is_err(a: &Answer, status: u16, code: &str) {
-    let text = String::from_utf8_lossy(&a.body).into_owned();
-    assert_eq!(a.status, status, "status, body: {text}");
-    let v = a.json();
-    assert_eq!(v["error"]["code"], code, "error code, body: {text}");
-    assert!(
-        v["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
-        "error message, body: {text}"
-    );
-    assert!(
-        a.header("content-type").is_some_and(|c| c.starts_with("application/json")),
-        "error content-type {:?}",
-        a.header("content-type")
-    );
+    assert_error(a, status, code);
 }
 
-/// A write answered success (the design fixes no code among 200/201/204).
-fn is_written(a: &Answer) {
-    assert!(
-        matches!(a.status, 200 | 201 | 204),
-        "write status {} body {}",
-        a.status,
-        String::from_utf8_lossy(&a.body)
-    );
+/// RFC 3339 UTC with nine fractional digits, from a time since the epoch.
+fn rfc3339(since_epoch: Duration) -> String {
+    let secs = since_epoch.as_secs() as i64;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:09}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        since_epoch.subsec_nanos()
+    )
 }
 
+/// `mode` as the stat object writes it: four octal digits.
+fn mode_text(mode: u32) -> String {
+    format!("{:04o}", mode & 0o7777)
+}
+
+/// Assert `v` is exactly the stat object of `disk` as `req` named it (every member, no other), read back from the
+/// disk with `std::fs`; returns its `etag`, which must be a quoted strong ETag.
+fn assert_stat(v: &Value, req: &str, disk: &Path, writable: bool) -> String {
+    let m = std::fs::metadata(disk).unwrap();
+    let kind = if m.is_file() {
+        "file"
+    } else if m.is_dir() {
+        "directory"
+    } else {
+        "other"
+    };
+    let mtime = rfc3339(m.modified().unwrap().duration_since(UNIX_EPOCH).unwrap());
+    let mut want = json!({
+        "path": req, "kind": kind, "size": m.len(), "mtime": mtime,
+        "mode": mode_text(m.mode()), "writable": writable,
+    });
+    if let Ok(link) = std::fs::read_link(disk) {
+        want["symlink"] = json!(link.to_str().unwrap());
+    }
+    let mut got = v.clone();
+    let tag = got
+        .as_object_mut()
+        .and_then(|o| o.remove("etag"))
+        .unwrap_or_else(|| panic!("an etag in {v}"));
+    assert_eq!(got, want, "the stat object of {}", disk.display());
+    let tag = tag.as_str().expect("etag is a string").to_string();
+    assert!(
+        tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"') && !tag[1..tag.len() - 1].contains('"'),
+        "a quoted strong ETag, got {tag}"
+    );
+    tag
+}
+
+impl Fx {
+    /// `PUT /v1/files?path=work/<name>` that must answer `201` (`created`) or `200` with the stat object of
+    /// what it wrote (`ETag` header = the object's `etag`). The answer.
+    async fn wrote(&self, name: &str, body: &[u8], created: bool) -> Answer {
+        self.wrote_with(name, &[], body, created).await
+    }
+
+    async fn wrote_with(&self, name: &str, headers: &[(&str, &str)], body: &[u8], created: bool) -> Answer {
+        let req = self.rel(name);
+        let a = self.put("/v1/files", &[("path", &req)], headers, body).await;
+        let want = if created { 201 } else { 200 };
+        assert_eq!(a.status, want, "PUT {name}: {}", String::from_utf8_lossy(&a.body));
+        assert!(a.header("content-type").is_some_and(|c| c.starts_with("application/json")));
+        let tag = assert_stat(&a.json(), &req, &self.p(name), true);
+        assert_eq!(a.header("etag"), Some(tag.as_str()), "the ETag header is the object's etag");
+        a
+    }
+}
+
+/// An archive `PUT` answered `204` with no body.
+fn is_unpacked(a: &Answer) {
+    assert_eq!(a.status, 204, "archive PUT: {}", String::from_utf8_lossy(&a.body));
+    assert!(a.body.is_empty(), "a 204 has no body");
+}
+
+/// The `ETag` header: a quoted strong tag.
 fn etag(a: &Answer) -> String {
     let t = a.header("etag").unwrap_or_else(|| panic!("no ETag on a {} answer", a.status));
-    assert!(!t.is_empty());
+    assert!(t.len() > 2 && t.starts_with('"') && t.ends_with('"'), "a quoted strong ETag, got {t}");
     t.to_string()
 }
 
@@ -234,9 +289,10 @@ fn noise(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
+/// Set a file's mtime to `secs` plus a fixed 123,456,789 ns, so the stat object's nanoseconds are exercised.
 fn set_mtime(p: &Path, secs: u64) {
     let f = std::fs::File::open(p).unwrap();
-    f.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::new(secs, 123_456_789)).unwrap();
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -257,42 +313,6 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Path as the answer names it, made relative to `base` (it may be `./x`, `base/x` or absolute).
-fn norm(p: &str, base: &str) -> String {
-    let p = p.trim_start_matches("./");
-    match p.find(&format!("{base}/")) {
-        Some(i) => p[i + base.len() + 1..].to_string(),
-        None => p.to_string(),
-    }
-}
-
-fn mode_is(v: &Value, want: u32) -> bool {
-    // A number is the permission bits (416) or their octal digits read as decimal (640); a string is octal.
-    let dec_of_octal: u64 = format!("{want:o}").parse().unwrap();
-    match v {
-        Value::Number(n) => n.as_u64().is_some_and(|n| n == u64::from(want) || n == dec_of_octal),
-        Value::String(s) => u32::from_str_radix(s.trim_start_matches("0o"), 8).is_ok_and(|m| m == want),
-        _ => false,
-    }
-}
-
-fn mtime_is(v: &Value, secs: u64) -> bool {
-    match v {
-        Value::Number(n) => n
-            .as_f64()
-            .is_some_and(|f| [1.0, 1e3, 1e6, 1e9].iter().any(|k| (f - secs as f64 * k).abs() < *k)),
-        Value::String(s) => {
-            // RFC 3339 from the epoch seconds, computed by `date`.
-            let want = Command::new("date")
-                .args(["-u", "-d", &format!("@{secs}"), "+%Y-%m-%dT%H:%M:%S"])
-                .output()
-                .unwrap();
-            s.starts_with(String::from_utf8_lossy(&want.stdout).trim())
-        }
-        _ => false,
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Row 18: GET /v1/files
 // ---------------------------------------------------------------------------------------------
@@ -308,12 +328,14 @@ async fn get_returns_exact_bytes_and_matches_cat() {
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(a.header("content-type"), Some("application/octet-stream"));
     assert_eq!(a.header("accept-ranges"), Some("bytes"));
+    assert_eq!(a.header("content-length"), Some("70000"));
     etag(&a);
     assert_eq!(a.body, bin);
     let (code, cat) = fx.exec(&format!("cat -- {}", fx.abs("bin"))).await;
     assert_eq!((code, &cat), (0, &bin), "the RPC read the same bytes");
     let e = fx.read("empty").await;
     assert_eq!(e.status, 200);
+    assert_eq!(e.header("content-length"), Some("0"));
     assert!(e.body.is_empty());
     etag(&e);
 }
@@ -346,6 +368,8 @@ async fn get_range_serves_the_requested_bytes() {
         assert_eq!(a.status, 206, "{range}: {}", String::from_utf8_lossy(&a.body));
         assert_eq!(a.body, body.as_bytes(), "{range}");
         assert_eq!(a.header("content-range"), Some(content_range), "{range}");
+        assert_eq!(a.header("content-length"), Some(body.len().to_string().as_str()), "{range}");
+        etag(&a);
     }
     // The RPC's way to the same four bytes.
     let (_, tail) = fx.exec(&format!("tail -c +3 {} | head -c 4", fx.abs("r"))).await;
@@ -378,7 +402,7 @@ async fn get_etag_is_stable_and_changes_after_a_write() {
     let two = etag(&fx.read("e").await);
     assert_ne!(one, two);
     // A write through the API changes it too.
-    is_written(&fx.write("e", b"third!").await);
+    fx.wrote("e", b"third!", false).await;
     assert_ne!(etag(&fx.read("e").await), two);
 }
 
@@ -425,9 +449,7 @@ async fn get_errors_are_structured() {
     std::fs::write(fx.p("f"), b"x").unwrap();
     is_err(&fx.read("f/below").await, 400, "not_a_directory");
     // No path at all is the caller's mistake.
-    let a = fx.get("/v1/files", &[], &[]).await;
-    assert_eq!(a.status, 400, "{}", String::from_utf8_lossy(&a.body));
-    assert!(a.json()["error"]["code"].is_string());
+    is_err(&fx.get("/v1/files", &[], &[]).await, 400, "missing_path");
 }
 
 /// row: 18
@@ -451,12 +473,13 @@ async fn get_unreadable_file_is_403() {
 async fn put_creates_replaces_and_makes_parents() {
     let fx = Fx::new();
     let bin = noise(100_000, 3);
-    is_written(&fx.write("a/b/c/new.bin", &bin).await);
+    let created = fx.wrote("a/b/c/new.bin", &bin, true).await;
     assert_eq!(std::fs::read(fx.p("a/b/c/new.bin")).unwrap(), bin);
     let again = b"replaced";
-    is_written(&fx.write("a/b/c/new.bin", again).await);
+    let replaced = fx.wrote("a/b/c/new.bin", again, false).await;
+    assert_ne!(etag(&created), etag(&replaced), "new bytes, new ETag");
     assert_eq!(std::fs::read(fx.p("a/b/c/new.bin")).unwrap(), again);
-    is_written(&fx.write("empty", b"").await);
+    fx.wrote("empty", b"", true).await;
     assert_eq!(std::fs::read(fx.p("empty")).unwrap(), b"");
     // What was written reads back, and the RPC sees it.
     assert_eq!(fx.read("a/b/c/new.bin").await.body, again);
@@ -464,7 +487,8 @@ async fn put_creates_replaces_and_makes_parents() {
     assert_eq!((code, cat.as_slice()), (0, &again[..]));
     // Absolute paths too.
     let a = fx.put("/v1/files", &[("path", &fx.abs("abs.txt"))], &[], b"abs").await;
-    is_written(&a);
+    assert_eq!(a.status, 201, "{}", String::from_utf8_lossy(&a.body));
+    assert_stat(&a.json(), &fx.abs("abs.txt"), &fx.p("abs.txt"), true);
     assert_eq!(std::fs::read(fx.p("abs.txt")).unwrap(), b"abs");
 }
 
@@ -473,7 +497,7 @@ async fn put_creates_replaces_and_makes_parents() {
 async fn put_has_no_32_mib_cap() {
     let fx = Fx::new();
     let big = noise(33 * 1024 * 1024 + 5, 11);
-    is_written(&fx.write("big", &big).await);
+    fx.wrote("big", &big, true).await;
     assert!(std::fs::read(fx.p("big")).unwrap() == big, "bytes differ");
 }
 
@@ -507,7 +531,7 @@ async fn put_replace_is_atomic_for_concurrent_readers() {
     let a = fx.write("w", &vec![b'B'; N]).await;
     stop.store(true, Ordering::SeqCst);
     let torn = reader.join().unwrap();
-    is_written(&a);
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(torn, None);
     assert!(std::fs::read(fx.p("w")).unwrap().iter().all(|x| *x == b'B'));
 }
@@ -518,14 +542,15 @@ async fn put_keeps_an_existing_files_mode() {
     let fx = Fx::new();
     std::fs::write(fx.p("run.sh"), b"#!/bin/sh\n").unwrap();
     std::fs::set_permissions(fx.p("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    is_written(&fx.write("run.sh", b"#!/bin/sh\necho two\n").await);
+    let a = fx.wrote("run.sh", b"#!/bin/sh\necho two\n", false).await;
+    assert_eq!(a.json()["mode"], "0755", "the stat object of the kept mode");
     assert_eq!(std::fs::read(fx.p("run.sh")).unwrap(), b"#!/bin/sh\necho two\n");
     assert_eq!(std::fs::metadata(fx.p("run.sh")).unwrap().mode() & 0o7777, 0o755);
     // And it still runs.
     let (code, out) = fx.exec(&fx.abs("run.sh")).await;
     assert_eq!((code, out), (0, b"two\n".to_vec()));
     std::fs::set_permissions(fx.p("run.sh"), std::fs::Permissions::from_mode(0o640)).unwrap();
-    is_written(&fx.write("run.sh", b"x").await);
+    assert_eq!(fx.wrote("run.sh", b"x", false).await.json()["mode"], "0640");
     assert_eq!(std::fs::metadata(fx.p("run.sh")).unwrap().mode() & 0o7777, 0o640);
 }
 
@@ -535,12 +560,13 @@ async fn put_writes_through_a_symlink() {
     let fx = Fx::new();
     std::fs::write(fx.p("target"), b"old").unwrap();
     std::os::unix::fs::symlink("target", fx.p("link")).unwrap();
-    is_written(&fx.write("link", b"through").await);
+    let a = fx.wrote("link", b"through", false).await;
+    assert_eq!(a.json()["symlink"], "target", "the path written is a link, and the object says so");
     assert!(std::fs::symlink_metadata(fx.p("link")).unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(fx.p("target")).unwrap(), b"through");
     // A link to nothing: the target is created.
     std::os::unix::fs::symlink("made-by-put", fx.p("dangling")).unwrap();
-    is_written(&fx.write("dangling", b"born").await);
+    fx.wrote("dangling", b"born", true).await;
     assert!(std::fs::symlink_metadata(fx.p("dangling")).unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(fx.p("made-by-put")).unwrap(), b"born");
 }
@@ -551,8 +577,8 @@ async fn put_if_none_match_star_creates_only() {
     let fx = Fx::new();
     let path = fx.rel("once");
     let hdr = [("If-None-Match", "*")];
-    let a = fx.put("/v1/files", &[("path", &path)], &hdr, b"first").await;
-    is_written(&a);
+    let a = fx.wrote_with("once", &hdr, b"first", true).await;
+    drop(a);
     assert_eq!(std::fs::read(fx.p("once")).unwrap(), b"first");
     let b = fx.put("/v1/files", &[("path", &path)], &hdr, b"second").await;
     is_err(&b, 412, "precondition_failed");
@@ -572,8 +598,8 @@ async fn put_if_match_compares_the_etag() {
     is_err(&a, 412, "precondition_failed");
     assert_eq!(std::fs::read(fx.p("c")).unwrap(), b"v2 changed elsewhere", "nothing written");
     let current = etag(&fx.read("c").await);
-    let b = fx.put("/v1/files", &[("path", &path)], &[("If-Match", &current)], b"mine").await;
-    is_written(&b);
+    let b = fx.wrote_with("c", &[("If-Match", &current)], b"mine", false).await;
+    assert_ne!(etag(&b), current, "the ETag the write answers is the new file's");
     assert_eq!(std::fs::read(fx.p("c")).unwrap(), b"mine");
     // A file that does not exist matches no ETag.
     let m = fx
@@ -589,7 +615,7 @@ async fn put_if_match_compares_the_etag() {
 async fn put_leaves_no_temp_files_on_success_or_refusal() {
     let fx = Fx::new();
     std::fs::create_dir(fx.p("dir")).unwrap();
-    is_written(&fx.write("f", b"one").await);
+    fx.wrote("f", b"one", true).await;
     assert_eq!(names(&fx.work), ["dir", "f"]);
     // Refused by a precondition.
     let a = fx.put("/v1/files", &[("path", &fx.rel("f"))], &[("If-None-Match", "*")], b"two").await;
@@ -615,31 +641,58 @@ async fn put_cut_off_mid_body_changes_nothing_and_leaves_no_temp() {
             &[("Content-Length", "50000000")],
             b"",
         );
-        // The server may answer early and close; the client's writes then fail, which is fine.
+        // A server with no such route answers and closes; the writes then fail, and the wait below fails.
         let _ = s.write_all(&head);
         let _ = s.write_all(&noise(1 << 20, 5));
         let _ = s.flush();
+        // The server has begun the write once its temp is beside the target (state, not time).
+        until("the upload's temp file", || names(&fx.work) != ["f"]);
         // Dropped here: the client hangs up with 49 MB still owed.
     }
-    until("the half upload is cleaned up", || names(&fx.work) == ["f"]);
+    // A write to the same path is answered only after the cut-off one released it (DESIGN K4/K5: one write
+    // at a time per path). Refused by its precondition, it changes nothing.
+    let sync = fx.put("/v1/files", &[("path", &fx.rel("f"))], &[("If-None-Match", "*")], b"sync").await;
+    is_err(&sync, 412, "precondition_failed");
+    assert_eq!(names(&fx.work), ["f"], "the half upload left no temp");
     assert_eq!(std::fs::read(fx.p("f")).unwrap(), b"old contents");
-    // The path is still usable, and the failed upload left nothing behind.
-    is_written(&fx.write("f", b"new").await);
+    // The path is still usable.
+    fx.wrote("f", b"new", false).await;
     assert_eq!(std::fs::read(fx.p("f")).unwrap(), b"new");
     assert_eq!(names(&fx.work), ["f"]);
+}
+
+/// row: 19
+#[tokio::test]
+async fn put_to_what_the_run_as_user_may_not_write_is_403() {
+    let fx = Fx::new();
+    assert_ne!(std::fs::metadata(&fx.work).unwrap().uid(), 0, "this test must not run as root");
+    // A file that is read-only for its owner (the run-as user here): a replace is refused, as ShellFs refuses it.
+    std::fs::write(fx.p("ro"), b"keep me").unwrap();
+    std::fs::set_permissions(fx.p("ro"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    is_err(&fx.write("ro", b"nope").await, 403, "permission_denied");
+    assert_eq!(std::fs::read(fx.p("ro")).unwrap(), b"keep me");
+    // A directory it may not create in.
+    std::fs::create_dir(fx.p("locked")).unwrap();
+    std::fs::set_permissions(fx.p("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let a = fx.write("locked/new", b"nope").await;
+    let b = fx.write("locked/deeper/new", b"nope").await;
+    std::fs::set_permissions(fx.p("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    is_err(&a, 403, "permission_denied");
+    is_err(&b, 403, "permission_denied");
+    assert!(names(&fx.p("locked")).is_empty(), "nothing was made in the locked directory");
+    assert_eq!(names(&fx.work), ["locked", "ro"]);
+    let (code, _) = fx.exec(&format!("echo x > {} 2>/dev/null", fx.abs("ro"))).await;
+    assert_ne!(code, 0, "the RPC cannot write it either");
 }
 
 // ---------------------------------------------------------------------------------------------
 // Row 20: DELETE /v1/files
 // ---------------------------------------------------------------------------------------------
 
+/// `DELETE` answered `204` with no body.
 fn is_deleted(a: &Answer) {
-    assert!(
-        matches!(a.status, 200 | 204),
-        "delete status {} body {}",
-        a.status,
-        String::from_utf8_lossy(&a.body)
-    );
+    assert_eq!(a.status, 204, "delete: {}", String::from_utf8_lossy(&a.body));
+    assert!(a.body.is_empty(), "a 204 has no body");
 }
 
 /// row: 20
@@ -713,40 +766,54 @@ async fn stat_describes_a_file() {
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert!(a.header("content-type").is_some_and(|c| c.starts_with("application/json")));
     let v = a.json();
-    assert_eq!(v["kind"], "file");
-    assert_eq!(v["size"], 12);
-    assert!(mode_is(&v["mode"], 0o751), "mode {}", v["mode"]);
-    assert!(mtime_is(&v["mtime"], 1_700_000_000), "mtime {}", v["mtime"]);
-    assert_eq!(v["writable"], true);
+    // The whole object, literally, for this file.
     let tag = v["etag"].as_str().expect("etag").to_string();
+    assert_eq!(
+        v,
+        json!({
+            "path": fx.rel("f"), "kind": "file", "size": 12,
+            "mtime": "2023-11-14T22:13:20.123456789Z", "mode": "0751", "writable": true, "etag": tag,
+        })
+    );
+    assert_stat(&v, &fx.rel("f"), &fx.p("f"), true);
+    assert_eq!(a.header("etag"), Some(tag.as_str()), "the ETag header is the object's etag");
     assert_eq!(etag(&fx.read("f").await), tag, "the same ETag a read carries");
     // The RPC's stat agrees on size and mode.
     let (code, out) = fx.exec(&format!("stat -c '%s %a' -- {}", fx.abs("f"))).await;
     assert_eq!((code, String::from_utf8(out).unwrap().trim()), (0, "12 751"));
+    // The path is echoed as the request wrote it, absolute or not.
+    let b = fx.get("/v1/files/stat", &[("path", &fx.abs("f"))], &[]).await;
+    assert_eq!(b.json()["path"], fx.abs("f"));
 }
 
 /// row: 21
 #[tokio::test]
-async fn stat_names_every_kind() {
+async fn stat_names_every_kind_and_a_links_text() {
     let fx = Fx::new();
     std::fs::create_dir(fx.p("d")).unwrap();
     std::fs::write(fx.p("f"), b"x").unwrap();
     std::os::unix::fs::symlink("f", fx.p("link")).unwrap();
+    std::os::unix::fs::symlink("d", fx.p("dirlink")).unwrap();
     std::os::unix::fs::symlink("nowhere", fx.p("dangling")).unwrap();
     assert!(Command::new("mkfifo").arg(fx.p("fifo")).status().unwrap().success());
-    for (name, kind) in [
-        ("f", "file"),
-        ("d", "directory"),
-        ("link", "symlink"),
-        ("dangling", "symlink"),
-        ("fifo", "other"),
+    // Paths follow symlinks: `kind` describes the target, and `symlink` is the link's own text.
+    for (name, kind, link) in [
+        ("f", "file", None),
+        ("d", "directory", None),
+        ("link", "file", Some("f")),
+        ("dirlink", "directory", Some("d")),
+        ("fifo", "other", None),
     ] {
         let a = stat(&fx, name).await;
         assert_eq!(a.status, 200, "{name}: {}", String::from_utf8_lossy(&a.body));
-        assert_eq!(a.json()["kind"], kind, "{name}");
+        let v = a.json();
+        assert_eq!(v["kind"], kind, "{name}");
+        assert_eq!(v.get("symlink").and_then(Value::as_str), link, "{name}");
+        assert_stat(&v, &fx.rel(name), &fx.p(name), true);
     }
     assert_eq!(stat(&fx, "fifo").await.json()["size"], 0);
-    assert!(mode_is(&stat(&fx, "d").await.json()["mode"], std::fs::metadata(fx.p("d")).unwrap().mode() & 0o7777));
+    // A dangling link has no target to describe.
+    is_err(&stat(&fx, "dangling").await, 404, "not_found");
 }
 
 /// row: 21
@@ -757,34 +824,60 @@ async fn stat_reports_writable_for_the_caller() {
     std::fs::write(fx.p("ro"), b"x").unwrap();
     std::fs::set_permissions(fx.p("ro"), std::fs::Permissions::from_mode(0o444)).unwrap();
     std::fs::write(fx.p("rw"), b"x").unwrap();
-    assert_eq!(stat(&fx, "ro").await.json()["writable"], false);
-    assert_eq!(stat(&fx, "rw").await.json()["writable"], true);
+    assert_stat(&stat(&fx, "ro").await.json(), &fx.rel("ro"), &fx.p("ro"), false);
+    assert_stat(&stat(&fx, "rw").await.json(), &fx.rel("rw"), &fx.p("rw"), true);
 }
 
 /// row: 21
 #[tokio::test]
-async fn stat_missing_is_404() {
+async fn stat_errors() {
     let fx = Fx::new();
     is_err(&stat(&fx, "missing").await, 404, "not_found");
     is_err(&stat(&fx, "missing/deeper").await, 404, "not_found");
-    let a = fx.get("/v1/files/stat", &[], &[]).await;
-    assert_eq!(a.status, 400);
-    assert!(a.json()["error"]["code"].is_string());
+    std::fs::write(fx.p("f"), b"x").unwrap();
+    is_err(&stat(&fx, "f/below").await, 400, "not_a_directory");
+    is_err(&fx.get("/v1/files/stat", &[], &[]).await, 400, "missing_path");
 }
 
 // ---------------------------------------------------------------------------------------------
 // Rows 22, 23: GET /v1/files/list
 // ---------------------------------------------------------------------------------------------
 
+/// A list answer: `200`, exactly `{"entries":[..],"truncated":bool}`, every entry exactly
+/// `{"path","kind","size"}` (+ `"symlink"` for a link). The entries.
 fn entries(a: &Answer) -> Vec<Value> {
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
-    a.json()["entries"].as_array().expect("entries array").clone()
+    assert!(a.header("content-type").is_some_and(|c| c.starts_with("application/json")));
+    let v = a.json();
+    let top: Vec<&str> = v.as_object().expect("an object").keys().map(String::as_str).collect();
+    assert_eq!(top.len(), 2, "members {top:?}");
+    assert!(v["truncated"].is_boolean(), "{v}");
+    let list = v["entries"].as_array().expect("entries array").clone();
+    for e in &list {
+        let mut keys: Vec<&str> = e.as_object().expect("an entry object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let plain = ["kind", "path", "size"];
+        let link = ["kind", "path", "size", "symlink"];
+        assert!(keys == plain || keys == link, "entry members {keys:?} in {e}");
+        assert!(["file", "directory", "other"].contains(&e["kind"].as_str().unwrap()), "{e}");
+        assert!(e["size"].is_u64(), "{e}");
+    }
+    list
 }
 
-fn entry_names(v: &[Value], base: &str) -> Vec<String> {
-    v.iter()
-        .map(|e| norm(e["name"].as_str().or(e["path"].as_str()).expect("entry name"), base))
-        .collect()
+fn entry_names(v: &[Value]) -> Vec<String> {
+    v.iter().map(|e| e["path"].as_str().expect("entry path").to_string()).collect()
+}
+
+/// The entry for a name on disk, as the list must show it: kind and size of the target, the link's text.
+fn entry_of(path: &str, disk: &Path) -> Value {
+    let m = std::fs::metadata(disk).unwrap();
+    let kind = if m.is_file() { "file" } else if m.is_dir() { "directory" } else { "other" };
+    let mut e = json!({ "path": path, "kind": kind, "size": m.len() });
+    if let Ok(link) = std::fs::read_link(disk) {
+        e["symlink"] = json!(link.to_str().unwrap());
+    }
+    e
 }
 
 /// row: 22
@@ -798,28 +891,26 @@ async fn list_gives_immediate_entries_with_kind_and_size() {
     std::fs::write(fx.p("l/.hidden"), b"hh").unwrap();
     std::fs::write(fx.p("l/sub/deep/inner"), b"x").unwrap();
     std::os::unix::fs::symlink("b.txt", fx.p("l/link")).unwrap();
+    std::os::unix::fs::symlink("sub", fx.p("l/dirlink")).unwrap();
+    std::os::unix::fs::symlink("nowhere", fx.p("l/dangling")).unwrap();
     let a = fx.get("/v1/files/list", &[("path", &base)], &[]).await;
     let list = entries(&a);
     assert_eq!(a.json()["truncated"], false);
-    let by_name: BTreeMap<String, &Value> = list
+    // Immediate entries only, hidden ones included, a dangling link skipped; paths relative to the directory.
+    let want: Vec<Value> = [".hidden", "a.txt", "b.txt", "dirlink", "link", "sub"]
         .iter()
-        .map(|e| (norm(e["name"].as_str().or(e["path"].as_str()).unwrap(), &base), e))
+        .map(|n| entry_of(n, &fx.p(&format!("l/{n}"))))
         .collect();
-    assert_eq!(
-        by_name.keys().cloned().collect::<Vec<_>>(),
-        [".hidden", "a.txt", "b.txt", "link", "sub"],
-        "immediate entries only, hidden included"
-    );
-    assert_eq!((by_name["a.txt"]["kind"].clone(), by_name["a.txt"]["size"].clone()), ("file".into(), 0.into()));
-    assert_eq!((by_name["b.txt"]["kind"].clone(), by_name["b.txt"]["size"].clone()), ("file".into(), 5.into()));
-    assert_eq!(by_name[".hidden"]["size"], 2);
-    assert_eq!(by_name["sub"]["kind"], "directory");
-    assert_eq!(by_name["link"]["kind"], "symlink");
-    // The RPC's `ls -A` names the same set.
+    assert_eq!(list, want);
+    assert_eq!(list[0], json!({ "path": ".hidden", "kind": "file", "size": 2 }));
+    assert_eq!(list[4], json!({ "path": "link", "kind": "file", "size": 5, "symlink": "b.txt" }));
+    assert_eq!(list[3]["kind"], "directory", "a link to a directory lists as one");
+    // The RPC's `ls -A` names the same set (and the dangling link, which the list skips).
     let (_, ls) = fx.exec(&format!("ls -A -- {}", fx.abs("l"))).await;
-    let mut want: Vec<String> = String::from_utf8(ls).unwrap().lines().map(String::from).collect();
-    want.sort();
-    assert_eq!(entry_names(&list, &base).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), want);
+    let mut ls: Vec<String> = String::from_utf8(ls).unwrap().lines().map(String::from).collect();
+    ls.retain(|n| n != "dangling");
+    ls.sort();
+    assert_eq!(entry_names(&list), ls);
 }
 
 /// row: 22
@@ -833,7 +924,7 @@ async fn list_is_sorted_by_name() {
     }
     let a = fx.get("/v1/files/list", &[("path", &base)], &[]).await;
     assert_eq!(
-        entry_names(&entries(&a), &base),
+        entry_names(&entries(&a)),
         [".dot", "10", "9", "Beta", "alpha", "mid", "zeta"],
         "byte order of the name"
     );
@@ -841,20 +932,25 @@ async fn list_is_sorted_by_name() {
 
 /// row: 22
 #[tokio::test]
-async fn list_truncates_at_the_cap() {
+async fn list_truncates_at_the_limit_and_defaults_to_1000() {
     let fx = Fx::new();
     let base = fx.rel("t");
     std::fs::create_dir(fx.p("t")).unwrap();
-    for i in 0..10 {
-        std::fs::write(fx.p(&format!("t/f{i}")), b"").unwrap();
+    for i in 0..1005 {
+        std::fs::write(fx.p(&format!("t/f{i:04}")), b"").unwrap();
     }
     let a = fx.get("/v1/files/list", &[("path", &base), ("limit", "3")], &[]).await;
-    let list = entries(&a);
-    assert_eq!(entry_names(&list, &base), ["f0", "f1", "f2"], "the first three in order");
+    assert_eq!(entry_names(&entries(&a)), ["f0000", "f0001", "f0002"], "the first three in order");
     assert_eq!(a.json()["truncated"], true);
-    let b = fx.get("/v1/files/list", &[("path", &base), ("limit", "10")], &[]).await;
-    assert_eq!(entries(&b).len(), 10);
-    assert_eq!(b.json()["truncated"], false);
+    let b = fx.get("/v1/files/list", &[("path", &base), ("limit", "1005")], &[]).await;
+    assert_eq!(entries(&b).len(), 1005);
+    assert_eq!(b.json()["truncated"], false, "a limit that is not exceeded truncates nothing");
+    // No limit: the default, 1000.
+    let c = fx.get("/v1/files/list", &[("path", &base)], &[]).await;
+    let list = entries(&c);
+    assert_eq!(list.len(), 1000);
+    assert_eq!(list[999]["path"], "f0999");
+    assert_eq!(c.json()["truncated"], true);
 }
 
 /// row: 22
@@ -869,9 +965,12 @@ async fn list_errors() {
     };
     is_err(&get("missing").await, 404, "not_found");
     is_err(&get("f").await, 400, "not_a_directory");
-    // A directory with no `path` lists the root.
-    let a = fx.get("/v1/files/list", &[], &[]).await;
-    assert!(entry_names(&entries(&a), ".").contains(&"work".to_string()));
+    is_err(&get("f/below").await, 400, "not_a_directory");
+    is_err(&fx.get("/v1/files/list", &[], &[]).await, 400, "missing_path");
+    for bad in ["x", "-1", "1.5"] {
+        let a = fx.get("/v1/files/list", &[("path", &fx.rel("")), ("limit", bad)], &[]).await;
+        is_err(&a, 400, "invalid_request");
+    }
 }
 
 fn tree(fx: &Fx) {
@@ -895,16 +994,20 @@ async fn list_glob_matches_a_tree_honouring_gitignore_and_skipping_git() {
     let base = fx.rel("t");
     let a = fx.get("/v1/files/list", &[("path", &base), ("glob", "**/*.rs")], &[]).await;
     assert_eq!(
-        entry_names(&entries(&a), &base),
+        entry_names(&entries(&a)),
         [".hidden/h.rs", "a/b/y.rs", "a/x.rs", "z.rs"],
         "recursive, sorted, no ignored/, no .git/"
     );
-    assert!(entries(&a).iter().all(|e| e["kind"] == "file"));
+    let want: Vec<Value> = [".hidden/h.rs", "a/b/y.rs", "a/x.rs", "z.rs"]
+        .iter()
+        .map(|n| entry_of(n, &fx.p(&format!("t/{n}"))))
+        .collect();
+    assert_eq!(entries(&a), want, "files, as `{{path,kind,size}}`");
     // A pattern with no slash matches the name at any depth.
     let b = fx.get("/v1/files/list", &[("path", &base), ("glob", "*.rs")], &[]).await;
-    assert_eq!(entry_names(&entries(&b), &base), [".hidden/h.rs", "a/b/y.rs", "a/x.rs", "z.rs"]);
+    assert_eq!(entry_names(&entries(&b)), [".hidden/h.rs", "a/b/y.rs", "a/x.rs", "z.rs"]);
     let c = fx.get("/v1/files/list", &[("path", &base), ("glob", "a/**/*.txt")], &[]).await;
-    assert_eq!(entry_names(&entries(&c), &base), ["a/n.txt"]);
+    assert_eq!(entry_names(&entries(&c)), ["a/n.txt"]);
     let d = fx.get("/v1/files/list", &[("path", &base), ("glob", "**/*.log")], &[]).await;
     assert!(entries(&d).is_empty(), "k.log is gitignored");
     // The RPC's `rg --files` names the same files.
@@ -913,7 +1016,7 @@ async fn list_glob_matches_a_tree_honouring_gitignore_and_skipping_git() {
         .await;
     let mut want: Vec<String> = String::from_utf8(rg).unwrap().lines().map(String::from).collect();
     want.sort();
-    assert_eq!(entry_names(&entries(&b), &base), want);
+    assert_eq!(entry_names(&entries(&b)), want);
 }
 
 /// row: 23
@@ -923,14 +1026,13 @@ async fn list_depth_limits_the_walk() {
     tree(&fx);
     let base = fx.rel("t");
     let a = fx.get("/v1/files/list", &[("path", &base), ("glob", "**/*.rs"), ("depth", "2")], &[]).await;
-    assert_eq!(entry_names(&entries(&a), &base), [".hidden/h.rs", "a/x.rs", "z.rs"]);
+    assert_eq!(entry_names(&entries(&a)), [".hidden/h.rs", "a/x.rs", "z.rs"]);
     let b = fx.get("/v1/files/list", &[("path", &base), ("glob", "**/*.rs"), ("depth", "1")], &[]).await;
-    assert_eq!(entry_names(&entries(&b), &base), ["z.rs"]);
+    assert_eq!(entry_names(&entries(&b)), ["z.rs"]);
     let c = fx.get("/v1/files/list", &[("path", &base), ("glob", "[")], &[]).await;
     is_err(&c, 400, "invalid_query");
     let d = fx.get("/v1/files/list", &[("path", &base), ("depth", "x")], &[]).await;
-    assert_eq!(d.status, 400);
-    assert_eq!(d.json()["error"]["code"], "invalid_query");
+    is_err(&d, 400, "invalid_request");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -944,16 +1046,26 @@ struct Hit {
     is_match: bool,
 }
 
-fn hits(a: &Answer, base: &str) -> Vec<Hit> {
+/// A search answer: `200`, exactly `{"matches":[..],"truncated":bool}`, every match exactly
+/// `{"path","line","text","is_match"}`. The matches.
+fn hits(a: &Answer) -> Vec<Hit> {
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert!(a.header("content-type").is_some_and(|c| c.starts_with("application/json")));
     let v = a.json();
-    let arr = v["hits"].as_array().or(v["matches"].as_array()).expect("hits array");
-    arr.iter()
-        .map(|h| Hit {
-            path: norm(h["path"].as_str().expect("hit path"), base),
-            line: h["line"].as_u64().expect("hit line"),
-            text: h["text"].as_str().expect("hit text").to_string(),
-            is_match: h["is_match"].as_bool().unwrap_or(true),
+    assert_eq!(v.as_object().expect("an object").len(), 2, "members of {v}");
+    assert!(v["truncated"].is_boolean(), "{v}");
+    v["matches"]
+        .as_array()
+        .expect("matches array")
+        .iter()
+        .map(|h| {
+            assert_eq!(h.as_object().unwrap().len(), 4, "match members in {h}");
+            Hit {
+                path: h["path"].as_str().expect("hit path").to_string(),
+                line: h["line"].as_u64().expect("hit line"),
+                text: h["text"].as_str().expect("hit text").to_string(),
+                is_match: h["is_match"].as_bool().expect("is_match"),
+            }
         })
         .collect()
 }
@@ -978,7 +1090,7 @@ async fn search_is_regex_sorted_and_returns_the_matched_text() {
     corpus(&fx);
     let base = fx.rel("s");
     let a = fx.get("/v1/files/search", &[("path", &base), ("q", "fo+")], &[]).await;
-    let h = hits(&a, &base);
+    let h = hits(&a);
     let got: Vec<(String, u64, String)> = h.iter().map(|h| (h.path.clone(), h.line, h.text.clone())).collect();
     let want: Vec<(String, u64, String)> = [
         ("a.txt", 2, "beta foo"),
@@ -995,7 +1107,7 @@ async fn search_is_regex_sorted_and_returns_the_matched_text() {
     assert_eq!(a.json()["truncated"], false);
     // A real regex: an anchor and an alternation.
     let b = fx.get("/v1/files/search", &[("path", &base), ("q", "^(alpha|gamma)$")], &[]).await;
-    let got: Vec<(String, u64)> = hits(&b, &base).into_iter().map(|h| (h.path, h.line)).collect();
+    let got: Vec<(String, u64)> = hits(&b).into_iter().map(|h| (h.path, h.line)).collect();
     assert_eq!(got, [("a.txt".to_string(), 1), ("a.txt".to_string(), 3)]);
     // The RPC's rg finds the same (path, line) pairs.
     let (_, rg) = fx
@@ -1010,7 +1122,7 @@ async fn search_is_regex_sorted_and_returns_the_matched_text() {
         })
         .collect();
     rgp.sort();
-    let mine: Vec<(String, u64)> = hits(&a, &base).into_iter().map(|h| (h.path, h.line)).collect();
+    let mine: Vec<(String, u64)> = hits(&a).into_iter().map(|h| (h.path, h.line)).collect();
     assert_eq!(mine, rgp);
 }
 
@@ -1021,25 +1133,27 @@ async fn search_literal_ignore_case_and_glob() {
     corpus(&fx);
     let base = fx.rel("s");
     let lit = fx.get("/v1/files/search", &[("path", &base), ("q", "foo(1)"), ("literal", "true")], &[]).await;
-    let got: Vec<(String, u64)> = hits(&lit, &base).into_iter().map(|h| (h.path, h.line)).collect();
+    let got: Vec<(String, u64)> = hits(&lit).into_iter().map(|h| (h.path, h.line)).collect();
     assert_eq!(got, [("a.txt".to_string(), 5)]);
     // As a regex, `foo(1)` is `foo1`: no hit.
     let re = fx.get("/v1/files/search", &[("path", &base), ("q", "foo(1)")], &[]).await;
-    assert!(hits(&re, &base).is_empty());
+    assert!(hits(&re).is_empty());
     let ic = fx.get("/v1/files/search", &[("path", &base), ("q", "foo bar"), ("ignore_case", "true")], &[]).await;
-    let h = hits(&ic, &base);
+    let h = hits(&ic);
     assert_eq!(h.len(), 1);
     assert_eq!((h[0].path.as_str(), h[0].line, h[0].text.as_str()), ("a.txt", 4, "FOO bar"));
     let cs = fx.get("/v1/files/search", &[("path", &base), ("q", "foo bar")], &[]).await;
-    assert!(hits(&cs, &base).is_empty(), "case-sensitive by default");
+    assert!(hits(&cs).is_empty(), "case-sensitive by default");
     let g = fx.get("/v1/files/search", &[("path", &base), ("q", "foo"), ("glob", "*.rs")], &[]).await;
-    let got: Vec<String> = hits(&g, &base).into_iter().map(|h| h.path).collect();
+    let got: Vec<String> = hits(&g).into_iter().map(|h| h.path).collect();
     assert_eq!(got, ["sub/b.rs", "sub/b.rs"]);
     let x = fx.get("/v1/files/search", &[("path", &base), ("q", "foo"), ("glob", "!*.rs")], &[]).await;
-    assert!(hits(&x, &base).iter().all(|h| !h.path.ends_with(".rs")));
+    assert!(hits(&x).iter().all(|h| !h.path.ends_with(".rs")));
     // The root may be a file.
     let f = fx.get("/v1/files/search", &[("path", &fx.rel("s/c.txt")), ("q", "foo")], &[]).await;
-    assert_eq!(hits(&f, &fx.rel("s/c.txt")).len(), 1);
+    let h = hits(&f);
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].path, fx.rel("s/c.txt"), "a file root: the path as requested");
 }
 
 /// row: 24
@@ -1050,7 +1164,7 @@ async fn search_returns_context_lines() {
     std::fs::write(fx.p("s/f.txt"), "1\n2\n3 needle\n4\n5\n6\n7\n8 needle\n9\n").unwrap();
     let base = fx.rel("s");
     let a = fx.get("/v1/files/search", &[("path", &base), ("q", "needle"), ("before", "1"), ("after", "2")], &[]).await;
-    let got: Vec<(u64, String, bool)> = hits(&a, &base).into_iter().map(|h| (h.line, h.text, h.is_match)).collect();
+    let got: Vec<(u64, String, bool)> = hits(&a).into_iter().map(|h| (h.line, h.text, h.is_match)).collect();
     let w = |l: u64, t: &str, m: bool| (l, t.to_string(), m);
     assert_eq!(
         got,
@@ -1058,7 +1172,7 @@ async fn search_returns_context_lines() {
     );
     // Without context only the matches.
     let b = fx.get("/v1/files/search", &[("path", &base), ("q", "needle")], &[]).await;
-    assert_eq!(hits(&b, &base).len(), 2);
+    assert_eq!(hits(&b).len(), 2);
     // The RPC's `rg -B1 -A2` shows the same lines.
     let (_, rg) = fx.exec(&format!("rg -n -B1 -A2 needle {}", fx.abs("s/f.txt"))).await;
     let n = String::from_utf8(rg).unwrap().lines().filter(|l| !l.starts_with("--")).count();
@@ -1075,18 +1189,41 @@ async fn search_limit_truncates() {
     }
     let base = fx.rel("s");
     let a = fx.get("/v1/files/search", &[("path", &base), ("q", "hit"), ("limit", "4")], &[]).await;
-    let got: Vec<(String, u64)> = hits(&a, &base).into_iter().map(|h| (h.path, h.line)).collect();
+    let got: Vec<(String, u64)> = hits(&a).into_iter().map(|h| (h.path, h.line)).collect();
     assert_eq!(got.len(), 4);
     assert_eq!(a.json()["truncated"], true);
     // Whatever it kept is sorted, and is the head of the full answer.
     let all = fx.get("/v1/files/search", &[("path", &base), ("q", "hit")], &[]).await;
-    let full: Vec<(String, u64)> = hits(&all, &base).into_iter().map(|h| (h.path, h.line)).collect();
+    let full: Vec<(String, u64)> = hits(&all).into_iter().map(|h| (h.path, h.line)).collect();
     assert_eq!(full.len(), 6);
     assert_eq!(all.json()["truncated"], false);
     assert_eq!(got, full[..4], "the first four by (path, line)");
     let exact = fx.get("/v1/files/search", &[("path", &base), ("q", "hit"), ("limit", "6")], &[]).await;
-    assert_eq!(hits(&exact, &base).len(), 6);
+    assert_eq!(hits(&exact).len(), 6);
     assert_eq!(exact.json()["truncated"], false, "a limit that is not exceeded truncates nothing");
+}
+
+/// row: 24
+#[tokio::test]
+async fn search_limit_defaults_to_100_and_a_long_line_is_clipped() {
+    let fx = Fx::new();
+    std::fs::create_dir(fx.p("s")).unwrap();
+    let many: String = (0..150).map(|i| format!("hit {i}\n")).collect();
+    std::fs::write(fx.p("s/many.txt"), many).unwrap();
+    let base = fx.rel("s");
+    let a = fx.get("/v1/files/search", &[("path", &base), ("q", "hit")], &[]).await;
+    let h = hits(&a);
+    assert_eq!(h.len(), 100, "the default limit counts matches");
+    assert_eq!(h[99].line, 100);
+    assert_eq!(a.json()["truncated"], true);
+    // A line of 2000 characters is clipped to 500.
+    std::fs::remove_file(fx.p("s/many.txt")).unwrap();
+    std::fs::write(fx.p("s/long.txt"), format!("needle{}\n", "x".repeat(1994))).unwrap();
+    let b = fx.get("/v1/files/search", &[("path", &base), ("q", "needle")], &[]).await;
+    let h = hits(&b);
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0].text.chars().count(), 500, "clipped at 500 characters");
+    assert!(h[0].text.starts_with("needle"));
 }
 
 /// row: 24
@@ -1099,10 +1236,13 @@ async fn search_bad_requests_are_400() {
     is_err(&fx.get("/v1/files/search", &[("path", &path), ("q", "(")], &[]).await, 400, "invalid_query");
     // The same text is fine as a literal.
     let ok = fx.get("/v1/files/search", &[("path", &path), ("q", "("), ("literal", "true")], &[]).await;
-    assert!(hits(&ok, &path).is_empty());
-    let none = fx.get("/v1/files/search", &[("path", &path)], &[]).await;
-    assert_eq!(none.status, 400);
-    assert_eq!(none.json()["error"]["code"], "invalid_query");
+    assert!(hits(&ok).is_empty());
+    is_err(&fx.get("/v1/files/search", &[("path", &path)], &[]).await, 400, "invalid_query");
+    is_err(&fx.get("/v1/files/search", &[("q", "x")], &[]).await, 400, "missing_path");
+    for (k, v) in [("limit", "x"), ("before", "-1"), ("after", "1.5")] {
+        let a = fx.get("/v1/files/search", &[("path", &path), ("q", "x"), (k, v)], &[]).await;
+        is_err(&a, 400, "invalid_request");
+    }
     is_err(&fx.get("/v1/files/search", &[("path", &fx.rel("missing")), ("q", "x")], &[]).await, 404, "not_found");
     is_err(&fx.get("/v1/files/search", &[("path", &path), ("q", "x"), ("glob", "[")], &[]).await, 400, "invalid_query");
 }
@@ -1209,6 +1349,7 @@ async fn archive_get_round_trips_a_tree() {
     let a = fx.get("/v1/files/archive", &[("path", &fx.rel("src"))], &[]).await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body[..a.body.len().min(300)]));
     assert_eq!(a.header("content-type"), Some("application/x-tar"));
+    assert_eq!(a.header("transfer-encoding"), Some("chunked"));
     let out = fx.top.join("extracted");
     untar(&a.body, &out);
     let (want, got) = (snapshot(&fx.p("src")), snapshot(&out));
@@ -1261,13 +1402,13 @@ async fn archive_put_unpacks_a_tree_keeping_modes_and_mtimes() {
     let a = fx
         .put("/v1/files/archive", &[("path", &fx.rel("dest/nested"))], &[("Content-Type", "application/x-tar")], &body)
         .await;
-    is_written(&a);
+    is_unpacked(&a);
     assert_eq!(snapshot(&fx.p("dest/nested")), snapshot(&fx.p("src")));
     // Unpacking again over what is there is the same result.
     let b = fx
         .put("/v1/files/archive", &[("path", &fx.rel("dest/nested"))], &[("Content-Type", "application/x-tar")], &body)
         .await;
-    is_written(&b);
+    is_unpacked(&b);
     assert_eq!(snapshot(&fx.p("dest/nested")), snapshot(&fx.p("src")));
     // The RPC sees the tree the same way.
     let (code, out) = fx.exec(&format!("cd {} && find . | sort", fx.abs("dest/nested"))).await;
@@ -1281,10 +1422,11 @@ async fn archive_put_unpacks_a_tree_keeping_modes_and_mtimes() {
 async fn archive_errors() {
     let fx = Fx::new();
     is_err(&fx.get("/v1/files/archive", &[("path", &fx.rel("missing"))], &[]).await, 404, "not_found");
+    is_err(&fx.get("/v1/files/archive", &[], &[]).await, 400, "missing_path");
     // Not a tar at all.
     let a = fx.put("/v1/files/archive", &[("path", &fx.rel("dest"))], &[("Content-Type", "application/x-tar")], &noise(2000, 1)).await;
-    assert_eq!(a.status, 400, "{}", String::from_utf8_lossy(&a.body));
-    assert!(a.json()["error"]["code"].is_string());
+    is_err(&a, 400, "invalid_archive");
+    assert!(!fx.p("dest").exists(), "nothing was made");
     // Members that would land outside the destination are refused, and nothing escapes.
     for (label, members) in [
         ("dotdot", tar_member("../escape.txt", b'0', 0o644, "", b"out")),
@@ -1297,13 +1439,74 @@ async fn archive_errors() {
         let r = fx
             .put("/v1/files/archive", &[("path", &fx.rel("dest"))], &[("Content-Type", "application/x-tar")], &tar_end(members))
             .await;
-        assert_eq!(r.status, 400, "{label}: {}", String::from_utf8_lossy(&r.body));
-        assert!(r.json()["error"]["code"].is_string(), "{label}");
+        is_err(&r, 400, "invalid_archive");
         for p in ["escape.txt", "abs-escape.txt", "through.txt"] {
             assert!(!fx.p(p).exists(), "{label}: {p} escaped");
-            assert!(!fx.p(&format!("dest/{p}")).exists() || label == "through a link");
+            assert!(!fx.p(&format!("dest/{p}")).exists(), "{label}: {p} landed in dest");
         }
+        assert!(!fx.p("dest").exists(), "{label}: the refused archive made its destination");
     }
+}
+
+/// row: 25
+#[tokio::test]
+async fn archive_put_merges_into_the_target_keeping_its_other_files() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.p("dest/sub")).unwrap();
+    std::fs::write(fx.p("dest/keep.txt"), b"mine").unwrap();
+    std::fs::write(fx.p("dest/sub/old.txt"), b"old").unwrap();
+    std::fs::write(fx.p("dest/sub/replaced.txt"), b"before").unwrap();
+    let before = snapshot(&fx.p("dest"));
+    let body = tar_end(
+        [
+            tar_member("sub/", b'5', 0o755, "", b""),
+            tar_member("sub/replaced.txt", b'0', 0o600, "", b"after"),
+            tar_member("sub/new.txt", b'0', 0o644, "", b"new"),
+            tar_member("top.txt", b'0', 0o644, "", b"top"),
+        ]
+        .concat(),
+    );
+    let a = fx.put("/v1/files/archive", &[("path", &fx.rel("dest"))], &[("Content-Type", "application/x-tar")], &body).await;
+    is_unpacked(&a);
+    let after = snapshot(&fx.p("dest"));
+    for kept in ["keep.txt", "sub/old.txt"] {
+        assert_eq!(after.get(kept), before.get(kept), "{kept} is the target's own and stays as it was");
+    }
+    assert_eq!(std::fs::read(fx.p("dest/sub/replaced.txt")).unwrap(), b"after");
+    assert_eq!(std::fs::metadata(fx.p("dest/sub/replaced.txt")).unwrap().mode() & 0o7777, 0o600);
+    assert_eq!(std::fs::read(fx.p("dest/sub/new.txt")).unwrap(), b"new");
+    assert_eq!(std::fs::read(fx.p("dest/top.txt")).unwrap(), b"top");
+    assert_eq!(after.len(), 6, "{:?}", after.keys().collect::<Vec<_>>());
+    assert_eq!(names(&fx.work), ["dest"], "no staging directory is left");
+    // The RPC's tar extracts over a directory the same way (bulk.rs): the same files survive.
+    std::fs::create_dir_all(fx.p("viarpc/sub")).unwrap();
+    std::fs::write(fx.p("viarpc/keep.txt"), b"mine").unwrap();
+    untar(&body, &fx.p("viarpc"));
+    assert_eq!(std::fs::read(fx.p("viarpc/keep.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(fx.p("viarpc/top.txt")).unwrap(), b"top");
+}
+
+/// row: 25
+#[tokio::test]
+async fn archive_put_of_a_file_over_a_directory_is_409_and_touches_nothing() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.p("dest/clash/inside")).unwrap();
+    std::fs::write(fx.p("dest/clash/inside/f"), b"precious").unwrap();
+    std::fs::write(fx.p("dest/other.txt"), b"other").unwrap();
+    let before = snapshot(&fx.p("dest"));
+    // `fine.txt` comes first and would apply; `clash` is a file in the tar and a directory on disk.
+    let body = tar_end(
+        [
+            tar_member("fine.txt", b'0', 0o644, "", b"fine"),
+            tar_member("other.txt", b'0', 0o644, "", b"changed"),
+            tar_member("clash", b'0', 0o644, "", b"i am a file"),
+        ]
+        .concat(),
+    );
+    let a = fx.put("/v1/files/archive", &[("path", &fx.rel("dest"))], &[("Content-Type", "application/x-tar")], &body).await;
+    is_err(&a, 409, "archive_conflict");
+    assert_eq!(snapshot(&fx.p("dest")), before, "the target is exactly as it was");
+    assert_eq!(names(&fx.work), ["dest"], "no staging directory is left");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1317,16 +1520,16 @@ async fn under_run_as_files_are_written_as_that_user() {
     let nobody = std::fs::metadata("/proc/self").map(|_| 65534u32).unwrap();
     let (code, id) = fx.exec("id -u").await;
     assert_eq!((code, String::from_utf8(id).unwrap().trim()), (0, "65534"), "commands run as nobody");
-    is_written(&fx.write("made/by/put.txt", b"mine").await);
+    fx.wrote("made/by/put.txt", b"mine", true).await;
     for p in ["made", "made/by", "made/by/put.txt"] {
         assert_eq!(std::fs::metadata(fx.p(p)).unwrap().uid(), nobody, "{p} is owned by the run-as user");
     }
     // Replacing a file keeps it theirs.
-    is_written(&fx.write("made/by/put.txt", b"again").await);
+    fx.wrote("made/by/put.txt", b"again", false).await;
     assert_eq!(std::fs::metadata(fx.p("made/by/put.txt")).unwrap().uid(), nobody);
     // An unpacked archive is theirs too.
     let body = tar_end([tar_member("d/", b'5', 0o755, "", b""), tar_member("d/f", b'0', 0o644, "", b"x")].concat());
-    is_written(&fx.put("/v1/files/archive", &[("path", &fx.rel("unpacked"))], &[("Content-Type", "application/x-tar")], &body).await);
+    is_unpacked(&fx.put("/v1/files/archive", &[("path", &fx.rel("unpacked"))], &[("Content-Type", "application/x-tar")], &body).await);
     for p in ["unpacked", "unpacked/d", "unpacked/d/f"] {
         assert_eq!(std::fs::metadata(fx.p(p)).unwrap().uid(), nobody, "{p}");
     }
@@ -1349,6 +1552,11 @@ async fn under_run_as_what_only_root_can_read_is_403() {
     is_err(&fx.read("mine").await, 403, "permission_denied");
     is_err(&fx.read("rootfile").await, 403, "permission_denied");
     is_err(&fx.read("locked/f").await, 403, "permission_denied");
+    // A write it may not make: replacing root's file, creating in root's directory.
+    is_err(&fx.write("rootfile", b"nope").await, 403, "permission_denied");
+    is_err(&fx.write("locked/new", b"nope").await, 403, "permission_denied");
+    let shown = Command::new("sudo").args(["-n", "cat"]).arg(fx.p("rootfile")).output().unwrap();
+    assert_eq!(shown.stdout, b"s\n", "root's file is as it was");
     let (code, _) = fx.exec(&format!("cat -- {} 2>/dev/null", fx.abs("rootfile"))).await;
     assert_ne!(code, 0, "the RPC, as nobody, cannot read it either");
     // The directory only root enters cannot be listed, searched or archived.

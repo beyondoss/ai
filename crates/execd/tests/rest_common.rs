@@ -180,7 +180,7 @@ async fn openapi_json_lists_every_route_in_the_design() {
 
     // The document is behind the same bearer.
     for headers in [vec![], vec![("Authorization", "Bearer nope")]] {
-        let a = support::http::send(f.execd.addr.into(), "GET", "/openapi.json", &headers, b"").await;
+        let a = Rest::new(f.execd.addr.into(), None).call("GET", "/openapi.json", &headers, b"").await;
         assert_error(&a, 401, "unauthorized");
     }
 }
@@ -195,7 +195,7 @@ async fn livez_and_healthz_are_unchanged_and_have_no_v1_copy() {
     for path in ["/livez", "/healthz"] {
         for method in ["GET", "HEAD"] {
             // No bearer, a bearer set on the server: still answered.
-            let a = support::http::send(addr, method, path, &[], b"").await;
+            let a = Rest::new(addr, None).call(method, path, &[], b"").await;
             assert_eq!(a.status, 200, "{method} {path}");
             assert!(a.header("content-type").unwrap().starts_with("application/json"));
             if method == "GET" {
@@ -203,7 +203,7 @@ async fn livez_and_healthz_are_unchanged_and_have_no_v1_copy() {
             }
         }
         // A POST to either is an authenticated exec, as ever.
-        let a = support::http::send(addr, "POST", path, &[], sh("true").to_string().as_bytes()).await;
+        let a = Rest::new(addr, None).call("POST", path, &[], sh("true").to_string().as_bytes()).await;
         assert_eq!(a.status, 401, "POST {path} needs the bearer");
         assert_eq!(a.json(), json!({ "error": "unauthorized" }), "the RPC's shape");
         let a = f.rest.rpc(&sh("true")).await; // sanity: the RPC works with the bearer
@@ -213,7 +213,7 @@ async fn livez_and_healthz_are_unchanged_and_have_no_v1_copy() {
     }
     // `/v1` has no copy of them: the bearer is checked, then the path is unknown.
     for path in ["/v1/livez", "/v1/healthz"] {
-        let a = support::http::send(addr, "GET", path, &[], b"").await;
+        let a = Rest::new(addr, None).call("GET", path, &[], b"").await;
         assert_error(&a, 401, "unauthorized");
         let a = f.rest.call("GET", path, &[], b"").await;
         assert_error(&a, 404, "not_found");
@@ -287,13 +287,13 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
     for (method, path) in ROUTES {
         let (target, body) = effect_request(&dir, method, path);
         for (name, headers) in &variants {
-            let a = support::http::send(addr, method, &target, headers, &body).await;
+            let a = Rest::new(addr, None).call(method, &target, headers, &body).await;
             assert_eq!(a.status, 401, "{method} {path} with {name}");
             assert_error(&a, 401, "unauthorized");
         }
     }
     // An unknown /v1 path is also refused before it is looked up.
-    let a = support::http::send(addr, "GET", "/v1/no-such-route", &[], b"").await;
+    let a = Rest::new(addr, None).call("GET", "/v1/no-such-route", &[], b"").await;
     assert_error(&a, 401, "unauthorized");
 
     // Nothing happened.

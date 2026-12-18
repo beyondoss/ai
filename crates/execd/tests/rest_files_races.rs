@@ -4,24 +4,28 @@
 //! route at all (INVENTORY-FILES §2), and the exec-based ShellFs stat-then-write has the wide race K4 closes. So
 //! these tests assert the REST contract alone (DESIGN.md "Files", "New decisions" K4/K5), against a real execd.
 //!
+//! The K5 tests sync on the path's write lock, never on time: an upload holds the path's lock until it commits or
+//! cleans up (DESIGN.md K5), so once a later write to the same path is answered, the upload is over and its end
+//! state is the state to assert.
+//!
 //! K4 guarantees one winner among REST writers; it promises nothing against writers outside execd, so no test
 //! here writes through the filesystem while a REST write is in flight.
 mod support;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use support::Execd;
-use support::http::{Answer, parse, request, send};
+use support::http::{Answer, request};
+use support::rest::{Rest, assert_error};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ROUNDS: usize = 200;
 const BODY: usize = 256 * 1024;
 
-fn addr(e: &Execd) -> SocketAddr {
-    SocketAddr::V4(e.addr)
+fn rest(e: &Execd) -> Rest {
+    Rest::new(e.addr.into(), None)
 }
 
 fn files_url(p: &Path) -> String {
@@ -37,39 +41,29 @@ fn blob(fill: u8) -> Vec<u8> {
     vec![fill; BODY]
 }
 
-async fn put(a: SocketAddr, p: &Path, headers: &[(&str, &str)], body: &[u8]) -> Answer {
+async fn put(r: &Rest, p: &Path, headers: &[(&str, &str)], body: &[u8]) -> Answer {
     let mut h = vec![("Content-Type", "application/octet-stream")];
     h.extend_from_slice(headers);
-    send(a, "PUT", &files_url(p), &h, body).await
+    r.call_big("PUT", &files_url(p), &h, body).await
 }
 
 /// The ETag a GET of `p` returns.
-async fn etag(a: SocketAddr, p: &Path) -> String {
-    let r = send(a, "GET", &files_url(p), &[], b"").await;
-    assert_eq!(r.status, 200, "GET {}: {}", p.display(), String::from_utf8_lossy(&r.body));
-    r.header("ETag").expect("GET returns an ETag").to_string()
+async fn etag(r: &Rest, p: &Path) -> String {
+    let a = r.call("GET", &files_url(p), &[], b"").await;
+    assert_eq!(a.status, 200, "GET {}: {}", p.display(), String::from_utf8_lossy(&a.body));
+    a.header("ETag").expect("GET returns an ETag").to_string()
 }
 
-/// [`send`] for a large body: a server that answers early and closes (a missing route, a refused upload) breaks
-/// the write, which is its answer to read, not a harness failure.
-async fn send_big(a: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
-    let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
-    let _ = sock.write_all(&request(method, path, headers, body)).await;
-    let mut raw = Vec::new();
-    let _ = sock.read_to_end(&mut raw).await;
-    parse(&raw)
-}
-
-fn is_ok(r: &Answer) -> bool {
-    (200..300).contains(&r.status)
+/// Exactly the status a write that lost no race answers: `201` when it made the file, `200` when it replaced one.
+fn assert_won(a: &Answer, status: u16) {
+    assert_eq!(a.status, status, "{}", String::from_utf8_lossy(&a.body));
 }
 
 fn assert_precondition_failed(r: &Answer) {
-    assert_eq!(r.status, 412, "{}", String::from_utf8_lossy(&r.body));
-    assert_eq!(r.json()["error"]["code"], "precondition_failed");
+    assert_error(r, 412, "precondition_failed");
 }
 
-/// No `.tmp`-like leftovers: the directory holds exactly `expected`.
+/// The directory holds exactly these names, sorted: no `.tmp`-like leftovers.
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -84,33 +78,38 @@ fn names(dir: &Path) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_if_match_has_one_winner() {
     let e = Execd::start(&[], &[]);
-    let a = addr(&e);
+    let a = rest(&e);
     let p = e.dir.path().join("cas.bin");
-    assert!(is_ok(&put(a, &p, &[], &blob(0)).await));
+    assert_won(&put(&a, &p, &[], &blob(0)).await, 201);
     for round in 0..ROUNDS {
-        let tag = etag(a, &p).await;
+        let tag = etag(&a, &p).await;
         let (x, y) = (blob(1 + (round % 100) as u8 * 2), blob(2 + (round % 100) as u8 * 2));
         let (px, py) = (p.clone(), p.clone());
         let (tx, ty) = (tag.clone(), tag.clone());
         let (bx, by) = (x.clone(), y.clone());
-        let hx = tokio::spawn(async move { put(a, &px, &[("If-Match", &tx)], &bx).await });
-        let hy = tokio::spawn(async move { put(a, &py, &[("If-Match", &ty)], &by).await });
+        let (ax, ay) = (a.clone(), a.clone());
+        let hx = tokio::spawn(async move { put(&ax, &px, &[("If-Match", &tx)], &bx).await });
+        let hy = tokio::spawn(async move { put(&ay, &py, &[("If-Match", &ty)], &by).await });
         let (rx, ry) = (hx.await.unwrap(), hy.await.unwrap());
+        let x_won = rx.status == 200;
         assert_eq!(
-            is_ok(&rx) as u8 + is_ok(&ry) as u8,
+            (rx.status == 200) as u8 + (ry.status == 200) as u8,
             1,
-            "round {round}: exactly one 2xx, got {} and {}",
+            "round {round}: exactly one 200, got {} and {}",
             rx.status,
             ry.status
         );
-        let (winner, loser) = if is_ok(&rx) { (&x, &rx) } else { (&y, &ry) };
-        let _ = loser;
-        assert_precondition_failed(if is_ok(&rx) { &ry } else { &rx });
+        let winner = if x_won { &x } else { &y };
+        assert_precondition_failed(if x_won { &ry } else { &rx });
         assert!(
             std::fs::read(&p).unwrap() == *winner,
             "round {round}: the file is not exactly the winner's bytes"
         );
-        assert_eq!(names(e.dir.path()).iter().filter(|n| n.contains("cas.bin")).count(), 1, "no temp beside it");
+        assert_eq!(
+            names(e.dir.path()).iter().filter(|n| n.contains("cas.bin")).count(),
+            1,
+            "no temp beside it"
+        );
     }
 }
 
@@ -119,58 +118,58 @@ async fn same_if_match_has_one_winner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_create_only_has_one_winner() {
     let e = Execd::start(&[], &[]);
-    let a = addr(&e);
+    let a = rest(&e);
     for round in 0..ROUNDS {
         let p = e.dir.path().join(format!("new-{round}.bin"));
         let (x, y) = (blob(0x11), blob(0x22));
         let (px, py) = (p.clone(), p.clone());
         let (bx, by) = (x.clone(), y.clone());
-        let hx = tokio::spawn(async move { put(a, &px, &[("If-None-Match", "*")], &bx).await });
-        let hy = tokio::spawn(async move { put(a, &py, &[("If-None-Match", "*")], &by).await });
+        let (ax, ay) = (a.clone(), a.clone());
+        let hx = tokio::spawn(async move { put(&ax, &px, &[("If-None-Match", "*")], &bx).await });
+        let hy = tokio::spawn(async move { put(&ay, &py, &[("If-None-Match", "*")], &by).await });
         let (rx, ry) = (hx.await.unwrap(), hy.await.unwrap());
+        let x_won = rx.status == 201;
         assert_eq!(
-            is_ok(&rx) as u8 + is_ok(&ry) as u8,
+            (rx.status == 201) as u8 + (ry.status == 201) as u8,
             1,
-            "round {round}: exactly one 2xx, got {} and {}",
+            "round {round}: exactly one 201, got {} and {}",
             rx.status,
             ry.status
         );
-        assert_precondition_failed(if is_ok(&rx) { &ry } else { &rx });
-        let winner = if is_ok(&rx) { &x } else { &y };
+        assert_precondition_failed(if x_won { &ry } else { &rx });
+        let winner = if x_won { &x } else { &y };
         assert!(std::fs::read(&p).unwrap() == *winner, "round {round}: not exactly the winner's bytes");
     }
 }
 
 /// An unconditional write racing an `If-Match` write never tears the file: after both finish it is wholly one
-/// writer's bytes, and an `If-Match` answer of 2xx or 412 only.
+/// writer's bytes. The unconditional write answers `200` and its bytes are the file; the `If-Match` one answers `200`
+/// (it ran first) or `412` (it ran after, with a stale tag).
 /// row: K4
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unconditional_write_racing_if_match_never_tears() {
     let e = Execd::start(&[], &[]);
-    let a = addr(&e);
+    let a = rest(&e);
     let p = e.dir.path().join("mix.bin");
-    assert!(is_ok(&put(a, &p, &[], &blob(0)).await));
+    assert_won(&put(&a, &p, &[], &blob(0)).await, 201);
     for round in 0..ROUNDS {
-        let tag = etag(a, &p).await;
+        let tag = etag(&a, &p).await;
         let (x, y) = (blob(0x33), blob(0x44));
         let (px, py) = (p.clone(), p.clone());
         let (bx, by) = (x.clone(), y.clone());
-        let hx = tokio::spawn(async move { put(a, &px, &[], &bx).await });
-        let hy = tokio::spawn(async move { put(a, &py, &[("If-Match", &tag)], &by).await });
+        let (ax, ay) = (a.clone(), a.clone());
+        let hx = tokio::spawn(async move { put(&ax, &px, &[], &bx).await });
+        let hy = tokio::spawn(async move { put(&ay, &py, &[("If-Match", &tag)], &by).await });
         let (rx, ry) = (hx.await.unwrap(), hy.await.unwrap());
-        assert!(is_ok(&rx), "round {round}: the unconditional write got {}", rx.status);
-        if !is_ok(&ry) {
+        assert_won(&rx, 200);
+        // The unconditional write always lands: an `If-Match` write that won ran before it (its tag was the file's
+        // tag only until then), and one that ran after it holds a stale tag and is refused. Either way the
+        // unconditional bytes are the file, whole.
+        if ry.status != 200 {
             assert_precondition_failed(&ry);
         }
         let got = std::fs::read(&p).unwrap();
-        assert!(got == x || got == y, "round {round}: torn file ({} bytes, mixed fill)", got.len());
-        if is_ok(&ry) {
-            // Both committed; the file is whichever committed last, but one of them whole.
-            assert!(got == x || got == y);
-        } else {
-            // The conditional lost, so the unconditional bytes stand.
-            assert!(got == x, "round {round}: 412 for If-Match but the file is not the unconditional bytes");
-        }
+        assert!(got == x, "round {round}: the file is not exactly the unconditional bytes ({} bytes)", got.len());
     }
 }
 
@@ -238,54 +237,75 @@ fn seed(dir: &Path) {
     std::fs::write(dir.join("old/deep/b.txt"), b"previous b").unwrap();
 }
 
-/// Send the head and the first `sent` bytes of `tar` (declaring all of it), then drop the connection.
-async fn drop_mid_body(a: SocketAddr, d: &Path, tar: &[u8], sent: usize) {
+/// Open a connection, send the head and the first `sent` bytes of `tar` (declaring all of it), and keep it open.
+async fn start_upload(a: std::net::SocketAddr, d: &Path, tar: &[u8], sent: usize) -> tokio::net::TcpStream {
     let head = format!(
         "PUT {} HTTP/1.1\r\nHost: execd\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
         archive_url(d),
         tar.len()
     );
     let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
-    // The server may already have refused and closed; the drop is the point.
-    let _ = sock.write_all(head.as_bytes()).await;
-    let _ = sock.write_all(&tar[..sent]).await;
-    let _ = sock.flush().await;
-    drop(sock);
+    sock.write_all(head.as_bytes()).await.unwrap();
+    sock.write_all(&tar[..sent]).await.unwrap();
+    sock.flush().await.unwrap();
+    sock
 }
 
-/// Watch `parent` until execd has settled the dropped upload: every sample must show `d` as exactly `prev`
-/// (`None` = absent) and, once a sibling temp has been seen, it must go away again. Deadline-bounded.
-fn watch_all_or_nothing(parent: &Path, d: &Path, prev: &Option<BTreeMap<PathBuf, (u32, Vec<u8>)>>, others: &[String]) {
-    let deadline = Instant::now() + Duration::from_millis(1500);
+/// Poll (deadline-bounded) until the server has begun the upload: it has made an entry beside `d` to stage the
+/// tree in. This is observing state, not waiting for time; a drop before it would race the request's start.
+fn until_staging(parent: &Path, d: &Path) {
     let dname = d.file_name().unwrap().to_string_lossy().into_owned();
-    let mut saw_temp = false;
-    while Instant::now() < deadline {
-        let now = names(parent);
-        let temps: Vec<&String> = now.iter().filter(|n| **n != dname && !others.contains(n)).collect();
-        match (&prev, d.exists()) {
-            (Some(p), true) => assert!(snapshot(d) == *p, "the target is not exactly its previous state"),
-            (Some(_), false) => panic!("the target existed before and vanished"),
-            (None, true) => panic!("a partial tree appeared at the target: {:?}", snapshot(d).keys().collect::<Vec<_>>()),
-            (None, false) => {}
-        }
-        if !temps.is_empty() {
-            saw_temp = true;
-        } else if saw_temp {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while names(parent).iter().all(|n| *n == dname) {
+        assert!(Instant::now() < deadline, "the server never began staging the upload beside {}", d.display());
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Wait for the path's write lock, which an upload holds until it commits or cleans up (DESIGN K5), by writing to
+/// the same path and waiting for the answer. The write changes nothing: an existing directory gets an archive with
+/// no entries (`204`, merged into nothing); an absent path gets a write that needs a file that is not there
+/// (`412`). When this returns the earlier upload is over, so its end state is the state to assert. No time-based
+/// wait.
+async fn settle(r: &Rest, d: &Path, existed: bool) {
+    if existed {
+        let empty = vec![0u8; 1024];
+        let a = r
+            .call_big("PUT", &archive_url(d), &[("Content-Type", "application/x-tar")], &empty)
+            .await;
+        assert_eq!(a.status, 204, "an empty archive: {}", String::from_utf8_lossy(&a.body));
+    } else {
+        let a = put(r, d, &[("If-Match", "\"settled\"")], b"x").await;
+        assert_precondition_failed(&a);
+    }
+}
+
+/// `d` is exactly `prev` (`None` = absent), and nothing else is beside it in `parent` but `others`.
+fn assert_all_or_nothing(
+    parent: &Path,
+    d: &Path,
+    prev: &Option<BTreeMap<PathBuf, (u32, Vec<u8>)>>,
+    others: &[String],
+) {
+    let dname = d.file_name().unwrap().to_string_lossy().into_owned();
+    match (prev, d.exists()) {
+        (Some(p), true) => assert!(snapshot(d) == *p, "the target is not exactly its previous state"),
+        (Some(_), false) => panic!("the target existed before and vanished"),
+        (None, true) => panic!("a partial tree appeared at the target: {:?}", snapshot(d).keys().collect::<Vec<_>>()),
+        (None, false) => {}
     }
     let left: Vec<String> = names(parent).into_iter().filter(|n| *n != dname && !others.contains(n)).collect();
     assert!(left.is_empty(), "a temp directory is left beside the target: {left:?}");
 }
 
 /// A client that drops the connection halfway through the tar body leaves an existing target byte-for-byte as it
-/// was, with no temp beside it; the next full upload still works.
+/// was, with no temp beside it; the next full upload still works. The check runs after a write to the same path
+/// has been answered, which it cannot be before the dropped upload released the path.
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_upload_leaves_existing_target_unchanged() {
     let e = Execd::start(&[], &[]);
-    let a = addr(&e);
+    let r = rest(&e);
     let parent = e.dir.path().join("work");
     std::fs::create_dir(&parent).unwrap();
     let d = parent.join("D");
@@ -293,11 +313,16 @@ async fn dropped_upload_leaves_existing_target_unchanged() {
     let prev = Some(snapshot(&d));
     let tar = tar_of(b'N');
     for fraction in [4, 2] {
-        drop_mid_body(a, &d, &tar, tar.len() / fraction).await;
-        watch_all_or_nothing(&parent, &d, &prev, &[]);
+        let sock = start_upload(r.addr, &d, &tar, tar.len() / fraction).await;
+        until_staging(&parent, &d);
+        drop(sock);
+        settle(&r, &d, true).await;
+        assert_all_or_nothing(&parent, &d, &prev, &[]);
     }
-    let r = send_big(a, "PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar).await;
-    assert!(is_ok(&r), "a full upload after the drops: {} {}", r.status, String::from_utf8_lossy(&r.body));
+    let a = r
+        .call_big("PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar)
+        .await;
+    assert_eq!(a.status, 204, "a full upload after the drops: {}", String::from_utf8_lossy(&a.body));
     assert_eq!(std::fs::read(d.join("big.bin")).unwrap().len(), 4 * 1024 * 1024);
     assert_eq!(std::fs::read(d.join("sub/f3.txt")).unwrap(), b"new 78 3");
 }
@@ -307,33 +332,39 @@ async fn dropped_upload_leaves_existing_target_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_upload_leaves_new_target_absent() {
     let e = Execd::start(&[], &[]);
-    let a = addr(&e);
+    let r = rest(&e);
     let parent = e.dir.path().join("work");
     std::fs::create_dir(&parent).unwrap();
     let d = parent.join("D");
     let tar = tar_of(b'M');
-    for fraction in [4, 2, 1] {
-        // fraction 1 sends the whole body minus its last block: still a short body.
-        let sent = if fraction == 1 { tar.len() - 512 } else { tar.len() / fraction };
-        drop_mid_body(a, &d, &tar, sent).await;
-        watch_all_or_nothing(&parent, &d, &None, &[]);
+    // A quarter, a half, and all but the last block: still short bodies.
+    for sent in [tar.len() / 4, tar.len() / 2, tar.len() - 512] {
+        let sock = start_upload(r.addr, &d, &tar, sent).await;
+        until_staging(&parent, &d);
+        drop(sock);
+        settle(&r, &d, false).await;
+        assert_all_or_nothing(&parent, &d, &None, &[]);
     }
-    let r = send_big(a, "PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar).await;
-    assert!(is_ok(&r), "a full upload after the drops: {} {}", r.status, String::from_utf8_lossy(&r.body));
+    let a = r
+        .call_big("PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar)
+        .await;
+    assert_eq!(a.status, 204, "a full upload after the drops: {}", String::from_utf8_lossy(&a.body));
+    assert_eq!(std::fs::read(d.join("sub/f3.txt")).unwrap(), b"new 77 3");
 }
 
-/// A corrupt tar is `400` and leaves an existing target as it was, or an absent one absent, with no temp.
+/// A corrupt tar is `400 invalid_archive` and leaves an existing target as it was, or an absent one absent, with no
+/// temp.
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn corrupt_tar_is_400_and_leaves_nothing() {
+async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
     let e = Execd::start(&[], &[]);
-    let a = addr(&e);
+    let r = rest(&e);
     let parent = e.dir.path().join("work");
     std::fs::create_dir(&parent).unwrap();
     let existing = parent.join("D");
     seed(&existing);
     let absent = parent.join("E");
-    let prev = snapshot(&existing);
+    let prev = Some(snapshot(&existing));
 
     let mut bad_sum = tar_of(b'C');
     bad_sum[148..156].copy_from_slice(b"0000001\0"); // wrong checksum in the first header
@@ -344,13 +375,81 @@ async fn corrupt_tar_is_400_and_leaves_nothing() {
 
     for (what, body) in [("bad checksum", bad_sum), ("garbage header mid-archive", garbage_mid), ("not a tar", junk)] {
         for target in [&existing, &absent] {
-            let r = send_big(a, "PUT", &archive_url(target), &[("Content-Type", "application/x-tar")], &body).await;
-            assert_eq!(r.status, 400, "{what}: {}", String::from_utf8_lossy(&r.body));
-            let code = r.json()["error"]["code"].as_str().unwrap_or("").to_string();
-            assert!(!code.is_empty(), "{what}: standard error shape");
+            let a = r
+                .call_big("PUT", &archive_url(target), &[("Content-Type", "application/x-tar")], &body)
+                .await;
+            assert_error(&a, 400, "invalid_archive");
         }
-        assert!(snapshot(&existing) == prev, "{what}: the existing target changed");
+        settle(&r, &existing, true).await;
+        settle(&r, &absent, false).await;
+        assert_all_or_nothing(&parent, &existing, &prev, &[]);
         assert!(!absent.exists(), "{what}: the absent target appeared");
         assert_eq!(names(&parent), ["D"], "{what}: a temp directory is left beside the target");
     }
+}
+
+/// Execd dies in the middle of applying an archive (`EXECD_TEST_FAULT`, `archive_apply=exit`: after the apply is
+/// journaled in the state directory and its first rename is done). The next execd on the same `EXECD_STATE_DIR`
+/// rolls the apply forward: the archive is fully applied (new and replaced files exact, the target's other files
+/// kept), and no staging directory remains beside the target.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let fault = root.path().join("fault");
+    std::fs::write(&fault, "archive_apply=exit\n").unwrap();
+    let settings = [("EXECD_STATE_DIR", state.to_str().unwrap())];
+    let parent = root.path().join("work");
+    std::fs::create_dir(&parent).unwrap();
+    let d = parent.join("D");
+    seed(&d);
+    // `sub/f0.txt` replaces nothing; `keep.txt` is the target's own and is not in the tar.
+    let before = snapshot(&d);
+    let tar = tar_of(b'R');
+
+    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    {
+        // The server dies mid-answer: send the whole upload and read whatever comes, which may be nothing.
+        let mut sock = tokio::net::TcpStream::connect(first.addr).await.unwrap();
+        let bytes = request("PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar);
+        let (mut rd, mut wr) = sock.split();
+        let write = async { let _ = wr.write_all(&bytes).await; };
+        let read = async { let mut sink = Vec::new(); let _ = rd.read_to_end(&mut sink).await; };
+        tokio::join!(write, read);
+    }
+    // execd exits by itself at the fault; a server that never reaches it is a failure, not a hang.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = first.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "execd never reached the apply fault");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(status.code(), Some(86), "execd did not exit at the apply fault");
+
+    // The restart, on the same state directory and without the fault.
+    let second = Execd::start(&settings, &[]);
+    let r = rest(&second);
+    // The path's lock is the barrier: once a write to it is answered, recovery is over.
+    settle(&r, &d, true).await;
+    let after = snapshot(&d);
+    for (path, kept) in &before {
+        if path.starts_with("sub") || path == Path::new("big.bin") {
+            continue;
+        }
+        assert_eq!(after.get(path), Some(kept), "{}: the target's other files are kept", path.display());
+    }
+    assert_eq!(after[Path::new("big.bin")], (0o600, vec![b'R'; 4 * 1024 * 1024]), "big.bin applied");
+    assert_eq!(after[Path::new("sub")].0, 0o755, "sub/ applied");
+    for i in 0..64 {
+        let want = format!("new {} {i}", b'R');
+        assert_eq!(
+            after[Path::new(&format!("sub/f{i}.txt"))],
+            (0o640, want.into_bytes()),
+            "sub/f{i}.txt applied in full"
+        );
+    }
+    assert_eq!(names(&parent), ["D"], "a staging directory remains beside the target");
 }
