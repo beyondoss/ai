@@ -3370,13 +3370,24 @@
             "type": "string"
           },
           "notify": {
-            "nullable": true,
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/Notify"
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string",
+                "description": "`https`, or `http` to localhost / 127.0.0.0/8 / [::1]. At most 2048 bytes; no fragment or userinfo."
+              },
+              "token": {
+                "type": "string",
+                "description": "Sent as `Authorization: Bearer <token>`. token68 characters, 1 to 512 bytes. Never echoed."
               }
+            },
+            "required": [
+              "url",
+              "token"
             ],
-            "description": "Set the callback, or `null` to remove it. Absent: unchanged."
+            "additionalProperties": false,
+            "description": "Set the callback, or `null` to remove it. Absent: unchanged. On job end (and once when set, to prove reach) execd POSTs `{\"type\":\"job_ended\",\"scope\":\"..\",\"id\":\"..\"}` here, retrying for about 12 minutes.",
+            "nullable": true
           },
           "pty": {
             "$ref": "#/components/schemas/Pty"
