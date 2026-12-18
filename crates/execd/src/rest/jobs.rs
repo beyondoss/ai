@@ -130,6 +130,8 @@ fn bare() -> Request {
         env: None,
         env_pairs: Vec::new(),
         beat: std::time::Duration::ZERO,
+        // The job ops answer in the RPC's shape; this file renames those answers.
+        rest: false,
     }
 }
 
