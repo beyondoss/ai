@@ -157,6 +157,10 @@ pub(crate) struct Request {
     /// whole number of seconds from 1 to 240, else the server's ([`beat_of`]). Set by the handler.
     #[serde(skip)]
     pub beat: std::time::Duration,
+    /// Set by `POST /v1/exec`: refusals the run itself makes (`stdin` not base64, output over the
+    /// cap) are answered in REST's error shape. The run is the same code.
+    #[serde(skip)]
+    pub rest: bool,
 }
 
 /// The request header a client names its heartbeat interval in, whole seconds (E2B's envd takes the
