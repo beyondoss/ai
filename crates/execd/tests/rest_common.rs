@@ -288,14 +288,25 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
     let dir = f.execd.dir.path().to_path_buf();
     std::fs::write(dir.join("precious"), "keep me").unwrap();
     // A job the unauthenticated calls would stop, signal, delete or wipe.
-    let a = f
+    // Held, so `kept` starts false and an unauthenticated `PATCH {"kept":true}` would show. The stream stays open for
+    // the whole test: a held job lives as long as its connection.
+    let held = json!({
+        "command": "sleep", "args": ["300"],
+        "job": { "op": "start", "id": "keepme", "hold": true }
+    });
+    let mut _hold = f
         .rest
-        .rpc(&json!({
-            "command": "sleep", "args": ["300"],
-            "job": { "op": "start", "id": "keepme" }
-        }))
+        .open("POST", "/", &[("Content-Type", "application/json")], held.to_string().as_bytes())
         .await;
-    assert_eq!(a.status, 200, "{:?}", a.json());
+    let first = _hold.next(Duration::from_secs(10)).await.expect("held start answers");
+    assert!(first["started"].is_u64(), "a started frame: {first:?}");
+    let before = f
+        .rest
+        .rpc(&json!({ "command": "true", "job": { "op": "list" } }))
+        .await
+        .json()["jobs"]
+        .clone();
+    assert_eq!(before[0]["kept"], false, "a held job starts unkept: {before:?}");
 
     let addr: SocketAddr = f.execd.addr.into();
     let tok = format!("Bearer {BEARER}");
@@ -360,6 +371,7 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
         "the job was signalled or stopped"
     );
     assert_eq!(jobs[0]["kept"], false, "the job was patched");
+    assert_eq!(Value::Array(jobs.clone()), before, "an unauthenticated call changed the job's row");
 
     // The same job answers the right bearer: the 401s were about the bearer.
     let a = f.rest.call("GET", "/v1/jobs/keepme", &[], b"").await;
