@@ -133,6 +133,20 @@ Deliberately not on REST, and still served by the RPC exactly as today:
 - **`job_op_hook`**: an embedder extension for unknown `job.op` values. It only means something on the RPC's tagged union. An embedder adds REST routes with the existing `route_hook`.
 - **Multi-id `kill`/`signal`/`remove`**: cut above. The scope DELETE covers "all", N parallel calls cover "some".
 
+## New decisions: kernels, proofs, models
+
+REST calls the existing job kernel for everything except these. Each new decision is a pure function in a product
+kernel (`execd-jobs` or a new file kernel), called by production and by its model, with a Verus proof where the kernel
+is proven, a mutant red in a test calling the real kernel, and the model run in the same change.
+
+| # | Decision | Why it can't live in a handler | Evidence of the race | Check |
+|---|---|---|---|---|
+| K1 | `PATCH` keep with `notify` keep/set/clear | Read-current-then-`keep` loses a concurrent PATCH's notify | RPC `keep` without `notify` clears it, decided in the handler (`jobs.rs:1776`) | kernel event + Stateright model of concurrent PATCHes |
+| K2 | `DELETE ?mark=`: stop and remove only that incarnation, atomically | Check, kill, remove as three steps kills a job restarted under the same id in between | INVENTORY-RPC §5.11, known limitation "a mark does not protect kill against ID reuse" | kernel event, Verus, model with the ID-reuse interleaving |
+| K3 | per-job `signal`/`stop` outcome reason (`sent` / `ended` / `absent`) | A post-hoc table lookup races the job ending | `Ev::Signal` returns only the `sent` list | kernel return value, Verus + mutant |
+| K4 | `If-Match`/`If-None-Match` write commit | Compare-and-set across concurrent writers | ShellFs's stat-then-write has a wider race (INVENTORY-FILES §2) | per-path lock + commit kernel; model with world (disk, external writer) separate from execd's belief; proves one winner among REST writers, documents no guarantee against writers outside execd |
+| K5 | Archive upload is all-or-nothing | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | extract into a sibling temp dir, rename into place; test kills the connection mid-upload |
+
 ## Open implementation questions (answered by measurement or the tests, not here)
 
 - Running file operations as `EXECD_RUN_AS`: reuse `--execd-run-as-helper` (`runas.rs`) or a per-op setfsuid thread. Measure both.
