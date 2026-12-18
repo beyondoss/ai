@@ -50,6 +50,18 @@ struct Side {
     stub: bool,
     /// Extra environment for the server, from `EXEC_BENCH_<side>_ENV=K=V,K=V`.
     env: Vec<(String, String)>,
+    /// The path requests go to (`EXEC_BENCH_<side>_PATH`, default `/exec`; `/v1/exec` is the REST route).
+    path: String,
+}
+
+/// The request path of each running server, by address: the connection helpers take only an address.
+static PATHS: std::sync::Mutex<Vec<(std::net::SocketAddr, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn path_of(addr: std::net::SocketAddr) -> String {
+    let g = PATHS.lock().unwrap();
+    g.iter()
+        .find(|(a, _)| *a == addr)
+        .map_or_else(|| "/exec".to_string(), |(_, p)| p.clone())
 }
 
 struct Server {
@@ -106,6 +118,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        PATHS.lock().unwrap().push((addr, side.path.clone()));
         Ok(Server {
             child,
             addr,
@@ -248,7 +261,8 @@ impl Conn {
         }
         let b = body.to_string();
         let mut msg = format!(
-            "POST /exec HTTP/1.1\r\nHost: bench\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: bench\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            path_of(self.addr),
             b.len()
         )
         .into_bytes();
@@ -865,12 +879,14 @@ async fn main() -> Res<()> {
             // `EXEC_BENCH_A_PLAIN=1`: A is an execd binary too (comparing two builds of it).
             stub: std::env::var_os("EXEC_BENCH_A_PLAIN").is_none(),
             env: side_env("EXEC_BENCH_A_ENV"),
+            path: std::env::var("EXEC_BENCH_A_PATH").unwrap_or_else(|_| "/exec".into()),
         },
         Side {
             name: "B",
             bin: b_bin.into(),
             stub: false,
             env: side_env("EXEC_BENCH_B_ENV"),
+            path: std::env::var("EXEC_BENCH_B_PATH").unwrap_or_else(|_| "/exec".into()),
         },
     ];
     let rounds = env_num("EXEC_BENCH_ROUNDS", 5) as usize;

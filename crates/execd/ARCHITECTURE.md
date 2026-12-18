@@ -71,6 +71,13 @@ anything else wrong is `400 invalid_request`, and a message names a member or a 
 Queries parse through `rest::Query`: an unknown or repeated key is `400 invalid_request`. Each area's file has one `serve(call, op)`;
 a route not yet built answers `501 not_implemented`.
 
+`POST /v1/exec` (`rest/exec.rs`) is the RPC's one-shot and stream with a strict body (`command`, `args`, `cwd`, `env`,
+`timeout_ms`, `stdin`, `stream`; `stdin` with `stream` is `400 invalid_request`). It builds the same `http::Request` the RPC
+parses (same `parse_env`, base64, heartbeat from `Keepalive-Ping-Interval`) with `rest: true` and calls `exec::envelope` or
+`exec::stream`: nothing after the body is restated. The flag only changes the shape of the refusals the run itself makes (`stdin` not
+base64 is `400 invalid_request`, output over the cap is `422 output_too_large`, which under an early-committed `200` is that
+error object as the body).
+
 ## Request flow
 
 ```text

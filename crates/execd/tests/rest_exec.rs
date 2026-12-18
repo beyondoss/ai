@@ -754,3 +754,21 @@ async fn stream_hang_up_kills_the_whole_process_group() {
     drop(s);
     wait_gone(pid, "stream hang-up").await;
 }
+
+/// row: 2
+#[tokio::test]
+async fn stream_refuses_stdin_by_name_and_does_not_run() {
+    let f = start().await;
+    let marker = f.execd.dir.path().join("stream-stdin-ran");
+    let mut body = stream_body(sh(&format!("touch {}", marker.display())));
+    body["stdin"] = json!(b64(b"x"));
+    let r = f.rest.json("POST", "/v1/exec", &body).await;
+    assert_error(&r, 400, "invalid_request");
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stdin")
+    );
+    assert!(!marker.exists());
+}
