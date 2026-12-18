@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use support::Execd;
 use support::http::request;
-use support::rest::{Rest, assert_error};
+use support::rest::Rest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn names(dir: &Path) -> Vec<String> {
@@ -72,7 +72,7 @@ async fn a_search_cut_at_its_limit_carries_no_context_of_the_dropped_match() {
     let e = Execd::start(&[], &[]);
     let r = Rest::new(e.addr.into(), None);
     let f = e.dir.path().join("f.txt");
-    std::fs::write(&f, "1 needle\n2\n3 needle\n4\n").unwrap();
+    std::fs::write(&f, "1 needle\n2\n3\n4 needle\n5\n").unwrap();
     let a = r
         .call(
             "GET",
@@ -92,8 +92,8 @@ async fn a_search_cut_at_its_limit_carries_no_context_of_the_dropped_match() {
         .iter()
         .map(|m| (m["line"].as_u64().unwrap(), m["is_match"].as_bool().unwrap()))
         .collect();
-    // The kept match and its trailing context; line 2 is also the dropped match's leading context, and it is
-    // kept once, as the first match's.
+    // The kept match and its trailing context. Line 3 is the leading context of the dropped match (line 4), so
+    // it is dropped with it.
     assert_eq!(lines, [(1, true), (2, false)]);
     assert_eq!(v["truncated"], true);
     // Without the cut nothing is dropped.
@@ -105,7 +105,29 @@ async fn a_search_cut_at_its_limit_carries_no_context_of_the_dropped_match() {
             b"",
         )
         .await;
+    // Lines 1, 3 (leading context of the second match) and 4.
     assert_eq!(b.json()["matches"].as_array().unwrap().len(), 3);
     assert_eq!(b.json()["truncated"], false);
-    let _ = assert_error;
+}
+
+/// A write of the bytes that are already there is a new ETag, so `If-Match` never passes across a commit
+/// that only looks like no change: the ETag follows the commit, not only the bytes and the clock. Two commits
+/// inside one clock tick (about 4 ms) are told apart by the inode alone, so the loop is fast enough to share ticks.
+/// row: K4
+#[tokio::test]
+async fn a_write_of_identical_bytes_is_a_new_etag() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let f = e.dir.path().join("same");
+    let url = format!("/v1/files?path={}", f.display());
+    let mut last = String::new();
+    for round in 0..400 {
+        let put = r.call("PUT", &url, &[], b"identical").await;
+        assert!(put.status == 200 || put.status == 201, "{}", String::from_utf8_lossy(&put.body));
+        let tag = put.header("etag").unwrap().to_string();
+        assert_ne!(tag, last, "round {round}: a commit that changed nothing kept the ETag");
+        let got = r.call("GET", &url, &[], b"").await;
+        assert_eq!(got.header("etag"), Some(tag.as_str()), "round {round}: the write's ETag is the file's");
+        last = tag;
+    }
 }
