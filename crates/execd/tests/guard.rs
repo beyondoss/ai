@@ -37,7 +37,7 @@ fn pids_in(file: &Path) -> Vec<u32> {
 async fn victim() {
     let file = std::env::var("GUARD_PIDS").expect("GUARD_PIDS");
     let execd = if std::env::var_os("GUARD_ROOT").is_some() {
-        Execd::start_as_root(&[], &[]).expect("root")
+        Execd::start_as_root(&[], &[])
     } else {
         Execd::start(&[], &[])
     };
@@ -104,9 +104,9 @@ fn a_killed_test_leaves_no_execd() {
 
 #[test]
 fn a_killed_test_leaves_no_root_execd() {
-    if !Execd::can_be_root() {
-        eprintln!("SKIPPED: needs root (or passwordless sudo)");
-        return;
-    }
+    assert!(
+        Execd::can_be_root(),
+        "this test needs root or passwordless `sudo -n`"
+    );
     run(true);
 }

@@ -983,7 +983,7 @@ What the spec and the conformance verifier assume, and what holds:
 | `tests/oneshot_headers.rs`                      | a one-shot answer to a command that outlives a heartbeat has its headers before the command ends and a body that is one JSON document with leading whitespace; a quick one is unchanged; an error before the start keeps its status; a client that leaves stops the command                                                                                                                                                                                                                                                                                      |
 | `tests/output.rs`, `tests/timeout.rs`           | one-shot output is bytes (every byte value on both streams, the empty answer, the deadline note, stdin, the cap on decoded bytes) and `timeout_ms` kills the group and answers 124                                                                                                                                                                                                                                                                                                                                                                               |
 
-Every test that starts the binary owns it from the moment it exists, and a detached watchdog shell kills execd and everything under it if the test process dies without running destructors (`tests/guard.rs` SIGKILLs a test mid-run, as user and as root, and looks for survivors). The tests that need root run execd through `sudo -n` (or as root) and print `SKIPPED` where a host gives them neither. The long
+Every test that starts the binary owns it from the moment it exists, and a detached watchdog shell kills execd and everything under it if the test process dies without running destructors (`tests/guard.rs` SIGKILLs a test mid-run, as user and as root, and looks for survivors). The tests that need root run execd through `sudo -n` (or as root) and fail, naming what they need, where a host gives them neither. The long
 runs (ten minutes of job-table seeds, two of parser seeds, four of each fuzz target) are in `.github/workflows/deep.yml`.
 
 ## Process model
@@ -1127,7 +1127,7 @@ for a signal in one-shot, a late background write possibly lost in one-shot) are
 ### What the machine failing costs
 
 `tests/faults.rs` runs the real binary and applies each fault to it: a full tmpfs under the jobs directory (mounted with
-`sudo -n`; `SKIPPED` without it), `RLIMIT_NOFILE` and `RLIMIT_NPROC` lowered on the live process with `prlimit`.
+`sudo -n`; a test fails without it), `RLIMIT_NOFILE` and `RLIMIT_NPROC` lowered on the live process with `prlimit`.
 
 - **Disk full.** A kept job keeps running. Output that cannot be written reads back as a gap (`offset` moves forward, never back,
   and the bytes at it are the bytes written), a refused chunk leaves no file behind, and other jobs, one-shot and streaming are unaffected.

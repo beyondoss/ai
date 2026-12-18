@@ -61,8 +61,7 @@ async fn start_survivor() -> Fix {
         &["unshare", "-m", "sh", "-c", &wrap],
         &[],
         &[("EXECD_BEARER", BEARER)],
-    )
-    .expect("this test needs root or `sudo -n`");
+    );
     probe(execd).await
 }
 

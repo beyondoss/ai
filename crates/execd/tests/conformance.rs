@@ -55,12 +55,10 @@ async fn the_binary_passes_every_check_v11_to_v14() {
 /// check passes under `EXECD_RUN_AS`, with the bearer in the environment. Needs root (or `sudo -n`).
 #[tokio::test]
 async fn the_binary_passes_every_check_under_run_as() {
-    let Some(execd) = Execd::start_as_root(
+    let execd = Execd::start_as_root(
         &[("EXECD_RUN_AS", "nobody")],
         &[("EXECD_BEARER", "s3cret-run-as-bearer")],
-    ) else {
-        return;
-    };
+    );
     let headers = [(
         "Authorization".to_string(),
         "Bearer s3cret-run-as-bearer".to_string(),

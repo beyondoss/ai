@@ -214,9 +214,9 @@ impl Execd {
 
     /// [`Self::start`], with execd running as root (through `sudo -n`, unless the test already is
     /// root), listening on a loopback port it picks, rooted in a fresh directory that anyone may
-    /// write (the `EXECD_RUN_AS` user is not the test's). `None`, after saying so, when this host gives
-    /// the tests no way to be root.
-    pub fn start_as_root(settings: &[(&str, &str)], env: &[(&str, &str)]) -> Option<Self> {
+    /// write (the `EXECD_RUN_AS` user is not the test's). Panics, naming what it needs, when this host
+    /// gives the tests no way to be root.
+    pub fn start_as_root(settings: &[(&str, &str)], env: &[(&str, &str)]) -> Self {
         Self::start_as_root_in(None, settings, env)
     }
 
@@ -225,7 +225,7 @@ impl Execd {
         root: Option<&std::path::Path>,
         settings: &[(&str, &str)],
         env: &[(&str, &str)],
-    ) -> Option<Self> {
+    ) -> Self {
         Self::start_as_root_with(root, &[], settings, env)
     }
 
@@ -236,11 +236,11 @@ impl Execd {
         wrap: &[&str],
         settings: &[(&str, &str)],
         env: &[(&str, &str)],
-    ) -> Option<Self> {
-        if !Self::can_be_root() {
-            eprintln!("SKIPPED: this test needs root (or passwordless sudo), and has neither");
-            return None;
-        }
+    ) -> Self {
+        assert!(
+            Self::can_be_root(),
+            "this test needs root or passwordless `sudo -n`, and this host has neither"
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(
             dir.path(),
@@ -303,7 +303,7 @@ impl Execd {
             .parse()
             .unwrap();
         me.root_pid = Some(root_pid);
-        Some(me)
+        me
     }
 
     /// [`Self::start_as_root`] in a mount namespace where cgroupfs is read-only, so execd can make no
@@ -312,7 +312,6 @@ impl Execd {
     pub fn start_unfenced(settings: &[(&str, &str)], env: &[(&str, &str)]) -> Self {
         const RO: &str = "mount --bind /sys/fs/cgroup /sys/fs/cgroup && mount -o remount,bind,ro /sys/fs/cgroup && exec \"$0\"";
         Self::start_as_root_with(None, &["unshare", "-m", "sh", "-c", RO], settings, env)
-            .expect("this test needs root or passwordless sudo")
     }
 
     pub fn url(&self) -> String {

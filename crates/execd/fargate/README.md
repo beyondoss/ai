@@ -43,5 +43,18 @@ trapped: run `kill all`. A task cannot outlive its own 25 minute `timeout`.
 
 Root is available (`sudo -n` gives uid 0) but with Fargate's default capability set: **no CAP_SYS_ADMIN**, so `unshare
 --pid --mount-proc` (and anything that needs a mount or PID namespace) fails with EPERM. The root legs that run execd under
-an `unshare` wrapper therefore fail there (three tests today: see `target/rest-fargate/report.md`). `/sys/fs/cgroup` is a
+an `unshare` wrapper, and the tests that mount a tmpfs, therefore fail there. No test skips; each fails with a message naming what it
+needs. The list below is by design, one test per line (`target/rest-fargate/report.md` shows them red). `/sys/fs/cgroup` is a
 tmpfs-backed view the banner probes (`root can mkdir under it`).
+
+Fails on Fargate by design: needs CAP_SYS_ADMIN (`unshare -m` / `mount`):
+
+- `rest_jobs_lifecycle::stop_reports_the_survivors_it_could_not_kill`
+- `rest_jobs_lifecycle::delete_honours_grace_ms_and_a_job_that_will_not_die_is_409_survivors_and_stays`
+- `rest_jobs_lifecycle::wipe_reports_survivors_and_keeps_the_job_that_will_not_die`
+- `job_fence::on_a_read_only_cgroupfs_a_job_is_unfenced_and_keeps_the_group_and_mark_rule`
+- `job_escape::a_job_is_not_ended_while_its_double_forked_daemon_runs_unfenced`
+- `job_escape::a_job_is_not_ended_while_a_grandchild_outlives_its_parent_unfenced`
+- `job_escape::a_quiet_end_is_decided_by_the_child_list_and_a_busy_one_by_the_scan`
+- `job_escape::a_marked_process_that_is_no_descendant_does_not_hold_the_job_open`
+- `faults::a_full_jobs_disk_costs_the_output_and_nothing_else`

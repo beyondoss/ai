@@ -658,7 +658,7 @@ async fn env_under_run_as_applies_after_the_switch_not_to_the_helper() {
         .expect("cc is needed");
     assert!(cc.success());
     std::fs::set_permissions(&so, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let execd = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody")], &[]).unwrap();
+    let execd = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody")], &[]);
     let addr = std::net::SocketAddr::V4(execd.addr);
     let a = post(
         addr,
