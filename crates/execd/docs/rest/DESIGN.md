@@ -87,9 +87,29 @@ symlinks, and every operation runs as the identity commands run as (`EXECD_RUN_A
 | `GET /v1/files/search?path=&q=` | J12 find text | MCP `search`, ShellFs `search`, Beyond `/files/search` | Structured hits with text and context; regex default, `literal`, `ignore_case`, `glob`, `before`/`after`, `limit`. |
 | `GET /v1/files/archive?path=` / `PUT /v1/files/archive?path=` | J9/J10 move a whole tree in or out | MCP `upload`/`download`, `sandbox/src/bulk.rs` | Today tar crosses as base64 in 16 MiB exec chunks. A streamed `application/x-tar` body is the job. Modes and mtimes kept, as bulk.rs does. |
 
+Response shapes (exact; tests assert these and nothing looser):
+
+- **Stat object** (`GET /v1/files/stat`, `PUT` response body): `{"path","kind","size","mtime","mode","writable","etag"}` plus
+  `"symlink":"<link text>"` when the path itself is a symlink. `kind` ∈ `file|directory|other`, describing the target (paths
+  follow symlinks); a dangling symlink is `404`. `mtime` is RFC 3339 UTC with nanoseconds (the timestamp format Beyond's APIs
+  use; precision so an agent can compare). `mode` is a 4-digit octal string, `"0755"` (what `chmod` and `ls` users read;
+  `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header.
+- **List** (`GET /v1/files/list`): `{"entries":[{"path","kind","size","symlink"?}],"truncated"}`. `path` relative to the
+  requested directory (`a/b.rs` under `depth`/`glob`), sorted by byte order. Without `glob`, depth 1; with `glob`, unlimited
+  unless `depth` is given. `limit` default 1000 (sandbox-mcp `list_dir`), max 10000 (`fs.rs` `HARD_CAP`). Hidden entries
+  included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`). A glob without `/`
+  matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs).
+- **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
+  by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
+  `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.
+- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object.
+  `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
+  `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
+- **Symlinks on write/delete**: `PUT` writes through a symlink (ShellFs); `DELETE` removes the link itself, never its target.
+
 File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
 the run-as user; `409 directory_not_empty` (DELETE without `recursive=true`); `412 precondition_failed` (`If-Match` /
-`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob); `400 invalid_archive` (unreadable tar). All in the standard error shape.
+`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob); `400 invalid_archive` (unreadable or unsafe tar); `409 archive_conflict`; `400 missing_path` (no `path` parameter); `400 not_a_directory` (a path through a file); `403 permission_denied` also for a write the run-as user may not make; `412` for `If-Match` on a missing file; `416` carries `Content-Range: bytes */<size>`. All in the standard error shape.
 
 Not built, with reasons:
 
@@ -145,7 +165,7 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
 | K2 | `DELETE ?mark=`: stop and remove only that incarnation, atomically | Check, kill, remove as three steps kills a job restarted under the same id in between | INVENTORY-RPC §5.11, known limitation "a mark does not protect kill against ID reuse" | kernel event, Verus, model with the ID-reuse interleaving |
 | K3 | per-job `signal`/`stop` outcome reason (`sent` / `ended` / `absent`) | A post-hoc table lookup races the job ending | `Ev::Signal` returns only the `sent` list | kernel return value, Verus + mutant |
 | K4 | `If-Match`/`If-None-Match` write commit | Compare-and-set across concurrent writers | ShellFs's stat-then-write has a wider race (INVENTORY-FILES §2) | per-path lock + commit kernel; model with world (disk, external writer) separate from execd's belief; proves one winner among REST writers, documents no guarantee against writers outside execd |
-| K5 | Archive upload is all-or-nothing | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | extract into a sibling temp dir, rename into place, under the path's write lock (K4) held until commit or cleanup, so the next write to the path observes the final state (tests sync on it, not on time); corrupt tar → `400 invalid_archive` |
+| K5 | Archive upload is all-or-nothing, merging into the target like `bulk.rs` (which extracts over an existing dir, so a caller's other files survive) | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | stage the whole archive in a sibling dir, check it against the target (a file over a dir → `409 archive_conflict`), then apply by renames. Any failure before apply leaves the target untouched. Apply is journaled in the state dir and rolled forward on restart (fault-injection test via `EXECD_TEST_FAULT`). Held under the path's write lock (K4) until commit or cleanup, so the next write to the path observes the final state: tests sync on it, not on time. Corrupt or unsafe tar (`..`, absolute, through a symlink) → `400 invalid_archive` |
 
 ## Open implementation questions (answered by measurement or the tests, not here)
 
