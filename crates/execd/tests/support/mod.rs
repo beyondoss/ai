@@ -5,6 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub mod baseline;
+pub mod contract;
 pub mod http;
 pub mod rest;
 

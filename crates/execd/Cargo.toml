@@ -457,6 +457,8 @@ stateright = "0.31.0"
 tempfile = "3"
 # Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
 openapiv3 = "2"
+# The REST suite checks every answer against that document (`tests/support/contract.rs`).
+jsonschema.workspace = true
 
 # A/B comparison of execd against the reference endpoint, over HTTP on loopback.
 [[bench]]
