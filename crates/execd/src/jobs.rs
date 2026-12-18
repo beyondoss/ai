@@ -2288,6 +2288,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             }
         }
     }
+    // A test's hold between the claim and the spawn: the row exists, the process does not.
+    crate::fault::park("start_before_spawn").await;
     let lead = match (pty, keeper_out, &spool_dir) {
         (Some(size), Some(out), Some(dir)) => {
             match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {

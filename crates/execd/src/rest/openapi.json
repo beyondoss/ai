@@ -1174,7 +1174,7 @@
             ]
           },
           "409": {
-            "description": "The job has ended; nothing was signalled. Error codes: `job_ended`.",
+            "description": "Nothing was signalled: the job has ended, or its process is not spawned yet (a start in flight; retry after `Retry-After`). Error codes: `job_ended`, `job_starting`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1182,8 +1182,18 @@
                 }
               }
             },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying (`job_starting`).",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                }
+              }
+            },
             "x-error-codes": [
-              "job_ended"
+              "job_ended",
+              "job_starting"
             ]
           },
           "413": {

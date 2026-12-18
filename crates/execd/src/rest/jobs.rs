@@ -492,8 +492,9 @@ async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
     match jobs::signal_job(&call.ctx, &(t.scope.clone(), t.id.clone()), sig).await {
         Signalled::Sent => Ok(no_content()),
         Signalled::Ended => Err(api(Refused::Ended)),
-        // No group yet: nothing of the job is there to signal.
-        Signalled::Absent | Signalled::NoJob => Err(not_found()),
+        // The row exists, the process is not spawned yet: try again, it is not a missing job.
+        Signalled::Absent => Err(api(Refused::Starting)),
+        Signalled::NoJob => Err(not_found()),
     }
 }
 
