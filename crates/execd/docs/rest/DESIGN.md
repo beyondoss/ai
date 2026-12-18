@@ -1,0 +1,98 @@
+# execd REST API: design
+
+Status: proposed, 2026-12-18. Inputs: [REVIEW.md](REVIEW.md), [INVENTORY-RPC.md](INVENTORY-RPC.md), [INVENTORY-FILES.md](INVENTORY-FILES.md).
+
+**Rule: the best part is no part.** Every route, field and default below names the job it serves (J1–J13 in
+REVIEW.md) and its evidence in code. Anything without both is cut, and the cut is listed with its reason. Lenses: **JTBD** (a job
+with code evidence), **Jakob** (what a developer already knows from HTTP/Stripe/k8s/S3), **DOET** (signifiers,
+feedback, constraints).
+
+## What does not change
+
+- **The RPC.** `POST` to any path outside `/v1/` behaves byte-for-byte as today. REST handlers call the same
+  internal functions and job kernel. No kernel decision is added, so no proof changes.
+- **Health.** `GET|HEAD /livez`, `/healthz` stay where they are. Probes are configured against them, and a `/v1` copy would be a second part doing the same job.
+- **Auth.** The same bearer (or embedder authorizer) on every route, failing closed. `401` before anything else.
+
+## Cross-cutting
+
+| Element | Decision | Justification |
+|---|---|---|
+| Prefix | `/v1/` | Today every POST path is exec (`http.rs:637`); a prefix is the one namespace no real client posts exec to. Jakob: Stripe, GitHub. |
+| Errors | `{"error":{"code":"job_not_found","message":"..."}}`, one shape on every `/v1` route | DOET feedback: a stable `code` to branch on and a `message` for humans. Jakob: Stripe. Replaces today's two shapes (`"sentence"` vs `"code"`). |
+| Statuses | `404` missing, `409` state conflict, `400` invalid input, `413` too large, `422` command ran but its answer can't be returned, `429`/`503` + `Retry-After` | One meaning per status, unlike today (`read` of a missing job is `200 gone`, `attach` is `404`). |
+| Command outcome | HTTP status is the request's outcome; `exit_code` in the body is the command's | DOET: a failing command is not a failed request. Unavoidable for long runs: headers are committed before the end (heartbeat). |
+| Binary in JSON | Standard padded base64 (`stdout`, `stderr`, `stdin`, job output) | JSON can't carry bytes; exactness is the job (J1, J4). Wherever the body *is* the bytes (files, job stdin), it's raw `application/octet-stream`. |
+| Streams | NDJSON, today's frame vocabulary, chosen by an explicit visible parameter (`stream` in a POST body, `follow` in a GET query) | DOET signifier: the choice shows up in the schema. An `Accept` header is invisible to agents reading the spec. One frame vocabulary for RPC and REST: one decoder. |
+| Heartbeats | `Keepalive-Ping-Interval` header, as today | Silent command ≠ hung connection (J2). No new knob. |
+| Scope | `?scope=` query on every job route, default `""` | Scope is the job namespace (`id` is unique per scope). Simple users never see it (progressive disclosure); the URL still names one resource. |
+| Unknown fields | `400 unknown_field` | DOET constraint: today a typo (`"timeout"`) silently changes behaviour (INVENTORY-RPC §5.3). Strict input is free for a new surface. |
+| Contract | `GET /openapi.json` (root), generated from the REST handlers' Rust types; describes `/v1` and the RPC | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
+
+## Exec
+
+| Route | Job | Evidence |
+|---|---|---|
+| `POST /v1/exec` | J1 run a command; J2 with `"stream":true` | RPC one-shot/stream, `exec.rs` |
+
+Body: `command` (required), `args`, `cwd`, `env`, `timeout_ms`, `stdin` (base64; one-shot only), `stream`. Each is an
+existing RPC field with the same rules (env limits, base64, timeout kills the group). Responses as the RPC:
+`200 {"exit_code","stdout","stderr"}`; NDJSON frames when streaming; hang-up kills the group.
+
+Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route needs a dummy command).
+
+## Jobs
+
+| Route | Job | Replaces RPC | Why this shape |
+|---|---|---|---|
+| `POST /v1/jobs` | J3 start; J8 safe retry via `Idempotency-Key` header | `start` | Jakob: Stripe's header. Body: `id` (required: callers name jobs, `jobs_native.rs`), `command`, `args`, `cwd`, `env`, `label`, `stdin_open`, `pty{cols,rows}`, `hold`. `201` + started object; `hold:true` streams it as the first NDJSON frame (the bash tool's "hand a slow command back as a job", README). |
+| `GET /v1/jobs` | J4 find my jobs | `list` | Collection GET. Same rows, same 512 ended-row cap + `more`. |
+| `GET /v1/jobs/{id}` | J4 "is my build done?" | `list` row / `read max=0` | Jakob: every resource you can create you can GET. Returns that job's list row. `404` if absent. |
+| `GET /v1/jobs/{id}/output` | J4 read from an offset (`offset`, `max`); `follow=true` streams (attach); `follow=true&output=false` waits for the end only; `mark=` guards ID reuse | `read`, `attach` | One resource: the output. Following is a way of reading it (Jakob: `kubectl logs -f`). `404` for a missing job, including `read` (fixes `200 gone`). |
+| `POST /v1/jobs/{id}/stdin?at=N&eof=true` | J5 feed input | `write` | Body is raw bytes, not base64-in-JSON: the body *is* the input. `at` keeps positional, idempotent writes. Same `409 gap`/`stdin closed`, `429`, 128 KiB cap. |
+| `PATCH /v1/jobs/{id}` | J3/J7/J5: `kept:true`, `seen`, `notify{url,token}\|null`, `pty{cols,rows}`, `num`, `kind` | `keep`, `seen`, `resize` | One place to change a job's attributes. Absent field = unchanged (Jakob PATCH), so setting `seen` never drops `notify`, unlike RPC `keep`. `kept:false` is `400`: keeping is one-way. |
+| `POST /v1/jobs/{id}/signal` | J6 interrupt/reload | `signal` | Body `{"signal":"SIGINT"}`, same 7 names. `404` if the job isn't running in the scope. |
+| `POST /v1/jobs/{id}/stop` | J6 stop but keep its output to read | `kill` | `{"grace_ms":300}` default as today; returns `survivors`. Separate from DELETE because "stop the runaway server, then read its last logs" is a real sequence. |
+| `DELETE /v1/jobs/{id}` | J6 make it gone | `kill remove:true` / `remove` | Stops it if running (`grace_ms` query), then removes. `mark=` = RPC `marks`. A survivor → `409` with `survivors`, job kept (fail loud). |
+| `DELETE /v1/jobs?scope=S` | J6 clean a scope | `wipe` | `scope` must be present, even empty: a bare `DELETE /v1/jobs` is `400`. DOET constraint against an accidental wipe of the default scope. |
+
+Notify callbacks (J7): unchanged wire, retry table and redaction; set through `PATCH notify`.
+
+Cut:
+- **Multi-id `kill`/`signal`/`remove`.** REST is per job; "all of them" is the scope DELETE. N parallel calls cost round trips only.
+- **`stream` on start.** `hold` already decides streaming (INVENTORY-RPC §5.4), so a second flag that is ignored is a false signifier.
+- **Separate `keep`/`seen`/`resize` routes.** They're all attribute changes, so one PATCH.
+
+## Files
+
+Rule for a file route: (a) the job has code evidence (a sandbox-mcp tool, a ShellFs op, a Beyond route, or the
+FILES-OVER-EXEC spec), **and** (b) exec is a bad tool for it: bytes would cross as base64 through a shell, or the write
+must be atomic/conditional, or the answer must be structured. Paths are absolute, or relative to execd's root, follow
+symlinks, and every operation runs as the identity commands run as (`EXECD_RUN_AS`).
+
+| Route | Job | Evidence | Why exec isn't enough |
+|---|---|---|---|
+| `GET /v1/files?path=` | J9 read; `Range: bytes=` for part of a file | MCP `read_file`, ShellFs `read_bytes`, Beyond `GET /files` | Exact bytes, streamed, no 32 MiB cap. `ETag` returned for J10. Jakob: HTTP Range. |
+| `PUT /v1/files?path=` | J10 write atomically, keep mode, make parents; `If-None-Match: *` create-only; `If-Match: <etag>` only-if-unchanged | MCP `write_file` (`create_only`, `if_unchanged_since`), ShellFs `write_bytes`/`write_if_unchanged`, Beyond `PUT /files` | Atomic temp+rename and compare-and-set can't be done safely in one exec. Jakob: HTTP conditional requests. |
+| `DELETE /v1/files?path=` | J13 remove what you wrote | FILES-OVER-EXEC §5.9 (surfaces run `rm -rf --`) | Uniform interface: a resource you can PUT you can DELETE (DOET affordance, Jakob). No new route, just a method. `recursive=true` required for a non-empty directory (constraint). |
+| `GET /v1/files/stat?path=` | J11 does it exist, what is it | MCP `stat`, ShellFs `stat`, Beyond `/files/stat` | Structured: kind (file/dir/symlink/other), size, mtime, mode, writable, etag. |
+| `GET /v1/files/list?path=` | J11 explore; `glob=` and `depth=` for a tree | MCP `list_dir`, ShellFs `list_dir` + `glob`, agent `ls`/`find` | Structured entries. Glob is listing with a filter, so it's a parameter, not a route. `.gitignore`-aware, `.git` skipped, sorted, `truncated`. |
+| `GET /v1/files/search?path=&q=` | J12 find text | MCP `search`, ShellFs `search`, Beyond `/files/search` | Structured hits with text and context; regex default, `literal`, `ignore_case`, `glob`, `before`/`after`, `limit`. |
+| `GET /v1/files/archive?path=` / `PUT /v1/files/archive?path=` | J9/J10 move a whole tree in or out | MCP `upload`/`download`, `sandbox/src/bulk.rs` | Today tar crosses as base64 in 16 MiB exec chunks. A streamed `application/x-tar` body is the job. Modes and mtimes kept, as bulk.rs does. |
+
+Not built, with reasons:
+
+| Operation | Reason |
+|---|---|
+| mkdir | PUT makes parents. An empty directory alone is `mkdir -p` via exec, which is exact. Its only code evidence (MCP `mkdir`, `create_dir_all`) exists to make parents for a write. |
+| move / rename | No evidence beyond raw exec, and `mv` via exec (argv, no shell) is exact and atomic within a filesystem. |
+| chmod | No sandbox surface sets modes. Write keeps an existing mode and archive keeps modes; `chmod +x` via exec is exact. |
+| watch | No code evidence of the job. The "live file tree" was invented, which `jtbd` forbids. |
+| copy, append, truncate, symlink create, edit | `cp -a`/`ln -s` via exec are exact; no caller appends; truncate is an empty PUT; edit is agent-tool logic over GET + `If-Match` PUT. |
+| `/capabilities` | The OpenAPI document is the capability list. A second list would be a second part to keep in sync. |
+
+## Open implementation questions (answered by measurement or the tests, not here)
+
+- Running file operations as `EXECD_RUN_AS`: reuse `--execd-run-as-helper` (`runas.rs`) or a per-op setfsuid thread. Measure both.
+- Search/list engine: native (`ignore` + `grep` crates, same rules as rg) versus spawning `rg`. Native removes a runtime dependency on `rg` being in the image.
+- OpenAPI generation (utoipa behind a feature, 3.1 vs Beyond's 3.0.3): decided when the contract is built.

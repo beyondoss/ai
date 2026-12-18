@@ -115,13 +115,8 @@ DROP
 1. Routing: today every POST path except health is exec (`http.rs:637`). REST lives under `/v1/`; the RPC is unchanged on every other path.
 2. File path semantics: ShellFs/agent semantics (absolute paths, follow symlinks, keep mode, mkdir -p) and
    running file ops as the same identity commands run as (`EXECD_RUN_AS`). Path containment is not a boundary when exec can `cat` anything.
-3. File scope, decided per job (a files API earns its place only where exec is a bad tool: exact bytes,
-   safe writes, structured answers, discoverability). Built: read (ranges, streamed, no 32 MiB cap), write (atomic,
-   keeps mode, makes parents, create-only / if-unchanged), stat (reports symlinks), list, glob, search, mkdir, delete,
-   move, set permissions (write a script, make it executable), directory-tree upload/download (parity with
-   `sandbox/src/bulk.rs`), watch (live file tree for IDE-like products).
-   Not built: copy (`cp -a` via exec is exact; REST copy adds recursion/attribute rules no job needs), append (no
-   caller in either codebase; if-unchanged write covers safe modification), truncate (write an empty body),
-   symlink creation (rare; `ln -s` via exec is exact), edit (agent-tool logic built on read + if-unchanged write).
+3. File scope: decided per route in [DESIGN.md](DESIGN.md) (rule: code evidence of the job AND exec is a bad tool for it).
+   Built: read, write (conditional), delete, stat, list (+glob), search, archive in/out. Not built, with reasons there:
+   mkdir, move, chmod, watch, copy, append, truncate, symlink create, edit.
 4. Parity means the same capability and the same semantics, not the same status codes: REST fixes the inconsistencies (e.g. `404` for
    a missing job everywhere) while the RPC keeps its exact behaviour.
