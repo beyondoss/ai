@@ -62,10 +62,10 @@ fn drive(backend: &str, default_cases: u64, seed: u64) {
     {
         return;
     }
-    if matches!(backend, "alpine" | "debian-runas") && !differential::world::docker_available() {
-        eprintln!("differential {backend}: skipped, docker is not available");
-        return;
-    }
+    assert!(
+        !matches!(backend, "alpine" | "debian-runas") || differential::world::docker_available(),
+        "differential {backend} needs docker, and this host has none"
+    );
     // A deadline on this backend's own clock, started now. Tests in one process each get their own:
     // the watchdog aborts only if this run is still going when the deadline passes, and it is released
     // (its sender dropped) when `drive` returns or unwinds. Aborting skips every destructor on purpose:

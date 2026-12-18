@@ -2,7 +2,7 @@
 //! file descriptors, no room for another process. Each fault must give an honest error (never a
 //! panic, never a hang), leave what already runs alone, and be forgotten when it clears. The
 //! limits are applied to the running binary with `prlimit`, and the disk is a small tmpfs mounted
-//! through `sudo -n` (a test that cannot mount says `SKIPPED`).
+//! through `sudo -n` (a test fails on a host that cannot mount).
 //!
 //! The spec's rules these encode (`crates/sandbox/src/exec_endpoint.rs`): a command that cannot be
 //! spawned is an ordinary result (one-shot `exit_code` 126, streaming a `stderr` frame then 126), a job that
@@ -258,11 +258,11 @@ struct SmallDisk {
 }
 
 impl SmallDisk {
-    fn mount(kib: u32) -> Option<Self> {
-        if !Execd::can_be_root() {
-            eprintln!("SKIPPED: this test needs a tmpfs mount, and the host gives no root");
-            return None;
-        }
+    fn mount(kib: u32) -> Self {
+        assert!(
+            Execd::can_be_root(),
+            "this test needs a tmpfs mount: root or passwordless `sudo -n`"
+        );
         let dir = tempfile::tempdir().unwrap();
         let ok = Command::new("sudo")
             .args(["-n", "mount", "-t", "tmpfs", "-o"])
@@ -272,15 +272,15 @@ impl SmallDisk {
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if !ok {
-            eprintln!("SKIPPED: could not mount a tmpfs");
-            return None;
-        }
-        Some(Self {
+        assert!(
+            ok,
+            "this test needs `sudo -n mount -t tmpfs` (CAP_SYS_ADMIN), and the mount failed"
+        );
+        Self {
             dir,
             stop: Arc::new(AtomicBool::new(true)),
             filler: None,
-        })
+        }
     }
 
     fn path(&self) -> &Path {
@@ -363,9 +363,7 @@ fn assert_parity(from: u64, data: &[u8]) {
 
 #[tokio::test]
 async fn a_full_jobs_disk_costs_the_output_and_nothing_else() {
-    let Some(mut disk) = SmallDisk::mount(1024) else {
-        return;
-    };
+    let mut disk = SmallDisk::mount(1024);
     let jobs_dir = disk.path().to_string_lossy().into_owned();
     let e = Execd::start(&[], &[("EXECD_JOBS_DIR", &jobs_dir)]);
 

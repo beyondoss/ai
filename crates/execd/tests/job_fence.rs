@@ -63,7 +63,7 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 fn root(settings: &[(&str, &str)]) -> Execd {
-    Execd::start_as_root(settings, &[]).expect("this test needs root or passwordless sudo")
+    Execd::start_as_root(settings, &[])
 }
 
 async fn job_at(addr: SocketAddr, op: Value, script: Option<&str>) -> Value {

@@ -869,7 +869,7 @@ async fn under_run_as_the_shell_is_the_target_and_owns_its_terminal() {
         &[
             ("EXECD_RUN_AS", "nobody"),
             ("EXECD_HOME", "/tmp"),
-            ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
+            ("EXECD_JOBS_DIR", jobs.path().to_str()),
         ],
         &[],
     )
@@ -908,7 +908,7 @@ async fn under_run_as_the_shell_is_the_target_and_owns_its_terminal() {
 #[tokio::test]
 async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
     let jobs = tempfile::tempdir().unwrap();
-    let e = Execd::start_as_root(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[])
+    let e = Execd::start_as_root(&[("EXECD_JOBS_DIR", jobs.path().to_str())], &[])
         .expect("this test needs root or passwordless sudo");
     let a = SocketAddr::V4(e.addr);
     for (i, script) in [

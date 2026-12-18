@@ -2,7 +2,7 @@
 //! reaches a command, execd refuses to start open on a network, and `EXECD_RUN_AS` puts execd's memory,
 //! environment and files out of a command's reach.
 //!
-//! The root-only tests run execd through `sudo -n` (or as root) and say `SKIPPED` on a host that
+//! The root-only tests run execd through `sudo -n` (or as root) and fail on a host that
 //! gives them neither.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -357,9 +357,11 @@ fn run_as_refuses_the_uid_execd_already_has() {
 
 #[test]
 fn run_as_refuses_when_execd_cannot_switch() {
-    if my_uid() == 0 {
-        return;
-    }
+    assert_ne!(
+        my_uid(),
+        0,
+        "this test needs an unprivileged user: root can switch to `nobody`"
+    );
     // `nobody` exists on every host this runs on, and an unprivileged execd cannot become it.
     let (status, log) = Execd::run_to_exit(&[("EXECD_RUN_AS", "nobody")], &[], false);
     assert!(!status.success(), "it started: {log}");
@@ -384,10 +386,10 @@ fn sudo(args: &[&str]) {
 
 #[tokio::test]
 async fn run_as_refuses_root_when_execd_is_root() {
-    if !Execd::can_be_root() {
-        eprintln!("SKIPPED: needs root");
-        return;
-    }
+    assert!(
+        Execd::can_be_root(),
+        "this test needs root or passwordless `sudo -n`"
+    );
     let (status, log) = Execd::run_to_exit(
         &[
             ("EXECD_LISTEN", ports::CHILD_LISTEN),
@@ -414,15 +416,13 @@ async fn under_run_as_a_command_cannot_reach_execd() {
     // A file only execd's user can read: root owns it.
     sudo(&["chown", "root:root", file.to_str().unwrap()]);
     let decoy = Decoy::start(&bearer);
-    let Some(execd) = Execd::start_as_root(
+    let execd = Execd::start_as_root(
         &[
             ("EXECD_RUN_AS", "nobody"),
-            ("EXECD_BEARER_FILE", file.to_str().unwrap()),
+            ("EXECD_BEARER_FILE", file.to_str()),
         ],
         &[],
-    ) else {
-        return;
-    };
+    );
     let pid = execd.pid();
     let nobody = String::from_utf8(
         Command::new("id")
@@ -503,11 +503,8 @@ async fn under_run_as_a_command_cannot_reach_execd() {
 /// commands of the user it switched to.
 #[tokio::test]
 async fn under_run_as_home_is_configurable_and_shutdown_kills_the_users_jobs() {
-    let Some(mut execd) =
-        Execd::start_as_root(&[("EXECD_RUN_AS", "nobody"), ("EXECD_HOME", "/tmp")], &[])
-    else {
-        return;
-    };
+    let mut execd =
+        Execd::start_as_root(&[("EXECD_RUN_AS", "nobody"), ("EXECD_HOME", "/tmp")], &[]);
     let addr = std::net::SocketAddr::V4(execd.addr);
     let pids = execd.dir.path().join("pids");
     let script = format!(
@@ -527,7 +524,7 @@ async fn under_run_as_home_is_configurable_and_shutdown_kills_the_users_jobs() {
         listed = std::fs::read_to_string(&pids)
             .unwrap_or_default()
             .lines()
-            .map(|l| l.trim().parse::<u32>().unwrap())
+            .map(|l| l.trim().parse::<u32>())
             .collect();
         if listed.len() == 2 {
             break;
@@ -566,9 +563,7 @@ async fn under_run_as_home_is_configurable_and_shutdown_kills_the_users_jobs() {
 /// can enter, an exit status, a missing program, a directory the user may not enter.
 #[tokio::test]
 async fn under_run_as_the_envelope_behaves() {
-    let Some(execd) = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody:daemon")], &[]) else {
-        return;
-    };
+    let execd = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody:daemon")], &[]);
     let addr = std::net::SocketAddr::V4(execd.addr);
     let run = |v: Value| async move { post(addr, &[], &v).await };
     // gid is the named group.
@@ -604,19 +599,17 @@ async fn under_run_as_the_envelope_behaves() {
     let s =
         run(json!({ "command": "sh", "args": ["-c", "echo hi; exit 3"], "stream": true })).await;
     let frames = s.frames();
-    assert_eq!(frames.last().unwrap()["exit_code"], 3, "{frames:?}");
+    assert_eq!(frames.last()["exit_code"], 3, "{frames:?}");
 }
 
 /// An `EXECD_ROOT` the user cannot use is said so at startup, and a command then fails as the user.
 #[tokio::test]
 async fn under_run_as_an_unusable_root_is_reported_at_startup() {
-    let Some(execd) = Execd::start_as_root_in(
+    let execd = Execd::start_as_root_in(
         Some(std::path::Path::new("/root")),
         &[("EXECD_RUN_AS", "nobody")],
         &[],
-    ) else {
-        return;
-    };
+    );
     assert!(
         execd.log().contains("is not writable by uid"),
         "{}",
@@ -643,7 +636,7 @@ async fn notify_tokens_and_callback_urls_never_reach_the_log() {
     let token_secret = format!("TOKSECRET{}", std::process::id());
     let url_secret = format!("URLSECRET{}", std::process::id());
     let listener = beyond_test_support::ports::tokio_listener().await;
-    let port = listener.local_addr().unwrap().port();
+    let port = listener.local_addr().port();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         let mut n = 0;
@@ -738,15 +731,13 @@ async fn under_run_as_a_command_cannot_list_or_read_the_jobs_dir() {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
-    let Some(execd) = Execd::start_as_root(
+    let execd = Execd::start_as_root(
         &[
             ("EXECD_RUN_AS", "nobody"),
-            ("EXECD_JOBS_DIR", base.path().to_str().unwrap()),
+            ("EXECD_JOBS_DIR", base.path().to_str()),
         ],
         &[],
-    ) else {
-        return;
-    };
+    );
     let addr = std::net::SocketAddr::V4(execd.addr);
     // A job that writes three chunks.
     let started = post(

@@ -71,8 +71,7 @@ impl Fx {
         let keep = tempfile::tempdir_in("/var/tmp").unwrap();
         std::fs::set_permissions(keep.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let top = keep.path().to_path_buf();
-        let e = Execd::start_as_root_in(Some(&top), &[("EXECD_RUN_AS", "nobody")], &[])
-            .expect("root execd");
+        let e = Execd::start_as_root_in(Some(&top), &[("EXECD_RUN_AS", "nobody")], &[]);
         Self::from(e, top, true, Some(keep))
     }
 
