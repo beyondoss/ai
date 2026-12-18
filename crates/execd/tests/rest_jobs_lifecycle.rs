@@ -2510,3 +2510,152 @@ async fn a_terminal_start_with_none_free_is_503_no_terminal_free() {
     assert_eq!(ids, ["t1", "t2"], "the refused starts left no job");
     f.started("", &job("plain", "true")).await;
 }
+
+// ------------------------------------------------------------------ a stop of a job still spawning is owed
+
+/// A server whose starts park between their claim and their spawn while `hold` exists.
+async fn start_parked() -> (Fix, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap().keep();
+    let hold = tmp.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let fault = tmp.join("fault");
+    std::fs::write(&fault, format!("start_before_spawn={}\n", hold.display())).unwrap();
+    let execd = Execd::start(
+        &[],
+        &[
+            ("EXECD_BEARER", BEARER),
+            ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
+        ],
+    );
+    (probe(execd).await, hold)
+}
+
+/// A start of `sleep 60` in `scope` that has claimed its row and is parked before the spawn.
+async fn park_a_start(
+    f: &Fix,
+    hold: &Path,
+    scope: &str,
+    id: &str,
+) -> tokio::task::JoinHandle<Answer> {
+    let rest = f.rest.clone();
+    let (path, body) = (url("/v1/jobs", scope, ""), job(id, "exec sleep 60"));
+    let starting = tokio::spawn(async move { rest.json("POST", &path, &body).await });
+    let parked = hold.with_extension("parked");
+    until("the start parked", async || parked.exists()).await;
+    let _ = std::fs::remove_file(&parked);
+    starting
+}
+
+/// `fut` has not answered after a grace long enough for the request to have arrived and decided.
+async fn still_waiting<T>(fut: &mut (impl std::future::Future<Output = T> + Unpin), what: &str) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), fut)
+            .await
+            .is_err(),
+        "{what} answered while the job was still spawning"
+    );
+}
+
+/// The RPC `kill` of a job parked before its spawn is owed, not lost: it answers once the job has
+/// ended, with no survivors, and the job never runs (it ends killed, long before its `sleep 60`).
+///
+/// row: 14
+#[tokio::test]
+async fn an_rpc_kill_of_a_job_still_spawning_ends_it_once_it_is_spawned() {
+    let (f, hold) = start_parked().await;
+    let starting = park_a_start(&f, &hold, "", "sp").await;
+    let rest = f.rest.clone();
+    let mut kill = Box::pin(async move {
+        rest.rpc(&json!({ "command": "true", "job":
+            { "op": "kill", "scope": "", "ids": ["sp"], "grace_ms": 300 } }))
+            .await
+    });
+    still_waiting(&mut kill, "the kill").await;
+    std::fs::remove_file(&hold).unwrap();
+    let a = kill.await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.json(), json!({ "survivors": [] }));
+    let row = f.ended("", "sp").await;
+    assert_eq!(row["state"], "ended");
+    assert_eq!(row["signal"], 9, "it ended killed, never by its own end: {row}");
+    starting.await.unwrap();
+}
+
+/// `POST .../stop` of a job still spawning is the same: it answers once the job has ended.
+///
+/// row: 14
+#[tokio::test]
+async fn a_rest_stop_of_a_job_still_spawning_answers_once_it_has_ended() {
+    let (f, hold) = start_parked().await;
+    let starting = park_a_start(&f, &hold, "", "sp").await;
+    let rest = f.rest.clone();
+    let mut stop = Box::pin(async move {
+        rest.json("POST", "/v1/jobs/sp/stop", &json!({ "grace_ms": 300 }))
+            .await
+    });
+    still_waiting(&mut stop, "the stop").await;
+    std::fs::remove_file(&hold).unwrap();
+    let a = stop.await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.json(), json!({ "survivors": [] }));
+    assert_eq!(f.ended("", "sp").await["state"], "ended");
+    starting.await.unwrap();
+}
+
+/// `DELETE /v1/jobs/{id}` of a job still spawning is `204` once the job has ended and its entry is
+/// gone, never a `409 survivors` with no pids.
+///
+/// row: 15
+#[tokio::test]
+async fn a_delete_of_a_job_still_spawning_is_204_once_it_has_ended() {
+    let (f, hold) = start_parked().await;
+    let starting = park_a_start(&f, &hold, "", "sp").await;
+    let rest = f.rest.clone();
+    let mut del =
+        Box::pin(async move { rest.call("DELETE", "/v1/jobs/sp?grace_ms=300", &[], b"").await });
+    still_waiting(&mut del, "the delete").await;
+    std::fs::remove_file(&hold).unwrap();
+    let a = del.await;
+    assert_eq!(a.status, 204, "{}", String::from_utf8_lossy(&a.body));
+    assert_error(&f.row("", "sp").await, 404, "job_not_found");
+    assert!(f.rpc_ids("").await.is_empty());
+    starting.await.unwrap();
+}
+
+/// A `wipe` of a scope with a job still spawning ends it too.
+///
+/// row: 16
+#[tokio::test]
+async fn a_wipe_of_a_scope_with_a_job_still_spawning_ends_and_removes_it() {
+    let (f, hold) = start_parked().await;
+    let starting = park_a_start(&f, &hold, "w", "sp").await;
+    let rest = f.rest.clone();
+    let mut wipe = Box::pin(async move {
+        rest.call("DELETE", "/v1/jobs?scope=w&grace_ms=300", &[], b"")
+            .await
+    });
+    still_waiting(&mut wipe, "the wipe").await;
+    std::fs::remove_file(&hold).unwrap();
+    let a = wipe.await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.json(), json!({ "survivors": [] }));
+    assert!(f.rpc_ids("w").await.is_empty(), "the wiped job is gone");
+    starting.await.unwrap();
+}
+
+/// A start whose client hangs up before its spawn leaves no row behind: nothing will ever spawn it, and a row
+/// that stays "starting" forever is one no stop could answer (S1).
+///
+/// row: 15
+#[tokio::test]
+async fn a_start_abandoned_before_its_spawn_leaves_no_row() {
+    let (f, hold) = start_parked().await;
+    let starting = park_a_start(&f, &hold, "", "sp").await;
+    assert_eq!(f.row("", "sp").await.status, 200, "the row exists while parked");
+    starting.abort();
+    until("the abandoned row went", async || f.row("", "sp").await.status == 404).await;
+    std::fs::remove_file(&hold).unwrap();
+    assert!(f.rpc_ids("").await.is_empty());
+    // The id is free again.
+    f.started("", &job("sp", "true")).await;
+}

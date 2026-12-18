@@ -910,19 +910,91 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
     }
 }
 
+/// A start's claim on its id until its spawn. A start whose handler is dropped before the spawn (its client hung up,
+/// or execd is stopping and its connections are dropped) leaves a row no spawn will ever answer, which a stop
+/// would wait for in vain (S1): the guard takes the row out, as a failed spawn does. Disarmed by the spawn.
+struct ClaimGuard {
+    ctx: Arc<Ctx>,
+    key: Key,
+    cell: Option<JobCell>,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        let Some(cell) = self.cell.take() else { return };
+        // An error path took it already: nothing to do.
+        if locked(&cell).removed {
+            return;
+        }
+        // Dropped with no runtime (the runtime itself is going): the table goes with the process.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (ctx, key) = (self.ctx.clone(), self.key.clone());
+        rt.spawn(async move {
+            ctx.jobs.remove(&ctx, &[(key, cell)]).await;
+        });
+    }
+}
+
+/// The longest a stop waits for a job it owes (S1) to be spawned and killed, beyond its grace: the spawn is a
+/// `fork` and an `exec`, so this is a bound that is never reached unless the spawn itself is stuck.
+const OWED_SPAWN_WAIT: Duration = Duration::from_secs(10);
+
+/// A stop of a job still spawning is owed (S1): the spawn kills the group the moment it exists. Wait until
+/// the job has ended (its group is empty) or left the table (its spawn failed), at most `grace` plus
+/// [`OWED_SPAWN_WAIT`]. `false`: it did not, and the caller says so (fail loud).
+async fn await_owed(ctx: &Ctx, cell: &JobCell, grace: Duration) -> bool {
+    let mut changes = ctx.jobs.changed.subscribe();
+    let by = tokio::time::Instant::now() + grace + OWED_SPAWN_WAIT;
+    loop {
+        {
+            let j = locked(cell);
+            if j.removed || j.k.ended() {
+                return true;
+            }
+        }
+        tokio::select! {
+            r = changes.changed() => if r.is_err() { return false },
+            () = tokio::time::sleep_until(by) => return false,
+        }
+    }
+}
+
 /// A stop of execd: end every job that has not ended (`SIGTERM`, `SIGKILL` after `grace`), as a
 /// `wipe` of every scope does.
 pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
     let cells = locked(&ctx.jobs.map).all();
-    let targets: Vec<(proc::Pg, String)> = cells
+    let mut owed = Vec::new();
+    let mut targets: Vec<(proc::Pg, String)> = cells
         .into_iter()
         .filter_map(|(_, c)| {
             let mut j = locked(&c);
             let act = kernel::step(&mut j.k, Ev::Stop { mark_ok: true });
-            (act == Act::Stop).then(|| (j.pg(), j.mark.clone()))
+            match act {
+                Act::Stop => Some((j.pg(), j.mark.clone())),
+                // Still spawning: the spawn kills it (S1); it is waited for below.
+                Act::StopOwed => {
+                    drop(j);
+                    owed.push(c);
+                    None
+                }
+                _ => None,
+            }
         })
         .collect();
     stop_jobs(&targets, grace).await;
+    for c in owed {
+        if await_owed(ctx, &c, grace).await {
+            let j = locked(&c);
+            // A spawn that failed took its entry and has no group.
+            if !j.removed {
+                targets.push((j.pg(), j.mark.clone()));
+            }
+        } else {
+            crate::log_warn!("a job still spawning at shutdown did not end");
+        }
+    }
     // These groups are counted here: take them out of the set, or `groups.shutdown` counts a job
     // whose supervisor has not yet seen it end a second time.
     for (g, _) in &targets {
@@ -1509,22 +1581,37 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
             let grace = Duration::from_millis(job.grace_ms.unwrap_or(300));
             // Never a group whose job has ended: its number may be reused.
             let pick = if wipe { Pick::All } else { Pick::Ids(&job.ids) };
+            let mut owed = Vec::new();
             let targets: Vec<(Key, JobCell, proc::Pg, String)> = jobs
                 .in_scope(&job.scope, pick)
                 .into_iter()
                 .filter_map(|(k, c)| {
-                    let (stop, pgid, mark) = {
+                    let (act, pgid, mark) = {
                         let mut j = locked(&c);
                         let act = kernel::step(&mut j.k, Ev::Stop { mark_ok: true });
-                        (act == Act::Stop, j.pg(), j.mark.clone())
+                        (act, j.pg(), j.mark.clone())
                     };
-                    stop.then_some((k, c, pgid, mark))
+                    match act {
+                        Act::Stop => Some((k, c, pgid, mark)),
+                        // Still spawning: the spawn kills it (S1); it is waited for below.
+                        Act::StopOwed => {
+                            owed.push((k.1, c));
+                            None
+                        }
+                        _ => None,
+                    }
                 })
                 .collect();
             let stopping: Vec<(proc::Pg, String)> =
                 targets.iter().map(|(_, _, g, m)| (*g, m.clone())).collect();
             stop_jobs(&stopping, grace).await;
             let mut survivors = Vec::new();
+            for (id, c) in &owed {
+                // Ended or never spawned: nothing of it is left. Otherwise the stop did not land, and says so.
+                if !await_owed(ctx, c, grace).await {
+                    survivors.push(json!({ "id": id, "pids": [] }));
+                }
+            }
             for ((_, id), _, g, m) in &targets {
                 let left = proc::job_members_async(g.id, m).await;
                 if !left.is_empty() {
@@ -1909,6 +1996,13 @@ pub(crate) async fn delete_job(
     };
     match act {
         Act::Mismatch => return Deleted::Mismatch,
+        // Still spawning: the spawn kills it (S1), and this answers once it has ended.
+        Act::StopOwed => {
+            if !await_owed(ctx, &cell, grace).await {
+                ctx.jobs.bump();
+                return Deleted::Survivors(Vec::new());
+            }
+        }
         Act::Stop => {
             let one = [(pg, jmark.clone())];
             stop_jobs(&one, grace).await;
@@ -1920,11 +2014,12 @@ pub(crate) async fn delete_job(
         }
         // Ended: nothing to stop; the removal below counts an ended job.
         Act::Refused { why: Unsent::Ended } => {}
-        other => unreachable!("a stop is made, refused as ended or a mismatch, not {other:?}"),
+        other => unreachable!("a stop is made, owed, refused as ended or a mismatch, not {other:?}"),
     }
     if !removable(&cell, false).await {
         // Something entered the group after the check: the job stays, and it says so.
-        let left = proc::job_members_async(pg.id, &jmark).await;
+        let now = locked(&cell).k.pgid();
+        let left = proc::job_members_async(now, &jmark).await;
         ctx.jobs.bump();
         return Deleted::Survivors(left);
     }
@@ -2189,6 +2284,11 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             return replay_job(ctx, req, job, replayed, cell).await;
         }
     };
+    let mut claimed = ClaimGuard {
+        ctx: ctx.clone(),
+        key: key.clone(),
+        cell: Some(cell.clone()),
+    };
     // A keyed start's claim is durable before anything is spawned (K9, K10): a crash from here to the group's save
     // leaves an intent a restart answers as lost, never a start to run again. A claim that cannot be written is a
     // start that does not run: the kernel says which refusal, and the retry, once the disk takes it, starts.
@@ -2331,6 +2431,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         Lead::Proc(p) => p.stdin.take().map(JobStdin::new),
         Lead::Term(t) => Some(JobStdin::terminal(t.link.clone(), t.written)),
     };
+    // The spawn answers for the row from here: no await separates it from the step below.
+    claimed.cell = None;
     let act = {
         let mut j = locked(&cell);
         let act = kernel::step(&mut j.k, Ev::Spawned { pgid });
@@ -2339,6 +2441,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         act
     };
     ctx.groups.insert(pg, Kind::Job);
+    if let Act::Kill { .. } = act {
+        // A stop asked while the job was spawning is answered now (S1): the group and every process that
+        // carries its mark die before the job runs on.
+        let mark = mark.clone();
+        proc::off_runtime(move || proc::signal_job(pg, &mark, Signal::SIGKILL)).await;
+    }
     if let (Act::Resize { size }, Some(link)) = (&act, stdin.as_ref().and_then(|s| s.term.as_ref()))
     {
         // A size asked for while the job was spawning reaches the terminal at its spawn (T1-live).

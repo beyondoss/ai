@@ -94,7 +94,7 @@ table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `nul
 512-ended-row bound leaves out. Three routes call the kernel's functions instead of an RPC op: `PATCH` is `jobs::patch_job` (one
 `Ev::Patch`, an absent `notify` is left alone, `null` clears), `signal` is `jobs::signal_job` (`204` when sent, `409 job_ended`
 when the kernel refused as ended, `409 job_starting` with `Retry-After: 1` when the kernel refused it as absent (the row exists, the process is not spawned yet: `Refused::Starting`, not rendered by the RPC, whose `signal` skips the id), `404` when the table has no job) and `DELETE` is `jobs::delete_job` (the
-mark is checked against the very job stopped and taken, under its lock).
+mark is checked against the very job stopped and taken, under its lock). A stop of a job still spawning (S1) is owed, never lost or refused: the kernel records it (`Ev::Stop` answers `Act::StopOwed`), the spawn that follows answers it with `Kill{marked}` before the job runs on, and `kill`, `wipe`, `DELETE` and `stop_all` wait (`await_owed`: the job has ended or left the table; the grace plus 10 s at most, then `survivors` with no pids) so each answers as for a running job. A start whose handler is dropped before its spawn (its client hung up, or the server is stopping) takes its row out (`ClaimGuard`), since nothing would ever spawn it.
 
 ### Files (`rest/files.rs`, `rest/fsops.rs`, `file_kernel.rs`, `rest/pathlock.rs`)
 
@@ -431,7 +431,7 @@ before. The two locks stay as they were, and the kernel follows them:
 | `Keep`, `Seen`                       | `Held` becomes `Kept` for good; `seen` is what the model was shown                                                 |
 | `Taken`                              | the table let the job go: removed, final                                                                           |
 | `Push`                               | a pump's bytes are stored unless the job is removed                                                                |
-| `Signal`, `Stop`                     | a group is signalled only while the job has a group and has not ended (its number may be reused)                   |
+| `Signal`, `Stop`                     | a group is signalled only while the job has a group and has not ended (its number may be reused); a `Stop` of a job still spawning has no group, so it is owed (`StopOwed`, `stop_owed`) and its `Spawned` answers with `Kill{marked}` (S1) |
 | `Remove`                             | out of the table only with its group observed empty, or, for `remove`, once ended                                  |
 | `Disconnect`                         | a held job nobody kept, still running, dies with its client's connection; a kept one never does                    |
 
@@ -617,6 +617,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_patch_feeds_a_bare_keep`         | K1 (`patch_signal_and_stop_say_what_they_did`; Verus `post_act`)                      |
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
+| `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |
@@ -669,6 +670,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_patch_feeds_a_bare_keep`         | K1 (`patch_signal_and_stop_say_what_they_did`; Verus `post_act`)                      |
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
+| `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |
