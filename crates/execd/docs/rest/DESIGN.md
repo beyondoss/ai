@@ -48,13 +48,13 @@ Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route 
 | `POST /v1/jobs` | J3 start; J8 safe retry via `Idempotency-Key` header | `start` | Jakob: Stripe's header. Body: `id` (required: callers name jobs, `jobs_native.rs`), `command`, `args`, `cwd`, `env`, `label`, `stdin_open`, `pty{cols,rows}`, `hold`. `201` + started object; `hold:true` streams it as the first NDJSON frame (the bash tool's "hand a slow command back as a job", README). |
 | `GET /v1/jobs` | J4 find my jobs | `list` | Collection GET. Same rows, same 512 ended-row cap + `more`. |
 | `GET /v1/jobs/{id}` | J4 "is my build done?" | `list` row / `read max=0` | Jakob: every resource you can create you can GET. Returns that job's list row. `404` if absent. |
-| `GET /v1/jobs/{id}/output` | J4 read from an offset (`offset`, `max`); `follow=true` streams (attach); `follow=true&output=false` waits for the end only; `mark=` guards ID reuse | `read`, `attach` | One resource: the output. Following is a way of reading it (Jakob: `kubectl logs -f`). `404` for a missing job, including `read` (fixes `200 gone`). |
-| `POST /v1/jobs/{id}/stdin?at=N&eof=true` | J5 feed input | `write` | Body is raw bytes, not base64-in-JSON: the body *is* the input. `at` keeps positional, idempotent writes. Same `409 gap`/`stdin closed`, `429`, 128 KiB cap. |
+| `GET /v1/jobs/{id}/output` | J4 read from an offset (`offset`, `max` default 128 KiB = the client's `READ_MAX`, `sandbox/src/exec_endpoint/jobs.rs:22`; the RPC's default of 0 returns no bytes, a DOET trap); `follow=true` streams (attach); `follow=true&output=false` waits for the end only; `mark=` guards ID reuse | `read`, `attach` | One resource: the output. Following is a way of reading it (Jakob: `kubectl logs -f`). `404` for a missing job, including `read` (fixes `200 gone`). |
+| `POST /v1/jobs/{id}/stdin?at=N&eof=true&timeout_ms=T` | J5 feed input | `write` | `timeout_ms` bounds the wait as the RPC's top-level field does (short write on expiry). Body is raw bytes, not base64-in-JSON: the body *is* the input. `at` keeps positional, idempotent writes. Same `409 gap`/`stdin closed`, `429`, 128 KiB cap. |
 | `PATCH /v1/jobs/{id}` | J3/J7/J5: `kept:true`, `seen`, `notify{url,token}\|null`, `pty{cols,rows}`, `num`, `kind` | `keep`, `seen`, `resize` | One place to change a job's attributes. Absent field = unchanged (Jakob PATCH), so setting `seen` never drops `notify`, unlike RPC `keep`. `kept:false` is `400`: keeping is one-way. |
-| `POST /v1/jobs/{id}/signal` | J6 interrupt/reload | `signal` | Body `{"signal":"SIGINT"}`, same 7 names. `404` if the job isn't running in the scope. |
+| `POST /v1/jobs/{id}/signal` | J6 interrupt/reload | `signal` | Body `{"signal":"SIGINT"}`, same 7 names. `404` if the job is absent, `409 job_ended` if it has ended (the RPC drops it from `sent` silently; one job per request can say why). |
 | `POST /v1/jobs/{id}/stop` | J6 stop but keep its output to read | `kill` | `{"grace_ms":300}` default as today; returns `survivors`. Separate from DELETE because "stop the runaway server, then read its last logs" is a real sequence. |
 | `DELETE /v1/jobs/{id}` | J6 make it gone | `kill remove:true` / `remove` | Stops it if running (`grace_ms` query), then removes. `mark=` = RPC `marks`. A survivor → `409` with `survivors`, job kept (fail loud). |
-| `DELETE /v1/jobs?scope=S` | J6 clean a scope | `wipe` | `scope` must be present, even empty: a bare `DELETE /v1/jobs` is `400`. DOET constraint against an accidental wipe of the default scope. |
+| `DELETE /v1/jobs?scope=S&grace_ms=G` | J6 clean a scope | `wipe` | `grace_ms` default 300 as today. `scope` must be present, even empty: a bare `DELETE /v1/jobs` is `400`. DOET constraint against an accidental wipe of the default scope. |
 
 Notify callbacks (J7): unchanged wire, retry table and redaction; set through `PATCH notify`.
 
@@ -90,6 +90,37 @@ Not built, with reasons:
 | watch | No code evidence of the job. The "live file tree" was invented, which `jtbd` forbids. |
 | copy, append, truncate, symlink create, edit | `cp -a`/`ln -s` via exec are exact; no caller appends; truncate is an empty PUT; edit is agent-tool logic over GET + `If-Match` PUT. |
 | `/capabilities` | The OpenAPI document is the capability list. A second list would be a second part to keep in sync. |
+
+## Coverage of the public RPC
+
+Every user-facing RPC field and behaviour (INVENTORY-RPC.md) and where REST carries it. The e2e suite has a test per row.
+
+| RPC | REST |
+|---|---|
+| one-shot `command,args,cwd,env,timeout_ms,stdin` | `POST /v1/exec` body, same rules |
+| `stream:true`, every exec frame, early-headers 200 + spaces | `POST /v1/exec` `stream:true`; same frames; same early-headers rule |
+| `Keepalive-Ping-Interval` | same header on exec, held start, follow |
+| `start` `scope,id,hold,label,stdin_open,pty` + `command,args,cwd,env` | `POST /v1/jobs?scope=` body |
+| `start` `idempotency_key`, replay, `key_conflict` | `Idempotency-Key` header, same replay and `409 key_conflict` |
+| `list` (512 ended cap, `more`) | `GET /v1/jobs`; one row: `GET /v1/jobs/{id}` |
+| `read` `offset,max`, clamped offset, `stderr_ranges`, `gap` | `GET /v1/jobs/{id}/output?offset&max` |
+| `attach` `offset,mark,output`, `attached` frame, disconnect never kills | `GET .../output?follow=true&offset&mark&output` |
+| `write` `at,data,eof` + top-level `timeout_ms`, 128 KiB cap, `409 gap/closed`, `429` | `POST .../stdin?at&eof&timeout_ms`, raw body |
+| `resize` `cols,rows` | `PATCH {pty}` |
+| `keep` `num,kind,seen,notify`; held stream then kills nothing | `PATCH {kept:true,num,kind,seen,notify}` |
+| `seen` `offset` | `PATCH {seen}` |
+| `signal` `ids,signal` | `POST .../signal` per job |
+| `kill` `ids,grace_ms`, survivors | `POST .../stop {grace_ms}` per job |
+| `kill remove:true`; `remove` `ids,marks`, `running`, `mismatch` | `DELETE /v1/jobs/{id}?grace_ms&mark` (`409` with survivors or mismatch) |
+| `wipe` `scope,grace_ms` | `DELETE /v1/jobs?scope&grace_ms` |
+| notify callback (body, auth, retry table, redaction) | unchanged wire, set by `PATCH {notify}` |
+| `GET /livez`, `/healthz` | unchanged |
+| auth, `401`, admission/retiring `503` + `retry-after` | same, on every `/v1` route |
+
+Deliberately not on REST, and still served by the RPC exactly as today:
+- **`retire`/`commit`/`reopen`**: host lifecycle controls (INVENTORY-RPC §4), not user jobs. Putting them on a discoverable REST surface would advertise a way for any bearer holder to shut intake.
+- **`job_op_hook`**: an embedder extension for unknown `job.op` values. It only means something on the RPC's tagged union. An embedder adds REST routes with the existing `route_hook`.
+- **Multi-id `kill`/`signal`/`remove`**: cut above. The scope DELETE covers "all", N parallel calls cover "some".
 
 ## Open implementation questions (answered by measurement or the tests, not here)
 
