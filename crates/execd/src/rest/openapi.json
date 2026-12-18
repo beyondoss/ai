@@ -555,7 +555,7 @@
           "jobs"
         ],
         "summary": "Change a job's attributes",
-        "description": "Keep a held job, record how much output was seen, set or clear the end-of-job callback, label it, or resize its terminal. Absent member = unchanged, so setting `seen` never drops `notify`. Setting `notify` triggers one proof-of-reach callback at once, then one when the job ends. The body is validated before the job is looked up.",
+        "description": "Keep a held job, record how much output was seen, set or clear the end-of-job callback, or resize its terminal. Absent member = unchanged, so setting `seen` never drops `notify`. Setting `notify` triggers one proof-of-reach callback at once, then one when the job ends. The body is validated before the job is looked up.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
