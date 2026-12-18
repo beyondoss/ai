@@ -57,7 +57,9 @@
 //! - PT2 a `DELETE ?mark=` stops and removes only the incarnation the mark names: a job restarted under the
 //!   same id between the decision and the take is neither stopped nor taken.
 //! - PT3 a `signal` or `stop` that reaches nothing says why, and says what the world was: sent to a running
-//!   job, `ended` for an ended one, `absent` for a job with no group yet (judged against the supervisor's facts).
+//!   job, `ended` for an ended one, `absent` for a signal to a job with no group yet (judged against the supervisor's facts).
+//! - S1 a stop of a job whose process is not spawned yet is owed, never lost: the spawn kills the group at once, so the
+//!   job never runs (judged against the model's own record of which stops reached a job before its spawn).
 //!
 //! Not modelled: bytes (the ring is two counters: its content is the fuzz target `ring`'s), stdin (its decisions, `stdin_plan` and
 //! `admit_waiter`, are the kernel's and proven in Verus; this model only checks production calls them),
@@ -182,6 +184,9 @@ struct Sim {
     /// patch's own fields, never from the kernel.
     want_notify: bool,
     want_seen: u8,
+    /// A stop of this job reached it while its process was not spawned yet (S1): the model's own record,
+    /// from the environment's fact (the supervisor is idle), never from the kernel.
+    stop_asked: bool,
 }
 
 /// A keyed start's claim step, as the environment saw it.
@@ -630,15 +635,23 @@ impl St {
         for (_, h) in &named {
             self.resolved(scope, *h);
             let ended = self.sims[*h].snap.is_some();
+            let spawning = self.sims[*h].sup == Sup::Idle;
             let act = kernel::step(&mut self.sims[*h].k, Ev::Stop { mark_ok: true });
-            // PT3: a stop of a job that has not ended stops it; of one that has, says `ended`.
+            // PT3: a stop of a job that has not ended stops it; of one that has, says `ended`; of one whose
+            // process is not spawned yet, owes the stop (S1).
             let want = if ended {
                 Act::Refused { why: Unsent::Ended }
+            } else if spawning {
+                Act::StopOwed
             } else {
                 Act::Stop
             };
             if act != want {
                 self.bad |= V_PT3;
+            }
+            if act == Act::StopOwed {
+                // S1: the stop waits for the spawn, which kills the group.
+                self.sims[*h].stop_asked = true;
             }
             if act == Act::Stop {
                 if self.sims[*h].k.ended() {
@@ -960,6 +973,7 @@ impl Model for Jobs {
                     claimed: Claimed::Durable,
                     want_notify: false,
                     want_seen: 0,
+                    stop_asked: false,
                 });
                 s.table.insert(k, h);
                 if let Some(c) = client {
@@ -1051,6 +1065,7 @@ impl Model for Jobs {
                             claimed: Claimed::Pending,
                             want_notify: false,
                             want_seen: 0,
+                            stop_asked: false,
                         });
                         if let Some(old) = s.table.get(&key(scope, id))
                             && !s.sims[old].k.removed
@@ -1124,6 +1139,12 @@ impl Model for Jobs {
                 sim.desc = true;
                 sim.pumps = true;
                 sim.sup = Sup::Wait;
+                if let Act::Kill { .. } = act {
+                    // S1: the spawn answers the stop it owed: the group and everything carrying its mark die.
+                    sim.shell = false;
+                    sim.desc = false;
+                    sim.fg = false;
+                }
                 for cl in &mut s.clients {
                     if cl.st == Cl::Pending && cl.job == i {
                         cl.st = Cl::Following;
@@ -1338,6 +1359,13 @@ impl Model for Jobs {
                         sim.shell = false;
                         sim.desc = false;
                         sim.fg = false;
+                    }
+                    Act::StopOwed => {
+                        // PT2: only the incarnation named is stopped; its spawn answers the stop (S1).
+                        if h != target || ended || s.sims[h].sup != Sup::Idle {
+                            s.bad |= V_PT2;
+                        }
+                        s.sims[h].stop_asked = true;
                     }
                     Act::Refused { why: Unsent::Ended } => {
                         if h != target || !ended {
@@ -1798,6 +1826,10 @@ impl Model for Jobs {
                 |_, s: &St| s.bad & V_PT3 == 0,
             ),
             Property::always(
+                "S1: a stop asked while a job's process was not spawned yet is never lost: the job never runs",
+                |_, s: &St| s.sims.iter().all(|x| !(x.stop_asked && x.sup != Sup::Idle && x.alive())),
+            ),
+            Property::always(
                 "alive: a job counts as alive only with a group",
                 |_, s: &St| {
                     s.sims
@@ -1980,6 +2012,7 @@ fn ended_is_final() {
                         started: 0,
                         term: Term::No,
                         notify: false,
+                        stop_owed: false,
                     };
                     let before = s.clone();
                     kernel::step(&mut s, ev.clone());
@@ -2074,12 +2107,18 @@ fn patch_signal_and_stop_say_what_they_did() {
             // K2/K3: a stop of this incarnation stops what runs and says `ended` for what ended; another's mark stops nothing.
             let mut s = base.clone();
             let act = kernel::step(&mut s, Ev::Stop { mark_ok: true });
-            let want = if matches!(base.phase, Phase::Ended { .. }) {
-                Act::Refused { why: Unsent::Ended }
-            } else {
-                Act::Stop
+            let want = match base.phase {
+                Phase::Ended { .. } => Act::Refused { why: Unsent::Ended },
+                // S1: nothing to signal yet: the stop is owed.
+                Phase::Spawning => Act::StopOwed,
+                _ => Act::Stop,
             };
             assert_eq!(act, want, "K3: stop over {:?}", base.phase);
+            assert_eq!(
+                s.stop_owed,
+                matches!(base.phase, Phase::Spawning),
+                "S1: only a stop of a spawning job is owed"
+            );
             let mut s = base.clone();
             assert_eq!(
                 kernel::step(&mut s, Ev::Stop { mark_ok: false }),
@@ -2134,7 +2173,8 @@ fn patch_signal_and_stop_say_what_they_did() {
     feature = "mut_orphan_survives",
     feature = "mut_patch_drops_notify",
     feature = "mut_stop_ignores_mark",
-    feature = "mut_refusal_reason_swapped"
+    feature = "mut_refusal_reason_swapped",
+    feature = "mut_stop_owed_dropped"
 ))]
 #[test]
 fn the_mutation_turns_its_property_red() {
@@ -2220,6 +2260,8 @@ fn the_mutation_turns_its_property_red() {
             "PT2: "
         } else if cfg!(feature = "mut_refusal_reason_swapped") {
             "PT3: "
+        } else if cfg!(feature = "mut_stop_owed_dropped") {
+            "S1: "
         } else {
             unreachable!("a mutation with no property")
         };

@@ -70,6 +70,9 @@ mut_patch_feeds_a_bare_keep = [
 mut_refused_sentence_renamed = [] # the RPC's sentence for a job that has ended is reworded: no REST code may move
 mut_retry_after_dropped = [] # a refusal that says "try again" carries no `Retry-After`
 mut_delete_repeats_gone = [] # a delete of an incarnation another delete already took answers `204` too (K2)
+mut_stop_owed_dropped = [
+  "beyond-execd-jobs/mut_stop_owed_dropped",
+]
 mut_stop_ignores_mark = [
   "beyond-execd-jobs/mut_stop_ignores_mark",
 ]
