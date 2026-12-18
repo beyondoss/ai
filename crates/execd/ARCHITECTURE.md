@@ -20,15 +20,13 @@ variables alone ([Configuration](#configuration)).
 | `src/runas.rs`        | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                               |
 | `src/admit.rs`        | the count of requests in flight, its admission against `max_in_flight`, and the retirement gate: one `execd_jobs::retire::Intake` under one lock (RT1-RT4; loom models)                       |
 | `src/http.rs`         | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                |
-| `src/rest/mod.rs`     | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes (`501 not_implemented` until built) |
 | `src/rest/jobs.rs`    | the `/v1/jobs` routes: each turns its HTTP request into the RPC's own job op (`jobs::serve`) and the answer into REST's statuses, codes and rows; reads a job's `notify` and row through the seam at the end of `src/jobs.rs` (`rest_exists`, `rest_row`, `rest_notify`, `rest_wait_ended`) |
-
 | `src/rest/mod.rs`     | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes (`501 not_implemented` until built); `openapi.rs` serves `openapi.json`, the checked-in OpenAPI 3.0.3 contract, as static bytes |
-
 | `src/rest/files.rs`   | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                  |
 | `src/rest/fsops.rs`   | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode) |
-| `src/rest/pathlock.rs`| one writer at a time per path: the lock K4 (writes, deletes) and K5 (archive) share                                                                                                           |
+| `src/rest/pathlock.rs`| the per-path write lock K4 (writes, deletes) and K5 (archive) share: a path waits for held ancestors and descendants (`file_kernel::lock_conflict`)                                                                                                           |
 | `src/file_kernel.rs`  | K4's decision: (the file's ETag now, `If-Match`/`If-None-Match`) to commit or refuse; pure, called by `fsops.rs` and by `tests/file_commit_model.rs`                                          |
+| `src/rest/archive.rs` | `GET`/`PUT /v1/files/archive` (K5): a streamed `tar`, and an all-or-nothing merge of an uploaded tar into a path; `archive/tarcheck.rs` is the streaming check of the upload (checksums, names, links), `archive/journal.rs` the apply journal and its recovery |
 | `src/term.rs`         | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                 |
 | `src/exec.rs`         | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                     |
 | `src/jobs.rs`         | jobs: the table, the supervisor, job streams                                                                                                                                                  |
@@ -110,10 +108,10 @@ before the end frame aborts the write, which removes its temporary file. Its std
 choice and its numbers are in `docs/rest/DESIGN.md` ("Open implementation questions").
 
 The operation runs as an owned job (a blocking thread or a task) that holds the path's lock, so a client that hangs up mid-body
-releases the path only after its temporary file is gone. `pathlock.rs` is the lock: one `tokio` mutex per path in a process-wide table,
-keyed by the absolute path with `.` and `..` folded and the last component's symlinks followed (so a write through a link and a
-write to its target are one key); the entry is dropped when nobody waits. A write and a delete take it; reads do not (a replace is
-a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock.
+releases the path only after its temporary file is gone. `pathlock.rs` is the lock: a list of held keys in a process-wide table, waiters woken on every release,
+the key the absolute path with `.` and `..` folded and the last component's symlinks followed (so a write through a link and a
+write to its target are one key). A write and a delete take it; reads do not (a replace is
+a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock: a path waits for every held ancestor and descendant (`file_kernel::lock_conflict`; `tests/file_commit_model.rs` models it), so an upload holding `D` until it commits keeps out a write to `D/sub/f`, and the key's deepest existing ancestor is canonical, so a spelling through a symlinked directory is the same key. Archive extraction stays a `tar` spawn through the run-as helper's `run` mode, the same switch as the `fs` mode (DESIGN.md, lane AF).
 
 A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`); read the file's ETag if a condition
 names one and ask `file_kernel::decide`, so a refused write leaves nothing behind; refuse a replace the identity may not make
@@ -136,6 +134,39 @@ List and search use `ignore` (the walk, `.gitignore`/`.ignore` files with or wit
 skipped, entries in depth-first order sorted by name) and `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
+
+### Archive (`rest/archive.rs`, K5)
+
+`GET /v1/files/archive?path=` runs `tar -cf -` as the run-as identity (`command` in `archive/journal.rs` wraps through `RunAs::wrap`, as
+every command is) and streams its stdout, chunked. The `200` waits for the first block, so a path `tar` cannot enter answers `403`/`404`.
+A failure after that cannot change the sent status, so the last 2 KiB of the stream are held until `tar` exits 0 (or 1, "a file changed
+as it was read"); on any other exit the held tail is dropped and the stream ends in a `0xFF` block when it stands at a header
+(`tarcheck::Tracker`), or simply stops inside a member's data: both fail a client's `tar -x`.
+
+`PUT /v1/files/archive?path=` runs, under `pathlock::lock(canonical target)`:
+
+1. the stage: a `.name.upload-<pid>-<n>` directory beside the target (or in its deepest existing ancestor when the target is absent), made by
+   the run-as identity, so the identity's right to write there is checked by the kernel; with `EXECD_STATE_DIR` a journal record
+   (`<state>/archive/*.json`, `steps: null`) says "remove this stage" for a crash mid-upload;
+2. the body streams through `tarcheck::Checker` into `tar --no-same-owner -xpf -` in the stage. The checker verifies each header's checksum,
+   resolves the member's effective name (ustar prefix, GNU `L`/`K`, pax `path`/`linkpath`/`size`) and refuses a name that is absolute,
+   has `..` or is not UTF-8, a member whose path goes through a symlink the archive made, hard links out of the root, devices, fifos,
+   sparse files and unknown types; `tar` is only fed checked bytes and our own end marker. `400 invalid_archive`; the body is read to its
+   real end, so a connection cut after the end marker is still a cut upload;
+3. the plan: the stage against the target. A directory on both sides merges; a file or symlink replaces its counterpart; a directory
+   against a non-directory (or the target itself a file, or a dangling link in the way) is `409 archive_conflict`. A preflight, as the
+   run-as identity, proves every directory the plan writes into is writable (`403`);
+4. the commit: the steps (`Mkdir`, `Move`) are written to the journal, durably (file and directory fsync). From here the apply rolls forward.
+   `archive_before_commit` parks here under test;
+5. the apply: `sh` over chunks of 500 steps, as the run-as identity (`mkdir -p`; `mv -T` of a source that still exists, so a step run twice
+   is the same as once). Then the stage and the journal are removed and the lock released: the next write to the path sees the end state.
+
+Before the commit any failure, or the client leaving (the future dropping), removes the stage and the journal, then releases the lock, so
+the target is as it was. After it, the same drop runs the apply to its end on a task. At start, `archive::recover` (before the first
+request) takes each unfinished journal's lock, applies its steps (`archive_apply=exit` is the test that execd dies after the first step) or
+removes its stage, and releases the lock, so a request for that path waits for the end state. Without `EXECD_STATE_DIR` there is no
+journal, and a crash mid-apply leaves the apply as far as it got. Every child runs through `proc::spawn` (execd's reaper collects every
+child, so nothing here may use `tokio::process` or `std::process::Child::wait`); `Kill` ends a command's group when its request goes.
 
 ## Request flow
 

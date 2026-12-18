@@ -212,6 +212,15 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
   (a spawn, the switch, the operation; the three differ by less than the noise); `setfsuid` thread p50 31 to 109 us, p95 50 us to 3.2 ms
   for `stat` and a 4 KiB read, 0.1 to 0.3 ms for the write. The helper adds about 1 to 3 ms to a file operation under `EXECD_RUN_AS` and nothing without it
   (without `EXECD_RUN_AS` the operation runs on a blocking thread of execd itself).
+- **Decided (lane AF, 2026-12-18): archive extraction stays a `tar` spawn, through the same run-as helper (`run` mode); it is not an `fs`-mode operation.**
+  Both modes are one binary and one switch (`setgroups`, `setresgid`, `setresuid`, proof it cannot be undone, all before the
+  helper reads anything), so every byte an upload writes (the stage, `tar -x`, the `mkdir`/`mv` apply steps) is written by the
+  target's uid, gid and groups, as a file write is, and the kernel decides every permission. An `fs`-mode apply would mean
+  reimplementing tar's member types, modes and long names in execd, with no gain in identity; what makes unpacking safe is not
+  the extractor but that nothing unsafe reaches it: `archive/tarcheck.rs` checks every header (checksum, absolute or `..`
+  names, a path through an archive-made symlink, hard links, devices, sparse files) on the stream before `tar` is fed, and `tar`
+  sees only checked bytes plus our own end marker (`400 invalid_archive` before anything lands outside the stage). The lock is the
+  one thing the two share: `pathlock`, whose conflict decision is `file_kernel::lock_conflict`, modelled in `tests/file_commit_model.rs`.
 - **Decided (lane F): the list/search engine is native** (`ignore` for the walk and ignore files, `grep-regex` and `grep-searcher`
   for the match: the crates `rg` is made of), run inside execd (or its helper), so the image needs no `rg`. Measured on this
   repository's `crates/` (1,311 files, 32 MB; release build; one keep-alive HTTP connection for execd, a process spawn per call for

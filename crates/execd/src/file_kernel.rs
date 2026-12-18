@@ -89,9 +89,34 @@ pub fn not_modified(current: &str, if_none_match: &[String]) -> bool {
     weak_hit(if_none_match, current)
 }
 
+/// Whether a request for the write lock on `want` has to wait for the holder of `held` (both lock keys: absolute,
+/// canonical). A path conflicts with itself, its ancestors and its descendants, by whole components (`/a/b` and
+/// `/a/bc` are siblings); siblings never conflict. So an upload that holds `D` keeps out a write under `D` until it
+/// commits or cleans up, and a write under `D` keeps out an upload to `D`.
+#[must_use]
+pub fn lock_conflict(held: &std::path::Path, want: &std::path::Path) -> bool {
+    #[cfg(not(feature = "mut_lock_ignores_descendants"))]
+    if want.starts_with(held) {
+        return true;
+    }
+    held.starts_with(want)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locks_conflict_along_a_path_not_across_siblings() {
+        use std::path::Path;
+        let d = Path::new("/x/D");
+        assert!(lock_conflict(d, d));
+        assert!(lock_conflict(d, Path::new("/x/D/sub/f")), "a write under a held directory waits");
+        assert!(lock_conflict(Path::new("/x/D/f"), d), "an upload waits for a write under it");
+        assert!(lock_conflict(d, Path::new("/x")));
+        assert!(!lock_conflict(d, Path::new("/x/E")));
+        assert!(!lock_conflict(d, Path::new("/x/Dd")), "whole components");
+    }
 
     fn c(m: Option<&str>, n: Option<&str>) -> Conditions {
         Conditions {
