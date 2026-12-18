@@ -359,9 +359,9 @@ async fn errors_from_every_area_have_the_one_shape() {
     assert_error(&a, 400, "invalid_request");
     let a = f.rest.call("DELETE", "/v1/jobs", &[], b"").await; // no scope: refused, not a wipe
     assert_error(&a, 400, "invalid_request");
+    // A PATCH body is validated before the job is looked up: an invalid body on a missing job is a 400.
     let a = f.rest.json("PATCH", "/v1/jobs/nope", &json!({ "kept": false })).await;
-    assert!(a.status == 400 || a.status == 404, "{}", a.status);
-    assert!(a.json()["error"]["code"].is_string());
+    assert_error(&a, 400, "invalid_request");
 
     // files
     let a = f.rest.call("GET", &format!("/v1/files?path={d}/missing"), &[], b"").await;
@@ -398,7 +398,7 @@ async fn errors_from_every_area_have_the_one_shape() {
     assert_error(&a, 404, "not_found");
     let a = f.rest.call("GET", "/v1/exec", &[], b"").await;
     assert_error(&a, 405, "method_not_allowed");
-    assert!(a.header("allow").unwrap().contains("POST"), "{:?}", a.header("allow"));
+    assert_eq!(a.header("allow"), Some("POST"), "the one method /v1/exec takes");
 }
 
 // ------------------------------------------------------------------- row 30: heartbeats
@@ -627,7 +627,13 @@ async fn an_h2c_stream_beats_and_hanging_up_kills_the_group() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(frame.into_data().is_ok_and(|d| String::from_utf8_lossy(&d).contains("stdout")));
+    let data = frame.into_data().expect("a data frame");
+    let first: Value = serde_json::from_slice(data.strip_suffix(b"\n").unwrap_or(&data)).expect("one NDJSON frame");
+    assert_eq!(
+        first,
+        json!({ "stdout": base64::engine::general_purpose::STANDARD.encode("ready\n") }),
+        "the first frame is exactly the command's first output"
+    );
     let pid = read_pid(&pidfile).await;
     assert!(!gone(pid));
     drop(incoming);

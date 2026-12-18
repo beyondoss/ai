@@ -406,6 +406,31 @@ async fn get_etag_is_stable_and_changes_after_a_write() {
     assert_ne!(etag(&fx.read("e").await), two);
 }
 
+/// A rewrite of the same size, inside the same second, with the mtime put back, is a different file to a strong
+/// ETag: it follows the bytes, not (size, mtime). `GET If-None-Match` with the stale tag is `200`, not `304`.
+/// row: 18
+#[tokio::test]
+async fn etag_follows_the_bytes_not_size_and_mtime() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("s"), b"AAAAAAAA").unwrap();
+    let mtime = std::fs::metadata(fx.p("s")).unwrap().modified().unwrap();
+    let one = etag(&fx.read("s").await);
+    std::fs::write(fx.p("s"), b"BBBBBBBB").unwrap();
+    std::fs::File::open(fx.p("s")).unwrap().set_modified(mtime).unwrap();
+    let after = std::fs::metadata(fx.p("s")).unwrap();
+    assert_eq!((after.len(), after.modified().unwrap()), (8, mtime), "same size, same mtime to the nanosecond");
+    let two = etag(&fx.read("s").await);
+    assert_ne!(one, two, "the bytes changed, so the ETag did");
+    let put = fx.put("/v1/files", &[("path", &fx.rel("s"))], &[("If-Match", &one)], b"CCCCCCCC").await;
+    is_err(&put, 412, "precondition_failed");
+    assert_eq!(std::fs::read(fx.p("s")).unwrap(), b"BBBBBBBB", "nothing written");
+    let get = fx.get("/v1/files", &[("path", &fx.rel("s"))], &[("If-None-Match", &one)]).await;
+    assert_eq!(get.status, 200, "a stale If-None-Match is not a 304");
+    assert_eq!(get.body, b"BBBBBBBB");
+    let fresh = fx.get("/v1/files", &[("path", &fx.rel("s"))], &[("If-None-Match", &two)]).await;
+    assert_eq!(fresh.status, 304, "the current tag is a 304");
+}
+
 /// row: 18
 #[tokio::test]
 async fn get_takes_absolute_and_root_relative_paths() {
@@ -1019,6 +1044,52 @@ async fn list_glob_matches_a_tree_honouring_gitignore_and_skipping_git() {
     assert_eq!(entry_names(&entries(&b)), want);
 }
 
+/// A `.gitignore` in a directory that is not in a repo (no `.git` anywhere) is honoured by list and search.
+/// row: 23
+#[tokio::test]
+async fn gitignore_is_honoured_without_a_git_repo() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.p("g/skip")).unwrap();
+    std::fs::write(fx.p("g/.gitignore"), "skip/\n*.log\n").unwrap();
+    for f in ["g/keep.txt", "g/skip/s.txt", "g/a.log"] {
+        std::fs::write(fx.p(f), "needle\n").unwrap();
+    }
+    assert!(!fx.p("g/.git").exists());
+    let base = fx.rel("g");
+    let l = fx.get("/v1/files/list", &[("path", &base), ("glob", "**/*")], &[]).await;
+    assert_eq!(entry_names(&entries(&l)), [".gitignore", "keep.txt"], "skip/ and *.log are ignored");
+    let s = fx.get("/v1/files/search", &[("path", &base), ("q", "needle")], &[]).await;
+    let got: Vec<String> = hits(&s).into_iter().map(|h| h.path).collect();
+    assert_eq!(got, ["keep.txt"]);
+}
+
+/// `limit` above 10000 or below 1 is `400 invalid_request` naming the bound, never clamped (list and search).
+/// row: 22, 24
+#[tokio::test]
+async fn limit_outside_1_to_10000_is_400_on_list_and_search() {
+    let fx = Fx::new();
+    std::fs::create_dir(fx.p("l")).unwrap();
+    std::fs::write(fx.p("l/f"), "x\n").unwrap();
+    let path = fx.rel("l");
+    for limit in ["10001", "0"] {
+        let a = fx.get("/v1/files/list", &[("path", &path), ("limit", limit)], &[]).await;
+        is_err(&a, 400, "invalid_request");
+        let b = fx.get("/v1/files/search", &[("path", &path), ("q", "x"), ("limit", limit)], &[]).await;
+        is_err(&b, 400, "invalid_request");
+        for a in [&a, &b] {
+            let msg = a.json()["error"]["message"].as_str().unwrap().to_string();
+            assert!(msg.contains(if limit == "0" { "1" } else { "10000" }), "the message names the bound: {msg}");
+        }
+    }
+    // The bounds themselves are valid.
+    for limit in ["1", "10000"] {
+        let a = fx.get("/v1/files/list", &[("path", &path), ("limit", limit)], &[]).await;
+        assert_eq!(a.status, 200, "limit={limit}: {}", String::from_utf8_lossy(&a.body));
+        let b = fx.get("/v1/files/search", &[("path", &path), ("q", "x"), ("limit", limit)], &[]).await;
+        assert_eq!(b.status, 200, "limit={limit}: {}", String::from_utf8_lossy(&b.body));
+    }
+}
+
 /// row: 23
 #[tokio::test]
 async fn list_depth_limits_the_walk() {
@@ -1222,8 +1293,9 @@ async fn search_limit_defaults_to_100_and_a_long_line_is_clipped() {
     let b = fx.get("/v1/files/search", &[("path", &base), ("q", "needle")], &[]).await;
     let h = hits(&b);
     assert_eq!(h.len(), 1);
-    assert_eq!(h[0].text.chars().count(), 500, "clipped at 500 characters");
-    assert!(h[0].text.starts_with("needle"));
+    // `fs.rs` `clip`: the first 500 characters, then its suffix.
+    let want = format!("needle{}… [truncated]", "x".repeat(494));
+    assert_eq!(h[0].text, want, "500 characters and the truncation suffix");
 }
 
 /// row: 24
@@ -1445,6 +1517,42 @@ async fn archive_errors() {
             assert!(!fx.p(&format!("dest/{p}")).exists(), "{label}: {p} landed in dest");
         }
         assert!(!fx.p("dest").exists(), "{label}: the refused archive made its destination");
+    }
+}
+
+/// An unsafe member (`../`, absolute, through a link) in an archive for an EXISTING target is `400 invalid_archive`
+/// even after valid members, and the whole work directory (target, its files, modes, and everything beside it)
+/// is exactly as it was: nothing partially extracted, nothing written outside.
+/// row: 25
+#[tokio::test]
+async fn archive_with_an_unsafe_member_into_an_existing_target_changes_nothing() {
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.p("dest/old/deep")).unwrap();
+    std::fs::write(fx.p("dest/keep.txt"), b"previous keep").unwrap();
+    std::fs::write(fx.p("dest/old/deep/b.bin"), noise(3000, 9)).unwrap();
+    std::fs::set_permissions(fx.p("dest/keep.txt"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::write(fx.p("beside.txt"), b"beside").unwrap();
+    let before = snapshot(&fx.work);
+    for (label, bad) in [
+        ("dotdot", tar_member("../escape.txt", b'0', 0o644, "", b"out")),
+        ("absolute", tar_member(&fx.abs("abs-escape.txt"), b'0', 0o644, "", b"out")),
+        (
+            "through a link",
+            [tar_member("l", b'2', 0o777, "..", b""), tar_member("l/through.txt", b'0', 0o644, "", b"out")].concat(),
+        ),
+    ] {
+        // Valid members first, one replacing `keep.txt`, so a partial extraction would show.
+        let members = [
+            tar_member("keep.txt", b'0', 0o600, "", b"replaced"),
+            tar_member("fresh.txt", b'0', 0o644, "", b"fresh"),
+            bad,
+        ]
+        .concat();
+        let r = fx
+            .put("/v1/files/archive", &[("path", &fx.rel("dest"))], &[("Content-Type", "application/x-tar")], &tar_end(members))
+            .await;
+        is_err(&r, 400, "invalid_archive");
+        assert!(snapshot(&fx.work) == before, "{label}: the work directory changed");
     }
 }
 

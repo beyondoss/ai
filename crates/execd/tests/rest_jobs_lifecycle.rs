@@ -1187,7 +1187,7 @@ async fn concurrent_starts_with_one_key_spawn_once() {
                     let a = f
                         .post_job("", &job(&id, &script), &[("Idempotency-Key", &key)])
                         .await;
-                    (a.status, a.json())
+                    (true, a.status, a.json())
                 } else {
                     let a = f
                         .rest
@@ -1198,7 +1198,7 @@ async fn concurrent_starts_with_one_key_spawn_once() {
                             json!({ "idempotency_key": key }),
                         ))
                         .await;
-                    (a.status, a.json())
+                    (false, a.status, a.json())
                 }
             });
         }
@@ -1206,16 +1206,21 @@ async fn concurrent_starts_with_one_key_spawn_once() {
         while let Some(r) = set.join_next().await {
             answers.push(r.unwrap());
         }
-        for (status, body) in &answers {
-            assert!(*status == 201 || *status == 200, "{name}: {status} {body}");
+        // REST answers a start and every replay `201`; the RPC answers its own `200`.
+        for (rest, status, body) in &answers {
             assert_eq!(
-                body, &answers[0].1,
+                *status,
+                if *rest { 201 } else { 200 },
+                "{name}: {} answered {status} {body}",
+                if *rest { "REST" } else { "the RPC" }
+            );
+            assert_eq!(
+                body, &answers[0].2,
                 "{name}: every answer is the first job's"
             );
         }
-        // The REST callers got 201 and the RPC callers 200.
-        let rest201 = answers.iter().filter(|(s, _)| *s == 201).count();
-        assert_eq!(rest201, rest_share, "{name}");
+        let rest_n = answers.iter().filter(|(rest, _, _)| *rest).count();
+        assert_eq!(rest_n, rest_share, "{name}");
         until("the run", async || lines(&runs) >= 1).await;
         let done = dir.join(format!("done-{name}"));
         f.started(
@@ -2336,4 +2341,95 @@ async fn k3_a_stop_racing_the_jobs_own_exit_answers_consistently() {
         exited += usize::from(e);
     }
     assert_eq!(stopped + exited, 60);
+}
+
+// ------------------------------------------------------------------- start refusals (503, 507)
+
+/// A server that is retiring refuses a start: REST `503 retiring` with `Retry-After: 1`, and the RPC's own
+/// `503 "the server is retiring"` with the same header, on the same server. Nothing is spawned either way.
+/// row: 3
+#[tokio::test]
+async fn a_start_on_a_retiring_server_is_503_retiring() {
+    let f = start().await;
+    let r = f
+        .rest
+        .rpc(&json!({ "command": "true", "job": { "op": "retire", "lease_ms": 60_000 } }))
+        .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["idle"], true);
+    let ran = f.execd.dir.path().join("ran");
+    let body = job("r1", &format!("touch {}", ran.display()));
+    let a = f.post_job("", &body, &[]).await;
+    assert_error(&a, 503, "retiring");
+    assert_eq!(a.header("retry-after"), Some("1"));
+    let rpc = f.rest.rpc(&rpc_start("", "r2", &format!("touch {}", ran.display()), json!({}))).await;
+    assert_eq!(rpc.status, 503, "the RPC: {}", String::from_utf8_lossy(&rpc.body));
+    assert_eq!(rpc.json()["error"], "the server is retiring");
+    assert_eq!(rpc.header("retry-after"), Some("1"));
+    assert!(!ran.exists(), "nothing was spawned");
+}
+
+/// A keyed start whose claim cannot be saved for want of disk is `507 disk_full` and spawns nothing; the RPC's
+/// keyed start answers its own `507`. Once the fault clears, the same key starts.
+/// row: 3
+#[tokio::test]
+async fn a_start_on_a_full_disk_is_507_disk_full() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let fault = scratch.path().join("fault");
+    std::fs::write(&fault, "claim_save=full\n").unwrap();
+    let f = probe(Execd::start(
+        &[
+            ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+            ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
+        ],
+        &[("EXECD_BEARER", BEARER)],
+    ))
+    .await;
+    let ran = scratch.path().join("ran");
+    let script = format!("echo run >> {}", ran.display());
+    let a = f.post_job("", &job("d1", &script), &[("Idempotency-Key", "k1")]).await;
+    assert_error(&a, 507, "disk_full");
+    let rpc = f.rest.rpc(&rpc_start("", "d2", &script, json!({ "idempotency_key": "k2" }))).await;
+    assert_eq!(rpc.status, 507, "the RPC: {}", String::from_utf8_lossy(&rpc.body));
+    assert!(rpc.json()["error"].as_str().unwrap().contains("disk is full"), "{}", rpc.json());
+    assert!(!ran.exists(), "nothing was spawned");
+    assert_eq!(f.get("/v1/jobs").await.json(), json!({ "jobs": [] }), "the refused starts left no job");
+    std::fs::remove_file(&fault).unwrap();
+    let ok = f.post_job("", &job("d1", &script), &[("Idempotency-Key", "k1")]).await;
+    assert_eq!(ok.status, 201, "the retry, once the fault clears: {}", String::from_utf8_lossy(&ok.body));
+}
+
+/// With no pseudo-terminal free (`EXECD_TERMINALS_MAX=2`, as the RPC's own test reaches it) a terminal start is
+/// `503 no_terminal_free` with `Retry-After: 1` and leaves no job; the RPC's equivalent is `503` "no
+/// pseudo-terminal is free". A job without a terminal is not counted.
+/// row: 3
+#[tokio::test]
+async fn a_terminal_start_with_none_free_is_503_no_terminal_free() {
+    let f = probe(Execd::start(&[("EXECD_TERMINALS_MAX", "2")], &[("EXECD_BEARER", BEARER)])).await;
+    for id in ["t1", "t2"] {
+        let b = with(job(id, "exec sleep 300"), json!({ "pty": { "cols": 80, "rows": 24 } }));
+        f.started("", &b).await;
+    }
+    let b = with(job("t3", "exec sleep 300"), json!({ "pty": { "cols": 80, "rows": 24 } }));
+    let a = f.post_job("", &b, &[]).await;
+    assert_error(&a, 503, "no_terminal_free");
+    assert_eq!(a.header("retry-after"), Some("1"));
+    let rpc = f
+        .rest
+        .rpc(&rpc_start("", "t4", "exec sleep 300", json!({ "pty": { "cols": 80, "rows": 24 } })))
+        .await;
+    assert_eq!(rpc.status, 503, "the RPC: {}", String::from_utf8_lossy(&rpc.body));
+    assert!(String::from_utf8_lossy(&rpc.body).contains("no pseudo-terminal is free"));
+    let mut ids: Vec<String> = f.get("/v1/jobs").await.json()["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| j["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["t1", "t2"], "the refused starts left no job");
+    f.started("", &job("plain", "true")).await;
 }

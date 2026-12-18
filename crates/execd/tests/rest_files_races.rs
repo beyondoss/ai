@@ -105,11 +105,7 @@ async fn same_if_match_has_one_winner() {
             std::fs::read(&p).unwrap() == *winner,
             "round {round}: the file is not exactly the winner's bytes"
         );
-        assert_eq!(
-            names(e.dir.path()).iter().filter(|n| n.contains("cas.bin")).count(),
-            1,
-            "no temp beside it"
-        );
+        assert_eq!(names(e.dir.path()), ["cas.bin"], "round {round}: no temp beside it");
     }
 }
 
@@ -208,6 +204,15 @@ fn tar_of(fill: u8) -> Vec<u8> {
     t
 }
 
+/// [`tar_of`] plus an entry that replaces the seeded `keep.txt` (mode 0644 on disk before, 0604 in the tar).
+fn tar_replacing(fill: u8) -> Vec<u8> {
+    let mut t = tar_of(fill);
+    t.truncate(t.len() - 1024);
+    entry(&mut t, "keep.txt", b'0', 0o604, format!("replaced {fill}").as_bytes());
+    t.extend_from_slice(&[0u8; 1024]);
+    t
+}
+
 /// path -> (mode, bytes), for every file under `dir`.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     use std::os::unix::fs::PermissionsExt;
@@ -245,9 +250,10 @@ async fn start_upload(a: std::net::SocketAddr, d: &Path, tar: &[u8], sent: usize
         tar.len()
     );
     let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
-    sock.write_all(head.as_bytes()).await.unwrap();
-    sock.write_all(&tar[..sent]).await.unwrap();
-    sock.flush().await.unwrap();
+    // A server that refuses the upload closes early; `until_staging` then fails with a message that says so.
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(&tar[..sent]).await;
+    let _ = sock.flush().await;
     sock
 }
 
@@ -268,6 +274,13 @@ fn until_staging(parent: &Path, d: &Path) {
 /// (`412`). When this returns the earlier upload is over, so its end state is the state to assert. No time-based
 /// wait.
 async fn settle(r: &Rest, d: &Path, existed: bool) {
+    // A path that stays locked is a failure, not a hang.
+    tokio::time::timeout(Duration::from_secs(30), settle_inner(r, d, existed))
+        .await
+        .unwrap_or_else(|_| panic!("the write lock on {} was not released within 30 s", d.display()));
+}
+
+async fn settle_inner(r: &Rest, d: &Path, existed: bool) {
     if existed {
         let empty = vec![0u8; 1024];
         let a = r
@@ -404,9 +417,9 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
     std::fs::create_dir(&parent).unwrap();
     let d = parent.join("D");
     seed(&d);
-    // `sub/f0.txt` replaces nothing; `keep.txt` is the target's own and is not in the tar.
+    // `sub/` and `big.bin` are new; `keep.txt` is replaced; `old/` is the target's own and is not in the tar.
     let before = snapshot(&d);
-    let tar = tar_of(b'R');
+    let tar = tar_replacing(b'R');
 
     let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
     {
@@ -436,12 +449,17 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
     settle(&r, &d, true).await;
     let after = snapshot(&d);
     for (path, kept) in &before {
-        if path.starts_with("sub") || path == Path::new("big.bin") {
+        if path.starts_with("sub") || path == Path::new("big.bin") || path == Path::new("keep.txt") {
             continue;
         }
         assert_eq!(after.get(path), Some(kept), "{}: the target's other files are kept", path.display());
     }
     assert_eq!(after[Path::new("big.bin")], (0o600, vec![b'R'; 4 * 1024 * 1024]), "big.bin applied");
+    assert_eq!(
+        after[Path::new("keep.txt")],
+        (0o604, b"replaced 82".to_vec()),
+        "keep.txt (a replaced file) applied in full"
+    );
     assert_eq!(after[Path::new("sub")].0, 0o755, "sub/ applied");
     for i in 0..64 {
         let want = format!("new {} {i}", b'R');
@@ -452,4 +470,55 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
         );
     }
     assert_eq!(names(&parent), ["D"], "a staging directory remains beside the target");
+}
+
+/// A write to a path inside an upload's target waits for the upload (DESIGN K5: held under the path's write lock
+/// until commit). The upload's last block is held back; a create-only `PUT` of a file the archive contains is
+/// issued and must still be pending after an unrelated request has been answered (the server is alive and
+/// serving). Then the last block is sent: the upload answers `204`, and the held `PUT` answers `412` because it
+/// saw the applied archive (its result is the final state). A lock released after staging would have let the
+/// `PUT` create the file first (`201`) and the archive overwrite it.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_inside_a_live_upload_waits_for_its_commit() {
+    let e = Execd::start(&[], &[]);
+    let r = rest(&e);
+    let parent = e.dir.path().join("work");
+    std::fs::create_dir(&parent).unwrap();
+    let d = parent.join("D");
+    seed(&d);
+    let tar = tar_of(b'W');
+    let held_back = 512;
+    let mut sock = start_upload(r.addr, &d, &tar, tar.len() - held_back).await;
+    until_staging(&parent, &d);
+
+    let inside = d.join("sub/f0.txt");
+    let waiting = {
+        let (r, inside) = (r.clone(), inside.clone());
+        tokio::spawn(async move { put(&r, &inside, &[("If-None-Match", "*")], b"early").await })
+    };
+    // An unrelated request is answered while both are in flight, so the server is serving, and the write is
+    // still waiting.
+    let other = e.dir.path().join("other.txt");
+    assert_won(&put(&r, &other, &[], b"unrelated").await, 201);
+    assert!(!waiting.is_finished(), "the write inside the target answered while the upload was still open");
+    assert!(!inside.exists(), "the write inside the target landed before the upload committed");
+
+    // The last block: the upload commits.
+    sock.write_all(&tar[tar.len() - held_back..]).await.unwrap();
+    sock.flush().await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), sock.read_to_end(&mut raw))
+        .await
+        .expect("the upload answers within 30 s")
+        .unwrap();
+    let up = support::http::parse(&raw);
+    assert_eq!(up.status, 204, "the upload: {}", String::from_utf8_lossy(&up.body));
+
+    let w = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the waiting write answers within 30 s after the commit")
+        .unwrap();
+    assert_precondition_failed(&w);
+    assert_eq!(std::fs::read(&inside).unwrap(), b"new 87 0", "the archive's bytes are the file");
 }
