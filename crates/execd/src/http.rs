@@ -285,7 +285,7 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// (HTTP/1.1 strips optional whitespace around a header value before this sees it, so a trailing
 /// space on the wire is not part of the credential; over HTTP/2 nothing is stripped.) Nothing but
 /// `Authorization` is consulted: `Proxy-Authorization` is for a proxy.
-fn authorized(ctx: &Ctx, headers: &hyper::HeaderMap) -> bool {
+pub(crate) fn authorized(ctx: &Ctx, headers: &hyper::HeaderMap) -> bool {
     if let Some(authorizer) = &ctx.opts.authorizer {
         return authorizer(headers);
     }
@@ -412,7 +412,11 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                 if !authorized(&ctx, req.headers()) {
                     crate::log_info!("request kind=auth status=401");
                     let guard = InFlight::enter(&tracked, &ctx).ok();
-                    let resp = error_response(401, "unauthorized");
+                    let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
+                        crate::rest::ApiError::unauthorized().into_resp()
+                    } else {
+                        error_response(401, "unauthorized")
+                    };
                     return Ok::<_, Infallible>(resp.map(|b| Tracked::own(b, guard)));
                 }
                 match hook(req) {
@@ -435,7 +439,14 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                         let resp = route(ctx, req, checked, true).await;
                         return Ok(resp.map(|b| Tracked::own(b, None)));
                     }
-                    Err(_) => return Ok(overloaded(&ctx).map(|b| Tracked::own(b, None))),
+                    Err(_) => {
+                        let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
+                            overloaded_rest(&ctx)
+                        } else {
+                            overloaded(&ctx)
+                        };
+                        return Ok(resp.map(|b| Tracked::own(b, None)));
+                    }
                 }
             };
             let resp = route(ctx, req, checked, false).await;
@@ -552,6 +563,16 @@ fn overloaded(ctx: &Ctx) -> Resp {
     resp
 }
 
+/// [`overloaded`] for a `/v1` route: the same refusal in the REST error shape.
+fn overloaded_rest(ctx: &Ctx) -> Resp {
+    let max = ctx.opts.max_in_flight.unwrap_or(0);
+    crate::log_warn!("request kind=overload status=503 limit={max}");
+    crate::rest::ApiError::overloaded(format!(
+        "too many requests in flight (limit {max}); retry shortly"
+    ))
+    .into_resp()
+}
+
 impl Drop for InFlight {
     fn drop(&mut self) {
         *self.0.last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
@@ -633,6 +654,10 @@ async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool, retirin
         && matches!(parts.method, Method::GET | Method::HEAD)
     {
         return json_response(200, &json!({ "ok": true }));
+    }
+    // The REST surface: one prefix check on the RPC's path. Everything else is the RPC, unchanged.
+    if crate::rest::is_rest(parts.uri.path(), &parts.method) {
+        return crate::rest::route(ctx, parts, body, checked, retiring).await;
     }
     if parts.method != Method::POST {
         return error_response(405, "POST an exec request");
