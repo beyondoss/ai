@@ -419,7 +419,7 @@ async fn under_run_as_a_command_cannot_reach_execd() {
     let execd = Execd::start_as_root(
         &[
             ("EXECD_RUN_AS", "nobody"),
-            ("EXECD_BEARER_FILE", file.to_str()),
+            ("EXECD_BEARER_FILE", file.to_str().unwrap()),
         ],
         &[],
     );
@@ -524,7 +524,7 @@ async fn under_run_as_home_is_configurable_and_shutdown_kills_the_users_jobs() {
         listed = std::fs::read_to_string(&pids)
             .unwrap_or_default()
             .lines()
-            .map(|l| l.trim().parse::<u32>())
+            .map(|l| l.trim().parse::<u32>().unwrap())
             .collect();
         if listed.len() == 2 {
             break;
@@ -599,7 +599,7 @@ async fn under_run_as_the_envelope_behaves() {
     let s =
         run(json!({ "command": "sh", "args": ["-c", "echo hi; exit 3"], "stream": true })).await;
     let frames = s.frames();
-    assert_eq!(frames.last()["exit_code"], 3, "{frames:?}");
+    assert_eq!(frames.last().unwrap()["exit_code"], 3, "{frames:?}");
 }
 
 /// An `EXECD_ROOT` the user cannot use is said so at startup, and a command then fails as the user.
@@ -636,7 +636,7 @@ async fn notify_tokens_and_callback_urls_never_reach_the_log() {
     let token_secret = format!("TOKSECRET{}", std::process::id());
     let url_secret = format!("URLSECRET{}", std::process::id());
     let listener = beyond_test_support::ports::tokio_listener().await;
-    let port = listener.local_addr().port();
+    let port = listener.local_addr().unwrap().port();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         let mut n = 0;
@@ -734,7 +734,7 @@ async fn under_run_as_a_command_cannot_list_or_read_the_jobs_dir() {
     let execd = Execd::start_as_root(
         &[
             ("EXECD_RUN_AS", "nobody"),
-            ("EXECD_JOBS_DIR", base.path().to_str()),
+            ("EXECD_JOBS_DIR", base.path().to_str().unwrap()),
         ],
         &[],
     );
