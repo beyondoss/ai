@@ -87,7 +87,8 @@ pub(crate) async fn curl_for(
     if !out.status.success() {
         return Err(format!(
             "curl {}: {}",
-            args.last().unwrap_or(&""),
+            // Never the query: a presigned URL carries its signature there.
+            args.last().unwrap_or(&"").split('?').next().unwrap_or(""),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }

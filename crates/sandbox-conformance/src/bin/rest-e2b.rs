@@ -21,11 +21,13 @@ struct Args {
 enum Cmd {
     /// Build or rebuild the template from the repo's HEAD.
     Template {
-        #[arg(long, default_value = "execd-rest")]
-        name: String,
-        #[arg(long, default_value_t = 8)]
+        /// Default `execd-rest-c<cpu>`.
+        #[arg(long)]
+        name: Option<String>,
+        /// vCPUs (2 is the best wall time per dollar for incremental runs: crates/execd/e2b/README.md).
+        #[arg(long, default_value_t = 2)]
         cpu: u32,
-        /// MiB; default 2048 per vCPU.
+        /// MiB; default 2048 per vCPU, at most 8192 (the team's limit).
         #[arg(long)]
         memory_mb: Option<u32>,
         #[arg(long, default_value = ".")]
@@ -33,7 +35,7 @@ enum Cmd {
     },
     /// Run `cargo test -p beyond-execd --test <suite>` for each suite, one VM each.
     Run {
-        #[arg(long, default_value = "execd-rest")]
+        #[arg(long, default_value = "execd-rest-c2")]
         template: String,
         #[arg(long, default_value = ".")]
         repo: PathBuf,
@@ -51,6 +53,9 @@ enum Cmd {
         /// Stream the compile lines too.
         #[arg(long)]
         verbose: bool,
+        /// Build a second time after the first and report its time (the VM's cold-disk cost).
+        #[arg(long)]
+        probe_warm: bool,
         /// Arguments after the filter, for libtest (`--skip x`, a name filter).
         #[arg(last = true)]
         test_args: Vec<String>,
@@ -79,7 +84,7 @@ async fn main() -> ExitCode {
 
 async fn work(cmd: Cmd, key: String) -> ExitCode {
     match cmd {
-        Cmd::Kill => match restsuite::kill_ours(&key).await {
+        Cmd::Kill => match restsuite::kill_ours(&key, false).await {
             Ok(ids) => {
                 println!("deleted {} VM(s) {ids:?}", ids.len());
                 ExitCode::SUCCESS
@@ -87,7 +92,8 @@ async fn work(cmd: Cmd, key: String) -> ExitCode {
             Err(e) => fail(e),
         },
         Cmd::Template { name, cpu, memory_mb, repo } => {
-            match restsuite::build_template(&key, &repo, &name, cpu, memory_mb.unwrap_or(cpu * 2048)).await {
+            let name = name.unwrap_or_else(|| format!("execd-rest-c{cpu}"));
+            match restsuite::build_template(&key, &repo, &name, cpu, memory_mb.unwrap_or((cpu * 2048).min(8192))).await {
                 Ok(r) => {
                     println!("{r:?}");
                     ExitCode::SUCCESS
@@ -95,9 +101,9 @@ async fn work(cmd: Cmd, key: String) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        Cmd::Run { template, repo, suites, parallel, host_log, out, verbose, test_args } => {
-            // A VM left by an earlier run is deleted first: this tool only ever has its own.
-            match restsuite::kill_ours(&key).await {
+        Cmd::Run { template, repo, suites, parallel, host_log, out, verbose, probe_warm, test_args } => {
+            // A VM left by a run that is gone is deleted first (never a live sibling's).
+            match restsuite::kill_ours(&key, true).await {
                 Ok(ids) if !ids.is_empty() => eprintln!("deleted {} leftover VM(s) {ids:?}", ids.len()),
                 Ok(_) => {}
                 Err(e) => return fail(e),
@@ -105,7 +111,7 @@ async fn work(cmd: Cmd, key: String) -> ExitCode {
             let run_id = format!("{}-{}", std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
             let repo = std::fs::canonicalize(&repo).unwrap_or(repo);
-            let opts = Arc::new(RunOpts { repo, template, run_id, test_args, verbose });
+            let opts = Arc::new(RunOpts { repo, template, run_id, test_args, verbose, probe_warm });
             let reports = match restsuite::run_suites(&key, &suites, parallel, opts).await {
                 Ok(r) => r,
                 Err(e) => return fail(e),

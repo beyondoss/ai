@@ -102,10 +102,19 @@ pub async fn list_ours(key: &str) -> Result<Vec<(String, String)>, String> {
         .unwrap_or_default())
 }
 
-/// Delete every running sandbox this tool made (any run). Returns the ids it deleted.
-pub async fn kill_ours(key: &str) -> Result<Vec<String>, String> {
+/// Delete the running sandboxes this tool made: every one, or with `orphans_only` only those whose run (the
+/// `<pid>-<time>` in their metadata) has no live process on this host, so a run never deletes a sibling's VMs.
+/// Returns the ids it deleted.
+pub async fn kill_ours(key: &str, orphans_only: bool) -> Result<Vec<String>, String> {
     let mut gone = vec![];
-    for (id, _) in list_ours(key).await? {
+    for (id, run) in list_ours(key).await? {
+        let alive = run
+            .split('-')
+            .next()
+            .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
+        if orphans_only && alive {
+            continue;
+        }
         crate::e2b::delete_sandbox(key, &id);
         gone.push(id);
     }
@@ -191,7 +200,14 @@ pub async fn build_template(
             .unwrap_or_default();
         let hdr_refs: Vec<(&str, &str)> =
             hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        curl_for(600, &hdr_refs, &["-f", "-X", "PUT", &url], Some(&layer)).await?;
+        // `-T` sends no content type: the signed URL covers none.
+        curl_for(
+            600,
+            &hdr_refs,
+            &["-f", "-T", layer.to_str().unwrap(), &url],
+            None,
+        )
+        .await?;
     }
 
     let setup = format!(
@@ -235,7 +251,7 @@ pub async fn build_template(
         for e in st["logEntries"].as_array().into_iter().flatten() {
             off += 1;
             let m = e["message"].as_str().unwrap_or("");
-            if !m.trim().is_empty() {
+            if !m.trim().is_empty() && !m.contains("Compiling") && !m.contains("Download") {
                 eprintln!("  build: {}", m.trim_end());
             }
         }
@@ -348,6 +364,8 @@ pub struct SuiteReport {
     pub synced_files: usize,
     pub sync_s: f64,
     pub build_s: f64,
+    /// A second, no-op build in the same VM (`--probe-warm`), else 0.
+    pub rebuild_s: f64,
     pub test_s: f64,
     pub total_s: f64,
     pub exit: i64,
@@ -361,6 +379,8 @@ pub struct RunOpts {
     pub run_id: String,
     pub test_args: Vec<String>,
     pub verbose: bool,
+    /// After the build, build again (a no-op) and record how long that took: the cost of a VM's cold disk.
+    pub probe_warm: bool,
 }
 
 fn want_line(l: &str, verbose: bool) -> bool {
@@ -433,6 +453,7 @@ async fn run_suite(key: &str, suite: &str, o: &RunOpts) -> SuiteReport {
         synced_files: 0,
         sync_s: 0.0,
         build_s: 0.0,
+        rebuild_s: 0.0,
         test_s: 0.0,
         total_s: 0.0,
         exit: -1,
@@ -513,10 +534,19 @@ async fn run_suite_inner(
          s=$(date +%s.%N)\n\
          cargo test -p beyond-execd --test {suite} --no-run > {WORK}/run.log 2>&1; rc=$?\n\
          b=$(date +%s.%N)\n\
+         {probe}\
          if [ $rc = 0 ]; then echo '=== tests' >> {WORK}/run.log; \
          cargo test -p beyond-execd --test {suite} -- --show-output {targs} >> {WORK}/run.log 2>&1; rc=$?; fi\n\
          e=$(date +%s.%N)\n\
-         echo \"$rc $s $b $e\" > {WORK}/done\n"
+         echo \"$rc $s $b $e $w\" > {WORK}/done\n",
+        probe = if o.probe_warm {
+            format!(
+                "w0=$(date +%s.%N); cargo test -p beyond-execd --test {suite} --no-run >/dev/null 2>&1; \
+                 w=$(awk -v a=$(date +%s.%N) -v b=$w0 'BEGIN{{print a-b}}')\n"
+            )
+        } else {
+            "w=0\n".into()
+        }
     );
     let launch = format!(
         "cat > {WORK}/run.sh <<'EOS'\n{script}EOS\n\
@@ -567,14 +597,15 @@ async fn run_suite_inner(
         }
     };
     let f: Vec<&str> = done.split_whitespace().collect();
-    if f.len() != 4 {
+    if f.len() != 5 {
         return Err(format!("done file: {done:?}"));
     }
     let num = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
     rep.exit = f[0].parse().unwrap_or(-1);
+    rep.rebuild_s = num(4);
     rep.build_s = num(2) - num(1);
     rep.test_s = if num(3) > num(2) && rep.exit != -1 && String::from_utf8_lossy(&log).contains("=== tests") {
-        num(3) - num(2)
+        num(3) - num(2) - num(4)
     } else {
         0.0
     };
