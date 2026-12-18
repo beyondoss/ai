@@ -115,8 +115,20 @@ fn accept_key() -> execd::Authorizer {
 /// While the stream is open, execd counts nothing in flight.
 #[tokio::test]
 async fn a_claimed_stream_is_duplex_and_not_counted_as_activity() {
+    for filtered in [false, true] {
+        check_activity(filtered).await;
+    }
+}
+
+async fn check_activity(filtered: bool) {
     let seen = Arc::new(AtomicUsize::new(0));
-    let (server, _dir) = start(|o| o.route_hook = Some(echo_hook(seen.clone()))).await;
+    let (server, _dir) = start(|o| {
+        o.route_hook = Some(echo_hook(seen.clone()));
+        if filtered {
+            o.route_hook_filter = Some(|path| path == CLAIMED);
+        }
+    })
+    .await;
     let (resp, tx) = open_echo(server.local_addr(), &[]).await;
     assert_eq!(resp.status(), 200);
     let mut out = resp.into_body();
@@ -229,4 +241,48 @@ async fn unclaimed_paths_behave_as_without_a_hook() {
         405
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_selected_paths_enter_the_hook_authorizer() {
+    for filtered in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let checks = calls.clone();
+        let (server, _dir) = start(|o| {
+            o.authorizer = Some(Arc::new(move |h| {
+                checks.fetch_add(1, Ordering::SeqCst);
+                h.contains_key("x-key")
+            }));
+            o.route_hook = Some(echo_hook(Arc::new(AtomicUsize::new(0))));
+            if filtered {
+                o.route_hook_filter = Some(|path| path == CLAIMED);
+            }
+        })
+        .await;
+        let addr = server.local_addr();
+        let key = &[("x-key", "k")];
+        assert_eq!(send(addr, "GET", "/healthz", key, b"").await.status, 200);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(send(addr, "GET", "/exec", key, b"").await.status, 405);
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(!filtered));
+        assert_eq!(
+            send(addr, "GET", "/exec", &[], b"").await.status,
+            if filtered { 405 } else { 401 }
+        );
+        calls.store(0, Ordering::SeqCst);
+        assert_eq!(send(addr, "GET", CLAIMED, &[], b"").await.status, 401);
+        assert_eq!(send(addr, "GET", CLAIMED, key, b"").await.status, 405);
+        assert_eq!(send(addr, "POST", CLAIMED, &[], b"").await.status, 401);
+        assert_eq!(send(addr, "POST", CLAIMED, key, b"ok").await.status, 200);
+        assert_eq!(
+            post(addr, &[], &json!({"command":"true"})).await.status,
+            401
+        );
+        assert_eq!(
+            post(addr, key, &json!({"command":"true"})).await.status,
+            200
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        server.shutdown().await;
+    }
 }

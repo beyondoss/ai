@@ -243,8 +243,8 @@ pub struct Options {
     /// `None` accepts everything, which [`serve`] allows only on a loopback listener unless
     /// [`Self::insecure_no_auth`] says otherwise.
     pub bearer: Option<String>,
-    /// The embedder's own authentication, instead of [`Self::bearer`]: every request except the
-    /// health paths (`/livez`, `/healthz`) is allowed if and only if this returns `true`, and is
+    /// The embedder's own authentication, instead of [`Self::bearer`]: every exec request and
+    /// every request selected for the route hook must pass this check. A refusal is
     /// answered `401` (exactly as for a bad bearer) otherwise. Called once per request, before its
     /// body is read. It counts as authentication for [`serve`]'s fail-closed rule, so a non-loopback
     /// listener needs no bearer with it. Setting both this and [`Self::bearer`] is a configuration
@@ -320,11 +320,16 @@ pub struct Options {
     /// descriptor ([`http::accept_loop`]). `false` (`EXECD_SHED_WHEN_OUT_OF_FDS=0`) leaves them
     /// waiting, as before this existed.
     pub shed_when_out_of_fds: bool,
-    /// Shown every request except the health paths, after [`Self::authorizer`] or [`Self::bearer`]
+    /// Optionally restrict the hook to these URI paths. A false result skips
+    /// the hook entirely, including its early authentication. The ordinary
+    /// execd handler still enforces its own authorization and admission.
+    /// With no filter, all non-health requests enter the hook as before.
+    pub route_hook_filter: Option<fn(&str) -> bool>,
+    /// Shown selected requests except the health paths, after [`Self::authorizer`] or [`Self::bearer`]
     /// has accepted it (a refused one is answered `401` and the hook never sees it) and before its
     /// body is read: [`Route::Claimed`] takes the request over, [`Route::Declined`] hands it back to
-    /// execd, which then treats it exactly as it would without a hook. With a hook set, a refused
-    /// request of any method gets `401`, where without one a non-`POST` gets `405` unchecked.
+    /// execd, which then treats it exactly as it would without a hook. For selected paths, a refused
+    /// request of any method gets `401`. On other non-health paths a non-`POST` gets `405` unchecked.
     ///
     /// A claimed request is not execd's work. It is not counted in [`Activity::in_flight`], nor in the
     /// connection's idle timeout, so a stream a claimed handler holds open for hours does not keep a
@@ -361,6 +366,7 @@ impl Options {
             terminals_max: None,
             max_in_flight: None,
             shed_when_out_of_fds: true,
+            route_hook_filter: None,
             route_hook: None,
         }
     }
@@ -387,6 +393,7 @@ impl std::fmt::Debug for Options {
             .field("idle_timeout", &self.idle_timeout)
             .field("job_op_hook", &self.job_op_hook.is_some())
             .field("foreign_work", &self.foreign_work.is_some())
+            .field("route_hook_filter", &self.route_hook_filter.is_some())
             .field("route_hook", &self.route_hook.is_some())
             .finish()
     }
