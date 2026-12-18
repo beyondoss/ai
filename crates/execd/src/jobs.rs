@@ -50,6 +50,7 @@ use crate::job_kernel::{
 use crate::ledger::{Entry, Idem, Ledger, Saved};
 use crate::notify::{self, Notifier, NotifyTarget};
 use crate::proc::{self, locked};
+use crate::refused::Refused;
 use crate::ring::Ring;
 use crate::tail::{self, Drained, Journal, Spool, Start, Tail};
 use crate::term;
@@ -298,13 +299,15 @@ impl Jobs {
 
     /// Take the `checked` jobs out of the table; their pumps and timers stop. A key that now holds
     /// another job than the one checked keeps it (J10).
-    async fn remove(&self, ctx: &Arc<Ctx>, checked: &[(Key, JobCell)]) {
+    async fn remove(&self, ctx: &Arc<Ctx>, checked: &[(Key, JobCell)]) -> usize {
         let cells = locked(&self.map).take(checked, Arc::ptr_eq);
+        let taken = cells.len();
         for sp in self.release(cells) {
             sp.remove();
         }
         self.bump();
         ctx.save_jobs().await;
+        taken
     }
 
     /// The table's half of a removal, for cells already taken out of it: the kernel lets each go
@@ -992,7 +995,7 @@ struct JobReq {
 
 /// The signals `signal` sends: names only, no `SIGSTOP` (it would freeze a sandbox's job beyond the
 /// reach of anything but another signal) and no real-time ones.
-fn parse_signal(name: &str) -> Option<Signal> {
+pub(crate) fn parse_signal(name: &str) -> Option<Signal> {
     Some(match name {
         "SIGHUP" => Signal::SIGHUP,
         "SIGINT" => Signal::SIGINT,
@@ -1142,7 +1145,7 @@ impl Drop for Waiter<'_> {
 async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>) -> Resp {
     use tokio::io::AsyncWriteExt as _;
     let Some(cell) = ctx.jobs.get(&(job.scope.clone(), job.id.clone())) else {
-        return http::error_response(404, "no such job");
+        return Refused::NoJob.resp();
     };
     let (term_state, stdin) = {
         let j = locked(&cell);
@@ -1151,10 +1154,7 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     // A terminal has no end of input, and nothing goes to one that hung up (T10 to T12).
     match kernel::write_gate(term_state, job.eof) {
         Gate::NoEnd => {
-            return http::error_response(
-                400,
-                "a terminal has no end of input: write 0x04 (Ctrl-D)",
-            );
+            return Refused::NoEnd.resp();
         }
         Gate::HungUp => {
             let written = stdin.as_ref().map_or(0, |s| *s.written.borrow());
@@ -1163,11 +1163,11 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
         Gate::Go => {}
     }
     let Some(stdin) = stdin else {
-        return http::error_response(409, "the job has no stdin");
+        return Refused::NoStdin.resp();
     };
     if !kernel::admit_waiter(stdin.waiters.fetch_add(1, Ordering::Relaxed)) {
         stdin.waiters.fetch_sub(1, Ordering::Relaxed);
-        return http::error_response(429, "too many writes waiting on this job");
+        return Refused::TooManyWrites.resp();
     }
     let _waiting = Waiter(&stdin.waiters);
     let state = |closed: bool| {
@@ -1197,9 +1197,7 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             _ = rx.changed() => {}
             () = stdin.dead.cancelled() => break,
             () = tokio::time::sleep_until(gap_by) => {
-                let mut b = state(false);
-                b["error"] = json!("gap");
-                return http::json_response(409, &b);
+                return Refused::Gap { written: *stdin.written.borrow() }.resp();
             }
         }
     }
@@ -1213,7 +1211,7 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             let plan = kernel::stdin_plan(*stdin.written.borrow(), job.at, len, job.eof, false, true);
             return match plan {
                 kernel::Plan::Done { .. } => http::json_response(200, &state(true)),
-                _ => closed(&state(true)),
+                _ => closed(*stdin.written.borrow()),
             };
         }
     };
@@ -1232,7 +1230,7 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
     let (skip, take, close) = match plan {
         // `Wait` cannot be asked here: the loop above left only with the bytes before `at`
         // applied or the job over.
-        kernel::Plan::Wait | kernel::Plan::Refuse => return closed(&state(true)),
+        kernel::Plan::Wait | kernel::Plan::Refuse => return closed(*stdin.written.borrow()),
         kernel::Plan::Done { close } => {
             if close {
                 pipe.take();
@@ -1269,13 +1267,12 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
             // The reader is gone (EPIPE) or the pipe broke: nothing more can land.
             Some(_) => {
                 pipe.take();
-                return closed(&state(true));
+                return closed(*stdin.written.borrow());
             }
             // Cancelled or out of time: a short write, exact `written`.
             None => {
-                let c = pipe.is_none() || stdin.dead.is_cancelled();
                 return if stdin.dead.is_cancelled() {
-                    closed(&state(c))
+                    closed(*stdin.written.borrow())
                 } else {
                     http::json_response(200, &state(false))
                 };
@@ -1290,10 +1287,7 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
 
 /// `409` for a terminal that hung up, with how much of the stream landed.
 fn hung_up(written: u64) -> Resp {
-    http::json_response(
-        409,
-        &json!({ "error": "the terminal hung up", "written": written }),
-    )
+    Refused::HungUp { written: Some(written) }.resp()
 }
 
 /// A write to a terminal: the keeper applies it (and counts it, so a retry across a restart of
@@ -1358,10 +1352,8 @@ async fn write_term(
     }
 }
 
-fn closed(state: &Value) -> Resp {
-    let mut b = state.clone();
-    b["error"] = json!("stdin is closed");
-    http::json_response(409, &b)
+fn closed(written: u64) -> Resp {
+    Refused::StdinClosed { written }.resp()
 }
 
 /// Answer a request carrying a `job` object.
@@ -1376,17 +1368,17 @@ pub(crate) async fn serve(ctx: &Arc<Ctx>, mut req: Request) -> Resp {
     {
         use base64::Engine as _;
         let Value::String(text) = d else {
-            return http::error_response(400, "data is not base64");
+            return Refused::BadData.resp();
         };
         if text.len() > WRITE_MAX.div_ceil(3) * 4 {
-            return http::error_response(413, "write too large");
+            return Refused::TooLarge.resp();
         }
         data = match base64::engine::general_purpose::STANDARD.decode(&text) {
             Ok(d) => d,
-            Err(_) => return http::error_response(400, "data is not base64"),
+            Err(_) => return Refused::BadData.resp(),
         };
         if data.len() > WRITE_MAX {
-            return http::error_response(413, "write too large");
+            return Refused::TooLarge.resp();
         }
     }
     let req = &req;
@@ -1408,7 +1400,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
         "attach" => {
             let k = key(&job.id);
             let Some(cell) = jobs.get(&k) else {
-                return http::error_response(404, "no such job");
+                return Refused::NoJob.resp();
             };
             // A test parks the attach between the lookup and the decision (`attach_before_decide`) to
             // prove a job taken in between answers `404`, never a stream of a job that is gone.
@@ -1425,7 +1417,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 // a sweep reaping it): the defined answer is `404 no such job`, and a client that
                 // retries never gets a stream of a job that is already gone.
                 if j.k.removed && !cfg!(feature = "mut_attach_ignores_removed") {
-                    return http::error_response(404, "no such job");
+                    return Refused::NoJob.resp();
                 }
                 let ok = kernel::mark_ok(&job.mark, &j.mark);
                 match kernel::attach_plan(ok, output, job.offset, j.out.end()) {
@@ -1439,7 +1431,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 }
             };
             let Some((from, mark, watching)) = from else {
-                return http::error_response(404, "no such job");
+                return Refused::NoJob.resp();
             };
             // The window this closes, made testable: a test parks the attach here
             // (`EXECD_TEST_FAULT`, `attach_after_decide`) and proves a sweep cannot take the job
@@ -1484,7 +1476,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
         "write" => write_stdin(ctx, req, &job, data).await,
         "signal" => {
             let Some(sig) = job.signal.as_deref().and_then(parse_signal) else {
-                return http::error_response(400, "unsupported signal");
+                return Refused::BadSignal.resp();
             };
             // Never a group whose job has ended: its number may be reused. No grace, no wait.
             let mut seen = std::collections::HashSet::new();
@@ -1721,10 +1713,10 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         .zip(job.rows)
         .and_then(|(c, r)| kernel::size_ok(c, r))
     else {
-        return http::error_response(400, "pty: cols and rows are integers from 1 to 1024");
+        return Refused::BadPty.resp();
     };
     let Some(cell) = ctx.jobs.get(&(job.scope.clone(), job.id.clone())) else {
-        return http::error_response(404, "no such job");
+        return Refused::NoJob.resp();
     };
     let (answer, act, link) = {
         let mut j = locked(&cell);
@@ -1733,15 +1725,15 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         (answer, act, j.stdin.as_ref().and_then(|s| s.term.clone()))
     };
     match answer {
-        Resizable::NoTerminal => return http::error_response(409, "the job has no terminal"),
-        Resizable::Ended => return http::error_response(409, "the job has ended"),
-        Resizable::HungUp => return http::error_response(409, "the terminal hung up"),
+        Resizable::NoTerminal => return Refused::NoTerminal.resp(),
+        Resizable::Ended => return Refused::Ended.resp(),
+        Resizable::HungUp => return Refused::HungUp { written: None }.resp(),
         Resizable::Yes => {}
     }
     if let (Act::Resize { size }, Some(link)) = (act, link)
         && !link.send(&term::resize_frame(size)).await
     {
-        return http::error_response(409, "the terminal hung up");
+        return Refused::HungUp { written: None }.resp();
     }
     ctx.save_jobs().await;
     http::json_response(200, &json!({ "cols": size.cols, "rows": size.rows }))
@@ -1818,7 +1810,7 @@ async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         (Some(n), true) => match notify::parse_notify(n) {
             Ok(t) => NotifyPatch::Set(t),
             Err(why) => {
-                return http::error_response(400, &format!("refused notify: {why}"));
+                return Refused::BadNotify(why.to_string()).resp();
             }
         },
         (None, true) => NotifyPatch::Clear,
@@ -1841,14 +1833,13 @@ async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         }
     };
     if !patch_job(ctx, (job.scope.clone(), job.id.clone()), patch).await {
-        return http::error_response(404, "no such job");
+        return Refused::NoJob.resp();
     }
     http::json_response(200, &json!({}))
 }
 
 /// What a `signal` of one job came to (K3): the kernel's reason, never a lookup after the fact.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "the REST job handlers call it")]
 pub(crate) enum Signalled {
     Sent,
     /// The job ended (its group's number may name another process now).
@@ -1870,7 +1861,6 @@ fn signal_target(cell: &JobCell) -> Result<(proc::Pg, String), Unsent> {
 }
 
 /// `signal` one job (K3).
-#[allow(dead_code, reason = "the REST job handlers call it")]
 pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signalled {
     let Some(cell) = ctx.jobs.get(key) else {
         return Signalled::NoJob;
@@ -1887,7 +1877,6 @@ pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signal
 
 /// What a `DELETE` of one job came to (K2).
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "the REST job handlers call it")]
 pub(crate) enum Deleted {
     /// Stopped if it ran, out of the table.
     Gone,
@@ -1903,7 +1892,6 @@ pub(crate) enum Deleted {
 /// the mark is checked against the very job whose group is stopped and whose entry is taken, under the
 /// job's lock and by the cell, never by the id again, so a job started under the same id between the
 /// steps is neither stopped nor taken.
-#[allow(dead_code, reason = "the REST job handlers call it")]
 pub(crate) async fn delete_job(
     ctx: &Arc<Ctx>,
     key: &Key,
@@ -1940,7 +1928,12 @@ pub(crate) async fn delete_job(
         ctx.jobs.bump();
         return Deleted::Survivors(left);
     }
-    ctx.jobs.remove(ctx, &[(key.clone(), cell)]).await;
+    // The entry goes once: a delete of the same incarnation that took it first leaves this one nothing.
+    if ctx.jobs.remove(ctx, &[(key.clone(), cell)]).await == 0
+        && !cfg!(feature = "mut_delete_repeats_gone")
+    {
+        return Deleted::NoJob;
+    }
     ctx.jobs.bump();
     Deleted::Gone
 }
@@ -1982,7 +1975,7 @@ async fn launch_term(
     out: std::fs::File,
     dir: &Path,
     procs: Option<std::fs::File>,
-) -> Result<TermLead, (u16, &'static str)> {
+) -> Result<TermLead, Refused> {
     // A cap on open terminals (a test's way to the 503 without filling the machine's ptys).
     let max = ctx.opts.terminals_max.map(|m| m as u64);
     if max.is_some() {
@@ -1993,7 +1986,7 @@ async fn launch_term(
             .filter(|(_, c)| matches!(locked(c).k.term, Term::Open { .. }))
             .count() as u64;
         if kernel::pty_cap(open, max) == kernel::PtyBegin::NoPty {
-            return Err((503, "no pseudo-terminal is free"));
+            return Err(Refused::NoPty);
         }
     }
     // The request's own TERM wins; a terminal otherwise gets the usual one.
@@ -2018,7 +2011,7 @@ async fn launch_term(
     }
     let mut keeper = proc::spawn(&mut k).map_err(|e| {
         crate::log_warn!("cannot start a terminal's keeper: {e}");
-        (500, "cannot start the terminal")
+        Refused::StartFailed("cannot start the terminal".into())
     })?;
     drop(k);
     ctx.groups.insert(keeper.pg(), Kind::Job);
@@ -2047,8 +2040,8 @@ async fn launch_term(
                     // 124: no pseudo-terminal is free (the table is full, or the kernel is out of memory for one).
                     return Err(
                         match kernel::keeper_ended(st.as_ref().ok().and_then(|s| s.code())) {
-                            kernel::PtyBegin::NoPty => (503, "no pseudo-terminal is free"),
-                            _ => (500, "cannot start the terminal"),
+                            kernel::PtyBegin::NoPty => Refused::NoPty,
+                            _ => Refused::StartFailed("cannot start the terminal".into()),
                         },
                     );
                 }
@@ -2063,20 +2056,20 @@ async fn launch_term(
             None => {
                 crate::log_warn!("a terminal's keeper did not answer");
                 give_up(ctx, &keeper);
-                return Err((500, "cannot start the terminal"));
+                return Err(Refused::StartFailed("cannot start the terminal".into()));
             }
         }
     };
     let term::Said::Ready { pgid, written, .. } = said else {
         give_up(ctx, &keeper);
-        return Err((500, "cannot start the terminal"));
+        return Err(Refused::StartFailed("cannot start the terminal".into()));
     };
     let stream = stream
         .set_nonblocking(true)
         .and_then(|()| tokio::net::UnixStream::from_std(stream))
         .map_err(|_| {
             give_up(ctx, &keeper);
-            (500, "cannot start the terminal")
+            Refused::StartFailed("cannot start the terminal".into())
         })?;
     let (rd, wr) = stream.into_split();
     Ok(TermLead {
@@ -2105,12 +2098,12 @@ fn spawn_fenced(
 /// the group is empty.
 async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     if !kernel::id_ok(job.id.as_bytes()) {
-        return http::error_response(400, "bad job id: 1 to 64 characters of [0-9a-z_-]");
+        return Refused::BadId.resp();
     }
     let pty = match pty_size(job.pty.as_ref()) {
         Ok(p) => p,
         Err(()) => {
-            return http::error_response(400, "pty: cols and rows are integers from 1 to 1024");
+            return Refused::BadPty.resp();
         }
     };
     let key = (job.scope.clone(), job.id.clone());
@@ -2120,7 +2113,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             key: k.to_string(),
             digest: spec_digest(req, job),
         }),
-        Some(_) => return http::error_response(400, "bad idempotency key"),
+        Some(_) => return Refused::BadKey.resp(),
     };
     /// What the table's decision leaves to do once its lock is dropped.
     enum Gate {
@@ -2140,15 +2133,9 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         );
         match begin {
             Begin::Refuse(Refusal::IdExists) => {
-                Gate::Answer(http::error_response(409, "the job exists"))
+                Gate::Answer(Refused::Exists.resp())
             }
-            Begin::Refuse(Refusal::KeyReused) => Gate::Answer(http::json_response(
-                409,
-                &json!({
-                    "error": "the key was used for a different command or id",
-                    "code": "key_conflict",
-                }),
-            )),
+            Begin::Refuse(Refusal::KeyReused) => Gate::Answer(Refused::KeyConflict.resp()),
             Begin::Replay(id) => {
                 let replayed = (job.scope.clone(), id);
                 let cell = map.get(&replayed);
@@ -2213,14 +2200,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         Launch::Spawn => {}
         Launch::DiskFull => {
             ctx.jobs.remove(ctx, &[(key, cell)]).await;
-            return http::error_response(
-                507,
-                "the sandbox's disk is full: no room to record the start",
-            );
+            return Refused::DiskFull("the sandbox's disk is full: no room to record the start")
+                .resp();
         }
         Launch::Failed => {
             ctx.jobs.remove(ctx, &[(key, cell)]).await;
-            return http::error_response(500, "cannot record the start");
+            return Refused::StartFailed("cannot record the start".into()).resp();
         }
     }
     let mut cmd = exec::command_for(ctx, req, Kind::Job);
@@ -2299,8 +2284,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             Err(e) => {
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
                 crate::log_warn!("cannot make a job's spool: {e}");
-                let (status, why) = spool_failure(&e);
-                return http::error_response(status, why);
+                return spool_failure(&e).resp();
             }
         }
     }
@@ -2308,9 +2292,9 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         (Some(size), Some(out), Some(dir)) => {
             match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {
                 Ok(t) => Lead::Term(t),
-                Err((status, why)) => {
+                Err(refused) => {
                     ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
-                    return http::error_response(status, why);
+                    return refused.resp();
                 }
             }
         }
@@ -2319,7 +2303,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             Err(e) => {
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
                 let (_, why) = exec::spawn_failure(ctx, req, &e);
-                return http::error_response(500, why.trim_end());
+                return Refused::StartFailed(why.trim_end().to_string()).resp();
             }
         },
     };
@@ -2514,7 +2498,7 @@ async fn replay_job(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             // A refusal, or (never: no job is no group, so the kernel refuses it) an answer with no job: fail closed.
-            _ => return http::error_response(500, "the job did not start"),
+            _ => return Refused::StartFailed("the job did not start".into()).resp(),
         }
     };
     // The replay answers as the first start did, with the same incarnation's mark and terminal.
@@ -2589,14 +2573,11 @@ fn started_json(
 
 /// What a start answers when its output spool cannot be made: `507` with a plain reason when the
 /// disk is out of space (`ENOSPC`; E2B's envd answers `507` for the same), else `500`.
-fn spool_failure(e: &std::io::Error) -> (u16, &'static str) {
+fn spool_failure(e: &std::io::Error) -> Refused {
     if e.kind() == std::io::ErrorKind::StorageFull {
-        (
-            507,
-            "the sandbox's disk is full: no room for the job's output",
-        )
+        Refused::DiskFull("the sandbox's disk is full: no room for the job's output")
     } else {
-        (500, "cannot make the job's output spool")
+        Refused::StartFailed("cannot make the job's output spool".into())
     }
 }
 
@@ -3716,10 +3697,10 @@ mod spool_failure_tests {
     #[test]
     fn a_full_disk_is_507_and_any_other_failure_is_500() {
         let full = std::io::Error::from_raw_os_error(28) /* ENOSPC */;
-        assert_eq!(spool_failure(&full).0, 507);
-        assert!(spool_failure(&full).1.contains("disk is full"));
+        assert_eq!(spool_failure(&full).status(), 507);
+        assert!(spool_failure(&full).sentence().contains("disk is full"));
         let other = std::io::Error::from_raw_os_error(13) /* EACCES */;
-        assert_eq!(spool_failure(&other).0, 500);
+        assert_eq!(spool_failure(&other).status(), 500);
     }
 }
 

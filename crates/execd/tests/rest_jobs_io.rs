@@ -141,7 +141,7 @@ fn u(id: &str, tail: &str, query: &[&str]) -> String {
     format!("/v1/jobs/{id}{tail}{q}")
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Via {
     Rest,
     Rpc,
@@ -1121,11 +1121,10 @@ async fn the_17th_waiting_write_is_429() {
     for (via, id) in [(Via::Rest, "x1"), (Via::Rpc, "x2")] {
         start_job(&f, via, id, "sleep 120", json!({ "stdin_open": true })).await;
         // 16 writes wait for bytes that never come (they are ahead of the written position).
-        let mut waiters = Vec::new();
-        for i in 0..16u64 {
+        let spawn_waiter = |i: u64| {
             let addr = f.addr();
             let id = id.to_string();
-            waiters.push(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let rest = Rest::new(addr, Some(BEARER));
                 let at = 1000 + i;
                 match via {
@@ -1144,11 +1143,25 @@ async fn the_17th_waiting_write_is_429() {
                             .await
                     }
                 }
-            }));
-        }
+            })
+        };
+        let mut waiters: Vec<_> = (0..16u64).map(&spawn_waiter).collect();
         // Probe with a write that waits 1 ms: until all 16 are queued it is a gap, then it is refused.
+        // The probe holds a waiting slot itself for that millisecond, so a waiter that arrives while it
+        // does is the one refused (the first probe is even sent before the waiters are in). A refused
+        // waiter answers at once: it is sent again, and no probe is sent until it has had time to arrive.
         let deadline = Instant::now() + T;
-        let refused = loop {
+        let mut respawned = 0;
+        let refused = 'probing: loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for (i, w) in waiters.iter_mut().enumerate() {
+                if w.is_finished() {
+                    respawned += 1;
+                    let a = std::mem::replace(w, spawn_waiter(i as u64)).await.unwrap();
+                    assert_eq!(a.status, 429, "a waiter answers only when refused: {}", text(&a));
+                    continue 'probing;
+                }
+            }
             let a = match via {
                 Via::Rest => stdin(&f, id, &["at=999999", "timeout_ms=1"], b"p").await,
                 Via::Rpc => rpc_write(&f, id, 999_999, b"p", false, 1).await,
@@ -1159,9 +1172,10 @@ async fn the_17th_waiting_write_is_429() {
             assert_eq!(a.status, 409, "a probe is a gap or refused: {}", text(&a));
             assert!(
                 Instant::now() < deadline,
-                "the 17th write was never refused"
+                "the 17th write was never refused ({}, {respawned} waiters refused and sent again): last probe {}",
+                if via == Via::Rest { "REST" } else { "RPC" },
+                text(&a)
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         };
         match via {
             Via::Rest => {
@@ -1402,8 +1416,12 @@ async fn eof_on_a_terminal_is_400() {
 
 // ---- row 11: signals ------------------------------------------------------------------------
 
-const TRAPS: &str = "for s in HUP INT QUIT USR1 USR2 TERM; do trap \"echo $s\" $s; done; echo ready; \
-                     while :; do sleep 0.05 & wait $!; done";
+/// Prints one line per signal and nothing else. It waits in `read` on a fifo it holds open itself, never
+/// on a child: a signal goes to the whole group, and a `sleep` it kills is reaped by `sh`, which prints
+/// "Hangup" or "Terminated" for it into the job's output.
+const TRAPS: &str = "for s in HUP INT QUIT USR1 USR2 TERM; do trap \"echo $s\" $s; done; \
+                     f=${TMPDIR:-/tmp}/traps$$; mkfifo $f; exec 3<>$f; rm $f; echo ready; \
+                     while :; do read x <&3; done";
 
 async fn send_signal(f: &Fix, via: Via, id: &str, sig: &str) -> Answer {
     match via {
@@ -2274,7 +2292,6 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
             stdin(&f, &id, &["at=0"], b"\n"),
             send_signal(&f, Via::Rest, &id, "SIGTERM")
         );
-        assert_eq!(w.status, 200, "{}", text(&w));
         // The job exists afterwards, and now a signal is deterministically refused as ended.
         let r = wait_ended(&f, &id).await;
         let killed = r["signal"] == json!(15) && r["code"] == json!(143);
@@ -2283,6 +2300,15 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
             killed || exited,
             "round {i}: ended neither killed by TERM nor by its own exit: {r}"
         );
+        // A job that read its line landed the write. A TERM that won killed the job before the line
+        // arrived, and a write to a job that is over is `409 stdin_closed` with nothing written.
+        if exited {
+            assert_eq!(w.status, 200, "round {i}: the job read the line: {}", text(&w));
+        } else if w.status == 409 {
+            assert_error_with(&w, 409, "stdin_closed", &[("written", json!(0))]);
+        } else {
+            assert_eq!(w.status, 200, "round {i}: {}", text(&w));
+        }
         match s.status {
             // Delivered to a live process: it was killed, or it had already decided to exit.
             204 => {
