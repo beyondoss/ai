@@ -617,6 +617,20 @@ async fn run_suite_inner(
             r.suite = suite.into();
         }
     }
+    if !rep.tests.is_empty() && rep.exit != 0 && !rep.tests.iter().any(|t| t.status == "FAILED") {
+        // The binary died (an OOM kill, a crash) with no test failed: the tests it never finished are not
+        // a pass, and the run is red. One row says so, with the log's last lines.
+        rep.tests.push(TestRow {
+            suite: suite.into(),
+            name: "(the test binary did not finish)".into(),
+            status: "FAILED".into(),
+            why: format!(
+                "cargo exited {}: {}",
+                rep.exit,
+                text.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" / ")
+            ),
+        });
+    }
     if rep.tests.is_empty() && rep.exit != 0 {
         // A build failure: keep its tail as the why.
         return Err(format!(
