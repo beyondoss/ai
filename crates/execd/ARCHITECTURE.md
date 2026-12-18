@@ -21,6 +21,7 @@ variables alone ([Configuration](#configuration)).
 | `src/admit.rs`        | the count of requests in flight, its admission against `max_in_flight`, and the retirement gate: one `execd_jobs::retire::Intake` under one lock (RT1-RT4; loom models)                       |
 | `src/http.rs`         | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                |
 | `src/rest/mod.rs`     | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes (`501 not_implemented` until built) |
+| `src/rest/jobs.rs`    | the `/v1/jobs` routes: each turns its HTTP request into the RPC's own job op (`jobs::serve`) and the answer into REST's statuses, codes and rows; reads a job's `notify` and row through the seam at the end of `src/jobs.rs` (`rest_exists`, `rest_row`, `rest_notify`, `rest_wait_ended`) |
 | `src/term.rs`         | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                 |
 | `src/exec.rs`         | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                     |
 | `src/jobs.rs`         | jobs: the table, the supervisor, job streams                                                                                                                                                  |
@@ -70,6 +71,16 @@ Every error is `{"error":{"code","message",...extras}}` with `Content-Type: appl
 anything else wrong is `400 invalid_request`, and a message names a member or a position, never a value (`env` holds secrets).
 Queries parse through `rest::Query`: an unknown or repeated key is `400 invalid_request`. Each area's file has one `serve(call, op)`;
 a route not yet built answers `501 not_implemented`.
+
+**Job routes** (`rest/jobs.rs`). A handler decides nothing the RPC does not: it checks the shape of its input (typed body, query keys,
+`Idempotency-Key`), builds the request the RPC would have read, runs it through `jobs::serve`, and renames the answer: the RPC's
+sentence picks the REST `code` (`refusal`), a start answers `201` (held: the same first NDJSON frame), a `read` of a job that is not
+there is `404` instead of `gone`, `signal` answers `204` when the RPC's `sent` names the job and `409 job_ended` when the job is
+there and was not signalled, `stop` answers once the job itself has ended (`rest_wait_ended`: the processes are gone a step before
+the table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `null`, never the token), also for a job the list's
+512-ended-row bound leaves out. Known gaps until lane K's events land (DESIGN.md K1, K2): a `PATCH` that keeps a job without
+naming `notify` clears the job's callback (the RPC's `keep` does), and `DELETE ?mark=` checks the mark, then stops and removes, as
+separate steps.
 
 ## Request flow
 
