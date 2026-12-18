@@ -1425,8 +1425,19 @@
               }
             }
           },
+          "304": {
+            "description": "`If-None-Match` names the file's current `ETag`: nothing is sent.",
+            "headers": {
+              "ETag": {
+                "description": "Strong validator; send it as `If-Match`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "400": {
-            "description": "No `path`, or the path is a directory. Error codes: `missing_path`, `is_directory`.",
+            "description": "No `path`, the path is a directory, or it goes through a file. Error codes: `missing_path`, `is_directory`, `not_a_directory`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1436,7 +1447,8 @@
             },
             "x-error-codes": [
               "missing_path",
-              "is_directory"
+              "is_directory",
+              "not_a_directory"
             ]
           },
           "401": {
@@ -3282,23 +3294,18 @@
             "$ref": "#/components/schemas/PtyState"
           },
           "notify": {
+            "type": "object",
             "nullable": true,
-            "allOf": [
-              {
-                "type": "object",
-                "properties": {
-                  "url": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "url"
-                ],
-                "additionalProperties": false,
-                "description": "The callback URL; the token is never returned."
+            "properties": {
+              "url": {
+                "type": "string"
               }
+            },
+            "required": [
+              "url"
             ],
-            "description": "The callback set, or null."
+            "additionalProperties": false,
+            "description": "The callback set (the URL; the token is never returned), or null."
           }
         },
         "required": [

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::contract;
 use super::http::{Answer, parse, request, send};
 
 /// A server's address and, when it has one, the bearer every request carries.
@@ -51,7 +52,9 @@ impl Rest {
     ) -> Answer {
         let all = self.with_auth(headers);
         let refs: Vec<(&str, &str)> = all.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-        send(self.addr, method, path, &refs, body).await
+        let a = send(self.addr, method, path, &refs, body).await;
+        check(method, path, &a);
+        a
     }
 
     /// [`Self::call`] for a body the server may refuse before reading it all (a missing route, a refused or
@@ -83,7 +86,9 @@ impl Rest {
             .unwrap_or_else(|_| panic!("{method} {path}: no answer within 30 s"))
             .ok();
         let _ = writer.await;
-        parse(&raw)
+        let a = parse(&raw);
+        check(method, path, &a);
+        a
     }
 
     /// JSON body with `Content-Type: application/json`.
@@ -149,7 +154,9 @@ impl Rest {
         let chunked = headers
             .iter()
             .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
+        let contract = contract::begin(method, path, status, &headers);
         Stream {
+            contract,
             status,
             headers,
             sock,
@@ -158,6 +165,13 @@ impl Rest {
             body: Vec::new(),
             eof: false,
         }
+    }
+}
+
+/// Check a whole answer against `openapi.json`.
+fn check(method: &str, path: &str, a: &Answer) {
+    if let Some(c) = contract::begin(method, path, a.status, &a.headers) {
+        c.body(&a.body);
     }
 }
 
@@ -172,6 +186,8 @@ pub enum Poll {
 
 /// A response whose body is NDJSON, read as it arrives.
 pub struct Stream {
+    /// What the document says about this answer; every frame is checked against it.
+    contract: Option<contract::Contract>,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     sock: tokio::net::TcpStream,
@@ -228,10 +244,12 @@ impl Stream {
     fn line(&mut self) -> Option<Value> {
         let nl = self.body.iter().position(|b| *b == b'\n')?;
         let line: Vec<u8> = self.body.drain(..=nl).collect();
-        Some(
-            serde_json::from_slice(&line[..line.len() - 1])
-                .unwrap_or_else(|e| panic!("a frame that is not JSON ({e}): {line:?}")),
-        )
+        let v = serde_json::from_slice(&line[..line.len() - 1])
+            .unwrap_or_else(|e| panic!("a frame that is not JSON ({e}): {line:?}"));
+        if let Some(c) = &self.contract {
+            c.value(&v);
+        }
+        Some(v)
     }
 
     /// The next frame, the end of the body, or nothing yet after `within`.
