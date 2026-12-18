@@ -511,6 +511,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ignore",
+ "jsonschema",
  "loom",
  "memchr",
  "mimalloc",
