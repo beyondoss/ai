@@ -62,7 +62,8 @@ Job error codes (standard shape): `400 invalid_job_id`, `invalid_idempotency_key
 `mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`),
 `no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
-`overloaded` (+`Retry-After`); `507 disk_full`.
+`overloaded`, each with `Retry-After: 1` (every 503 is "try again": a terminal frees when a job ends, a load
+peak passes, a retiring execd's successor takes requests); `507 disk_full`.
 
 Job response shapes (exact):
 
