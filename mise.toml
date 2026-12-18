@@ -510,6 +510,10 @@ host=""; [ -n "${E2B_HOST_LOG:-}" ] && host="--host-log $E2B_HOST_LOG"
 target/debug/rest-e2b run --template "${E2B_TEMPLATE:-execd-rest-c2}" $args $host -- "$@"
 """
 
+[tasks."test:rest:fargate"]
+description = "Run execd's own test suites inside real AWS Fargate tasks (Fargate's kernel; us-west-2, Fargate Spot, one task per suite, a throwaway tagged VPC/cluster/role/image, torn down and verified on exit, error and interrupt). Opt-in and billed (cents); AWS credentials stay on this host, none go into the image or a task. `SUITES='rest_exec ...'` picks the test binaries (default: the six that pass today); extra arguments go to libtest. Reports and this host's run of the same binaries land in target/rest-fargate/. `crates/execd/fargate/run.sh kill [id|all]` removes what a killed run left. See crates/execd/fargate/README.md."
+run = "crates/execd/fargate/run.sh run"
+
 [tasks."test:rest:e2b-template"]
 description = "Build (or rebuild) the E2B template `execd-rest-c<E2B_CPU>` from HEAD: pinned Rust, sudo, rg, the tree at HEAD and a pre-built beyond-execd test tree. E2B_CPU (default 2) sizes it. Billed while it builds; needs E2B_API_KEY (read from .env into this command only)."
 run = """

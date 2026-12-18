@@ -698,11 +698,16 @@ async fn deleted_files(repo: &Path, pin: &str) -> Result<Vec<String>, String> {
 
 /// A markdown report: a timing table, then every test, with the host's result beside E2B's when `host` is given.
 pub fn markdown(reports: &[SuiteReport], host: &[TestRow]) -> String {
+    markdown_for("E2B", reports, host)
+}
+
+/// [`markdown`] for another provider (`Fargate`): its name heads the report and the provider column.
+pub fn markdown_for(provider: &str, reports: &[SuiteReport], host: &[TestRow]) -> String {
     let hostmap: BTreeMap<(&str, &str), &TestRow> = host
         .iter()
         .map(|r| ((r.suite.as_str(), r.name.as_str()), r))
         .collect();
-    let mut s = String::from("# execd REST suites on E2B\n\n");
+    let mut s = format!("# execd REST suites on {provider}\n\n");
     s.push_str("| suite | VM start | sync (files) | build | tests | total | pass | fail | skipped |\n|---|---|---|---|---|---|---|---|---|\n");
     for r in reports {
         let c = |st: &str| r.tests.iter().filter(|t| t.status == st).count();
@@ -718,15 +723,15 @@ pub fn markdown(reports: &[SuiteReport], host: &[TestRow]) -> String {
             s.push_str(&format!("**{}: infrastructure error**: {e}\n\n", r.suite));
         }
     }
-    s.push_str("| suite | test | E2B | host | note |\n|---|---|---|---|---|\n");
+    s.push_str(&format!("| suite | test | {provider} | host | note |\n|---|---|---|---|---|\n"));
     for r in reports {
         for t in &r.tests {
             let h = hostmap.get(&(t.suite.as_str(), t.name.as_str()));
             let hs = h.map(|h| h.status.as_str()).unwrap_or("-");
             let note = if t.status == "FAILED" && hs == "ok" {
-                "FINDING: green on host, red on E2B"
+                &format!("FINDING: green on host, red on {provider}")
             } else if t.status == "skipped" {
-                "skipped on E2B"
+                &format!("skipped on {provider}")
             } else {
                 ""
             };
