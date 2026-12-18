@@ -509,7 +509,7 @@ async fn errors_from_every_area_have_the_one_shape() {
         .await;
     assert_error(&a, 400, "not_a_directory");
     let a = f.rest.call("GET", "/v1/files", &[], b"").await;
-    assert_error(&a, 400, "invalid_request");
+    assert_error(&a, 400, "missing_path"); // DESIGN.md "File statuses"
     let a = f
         .rest
         .call("GET", &format!("/v1/files/search?path={d}&q=%28"), &[], b"")
