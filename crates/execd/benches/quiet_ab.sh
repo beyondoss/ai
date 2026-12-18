@@ -55,7 +55,7 @@ git -C "$REPO" archive "$BSHA" | gzip -1 >"$STAGE/.quiet-ab/base.tgz"
 
 # model-run-aws-fresh.sh runs `cargo test` per variant; a copy with the pool launcher's MR_SCRIPT hook runs our script instead.
 FRESH=$HOME/.cache/tmp/model-run-aws-fresh.sh
-cp "$FRESH" "$SCR/fresh.sh"
+cp "$FRESH" "$SCR/fresh.sh"; chmod u+w "$SCR/fresh.sh"
 python3 -I - "$SCR/fresh.sh" <<'PY'
 import sys
 p = sys.argv[1]
