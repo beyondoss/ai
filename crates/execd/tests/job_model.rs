@@ -2054,7 +2054,7 @@ fn patch_signal_and_stop_say_what_they_did() {
                         assert_eq!(
                             act,
                             Act::Patched {
-                                feed: keep || n != Notify::Keep
+                                feed: n != Notify::Keep
                             },
                             "K1: feed"
                         );

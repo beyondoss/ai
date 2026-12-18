@@ -87,14 +87,16 @@ base64 is `400 invalid_request`, output over the cap is `422 output_too_large`, 
 error object as the body).
 
 **Job routes** (`rest/jobs.rs`). A handler decides nothing the RPC does not: it checks the shape of its input (typed body, query keys,
-`Idempotency-Key`), builds the request the RPC would have read, runs it through `jobs::serve`, and renames the answer: the RPC's
-sentence picks the REST `code` (`refusal`), a start answers `201` (held: the same first NDJSON frame), a `read` of a job that is not
-there is `404` instead of `gone`, `signal` answers `204` when the RPC's `sent` names the job and `409 job_ended` when the job is
-there and was not signalled, `stop` answers once the job itself has ended (`rest_wait_ended`: the processes are gone a step before
-the table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `null`, never the token), also for a job the list's
-512-ended-row bound leaves out. Known gaps until lane K's events land (DESIGN.md K1, K2): a `PATCH` that keeps a job without
-naming `notify` clears the job's callback (the RPC's `keep` does), and `DELETE ?mark=` checks the mark, then stops and removes, as
-separate steps.
+`Idempotency-Key`), builds the request the RPC would have read, runs it through `jobs::serve`, and renames the answer. A refusal is a
+typed `refused::Refused` (status, REST `code`, the RPC's sentence, extras such as `written`): the RPC renders `{"error": sentence}`
+from it and carries the value on the response as an extension, a route takes it off and renders `{"error":{code,message,...}}`, so no
+REST code is read from a sentence. A start answers `201` (held: the same first NDJSON frame), a `read` of a job that is not there is
+`404` instead of `gone`, `stop` answers once the job itself has ended (`rest_wait_ended`: the processes are gone a step before the
+table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `null`, never the token), also for a job the list's
+512-ended-row bound leaves out. Three routes call the kernel's functions instead of an RPC op: `PATCH` is `jobs::patch_job` (one
+`Ev::Patch`, an absent `notify` is left alone, `null` clears), `signal` is `jobs::signal_job` (`204` when sent, `409 job_ended`
+when the kernel refused as ended, `404` when the table has no job or it has no group yet) and `DELETE` is `jobs::delete_job` (the
+mark is checked against the very job stopped and taken, under its lock).
 
 ### Files (`rest/files.rs`, `rest/fsops.rs`, `file_kernel.rs`, `rest/pathlock.rs`)
 
@@ -581,6 +583,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_remove_live`                     | J7                                                                                    |
 | `mut_signal_ended`                    | J8                                                                                    |
 | `mut_patch_drops_notify`              | PT1 (K1; `patch_signal_and_stop_say_what_they_did`; Verus `post_life`)                |
+| `mut_patch_feeds_a_bare_keep`         | K1 (`patch_signal_and_stop_say_what_they_did`; Verus `post_act`)                      |
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_ended_not_removable`             | L1                                                                                    |
@@ -632,6 +635,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_remove_live`                     | J7                                                                                    |
 | `mut_signal_ended`                    | J8                                                                                    |
 | `mut_patch_drops_notify`              | PT1 (K1; `patch_signal_and_stop_say_what_they_did`; Verus `post_life`)                |
+| `mut_patch_feeds_a_bare_keep`         | K1 (`patch_signal_and_stop_say_what_they_did`; Verus `post_act`)                      |
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_ended_not_removable`             | L1                                                                                    |

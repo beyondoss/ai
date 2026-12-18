@@ -476,9 +476,10 @@ async fn errors_from_every_area_have_the_one_shape() {
             &json!({ "id": "Bad Id", "command": "true" }),
         )
         .await;
-    assert_error(&a, 400, "invalid_request");
+    // DESIGN.md "Job error codes": a bad id and a wipe with no scope have codes of their own.
+    assert_error(&a, 400, "invalid_job_id");
     let a = f.rest.call("DELETE", "/v1/jobs", &[], b"").await; // no scope: refused, not a wipe
-    assert_error(&a, 400, "invalid_request");
+    assert_error(&a, 400, "missing_scope");
     // A PATCH body is validated before the job is looked up: an invalid body on a missing job is a 400.
     let a = f
         .rest

@@ -7,9 +7,10 @@
 //! the answer. The one thing a handler learns beside the RPC's answer is read through the seam at
 //! the end of `jobs.rs` (`rest_exists`, `rest_row`, `rest_notify`).
 //!
-//! What today's RPC cannot say, and the kernel events of lane K will (K1 to K3 in DESIGN.md "New
-//! decisions"): `PATCH` without `notify` clears the job's notify when it also keeps (the RPC's `keep`
-//! does), and a `DELETE ?mark=` is a check followed by a stop and a removal, not one step.
+//! What the RPC cannot say, the kernel's events say (K1 to K3 in DESIGN.md "New decisions"): `PATCH` is
+//! one change under the job's lock (an absent `notify` is left alone), `signal` is told why a job was
+//! not signalled, and `DELETE` stops and takes one incarnation as one decision. A refusal is a typed
+//! value ([`Refused`]) that the RPC renders as its sentence and a route as its code.
 
 use base64::Engine as _;
 use hyper::StatusCode;
@@ -18,7 +19,10 @@ use serde_json::{Value, json};
 
 use super::{ApiError, Call, Op, Query, decode, read_body};
 use crate::http::{self, Body, Request, Resp};
-use crate::jobs::{self, WRITE_MAX};
+use crate::job_kernel::Keeping;
+use crate::jobs::{self, Deleted, NotifyPatch, Patch, Signalled, WRITE_MAX};
+use std::time::Duration;
+use crate::refused::Refused;
 
 /// `max` of a non-following output read: the client's `READ_MAX` (the RPC's own default is 0).
 const OUTPUT_MAX: u64 = 128 * 1024;
@@ -107,7 +111,7 @@ impl Target {
 }
 
 fn not_found() -> ApiError {
-    ApiError::new(404, "job_not_found", "no such job")
+    api(Refused::NoJob)
 }
 
 /// Run `job` as the RPC would, from a request that carries `base`'s command (a job op without one
@@ -130,18 +134,21 @@ fn bare() -> Request {
         env: None,
         env_pairs: Vec::new(),
         beat: std::time::Duration::ZERO,
-        // The job ops answer in the RPC's shape; this file renames those answers.
         rest: false,
     }
 }
 
-/// One job op's answer: its status and JSON body, or its stream untouched.
+/// One job op's answer: its status and JSON body, its refusal, or its stream untouched.
 enum Answer {
     Doc(u16, Value),
+    Refused(Refused),
     Stream(Resp),
 }
 
-fn answer(resp: Resp) -> Answer {
+fn answer(mut resp: Resp) -> Answer {
+    if let Some(refused) = Refused::of(&mut resp) {
+        return Answer::Refused(refused);
+    }
     let status = resp.status().as_u16();
     match resp.body() {
         Body::Full(Some(b)) => Answer::Doc(status, serde_json::from_slice(b).unwrap_or(Value::Null)),
@@ -150,63 +157,35 @@ fn answer(resp: Resp) -> Answer {
     }
 }
 
-/// An op that answers a document: its body on `200`, else the REST error for what it said.
-async fn rpc_doc(call: &Call, req: Request, job: Value, over: &'static str) -> Result<Value, ApiError> {
-    match answer(rpc(call, req, job).await) {
-        Answer::Doc(200, v) => Ok(v),
-        Answer::Doc(status, v) => Err(refusal(status, &v, over)),
-        Answer::Stream(_) => Err(ApiError::new(500, "internal_error", "unexpected stream")),
+/// The REST error for a refusal: its code, message and extras are the variant's.
+fn api(r: Refused) -> ApiError {
+    let mut e = ApiError::new(r.status(), r.code(), r.message());
+    if let Some(secs) = r.retry_after() {
+        e = e.retry_after(secs);
     }
-}
-
-/// The REST error for what the RPC refused with. `server` is the code of a `500`.
-fn refusal(status: u16, v: &Value, server: &'static str) -> ApiError {
-    let text = v.get("error").and_then(Value::as_str).unwrap_or("").to_string();
-    let written = v.get("written").cloned();
-    let has = |p: &str| text.starts_with(p);
-    let mut e = match (status, text.as_str()) {
-        (404, _) => return not_found(),
-        (400, _) if has("bad job id") => ApiError::new(400, "invalid_job_id", text),
-        (400, _) if has("pty:") => ApiError::new(400, "invalid_pty", text),
-        (400, _) if has("bad idempotency key") => ApiError::new(400, "invalid_idempotency_key", text),
-        (400, _) if has("unsupported signal") => ApiError::new(400, "unsupported_signal", text),
-        (400, _) if has("refused notify") => ApiError::new(400, "invalid_notify", text),
-        (400, _) if has("a terminal has no end of input") => {
-            ApiError::new(400, "terminal_has_no_eof", text)
-        }
-        (409, _) if v.get("code").and_then(Value::as_str) == Some("key_conflict") => {
-            ApiError::new(409, "key_conflict", text)
-        }
-        (409, "the job exists") => ApiError::new(409, "job_exists", text),
-        (409, "gap") => ApiError::new(
-            409,
-            "gap",
-            "the write starts past the bytes written so far, and the bytes before it did not arrive in time",
-        ),
-        (409, "stdin is closed") => ApiError::new(409, "stdin_closed", text),
-        (409, "the job has no stdin") => ApiError::new(409, "no_stdin", text),
-        (409, "the terminal hung up") => ApiError::new(409, "terminal_hung_up", text),
-        (409, "the job has no terminal") => ApiError::new(409, "no_terminal", text),
-        (409, "the job has ended") => ApiError::new(409, "job_ended", text),
-        (413, _) => ApiError::new(413, "too_large", text),
-        (429, _) => ApiError::new(429, "too_many_writes", text).retry_after(1),
-        (503, _) if has("the server is retiring") => {
-            ApiError::new(503, "retiring", text).retry_after(1)
-        }
-        (503, _) if has("no pseudo-terminal") => {
-            ApiError::new(503, "no_terminal_free", text).retry_after(1)
-        }
-        (503, _) => ApiError::new(503, "overloaded", text).retry_after(1),
-        (507, _) => ApiError::new(507, "disk_full", text),
-        (500, _) => ApiError::new(500, server, text),
-        _ => ApiError::new(status, "internal_error", text),
-    };
-    if let Some(w) = written
-        && matches!(e.code, "gap" | "stdin_closed" | "terminal_hung_up")
-    {
-        e = e.with("written", w);
+    if let Some(written) = r.written() {
+        e = e.with("written", json!(written));
     }
     e
+}
+
+/// An answer that is neither a document, nor a refusal, nor a stream: the job op broke its contract.
+fn unexpected(status: u16) -> ApiError {
+    ApiError::new(
+        500,
+        "internal_error",
+        format!("the job op answered {status} where it answers a document"),
+    )
+}
+
+/// An op that answers a document: its body on `200`, else the REST error for what it refused.
+async fn rpc_doc(call: &Call, req: Request, job: Value) -> Result<Value, ApiError> {
+    match answer(rpc(call, req, job).await) {
+        Answer::Doc(200, v) => Ok(v),
+        Answer::Refused(r) => Err(api(r)),
+        Answer::Doc(status, _) => Err(unexpected(status)),
+        Answer::Stream(_) => Err(ApiError::new(500, "internal_error", "unexpected stream")),
+    }
 }
 
 fn json_ok(status: u16, v: &Value) -> Resp {
@@ -293,7 +272,8 @@ async fn start(call: &mut Call) -> Result<Resp, ApiError> {
     };
     match answer(rpc(call, req, job).await) {
         Answer::Doc(200, v) => Ok(json_ok(201, &v)),
-        Answer::Doc(status, v) => Err(refusal(status, &v, "spawn_failed")),
+        Answer::Refused(r) => Err(api(r)),
+        Answer::Doc(status, _) => Err(unexpected(status)),
         Answer::Stream(mut resp) => {
             *resp.status_mut() = StatusCode::CREATED;
             Ok(resp)
@@ -306,13 +286,7 @@ async fn start(call: &mut Call) -> Result<Resp, ApiError> {
 
 async fn list(call: &Call) -> Result<Resp, ApiError> {
     let t = target(call, &[])?;
-    let mut doc = rpc_doc(
-        call,
-        bare(),
-        json!({ "op": "list", "scope": t.scope }),
-        "internal_error",
-    )
-    .await?;
+    let mut doc = rpc_doc(call, bare(), json!({ "op": "list", "scope": t.scope })).await?;
     if let Some(rows) = doc.get_mut("jobs").and_then(Value::as_array_mut) {
         for row in rows {
             let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -349,7 +323,7 @@ async fn wipe(call: &Call) -> Result<Resp, ApiError> {
     if let Some(g) = t.number("grace_ms")? {
         job["grace_ms"] = json!(g);
     }
-    let doc = rpc_doc(call, bare(), job, "internal_error").await?;
+    let doc = rpc_doc(call, bare(), job).await?;
     Ok(json_ok(200, &doc))
 }
 
@@ -374,7 +348,8 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
         }
         return match answer(rpc(call, bare(), job).await) {
             Answer::Stream(resp) => Ok(resp),
-            Answer::Doc(status, v) => Err(refusal(status, &v, "internal_error")),
+            Answer::Refused(r) => Err(api(r)),
+            Answer::Doc(status, _) => Err(unexpected(status)),
         };
     }
     if t.query.get("output").is_some() {
@@ -388,7 +363,7 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
         }
     }
     let job = json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
-    let doc = rpc_doc(call, bare(), job, "internal_error").await?;
+    let doc = rpc_doc(call, bare(), job).await?;
     // The RPC says `gone` for a job that is not there; REST says what it is.
     if doc.get("state").and_then(Value::as_str) == Some("gone") {
         return Err(not_found());
@@ -416,7 +391,7 @@ async fn stdin(call: &mut Call) -> Result<Resp, ApiError> {
         timeout_ms: timeout,
         ..bare()
     };
-    let doc = rpc_doc(call, req, job, "internal_error").await?;
+    let doc = rpc_doc(call, req, job).await?;
     Ok(json_ok(200, &doc))
 }
 
@@ -450,28 +425,21 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
         ));
     }
     // Everything is checked before the job is looked up: a malformed request is wrong wherever it goes.
-    if let Some(Some(n)) = &b.notify
-        && let Err(why) = crate::notify::parse_notify(n)
-    {
-        return Err(ApiError::new(
-            400,
-            "invalid_notify",
-            format!("refused notify: {why}"),
-        ));
-    }
+    let notify = match b.notify {
+        None => NotifyPatch::Keep,
+        Some(None) => NotifyPatch::Clear,
+        Some(Some(n)) => match crate::notify::parse_notify(&n) {
+            Ok(target) => NotifyPatch::Set(target),
+            Err(why) => return Err(api(Refused::BadNotify(why.to_string()))),
+        },
+    };
     let size = match &b.pty {
         None => None,
         Some(p) => {
             let get = |k: &str| p.get(k).and_then(Value::as_u64);
             match get("cols").zip(get("rows")) {
                 Some((c, r)) if crate::job_kernel::size_ok(c, r).is_some() => Some((c, r)),
-                _ => {
-                    return Err(ApiError::new(
-                        400,
-                        "invalid_pty",
-                        "pty: cols and rows are integers from 1 to 1024",
-                    ));
-                }
+                _ => return Err(api(Refused::BadPty)),
             }
         }
     };
@@ -479,28 +447,24 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
     let (scope, id) = (&t.scope, &t.id);
     if let Some((cols, rows)) = size {
         let job = json!({ "op": "resize", "scope": scope, "id": id, "cols": cols, "rows": rows });
-        rpc_doc(call, bare(), job, "internal_error").await?;
+        rpc_doc(call, bare(), job).await?;
     }
-    // `keep` also records `num`, `kind` and `seen`, and a callback target; `seen` alone changes nothing else.
-    let keeps = b.kept == Some(true) || b.notify.is_some() || b.num.is_some() || b.kind.is_some();
-    if keeps {
-        let mut job = json!({ "op": "keep", "scope": scope, "id": id });
-        if let Some(n) = b.num {
-            job["num"] = json!(n);
-        }
-        if let Some(k) = b.kind {
-            job["kind"] = json!(k);
-        }
-        if let Some(s) = b.seen {
-            job["seen"] = json!(s);
-        }
-        if let Some(Some(n)) = b.notify {
-            job["notify"] = n;
-        }
-        rpc_doc(call, bare(), job, "internal_error").await?;
-    } else if let Some(s) = b.seen {
-        let job = json!({ "op": "seen", "scope": scope, "id": id, "offset": s });
-        rpc_doc(call, bare(), job, "internal_error").await?;
+    // One change under the job's lock: an absent `notify` is left as it is (K1). Naming `notify`, `num`
+    // or `kind` keeps the job, as the RPC's `keep` does.
+    let keeps = b.kept == Some(true)
+        || !matches!(notify, NotifyPatch::Keep)
+        || b.num.is_some()
+        || b.kind.is_some();
+    let patch = Patch {
+        keep: keeps.then_some(Keeping {
+            num: b.num,
+            kind: b.kind,
+        }),
+        seen: b.seen,
+        notify,
+    };
+    if !jobs::patch_job(&call.ctx, (t.scope.clone(), t.id.clone()), patch).await {
+        return Err(not_found());
     }
     match jobs::rest_row(&call.ctx, scope, id) {
         Some(row) => Ok(json_ok(200, &row)),
@@ -521,17 +485,15 @@ async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
     let t = target(call, &[])?;
     let bytes = read_body(call).await?;
     let b: SignalBody = decode(&bytes)?;
-    t.require(call)?;
-    let job = json!({ "op": "signal", "scope": t.scope, "ids": [&t.id], "signal": b.signal });
-    let doc = rpc_doc(call, bare(), job, "internal_error").await?;
-    let sent = doc["sent"].as_array().is_some_and(|s| s.iter().any(|i| *i == json!(t.id)));
-    if sent {
-        Ok(no_content())
-    } else if t.exists(call) {
-        // The job is there and was not signalled: it has ended, and a number may be reused.
-        Err(ApiError::new(409, "job_ended", "the job has ended"))
-    } else {
-        Err(not_found())
+    let Some(sig) = jobs::parse_signal(&b.signal) else {
+        return Err(api(Refused::BadSignal));
+    };
+    // The kernel says why a job was not signalled, under the job's lock (K3).
+    match jobs::signal_job(&call.ctx, &(t.scope.clone(), t.id.clone()), sig).await {
+        Signalled::Sent => Ok(no_content()),
+        Signalled::Ended => Err(api(Refused::Ended)),
+        // No group yet: nothing of the job is there to signal.
+        Signalled::Absent | Signalled::NoJob => Err(not_found()),
     }
 }
 
@@ -550,7 +512,7 @@ async fn stop(call: &mut Call) -> Result<Resp, ApiError> {
     if let Some(g) = b.grace_ms {
         job["grace_ms"] = json!(g);
     }
-    let doc = rpc_doc(call, bare(), job, "internal_error").await?;
+    let doc = rpc_doc(call, bare(), job).await?;
     // The stop answers once the processes are gone; the job's own end is recorded a step later, and a
     // caller that reads the job after a stop must find it ended. Survivors: it is not going to end.
     if doc["survivors"].as_array().is_some_and(Vec::is_empty)
@@ -567,37 +529,22 @@ async fn stop(call: &mut Call) -> Result<Resp, ApiError> {
 
 async fn delete(call: &Call) -> Result<Resp, ApiError> {
     let t = target(call, &["grace_ms", "mark"])?;
-    let grace = t.number("grace_ms")?;
-    t.require(call)?;
-    if let Some(mark) = t.query.get("mark") {
-        // The RPC's `remove` names the incarnation: a mismatch touches nothing, an ended job goes.
-        let job = json!({
-            "op": "remove", "scope": t.scope, "ids": [&t.id], "marks": { t.id.clone(): mark },
-        });
-        let doc = rpc_doc(call, bare(), job, "internal_error").await?;
-        if doc["mismatch"].as_array().is_some_and(|m| !m.is_empty()) {
-            return Err(ApiError::new(
-                409,
-                "mark_mismatch",
-                "the job is not the incarnation named by `mark`",
-            ));
-        }
-        if doc["running"].as_array().is_some_and(Vec::is_empty) {
-            return Ok(no_content());
-        }
-    }
-    let mut job = json!({ "op": "kill", "scope": t.scope, "ids": [&t.id], "remove": true });
-    if let Some(g) = grace {
-        job["grace_ms"] = json!(g);
-    }
-    let doc = rpc_doc(call, bare(), job, "internal_error").await?;
-    match doc["survivors"].as_array() {
-        Some(s) if !s.is_empty() => Err(ApiError::new(
+    let grace = Duration::from_millis(t.number("grace_ms")?.unwrap_or(300));
+    // Stop what runs and take the entry, as one decision on the incarnation `mark` names (K2).
+    let key = (t.scope.clone(), t.id.clone());
+    match jobs::delete_job(&call.ctx, &key, t.query.get("mark"), grace).await {
+        Deleted::Gone => Ok(no_content()),
+        Deleted::NoJob => Err(not_found()),
+        Deleted::Mismatch => Err(ApiError::new(
+            409,
+            "mark_mismatch",
+            "the job is not the incarnation named by `mark`",
+        )),
+        Deleted::Survivors(pids) => Err(ApiError::new(
             409,
             "survivors",
             "processes of the job outlived the stop; the job is kept",
         )
-        .with("survivors", doc["survivors"].clone())),
-        _ => Ok(no_content()),
+        .with("survivors", json!([{ "id": t.id, "pids": pids }]))),
     }
 }

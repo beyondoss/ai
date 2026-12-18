@@ -710,7 +710,7 @@ pub enum Act {
     Release {
         close_term: bool,
     },
-    /// A patch recorded. `feed`: it carried a `keep` or touched `notify`, so notify's kernel is fed the
+    /// A patch recorded. `feed`: it touched `notify`, so notify's kernel is fed the
     /// job's `notify` as it is now (an earlier proof in flight is abandoned or replaced).
     Patched { feed: bool },
     /// A `signal` or `stop` that reached nothing, and why. Never silent (K3).
@@ -828,10 +828,9 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     &&& ((old.phase is Spawning || old.phase is Ended) && ev is GroupEmpty ==> act is Nothing)
     &&& (old.phase is Running && ev is ShellExit ==> act is Exited)
     &&& (!(old.phase is Running) && ev is ShellExit ==> act is Nothing)
-    // K1: a patch owes notify's kernel a feed exactly when it kept the job or touched `notify`.
-    &&& (ev is Patch ==> act == (Act::Patched {
-        feed: ev->Patch_keep is Some || !(ev->Patch_notify is Keep),
-    }))
+    // K1: a patch owes notify's kernel a feed exactly when it touched `notify`: a patch that leaves the
+    // target alone leaves its proof of reach alone too (the keep of a job whose target stays is no new proof).
+    &&& (ev is Patch ==> act == (Act::Patched { feed: !(ev->Patch_notify is Keep) }))
     // J6: only a held start's connection, with nobody having kept the job, and the job still
     // running, kills; a kept job never dies with a client.
     &&& (act is Kill ==> (ev is Disconnect && ev->Disconnect_hold && old.claim is Held
@@ -963,7 +962,8 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
             Act::Ended { notify: !s.removed, close_term }
         },
         Ev::Patch { keep, seen, notify } => {
-            let feed = keep.is_some() || !matches!(notify, Notify::Keep);
+            let feed = !matches!(notify, Notify::Keep)
+                || cfg!(feature = "mut_patch_feeds_a_bare_keep") && keep.is_some();
             if let Some(Keeping { num, kind }) = keep {
                 s.claim = Claim::Kept { num, kind };
             }
