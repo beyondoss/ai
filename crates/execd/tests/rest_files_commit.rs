@@ -42,7 +42,10 @@ async fn if_match_is_decided_again_when_the_upload_ends() {
     let head = request(
         "PUT",
         &format!("/v1/files?path={}", f.display()),
-        &[("If-Match", &tag), ("Content-Length", &body.len().to_string())],
+        &[
+            ("If-Match", &tag),
+            ("Content-Length", &body.len().to_string()),
+        ],
         b"",
     );
     let mut s = tokio::net::TcpStream::connect(e.addr).await.unwrap();
@@ -51,7 +54,10 @@ async fn if_match_is_decided_again_when_the_upload_ends() {
     // The upload has begun once its temp file is beside the target (state, not time).
     let deadline = Instant::now() + Duration::from_secs(10);
     while names(e.dir.path()) == ["f"] {
-        assert!(Instant::now() < deadline, "the upload's temp file never appeared");
+        assert!(
+            Instant::now() < deadline,
+            "the upload's temp file never appeared"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // Keep the bytes distinct in size from v1 so the new tag differs whatever the clock says.
@@ -90,7 +96,12 @@ async fn a_search_cut_at_its_limit_carries_no_context_of_the_dropped_match() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|m| (m["line"].as_u64().unwrap(), m["is_match"].as_bool().unwrap()))
+        .map(|m| {
+            (
+                m["line"].as_u64().unwrap(),
+                m["is_match"].as_bool().unwrap(),
+            )
+        })
         .collect();
     // The kept match and its trailing context. Line 3 is the leading context of the dropped match (line 4), so
     // it is dropped with it.
@@ -100,7 +111,10 @@ async fn a_search_cut_at_its_limit_carries_no_context_of_the_dropped_match() {
     let b = r
         .call(
             "GET",
-            &format!("/v1/files/search?path={}&q=needle&limit=2&before=1", f.display()),
+            &format!(
+                "/v1/files/search?path={}&q=needle&limit=2&before=1",
+                f.display()
+            ),
             &[],
             b"",
         )
@@ -123,11 +137,22 @@ async fn a_write_of_identical_bytes_is_a_new_etag() {
     let mut last = String::new();
     for round in 0..400 {
         let put = r.call("PUT", &url, &[], b"identical").await;
-        assert!(put.status == 200 || put.status == 201, "{}", String::from_utf8_lossy(&put.body));
+        assert!(
+            put.status == 200 || put.status == 201,
+            "{}",
+            String::from_utf8_lossy(&put.body)
+        );
         let tag = put.header("etag").unwrap().to_string();
-        assert_ne!(tag, last, "round {round}: a commit that changed nothing kept the ETag");
+        assert_ne!(
+            tag, last,
+            "round {round}: a commit that changed nothing kept the ETag"
+        );
         let got = r.call("GET", &url, &[], b"").await;
-        assert_eq!(got.header("etag"), Some(tag.as_str()), "round {round}: the write's ETag is the file's");
+        assert_eq!(
+            got.header("etag"),
+            Some(tag.as_str()),
+            "round {round}: the write's ETag is the file's"
+        );
         last = tag;
     }
 }

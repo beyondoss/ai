@@ -478,10 +478,18 @@ fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dy
     let mut f = File::open(path)?;
     let size = f.metadata()?.len();
     let tag = etag_of_open(&mut f)?;
-    let ctype = ("content-type".to_owned(), "application/octet-stream".to_owned());
+    let ctype = (
+        "content-type".to_owned(),
+        "application/octet-stream".to_owned(),
+    );
     if not_modified(&tag, if_none_match) {
         let headers = vec![etag_header(&tag)];
-        return out.head(&Head::Ok { status: 304, headers }).map_err(out_err);
+        return out
+            .head(&Head::Ok {
+                status: 304,
+                headers,
+            })
+            .map_err(out_err);
     }
     let (status, start, len, content_range) = match byte_range(range, size)? {
         Some((s, e)) => (206, s, e - s + 1, Some(format!("bytes {s}-{e}/{size}"))),
@@ -502,7 +510,9 @@ fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dy
     let mut left = len;
     while left > 0 {
         let mut chunk = Vec::with_capacity(CHUNK.min(left as usize));
-        let n = (&mut f).take(left.min(CHUNK as u64)).read_to_end(&mut chunk)?;
+        let n = (&mut f)
+            .take(left.min(CHUNK as u64))
+            .read_to_end(&mut chunk)?;
         if n == 0 {
             // The file shrank under us: the declared length cannot be met. Fail loud, the reader sees a short body.
             return Err(Fail::Out(io::ErrorKind::UnexpectedEof.into()));
@@ -531,7 +541,9 @@ fn resolve_leaf(path: &Path) -> Result<(PathBuf, Option<Metadata>), FsErr> {
             Err(e) => return Err(fs_err(&e)),
         }
     }
-    Err(FsErr::InvalidRequest("too many levels of symbolic links".into()))
+    Err(FsErr::InvalidRequest(
+        "too many levels of symbolic links".into(),
+    ))
 }
 
 /// `create_dir_all`, with a component that is a file named for what it is.
@@ -587,7 +599,10 @@ fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: 
         return Err(FsErr::PermissionDenied.into());
     }
     let parent = target.parent().unwrap_or(Path::new("/"));
-    let leaf = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let leaf = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp_path = parent.join(format!(".{leaf}.execd-{:016x}.tmp", unique_suffix()));
     let open = || {
         OpenOptions::new()
@@ -676,7 +691,10 @@ struct Pattern {
 impl Pattern {
     fn new(root: &Path, glob: Option<&str>) -> Result<Self, FsErr> {
         let Some(glob) = glob else {
-            return Ok(Self { matcher: None, exclude: false });
+            return Ok(Self {
+                matcher: None,
+                exclude: false,
+            });
         };
         let (exclude, pat) = glob.strip_prefix('!').map_or((false, glob), |p| (true, p));
         let bad = |e: ignore::Error| FsErr::InvalidQuery(format!("bad glob: {e}"));
@@ -724,10 +742,19 @@ fn check_dir(path: &Path) -> Result<(), FsErr> {
 }
 
 fn rel_text(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned()
+    p.strip_prefix(root)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .into_owned()
 }
 
-fn list(path: &Path, glob: Option<&str>, depth: Option<usize>, limit: usize, out: &mut dyn Out) -> R {
+fn list(
+    path: &Path,
+    glob: Option<&str>,
+    depth: Option<usize>,
+    limit: usize,
+    out: &mut dyn Out,
+) -> R {
     check_dir(path)?;
     let pat = Pattern::new(path, glob)?;
     let depth = depth.or(if glob.is_none() { Some(1) } else { None });
@@ -756,7 +783,12 @@ fn list(path: &Path, glob: Option<&str>, depth: Option<usize>, limit: usize, out
         }
         entries.push(v);
     }
-    reply_json(out, 200, Vec::new(), &json!({"entries": entries, "truncated": truncated}))
+    reply_json(
+        out,
+        200,
+        Vec::new(),
+        &json!({"entries": entries, "truncated": truncated}),
+    )
 }
 
 struct Search {
@@ -902,7 +934,10 @@ mod tests {
 
     #[test]
     fn rfc3339_matches_known_instants() {
-        assert_eq!(rfc3339(1_700_000_000, 123_456_789), "2023-11-14T22:13:20.123456789Z");
+        assert_eq!(
+            rfc3339(1_700_000_000, 123_456_789),
+            "2023-11-14T22:13:20.123456789Z"
+        );
         assert_eq!(rfc3339(0, 0), "1970-01-01T00:00:00.000000000Z");
         assert_eq!(rfc3339(951_782_400, 5), "2000-02-29T00:00:00.000000005Z");
     }
@@ -914,7 +949,10 @@ mod tests {
         assert_eq!(r("bytes=7-", 10).unwrap(), Some((7, 9)));
         assert_eq!(r("bytes=-3", 10).unwrap(), Some((7, 9)));
         assert_eq!(r("bytes=0-999", 10).unwrap(), Some((0, 9)));
-        assert!(matches!(r("bytes=10-", 10), Err(FsErr::RangeNotSatisfiable { size: 10 })));
+        assert!(matches!(
+            r("bytes=10-", 10),
+            Err(FsErr::RangeNotSatisfiable { size: 10 })
+        ));
         assert!(matches!(r("bytes=-0", 10), Err(_)));
         assert!(matches!(r("bytes=0-", 0), Err(_)));
         assert_eq!(r("bytes=5-2", 10).unwrap(), None);

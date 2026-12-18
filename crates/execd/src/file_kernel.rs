@@ -50,7 +50,8 @@ fn is_star(list: &[String]) -> bool {
 
 /// Strong comparison (RFC 9110 8.8.3.2): a weak tag never matches.
 fn strong_hit(list: &[String], current: &str) -> bool {
-    list.iter().any(|t| t == "*" || (t == current && !t.starts_with("W/")))
+    list.iter()
+        .any(|t| t == "*" || (t == current && !t.starts_with("W/")))
 }
 
 /// Weak comparison, for `If-None-Match`: `W/` is ignored on both sides.
@@ -123,7 +124,10 @@ mod tests {
         assert_eq!(decide(Some("\"c\""), &cond), Verdict::Refuse);
         assert!(cond.needs_etag());
         // A weak tag never satisfies If-Match.
-        assert_eq!(decide(Some("W/\"a\""), &c(Some("W/\"a\""), None)), Verdict::Refuse);
+        assert_eq!(
+            decide(Some("W/\"a\""), &c(Some("W/\"a\""), None)),
+            Verdict::Refuse
+        );
         // `*` is any existing file.
         assert_eq!(decide(Some("\"z\""), &c(Some("*"), None)), Verdict::Commit);
         assert_eq!(decide(None, &c(Some("*"), None)), Verdict::Refuse);

@@ -40,26 +40,52 @@ pub(crate) async fn serve(call: Call, op: Op) -> Resp {
 
 fn api(e: FsErr) -> (ApiError, Option<u64>) {
     match e {
-        FsErr::NotFound => (ApiError::new(404, "not_found", "no such file or directory"), None),
-        FsErr::IsDirectory => (ApiError::new(400, "is_directory", "the path is a directory"), None),
+        FsErr::NotFound => (
+            ApiError::new(404, "not_found", "no such file or directory"),
+            None,
+        ),
+        FsErr::IsDirectory => (
+            ApiError::new(400, "is_directory", "the path is a directory"),
+            None,
+        ),
         FsErr::NotADirectory => (
-            ApiError::new(400, "not_a_directory", "a component of the path is not a directory"),
+            ApiError::new(
+                400,
+                "not_a_directory",
+                "a component of the path is not a directory",
+            ),
             None,
         ),
         FsErr::PermissionDenied => (
-            ApiError::new(403, "permission_denied", "permission denied for the identity commands run as"),
+            ApiError::new(
+                403,
+                "permission_denied",
+                "permission denied for the identity commands run as",
+            ),
             None,
         ),
         FsErr::DirectoryNotEmpty => (
-            ApiError::new(409, "directory_not_empty", "the directory is not empty; pass recursive=true"),
+            ApiError::new(
+                409,
+                "directory_not_empty",
+                "the directory is not empty; pass recursive=true",
+            ),
             None,
         ),
         FsErr::PreconditionFailed => (
-            ApiError::new(412, "precondition_failed", "If-Match or If-None-Match does not hold for the file"),
+            ApiError::new(
+                412,
+                "precondition_failed",
+                "If-Match or If-None-Match does not hold for the file",
+            ),
             None,
         ),
         FsErr::RangeNotSatisfiable { size } => (
-            ApiError::new(416, "range_not_satisfiable", format!("the file is {size} bytes")),
+            ApiError::new(
+                416,
+                "range_not_satisfiable",
+                format!("the file is {size} bytes"),
+            ),
             Some(size),
         ),
         FsErr::InvalidQuery(m) => (ApiError::new(400, "invalid_query", m), None),
@@ -88,7 +114,9 @@ fn flag(q: &Query, key: &str) -> Result<bool, ApiError> {
         None => Ok(false),
         Some("true") => Ok(true),
         Some("false") => Ok(false),
-        Some(_) => Err(ApiError::invalid_request(format!("`{key}` must be true or false"))),
+        Some(_) => Err(ApiError::invalid_request(format!(
+            "`{key}` must be true or false"
+        ))),
     }
 }
 
@@ -96,11 +124,13 @@ fn count(q: &Query, key: &str, max: usize) -> Result<Option<usize>, ApiError> {
     let Some(v) = q.get(key) else {
         return Ok(None);
     };
-    let n: usize = v
-        .parse()
-        .map_err(|_| ApiError::invalid_request(format!("`{key}` must be a non-negative integer")))?;
+    let n: usize = v.parse().map_err(|_| {
+        ApiError::invalid_request(format!("`{key}` must be a non-negative integer"))
+    })?;
     if max > 0 && n > max {
-        return Err(ApiError::invalid_request(format!("`{key}` must be at most {max}")));
+        return Err(ApiError::invalid_request(format!(
+            "`{key}` must be at most {max}"
+        )));
     }
     Ok(Some(n))
 }
@@ -121,25 +151,51 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
         Op::FileRead | Op::FileWrite | Op::FileStat => &["path"],
         Op::FileDelete => &["path", "recursive"],
         Op::FileList => &["path", "glob", "depth", "limit"],
-        _ => &["path", "q", "literal", "ignore_case", "glob", "before", "after", "limit"],
+        _ => &[
+            "path",
+            "q",
+            "literal",
+            "ignore_case",
+            "glob",
+            "before",
+            "after",
+            "limit",
+        ],
     };
     let q = Query::parse(call.parts.uri.query(), allowed)?;
     let shown = match q.get("path") {
-        None | Some("") => return Err(ApiError::new(400, "missing_path", "the `path` query parameter is required")),
-        Some(p) if p.contains('\0') => return Err(ApiError::invalid_request("`path` contains a NUL byte")),
+        None | Some("") => {
+            return Err(ApiError::new(
+                400,
+                "missing_path",
+                "the `path` query parameter is required",
+            ));
+        }
+        Some(p) if p.contains('\0') => {
+            return Err(ApiError::invalid_request("`path` contains a NUL byte"));
+        }
         Some(p) => p.to_owned(),
     };
     let path = {
         let p = PathBuf::from(&shown);
-        if p.is_absolute() { p } else { call.ctx.opts.root.join(p) }
+        if p.is_absolute() {
+            p
+        } else {
+            call.ctx.opts.root.join(p)
+        }
     };
     let glob = q.get("glob").map(str::to_owned);
     let req = match op {
-        Op::FileStat => Req::Stat { path: path.clone(), shown },
+        Op::FileStat => Req::Stat {
+            path: path.clone(),
+            shown,
+        },
         Op::FileRead => Req::Read {
             path: path.clone(),
             range: header(&call, "range").map(str::to_owned),
-            if_none_match: header(&call, "if-none-match").map(parse_tags).unwrap_or_default(),
+            if_none_match: header(&call, "if-none-match")
+                .map(parse_tags)
+                .unwrap_or_default(),
         },
         Op::FileWrite => Req::Write {
             path: path.clone(),
@@ -164,7 +220,11 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
         },
         _ => {
             let Some(text) = q.get("q") else {
-                return Err(ApiError::new(400, "invalid_query", "the `q` query parameter is required"));
+                return Err(ApiError::new(
+                    400,
+                    "invalid_query",
+                    "the `q` query parameter is required",
+                ));
             };
             Req::Search {
                 path: path.clone(),
@@ -184,7 +244,11 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
         Op::FileWrite | Op::FileDelete => Some(pathlock::lock(&path).await),
         _ => None,
     };
-    let Link { input, head, output } = launch(&call.ctx, req, guard);
+    let Link {
+        input,
+        head,
+        output,
+    } = launch(&call.ctx, req, guard);
     if op == Op::FileWrite {
         // The body, frame by frame, to the job. A send that fails means the job has already answered (a
         // refusal); a body that fails is a client that left. Either way the sender is dropped without `End`,
@@ -221,16 +285,25 @@ async fn respond(head: oneshot::Receiver<Head>, output: mpsc::Receiver<Bytes>) -
                 Body::Stream(output)
             };
             let mut resp = Response::new(body);
-            *resp.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::OK);
+            *resp.status_mut() =
+                hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::OK);
             for (k, v) in headers {
-                if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                if let (Ok(k), Ok(v)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
                     resp.headers_mut().insert(k, v);
                 }
             }
             resp
         }
         Ok(Head::Err(e)) => fs_error_resp(e),
-        Err(_) => ApiError::new(500, "io_error", "the file operation ended without an answer").into_resp(),
+        Err(_) => ApiError::new(
+            500,
+            "io_error",
+            "the file operation ended without an answer",
+        )
+        .into_resp(),
     }
 }
 
@@ -259,8 +332,15 @@ fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
         None => {
             tokio::task::spawn_blocking(move || {
                 let _guard = guard;
-                let mut body = ChanReader { rx, cur: Bytes::new(), done: false };
-                let mut out = ChanOut { head: Some(head_tx), tx: out_tx };
+                let mut body = ChanReader {
+                    rx,
+                    cur: Bytes::new(),
+                    done: false,
+                };
+                let mut out = ChanOut {
+                    head: Some(head_tx),
+                    tx: out_tx,
+                };
                 if let Err(e) = fsops::run(req, &mut body, &mut out) {
                     crate::log_warn!("files kind=out error={e}");
                 }
@@ -271,14 +351,20 @@ fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
             for name in &ctx.scrub {
                 cmd.env_remove(name);
             }
-            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             tokio::spawn(async move {
                 let _guard = guard;
                 helper(cmd, req, rx, head_tx, out_tx).await;
             });
         }
     }
-    Link { input, head, output }
+    Link {
+        input,
+        head,
+        output,
+    }
 }
 
 /// The body of a write on a blocking thread.
@@ -318,7 +404,8 @@ struct ChanOut {
 impl Out for ChanOut {
     fn head(&mut self, head: &Head) -> io::Result<()> {
         let tx = self.head.take().ok_or(io::ErrorKind::InvalidInput)?;
-        tx.send(head.clone()).map_err(|_| io::ErrorKind::BrokenPipe.into())
+        tx.send(head.clone())
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
 
     fn body(&mut self, bytes: Vec<u8>) -> io::Result<()> {
@@ -360,8 +447,12 @@ async fn helper(
         while let Some(m) = rx.recv().await {
             match m {
                 In::Data(b) => {
-                    let Ok(len) = u32::try_from(b.len()) else { return };
-                    if stdin.write_all(&len.to_be_bytes()).await.is_err() || stdin.write_all(&b).await.is_err() {
+                    let Ok(len) = u32::try_from(b.len()) else {
+                        return;
+                    };
+                    if stdin.write_all(&len.to_be_bytes()).await.is_err()
+                        || stdin.write_all(&b).await.is_err()
+                    {
                         return;
                     }
                 }

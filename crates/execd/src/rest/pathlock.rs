@@ -97,11 +97,20 @@ mod tests {
     async fn the_second_locker_waits_and_the_table_empties() {
         let p = Path::new("/nonexistent-pathlock-test/x");
         let g = lock(p).await;
-        let waiter = tokio::spawn(async move { drop(lock(Path::new("/nonexistent-pathlock-test/./x")).await) });
+        let waiter =
+            tokio::spawn(
+                async move { drop(lock(Path::new("/nonexistent-pathlock-test/./x")).await) },
+            );
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
         drop(g);
         waiter.await.unwrap();
-        assert!(table().lock().unwrap().get(Path::new("/nonexistent-pathlock-test/x")).is_none());
+        assert!(
+            table()
+                .lock()
+                .unwrap()
+                .get(Path::new("/nonexistent-pathlock-test/x"))
+                .is_none()
+        );
     }
 }

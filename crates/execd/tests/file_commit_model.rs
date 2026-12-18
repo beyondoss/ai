@@ -180,12 +180,14 @@ impl Model for Cfg {
                     })
                 })
             }),
-            Property::always("K4b an If-Match write commits only on a listed tag", |_, s: &St| {
-                !s.committed_unlisted
-            }),
-            Property::always("K4c no REST writer overwrites an unseen change", |m: &Cfg, s: &St| {
-                m.outside > 0 || !s.overwrote_unseen
-            }),
+            Property::always(
+                "K4b an If-Match write commits only on a listed tag",
+                |_, s: &St| !s.committed_unlisted,
+            ),
+            Property::always(
+                "K4c no REST writer overwrites an unseen change",
+                |m: &Cfg, s: &St| m.outside > 0 || !s.overwrote_unseen,
+            ),
             Property::sometimes("K4e an outside write is overwritten", |m: &Cfg, s: &St| {
                 m.outside > 0 && s.overwrote_unseen
             }),
@@ -227,11 +229,23 @@ fn red(results: &[(&'static str, bool, bool)]) -> Vec<&'static str> {
 fn rest_writers_have_one_winner_and_never_commit_on_a_tag_they_do_not_hold() {
     for cfg in [
         // Two writers, one tag, a file that is there.
-        Cfg { world: 1, writers: vec![(Some(1), false), (Some(1), false)], outside: 0 },
+        Cfg {
+            world: 1,
+            writers: vec![(Some(1), false), (Some(1), false)],
+            outside: 0,
+        },
         // Create-only against a file that is not there.
-        Cfg { world: 0, writers: vec![(None, true), (None, true)], outside: 0 },
+        Cfg {
+            world: 0,
+            writers: vec![(None, true), (None, true)],
+            outside: 0,
+        },
         // Three writers: one holds the tag, one a stale one, one writes unconditionally.
-        Cfg { world: 1, writers: vec![(Some(1), false), (Some(7), false), (None, false)], outside: 0 },
+        Cfg {
+            world: 1,
+            writers: vec![(Some(1), false), (Some(7), false), (None, false)],
+            outside: 0,
+        },
     ] {
         if cfg!(feature = "mut_file_commit_ignores_if_match") {
             continue;
@@ -248,7 +262,11 @@ fn an_outside_writer_between_read_and_commit_is_overwritten() {
     if cfg!(feature = "mut_file_commit_ignores_if_match") {
         return;
     }
-    let cfg = Cfg { world: 1, writers: vec![(Some(1), false)], outside: 1 };
+    let cfg = Cfg {
+        world: 1,
+        writers: vec![(Some(1), false)],
+        outside: 1,
+    };
     let r = check(cfg);
     assert!(red(&r).is_empty(), "{r:?}");
     assert!(
@@ -261,11 +279,18 @@ fn an_outside_writer_between_read_and_commit_is_overwritten() {
 /// tag commit: K4a and K4b turn red. Without the feature this test is the green control of the same run.
 #[test]
 fn the_mutation_turns_its_property_red() {
-    let cfg = Cfg { world: 1, writers: vec![(Some(1), false), (Some(1), false)], outside: 0 };
+    let cfg = Cfg {
+        world: 1,
+        writers: vec![(Some(1), false), (Some(1), false)],
+        outside: 0,
+    };
     let hit = red(&check(cfg));
     if cfg!(feature = "mut_file_commit_ignores_if_match") {
         assert!(hit.contains(&"K4a one winner per held tag"), "{hit:?}");
-        assert!(hit.contains(&"K4b an If-Match write commits only on a listed tag"), "{hit:?}");
+        assert!(
+            hit.contains(&"K4b an If-Match write commits only on a listed tag"),
+            "{hit:?}"
+        );
     } else {
         assert!(hit.is_empty(), "{hit:?}");
     }
