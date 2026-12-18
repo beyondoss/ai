@@ -98,6 +98,9 @@ pub struct Contract {
     /// `Some` when the response lists `x-error-codes`: the `error.code` must be one of them.
     codes: Option<Vec<String>>,
     empty: bool,
+    binary: bool,
+    /// A `HEAD`: headers only.
+    head: bool,
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -118,7 +121,16 @@ pub fn begin(
     if bare == "/" {
         return None;
     }
-    let m = method.to_ascii_lowercase();
+    // The RPC answers a POST to any other path (`/exec`): not REST.
+    if !bare.starts_with("/v1/")
+        && method == "POST"
+        && !template(bare).is_some_and(|t| DOC["paths"][t].get("post").is_some())
+    {
+        return None;
+    }
+    // A HEAD is its GET without the body.
+    let head = method == "HEAD";
+    let m = if head { "get".to_string() } else { method.to_ascii_lowercase() };
     let tmpl = template(bare);
     let op = tmpl.and_then(|t| DOC["paths"][t].get(&m).map(|o| (t, o)));
     let ct = header(headers, "content-type")
@@ -141,6 +153,8 @@ pub fn begin(
             ndjson: false,
             codes: None,
             empty: false,
+            binary: false,
+            head,
         });
     };
     let label = format!("{method} {tmpl} -> {status}");
@@ -172,6 +186,8 @@ pub fn begin(
             ndjson: false,
             codes,
             empty: true,
+            binary: false,
+            head,
         });
     };
     let ct = ct.unwrap_or_else(|| {
@@ -198,8 +214,11 @@ pub fn begin(
         label,
         schema,
         ndjson: ct == "application/x-ndjson",
+        // Bytes (a file, a tar) are not JSON: the media type was the check.
+        binary: !ct.ends_with("json"),
         codes,
         empty: false,
+        head,
     })
 }
 
@@ -233,14 +252,16 @@ impl Contract {
 
     /// The whole body of an answer read to its end.
     pub fn body(&self, body: &[u8]) {
-        if self.empty {
+        if self.head {
+            // no body to check
+        } else if self.empty {
             assert!(
                 body.is_empty(),
                 "{}: the document says no body, got {} bytes",
                 self.label,
                 body.len()
             );
-        } else if self.schema.is_none() {
+        } else if self.binary || self.schema.is_none() {
             // A binary body (file bytes, a tar): the media type was the check.
         } else if self.ndjson {
             for (i, line) in body.split(|b| *b == b'\n').enumerate() {
