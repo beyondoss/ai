@@ -900,3 +900,35 @@ async fn under_run_as_the_shell_is_the_target_and_owns_its_terminal() {
         .unwrap();
     assert!(uid.split_whitespace().nth(1) == Some("0"), "{uid}");
 }
+
+/// A terminal job ended by `SIGINT` records what a pipe job does: code 130, signal 2.
+#[tokio::test]
+async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
+    let (e, _jobs) = start_execd(&[]);
+    let a = SocketAddr::V4(e.addr);
+    for (i, script) in [
+        "echo up; sleep 100; sleep 100",
+        "echo up; sleep 100",
+        "echo up; exec sleep 100",
+        "echo up; read x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("i{i}");
+        term(a, &id, script, 80, 24).await;
+        read_until(a, &id, "up").await;
+        let (s, v) = raw(
+            a,
+            json!({"op":"signal","scope":"s","ids":[id],"signal":"SIGINT"}),
+        )
+        .await;
+        assert_eq!((s, v), (200, json!({"sent":[id]})));
+        let v = ended(a, &id).await;
+        assert_eq!(
+            (&v["code"], &v["signal"]),
+            (&json!(130), &json!(2)),
+            "{script}: {v}"
+        );
+    }
+}

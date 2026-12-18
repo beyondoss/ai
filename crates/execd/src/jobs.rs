@@ -2291,7 +2291,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     let lead = match (pty, keeper_out, &spool_dir) {
         (Some(size), Some(out), Some(dir)) => {
             match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {
-                Ok(t) => Lead::Term(t),
+                Ok(t) => {
+                    if let Some(f) = fence::of(&mark) {
+                        f.set_keeper(t.keeper.pgid);
+                    }
+                    Lead::Term(t)
+                }
                 Err(refused) => {
                     ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
                     return refused.resp();
@@ -3035,6 +3040,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         // The job's cgroup, if the ledger names one that is still there: its members are the job's,
         // wherever they went. A job whose cgroup is gone is unfenced from here.
         let held = e.fence.as_deref().and_then(|p| fence::adopt(&e.mark, p));
+        if let (Some(f), Some(t)) = (&held, &e.term) {
+            f.set_keeper(t.keeper_pid);
+        }
         let fence_path = if may_be_alive(e.phase) {
             held.map(|f| f.path())
         } else {

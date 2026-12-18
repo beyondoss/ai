@@ -609,6 +609,11 @@ pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
             f.members()
                 .into_iter()
                 .filter(|&pid| {
+                    // A terminal's keeper is execd's, not the job's: a signal that killed it would
+                    // lose the shell's status.
+                    Some(pid) != f.keeper()
+                })
+                .filter(|&pid| {
                     // In the group: the group signal has it.
                     scratch
                         .stat(pid)

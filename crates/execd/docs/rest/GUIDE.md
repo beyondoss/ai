@@ -259,7 +259,7 @@ HTTP/1.1 409 Conflict
 {"error":{"code":"stdin_closed","message":"stdin is closed","written":11}}
 ```
 
-An `at` past the bytes written so far waits up to 30 s for the earlier bytes, then fails (`timeout_ms` shortens the wait):
+An `at` past the bytes written so far waits up to 30 s for the earlier bytes (the default, the same as the RPC's; `timeout_ms=T` sets it to T milliseconds instead), then fails:
 
 ```
 HTTP/1.1 409 Conflict
