@@ -21,13 +21,14 @@ feedback, constraints).
 | Prefix | `/v1/` | Today every POST path is exec (`http.rs:637`); a prefix is the one namespace no real client posts exec to. Jakob: Stripe, GitHub. |
 | Errors | `{"error":{"code":"job_not_found","message":"..."}}`, one shape on every `/v1` route | DOET feedback: a stable `code` to branch on and a `message` for humans. Jakob: Stripe. Replaces today's two shapes (`"sentence"` vs `"code"`). |
 | Statuses | `404` missing, `409` state conflict, `400` invalid input, `413` too large, `422` command ran but its answer can't be returned, `429`/`503` + `Retry-After` | One meaning per status, unlike today (`read` of a missing job is `200 gone`, `attach` is `404`). |
+| Generic codes | `400 invalid_request` (malformed body, wrong types; Stripe's name), `400 unknown_field`, `401 unauthorized`, `404 not_found` (no such `/v1` route; there is no `/v1` health copy), `405 method_not_allowed` + `Allow`, `422 output_too_large` (also delivered as the body under an early-committed `200`), `503 overloaded` / `retiring` + `Retry-After` | One name per meaning across every area |
 | Command outcome | HTTP status is the request's outcome; `exit_code` in the body is the command's | DOET: a failing command is not a failed request. Unavoidable for long runs: headers are committed before the end (heartbeat). |
 | Binary in JSON | Standard padded base64 (`stdout`, `stderr`, `stdin`, job output) | JSON can't carry bytes; exactness is the job (J1, J4). Wherever the body *is* the bytes (files, job stdin), it's raw `application/octet-stream`. |
 | Streams | NDJSON, today's frame vocabulary, chosen by an explicit visible parameter (`stream` in a POST body, `follow` in a GET query) | DOET signifier: the choice shows up in the schema. An `Accept` header is invisible to agents reading the spec. One frame vocabulary for RPC and REST: one decoder. |
 | Heartbeats | `Keepalive-Ping-Interval` header, as today | Silent command ≠ hung connection (J2). No new knob. |
 | Scope | `?scope=` query on every job route, default `""` | Scope is the job namespace (`id` is unique per scope). Simple users never see it (progressive disclosure); the URL still names one resource. |
 | Unknown fields | `400 unknown_field` | DOET constraint: today a typo (`"timeout"`) silently changes behaviour (INVENTORY-RPC §5.3). Strict input is free for a new surface. |
-| Contract | `GET /openapi.json` (root), generated from the REST handlers' Rust types; describes `/v1` and the RPC | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
+| Contract | `GET /openapi.json` (root), generated from the REST handlers' Rust types; describes `/v1` and the RPC (`POST /`) | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
 
 ## Exec
 
@@ -57,7 +58,7 @@ Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route 
 | `DELETE /v1/jobs?scope=S&grace_ms=G` | J6 clean a scope | `wipe` | `grace_ms` default 300 as today. `scope` must be present, even empty: a bare `DELETE /v1/jobs` is `400`. DOET constraint against an accidental wipe of the default scope. |
 
 Job error codes (standard shape): `400 invalid_job_id`, `invalid_idempotency_key`, `invalid_pty`, `unsupported_signal`,
-`invalid_notify`, `terminal_has_no_eof`, `missing_scope`, `unknown_field`, `invalid_body`; `404 job_not_found` (also an `attach`/`read`
+`invalid_notify`, `terminal_has_no_eof`, `missing_scope`, `unknown_field`, `invalid_request` (malformed JSON or wrong types); `404 job_not_found` (also an `attach`/`read`
 `mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`),
 `no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
