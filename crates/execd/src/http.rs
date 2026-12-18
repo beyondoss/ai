@@ -402,7 +402,13 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             // it holds open keeps neither the server nor its connection awake. A declined one is
             // counted and handled as ever, with the authorizer's verdict already in hand.
             let mut checked = false;
-            if let Some(hook) = ctx.opts.route_hook.as_ref().filter(|_| !is_health(&req)) {
+            if let Some(hook) = ctx.opts.route_hook.as_ref().filter(|_| {
+                !is_health(&req)
+                    && ctx
+                        .opts
+                        .route_hook_filter
+                        .is_none_or(|select| select(req.uri().path()))
+            }) {
                 if !authorized(&ctx, req.headers()) {
                     crate::log_info!("request kind=auth status=401");
                     let guard = InFlight::enter(&tracked, &ctx).ok();
