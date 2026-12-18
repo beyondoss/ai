@@ -24,6 +24,11 @@ variables alone ([Configuration](#configuration)).
 | `src/rest/jobs.rs`    | the `/v1/jobs` routes: each turns its HTTP request into the RPC's own job op (`jobs::serve`) and the answer into REST's statuses, codes and rows; reads a job's `notify` and row through the seam at the end of `src/jobs.rs` (`rest_exists`, `rest_row`, `rest_notify`, `rest_wait_ended`) |
 
 | `src/rest/mod.rs`     | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes (`501 not_implemented` until built); `openapi.rs` serves `openapi.json`, the checked-in OpenAPI 3.0.3 contract, as static bytes |
+
+| `src/rest/files.rs`   | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                  |
+| `src/rest/fsops.rs`   | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode) |
+| `src/rest/pathlock.rs`| one writer at a time per path: the lock K4 (writes, deletes) and K5 (archive) share                                                                                                           |
+| `src/file_kernel.rs`  | K4's decision: (the file's ETag now, `If-Match`/`If-None-Match`) to commit or refuse; pure, called by `fsops.rs` and by `tests/file_commit_model.rs`                                          |
 | `src/term.rs`         | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                 |
 | `src/exec.rs`         | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                     |
 | `src/jobs.rs`         | jobs: the table, the supervisor, job streams                                                                                                                                                  |
@@ -90,6 +95,47 @@ the table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or 
 512-ended-row bound leaves out. Known gaps until lane K's events land (DESIGN.md K1, K2): a `PATCH` that keeps a job without
 naming `notify` clears the job's callback (the RPC's `keep` does), and `DELETE ?mark=` checks the mark, then stops and removes, as
 separate steps.
+
+### Files (`rest/files.rs`, `rest/fsops.rs`, `file_kernel.rs`, `rest/pathlock.rs`)
+
+`files.rs` turns a request into one `fsops::Req` (absolute path, the path as written, conditions, limits) and starts it with
+`launch`. Every file operation is a synchronous function over `std::fs` that reads a write's body from a `Read` and answers
+through an `Out` (a head: status and headers, or a structured error; then body bytes). Where it runs is the one place identity
+is decided. Without `EXECD_RUN_AS` it runs on a blocking thread of execd, the body and the answer crossing bounded channels.
+With it, it runs in the run-as helper's `fs` mode (`runas.rs`): a child of execd's own binary that has done the whole switch
+(`setgroups`, `setresgid`, `setresuid`, proof it cannot be undone) before it reads its request, so every permission decision,
+`stat`'s `writable` included, is the target's, and a file operation can never act with more privilege than a command. Its
+stdin is one JSON request line, then for a write the body as length-prefixed frames ended by a zero-length frame; a stdin that ends
+before the end frame aborts the write, which removes its temporary file. Its stdout is one JSON head line, then the body. The
+choice and its numbers are in `docs/rest/DESIGN.md` ("Open implementation questions").
+
+The operation runs as an owned job (a blocking thread or a task) that holds the path's lock, so a client that hangs up mid-body
+releases the path only after its temporary file is gone. `pathlock.rs` is the lock: one `tokio` mutex per path in a process-wide table,
+keyed by the absolute path with `.` and `..` folded and the last component's symlinks followed (so a write through a link and a
+write to its target are one key); the entry is dropped when nobody waits. A write and a delete take it; reads do not (a replace is
+a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock.
+
+A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`); read the file's ETag if a condition
+names one and ask `file_kernel::decide`, so a refused write leaves nothing behind; refuse a replace the identity may not make
+(`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file);
+copy the body into it, hashing as it goes; read the ETag again and `decide` again, now that the body has ended (a writer outside
+execd that changed the file during the upload is seen, though K4 promises nothing against one: the window left is the few
+microseconds between that read and the rename); copy the old file's mode onto the temporary; rename over the target. Both
+decisions are the kernel's, which sees only the ETag it is given and never a remembered one. The ETag is the SHA-256 (128 bits) of
+the bytes joined to device, inode, size, mtime and ctime (`fsops::make_etag`): it follows the bytes and it follows the commit (a
+rename puts a new inode in place, so a write of identical bytes is a new ETag too). `tests/file_commit_model.rs` runs
+`decide` under concurrent writers and an outside writer, with the world (the disk) separate from each writer's belief (the ETag it read);
+the outside writer's overwrite is a trace the model finds, the documented non-guarantee. A write is not `fsync`ed.
+
+**Bounds.** A file request holds one blocking thread (or one helper process and one task) until its answer is delivered or its client is
+gone, and at most 256 KiB of body or answer in flight per request (bounded channels); a write streams to disk, so no request size is
+buffered, and `max_request_bytes` does not apply to it. The number of requests is bounded by `max_in_flight`. A client that
+stalls a read holds its thread until the connection ends; a client that stalls a write holds the path's lock.
+
+List and search use `ignore` (the walk, `.gitignore`/`.ignore` files with or without a repository, no global ignore file, `.git`
+skipped, entries in depth-first order sorted by name) and `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). A
+`glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
+unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
 
 ## Request flow
 
@@ -854,6 +900,9 @@ What the spec and the conformance verifier assume, and what holds:
   sweep all work (`tests/security.rs` kills a user's job by `SIGTERM` to execd).
 - **A missing program** is exit 127 with `execd: PROGRAM: command not found`, and one that cannot be run (`Permission denied`) is 126, as without `EXECD_RUN_AS`. A job whose program is missing is
   a started job that ends 127, not a `500` at `start`.
+- **File routes.** `/v1/files...` operations run in the same helper's `fs` mode (`--execd-run-as-helper fs <uid> <gid> <groups>`),
+  so a file is read, written, listed, searched and deleted with exactly the identity commands have (the root legs in
+  `tests/rest_files.rs` prove it); one helper per operation, about 1 to 3 ms (see "Files" under "REST surface").
 - **argv.** For the instant between the spawn and the `exec`, a command's `/proc/<pid>/cmdline` is the helper's: the uid, gid,
   groups, directory, command and arguments. The bearer is never among them.
 

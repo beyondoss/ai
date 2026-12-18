@@ -40,6 +40,8 @@ mut_fence_orphan_survives = [
 ] # a job cgroup no ledger names is adopted (F5; `tests/job_fence.rs`)
 # A fenced job's kill signals its group alone and never `cgroup.kill`s (`jobs.escaped-child-is-killed`, `tests/job_fence.rs`)
 mut_fence_kill_group_only = []
+# `file_kernel::decide` skips the `If-Match` test (K4; `tests/file_commit_model.rs` and `tests/rest_files_races.rs` go red).
+mut_file_commit_ignores_if_match = []
 mut_start_overwrites = [
   "beyond-execd-jobs/mut_start_overwrites",
 ] # a start of a key in the table replaces it (J1)
@@ -407,10 +409,14 @@ beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
 bytes.workspace = true
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }
+# The file routes' list and search, in process: the walk and the matcher `rg` is made of (`src/rest/fsops.rs`).
+grep-regex = "0.1"
+grep-searcher = "0.1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 # `server-auto` serves HTTP/1.1 and prior-knowledge HTTP/2 (h2c) on the one listener.
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+ignore = "0.4"
 # Process groups, subreaper, the pipe-size query and the socket's user timeout, as safe wrappers:
 # the workspace forbids `unsafe_code`.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }

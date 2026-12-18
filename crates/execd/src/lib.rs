@@ -32,6 +32,10 @@ mod answer;
 mod exec;
 mod fault;
 mod fence;
+/// The decision a conditional file write commits on (K4); `tests/file_commit_model.rs` runs the function
+/// `rest/fsops.rs` calls.
+#[doc(hidden)]
+pub mod file_kernel;
 mod frame;
 mod http;
 /// The job table's decisions, proven in Verus (`crates/execd-jobs`); the model checks the function

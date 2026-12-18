@@ -115,16 +115,17 @@ Response shapes (exact; tests assert these and nothing looser):
   `"symlink":"<link text>"` when the path itself is a symlink. `kind` ∈ `file|directory|other`, describing the target (paths
   follow symlinks); a dangling symlink is `404`. `mtime` is RFC 3339 UTC with nanoseconds (the timestamp format Beyond's APIs
   use; precision so an agent can compare). `mode` is a 4-digit octal string, `"0755"` (what `chmod` and `ls` users read;
-  `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header.
+  `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header. It is the SHA-256 (128 bits) of the file's bytes joined to its device, inode, size, mtime and ctime: it follows the bytes (a same-size rewrite in the same clock tick with the mtime put back is a new ETag) and it follows the commit (a REST write puts a new inode in place, so a write of identical bytes is also a new ETag and compare-and-set has no ABA case). A path that is not a readable regular file is tagged by its metadata alone.
 - **List** (`GET /v1/files/list`): `{"entries":[{"path","kind","size","symlink"?}],"truncated"}`. `path` relative to the
-  requested directory (`a/b.rs` under `depth`/`glob`), sorted by byte order. Without `glob`, depth 1; with `glob`, unlimited
+  requested directory (`a/b.rs` under `depth`/`glob`), sorted component by component in byte order (the order a depth-first walk
+  visits names sorted within each directory); a `glob` lists files only. Without `glob`, depth 1; with `glob`, unlimited
   unless `depth` is given. `limit` default 1000 (sandbox-mcp `list_dir`), max 10000 (`fs.rs` `HARD_CAP`). Hidden entries
   included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`). A glob without `/`
   matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs).
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
   by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
   `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.
-- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object.
+- **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object. A write is atomic (a temporary file beside the target, renamed over it) and is not `fsync`ed, as Beyond's `PUT /files` is not: a power loss on the host may lose a write that was answered.
   `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
   `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
 - **Paths and sizes**: `path` in a stat or `PUT` answer echoes the request's `path` as written. A directory's `size` is
@@ -197,10 +198,29 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
 | K4 | `If-Match`/`If-None-Match` write commit | Compare-and-set across concurrent writers | ShellFs's stat-then-write has a wider race (INVENTORY-FILES §2) | per-path lock + commit kernel; model with world (disk, external writer) separate from execd's belief; proves one winner among REST writers, documents no guarantee against writers outside execd |
 | K5 | Archive upload is all-or-nothing, merging into the target like `bulk.rs` (which extracts over an existing dir, so a caller's other files survive) | A dropped connection mid-tar leaves half a tree | bulk.rs extracts in place | stage the whole archive in a sibling dir, check it against the target (a file over a dir → `409 archive_conflict`), then apply by renames. Any failure before apply leaves the target untouched. Apply is journaled in the state dir and rolled forward on restart (fault-injection test via `EXECD_TEST_FAULT`). Held under the path's write lock (K4) until commit or cleanup, so the next write to the path observes the final state: tests sync on it, not on time. Corrupt or unsafe tar (`..`, absolute, through a symlink) → `400 invalid_archive` |
 
-## Open implementation questions (answered by measurement or the tests, not here)
+## Implementation decisions (each answered by measurement or the tests)
 
-- Running file operations as `EXECD_RUN_AS`: reuse `--execd-run-as-helper` (`runas.rs`) or a per-op setfsuid thread. Measure both.
-- Search/list engine: native (`ignore` + `grep` crates, same rules as rg) versus spawning `rg`. Native removes a runtime dependency on `rg` being in the image.
+- **Decided (lane F, 2026-12-18): running file operations as `EXECD_RUN_AS`.** One short-lived helper process per operation
+  (`--execd-run-as-helper fs`, `runas.rs`, `rest/fsops.rs`): execd's own binary, switched to the target's uid, gid and
+  supplementary groups before it reads its request, so the kernel makes every permission decision (read, write, search, `stat`'s
+  `writable`) as the target. The alternative, a per-operation thread that calls `setfsuid`/`setfsgid`, is 20 to 40 times cheaper
+  and was rejected on security: the workspace forbids `unsafe`, so the only way to set a thread's supplementary groups is
+  `setgroups`, which glibc applies to the whole process. The thread would keep execd's groups (a file readable only by group 0 is
+  readable: measured, a `setfsuid(65534)` thread read a mode-0040 `root:root` file that the helper, as the same uid, was refused) and lack the target's, so a file operation could act with privilege `EXECD_RUN_AS` withholds from a command. Measured
+  on the homelab (release build, root, `nobody`, n=100 per cell, 3 runs while the host's load average was 40 to 58, so read the
+  ranges as noisy): helper per operation p50 1.1 to 3.6 ms, p95 1.6 to 10.7 ms for `stat`, a 4 KiB read and a 4 KiB write
+  (a spawn, the switch, the operation; the three differ by less than the noise); `setfsuid` thread p50 31 to 109 us, p95 50 us to 3.2 ms
+  for `stat` and a 4 KiB read, 0.1 to 0.3 ms for the write. The helper adds about 1 to 3 ms to a file operation under `EXECD_RUN_AS` and nothing without it
+  (without `EXECD_RUN_AS` the operation runs on a blocking thread of execd itself).
+- **Decided (lane F): the list/search engine is native** (`ignore` for the walk and ignore files, `grep-regex` and `grep-searcher`
+  for the match: the crates `rg` is made of), run inside execd (or its helper), so the image needs no `rg`. Measured on this
+  repository's `crates/` (1,311 files, 32 MB; release build; one keep-alive HTTP connection for execd, a process spawn per call for
+  `rg`; n=31): search for a rare string over the whole tree p50 16.4 ms / p95 19.0 ms native against 8.7 / 12.8 ms for `rg`
+  (which walks on every core; the native walk is one thread and ordered); search with `limit=100` p50 6.9 / p95 8.5 ms native against
+  8.3 / 10.1 ms for `rg -m 100`; list of `**/*.rs` (974 files) p50 7.7 / p95 9.3 ms native against 5.8 / 7.1 ms for `rg --files`;
+  list of one directory p50 0.20 ms; `stat` p50 0.10 ms. The worst case is 1.9 times `rg`'s wall time, on a query that reads every
+  file; the typical, limited query is faster. A parallel walk is the next step if a deployment needs it, and it changes no shape.
+- **Decided (lane O): OpenAPI 3.0.3, checked in, not generated.** See "OpenAPI: decisions" below.
 
 ## OpenAPI: decisions
 
