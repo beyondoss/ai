@@ -52,7 +52,7 @@ Cut: `job` (jobs are their own resource), the `command:"true"` filler (no route 
 | `GET /v1/jobs/{id}/output` | J4 read from an offset (`offset`, `max` default 128 KiB = the client's `READ_MAX`, `sandbox/src/exec_endpoint/jobs.rs:22`; the RPC's default of 0 returns no bytes, a DOET trap); `follow=true` streams (attach); `follow=true&output=false` waits for the end only; `mark=` guards ID reuse | `read`, `attach` | One resource: the output. Following is a way of reading it (Jakob: `kubectl logs -f`). `404` for a missing job, including `read` (fixes `200 gone`). |
 | `POST /v1/jobs/{id}/stdin?at=N&eof=true&timeout_ms=T` | J5 feed input | `write` | `timeout_ms` bounds the wait as the RPC's top-level field does (short write on expiry). Body is raw bytes, not base64-in-JSON: the body *is* the input. `at` keeps positional, idempotent writes. Same `409 gap`/`stdin closed`, `429`, 128 KiB cap. |
 | `PATCH /v1/jobs/{id}` | J3/J7/J5: `kept:true`, `seen`, `notify{url,token}\|null`, `pty{cols,rows}`, `num`, `kind` | `keep`, `seen`, `resize` | One place to change a job's attributes. Absent field = unchanged (Jakob PATCH), so setting `seen` never drops `notify`, unlike RPC `keep`. `kept:false` is `400`: keeping is one-way. |
-| `POST /v1/jobs/{id}/signal` | J6 interrupt/reload | `signal` | Body `{"signal":"SIGINT"}`, same 7 names. `404` if the job is absent, `409 job_ended` if it has ended (the RPC drops it from `sent` silently; one job per request can say why). |
+| `POST /v1/jobs/{id}/signal` | J6 interrupt/reload | `signal` | Body `{"signal":"SIGINT"}`, same 7 names; `204` when delivered. `404` if the job is absent, `409 job_ended` if it has ended (the RPC drops it from `sent` silently; one job per request can say why). |
 | `POST /v1/jobs/{id}/stop` | J6 stop but keep its output to read | `kill` | `{"grace_ms":300}` default as today; returns `survivors`. Separate from DELETE because "stop the runaway server, then read its last logs" is a real sequence. |
 | `DELETE /v1/jobs/{id}` | J6 make it gone | `kill remove:true` / `remove` | Stops it if running (`grace_ms` query), then removes. `mark=` = RPC `marks`. A survivor → `409` with `survivors`, job kept (fail loud). |
 | `DELETE /v1/jobs?scope=S&grace_ms=G` | J6 clean a scope | `wipe` | `grace_ms` default 300 as today. `scope` must be present, even empty: a bare `DELETE /v1/jobs` is `400`. DOET constraint against an accidental wipe of the default scope. |
@@ -63,6 +63,19 @@ Job error codes (standard shape): `400 invalid_job_id`, `invalid_idempotency_key
 `no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
 `overloaded` (+`Retry-After`); `507 disk_full`.
+
+Job response shapes (exact):
+
+- `POST /v1/jobs` → `201`, the RPC's started object (`started`, `mark`, `fenced`, `stdin`?, `pty`?, `key`?). Held: the same object as the first NDJSON frame.
+- Job row (`GET /v1/jobs` entries, `GET /v1/jobs/{id}`, `PATCH` response `200`): the RPC `list` row plus `"notify":{"url":"..."}` or
+  `null`, never the token. DOET feedback: a caller can see whether a callback is set (the RPC can't), and tests prove a removed or
+  refused notify by state, not by waiting for a callback that shouldn't come.
+- `GET .../output` → the RPC `read` document, same keys (`state` is never `gone`: a missing job is `404`).
+- `POST .../signal` → `204`, no body: a delivered signal has nothing else to report.
+- `POST .../stop` → `200 {"survivors":[...]}`; `DELETE` → `204`.
+- Error extras live inside the error object: `{"error":{"code":"gap","message":"...","written":N}}`.
+- `429 too_many_writes` carries `Retry-After: 1`. Resizing an ended terminal → `409 job_ended`. Invalid `PATCH` values (incl. `kept:false`) → `400 invalid_request`.
+- `PATCH {notify}` triggers the RPC `keep`'s proof-of-reach callback (same `job_ended` body), then the one at the job's end.
 
 Notify callbacks (J7): unchanged wire, retry table and redaction; set through `PATCH notify`.
 
