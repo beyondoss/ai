@@ -62,7 +62,8 @@ Job error codes (standard shape): `400 invalid_job_id`, `invalid_idempotency_key
 `mark` mismatch); `409 job_exists`, `key_conflict`, `job_ended`, `no_stdin`, `stdin_closed` (+`written`), `gap` (+`written`),
 `no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
-`overloaded` (+`Retry-After`); `507 disk_full`.
+`overloaded`, each with `Retry-After: 1` (every 503 is "try again": a terminal frees when a job ends, a load
+peak passes, a retiring execd's successor takes requests); `507 disk_full`.
 
 Job response shapes (exact):
 
@@ -77,7 +78,7 @@ Job response shapes (exact):
 - `GET /v1/jobs/{id}` is the job's row even when the 512-row list cap leaves it out of `GET /v1/jobs`.
 - Wrong types anywhere (incl. `id`) and `env` rule violations → `400 invalid_request`; a start that can't spawn → `500 spawn_failed` with the RPC's sentence as `message`.
 - Error extras live inside the error object: `{"error":{"code":"gap","message":"...","written":N}}`.
-- `429 too_many_writes` carries `Retry-After: 1`. Resizing an ended terminal → `409 job_ended`. Invalid `PATCH` values (incl. `kept:false`) → `400 invalid_request`.
+- `429 too_many_writes` carries `Retry-After: 1`. Resizing an ended terminal → `409 job_ended`. Invalid `PATCH` values (incl. `kept:false`) → `400 invalid_request`. A `PATCH` body is validated before the job is looked up, so an invalid body on a missing job is `400 invalid_request`, not `404` (the RPC's `keep` checks `notify` before the lookup; one answer per request, and a malformed request is wrong wherever it is sent).
 - `PATCH {notify}` triggers the RPC `keep`'s proof-of-reach callback (same `job_ended` body), then the one at the job's end.
 
 Ordering guarantee REST relies on: a job's end and its callback obligation are recorded in one step, before the end is
@@ -131,7 +132,9 @@ Response shapes (exact; tests assert these and nothing looser):
   Search `text` is `fs.rs` `clip`'s output exactly (500 characters plus its `… [truncated]` suffix), so agents see that a line
   was cut, as ShellFs shows them today.
 - **Query errors**: missing `q`, bad regex or bad glob → `400 invalid_query`; a malformed number (`depth`, `limit`, `before`,
-  `after`, `offset`, `max`) → `400 invalid_request`.
+  `after`, `offset`, `max`) → `400 invalid_request`. A `limit` above its max (10000) or below 1 → `400 invalid_request`, its
+  `message` naming the bound. It is never clamped silently: as with Stripe's `limit`, the agent learns the ceiling once instead of
+  reading a partial answer as the whole.
 - **Symlinks on write/delete**: `PUT` writes through a symlink (ShellFs); `DELETE` removes the link itself, never its target.
 
 File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
