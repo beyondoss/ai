@@ -80,6 +80,10 @@ symlinks, and every operation runs as the identity commands run as (`EXECD_RUN_A
 | `GET /v1/files/search?path=&q=` | J12 find text | MCP `search`, ShellFs `search`, Beyond `/files/search` | Structured hits with text and context; regex default, `literal`, `ignore_case`, `glob`, `before`/`after`, `limit`. |
 | `GET /v1/files/archive?path=` / `PUT /v1/files/archive?path=` | J9/J10 move a whole tree in or out | MCP `upload`/`download`, `sandbox/src/bulk.rs` | Today tar crosses as base64 in 16 MiB exec chunks. A streamed `application/x-tar` body is the job. Modes and mtimes kept, as bulk.rs does. |
 
+File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
+the run-as user; `409 directory_not_empty` (DELETE without `recursive=true`); `412 precondition_failed` (`If-Match` /
+`If-None-Match`); `416 range_not_satisfiable`; `400 invalid_query` (bad regex/glob). All in the standard error shape.
+
 Not built, with reasons:
 
 | Operation | Reason |
