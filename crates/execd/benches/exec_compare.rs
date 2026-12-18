@@ -24,7 +24,7 @@
 //! `EXEC_BENCH_STREAM_MIB` (stream size per run, default 1024), `EXEC_BENCH_LABEL` (suffix of the
 //! results file name), `EXEC_BENCH_A_REV` (recorded only), `EXEC_BENCH_MEM_ROUNDS` (rounds that measure
 //! memory, default 2), `EXEC_BENCH_PARTS` (comma list of v11, sleepers, stream, stream16, ttff, kill,
-//! mem, jobs). `benches/quiet_ab.sh` runs this on a dedicated quiet AWS instance, A/A then A/B.
+//! mem, jobs). `benches/quiet_ab_remote.sh` runs this on a dedicated quiet box, A/A then A/B.
 //!
 //! The client sizes a frame's payload from its base64 length instead of decoding it, so it is never
 //! the bottleneck of the throughput runs. Server CPU is the server process's own utime + stime; the

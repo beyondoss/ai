@@ -1,4 +1,4 @@
-# Runs ON the quiet instance, in ~/tree (the candidate tree with this harness overlaid), via quiet_ab.sh.
+# Runs ON a dedicated quiet box, in ~/tree (the candidate tree with this harness overlaid); a launcher stages the trees and prepends the QAB_* exports.
 # The driver prepends `export QAB_*=...` lines. Output goes to stdout; the driver pulls it from the run log.
 #
 #   1. release builds of base (~/base, `git archive` of the base ref) and candidate (~/tree)
