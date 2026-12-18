@@ -72,7 +72,10 @@ Job response shapes (exact):
   refused notify by state, not by waiting for a callback that shouldn't come.
 - `GET .../output` → the RPC `read` document, same keys (`state` is never `gone`: a missing job is `404`).
 - `POST .../signal` → `204`, no body: a delivered signal has nothing else to report.
-- `POST .../stop` → `200 {"survivors":[...]}`; `DELETE` → `204`.
+- `POST .../stop` and `DELETE /v1/jobs?scope=` → `200 {"survivors":[{"id","pids"}]}`; `DELETE /v1/jobs/{id}` → `204`. Stopping or deleting an ended job succeeds; an unknown id is `404 job_not_found`; a `409 survivors` carries `error.survivors`.
+- Held starts and idempotent replays also answer `201`; a replay's body is identical to the first answer (incl. `key`), as Stripe replays a stored response. Held `Content-Type: application/x-ndjson`.
+- `GET /v1/jobs/{id}` is the job's row even when the 512-row list cap leaves it out of `GET /v1/jobs`.
+- Wrong types anywhere (incl. `id`) and `env` rule violations → `400 invalid_request`; a start that can't spawn → `500 spawn_failed` with the RPC's sentence as `message`.
 - Error extras live inside the error object: `{"error":{"code":"gap","message":"...","written":N}}`.
 - `429 too_many_writes` carries `Retry-After: 1`. Resizing an ended terminal → `409 job_ended`. Invalid `PATCH` values (incl. `kept:false`) → `400 invalid_request`.
 - `PATCH {notify}` triggers the RPC `keep`'s proof-of-reach callback (same `job_ended` body), then the one at the job's end.
