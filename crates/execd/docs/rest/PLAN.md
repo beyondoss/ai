@@ -12,7 +12,7 @@ I0 foundation ──┬── E  exec routes
                 ├── F  file routes + K4 (run-as, lock + commit kernel)
                 ├── A  archive + K5 (staging, journal, roll-forward)
                 └── O  OpenAPI generation (after E, J, F, A shapes settle)
-then: negative controls (mutate each lane, suite must go red) → perf A/B → docs
+then: negative controls (mutate each lane, suite must go red) → provider legs → perf A/B → docs
 ```
 
 Each lane owns disjoint files, so lanes run in parallel after I0.
@@ -26,6 +26,18 @@ Each lane owns disjoint files, so lanes run in parallel after I0.
 | F | `src/rest/files.rs`, file kernel for K4 | `rest_files` (except archive), K4 tests |
 | A | `src/rest/archive.rs`, journal + recovery, `archive_apply` fault point in `src/fault.rs`, plus `fault::park("archive_before_commit")` so W1's test proves a same-path PUT arrived and waited (today it can only show the PUT had not answered) | archive tests, K5 tests incl. crash roll-forward; tighten `a_write_inside_a_live_upload_waits_for_its_commit` to use the park |
 | O | `src/rest/openapi.rs` (+ the generator behind a feature) | row 26; document validates; lists every route; no schema library in the default runtime graph |
+
+## Provider legs
+
+execd's README claims conformance "live on AWS Fargate and E2B", whose kernels (6.1.188, 6.1.158) lack things this host
+has (no `children` files; ARCHITECTURE.md). The REST suite must hold there too, not only on the dev host: build the REST
+test binaries and execd static (musl), run them inside a real E2B VM (`E2B_API_KEY` from `.env`; the
+`test:clients:e2b` task shows how a VM is made and a static execd uploaded; opt-in, billed about $0.10/hour, one VM,
+25-minute lifetime) and on Fargate, and report per-test results. A test that can't run there says why (e.g. no root),
+never silently skips.
+
+Builds and test runs go to the pooled AWS builders (`~/.cache/tmp/model-run-aws.sh`), not E2B: a pooled builder keeps
+a warm target per worktree, and an E2B VM starts cold every time.
 
 ## Rules every lane follows
 
