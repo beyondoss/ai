@@ -3648,6 +3648,65 @@ async fn follow(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The REST routes' reads (`rest/jobs.rs`): what a handler needs to know of one job that the RPC's
+// answers do not carry. Reads only; every change goes through [`serve`], the RPC's own entry.
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the table holds the job `(scope, id)`.
+pub(crate) fn rest_exists(ctx: &Ctx, scope: &str, id: &str) -> bool {
+    ctx.jobs
+        .get(&(scope.to_string(), id.to_string()))
+        .is_some_and(|c| !locked(&c).removed)
+}
+
+/// The job's callback target as a row shows it: `{"url"}` (never the token) or `null`.
+pub(crate) fn rest_notify(ctx: &Ctx, scope: &str, id: &str) -> Value {
+    ctx.jobs
+        .get(&(scope.to_string(), id.to_string()))
+        .and_then(|c| locked(&c).notify.as_ref().map(|n| json!({ "url": n.url })))
+        .unwrap_or(Value::Null)
+}
+
+/// Wait until the job has ended (or is gone): a stop answers once the processes are, and the job's
+/// own end is recorded a step later. `false`: it did not end within a bound (the caller says so).
+pub(crate) async fn rest_wait_ended(ctx: &Ctx, scope: &str, id: &str) -> bool {
+    let key = (scope.to_string(), id.to_string());
+    let mut changes = ctx.jobs.changed.subscribe();
+    let by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match ctx.jobs.get(&key) {
+            None => return true,
+            Some(c) => {
+                let j = locked(&c);
+                if j.removed || j.k.ended() {
+                    return true;
+                }
+            }
+        }
+        tokio::select! {
+            r = changes.changed() => if r.is_err() { return false },
+            () = tokio::time::sleep_until(by) => return false,
+        }
+    }
+}
+
+/// One job's row as `GET /v1/jobs/{id}` shows it: the `list` row plus `notify`. `None`: no such job.
+/// The row does not depend on the list's bound: a job the list leaves out has one.
+pub(crate) fn rest_row(ctx: &Ctx, scope: &str, id: &str) -> Option<Value> {
+    let cell = ctx.jobs.get(&(scope.to_string(), id.to_string()))?;
+    let j = locked(&cell);
+    if j.removed {
+        return None;
+    }
+    let mut row = serde_json::to_value(row_of(id, &j)).ok()?;
+    row["notify"] = j
+        .notify
+        .as_ref()
+        .map_or(Value::Null, |n| json!({ "url": n.url }));
+    Some(row)
+}
+
 #[cfg(test)]
 mod spool_failure_tests {
     use super::spool_failure;

@@ -1105,7 +1105,7 @@ async fn the_same_key_for_another_command_or_id_is_409_key_conflict_and_spawns_n
         rb["args"] = body["args"].clone();
         rb["cwd"] = body["cwd"].clone();
         rb["env"] = body["env"].clone();
-        rb["job"]["hold"] = body["hold"].clone();
+        rb["job"]["hold"] = body.get("hold").cloned().unwrap_or(json!(false));
         rb["job"]["stdin_open"] = body.get("stdin_open").cloned().unwrap_or(json!(false));
         let p = f.rest.rpc(&rb).await;
         assert_eq!(p.status, 409, "{what}: {:?}", p.json());

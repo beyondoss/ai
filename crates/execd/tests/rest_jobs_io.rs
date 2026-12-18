@@ -215,9 +215,13 @@ async fn row(f: &Fix, id: &str, scope: &str) -> Value {
 }
 
 async fn wait_ended(f: &Fix, id: &str) -> Value {
+    wait_ended_in(f, id, "").await
+}
+
+async fn wait_ended_in(f: &Fix, id: &str, scope: &str) -> Value {
     let deadline = Instant::now() + T;
     loop {
-        let r = row(f, id, "").await;
+        let r = row(f, id, scope).await;
         if r["state"] == "ended" {
             return r;
         }
@@ -1339,7 +1343,7 @@ async fn resize_refusals() {
             &json!({ "signal": "SIGKILL" }),
         )
         .await;
-    assert_eq!(r.status, 200, "{}", text(&r));
+    assert_eq!(r.status, 204, "{}", text(&r));
     wait_ended(&f, "rt").await;
     let a = patch(&f, "rt", &[], &json!({ "pty": { "cols": 80, "rows": 24 } })).await;
     assert_error(&a, 409, "job_ended");
@@ -1808,7 +1812,7 @@ async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
         .await;
     assert_eq!(w.status, 200, "{}", text(&w));
     until!("the callback at the job's end", rx.at("/cb").len() == 2);
-    wait_ended(&f, "cb").await;
+    wait_ended_in(&f, "cb", "s17").await;
     until!("nothing is owed", f.owed() == 0);
     assert_eq!(
         rx.at("/cb").len(),
@@ -1965,6 +1969,31 @@ async fn refused_notify_is_400_and_records_nothing() {
     assert!(rx.at("/bad").is_empty(), "a refused notify was recorded");
     assert_eq!(rx.at("/good")[1].auth.as_deref(), Some("Bearer tok-good"));
     assert_eq!(rx.total(), 2);
+}
+
+/// row: 17
+#[tokio::test]
+async fn the_list_shows_each_jobs_notify_url_and_null_for_a_job_with_none() {
+    let f = start_embedded().await;
+    let rx = Receiver::new().await;
+    start_job(&f, Via::Rest, "ln1", "read l", json!({ "stdin_open": true })).await;
+    start_job(&f, Via::Rest, "ln2", "read l", json!({ "stdin_open": true })).await;
+    let a = patch(
+        &f,
+        "ln1",
+        &[],
+        &json!({ "notify": { "url": rx.url("/ln1"), "token": "tok-ln" } }),
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", text(&a));
+    let l = f.rest.call("GET", "/v1/jobs", &[], b"").await;
+    assert_eq!(l.status, 200, "{}", text(&l));
+    assert!(!text(&l).contains("tok-ln"), "the list shows the token");
+    let v = l.json();
+    let rows = v["jobs"].as_array().unwrap();
+    let of = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap()["notify"].clone();
+    assert_eq!(of("ln1"), json!({ "url": rx.url("/ln1") }));
+    assert_eq!(of("ln2"), Value::Null);
 }
 
 /// row: 17
