@@ -932,6 +932,23 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
 mod tests {
     use super::*;
 
+    /// The bytes are part of an ETag. Two writes of equal size inside one clock tick leave the same device,
+    /// inode and times (the kernel stamps files with a coarse clock), so with the metadata held equal here only
+    /// the bytes can tell the files apart.
+    #[test]
+    fn an_etag_follows_the_bytes_when_the_metadata_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f");
+        std::fs::write(&f, b"aaaa").unwrap();
+        let m = std::fs::metadata(&f).unwrap();
+        let (a, b) = (
+            make_etag(Some(&Sha256::digest(b"aaaa")), &m),
+            make_etag(Some(&Sha256::digest(b"bbbb")), &m),
+        );
+        assert_ne!(a, b);
+        assert_eq!(a, make_etag(Some(&Sha256::digest(b"aaaa")), &m));
+    }
+
     #[test]
     fn rfc3339_matches_known_instants() {
         assert_eq!(
