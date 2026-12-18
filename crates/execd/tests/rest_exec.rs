@@ -53,7 +53,10 @@ fn b64(bytes: &[u8]) -> String {
 
 fn unb64(v: &Value) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
-        .decode(v.as_str().unwrap_or_else(|| panic!("a base64 string, got {v}")))
+        .decode(
+            v.as_str()
+                .unwrap_or_else(|| panic!("a base64 string, got {v}")),
+        )
         .unwrap()
 }
 
@@ -127,7 +130,10 @@ async fn read_pid(path: &Path) -> i32 {
 async fn wait_gone(pid: i32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !gone(pid) {
-        assert!(Instant::now() < deadline, "{what}: process {pid} still runs");
+        assert!(
+            Instant::now() < deadline,
+            "{what}: process {pid} still runs"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -152,7 +158,10 @@ async fn one_shot_returns_stdout_and_stderr_bytes_exactly() {
     assert_eq!(o.stderr, b"e\xc3");
     // Nothing printed: both strings are still there, empty.
     let r = f.rest.json("POST", "/v1/exec", &sh("true")).await;
-    assert_eq!(r.json(), json!({ "exit_code": 0, "stdout": "", "stderr": "" }));
+    assert_eq!(
+        r.json(),
+        json!({ "exit_code": 0, "stdout": "", "stderr": "" })
+    );
 }
 
 /// row: 1
@@ -215,11 +224,7 @@ async fn one_shot_spawn_failures_are_127_and_126() {
     assert_eq!(o.stdout, b"");
     assert_eq!(o.stderr, b"execd: no-such-program-xyz: command not found\n");
 
-    let o = both(
-        &f,
-        json!({ "command": "true", "cwd": "/no/such/dir-xyz" }),
-    )
-    .await;
+    let o = both(&f, json!({ "command": "true", "cwd": "/no/such/dir-xyz" })).await;
     assert_eq!(o.exit, 127);
     assert_eq!(
         o.stderr,
@@ -229,11 +234,7 @@ async fn one_shot_spawn_failures_are_127_and_126() {
     // Exists, cannot run.
     let script = f.execd.dir.path().join("not-executable");
     std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
-    std::fs::set_permissions(
-        &script,
-        std::os::unix::fs::PermissionsExt::from_mode(0o644),
-    )
-    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
     let cmd = script.to_str().unwrap();
     let o = both(&f, json!({ "command": cmd })).await;
     assert_eq!(o.exit, 126);
@@ -317,9 +318,8 @@ async fn one_shot_env_reaches_the_command_and_the_server_keeps_its_own() {
 async fn one_shot_env_rules_each_refuse_without_running_or_quoting() {
     let f = start().await;
     let secret = "sekret-value-Zz9";
-    let too_many: serde_json::Map<String, Value> = (0..129)
-        .map(|i| (format!("V{i}"), json!("x")))
-        .collect();
+    let too_many: serde_json::Map<String, Value> =
+        (0..129).map(|i| (format!("V{i}"), json!("x"))).collect();
     let cases: Vec<(&str, Value)> = vec![
         ("not an object", json!("A=b")),
         ("an array", json!([["A", "b"]])),
@@ -345,7 +345,10 @@ async fn one_shot_env_rules_each_refuse_without_running_or_quoting() {
         body["env"] = env;
         let r = both_refused(&f, body, 400, "invalid_request").await;
         let text = String::from_utf8_lossy(&r.body);
-        assert!(!text.contains(secret), "{name}: the error quotes a value: {text}");
+        assert!(
+            !text.contains(secret),
+            "{name}: the error quotes a value: {text}"
+        );
         assert!(!marker.exists(), "{name}: the command ran");
     }
 }
@@ -369,7 +372,11 @@ async fn one_shot_output_cap_is_16_mib_across_both_pipes() {
         ("stdout", format!("head -c {} /dev/zero", CAP + 1)),
         (
             "both",
-            format!("head -c {} /dev/zero; head -c {} /dev/zero >&2", CAP / 2, CAP / 2 + 1),
+            format!(
+                "head -c {} /dev/zero; head -c {} /dev/zero >&2",
+                CAP / 2,
+                CAP / 2 + 1
+            ),
         ),
     ] {
         let marker = f.execd.dir.path().join(format!("cap-{name}"));
@@ -409,14 +416,19 @@ async fn one_shot_longer_than_a_beat_commits_200_and_spaces_first() {
             t.elapsed()
         );
         assert!(
-            s.header("content-type").unwrap().starts_with("application/json"),
+            s.header("content-type")
+                .unwrap()
+                .starts_with("application/json"),
             "{name}"
         );
         assert_eq!(s.header("cache-control"), Some("no-store"), "{name}");
         assert_eq!(s.header("x-accel-buffering"), Some("no"), "{name}");
         let bytes = s.bytes().await;
         let spaces = bytes.iter().take_while(|b| **b == b' ').count();
-        assert_eq!(spaces, 1, "{name}: headers at 1 s, one space at 2 s, the answer at 2.5 s");
+        assert_eq!(
+            spaces, 1,
+            "{name}: headers at 1 s, one space at 2 s, the answer at 2.5 s"
+        );
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["exit_code"], 3, "{name}");
         assert_eq!(unb64(&v["stdout"]), b"done\n", "{name}");
@@ -452,7 +464,10 @@ async fn one_shot_client_that_leaves_kills_the_group() {
         .open(
             "POST",
             "/v1/exec",
-            &[("Keepalive-Ping-Interval", "1"), ("Content-Type", "application/json")],
+            &[
+                ("Keepalive-Ping-Interval", "1"),
+                ("Content-Type", "application/json"),
+            ],
             body.as_bytes(),
         )
         .await;
@@ -473,11 +488,19 @@ async fn one_shot_body_errors_use_the_error_shape() {
         ("an array", b"[]"),
         ("no command", b"{}"),
         ("args not strings", br#"{"command":"true","args":[1]}"#),
-        ("timeout a string", br#"{"command":"true","timeout_ms":"5"}"#),
+        (
+            "timeout a string",
+            br#"{"command":"true","timeout_ms":"5"}"#,
+        ),
     ] {
         let r = f
             .rest
-            .call("POST", "/v1/exec", &[("Content-Type", "application/json")], raw)
+            .call(
+                "POST",
+                "/v1/exec",
+                &[("Content-Type", "application/json")],
+                raw,
+            )
             .await;
         assert_error(&r, 400, "invalid_request");
         let p = f.rest.call("POST", "/", &[], raw).await;
@@ -487,7 +510,12 @@ async fn one_shot_body_errors_use_the_error_shape() {
     let body = json!({ "command": "true", "timeout": 5 });
     let r = f.rest.json("POST", "/v1/exec", &body).await;
     assert_error(&r, 400, "unknown_field");
-    assert!(r.json()["error"]["message"].as_str().unwrap().contains("timeout"));
+    assert!(
+        r.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("timeout")
+    );
     assert_eq!(f.rest.rpc(&body).await.status, 200);
 }
 
@@ -511,17 +539,29 @@ fn fold(frames: &[Value]) -> Run {
         assert_eq!(o.len(), 1, "a frame has one member: {f}");
         if let Some(b) = o.get("stdout") {
             let b = unb64(b);
-            assert!(!b.is_empty() && b.len() <= 16 * 1024, "frame of {} bytes", b.len());
+            assert!(
+                !b.is_empty() && b.len() <= 16 * 1024,
+                "frame of {} bytes",
+                b.len()
+            );
             stdout.extend(b);
         } else if let Some(b) = o.get("stderr") {
             let b = unb64(b);
-            assert!(!b.is_empty() && b.len() <= 16 * 1024, "frame of {} bytes", b.len());
+            assert!(
+                !b.is_empty() && b.len() <= 16 * 1024,
+                "frame of {} bytes",
+                b.len()
+            );
             stderr.extend(b);
         } else {
             ends.push(f.clone());
         }
     }
-    Run { stdout, stderr, ends }
+    Run {
+        stdout,
+        stderr,
+        ends,
+    }
 }
 
 fn stream_body(mut body: Value) -> Value {
@@ -557,7 +597,11 @@ async fn stream_both(f: &Fix, body: Value) -> Run {
 #[tokio::test]
 async fn stream_carries_output_frames_then_one_exit_code() {
     let f = start().await;
-    let r = stream_both(&f, sh(r"printf '\377\376\000a'; printf 'e\303' >&2; exit 7")).await;
+    let r = stream_both(
+        &f,
+        sh(r"printf '\377\376\000a'; printf 'e\303' >&2; exit 7"),
+    )
+    .await;
     assert_eq!(r.stdout, b"\xff\xfe\x00a");
     assert_eq!(r.stderr, b"e\xc3");
     assert_eq!(r.ends, vec![json!({ "exit_code": 7 })]);
@@ -571,7 +615,9 @@ async fn stream_carries_output_frames_then_one_exit_code() {
 async fn stream_frames_are_at_most_16_kib_and_the_final_frame_is_last() {
     let f = start().await;
     let n = 300 * 1024;
-    let body = stream_body(sh(&format!("head -c {n} /dev/zero; head -c {n} /dev/zero >&2")));
+    let body = stream_body(sh(&format!(
+        "head -c {n} /dev/zero; head -c {n} /dev/zero >&2"
+    )));
     let s = f
         .rest
         .open("POST", "/v1/exec", &[], body.to_string().as_bytes())

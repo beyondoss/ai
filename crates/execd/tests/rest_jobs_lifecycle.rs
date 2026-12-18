@@ -227,7 +227,9 @@ fn assert_started(v: &Value, extra: &[&str]) {
 /// An RPC `list` answer as REST shows it: the same rows, each with `"notify": null` (no test here sets one).
 fn as_rest_rows(mut list: Value) -> Value {
     for row in list["jobs"].as_array_mut().unwrap() {
-        row.as_object_mut().unwrap().insert("notify".into(), Value::Null);
+        row.as_object_mut()
+            .unwrap()
+            .insert("notify".into(), Value::Null);
     }
     list
 }
@@ -238,7 +240,9 @@ async fn assert_kept_row(f: &Fix, a: &Answer, scope: &str, id: &str) {
     assert_json(a);
     let mut want = f.rpc_row(scope, id).await.unwrap();
     assert_eq!(want["kept"], true, "{id}: the RPC row says kept");
-    want.as_object_mut().unwrap().insert("notify".into(), Value::Null);
+    want.as_object_mut()
+        .unwrap()
+        .insert("notify".into(), Value::Null);
     assert_eq!(a.json(), want, "{id}: the PATCH answer is the job row");
 }
 
@@ -1320,7 +1324,10 @@ async fn list_and_get_rows_are_the_rpc_list_rows_field_for_field() {
     assert_json(&l);
     let rest = l.json();
     let rpc = as_rest_rows(f.rpc_list("").await);
-    assert_eq!(rest, rpc, "the collection is the RPC's list answer, rows with `notify`");
+    assert_eq!(
+        rest, rpc,
+        "the collection is the RPC's list answer, rows with `notify`"
+    );
     assert_eq!(
         rest.as_object().unwrap().len(),
         1,
@@ -1930,7 +1937,11 @@ async fn delete_honours_grace_ms_and_a_job_that_will_not_die_is_409_survivors_an
             .as_str()
             .is_some_and(|m| !m.is_empty())
     );
-    assert_eq!(v["error"].as_object().unwrap().len(), 3, "code, message, survivors: {v}");
+    assert_eq!(
+        v["error"].as_object().unwrap().len(),
+        3,
+        "code, message, survivors: {v}"
+    );
     assert_eq!(v.as_object().unwrap().len(), 1, "{v}");
     let list = v["error"]["survivors"].as_array().unwrap();
     assert_eq!(list.len(), 1, "{v}");

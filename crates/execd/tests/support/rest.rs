@@ -33,7 +33,11 @@ impl Rest {
         if let Some(b) = &self.bearer {
             all.push(("Authorization".to_string(), format!("Bearer {b}")));
         }
-        all.extend(headers.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())));
+        all.extend(
+            headers
+                .iter()
+                .map(|(n, v)| ((*n).to_string(), (*v).to_string())),
+        );
         all
     }
 

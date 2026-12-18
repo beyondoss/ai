@@ -50,7 +50,13 @@ async fn put(r: &Rest, p: &Path, headers: &[(&str, &str)], body: &[u8]) -> Answe
 /// The ETag a GET of `p` returns.
 async fn etag(r: &Rest, p: &Path) -> String {
     let a = r.call("GET", &files_url(p), &[], b"").await;
-    assert_eq!(a.status, 200, "GET {}: {}", p.display(), String::from_utf8_lossy(&a.body));
+    assert_eq!(
+        a.status,
+        200,
+        "GET {}: {}",
+        p.display(),
+        String::from_utf8_lossy(&a.body)
+    );
     a.header("ETag").expect("GET returns an ETag").to_string()
 }
 
@@ -83,7 +89,10 @@ async fn same_if_match_has_one_winner() {
     assert_won(&put(&a, &p, &[], &blob(0)).await, 201);
     for round in 0..ROUNDS {
         let tag = etag(&a, &p).await;
-        let (x, y) = (blob(1 + (round % 100) as u8 * 2), blob(2 + (round % 100) as u8 * 2));
+        let (x, y) = (
+            blob(1 + (round % 100) as u8 * 2),
+            blob(2 + (round % 100) as u8 * 2),
+        );
         let (px, py) = (p.clone(), p.clone());
         let (tx, ty) = (tag.clone(), tag.clone());
         let (bx, by) = (x.clone(), y.clone());
@@ -106,7 +115,10 @@ async fn same_if_match_has_one_winner() {
             "round {round}: the file is not exactly the winner's bytes"
         );
         assert_eq!(
-            names(e.dir.path()).iter().filter(|n| n.contains("cas.bin")).count(),
+            names(e.dir.path())
+                .iter()
+                .filter(|n| n.contains("cas.bin"))
+                .count(),
             1,
             "no temp beside it"
         );
@@ -138,7 +150,10 @@ async fn same_create_only_has_one_winner() {
         );
         assert_precondition_failed(if x_won { &ry } else { &rx });
         let winner = if x_won { &x } else { &y };
-        assert!(std::fs::read(&p).unwrap() == *winner, "round {round}: not exactly the winner's bytes");
+        assert!(
+            std::fs::read(&p).unwrap() == *winner,
+            "round {round}: not exactly the winner's bytes"
+        );
     }
 }
 
@@ -169,7 +184,11 @@ async fn unconditional_write_racing_if_match_never_tears() {
             assert_precondition_failed(&ry);
         }
         let got = std::fs::read(&p).unwrap();
-        assert!(got == x, "round {round}: the file is not exactly the unconditional bytes ({} bytes)", got.len());
+        assert!(
+            got == x,
+            "round {round}: the file is not exactly the unconditional bytes ({} bytes)",
+            got.len()
+        );
     }
 }
 
@@ -201,7 +220,13 @@ fn tar_of(fill: u8) -> Vec<u8> {
     let mut t = Vec::new();
     entry(&mut t, "sub/", b'5', 0o755, b"");
     for i in 0..64 {
-        entry(&mut t, &format!("sub/f{i}.txt"), b'0', 0o640, format!("new {fill} {i}").as_bytes());
+        entry(
+            &mut t,
+            &format!("sub/f{i}.txt"),
+            b'0',
+            0o640,
+            format!("new {fill} {i}").as_bytes(),
+        );
     }
     entry(&mut t, "big.bin", b'0', 0o600, &vec![fill; 4 * 1024 * 1024]);
     t.extend_from_slice(&[0u8; 1024]);
@@ -218,10 +243,16 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
             let rel = p.strip_prefix(base).unwrap().to_path_buf();
             let m = e.metadata().unwrap();
             if m.is_dir() {
-                out.insert(rel.clone(), (m.permissions().mode() & 0o7777, b"<dir>".to_vec()));
+                out.insert(
+                    rel.clone(),
+                    (m.permissions().mode() & 0o7777, b"<dir>".to_vec()),
+                );
                 walk(base, &p, out);
             } else {
-                out.insert(rel, (m.permissions().mode() & 0o7777, std::fs::read(&p).unwrap()));
+                out.insert(
+                    rel,
+                    (m.permissions().mode() & 0o7777, std::fs::read(&p).unwrap()),
+                );
             }
         }
     }
@@ -238,7 +269,12 @@ fn seed(dir: &Path) {
 }
 
 /// Open a connection, send the head and the first `sent` bytes of `tar` (declaring all of it), and keep it open.
-async fn start_upload(a: std::net::SocketAddr, d: &Path, tar: &[u8], sent: usize) -> tokio::net::TcpStream {
+async fn start_upload(
+    a: std::net::SocketAddr,
+    d: &Path,
+    tar: &[u8],
+    sent: usize,
+) -> tokio::net::TcpStream {
     let head = format!(
         "PUT {} HTTP/1.1\r\nHost: execd\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
         archive_url(d),
@@ -257,7 +293,11 @@ fn until_staging(parent: &Path, d: &Path) {
     let dname = d.file_name().unwrap().to_string_lossy().into_owned();
     let deadline = Instant::now() + Duration::from_secs(10);
     while names(parent).iter().all(|n| *n == dname) {
-        assert!(Instant::now() < deadline, "the server never began staging the upload beside {}", d.display());
+        assert!(
+            Instant::now() < deadline,
+            "the server never began staging the upload beside {}",
+            d.display()
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -271,9 +311,19 @@ async fn settle(r: &Rest, d: &Path, existed: bool) {
     if existed {
         let empty = vec![0u8; 1024];
         let a = r
-            .call_big("PUT", &archive_url(d), &[("Content-Type", "application/x-tar")], &empty)
+            .call_big(
+                "PUT",
+                &archive_url(d),
+                &[("Content-Type", "application/x-tar")],
+                &empty,
+            )
             .await;
-        assert_eq!(a.status, 204, "an empty archive: {}", String::from_utf8_lossy(&a.body));
+        assert_eq!(
+            a.status,
+            204,
+            "an empty archive: {}",
+            String::from_utf8_lossy(&a.body)
+        );
     } else {
         let a = put(r, d, &[("If-Match", "\"settled\"")], b"x").await;
         assert_precondition_failed(&a);
@@ -289,13 +339,25 @@ fn assert_all_or_nothing(
 ) {
     let dname = d.file_name().unwrap().to_string_lossy().into_owned();
     match (prev, d.exists()) {
-        (Some(p), true) => assert!(snapshot(d) == *p, "the target is not exactly its previous state"),
+        (Some(p), true) => assert!(
+            snapshot(d) == *p,
+            "the target is not exactly its previous state"
+        ),
         (Some(_), false) => panic!("the target existed before and vanished"),
-        (None, true) => panic!("a partial tree appeared at the target: {:?}", snapshot(d).keys().collect::<Vec<_>>()),
+        (None, true) => panic!(
+            "a partial tree appeared at the target: {:?}",
+            snapshot(d).keys().collect::<Vec<_>>()
+        ),
         (None, false) => {}
     }
-    let left: Vec<String> = names(parent).into_iter().filter(|n| *n != dname && !others.contains(n)).collect();
-    assert!(left.is_empty(), "a temp directory is left beside the target: {left:?}");
+    let left: Vec<String> = names(parent)
+        .into_iter()
+        .filter(|n| *n != dname && !others.contains(n))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "a temp directory is left beside the target: {left:?}"
+    );
 }
 
 /// A client that drops the connection halfway through the tar body leaves an existing target byte-for-byte as it
@@ -320,10 +382,23 @@ async fn dropped_upload_leaves_existing_target_unchanged() {
         assert_all_or_nothing(&parent, &d, &prev, &[]);
     }
     let a = r
-        .call_big("PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar)
+        .call_big(
+            "PUT",
+            &archive_url(&d),
+            &[("Content-Type", "application/x-tar")],
+            &tar,
+        )
         .await;
-    assert_eq!(a.status, 204, "a full upload after the drops: {}", String::from_utf8_lossy(&a.body));
-    assert_eq!(std::fs::read(d.join("big.bin")).unwrap().len(), 4 * 1024 * 1024);
+    assert_eq!(
+        a.status,
+        204,
+        "a full upload after the drops: {}",
+        String::from_utf8_lossy(&a.body)
+    );
+    assert_eq!(
+        std::fs::read(d.join("big.bin")).unwrap().len(),
+        4 * 1024 * 1024
+    );
     assert_eq!(std::fs::read(d.join("sub/f3.txt")).unwrap(), b"new 78 3");
 }
 
@@ -346,9 +421,19 @@ async fn dropped_upload_leaves_new_target_absent() {
         assert_all_or_nothing(&parent, &d, &None, &[]);
     }
     let a = r
-        .call_big("PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar)
+        .call_big(
+            "PUT",
+            &archive_url(&d),
+            &[("Content-Type", "application/x-tar")],
+            &tar,
+        )
         .await;
-    assert_eq!(a.status, 204, "a full upload after the drops: {}", String::from_utf8_lossy(&a.body));
+    assert_eq!(
+        a.status,
+        204,
+        "a full upload after the drops: {}",
+        String::from_utf8_lossy(&a.body)
+    );
     assert_eq!(std::fs::read(d.join("sub/f3.txt")).unwrap(), b"new 77 3");
 }
 
@@ -373,10 +458,19 @@ async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
     garbage_mid[at..at + 512].fill(0xAB); // a header block that is noise, after valid entries
     let junk = vec![0x5Au8; 3000];
 
-    for (what, body) in [("bad checksum", bad_sum), ("garbage header mid-archive", garbage_mid), ("not a tar", junk)] {
+    for (what, body) in [
+        ("bad checksum", bad_sum),
+        ("garbage header mid-archive", garbage_mid),
+        ("not a tar", junk),
+    ] {
         for target in [&existing, &absent] {
             let a = r
-                .call_big("PUT", &archive_url(target), &[("Content-Type", "application/x-tar")], &body)
+                .call_big(
+                    "PUT",
+                    &archive_url(target),
+                    &[("Content-Type", "application/x-tar")],
+                    &body,
+                )
                 .await;
             assert_error(&a, 400, "invalid_archive");
         }
@@ -384,7 +478,11 @@ async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
         settle(&r, &absent, false).await;
         assert_all_or_nothing(&parent, &existing, &prev, &[]);
         assert!(!absent.exists(), "{what}: the absent target appeared");
-        assert_eq!(names(&parent), ["D"], "{what}: a temp directory is left beside the target");
+        assert_eq!(
+            names(&parent),
+            ["D"],
+            "{what}: a temp directory is left beside the target"
+        );
     }
 }
 
@@ -412,10 +510,20 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
     {
         // The server dies mid-answer: send the whole upload and read whatever comes, which may be nothing.
         let mut sock = tokio::net::TcpStream::connect(first.addr).await.unwrap();
-        let bytes = request("PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar);
+        let bytes = request(
+            "PUT",
+            &archive_url(&d),
+            &[("Content-Type", "application/x-tar")],
+            &tar,
+        );
         let (mut rd, mut wr) = sock.split();
-        let write = async { let _ = wr.write_all(&bytes).await; };
-        let read = async { let mut sink = Vec::new(); let _ = rd.read_to_end(&mut sink).await; };
+        let write = async {
+            let _ = wr.write_all(&bytes).await;
+        };
+        let read = async {
+            let mut sink = Vec::new();
+            let _ = rd.read_to_end(&mut sink).await;
+        };
         tokio::join!(write, read);
     }
     // execd exits by itself at the fault; a server that never reaches it is a failure, not a hang.
@@ -424,10 +532,17 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
         if let Some(status) = first.child.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "execd never reached the apply fault");
+        assert!(
+            Instant::now() < deadline,
+            "execd never reached the apply fault"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(status.code(), Some(86), "execd did not exit at the apply fault");
+    assert_eq!(
+        status.code(),
+        Some(86),
+        "execd did not exit at the apply fault"
+    );
 
     // The restart, on the same state directory and without the fault.
     let second = Execd::start(&settings, &[]);
@@ -439,9 +554,18 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
         if path.starts_with("sub") || path == Path::new("big.bin") {
             continue;
         }
-        assert_eq!(after.get(path), Some(kept), "{}: the target's other files are kept", path.display());
+        assert_eq!(
+            after.get(path),
+            Some(kept),
+            "{}: the target's other files are kept",
+            path.display()
+        );
     }
-    assert_eq!(after[Path::new("big.bin")], (0o600, vec![b'R'; 4 * 1024 * 1024]), "big.bin applied");
+    assert_eq!(
+        after[Path::new("big.bin")],
+        (0o600, vec![b'R'; 4 * 1024 * 1024]),
+        "big.bin applied"
+    );
     assert_eq!(after[Path::new("sub")].0, 0o755, "sub/ applied");
     for i in 0..64 {
         let want = format!("new {} {i}", b'R');
@@ -451,5 +575,9 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
             "sub/f{i}.txt applied in full"
         );
     }
-    assert_eq!(names(&parent), ["D"], "a staging directory remains beside the target");
+    assert_eq!(
+        names(&parent),
+        ["D"],
+        "a staging directory remains beside the target"
+    );
 }

@@ -85,7 +85,10 @@ async fn read_pid(path: &Path) -> i32 {
 async fn wait_gone(pid: i32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !gone(pid) {
-        assert!(Instant::now() < deadline, "{what}: process {pid} still runs");
+        assert!(
+            Instant::now() < deadline,
+            "{what}: process {pid} still runs"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -137,7 +140,11 @@ async fn openapi_json_lists_every_route_in_the_design() {
     let f = start().await;
     let a = f.rest.call("GET", "/openapi.json", &[], b"").await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
-    assert!(a.header("content-type").unwrap().starts_with("application/json"));
+    assert!(
+        a.header("content-type")
+            .unwrap()
+            .starts_with("application/json")
+    );
     let doc = a.json();
     assert!(
         doc["openapi"].as_str().is_some_and(|v| v.starts_with("3.")),
@@ -145,7 +152,11 @@ async fn openapi_json_lists_every_route_in_the_design() {
         doc["openapi"]
     );
     assert!(doc["info"]["title"].as_str().is_some_and(|t| !t.is_empty()));
-    assert!(doc["info"]["version"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(
+        doc["info"]["version"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
     let paths = doc["paths"].as_object().expect("paths");
 
     // Exactly the design's /v1 routes: every one there, no other.
@@ -174,13 +185,17 @@ async fn openapi_json_lists_every_route_in_the_design() {
     let mut refs = Vec::new();
     collect_refs(&doc, &mut refs);
     for r in refs {
-        let ptr = r.strip_prefix('#').unwrap_or_else(|| panic!("a local ref: {r}"));
+        let ptr = r
+            .strip_prefix('#')
+            .unwrap_or_else(|| panic!("a local ref: {r}"));
         assert!(doc.pointer(ptr).is_some(), "{r} does not resolve");
     }
 
     // The document is behind the same bearer.
     for headers in [vec![], vec![("Authorization", "Bearer nope")]] {
-        let a = Rest::new(f.execd.addr.into(), None).call("GET", "/openapi.json", &headers, b"").await;
+        let a = Rest::new(f.execd.addr.into(), None)
+            .call("GET", "/openapi.json", &headers, b"")
+            .await;
         assert_error(&a, 401, "unauthorized");
     }
 }
@@ -197,18 +212,31 @@ async fn livez_and_healthz_are_unchanged_and_have_no_v1_copy() {
             // No bearer, a bearer set on the server: still answered.
             let a = Rest::new(addr, None).call(method, path, &[], b"").await;
             assert_eq!(a.status, 200, "{method} {path}");
-            assert!(a.header("content-type").unwrap().starts_with("application/json"));
+            assert!(
+                a.header("content-type")
+                    .unwrap()
+                    .starts_with("application/json")
+            );
             if method == "GET" {
                 assert_eq!(a.json(), json!({ "ok": true }), "{path}");
             }
         }
         // A POST to either is an authenticated exec, as ever.
-        let a = Rest::new(addr, None).call("POST", path, &[], sh("true").to_string().as_bytes()).await;
+        let a = Rest::new(addr, None)
+            .call("POST", path, &[], sh("true").to_string().as_bytes())
+            .await;
         assert_eq!(a.status, 401, "POST {path} needs the bearer");
-        assert_eq!(a.json(), json!({ "error": "unauthorized" }), "the RPC's shape");
+        assert_eq!(
+            a.json(),
+            json!({ "error": "unauthorized" }),
+            "the RPC's shape"
+        );
         let a = f.rest.rpc(&sh("true")).await; // sanity: the RPC works with the bearer
         assert_eq!(a.status, 200);
-        let a = f.rest.call("POST", path, &[], sh("echo x").to_string().as_bytes()).await;
+        let a = f
+            .rest
+            .call("POST", path, &[], sh("echo x").to_string().as_bytes())
+            .await;
         assert_eq!(a.status, 200, "POST {path} execs");
     }
     // `/v1` has no copy of them: the bearer is checked, then the path is unknown.
@@ -281,31 +309,56 @@ async fn every_v1_route_without_or_with_a_wrong_bearer_is_401_and_has_no_effect(
         ("lowercase scheme", vec![("Authorization", lower.as_str())]),
         (
             "two Authorization headers",
-            vec![("Authorization", tok.as_str()), ("Authorization", "Bearer x")],
+            vec![
+                ("Authorization", tok.as_str()),
+                ("Authorization", "Bearer x"),
+            ],
         ),
     ];
     for (method, path) in ROUTES {
         let (target, body) = effect_request(&dir, method, path);
         for (name, headers) in &variants {
-            let a = Rest::new(addr, None).call(method, &target, headers, &body).await;
+            let a = Rest::new(addr, None)
+                .call(method, &target, headers, &body)
+                .await;
             assert_eq!(a.status, 401, "{method} {path} with {name}");
             assert_error(&a, 401, "unauthorized");
         }
     }
     // An unknown /v1 path is also refused before it is looked up.
-    let a = Rest::new(addr, None).call("GET", "/v1/no-such-route", &[], b"").await;
+    let a = Rest::new(addr, None)
+        .call("GET", "/v1/no-such-route", &[], b"")
+        .await;
     assert_error(&a, 401, "unauthorized");
 
     // Nothing happened.
-    assert!(!dir.join("exec-ran").exists(), "an unauthenticated exec ran");
-    assert!(!dir.join("put-ran").exists(), "an unauthenticated write landed");
-    assert!(!dir.join("untarred").exists(), "an unauthenticated archive landed");
-    assert_eq!(std::fs::read_to_string(dir.join("precious")).unwrap(), "keep me");
-    let a = f.rest.rpc(&json!({ "command": "true", "job": { "op": "list" } })).await;
+    assert!(
+        !dir.join("exec-ran").exists(),
+        "an unauthenticated exec ran"
+    );
+    assert!(
+        !dir.join("put-ran").exists(),
+        "an unauthenticated write landed"
+    );
+    assert!(
+        !dir.join("untarred").exists(),
+        "an unauthenticated archive landed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("precious")).unwrap(),
+        "keep me"
+    );
+    let a = f
+        .rest
+        .rpc(&json!({ "command": "true", "job": { "op": "list" } }))
+        .await;
     let jobs = a.json()["jobs"].as_array().unwrap().clone();
     assert_eq!(jobs.len(), 1, "a job was started: {jobs:?}");
     assert_eq!(jobs[0]["id"], "keepme");
-    assert_eq!(jobs[0]["state"], "running", "the job was signalled or stopped");
+    assert_eq!(
+        jobs[0]["state"], "running",
+        "the job was signalled or stopped"
+    );
     assert_eq!(jobs[0]["kept"], false, "the job was patched");
 
     // The same job answers the right bearer: the 401s were about the bearer.
@@ -326,14 +379,33 @@ async fn errors_from_every_area_have_the_one_shape() {
     let d = dir.display();
 
     // exec
-    let a = f.rest.json("POST", "/v1/exec", &json!({ "command": "true", "bogus": 1 })).await;
+    let a = f
+        .rest
+        .json(
+            "POST",
+            "/v1/exec",
+            &json!({ "command": "true", "bogus": 1 }),
+        )
+        .await;
     assert_error(&a, 400, "unknown_field");
-    assert!(a.json()["error"]["message"].as_str().unwrap().contains("bogus"));
-    let a = f.rest.json("POST", "/v1/exec", &json!({ "args": [] })).await;
+    assert!(
+        a.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bogus")
+    );
+    let a = f
+        .rest
+        .json("POST", "/v1/exec", &json!({ "args": [] }))
+        .await;
     assert_error(&a, 400, "invalid_request");
     let a = f
         .rest
-        .json("POST", "/v1/exec", &json!({ "command": "true", "env": { "EXECD_X": "1" } }))
+        .json(
+            "POST",
+            "/v1/exec",
+            &json!({ "command": "true", "env": { "EXECD_X": "1" } }),
+        )
         .await;
     assert_error(&a, 400, "invalid_request");
 
@@ -342,35 +414,71 @@ async fn errors_from_every_area_have_the_one_shape() {
     assert_error(&a, 404, "job_not_found");
     let a = f.rest.call("GET", "/v1/jobs/nope/output", &[], b"").await;
     assert_error(&a, 404, "job_not_found");
-    let a = f.rest.json("POST", "/v1/jobs/nope/signal", &json!({ "signal": "SIGTERM" })).await;
+    let a = f
+        .rest
+        .json(
+            "POST",
+            "/v1/jobs/nope/signal",
+            &json!({ "signal": "SIGTERM" }),
+        )
+        .await;
     assert_error(&a, 404, "job_not_found");
     let a = f.rest.json("POST", "/v1/jobs/nope/stop", &json!({})).await;
     assert_error(&a, 404, "job_not_found");
-    let a = f.rest.json("PATCH", "/v1/jobs/nope", &json!({ "seen": 1 })).await;
+    let a = f
+        .rest
+        .json("PATCH", "/v1/jobs/nope", &json!({ "seen": 1 }))
+        .await;
     assert_error(&a, 404, "job_not_found");
     let a = f.rest.call("POST", "/v1/jobs/nope/stdin", &[], b"x").await;
     assert_error(&a, 404, "job_not_found");
     let a = f
         .rest
-        .json("POST", "/v1/jobs", &json!({ "id": "j1", "command": "true", "typo": 1 }))
+        .json(
+            "POST",
+            "/v1/jobs",
+            &json!({ "id": "j1", "command": "true", "typo": 1 }),
+        )
         .await;
     assert_error(&a, 400, "unknown_field");
-    let a = f.rest.json("POST", "/v1/jobs", &json!({ "id": "Bad Id", "command": "true" })).await;
+    let a = f
+        .rest
+        .json(
+            "POST",
+            "/v1/jobs",
+            &json!({ "id": "Bad Id", "command": "true" }),
+        )
+        .await;
     assert_error(&a, 400, "invalid_request");
     let a = f.rest.call("DELETE", "/v1/jobs", &[], b"").await; // no scope: refused, not a wipe
     assert_error(&a, 400, "invalid_request");
-    let a = f.rest.json("PATCH", "/v1/jobs/nope", &json!({ "kept": false })).await;
+    let a = f
+        .rest
+        .json("PATCH", "/v1/jobs/nope", &json!({ "kept": false }))
+        .await;
     assert!(a.status == 400 || a.status == 404, "{}", a.status);
     assert!(a.json()["error"]["code"].is_string());
 
     // files
-    let a = f.rest.call("GET", &format!("/v1/files?path={d}/missing"), &[], b"").await;
+    let a = f
+        .rest
+        .call("GET", &format!("/v1/files?path={d}/missing"), &[], b"")
+        .await;
     assert_error(&a, 404, "not_found");
-    let a = f.rest.call("GET", &format!("/v1/files/stat?path={d}/missing"), &[], b"").await;
+    let a = f
+        .rest
+        .call("GET", &format!("/v1/files/stat?path={d}/missing"), &[], b"")
+        .await;
     assert_error(&a, 404, "not_found");
-    let a = f.rest.call("GET", &format!("/v1/files?path={d}/a-dir"), &[], b"").await;
+    let a = f
+        .rest
+        .call("GET", &format!("/v1/files?path={d}/a-dir"), &[], b"")
+        .await;
     assert_error(&a, 400, "is_directory");
-    let a = f.rest.call("GET", &format!("/v1/files/list?path={d}/a-file"), &[], b"").await;
+    let a = f
+        .rest
+        .call("GET", &format!("/v1/files/list?path={d}/a-file"), &[], b"")
+        .await;
     assert_error(&a, 400, "not_a_directory");
     let a = f.rest.call("GET", "/v1/files", &[], b"").await;
     assert_error(&a, 400, "invalid_request");
@@ -379,26 +487,46 @@ async fn errors_from_every_area_have_the_one_shape() {
         .call("GET", &format!("/v1/files/search?path={d}&q=%28"), &[], b"")
         .await;
     assert_error(&a, 400, "invalid_query");
-    let a = f.rest.call("DELETE", &format!("/v1/files?path={d}/a-dir"), &[], b"").await;
+    let a = f
+        .rest
+        .call("DELETE", &format!("/v1/files?path={d}/a-dir"), &[], b"")
+        .await;
     assert_error(&a, 409, "directory_not_empty");
     let a = f
         .rest
-        .call("PUT", &format!("/v1/files?path={d}/a-file"), &[("If-None-Match", "*")], b"new")
+        .call(
+            "PUT",
+            &format!("/v1/files?path={d}/a-file"),
+            &[("If-None-Match", "*")],
+            b"new",
+        )
         .await;
     assert_error(&a, 412, "precondition_failed");
     let a = f
         .rest
-        .call("GET", &format!("/v1/files?path={d}/a-file"), &[("Range", "bytes=100-200")], b"")
+        .call(
+            "GET",
+            &format!("/v1/files?path={d}/a-file"),
+            &[("Range", "bytes=100-200")],
+            b"",
+        )
         .await;
     assert_error(&a, 416, "range_not_satisfiable");
-    assert_eq!(std::fs::read_to_string(dir.join("a-file")).unwrap(), "hello");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a-file")).unwrap(),
+        "hello"
+    );
 
     // the route itself
     let a = f.rest.call("GET", "/v1/no-such-route", &[], b"").await;
     assert_error(&a, 404, "not_found");
     let a = f.rest.call("GET", "/v1/exec", &[], b"").await;
     assert_error(&a, 405, "method_not_allowed");
-    assert!(a.header("allow").unwrap().contains("POST"), "{:?}", a.header("allow"));
+    assert!(
+        a.header("allow").unwrap().contains("POST"),
+        "{:?}",
+        a.header("allow")
+    );
 }
 
 // ------------------------------------------------------------------- row 30: heartbeats
@@ -411,7 +539,9 @@ async fn beats(addr: SocketAddr, path: &str, interval: Option<&str>, secs: &str)
         .unwrap_or_default();
     let mut body = sh(&format!("sleep {secs}"));
     body["stream"] = json!(true);
-    let mut s = rest.open("POST", path, &headers, body.to_string().as_bytes()).await;
+    let mut s = rest
+        .open("POST", path, &headers, body.to_string().as_bytes())
+        .await;
     assert_eq!(s.status, 200);
     let mut n = 0;
     while let Some(f) = s.next(Duration::from_secs(30)).await {
@@ -431,7 +561,11 @@ async fn keepalive_ping_interval_sets_the_exec_streams_beat() {
     for path in ["/v1/exec", "/"] {
         assert_eq!(beats(addr, path, Some("1"), "2.5").await, 2, "{path} at 1");
         assert_eq!(beats(addr, path, Some("2"), "2.5").await, 1, "{path} at 2");
-        assert_eq!(beats(addr, path, Some("240"), "2.5").await, 0, "{path} at 240");
+        assert_eq!(
+            beats(addr, path, Some("240"), "2.5").await,
+            0,
+            "{path} at 240"
+        );
     }
 }
 
@@ -441,7 +575,16 @@ async fn an_invalid_keepalive_ping_interval_is_the_default_of_five_seconds() {
     let f = start().await;
     let addr: SocketAddr = f.execd.addr.into();
     // Silent for 5.5 s: the default sends one beat, a 1 s interval would send five.
-    let bad = ["0", "-1", "abc", "1.5", "", "241", "99999999999999999999", "1 2"];
+    let bad = [
+        "0",
+        "-1",
+        "abc",
+        "1.5",
+        "",
+        "241",
+        "99999999999999999999",
+        "1 2",
+    ];
     let mut tasks = tokio::task::JoinSet::new();
     for v in bad {
         tasks.spawn(async move { (v, beats(addr, "/v1/exec", Some(v), "5.5").await) });
@@ -528,8 +671,18 @@ async fn same_both_ways(
     h2_headers.extend(headers.iter().map(|(n, v)| (*n, v.to_string())));
     let refs: Vec<(&str, &str)> = h2_headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
     let (s2, hd2, b2) = h2_call(f.execd.addr.into(), method, path, &refs, body).await;
-    assert_eq!(h1.status, status, "h1 {method} {path}: {}", String::from_utf8_lossy(&h1.body));
-    assert_eq!(s2, status, "h2 {method} {path}: {}", String::from_utf8_lossy(&b2));
+    assert_eq!(
+        h1.status,
+        status,
+        "h1 {method} {path}: {}",
+        String::from_utf8_lossy(&h1.body)
+    );
+    assert_eq!(
+        s2,
+        status,
+        "h2 {method} {path}: {}",
+        String::from_utf8_lossy(&b2)
+    );
     assert_eq!(
         h1.header("content-type"),
         hd2.get("content-type").map(|v| v.to_str().unwrap()),
@@ -557,20 +710,40 @@ async fn the_same_rest_call_answers_alike_over_http1_and_h2c() {
     // Errors: the same shape.
     let bad = json!({ "command": "true", "typo": 1 }).to_string();
     let b = same_both_ways(&f, "POST", "/v1/exec", &json_h, bad.as_bytes(), 400).await;
-    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["error"]["code"], "unknown_field");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap()["error"]["code"],
+        "unknown_field"
+    );
     same_both_ways(&f, "GET", "/v1/jobs/nope", &[], b"", 404).await;
     same_both_ways(&f, "GET", "/openapi.json", &[], b"", 200).await;
     // Unauthenticated over h2: 401 in the one error shape.
-    let (s, _, b) = h2_call(f.execd.addr.into(), "POST", "/v1/exec", &json_h, body.as_bytes()).await;
+    let (s, _, b) = h2_call(
+        f.execd.addr.into(),
+        "POST",
+        "/v1/exec",
+        &json_h,
+        body.as_bytes(),
+    )
+    .await;
     assert_eq!(s, 401);
-    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["error"]["code"], "unauthorized");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap()["error"]["code"],
+        "unauthorized"
+    );
     // The RPC too: the stream over h2c has the h1 frames.
     let mut sbody = sh("echo one; echo two >&2; exit 5");
     sbody["stream"] = json!(true);
     let sbody = sbody.to_string();
     let auth = format!("Bearer {BEARER}");
     let hdrs = [("Authorization", auth.as_str())];
-    let (s, hd, b) = h2_call(f.execd.addr.into(), "POST", "/v1/exec", &hdrs, sbody.as_bytes()).await;
+    let (s, hd, b) = h2_call(
+        f.execd.addr.into(),
+        "POST",
+        "/v1/exec",
+        &hdrs,
+        sbody.as_bytes(),
+    )
+    .await;
     assert_eq!(s, 200);
     assert_eq!(hd.get("content-type").unwrap(), "application/x-ndjson");
     let frames = ndjson(&b);
@@ -605,12 +778,18 @@ async fn an_h2c_stream_beats_and_hanging_up_kills_the_group() {
     )
     .await;
     assert_eq!(s, 200);
-    let beats = ndjson(&b).iter().filter(|f| f.as_object().unwrap().is_empty()).count();
+    let beats = ndjson(&b)
+        .iter()
+        .filter(|f| f.as_object().unwrap().is_empty())
+        .count();
     assert_eq!(beats, 2);
 
     // Hang up mid-stream: reset the connection, and the command's group dies.
     let pidfile = f.execd.dir.path().join("h2-pid");
-    let mut body = sh(&format!("sleep 300 & echo $! > {}; echo ready; wait", pidfile.display()));
+    let mut body = sh(&format!(
+        "sleep 300 & echo $! > {}; echo ready; wait",
+        pidfile.display()
+    ));
     body["stream"] = json!(true);
     let (send, resp, conn) = h2_open(
         addr,
@@ -627,7 +806,11 @@ async fn an_h2c_stream_beats_and_hanging_up_kills_the_group() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(frame.into_data().is_ok_and(|d| String::from_utf8_lossy(&d).contains("stdout")));
+    assert!(
+        frame
+            .into_data()
+            .is_ok_and(|d| String::from_utf8_lossy(&d).contains("stdout"))
+    );
     let pid = read_pid(&pidfile).await;
     assert!(!gone(pid));
     drop(incoming);
@@ -645,7 +828,10 @@ async fn the_rpc_is_unchanged_and_v1_exec_is_rest() {
     let marker = f.execd.dir.path().join("v1-ran");
     // POST / and POST /exec (and any other path outside /v1/) exec, with the RPC's shapes.
     for path in ["/", "/exec", "/anything/at/all", "/v1exec"] {
-        let a = f.rest.call("POST", path, &[], sh("echo hi").to_string().as_bytes()).await;
+        let a = f
+            .rest
+            .call("POST", path, &[], sh("echo hi").to_string().as_bytes())
+            .await;
         assert_eq!(a.status, 200, "{path}");
         assert_eq!(
             a.json(),
@@ -659,7 +845,14 @@ async fn the_rpc_is_unchanged_and_v1_exec_is_rest() {
         // The job ops are still on it, `job` and all.
         let a = f
             .rest
-            .call("POST", path, &[], json!({ "command": "true", "job": { "op": "list" } }).to_string().as_bytes())
+            .call(
+                "POST",
+                path,
+                &[],
+                json!({ "command": "true", "job": { "op": "list" } })
+                    .to_string()
+                    .as_bytes(),
+            )
             .await;
         assert_eq!(a.json(), json!({ "jobs": [] }), "{path}");
     }
@@ -673,10 +866,22 @@ async fn the_rpc_is_unchanged_and_v1_exec_is_rest() {
     body["job"] = json!({ "op": "list" });
     let a = f.rest.json("POST", "/v1/exec", &body).await;
     assert_error(&a, 400, "unknown_field");
-    assert!(a.json()["error"]["message"].as_str().unwrap().contains("job"));
+    assert!(
+        a.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("job")
+    );
     assert!(!marker.exists());
     // ... and so is any other POST under /v1/ that is not a route: it is never an exec.
-    let a = f.rest.json("POST", "/v1/not-a-route", &sh(&format!("touch {}", marker.display()))).await;
+    let a = f
+        .rest
+        .json(
+            "POST",
+            "/v1/not-a-route",
+            &sh(&format!("touch {}", marker.display())),
+        )
+        .await;
     assert_error(&a, 404, "not_found");
     assert!(!marker.exists());
 }
@@ -688,13 +893,23 @@ async fn a_full_server_answers_v1_503_with_retry_after() {
     // Hold the one slot with a stream.
     let mut body = sh("echo held; sleep 300");
     body["stream"] = json!(true);
-    let mut held = f.rest.open("POST", "/v1/exec", &[], body.to_string().as_bytes()).await;
+    let mut held = f
+        .rest
+        .open("POST", "/v1/exec", &[], body.to_string().as_bytes())
+        .await;
     assert_eq!(held.status, 200);
     held.next(Duration::from_secs(10)).await.unwrap();
 
     // Full: every /v1 request is a 503 in the error shape, with Retry-After, before its work.
     let marker = f.execd.dir.path().join("full-ran");
-    let a = f.rest.json("POST", "/v1/exec", &sh(&format!("touch {}", marker.display()))).await;
+    let a = f
+        .rest
+        .json(
+            "POST",
+            "/v1/exec",
+            &sh(&format!("touch {}", marker.display())),
+        )
+        .await;
     assert_error(&a, 503, "overloaded");
     assert_eq!(a.header("retry-after"), Some("1"));
     let a = f.rest.call("GET", "/v1/jobs", &[], b"").await;

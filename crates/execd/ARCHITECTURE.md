@@ -20,6 +20,7 @@ variables alone ([Configuration](#configuration)).
 | `src/runas.rs`        | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                               |
 | `src/admit.rs`        | the count of requests in flight, its admission against `max_in_flight`, and the retirement gate: one `execd_jobs::retire::Intake` under one lock (RT1-RT4; loom models)                       |
 | `src/http.rs`         | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                |
+| `src/rest/mod.rs`     | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes (`501 not_implemented` until built) |
 | `src/term.rs`         | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                 |
 | `src/exec.rs`         | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                     |
 | `src/jobs.rs`         | jobs: the table, the supervisor, job streams                                                                                                                                                  |
@@ -54,6 +55,21 @@ Why not flags: a flag parser was 284 KiB of the resident memory of a process who
 configured by its launcher's environment anyway (a Dockerfile `ENV`, a task definition, a supervisor unit). The settings are not
 secrets, with one exception, so they stay in execd's own `/proc/<pid>/environ`; the bearer does not (see below). No `EXECD_*`
 variable reaches a command's environment.
+
+## REST surface
+
+`/v1/...` and `GET /openapi.json` are a second surface on the same listener, specified in `docs/rest/DESIGN.md` (plan: `docs/rest/PLAN.md`).
+`http.rs` sends a request to `rest::route` after `/livez` and before the RPC's method check, on one prefix test
+(`rest::is_rest`); every other path is the RPC, unchanged. Admission and authentication are the RPC's, in the RPC's order: a full
+server answers `503 overloaded` (+ `Retry-After: 1`), then the bearer is checked (`401 unauthorized`), then a retiring server
+answers `503 retiring` to every `/v1` route (`commit` and `reopen` are RPC-only). Only then is the path looked up: an unknown
+path is `404 not_found`, a wrong method `405 method_not_allowed` with `Allow`.
+
+Every error is `{"error":{"code","message",...extras}}` with `Content-Type: application/json` and `Cache-Control: no-store`
+(`rest::ApiError`). Bodies decode through `rest::decode` into a `deny_unknown_fields` struct: an unknown member is `400 unknown_field`,
+anything else wrong is `400 invalid_request`, and a message names a member or a position, never a value (`env` holds secrets).
+Queries parse through `rest::Query`: an unknown or repeated key is `400 invalid_request`. Each area's file has one `serve(call, op)`;
+a route not yet built answers `501 not_implemented`.
 
 ## Request flow
 

@@ -57,7 +57,12 @@ impl Fix {
 
     /// Callbacks the embedded server still owes (an attempt not yet settled, abandoned or removed).
     fn owed(&self) -> usize {
-        self.embedded.as_ref().expect("an embedded server").0.activity().callbacks_owed
+        self.embedded
+            .as_ref()
+            .expect("an embedded server")
+            .0
+            .activity()
+            .callbacks_owed
     }
 }
 
@@ -72,7 +77,11 @@ async fn start() -> Fix {
     let execd = Execd::start(&[], &[("EXECD_BEARER", BEARER)]);
     let rest = Rest::new(execd.addr.into(), Some(BEARER));
     probe(&rest).await;
-    Fix { execd: Some(execd), embedded: None, rest }
+    Fix {
+        execd: Some(execd),
+        embedded: None,
+        rest,
+    }
 }
 
 /// An in-process server, for the tests that must see `callbacks_owed`.
@@ -85,7 +94,11 @@ async fn start_embedded() -> Fix {
     .unwrap();
     let rest = Rest::new(server.local_addr(), None);
     probe(&rest).await;
-    Fix { execd: None, embedded: Some((server, dir)), rest }
+    Fix {
+        execd: None,
+        embedded: Some((server, dir)),
+        rest,
+    }
 }
 
 macro_rules! until {
@@ -107,7 +120,10 @@ fn b64(bytes: &[u8]) -> String {
 
 fn unb64(v: &Value) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
-        .decode(v.as_str().unwrap_or_else(|| panic!("a base64 string, got {v}")))
+        .decode(
+            v.as_str()
+                .unwrap_or_else(|| panic!("a base64 string, got {v}")),
+        )
         .unwrap()
 }
 
@@ -468,16 +484,26 @@ async fn output_is_exact_with_stderr_ranges_state_and_code() {
     // A job killed by a signal says so.
     start_job(&f, Via::Rest, "o2", "kill -9 $$", json!({})).await;
     let r = wait_ended(&f, "o2").await;
-    assert_eq!((r["code"].as_i64(), r["signal"].as_i64()), (Some(137), Some(9)));
+    assert_eq!(
+        (r["code"].as_i64(), r["signal"].as_i64()),
+        (Some(137), Some(9))
+    );
     let o = output(&f, "o2", &["max=10"]).await;
     assert_eq!(
-        (o["state"].as_str(), o["code"].as_i64(), o["signal"].as_i64()),
+        (
+            o["state"].as_str(),
+            o["code"].as_i64(),
+            o["signal"].as_i64()
+        ),
         (Some("ended"), Some(137), Some(9))
     );
     assert_eq!(rpc_read(&f, "o2", 0, Some(10)).await, o);
     // Bad numbers are named.
     for q in ["offset=-1", "offset=x", "max=-1", "max=1.5"] {
-        let a = f.rest.call("GET", &u("o1", "/output", &[q]), &[], b"").await;
+        let a = f
+            .rest
+            .call("GET", &u("o1", "/output", &[q]), &[], b"")
+            .await;
         assert_error(&a, 400, "invalid_request");
     }
 }
@@ -497,7 +523,10 @@ async fn output_max_defaults_to_128_kib_where_the_rpc_returns_none() {
     wait_ended(&f, "d1").await;
     let d = output(&f, "d1", &[]).await;
     assert_eq!(unb64(&d["data"]).len(), 131072);
-    assert_eq!((d["offset"].as_u64(), d["end"].as_u64()), (Some(0), Some(204800)));
+    assert_eq!(
+        (d["offset"].as_u64(), d["end"].as_u64()),
+        (Some(0), Some(204800))
+    );
     let all = output(&f, "d1", &["max=1048576"]).await;
     assert_eq!(unb64(&all["data"]), vec![b'x'; 204800]);
     // The RPC's default is no bytes at all; REST differs on purpose.
@@ -550,9 +579,19 @@ async fn a_missing_job_is_404_where_the_rpc_says_gone() {
     let a = f.rest.call("GET", &u("nope", "", &[]), &[], b"").await;
     assert_error(&a, 404, "job_not_found");
     let r = rpc_read(&f, "nope", 0, Some(1)).await;
-    assert_eq!(r, json!({ "data": "", "end": 0, "offset": 0, "state": "gone" }));
+    assert_eq!(
+        r,
+        json!({ "data": "", "end": 0, "offset": 0, "state": "gone" })
+    );
     // A job lives in its scope: absent from the default one, present in its own.
-    start_job(&f, Via::Rest, "scoped", "printf hi", json!({ "scope": "sc7" })).await;
+    start_job(
+        &f,
+        Via::Rest,
+        "scoped",
+        "printf hi",
+        json!({ "scope": "sc7" }),
+    )
+    .await;
     let a = f
         .rest
         .call("GET", &u("scoped", "/output", &[]), &[], b"")
@@ -631,7 +670,10 @@ async fn follow_reports_gap_when_the_offset_was_evicted() {
         json!({ "stdin_open": true }),
     )
     .await;
-    until!("9 MiB written", output(&f, "g1", &["max=1"]).await["end"] == json!(total));
+    until!(
+        "9 MiB written",
+        output(&f, "g1", &["max=1"]).await["end"] == json!(total)
+    );
     for via in [Via::Rest, Via::Rpc] {
         let mut s = match via {
             Via::Rest => follow(&f, "g1", &["offset=0"]).await,
@@ -640,7 +682,9 @@ async fn follow_reports_gap_when_the_offset_was_evicted() {
         let a = s.next(T).await.unwrap();
         assert!(a["attached"]["mark"].is_string(), "{a}");
         let gap = s.next(T).await.unwrap();
-        let n = gap["gap"].as_u64().unwrap_or_else(|| panic!("a gap frame, got {gap}"));
+        let n = gap["gap"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("a gap frame, got {gap}"));
         assert!(n > 0 && n < total, "{gap}");
         let mut sent = 0u64;
         while n + sent < total {
@@ -650,7 +694,10 @@ async fn follow_reports_gap_when_the_offset_was_evicted() {
         }
         assert_eq!(n + sent, total, "gap plus data is exactly the output");
     }
-    assert_eq!(stdin(&f, "g1", &["at=0", "eof=true"], b"\n").await.status, 200);
+    assert_eq!(
+        stdin(&f, "g1", &["at=0", "eof=true"], b"\n").await.status,
+        200
+    );
     wait_ended(&f, "g1").await;
 }
 
@@ -704,9 +751,17 @@ async fn follow_without_output_waits_for_the_end_only() {
             Via::Rest => stdin(&f, id, &["at=0"], b"\n").await,
             Via::Rpc => rpc_write(&f, id, 0, b"\n", false, 10_000).await,
         };
-        let mut rest: Vec<Value> = s.rest().await.into_iter().filter(|v| *v != json!({})).collect();
+        let mut rest: Vec<Value> = s
+            .rest()
+            .await
+            .into_iter()
+            .filter(|v| *v != json!({}))
+            .collect();
         assert_eq!(rest.len(), 1, "no output frames: {rest:?}");
-        assert_eq!(without_ended(rest.pop().unwrap()), json!({ "exit_code": 2 }));
+        assert_eq!(
+            without_ended(rest.pop().unwrap()),
+            json!({ "exit_code": 2 })
+        );
     }
 }
 
@@ -716,10 +771,7 @@ async fn follow_with_a_wrong_mark_or_no_job_is_404() {
     let f = start().await;
     start_job(&f, Via::Rest, "m1", "sleep 30", json!({})).await;
     for q in [vec!["follow=true", "mark=not-the-mark"]] {
-        let a = f
-            .rest
-            .call("GET", &u("m1", "/output", &q), &[], b"")
-            .await;
+        let a = f.rest.call("GET", &u("m1", "/output", &q), &[], b"").await;
         assert_error(&a, 404, "job_not_found");
     }
     let a = f
@@ -736,7 +788,10 @@ async fn follow_with_a_wrong_mark_or_no_job_is_404() {
     assert_eq!(a.status, 404, "{}", text(&a));
     assert_eq!(a.json(), json!({ "error": "no such job" }));
     // The right mark attaches.
-    let mark = row(&f, "m1", "").await["mark"].as_str().unwrap().to_string();
+    let mark = row(&f, "m1", "").await["mark"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let s = follow(&f, "m1", &[&format!("mark={mark}")]).await;
     drop(s);
 }
@@ -840,7 +895,11 @@ async fn stdin_is_positional_idempotent_and_reaches_the_job() {
     assert_eq!(r[4], (200, json!({ "written": 11, "closed": true })));
     // The answer is JSON.
     let a = stdin(&f, "w1", &["at=11", "eof=true"], b"").await;
-    assert!(a.header("content-type").unwrap_or("").starts_with("application/json"));
+    assert!(
+        a.header("content-type")
+            .unwrap_or("")
+            .starts_with("application/json")
+    );
 }
 
 /// row: 9
@@ -857,7 +916,10 @@ async fn stdin_ahead_of_the_written_bytes_is_409_gap_after_the_wait() {
     );
     start_job(&f, Via::Rpc, "gq", "cat", json!({ "stdin_open": true })).await;
     let r = rpc_write(&f, "gq", 50, b"later", false, 100).await;
-    assert_eq!((r.status, r.json()), (409, json!({ "error": "gap", "written": 0 })));
+    assert_eq!(
+        (r.status, r.json()),
+        (409, json!({ "error": "gap", "written": 0 }))
+    );
 }
 
 /// row: 9
@@ -889,7 +951,14 @@ async fn stdin_refusals_closed_no_stdin_missing_and_eof() {
     assert_eq!(r.status, 404);
 
     // eof closes; a later write is 409 stdin_closed; a repeated eof is still 200 closed.
-    start_job(&f, Via::Rest, "cl", "sleep 30", json!({ "stdin_open": true })).await;
+    start_job(
+        &f,
+        Via::Rest,
+        "cl",
+        "sleep 30",
+        json!({ "stdin_open": true }),
+    )
+    .await;
     assert_eq!(
         put(&f, Via::Rest, "cl", 0, b"ab", true).await,
         (200, json!({ "written": 2, "closed": true }))
@@ -900,24 +969,46 @@ async fn stdin_refusals_closed_no_stdin_missing_and_eof() {
         put(&f, Via::Rest, "cl", 2, b"", true).await,
         (200, json!({ "written": 2, "closed": true }))
     );
-    start_job(&f, Via::Rpc, "cr", "sleep 30", json!({ "stdin_open": true })).await;
+    start_job(
+        &f,
+        Via::Rpc,
+        "cr",
+        "sleep 30",
+        json!({ "stdin_open": true }),
+    )
+    .await;
     assert_eq!(
         put(&f, Via::Rpc, "cr", 0, b"ab", true).await,
         (200, json!({ "written": 2, "closed": true }))
     );
     let (st, v) = put(&f, Via::Rpc, "cr", 2, b"x", false).await;
-    assert_eq!((st, v["error"].as_str(), v["written"].as_u64()), (409, Some("stdin is closed"), Some(2)));
+    assert_eq!(
+        (st, v["error"].as_str(), v["written"].as_u64()),
+        (409, Some("stdin is closed"), Some(2))
+    );
 }
 
 /// row: 9
 #[tokio::test]
 async fn stdin_over_128_kib_is_413_and_exactly_128_kib_is_taken() {
     let f = start().await;
-    start_job(&f, Via::Rest, "big", "cat >/dev/null", json!({ "stdin_open": true })).await;
+    start_job(
+        &f,
+        Via::Rest,
+        "big",
+        "cat >/dev/null",
+        json!({ "stdin_open": true }),
+    )
+    .await;
     let a = stdin(&f, "big", &["at=0"], &vec![b'x'; 131073]).await;
     assert_error(&a, 413, "too_large");
     let a = stdin(&f, "big", &["at=0"], &vec![b'x'; 131072]).await;
-    assert_eq!((a.status, a.json()), (200, json!({ "written": 131072 })), "{}", text(&a));
+    assert_eq!(
+        (a.status, a.json()),
+        (200, json!({ "written": 131072 })),
+        "{}",
+        text(&a)
+    );
     let r = rpc_write(&f, "big", 131072, &vec![b'x'; 131073], false, 5000).await;
     assert_eq!(
         (r.status, r.json()),
@@ -992,13 +1083,21 @@ async fn the_17th_waiting_write_is_429() {
                 break a;
             }
             assert_eq!(a.status, 409, "a probe is a gap or refused: {}", text(&a));
-            assert!(Instant::now() < deadline, "the 17th write was never refused");
+            assert!(
+                Instant::now() < deadline,
+                "the 17th write was never refused"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         match via {
             Via::Rest => {
                 assert_error(&refused, 429, "too_many_writes");
-                assert_eq!(refused.header("retry-after"), Some("1"), "{:?}", refused.headers);
+                assert_eq!(
+                    refused.header("retry-after"),
+                    Some("1"),
+                    "{:?}",
+                    refused.headers
+                );
             }
             Via::Rpc => assert_eq!(
                 refused.json(),
@@ -1051,7 +1150,12 @@ async fn a_terminal_merges_its_streams_and_knows_its_size() {
     )
     .await;
     let a = stdin(&f, "p3", &["at=0"], b"go\n").await;
-    assert_eq!((a.status, a.json()), (200, json!({ "written": 3 })), "{}", text(&a));
+    assert_eq!(
+        (a.status, a.json()),
+        (200, json!({ "written": 3 })),
+        "{}",
+        text(&a)
+    );
     assert_eq!(wait_ended(&f, "p3").await["code"], json!(3));
     assert!(String::from_utf8_lossy(&all_output(&f, "p3").await).contains("20 90"));
 }
@@ -1092,8 +1196,11 @@ async fn resizing_a_terminal_reaches_the_program() {
         let a = match via {
             Via::Rest => patch(&f, id, &[], &json!({ "pty": { "cols": 1024, "rows": 1 } })).await,
             Via::Rpc => {
-                rpc_job(&f, json!({ "op": "resize", "scope": "", "id": id, "cols": 1024, "rows": 1 }))
-                    .await
+                rpc_job(
+                    &f,
+                    json!({ "op": "resize", "scope": "", "id": id, "cols": 1024, "rows": 1 }),
+                )
+                .await
             }
         };
         assert_eq!(a.status, 200, "{}", text(&a));
@@ -1135,11 +1242,30 @@ async fn resize_refusals() {
         json!({ "cols": 81, "rows": 25, "open": true })
     );
     // No terminal; unknown job; ended terminal.
-    let a = patch(&f, "plain", &[], &json!({ "pty": { "cols": 80, "rows": 24 } })).await;
+    let a = patch(
+        &f,
+        "plain",
+        &[],
+        &json!({ "pty": { "cols": 80, "rows": 24 } }),
+    )
+    .await;
     assert_error(&a, 409, "no_terminal");
-    let a = patch(&f, "nobody", &[], &json!({ "pty": { "cols": 80, "rows": 24 } })).await;
+    let a = patch(
+        &f,
+        "nobody",
+        &[],
+        &json!({ "pty": { "cols": 80, "rows": 24 } }),
+    )
+    .await;
     assert_error(&a, 404, "job_not_found");
-    let r = f.rest.json("POST", &u("rt", "/signal", &[]), &json!({ "signal": "SIGKILL" })).await;
+    let r = f
+        .rest
+        .json(
+            "POST",
+            &u("rt", "/signal", &[]),
+            &json!({ "signal": "SIGKILL" }),
+        )
+        .await;
     assert_eq!(r.status, 200, "{}", text(&r));
     wait_ended(&f, "rt").await;
     let a = patch(&f, "rt", &[], &json!({ "pty": { "cols": 80, "rows": 24 } })).await;
@@ -1248,7 +1374,10 @@ async fn every_supported_signal_is_delivered() {
         let a = send_signal(&f, via, id, "SIGKILL").await;
         assert_delivered(&a, via, id);
         let r = wait_ended(&f, id).await;
-        assert_eq!((r["code"].as_i64(), r["signal"].as_i64()), (Some(137), Some(9)));
+        assert_eq!(
+            (r["code"].as_i64(), r["signal"].as_i64()),
+            (Some(137), Some(9))
+        );
     }
 }
 
@@ -1277,7 +1406,11 @@ async fn unsupported_ended_and_unknown_signal_requests() {
         .await;
     assert_error(&a, 400, "unknown_field");
     // Ended: 409 job_ended, where the RPC drops the id from `sent`.
-    assert_delivered(&send_signal(&f, Via::Rest, "u1", "SIGKILL").await, Via::Rest, "u1");
+    assert_delivered(
+        &send_signal(&f, Via::Rest, "u1", "SIGKILL").await,
+        Via::Rest,
+        "u1",
+    );
     wait_ended(&f, "u1").await;
     let a = send_signal(&f, Via::Rest, "u1", "SIGTERM").await;
     assert_error(&a, 409, "job_ended");
@@ -1321,7 +1454,9 @@ async fn held(f: &Fix, via: Via, id: &str, script: &str) -> (Stream, u64) {
     };
     assert_eq!(s.status, if via == Via::Rest { 201 } else { 200 });
     let first = s.next(T).await.unwrap();
-    let pgid = first["started"].as_u64().unwrap_or_else(|| panic!("{first}"));
+    let pgid = first["started"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{first}"));
     (s, pgid)
 }
 
@@ -1334,11 +1469,22 @@ async fn a_kept_job_survives_its_held_stream_and_an_unkept_one_does_not() {
         let (sp, pp) = held(&f, via, plain, "read l; printf alive; exit 0").await;
         match via {
             Via::Rest => {
-                let a = patch(&f, kept, &[], &json!({ "kept": true, "num": 3, "kind": "background" })).await;
+                let a = patch(
+                    &f,
+                    kept,
+                    &[],
+                    &json!({ "kept": true, "num": 3, "kind": "background" }),
+                )
+                .await;
                 assert_eq!(a.status, 200, "{}", text(&a));
                 let r = a.json();
                 assert_eq!(
-                    (r["id"].as_str(), r["kept"].as_bool(), r["num"].as_u64(), r["kind"].as_str()),
+                    (
+                        r["id"].as_str(),
+                        r["kept"].as_bool(),
+                        r["num"].as_u64(),
+                        r["kind"].as_str()
+                    ),
                     (Some(kept), Some(true), Some(3), Some("background"))
                 );
                 // The answer is the job's row: what `GET` shows, with `notify: null`.
@@ -1362,7 +1508,11 @@ async fn a_kept_job_survives_its_held_stream_and_an_unkept_one_does_not() {
         assert_eq!(r["signal"], json!(9), "{r}");
         assert!(!alive(pp));
         let r = row(&f, kept, "").await;
-        assert_eq!((r["state"].as_str(), r["kept"].as_bool()), (Some("running"), Some(true)), "{r}");
+        assert_eq!(
+            (r["state"].as_str(), r["kept"].as_bool()),
+            (Some("running"), Some(true)),
+            "{r}"
+        );
         assert!(alive(pk), "a kept job died with its stream");
         let w = put(&f, via, kept, 0, b"\n", false).await;
         assert_eq!(w, (200, json!({ "written": 1 })));
@@ -1409,14 +1559,25 @@ async fn seen_shows_in_get_and_list_and_can_move_back() {
         assert_eq!(a.json()["seen"], json!(v));
         assert_eq!(row(&f, "sn", "").await["seen"], json!(v));
         let l = f.rest.call("GET", "/v1/jobs", &[], b"").await.json();
-        let found = l["jobs"].as_array().unwrap().iter().find(|j| j["id"] == "sn").unwrap();
+        let found = l["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == "sn")
+            .unwrap();
         assert_eq!(found["seen"], json!(v), "{l}");
     }
     // The RPC sees the same value in its list, and sets one the REST list shows.
-    let a = rpc_job(&f, json!({ "op": "seen", "scope": "", "id": "sn", "offset": 9 })).await;
+    let a = rpc_job(
+        &f,
+        json!({ "op": "seen", "scope": "", "id": "sn", "offset": 9 }),
+    )
+    .await;
     assert_eq!((a.status, a.json()), (200, json!({})));
     assert_eq!(row(&f, "sn", "").await["seen"], json!(9));
-    let l = rpc_job(&f, json!({ "op": "list", "scope": "" })).await.json();
+    let l = rpc_job(&f, json!({ "op": "list", "scope": "" }))
+        .await
+        .json();
     assert_eq!(l["jobs"][0]["seen"], json!(9));
     let a = patch(&f, "sn", &[], &json!({ "seen": -1 })).await;
     assert_error(&a, 400, "invalid_request");
@@ -1431,21 +1592,46 @@ async fn setting_seen_keeps_an_existing_notify_where_the_rpc_keep_drops_it() {
     let rx = Receiver::new().await;
     // REST: notify set, then seen only; the row still shows it and the job's end still calls back.
     start_job(&f, Via::Rest, "ns", "read l", json!({ "stdin_open": true })).await;
-    let a = patch(&f, "ns", &[], &json!({ "notify": { "url": rx.url("/ns"), "token": "tok-ns" } })).await;
+    let a = patch(
+        &f,
+        "ns",
+        &[],
+        &json!({ "notify": { "url": rx.url("/ns"), "token": "tok-ns" } }),
+    )
+    .await;
     assert_eq!(a.status, 200, "{}", text(&a));
-    assert_eq!(a.json()["notify"], json!({ "url": rx.url("/ns") }), "{}", text(&a));
+    assert_eq!(
+        a.json()["notify"],
+        json!({ "url": rx.url("/ns") }),
+        "{}",
+        text(&a)
+    );
     until!("the proof of reach", rx.at("/ns").len() == 1);
     let a = patch(&f, "ns", &[], &json!({ "seen": 4 })).await;
     assert_eq!(a.status, 200);
-    assert_eq!(a.json()["notify"], json!({ "url": rx.url("/ns") }), "seen left it: {}", text(&a));
+    assert_eq!(
+        a.json()["notify"],
+        json!({ "url": rx.url("/ns") }),
+        "seen left it: {}",
+        text(&a)
+    );
     let a = patch(&f, "ns", &[], &json!({ "kept": true, "num": 1 })).await;
     assert_eq!(a.status, 200);
-    assert_eq!(a.json()["notify"], json!({ "url": rx.url("/ns") }), "kept left it: {}", text(&a));
+    assert_eq!(
+        a.json()["notify"],
+        json!({ "url": rx.url("/ns") }),
+        "kept left it: {}",
+        text(&a)
+    );
     assert_eq!(stdin(&f, "ns", &["at=0"], b"\n").await.status, 200);
     until!("the end callback after seen", rx.at("/ns").len() == 2);
     wait_ended(&f, "ns").await;
     until!("the end callback settled", f.owed() == 0);
-    assert_eq!(rx.at("/ns").len(), 2, "the proof of reach and the end, no more");
+    assert_eq!(
+        rx.at("/ns").len(),
+        2,
+        "the proof of reach and the end, no more"
+    );
 
     // RPC: a keep without notify removes it (the row says so), and its `seen` op leaves it alone.
     start_job(&f, Via::Rpc, "nk", "read l", json!({ "stdin_open": true })).await;
@@ -1453,18 +1639,41 @@ async fn setting_seen_keeps_an_existing_notify_where_the_rpc_keep_drops_it() {
         { "url": rx.url("/nk"), "token": "tok-nk" } });
     assert_eq!(rpc_job(&f, keep).await.status, 200);
     until!("the proof of reach", rx.at("/nk").len() == 1);
-    assert_eq!(row(&f, "nk", "").await["notify"], json!({ "url": rx.url("/nk") }));
-    let a = rpc_job(&f, json!({ "op": "seen", "scope": "", "id": "nk", "offset": 3 })).await;
+    assert_eq!(
+        row(&f, "nk", "").await["notify"],
+        json!({ "url": rx.url("/nk") })
+    );
+    let a = rpc_job(
+        &f,
+        json!({ "op": "seen", "scope": "", "id": "nk", "offset": 3 }),
+    )
+    .await;
     assert_eq!(a.status, 200);
-    assert_eq!(row(&f, "nk", "").await["notify"], json!({ "url": rx.url("/nk") }), "the RPC seen left it");
-    let a = rpc_job(&f, json!({ "op": "keep", "scope": "", "id": "nk", "num": 1 })).await;
+    assert_eq!(
+        row(&f, "nk", "").await["notify"],
+        json!({ "url": rx.url("/nk") }),
+        "the RPC seen left it"
+    );
+    let a = rpc_job(
+        &f,
+        json!({ "op": "keep", "scope": "", "id": "nk", "num": 1 }),
+    )
+    .await;
     assert_eq!(a.status, 200);
-    assert_eq!(row(&f, "nk", "").await["notify"], Value::Null, "the RPC keep without notify removed it");
+    assert_eq!(
+        row(&f, "nk", "").await["notify"],
+        Value::Null,
+        "the RPC keep without notify removed it"
+    );
     assert_eq!(put(&f, Via::Rpc, "nk", 0, b"\n", false).await.0, 200);
     wait_ended(&f, "nk").await;
     // The ended job owes nothing, and the receiver saw only the proof of reach.
     assert_eq!(f.owed(), 0, "a callback is still owed after the job ended");
-    assert_eq!(rx.at("/nk").len(), 1, "the RPC keep without notify removed it");
+    assert_eq!(
+        rx.at("/nk").len(),
+        1,
+        "the RPC keep without notify removed it"
+    );
 }
 
 // ---- row 17: notify -------------------------------------------------------------------------
@@ -1474,7 +1683,14 @@ async fn setting_seen_keeps_an_existing_notify_where_the_rpc_keep_drops_it() {
 async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
     let f = start().await;
     let rx = Receiver::new().await;
-    start_job(&f, Via::Rest, "cb", "read l", json!({ "stdin_open": true, "scope": "s17" })).await;
+    start_job(
+        &f,
+        Via::Rest,
+        "cb",
+        "read l",
+        json!({ "stdin_open": true, "scope": "s17" }),
+    )
+    .await;
     let a = patch(
         &f,
         "cb",
@@ -1483,21 +1699,39 @@ async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
     )
     .await;
     assert_eq!(a.status, 200, "{}", text(&a));
-    assert_eq!(a.json()["notify"], json!({ "url": rx.url("/cb") }), "{}", text(&a));
+    assert_eq!(
+        a.json()["notify"],
+        json!({ "url": rx.url("/cb") }),
+        "{}",
+        text(&a)
+    );
     assert!(!text(&a).contains("tok-SECRET"), "{}", text(&a));
     // The first attempt follows the PATCH (proof of reach); the end is the second.
     until!("the first callback", rx.at("/cb").len() == 1);
     let w = f
         .rest
-        .call("POST", &u("cb", "/stdin", &["scope=s17", "at=0"]), &[], b"\n")
+        .call(
+            "POST",
+            &u("cb", "/stdin", &["scope=s17", "at=0"]),
+            &[],
+            b"\n",
+        )
         .await;
     assert_eq!(w.status, 200, "{}", text(&w));
     until!("the callback at the job's end", rx.at("/cb").len() == 2);
     for h in rx.at("/cb") {
         assert_eq!(h.method, "POST");
         assert_eq!(h.auth.as_deref(), Some("Bearer tok-SECRET.1~+/="));
-        assert!(h.content_type.as_deref().unwrap_or("").starts_with("application/json"));
-        assert_eq!(h.body, json!({ "type": "job_ended", "scope": "s17", "id": "cb" }));
+        assert!(
+            h.content_type
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("application/json")
+        );
+        assert_eq!(
+            h.body,
+            json!({ "type": "job_ended", "scope": "s17", "id": "cb" })
+        );
     }
     // RPC parity: the same wire from a notify set by `keep`.
     start_job(&f, Via::Rpc, "cr", "read l", json!({ "stdin_open": true })).await;
@@ -1509,7 +1743,10 @@ async fn a_notify_callback_arrives_with_the_token_and_the_job_ended_body() {
     until!("the end callback", rx.at("/cr").len() == 2);
     let h = &rx.at("/cr")[1];
     assert_eq!(h.auth.as_deref(), Some("Bearer tok-SECRET.1~+/="));
-    assert_eq!(h.body, json!({ "type": "job_ended", "scope": "", "id": "cr" }));
+    assert_eq!(
+        h.body,
+        json!({ "type": "job_ended", "scope": "", "id": "cr" })
+    );
 }
 
 /// row: 17
@@ -1518,7 +1755,13 @@ async fn notify_null_removes_it() {
     let f = start_embedded().await;
     let rx = Receiver::new().await;
     start_job(&f, Via::Rest, "nr", "read l", json!({ "stdin_open": true })).await;
-    let a = patch(&f, "nr", &[], &json!({ "notify": { "url": rx.url("/nr"), "token": "t1" } })).await;
+    let a = patch(
+        &f,
+        "nr",
+        &[],
+        &json!({ "notify": { "url": rx.url("/nr"), "token": "t1" } }),
+    )
+    .await;
     assert_eq!(a.status, 200);
     assert_eq!(a.json()["notify"], json!({ "url": rx.url("/nr") }));
     until!("the first callback", rx.at("/nr").len() == 1);
@@ -1530,7 +1773,11 @@ async fn notify_null_removes_it() {
     wait_ended(&f, "nr").await;
     // By state: nothing is owed after the end, and the receiver saw only the proof of reach.
     assert_eq!(f.owed(), 0, "a removed notify still owes a callback");
-    assert_eq!(rx.at("/nr").len(), 1, "a removed notify called back at the end");
+    assert_eq!(
+        rx.at("/nr").len(),
+        1,
+        "a removed notify called back at the end"
+    );
     assert_eq!(rx.total(), 1);
 }
 
@@ -1540,7 +1787,13 @@ async fn refused_notify_is_400_and_records_nothing() {
     let f = start_embedded().await;
     let rx = Receiver::new().await;
     start_job(&f, Via::Rest, "rf", "read l", json!({ "stdin_open": true })).await;
-    let good = patch(&f, "rf", &[], &json!({ "notify": { "url": rx.url("/good"), "token": "tok-good" } })).await;
+    let good = patch(
+        &f,
+        "rf",
+        &[],
+        &json!({ "notify": { "url": rx.url("/good"), "token": "tok-good" } }),
+    )
+    .await;
     assert_eq!(good.status, 200, "{}", text(&good));
     assert_eq!(good.json()["notify"], json!({ "url": rx.url("/good") }));
     until!("the proof of reach", rx.at("/good").len() == 1);
@@ -1569,14 +1822,24 @@ async fn refused_notify_is_400_and_records_nothing() {
         let a = patch(&f, "rf", &[], &json!({ "notify": n })).await;
         assert_error(&a, 400, "invalid_notify");
         // The RPC refuses the same value with the same rule.
-        let r = rpc_job(&f, json!({ "op": "keep", "scope": "", "id": "rf", "notify": n })).await;
+        let r = rpc_job(
+            &f,
+            json!({ "op": "keep", "scope": "", "id": "rf", "notify": n }),
+        )
+        .await;
         assert_eq!(r.status, 400, "rpc {n}: {}", text(&r));
     }
     // The refusals changed nothing: the row still names the earlier notify, and only that one.
-    assert_eq!(row(&f, "rf", "").await["notify"], json!({ "url": rx.url("/good") }));
+    assert_eq!(
+        row(&f, "rf", "").await["notify"],
+        json!({ "url": rx.url("/good") })
+    );
     // The job's end still calls the good one, nothing is owed after it, and the refused URL saw nothing.
     assert_eq!(stdin(&f, "rf", &["at=0"], b"\n").await.status, 200);
-    until!("the end callback to the earlier notify", rx.at("/good").len() == 2);
+    until!(
+        "the end callback to the earlier notify",
+        rx.at("/good").len() == 2
+    );
     wait_ended(&f, "rf").await;
     until!("the end callback settled", f.owed() == 0);
     assert!(rx.at("/bad").is_empty(), "a refused notify was recorded");
@@ -1591,13 +1854,33 @@ async fn the_notify_token_is_never_shown_or_logged() {
     let rx = Receiver::new().await;
     let token = "tok-NEVER-SHOWN-9f3";
     start_job(&f, Via::Rest, "tk", "read l", json!({ "stdin_open": true })).await;
-    let a = patch(&f, "tk", &[], &json!({ "notify": { "url": rx.url("/tk"), "token": token } })).await;
+    let a = patch(
+        &f,
+        "tk",
+        &[],
+        &json!({ "notify": { "url": rx.url("/tk"), "token": token } }),
+    )
+    .await;
     assert_eq!(a.status, 200, "{}", text(&a));
-    assert!(!text(&a).contains(token), "the PATCH answer shows the token");
-    assert_eq!(a.json()["notify"], json!({ "url": rx.url("/tk") }), "{}", text(&a));
+    assert!(
+        !text(&a).contains(token),
+        "the PATCH answer shows the token"
+    );
+    assert_eq!(
+        a.json()["notify"],
+        json!({ "url": rx.url("/tk") }),
+        "{}",
+        text(&a)
+    );
     until!("the callback", rx.at("/tk").len() == 1);
     // A refused notify's error does not echo its token either.
-    let a = patch(&f, "tk", &[], &json!({ "notify": { "url": "ftp://x/", "token": token } })).await;
+    let a = patch(
+        &f,
+        "tk",
+        &[],
+        &json!({ "notify": { "url": "ftp://x/", "token": token } }),
+    )
+    .await;
     assert_error(&a, 400, "invalid_notify");
     assert!(!text(&a).contains(token));
     let one = f.rest.call("GET", &u("tk", "", &[]), &[], b"").await;
@@ -1610,7 +1893,10 @@ async fn the_notify_token_is_never_shown_or_logged() {
     assert_eq!(stdin(&f, "tk", &["at=0"], b"\n").await.status, 200);
     until!("the end callback", rx.at("/tk").len() == 2);
     wait_ended(&f, "tk").await;
-    assert!(!f.execd.as_ref().unwrap().log().contains(token), "the token is in execd's log");
+    assert!(
+        !f.execd.as_ref().unwrap().log().contains(token),
+        "the token is in execd's log"
+    );
 }
 
 // ---- K1, K3 ---------------------------------------------------------------------------------
@@ -1639,7 +1925,10 @@ async fn concurrent_notify_and_seen_patches_never_lose_the_notify() {
     }
     // The last notify-carrying PATCH set /r{last}; no seen-only PATCH can have cleared it.
     let last = format!("/r{}", rounds - 1);
-    until!("the proof of reach at the last url", rx.at(&last).len() == 1);
+    until!(
+        "the proof of reach at the last url",
+        rx.at(&last).len() == 1
+    );
     assert_eq!(stdin(&f, "k1", &["at=0"], b"\n").await.status, 200);
     until!(
         "the end callback at the last notify's url",
@@ -1663,7 +1952,14 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
     let mut ended_seen = 0;
     for i in 0..40 {
         let id = format!("race{i}");
-        start_job(&f, Via::Rest, &id, "read l; exit 0", json!({ "stdin_open": true })).await;
+        start_job(
+            &f,
+            Via::Rest,
+            &id,
+            "read l; exit 0",
+            json!({ "stdin_open": true }),
+        )
+        .await;
         let (w, s) = tokio::join!(
             stdin(&f, &id, &["at=0"], b"\n"),
             send_signal(&f, Via::Rest, &id, "SIGTERM")
@@ -1675,7 +1971,10 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
                 assert_error(&s, 409, "job_ended");
                 ended_seen += 1;
             }
-            other => panic!("round {i}: signal racing the exit answered {other}: {}", text(&s)),
+            other => panic!(
+                "round {i}: signal racing the exit answered {other}: {}",
+                text(&s)
+            ),
         }
         // The job exists afterwards, and now a signal is deterministically refused as ended.
         wait_ended(&f, &id).await;

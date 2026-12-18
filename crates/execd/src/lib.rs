@@ -47,6 +47,7 @@ mod ledger;
 pub mod log;
 mod notify;
 mod proc;
+mod rest;
 mod ring;
 mod runas;
 mod spool;
