@@ -28,7 +28,7 @@ feedback, constraints).
 | Heartbeats | `Keepalive-Ping-Interval` header, as today | Silent command ≠ hung connection (J2). No new knob. |
 | Scope | `?scope=` query on every job route, default `""` | Scope is the job namespace (`id` is unique per scope). Simple users never see it (progressive disclosure); the URL still names one resource. |
 | Unknown fields | `400 unknown_field` | DOET constraint: today a typo (`"timeout"`) silently changes behaviour (INVENTORY-RPC §5.3). Strict input is free for a new surface. |
-| Contract | `GET /openapi.json` (root), generated from the REST handlers' Rust types; describes `/v1` and the RPC (`POST /`) | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
+| Contract | `GET /openapi.json` (root), a checked-in document (see "OpenAPI: decisions"); describes `/v1` and the RPC (`POST /`) | J13. Root is where tools look (Jakob). GET on the root is free: the RPC is POST-only. An embedder's hook still wins if it claims the path. |
 
 ## Exec
 
@@ -201,4 +201,17 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
 
 - Running file operations as `EXECD_RUN_AS`: reuse `--execd-run-as-helper` (`runas.rs`) or a per-op setfsuid thread. Measure both.
 - Search/list engine: native (`ignore` + `grep` crates, same rules as rg) versus spawning `rg`. Native removes a runtime dependency on `rg` being in the image.
-- OpenAPI generation (utoipa behind a feature, 3.1 vs Beyond's 3.0.3): decided when the contract is built.
+
+## OpenAPI: decisions
+
+- **Version 3.0.3.** Beyond's published guest document is 3.0.3, the widest code generator and client support is 3.0, and the one Rust
+  validator that parses a whole document into the spec's types (`openapiv3`) is 3.0. 3.1 adds nothing this API needs (`nullable: true` covers
+  the few nullable members).
+- **Checked in, not generated.** `src/rest/openapi.json` is the contract, served as `include_bytes!` static bytes (no schema library in the
+  default runtime graph, nothing built per request). A schema generator (utoipa) would link a second description of every type into the
+  build to produce a document that still needs hand-written summaries, error codes and shapes the handlers do not type (NDJSON frames, raw bodies).
+  The tests keep the file honest instead: it parses as OpenAPI 3.0 (`openapiv3`, a dev-dependency only), every `$ref` resolves, every operation has
+  a summary and description, every `/v1` error response lists its codes (`x-error-codes`), and the routes it lists are exactly the router's
+  (`resolve`): every `Op` documented once, and every other method on a documented path is `405` with the documented `Allow`.
+- **Left out on purpose:** `retire`/`commit`/`reopen` (see "Deliberately not on REST"): the RPC entry describes the other twelve job ops.
+- A change to a route, field or code edits `openapi.json` in the same change; the route-set test fails if a route is added without it.

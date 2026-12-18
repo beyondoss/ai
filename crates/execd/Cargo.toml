@@ -449,6 +449,8 @@ memchr = "2"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.
 stateright = "0.31.0"
 tempfile = "3"
+# Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
+openapiv3 = "2"
 
 # A/B comparison of execd against the reference endpoint, over HTTP on loopback.
 [[bench]]
