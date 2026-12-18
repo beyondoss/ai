@@ -80,6 +80,10 @@ Job response shapes (exact):
 - `429 too_many_writes` carries `Retry-After: 1`. Resizing an ended terminal → `409 job_ended`. Invalid `PATCH` values (incl. `kept:false`) → `400 invalid_request`.
 - `PATCH {notify}` triggers the RPC `keep`'s proof-of-reach callback (same `job_ended` body), then the one at the job's end.
 
+Ordering guarantee REST relies on: a job's end and its callback obligation are recorded in one step, before the end is
+visible (`jobs.rs:2855-2878`: `Ev::GroupEmpty` → `notify::change` → `bump`). So once a row reads `ended`, an owed callback
+is already counted in `Handle::activity().callbacks_owed`.
+
 Notify callbacks (J7): unchanged wire, retry table and redaction; set through `PATCH notify`.
 
 Cut:
@@ -122,6 +126,12 @@ Response shapes (exact; tests assert these and nothing looser):
 - **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object.
   `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
   `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.
+- **Paths and sizes**: `path` in a stat or `PUT` answer echoes the request's `path` as written. A directory's `size` is
+  `st_size`. Search `path` is relative to the requested directory (as list), or the path as requested when the root is a file.
+  Search `text` is `fs.rs` `clip`'s output exactly (500 characters plus its `… [truncated]` suffix), so agents see that a line
+  was cut, as ShellFs shows them today.
+- **Query errors**: missing `q`, bad regex or bad glob → `400 invalid_query`; a malformed number (`depth`, `limit`, `before`,
+  `after`, `offset`, `max`) → `400 invalid_request`.
 - **Symlinks on write/delete**: `PUT` writes through a symlink (ShellFs); `DELETE` removes the link itself, never its target.
 
 File statuses: `404 not_found` missing path; `400 is_directory` / `not_a_directory` wrong kind; `403 permission_denied` as
