@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use support::Execd;
-use support::http::{Answer, send};
-use tokio::io::AsyncWriteExt;
+use support::http::{Answer, parse, request, send};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ROUNDS: usize = 200;
 const BODY: usize = 256 * 1024;
@@ -48,6 +48,16 @@ async fn etag(a: SocketAddr, p: &Path) -> String {
     let r = send(a, "GET", &files_url(p), &[], b"").await;
     assert_eq!(r.status, 200, "GET {}: {}", p.display(), String::from_utf8_lossy(&r.body));
     r.header("ETag").expect("GET returns an ETag").to_string()
+}
+
+/// [`send`] for a large body: a server that answers early and closes (a missing route, a refused upload) breaks
+/// the write, which is its answer to read, not a harness failure.
+async fn send_big(a: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
+    let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
+    let _ = sock.write_all(&request(method, path, headers, body)).await;
+    let mut raw = Vec::new();
+    let _ = sock.read_to_end(&mut raw).await;
+    parse(&raw)
 }
 
 fn is_ok(r: &Answer) -> bool {
@@ -236,9 +246,10 @@ async fn drop_mid_body(a: SocketAddr, d: &Path, tar: &[u8], sent: usize) {
         tar.len()
     );
     let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
-    sock.write_all(head.as_bytes()).await.unwrap();
-    sock.write_all(&tar[..sent]).await.unwrap();
-    sock.flush().await.unwrap();
+    // The server may already have refused and closed; the drop is the point.
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(&tar[..sent]).await;
+    let _ = sock.flush().await;
     drop(sock);
 }
 
@@ -285,7 +296,7 @@ async fn dropped_upload_leaves_existing_target_unchanged() {
         drop_mid_body(a, &d, &tar, tar.len() / fraction).await;
         watch_all_or_nothing(&parent, &d, &prev, &[]);
     }
-    let r = send(a, "PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar).await;
+    let r = send_big(a, "PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar).await;
     assert!(is_ok(&r), "a full upload after the drops: {} {}", r.status, String::from_utf8_lossy(&r.body));
     assert_eq!(std::fs::read(d.join("big.bin")).unwrap().len(), 4 * 1024 * 1024);
     assert_eq!(std::fs::read(d.join("sub/f3.txt")).unwrap(), b"new 78 3");
@@ -307,7 +318,7 @@ async fn dropped_upload_leaves_new_target_absent() {
         drop_mid_body(a, &d, &tar, sent).await;
         watch_all_or_nothing(&parent, &d, &None, &[]);
     }
-    let r = send(a, "PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar).await;
+    let r = send_big(a, "PUT", &archive_url(&d), &[("Content-Type", "application/x-tar")], &tar).await;
     assert!(is_ok(&r), "a full upload after the drops: {} {}", r.status, String::from_utf8_lossy(&r.body));
 }
 
@@ -333,7 +344,7 @@ async fn corrupt_tar_is_400_and_leaves_nothing() {
 
     for (what, body) in [("bad checksum", bad_sum), ("garbage header mid-archive", garbage_mid), ("not a tar", junk)] {
         for target in [&existing, &absent] {
-            let r = send(a, "PUT", &archive_url(target), &[("Content-Type", "application/x-tar")], &body).await;
+            let r = send_big(a, "PUT", &archive_url(target), &[("Content-Type", "application/x-tar")], &body).await;
             assert_eq!(r.status, 400, "{what}: {}", String::from_utf8_lossy(&r.body));
             let code = r.json()["error"]["code"].as_str().unwrap_or("").to_string();
             assert!(!code.is_empty(), "{what}: standard error shape");
