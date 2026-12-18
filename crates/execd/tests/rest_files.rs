@@ -2351,6 +2351,55 @@ async fn archive_put_of_a_file_over_a_directory_is_409_and_touches_nothing() {
     assert_eq!(names(&fx.work), ["dest"], "no staging directory is left");
 }
 
+/// A tree `tar` cannot finish reading (a file its owner cannot open) must not read as a whole archive: the
+/// `200` is already sent when `tar` fails, so the stream must end in a way a client's `tar -x` refuses. Three trees:
+/// one where the failure comes after some members (the stream stops inside a member), one where it comes first
+/// and one where what was sent ends between two members (a stream that just stopped there reads as a whole
+/// archive that lost its end marker).
+/// Needs a user that mode 000 locks out, so not root.
+/// row: 25
+#[tokio::test]
+async fn archive_get_that_fails_midway_does_not_end_as_a_whole_archive() {
+    for (label, readable, dirs) in [
+        ("after a member", true, 0),
+        ("first", false, 0),
+        // Seven empty directories: the held-back tail starts at a header, so what was sent ends between members.
+        ("at a header boundary", false, 7),
+    ] {
+        let fx = Fx::new();
+        std::fs::create_dir_all(fx.p("src")).unwrap();
+        for i in 0..dirs {
+            std::fs::create_dir(fx.p(&format!("src/d{i}"))).unwrap();
+        }
+        if readable {
+            std::fs::write(fx.p("src/a.txt"), b"readable").unwrap();
+        }
+        std::fs::write(fx.p("src/b.txt"), b"unreadable").unwrap();
+        std::fs::set_permissions(fx.p("src/b.txt"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        assert!(
+            std::fs::read(fx.p("src/b.txt")).is_err(),
+            "this test needs a user that mode 000 locks out (not root)"
+        );
+        let a = fx
+            .get("/v1/files/archive", &[("path", &fx.rel("src"))], &[])
+            .await;
+        assert_eq!(a.status, 200, "{label}");
+        let mut tar = Command::new("tar")
+            .args(["-tf", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        tar.stdin.take().unwrap().write_all(&a.body).unwrap();
+        assert!(
+            !tar.wait().unwrap().success(),
+            "{label}: an archive that tar could not finish reads as whole"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Identity: the run-as user (rows 18-25)
 // ---------------------------------------------------------------------------------------------
