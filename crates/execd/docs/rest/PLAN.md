@@ -27,6 +27,13 @@ Each lane owns disjoint files, so lanes run in parallel after I0.
 | A | `src/rest/archive.rs`, journal + recovery, `archive_apply` fault point in `src/fault.rs`, plus `fault::park("archive_before_commit")` so W1's test proves a same-path PUT arrived and waited (today it can only show the PUT had not answered) | archive tests, K5 tests incl. crash roll-forward; tighten `a_write_inside_a_live_upload_waits_for_its_commit` to use the park |
 | O | `src/rest/openapi.rs` (+ the generator behind a feature) | row 26; document validates; lists every route; no schema library in the default runtime graph |
 
+## The document matches the answers
+
+`openapi.json` is checked in, so its schemas can drift from what the handlers send. The e2e helper (`tests/support/rest.rs`)
+validates every REST response the suite receives (status, headers named in the document, JSON body) against the document's
+response schema for that operation, and fails the test on a mismatch. Mutation: change one field in a handler's answer and in
+the document separately; each turns the suite red.
+
 ## Provider legs
 
 execd's README claims conformance "live on AWS Fargate and E2B", whose kernels (6.1.188, 6.1.158) lack things this host
