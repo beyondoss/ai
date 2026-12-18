@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 pub mod baseline;
 pub mod http;
+pub mod rest;
 
 use beyond_test_support::ports;
 
