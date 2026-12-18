@@ -501,7 +501,7 @@ seconds (CI kills a test at 180s): `REUSE` (one scope, one id, two jobs, one cli
 `SCOPES` (two scopes that both use one id), `IDS` (two ids in one scope), `STREAMS` (one job, two clients, a two-byte ring), `SLOW` (a `remove`/`wipe` that decides and takes as two steps, other clients' removals and restarts of the id between), `KEYED` (two keys, two specs, two ids, two jobs: a keyed start sent again at any later point, which is the retry of a lost answer, across a restart of execd, a removal and another key's record). Properties: J1 an id is the claim (a start never replaces a job in the table), J2 no
 operation resolves another scope's job, J3 a removed job never answers again (and a stream never follows a later job of its id),
 J4 an ended job never changes, J5 output offsets only move forward over what is held, J6 a kept job never dies with a held client,
-J7 a job leaves only with its group empty, J8 no signal reaches an ended job, J9 a stream follows the job it attached to, never a later job of its id, J10 a take removes only the job that was checked, never its key's successor, J11 (OS boundary, below), K1 a keyed start never runs a second job for its key and spec, K2 a replay names the job started under its key and spec and a key used for another spec never starts, K3 (liveness, `k = 1`) a retry of a keyed start whose job is in the table is answered with it and a fresh key on a free id starts, K4 a start with no key never replays, L1 an ended job can always be removed, L2 an ended
+J7 a job leaves only with its group empty, J8 no signal reaches an ended job, PT1 a patch's `keep`, `seen` and `notify` land together as sent (a `seen` never drops a `notify`; `Ev::Patch`, one event for the RPC's `keep` and `seen` and REST's `PATCH`), PT2 a `DELETE ?mark=` stops and takes only the incarnation named (`Ev::Stop { mark_ok }`, decided with the job's mark under its lock, taken by the cell), PT3 a refused `signal` or `stop` says why (`Act::Refused { why: Ended | Absent }`, `Act::Mismatch`) as the world was, J9 a stream follows the job it attached to, never a later job of its id, J10 a take removes only the job that was checked, never its key's successor, J11 (OS boundary, below), K1 a keyed start never runs a second job for its key and spec, K2 a replay names the job started under its key and spec and a key used for another spec never starts, K3 (liveness, `k = 1`) a retry of a keyed start whose job is in the table is answered with it and a fresh key on a free id starts, K4 a start with no key never replays, L1 an ended job can always be removed, L2 an ended
 job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs.rs` stops calling the kernel or writes job state
 outside it. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
 
@@ -521,6 +521,9 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_disconnect_kills_kept`           | J6                                                                                    |
 | `mut_remove_live`                     | J7                                                                                    |
 | `mut_signal_ended`                    | J8                                                                                    |
+| `mut_patch_drops_notify`              | PT1 (K1; `patch_signal_and_stop_say_what_they_did`; Verus `post_life`)                |
+| `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
+| `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |
@@ -569,6 +572,9 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_disconnect_kills_kept`           | J6                                                                                    |
 | `mut_remove_live`                     | J7                                                                                    |
 | `mut_signal_ended`                    | J8                                                                                    |
+| `mut_patch_drops_notify`              | PT1 (K1; `patch_signal_and_stop_say_what_they_did`; Verus `post_life`)                |
+| `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
+| `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |

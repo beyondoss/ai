@@ -23,7 +23,7 @@
 //! | [`Ev::Spawned`] | `Spawning` → `Running` |
 //! | [`Ev::ShellExit`] | `Running` → `Exited` (the shell is gone, its group lives); any other phase: nothing |
 //! | [`Ev::GroupEmpty`] | `Running` or `Exited` → `Ended` once, with the code, signal and time; stdin closes; a callback is owed only if the job is not removed; an ended job never changes |
-//! | [`Ev::Keep`] / [`Ev::Seen`] | `Held` → `Kept` (never back); `seen` is what the model has been shown |
+//! | [`Ev::Patch`] | `Held` → `Kept` (never back); `seen` is what the model has been shown |
 //! | [`Ev::Taken`] | the table let the job go: `removed`, final; the shell drops its notifier and stdin |
 //! | [`Ev::Push`] | a pump's bytes are stored unless the job is removed |
 //! | [`Ev::Signal`] | a group is signalled only while the job is running and has a group (a number of an ended job may be reused) |
@@ -414,6 +414,8 @@ pub struct State {
     pub started: u64,
     /// Its terminal, if it has one.
     pub term: Term,
+    /// The job has a notify target (the latest `keep`'s, or a `PATCH`'s). The target itself is the shell's.
+    pub notify: bool,
 }
 
 /// The state a job is read in: `read` and `list` name it.
@@ -466,6 +468,7 @@ impl State {
             s.started == started,
             pty is None <==> s.term is No,
             pty is Some ==> s.term == (Term::Open { size: pty.unwrap(), applied: true }),
+            !s.notify,
     {
         State {
             phase: Phase::Spawning,
@@ -481,6 +484,7 @@ impl State {
                 None => Term::No,
                 Some(size) => Term::Open { size, applied: true },
             },
+            notify: false,
         }
     }
 
@@ -614,22 +618,24 @@ pub enum Ev {
         signal: Option<i32>,
         now: u64,
     },
-    /// `keep`: the job is the endpoint's. `seen` replaces the offset when given.
-    Keep {
-        num: Option<u64>,
-        kind: Option<String>,
+    /// One change of a job's attributes, whole: `keep` (the job is the endpoint's), `seen` (the offset
+    /// the model has been shown) and `notify` (keep, set or clear its target) land together or not at
+    /// all, so a `seen` can never drop a `notify` and neither of two concurrent patches is lost. The RPC's
+    /// `keep` is a patch with `Set` or `Clear`, its `seen` one with `Keep`.
+    Patch {
+        keep: Option<Keeping>,
         seen: Option<u64>,
+        notify: Notify,
     },
-    /// `seen`: the model has been shown output up to `offset`.
-    Seen { offset: u64 },
     /// The table let the job go.
     Taken,
     /// A pump has bytes for the ring.
     Push,
     /// `signal` names the job.
     Signal,
-    /// `kill` or `wipe` names the job.
-    Stop,
+    /// `kill`, `wipe` or a `DELETE` names the job. `mark_ok`: the request's mark (if it named one) is this
+    /// incarnation's, decided with this job's mark under the same lock as the stop (K2).
+    Stop { mark_ok: bool },
     /// `remove` (`ended_counts`) or `kill`/`wipe` with remove names the job. `empty`: its group was
     /// observed empty.
     Remove { empty: bool, ended_counts: bool },
@@ -639,6 +645,32 @@ pub enum Ev {
     Resize { size: Size },
     /// The terminal's keeper is gone (its connection closed with no job end).
     Hangup,
+}
+
+/// What a patch does to the job's notify target: leave it (the field is absent), set it, or clear it (`null`).
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Notify {
+    Keep,
+    Set,
+    Clear,
+}
+
+/// What a patch's `keep` makes of the job: the endpoint's, with its number and kind.
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Keeping {
+    pub num: Option<u64>,
+    pub kind: Option<String>,
+}
+
+/// Why a signal or a stop did nothing (K3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Unsent {
+    /// The job has ended: its group's number may name another process now.
+    Ended,
+    /// The job has no group yet (it is spawning): there is nothing to signal.
+    Absent,
 }
 
 /// What the shell does, under the job's lock.
@@ -678,8 +710,13 @@ pub enum Act {
     Release {
         close_term: bool,
     },
-    /// `keep` recorded: feed notify's kernel.
-    Kept,
+    /// A patch recorded. `feed`: it carried a `keep` or touched `notify`, so notify's kernel is fed the
+    /// job's `notify` as it is now (an earlier proof in flight is abandoned or replaced).
+    Patched { feed: bool },
+    /// A `signal` or `stop` that reached nothing, and why. Never silent (K3).
+    Refused { why: Unsent },
+    /// A stop that named another incarnation's mark: nothing was stopped (K2).
+    Mismatch,
 }
 
 /// How far a job is on its one way: `Spawning` 0, `Running` 1, `Exited` 2, `Ended` 3.
@@ -697,6 +734,15 @@ pub open spec fn phase_rank(p: Phase) -> int {
 pub open spec fn removable(old: State, ev: Ev) -> bool {
     ev is Remove && ((ev->Remove_ended_counts && old.phase is Ended)
         || (pgid_s(old) != 0 && ev->Remove_empty))
+}
+
+/// K1: a job's notify target after a patch: `Keep` leaves it, `Set` gives it, `Clear` takes it.
+pub open spec fn notify_after(had: bool, n: Notify) -> bool {
+    match n {
+        Notify::Keep => had,
+        Notify::Set => true,
+        Notify::Clear => false,
+    }
 }
 
 /// What `step` promises about the job's life: J4 (an ended job never changes), one way only, final
@@ -726,15 +772,21 @@ pub open spec fn post_life(old: State, ev: Ev, s: State) -> bool {
     &&& (old.removed ==> s.removed)
     &&& (s.removed != old.removed ==> ev is Taken)
     &&& (ev is Taken ==> s.removed)
-    // `Kept` never goes back; only `Keep` changes the claim.
+    // `Kept` never goes back; only a `Patch` with a `keep` changes the claim.
     &&& (old.claim is Kept ==> s.claim is Kept)
-    &&& (s.claim != old.claim ==> ev is Keep)
-    &&& (ev is Keep ==> s.claim == (Claim::Kept { num: ev->Keep_num, kind: ev->Keep_kind }))
-    // The offset moves only by `Keep` and `Seen`; the start time never changes.
-    &&& (ev is Seen ==> s.seen == ev->Seen_offset)
-    &&& (s.seen != old.seen ==> (ev is Keep || ev is Seen))
-    &&& (ev is Keep ==> s.seen == (match ev->Keep_seen { Some(o) => o, None => old.seen }))
+    &&& (s.claim != old.claim ==> (ev is Patch && ev->Patch_keep is Some))
+    &&& (ev is Patch && ev->Patch_keep is Some ==> s.claim == (Claim::Kept {
+        num: ev->Patch_keep->Some_0.num,
+        kind: ev->Patch_keep->Some_0.kind,
+    }))
+    // The offset moves only by a `Patch` that carries one; the start time never changes.
+    &&& (ev is Patch ==> s.seen == (match ev->Patch_seen { Some(o) => o, None => old.seen }))
+    &&& (!(ev is Patch) ==> s.seen == old.seen)
     &&& s.started == old.started
+    // K1: the notify target changes only by a `Patch`, exactly as it says: a `Keep` leaves it (a `seen`
+    // never drops it), `Set` and `Clear` give it and take it, whatever else the patch carries.
+    &&& (!(ev is Patch) ==> s.notify == old.notify)
+    &&& (ev is Patch ==> s.notify == notify_after(old.notify, ev->Patch_notify))
     // T: a job's terminal is fixed at birth (`No`), `Open` goes to `Gone` and never back, and it is
     // `Gone` only by a hangup, the job's end or its removal. Its size changes only by a `Resize`
     // inside the bounds, and the size of a `Gone` terminal is the one it had.
@@ -776,7 +828,10 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     &&& ((old.phase is Spawning || old.phase is Ended) && ev is GroupEmpty ==> act is Nothing)
     &&& (old.phase is Running && ev is ShellExit ==> act is Exited)
     &&& (!(old.phase is Running) && ev is ShellExit ==> act is Nothing)
-    &&& (ev is Keep ==> act is Kept)
+    // K1: a patch owes notify's kernel a feed exactly when it kept the job or touched `notify`.
+    &&& (ev is Patch ==> act == (Act::Patched {
+        feed: ev->Patch_keep is Some || !(ev->Patch_notify is Keep),
+    }))
     // J6: only a held start's connection, with nobody having kept the job, and the job still
     // running, kills; a kept job never dies with a client.
     &&& (act is Kill ==> (ev is Disconnect && ev->Disconnect_hold && old.claim is Held
@@ -795,8 +850,21 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     // J8: a group is signalled only while the job has one and has not ended.
     &&& (act is Signal ==> (ev is Signal && !(old.phase is Ended) && pgid_s(old) != 0))
     &&& (ev is Signal ==> ((act is Signal) <==> (!(old.phase is Ended) && pgid_s(old) != 0)))
-    &&& (ev is Stop ==> ((act is Stop) <==> !(old.phase is Ended)))
-    &&& (act is Stop ==> ev is Stop)
+    // K3: a signal that reaches nothing says why: the job ended, or it has no group yet.
+    &&& (ev is Signal && !(act is Signal) ==> act == (Act::Refused {
+        why: if old.phase is Ended { Unsent::Ended } else { Unsent::Absent },
+    }))
+    // K2: a stop is of the incarnation named: another's mark stops nothing (and says so), whatever its
+    // phase; this one's stops unless it has ended, and then says why.
+    &&& (ev is Stop && !ev->Stop_mark_ok ==> act is Mismatch)
+    &&& (ev is Stop && ev->Stop_mark_ok ==> (if old.phase is Ended {
+        act == (Act::Refused { why: Unsent::Ended })
+    } else {
+        act is Stop
+    }))
+    &&& (act is Stop ==> (ev is Stop && ev->Stop_mark_ok))
+    &&& (act is Mismatch ==> (ev is Stop && !ev->Stop_mark_ok))
+    &&& (act is Refused ==> (ev is Signal || ev is Stop))
     // T1: a resize reaches a terminal only while its job has not ended and its terminal is open; the
     // spawn applies one recorded while spawning, and a running job's resize is applied at once.
     &&& (act is Resize ==> ((ev is Resize || ev is Spawned) && !(old.phase is Ended) && old.term is Open
@@ -894,17 +962,20 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
             }
             Act::Ended { notify: !s.removed, close_term }
         },
-        Ev::Keep { num, kind, seen } => {
-            s.claim = Claim::Kept { num, kind };
-            s.seen = match seen {
-                Some(o) => o,
-                None => s.seen,
+        Ev::Patch { keep, seen, notify } => {
+            let feed = keep.is_some() || !matches!(notify, Notify::Keep);
+            if let Some(Keeping { num, kind }) = keep {
+                s.claim = Claim::Kept { num, kind };
+            }
+            if let Some(o) = seen {
+                s.seen = o;
+            }
+            s.notify = match notify {
+                Notify::Keep => s.notify && !(cfg!(feature = "mut_patch_drops_notify") && seen.is_some()),
+                Notify::Set => true,
+                Notify::Clear => false,
             };
-            Act::Kept
-        },
-        Ev::Seen { offset } => {
-            s.seen = offset;
-            Act::Nothing
+            Act::Patched { feed }
         },
         Ev::Taken => {
             s.removed = true;
@@ -928,13 +999,17 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
             let running = !s.ended() && s.pgid() != 0;
             if running || cfg!(feature = "mut_signal_ended") && s.pgid() != 0 {
                 Act::Signal
+            } else if s.ended() != cfg!(feature = "mut_refusal_reason_swapped") {
+                Act::Refused { why: Unsent::Ended }
             } else {
-                Act::Nothing
+                Act::Refused { why: Unsent::Absent }
             }
         },
-        Ev::Stop => {
-            if s.ended() {
-                Act::Nothing
+        Ev::Stop { mark_ok } => {
+            if !mark_ok && !cfg!(feature = "mut_stop_ignores_mark") {
+                Act::Mismatch
+            } else if s.ended() {
+                Act::Refused { why: Unsent::Ended }
             } else {
                 Act::Stop
             }
@@ -1197,7 +1272,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
         r.1 is Adopt && r.0.term is Open ==> (keeper is Answered && s.term is Open),
         s.term is No ==> r.0.term is No,
 {
-    let State { phase, claim, seen, removed, started, term } = s;
+    let State { phase, claim, seen, removed, started, term, notify } = s;
     // K11: the intent's process, if its spawn happened and its group's save did not, is found by its mark.
     let sweep = if keyed && !removed && matches!(phase, Phase::Spawning) && !cfg!(feature = "mut_orphan_survives") {
         Sweep::KillMarked
@@ -1246,16 +1321,17 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                         removed,
                         started,
                         term: closed,
+                        notify,
                     },
                     Recovery::Restore,
                     sweep,
                 )
             } else {
-                (State { phase: Phase::Spawning, claim, seen, removed, started, term }, Recovery::Drop, sweep)
+                (State { phase: Phase::Spawning, claim, seen, removed, started, term, notify }, Recovery::Drop, sweep)
             }
         },
         Phase::Ended { pgid, code, signal, at, shell_told } => (
-            State { phase: Phase::Ended { pgid, code, signal, at, shell_told }, claim, seen, removed, started, term: closed },
+            State { phase: Phase::Ended { pgid, code, signal, at, shell_told }, claim, seen, removed, started, term: closed, notify },
             if cfg!(feature = "mut_recover_reends_ended") && !alive {
                 Recovery::Drop
             } else {
@@ -1265,9 +1341,9 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
         ),
         Phase::Running { pgid } => {
             if removed {
-                (State { phase: Phase::Running { pgid }, claim, seen, removed, started, term }, Recovery::Drop, Sweep::Nothing)
+                (State { phase: Phase::Running { pgid }, claim, seen, removed, started, term, notify }, Recovery::Drop, Sweep::Nothing)
             } else if (alive && !cfg!(feature = "mut_recover_drops_live")) || cfg!(feature = "mut_recover_adopts_gone") {
-                (State { phase: Phase::Running { pgid }, claim, seen, removed, started, term: adopted }, Recovery::Adopt, Sweep::Nothing)
+                (State { phase: Phase::Running { pgid }, claim, seen, removed, started, term: adopted, notify }, Recovery::Adopt, Sweep::Nothing)
             } else {
                 (
                     State {
@@ -1277,6 +1353,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                         removed,
                         started,
                         term: closed,
+                        notify,
                     },
                     Recovery::Restore,
                     Sweep::Nothing,
@@ -1285,9 +1362,9 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
         },
         Phase::Exited { pgid, code, signal } => {
             if removed {
-                (State { phase: Phase::Exited { pgid, code, signal }, claim, seen, removed, started, term }, Recovery::Drop, Sweep::Nothing)
+                (State { phase: Phase::Exited { pgid, code, signal }, claim, seen, removed, started, term, notify }, Recovery::Drop, Sweep::Nothing)
             } else if (alive && !cfg!(feature = "mut_recover_drops_live")) || cfg!(feature = "mut_recover_adopts_gone") {
-                (State { phase: Phase::Exited { pgid, code, signal }, claim, seen, removed, started, term: adopted }, Recovery::Adopt, Sweep::Nothing)
+                (State { phase: Phase::Exited { pgid, code, signal }, claim, seen, removed, started, term: adopted, notify }, Recovery::Adopt, Sweep::Nothing)
             } else {
                 let kept = !cfg!(feature = "mut_recover_forgets_shell_status");
                 (
@@ -1304,6 +1381,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                         removed,
                         started,
                         term: closed,
+                        notify,
                     },
                     Recovery::Restore,
                     Sweep::Nothing,

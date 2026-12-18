@@ -45,7 +45,7 @@ use crate::http::{self, Line, Request, Resp};
 use crate::job_kernel::{
     self as kernel, Act, Admit, Alive, Attach, Begin, Ev, Follow, Gate, Keeper, Kind, Launch,
     Persist, Pick, Rec, Recovery, Refusal, Removal, Replied, Resizable, Sink as Dest, Size, Sweep,
-    Term,
+    Term, Unsent,
 };
 use crate::ledger::{Entry, Idem, Ledger, Saved};
 use crate::notify::{self, Notifier, NotifyTarget};
@@ -915,7 +915,7 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
         .into_iter()
         .filter_map(|(_, c)| {
             let mut j = locked(&c);
-            let act = kernel::step(&mut j.k, Ev::Stop);
+            let act = kernel::step(&mut j.k, Ev::Stop { mark_ok: true });
             (act == Act::Stop).then(|| (j.pg(), j.mark.clone()))
         })
         .collect();
@@ -1497,10 +1497,9 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 let Some(cell) = jobs.get(&key(id)) else {
                     continue;
                 };
-                let mut j = locked(&cell);
-                if kernel::step(&mut j.k, Ev::Signal) == Act::Signal {
+                if let Ok(target) = signal_target(&cell) {
                     sent.push(id.clone());
-                    targets.push((j.pg(), j.mark.clone()));
+                    targets.push(target);
                 }
             }
             proc::off_runtime(move || {
@@ -1524,7 +1523,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 .filter_map(|(k, c)| {
                     let (stop, pgid, mark) = {
                         let mut j = locked(&c);
-                        let act = kernel::step(&mut j.k, Ev::Stop);
+                        let act = kernel::step(&mut j.k, Ev::Stop { mark_ok: true });
                         (act == Act::Stop, j.pg(), j.mark.clone())
                     };
                     stop.then_some((k, c, pgid, mark))
@@ -1748,6 +1747,67 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
     http::json_response(200, &json!({ "cols": size.cols, "rows": size.rows }))
 }
 
+/// What a patch does to the job's notify target (K1): the target itself is the shell's, the decision
+/// to leave it, set it or clear it is the kernel's ([`Ev::Patch`]).
+pub(crate) enum NotifyPatch {
+    Keep,
+    Set(NotifyTarget),
+    Clear,
+}
+
+/// One change of a job's attributes (K1): `keep`, `seen` and `notify` land together under the job's lock.
+/// The RPC's `keep` is `Set` or `Clear` with `keep` (and maybe `seen`), its `seen` is `Keep` with `seen`.
+pub(crate) struct Patch {
+    pub keep: Option<kernel::Keeping>,
+    pub seen: Option<u64>,
+    pub notify: NotifyPatch,
+}
+
+/// Apply `patch` to the job at `key`: `false` when the table has no such job. A patch that kept the job
+/// bumps the activity and saves the ledger.
+pub(crate) async fn patch_job(ctx: &Arc<Ctx>, key: Key, patch: Patch) -> bool {
+    let Some(cell) = ctx.jobs.get(&key) else {
+        return false;
+    };
+    let kept = patch.keep.is_some();
+    {
+        let mut j = locked(&cell);
+        let (notify, target) = match patch.notify {
+            NotifyPatch::Keep => (kernel::Notify::Keep, None),
+            NotifyPatch::Set(t) => (kernel::Notify::Set, Some(t)),
+            NotifyPatch::Clear => (kernel::Notify::Clear, None),
+        };
+        let act = kernel::step(
+            &mut j.k,
+            Ev::Patch {
+                keep: patch.keep,
+                seen: patch.seen,
+                notify,
+            },
+        );
+        // The kernel decided whether the job has a target; the shell holds it.
+        if let Some(t) = target {
+            j.notify = Some(t);
+        } else if !j.k.notify {
+            j.notify = None;
+        }
+        debug_assert_eq!(j.notify.is_some(), j.k.notify);
+        // The latest keep governs (N6): with notify it replaces the job's (and its proof abandons
+        // whatever was in flight), without it removes it.
+        if act == (Act::Patched { feed: true }) {
+            let event = exec_notify::Event::Keep {
+                notify: j.k.notify,
+            };
+            notify::feed(ctx, &cell, &key, &mut j, event);
+        }
+    }
+    if kept {
+        ctx.jobs.bump_activity();
+        ctx.save_jobs().await;
+    }
+    true
+}
+
 /// `keep` (the job is the endpoint's now, with its `notify`) and `seen` (how much output the model
 /// has been shown).
 async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
@@ -1756,44 +1816,133 @@ async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
     // recorded (N4, N5). The reason never quotes the token.
     let notify = match (&job.notify, keep) {
         (Some(n), true) => match notify::parse_notify(n) {
-            Ok(t) => Some(t),
+            Ok(t) => NotifyPatch::Set(t),
             Err(why) => {
                 return http::error_response(400, &format!("refused notify: {why}"));
             }
         },
-        _ => None,
+        (None, true) => NotifyPatch::Clear,
+        _ => NotifyPatch::Keep,
     };
-    let key = (job.scope.clone(), job.id.clone());
-    let Some(cell) = ctx.jobs.get(&key) else {
-        return http::error_response(404, "no such job");
-    };
-    {
-        let mut j = locked(&cell);
-        if keep {
-            kernel::step(
-                &mut j.k,
-                Ev::Keep {
-                    num: job.num,
-                    kind: job.kind.clone(),
-                    seen: job.seen,
-                },
-            );
-            // The latest keep governs (N6): with notify it replaces the job's (and its proof abandons
-            // whatever was in flight), without it removes it.
-            let event = exec_notify::Event::Keep {
-                notify: notify.is_some(),
-            };
-            j.notify = notify;
-            notify::feed(ctx, &cell, &key, &mut j, event);
-        } else {
-            kernel::step(&mut j.k, Ev::Seen { offset: job.offset });
+    let patch = if keep {
+        Patch {
+            keep: Some(kernel::Keeping {
+                num: job.num,
+                kind: job.kind.clone(),
+            }),
+            seen: job.seen,
+            notify,
         }
-    }
-    if keep {
-        ctx.jobs.bump_activity();
-        ctx.save_jobs().await;
+    } else {
+        Patch {
+            keep: None,
+            seen: Some(job.offset),
+            notify,
+        }
+    };
+    if !patch_job(ctx, (job.scope.clone(), job.id.clone()), patch).await {
+        return http::error_response(404, "no such job");
     }
     http::json_response(200, &json!({}))
+}
+
+/// What a `signal` of one job came to (K3): the kernel's reason, never a lookup after the fact.
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "the REST job handlers call it")]
+pub(crate) enum Signalled {
+    Sent,
+    /// The job ended (its group's number may name another process now).
+    Ended,
+    /// The job has no group yet.
+    Absent,
+    /// The table has no such job.
+    NoJob,
+}
+
+/// The group to signal for `cell`'s job, or why there is none: the kernel decides under the job's lock.
+fn signal_target(cell: &JobCell) -> Result<(proc::Pg, String), Unsent> {
+    let mut j = locked(cell);
+    match kernel::step(&mut j.k, Ev::Signal) {
+        Act::Signal => Ok((j.pg(), j.mark.clone())),
+        Act::Refused { why } => Err(why),
+        other => unreachable!("a signal is sent or refused, not {other:?}"),
+    }
+}
+
+/// `signal` one job (K3).
+#[allow(dead_code, reason = "the REST job handlers call it")]
+pub(crate) async fn signal_job(ctx: &Arc<Ctx>, key: &Key, sig: Signal) -> Signalled {
+    let Some(cell) = ctx.jobs.get(key) else {
+        return Signalled::NoJob;
+    };
+    match signal_target(&cell) {
+        Ok((g, m)) => {
+            proc::off_runtime(move || proc::signal_job(g, &m, sig)).await;
+            Signalled::Sent
+        }
+        Err(Unsent::Ended) => Signalled::Ended,
+        Err(Unsent::Absent) => Signalled::Absent,
+    }
+}
+
+/// What a `DELETE` of one job came to (K2).
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "the REST job handlers call it")]
+pub(crate) enum Deleted {
+    /// Stopped if it ran, out of the table.
+    Gone,
+    /// The table has no such job.
+    NoJob,
+    /// The mark named another incarnation: nothing was stopped or removed.
+    Mismatch,
+    /// Processes of the job outlived the stop: the job stays (fail loud).
+    Survivors(Vec<u32>),
+}
+
+/// Stop and remove the incarnation of `key` that `mark` names (any, with none), as one decision (K2):
+/// the mark is checked against the very job whose group is stopped and whose entry is taken, under the
+/// job's lock and by the cell, never by the id again, so a job started under the same id between the
+/// steps is neither stopped nor taken.
+#[allow(dead_code, reason = "the REST job handlers call it")]
+pub(crate) async fn delete_job(
+    ctx: &Arc<Ctx>,
+    key: &Key,
+    mark: Option<&str>,
+    grace: Duration,
+) -> Deleted {
+    let Some(cell) = ctx.jobs.get(key) else {
+        return Deleted::NoJob;
+    };
+    let (act, pg, jmark) = {
+        let mut j = locked(&cell);
+        let mark_ok = kernel::mark_ok(&mark.map(str::to_string), &j.mark);
+        let act = kernel::step(&mut j.k, Ev::Stop { mark_ok });
+        (act, j.pg(), j.mark.clone())
+    };
+    match act {
+        Act::Mismatch => return Deleted::Mismatch,
+        Act::Stop => {
+            let one = [(pg, jmark.clone())];
+            stop_jobs(&one, grace).await;
+            let left = proc::job_members_async(pg.id, &jmark).await;
+            if !left.is_empty() {
+                ctx.jobs.bump();
+                return Deleted::Survivors(left);
+            }
+        }
+        // Ended: nothing to stop; the removal below counts an ended job.
+        Act::Refused { why: Unsent::Ended } => {}
+        other => unreachable!("a stop is made, refused as ended or a mismatch, not {other:?}"),
+    }
+    if !removable(&cell, false).await {
+        // Something entered the group after the check: the job stays, and it says so.
+        let left = proc::job_members_async(pg.id, &jmark).await;
+        ctx.jobs.bump();
+        return Deleted::Survivors(left);
+    }
+    ctx.jobs.remove(ctx, &[(key.clone(), cell)]).await;
+    ctx.jobs.bump();
+    Deleted::Gone
 }
 
 /// The terminal's size a start asked for: `Ok(None)` for none, `Err` for one that is not two integers

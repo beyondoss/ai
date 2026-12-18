@@ -58,6 +58,15 @@ mut_disconnect_kills_kept = [
 mut_remove_live = [
   "beyond-execd-jobs/mut_remove_live",
 ] # a job is taken out with its group alive (J7)
+mut_patch_drops_notify = [
+  "beyond-execd-jobs/mut_patch_drops_notify",
+]
+mut_stop_ignores_mark = [
+  "beyond-execd-jobs/mut_stop_ignores_mark",
+]
+mut_refusal_reason_swapped = [
+  "beyond-execd-jobs/mut_refusal_reason_swapped",
+]
 mut_signal_ended = [
   "beyond-execd-jobs/mut_signal_ended",
 ] # `signal` reaches an ended job's group, whose number may be reused (J8)
