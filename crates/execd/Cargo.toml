@@ -42,6 +42,7 @@ mut_fence_orphan_survives = [
 mut_fence_kill_group_only = []
 # `file_kernel::decide` skips the `If-Match` test (K4; `tests/file_commit_model.rs` and `tests/rest_files_races.rs` go red).
 mut_file_commit_ignores_if_match = []
+mut_lock_ignores_descendants = []
 mut_start_overwrites = [
   "beyond-execd-jobs/mut_start_overwrites",
 ] # a start of a key in the table replaces it (J1)

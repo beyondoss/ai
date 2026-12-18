@@ -295,3 +295,98 @@ fn the_mutation_turns_its_property_red() {
         assert!(hit.is_empty(), "{hit:?}");
     }
 }
+
+// ---- K5: the path lock the file writes and the archive upload share -------------------------------------------
+
+mod lock {
+    use super::{Checker, Model, Property};
+    use execd::file_kernel::lock_conflict;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Ph {
+        Idle,
+        Held,
+        Done,
+    }
+
+    /// Who wants which path: an archive upload to `/D`, writes under and beside it.
+    #[derive(Clone, Debug)]
+    pub struct Cfg(pub Vec<&'static str>);
+
+    impl Model for Cfg {
+        type State = Vec<Ph>;
+        type Action = (usize, bool); // (actor, true = take, false = release)
+
+        fn init_states(&self) -> Vec<Vec<Ph>> {
+            vec![vec![Ph::Idle; self.0.len()]]
+        }
+
+        fn actions(&self, s: &Vec<Ph>, out: &mut Vec<(usize, bool)>) {
+            for (i, p) in s.iter().enumerate() {
+                match p {
+                    // The lock grants exactly when the kernel says no holder conflicts.
+                    Ph::Idle => {
+                        let want = Path::new(self.0[i]);
+                        let free = s.iter().enumerate().all(|(j, q)| {
+                            *q != Ph::Held || !lock_conflict(Path::new(self.0[j]), want)
+                        });
+                        if free {
+                            out.push((i, true));
+                        }
+                    }
+                    Ph::Held => out.push((i, false)),
+                    Ph::Done => {}
+                }
+            }
+        }
+
+        fn next_state(&self, s: &Vec<Ph>, (i, take): (usize, bool)) -> Option<Vec<Ph>> {
+            let mut n = s.clone();
+            n[i] = if take { Ph::Held } else { Ph::Done };
+            Some(n)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                Property::always("K5a no two holders of one path, an ancestor or a descendant", |m: &Cfg, s: &Vec<Ph>| {
+                    let held: Vec<PathBuf> = s
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| **p == Ph::Held)
+                        .map(|(i, _)| PathBuf::from(m.0[i]))
+                        .collect();
+                    // Two held paths: neither is the other's prefix (the world's own test, not the kernel's).
+                    held.iter().enumerate().all(|(a, x)| {
+                        held.iter().enumerate().all(|(b, y)| a == b || !(x.starts_with(y) || y.starts_with(x)))
+                    })
+                }),
+                Property::eventually("K5b every request gets its turn", |_, s: &Vec<Ph>| {
+                    s.iter().all(|p| *p == Ph::Done)
+                }),
+            ]
+        }
+    }
+
+    pub fn red(cfg: Cfg) -> Vec<&'static str> {
+        let props = cfg.properties();
+        let c = cfg.checker().spawn_bfs().join();
+        props.into_iter().filter(|p| c.discovery(p.name).is_some()).map(|p| p.name).collect()
+    }
+}
+
+/// K5: an upload to `/D`, a write to `/D/sub/f`, a write to `/D` itself and a sibling `/E`, all asking for the
+/// lock in every order. The lock, driven by `lock_conflict` (the function production calls), never holds a path
+/// with its ancestor or descendant, and every request is granted in the end.
+#[test]
+fn an_upload_and_the_writes_under_it_never_hold_the_lock_together() {
+    let hit = lock::red(lock::Cfg(vec!["/x/D", "/x/D/sub/f", "/x/D/g", "/x/E"]));
+    if cfg!(feature = "mut_lock_ignores_descendants") {
+        assert!(
+            hit.contains(&"K5a no two holders of one path, an ancestor or a descendant"),
+            "{hit:?}"
+        );
+    } else {
+        assert!(hit.is_empty(), "{hit:?}");
+    }
+}

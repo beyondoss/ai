@@ -742,6 +742,8 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     proc::start_reaper(reaper.clone())?;
     // The jobs a previous execd started, before the first request can name one.
     jobs::recover(&ctx);
+    // The archive uploads a crash left half applied, before the first request can name their paths.
+    rest::archive::recover(&ctx);
     let stop = CancellationToken::new();
     // The retention of ended jobs (`Retention`): one task, asleep until a job ends or a deadline
     // arrives, started only when one of its four knobs is on, and stopped with the server.

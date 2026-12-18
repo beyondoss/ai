@@ -290,7 +290,7 @@ async fn start_upload(
     sent: usize,
 ) -> tokio::net::TcpStream {
     let head = format!(
-        "PUT {} HTTP/1.1\r\nHost: execd\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+        "PUT {} HTTP/1.1\r\nHost: execd\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
         archive_url(d),
         tar.len()
     );
@@ -481,7 +481,7 @@ async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
     let mut bad_sum = tar_of(b'C');
     bad_sum[148..156].copy_from_slice(b"0000001\0"); // wrong checksum in the first header
     let mut garbage_mid = tar_of(b'C');
-    let at = 512 * 20;
+    let at = 512 * 21;
     garbage_mid[at..at + 512].fill(0xAB); // a header block that is noise, after valid entries
     let junk = vec![0x5Au8; 3000];
 
@@ -616,30 +616,68 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
 }
 
 /// A write to a path inside an upload's target waits for the upload (DESIGN K5: held under the path's write lock
-/// until commit). The upload's last block is held back; a create-only `PUT` of a file the archive contains is
-/// issued and must still be pending after an unrelated request has been answered (the server is alive and
-/// serving). Then the last block is sent: the upload answers `204`, and the held `PUT` answers `412` because it
-/// saw the applied archive (its result is the final state). A lock released after staging would have let the
-/// `PUT` create the file first (`201`) and the archive overwrite it.
+/// until commit). The upload is parked after it is staged and checked, just before its commit
+/// (`archive_before_commit`), and the test waits for the park, not for time. A create-only `PUT` of a file the
+/// archive contains is then issued; the server says it has arrived and is waiting on the path's lock
+/// (`lock_wait`), and it must still be pending after an unrelated request has been answered (the server is alive
+/// and serving). Then the upload is released: it answers `204`, and the held `PUT` answers `412` because it saw
+/// the applied archive (its result is the final state). A lock released after staging would have let the `PUT`
+/// create the file first (`201`) and the archive overwrite it, and the `PUT` would never have been seen waiting.
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_inside_a_live_upload_waits_for_its_commit() {
-    let e = Execd::start(&[], &[]);
+    let scratch = tempfile::tempdir().unwrap();
+    let (fault, hold, waited) = (
+        scratch.path().join("fault"),
+        scratch.path().join("hold"),
+        scratch.path().join("waited"),
+    );
+    std::fs::write(&hold, b"").unwrap();
+    std::fs::write(
+        &fault,
+        format!(
+            "archive_before_commit={}\nlock_wait={}\n",
+            hold.display(),
+            waited.display()
+        ),
+    )
+    .unwrap();
+    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
     let r = rest(&e);
     let parent = e.dir.path().join("work");
     std::fs::create_dir(&parent).unwrap();
     let d = parent.join("D");
     seed(&d);
     let tar = tar_of(b'W');
-    let held_back = 512;
-    let mut sock = start_upload(r.addr, &d, &tar, tar.len() - held_back).await;
-    until_staging(&parent, &d);
+    // The whole body: the upload is complete and checked, and is held at its commit.
+    let mut sock = start_upload(r.addr, &d, &tar, tar.len()).await;
+    let parked = scratch.path().join("hold.parked");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !parked.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the upload never reached its commit"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 
     let inside = d.join("sub/f0.txt");
     let waiting = {
         let (r, inside) = (r.clone(), inside.clone());
         tokio::spawn(async move { put(&r, &inside, &[("If-None-Match", "*")], b"early").await })
     };
+    // The server reports the write has arrived and is waiting for the path.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&waited)
+        .unwrap_or_default()
+        .contains(inside.to_str().unwrap())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the write inside the target never arrived at the path's lock"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
     // An unrelated request is answered while both are in flight, so the server is serving, and the write is
     // still waiting.
     let other = e.dir.path().join("other.txt");
@@ -653,9 +691,8 @@ async fn a_write_inside_a_live_upload_waits_for_its_commit() {
         "the write inside the target landed before the upload committed"
     );
 
-    // The last block: the upload commits.
-    sock.write_all(&tar[tar.len() - held_back..]).await.unwrap();
-    sock.flush().await.unwrap();
+    // Release the upload: it commits.
+    std::fs::remove_file(&hold).unwrap();
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), sock.read_to_end(&mut raw))
         .await
@@ -679,4 +716,113 @@ async fn a_write_inside_a_live_upload_waits_for_its_commit() {
         b"new 87 0",
         "the archive's bytes are the file"
     );
+}
+
+/// A connection cut after the archive's end marker, in the padding the declared length still owes, is a cut upload:
+/// the body is read to its real end before anything commits, so nothing lands.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_cut_after_the_end_marker_changes_nothing() {
+    let e = Execd::start(&[], &[]);
+    let r = rest(&e);
+    let parent = e.dir.path().join("work");
+    std::fs::create_dir(&parent).unwrap();
+    let d = parent.join("D");
+    seed(&d);
+    let prev = Some(snapshot(&d));
+    let tar = tar_of(b'E');
+    // The head declares 4 KiB more than is sent: the whole archive and its end marker arrive, the padding does not.
+    let head = format!(
+        "PUT {} HTTP/1.1\r\nHost: execd\r\nConnection: close\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
+        archive_url(&d),
+        tar.len() + 4096
+    );
+    let mut sock = tokio::net::TcpStream::connect(r.addr).await.unwrap();
+    sock.write_all(head.as_bytes()).await.unwrap();
+    sock.write_all(&tar).await.unwrap();
+    sock.write_all(&[0u8; 100]).await.unwrap();
+    sock.flush().await.unwrap();
+    until_staging(&parent, &d);
+    drop(sock);
+    settle(&r, &d, true).await;
+    assert_all_or_nothing(&parent, &d, &prev, &[]);
+}
+
+/// A delete inside a live upload waits for its commit, as a write does: it is reported waiting on the path, and it
+/// finds the file the archive put there.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_inside_a_live_upload_waits_for_its_commit() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (fault, hold, waited) = (
+        scratch.path().join("fault"),
+        scratch.path().join("hold"),
+        scratch.path().join("waited"),
+    );
+    std::fs::write(&hold, b"").unwrap();
+    std::fs::write(
+        &fault,
+        format!(
+            "archive_before_commit={}\nlock_wait={}\n",
+            hold.display(),
+            waited.display()
+        ),
+    )
+    .unwrap();
+    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let r = rest(&e);
+    let parent = e.dir.path().join("work");
+    std::fs::create_dir(&parent).unwrap();
+    let d = parent.join("D");
+    seed(&d);
+    let tar = tar_of(b'D');
+    let mut sock = start_upload(r.addr, &d, &tar, tar.len()).await;
+    let parked = scratch.path().join("hold.parked");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !parked.exists() {
+        assert!(Instant::now() < deadline, "the upload never reached its commit");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let inside = d.join("sub/f1.txt");
+    let waiting = {
+        let (r, inside) = (r.clone(), inside.clone());
+        tokio::spawn(async move { r.call("DELETE", &files_url(&inside), &[], b"").await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&waited)
+        .unwrap_or_default()
+        .contains(inside.to_str().unwrap())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the delete inside the target never arrived at the path's lock"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(!waiting.is_finished(), "the delete answered while the upload was open");
+    std::fs::remove_file(&hold).unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), sock.read_to_end(&mut raw))
+        .await
+        .expect("the upload answers within 30 s")
+        .unwrap();
+    assert_eq!(support::http::parse(&raw).status, 204);
+    let w = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the waiting delete answers within 30 s after the commit")
+        .unwrap();
+    assert_eq!(w.status, 204, "{}", String::from_utf8_lossy(&w.body));
+    assert!(!inside.exists(), "the delete removed the file the archive put there");
+}
+
+/// A write its condition refuses is refused before it makes anything: no parent directory is left behind.
+/// row: K4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_create_leaves_no_parent_directories() {
+    let e = Execd::start(&[], &[]);
+    let r = rest(&e);
+    let p = e.dir.path().join("work/new/deeper/f.txt");
+    let a = put(&r, &p, &[("If-Match", "*")], b"x").await;
+    assert_precondition_failed(&a);
+    assert!(!e.dir.path().join("work").exists(), "a refused write made directories");
 }
