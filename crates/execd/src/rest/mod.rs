@@ -13,8 +13,10 @@
 pub(crate) mod archive;
 pub(crate) mod exec;
 pub(crate) mod files;
+pub(crate) mod fsops;
 pub(crate) mod jobs;
 pub(crate) mod openapi;
+pub(crate) mod pathlock;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

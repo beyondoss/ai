@@ -1,8 +1,412 @@
-//! `files` routes. Not built yet: every operation answers `501 not_implemented`.
+//! `GET|PUT|DELETE /v1/files`, `GET /v1/files/{stat,list,search}` (DESIGN.md "Files"). The archive routes are
+//! `archive.rs`'s.
+//!
+//! This file translates HTTP to a [`Req`] and the answer back; the operations are `fsops.rs`'s and the commit
+//! decision is `file_kernel`'s. An operation is started by [`launch`] and runs as an owned job, so the path's
+//! lock (a write or a delete takes it) is held until the job has finished, including its clean-up after a
+//! client that hung up mid-body.
+//!
+//! Where an operation runs: with `EXECD_RUN_AS` in the run-as helper, a child process that has switched to
+//! the target identity before it touches a path; otherwise on a blocking thread. See `fsops.rs`.
 
-use super::{ApiError, Call, Op};
-use crate::http::Resp;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::Stdio;
 
-pub(crate) async fn serve(_call: Call, _op: Op) -> Resp {
-    ApiError::not_implemented().into_resp()
+use bytes::Bytes;
+use http_body_util::BodyExt as _;
+use hyper::Response;
+use hyper::header::{HeaderName, HeaderValue};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+use super::fsops::{self, FsErr, Head, Out, Req};
+use super::pathlock::{self, PathGuard};
+use super::{ApiError, Call, Op, Query};
+use crate::Ctx;
+use crate::file_kernel::{Conditions, parse_tags};
+use crate::http::{Body, Resp};
+
+/// `limit`'s ceiling (`fs.rs` `HARD_CAP`) and the context window's (`fs.rs` `MAX_CONTEXT`).
+const MAX_LIMIT: usize = 10_000;
+const MAX_CONTEXT: usize = 100;
+
+pub(crate) async fn serve(call: Call, op: Op) -> Resp {
+    match handle(call, op).await {
+        Ok(r) => r,
+        Err(e) => e.into_resp(),
+    }
+}
+
+fn api(e: FsErr) -> (ApiError, Option<u64>) {
+    match e {
+        FsErr::NotFound => (ApiError::new(404, "not_found", "no such file or directory"), None),
+        FsErr::IsDirectory => (ApiError::new(400, "is_directory", "the path is a directory"), None),
+        FsErr::NotADirectory => (
+            ApiError::new(400, "not_a_directory", "a component of the path is not a directory"),
+            None,
+        ),
+        FsErr::PermissionDenied => (
+            ApiError::new(403, "permission_denied", "permission denied for the identity commands run as"),
+            None,
+        ),
+        FsErr::DirectoryNotEmpty => (
+            ApiError::new(409, "directory_not_empty", "the directory is not empty; pass recursive=true"),
+            None,
+        ),
+        FsErr::PreconditionFailed => (
+            ApiError::new(412, "precondition_failed", "If-Match or If-None-Match does not hold for the file"),
+            None,
+        ),
+        FsErr::RangeNotSatisfiable { size } => (
+            ApiError::new(416, "range_not_satisfiable", format!("the file is {size} bytes")),
+            Some(size),
+        ),
+        FsErr::InvalidQuery(m) => (ApiError::new(400, "invalid_query", m), None),
+        FsErr::InvalidRequest(m) => (ApiError::invalid_request(m), None),
+        FsErr::Io(m) => (ApiError::new(500, "io_error", m), None),
+    }
+}
+
+fn fs_error_resp(e: FsErr) -> Resp {
+    let (err, unsatisfied) = api(e);
+    let mut resp = err.into_resp();
+    if let Some(size) = unsatisfied
+        && let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}"))
+    {
+        resp.headers_mut().insert("content-range", v);
+    }
+    resp
+}
+
+fn header<'a>(call: &'a Call, name: &str) -> Option<&'a str> {
+    call.parts.headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn flag(q: &Query, key: &str) -> Result<bool, ApiError> {
+    match q.get(key) {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(ApiError::invalid_request(format!("`{key}` must be true or false"))),
+    }
+}
+
+fn count(q: &Query, key: &str, max: usize) -> Result<Option<usize>, ApiError> {
+    let Some(v) = q.get(key) else {
+        return Ok(None);
+    };
+    let n: usize = v
+        .parse()
+        .map_err(|_| ApiError::invalid_request(format!("`{key}` must be a non-negative integer")))?;
+    if max > 0 && n > max {
+        return Err(ApiError::invalid_request(format!("`{key}` must be at most {max}")));
+    }
+    Ok(Some(n))
+}
+
+/// `limit`: 1 to 10000, never clamped.
+fn limit(q: &Query, default: usize) -> Result<usize, ApiError> {
+    match count(q, "limit", 0)? {
+        None => Ok(default),
+        Some(n) if (1..=MAX_LIMIT).contains(&n) => Ok(n),
+        Some(_) => Err(ApiError::invalid_request(format!(
+            "`limit` must be between 1 and {MAX_LIMIT}"
+        ))),
+    }
+}
+
+async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
+    let allowed: &[&str] = match op {
+        Op::FileRead | Op::FileWrite | Op::FileStat => &["path"],
+        Op::FileDelete => &["path", "recursive"],
+        Op::FileList => &["path", "glob", "depth", "limit"],
+        _ => &["path", "q", "literal", "ignore_case", "glob", "before", "after", "limit"],
+    };
+    let q = Query::parse(call.parts.uri.query(), allowed)?;
+    let shown = match q.get("path") {
+        None | Some("") => return Err(ApiError::new(400, "missing_path", "the `path` query parameter is required")),
+        Some(p) if p.contains('\0') => return Err(ApiError::invalid_request("`path` contains a NUL byte")),
+        Some(p) => p.to_owned(),
+    };
+    let path = {
+        let p = PathBuf::from(&shown);
+        if p.is_absolute() { p } else { call.ctx.opts.root.join(p) }
+    };
+    let glob = q.get("glob").map(str::to_owned);
+    let req = match op {
+        Op::FileStat => Req::Stat { path: path.clone(), shown },
+        Op::FileRead => Req::Read {
+            path: path.clone(),
+            range: header(&call, "range").map(str::to_owned),
+            if_none_match: header(&call, "if-none-match").map(parse_tags).unwrap_or_default(),
+        },
+        Op::FileWrite => Req::Write {
+            path: path.clone(),
+            shown,
+            cond: Conditions {
+                if_match: header(&call, "if-match").map(parse_tags),
+                if_none_match: header(&call, "if-none-match").map(parse_tags),
+            },
+        },
+        Op::FileDelete => Req::Delete {
+            path: path.clone(),
+            recursive: flag(&q, "recursive")?,
+        },
+        Op::FileList => Req::List {
+            path: path.clone(),
+            glob,
+            depth: match count(&q, "depth", 0)? {
+                Some(0) => return Err(ApiError::invalid_request("`depth` must be at least 1")),
+                d => d,
+            },
+            limit: limit(&q, 1000)?,
+        },
+        _ => {
+            let Some(text) = q.get("q") else {
+                return Err(ApiError::new(400, "invalid_query", "the `q` query parameter is required"));
+            };
+            Req::Search {
+                path: path.clone(),
+                shown,
+                q: text.to_owned(),
+                literal: flag(&q, "literal")?,
+                ignore_case: flag(&q, "ignore_case")?,
+                glob,
+                before: count(&q, "before", MAX_CONTEXT)?.unwrap_or(0),
+                after: count(&q, "after", MAX_CONTEXT)?.unwrap_or(0),
+                limit: limit(&q, 100)?,
+            }
+        }
+    };
+    // One writer at a time per path (K4): taken before the body is read, held by the job until it is done.
+    let guard = match op {
+        Op::FileWrite | Op::FileDelete => Some(pathlock::lock(&path).await),
+        _ => None,
+    };
+    let Link { input, head, output } = launch(&call.ctx, req, guard);
+    if op == Op::FileWrite {
+        // The body, frame by frame, to the job. A send that fails means the job has already answered (a
+        // refusal); a body that fails is a client that left. Either way the sender is dropped without `End`,
+        // which tells a job still reading that the write is aborted.
+        let mut whole = true;
+        while let Some(frame) = call.body.frame().await {
+            let sent = match frame {
+                Ok(f) => match f.into_data() {
+                    Ok(data) if !data.is_empty() => input.send(In::Data(data)).await.is_ok(),
+                    _ => true,
+                },
+                Err(_) => false,
+            };
+            if !sent {
+                whole = false;
+                break;
+            }
+        }
+        if whole {
+            let _ = input.send(In::End).await;
+        }
+    }
+    drop(input);
+    Ok(respond(head, output).await)
+}
+
+/// The answer: the head, then the body as it arrives.
+async fn respond(head: oneshot::Receiver<Head>, output: mpsc::Receiver<Bytes>) -> Resp {
+    match head.await {
+        Ok(Head::Ok { status, headers }) => {
+            let body = if matches!(status, 204 | 304) {
+                Body::Full(None)
+            } else {
+                Body::Stream(output)
+            };
+            let mut resp = Response::new(body);
+            *resp.status_mut() = hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::OK);
+            for (k, v) in headers {
+                if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                    resp.headers_mut().insert(k, v);
+                }
+            }
+            resp
+        }
+        Ok(Head::Err(e)) => fs_error_resp(e),
+        Err(_) => ApiError::new(500, "io_error", "the file operation ended without an answer").into_resp(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running an operation
+// ---------------------------------------------------------------------------------------------
+
+/// A write's body, as it reaches the operation. A sender dropped before `End` is an abort.
+enum In {
+    Data(Bytes),
+    End,
+}
+
+/// A started operation: where its body goes in, and its head and body come out.
+struct Link {
+    input: mpsc::Sender<In>,
+    head: oneshot::Receiver<Head>,
+    output: mpsc::Receiver<Bytes>,
+}
+
+fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
+    let (input, rx) = mpsc::channel(4);
+    let (head_tx, head) = oneshot::channel();
+    let (out_tx, output) = mpsc::channel(1);
+    match ctx.opts.run_as.as_ref() {
+        None => {
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                let mut body = ChanReader { rx, cur: Bytes::new(), done: false };
+                let mut out = ChanOut { head: Some(head_tx), tx: out_tx };
+                if let Err(e) = fsops::run(req, &mut body, &mut out) {
+                    crate::log_warn!("files kind=out error={e}");
+                }
+            });
+        }
+        Some(run_as) => {
+            let mut cmd = tokio::process::Command::from(run_as.fs_command());
+            for name in &ctx.scrub {
+                cmd.env_remove(name);
+            }
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            tokio::spawn(async move {
+                let _guard = guard;
+                helper(cmd, req, rx, head_tx, out_tx).await;
+            });
+        }
+    }
+    Link { input, head, output }
+}
+
+/// The body of a write on a blocking thread.
+struct ChanReader {
+    rx: mpsc::Receiver<In>,
+    cur: Bytes,
+    done: bool,
+}
+
+impl Read for ChanReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        while self.cur.is_empty() {
+            match self.rx.blocking_recv() {
+                Some(In::Data(b)) => self.cur = b,
+                Some(In::End) => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                None => return Err(io::ErrorKind::UnexpectedEof.into()),
+            }
+        }
+        let n = self.cur.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.cur.split_to(n));
+        Ok(n)
+    }
+}
+
+/// The answer of an operation on a blocking thread.
+struct ChanOut {
+    head: Option<oneshot::Sender<Head>>,
+    tx: mpsc::Sender<Bytes>,
+}
+
+impl Out for ChanOut {
+    fn head(&mut self, head: &Head) -> io::Result<()> {
+        let tx = self.head.take().ok_or(io::ErrorKind::InvalidInput)?;
+        tx.send(head.clone()).map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn body(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        self.tx
+            .blocking_send(Bytes::from(bytes))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// Serve an operation in the run-as helper: send the request line and the body frames, read the head line,
+/// forward the body bytes. The helper's death before it answered is a `500 io_error` naming how it ended.
+async fn helper(
+    mut cmd: tokio::process::Command,
+    req: Req,
+    mut rx: mpsc::Receiver<In>,
+    head_tx: oneshot::Sender<Head>,
+    out_tx: mpsc::Sender<Bytes>,
+) {
+    let fail = |why: String| Head::Err(FsErr::Io(why));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = head_tx.send(fail(format!("cannot start the file helper: {e}")));
+            return;
+        }
+    };
+    let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        let _ = head_tx.send(fail("the file helper has no pipes".into()));
+        return;
+    };
+    let feed = async move {
+        let mut line = serde_json::to_vec(&req).unwrap_or_default();
+        line.push(b'\n');
+        if stdin.write_all(&line).await.is_err() {
+            return;
+        }
+        while let Some(m) = rx.recv().await {
+            match m {
+                In::Data(b) => {
+                    let Ok(len) = u32::try_from(b.len()) else { return };
+                    if stdin.write_all(&len.to_be_bytes()).await.is_err() || stdin.write_all(&b).await.is_err() {
+                        return;
+                    }
+                }
+                In::End => {
+                    let _ = stdin.write_all(&0u32.to_be_bytes()).await;
+                    break;
+                }
+            }
+        }
+        // stdin closes here: without the end frame that is an abort.
+    };
+    let drain = async {
+        let mut out = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut head_tx = Some(head_tx);
+        if matches!(out.read_line(&mut line).await, Ok(n) if n > 0)
+            && let Ok(head) = serde_json::from_str::<Head>(&line)
+        {
+            if let Some(tx) = head_tx.take() {
+                let _ = tx.send(head);
+            }
+            loop {
+                let mut chunk = Vec::with_capacity(256 * 1024);
+                match (&mut out).take(256 * 1024).read_to_end(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if out_tx.send(Bytes::from(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        head_tx
+    };
+    let (_, unanswered) = tokio::join!(feed, drain);
+    let mut err = String::new();
+    let _ = stderr.read_to_string(&mut err).await;
+    let status = child.wait().await;
+    if let Some(tx) = unanswered {
+        let why = format!(
+            "the file helper ended without an answer ({}): {}",
+            status.map_or_else(|e| e.to_string(), |s| s.to_string()),
+            err.trim()
+        );
+        let _ = tx.send(fail(why));
+    }
 }

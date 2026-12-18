@@ -168,6 +168,14 @@ impl RunAs {
         }))
     }
 
+    /// The command that serves one file operation as this identity (`rest/fsops.rs`): execd's own binary as
+    /// the helper, in mode `fs`. Its stdin carries the request, its stdout the answer.
+    pub(crate) fn fs_command(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new("/proc/self/exe");
+        cmd.arg(HELPER_FLAG).arg("fs").args(self.identity_args());
+        cmd
+    }
+
     fn identity_args(&self) -> [OsString; 3] {
         let groups: Vec<String> = self.groups.iter().map(u32::to_string).collect();
         [
@@ -305,6 +313,7 @@ fn helper(args: &[OsString]) -> ExitCode {
                 ExitCode::from(126)
             }
         }
+        (Some("fs"), []) => crate::rest::fsops::helper_run(),
         _ => fail("bad helper mode".into()),
     }
 }

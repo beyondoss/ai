@@ -1,0 +1,932 @@
+//! The file operations, run by whoever holds the identity files are touched as.
+//!
+//! Every operation is a synchronous function over `std::fs` that reads its request body from a [`Read`]
+//! and answers through an [`Out`]: a head (status and headers, or an error), then body bytes. Without
+//! `EXECD_RUN_AS` execd runs it on a blocking thread, with channels as the `Read` and the `Out`. With it,
+//! execd runs it in the run-as helper (`runas.rs`, mode `fs`): a short-lived child of execd's own binary
+//! that has switched to the target's uid, gid and supplementary groups before it reads the request, so
+//! the kernel makes every permission decision as the target. The request arrives on its stdin as one JSON
+//! line then, for a write, the body as `u32` big-endian length-prefixed frames ended by a zero-length
+//! frame; the head is one JSON line on its stdout, then the body bytes. A write whose stdin ends before the
+//! final frame is aborted: its temporary file is removed and nothing is committed.
+//!
+//! Decisions made here are the kernel's ([`crate::file_kernel`]) and the filesystem's; the HTTP side
+//! (`files.rs`) only translates.
+
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, BufRead as _, Read, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use ignore::WalkBuilder;
+use ignore::overrides::OverrideBuilder;
+use nix::errno::Errno;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use crate::file_kernel::{Conditions, Verdict, decide, not_modified};
+
+/// A chunk of a read or a copy.
+const CHUNK: usize = 256 * 1024;
+/// `fs.rs` `MAX_LINE`: the characters of a search hit's text.
+const MAX_LINE: usize = 500;
+const TRUNCATED: &str = "… [truncated]";
+
+/// One operation. Paths are absolute; `shown` is the path as the request wrote it.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum Req {
+    Stat {
+        path: PathBuf,
+        shown: String,
+    },
+    Read {
+        path: PathBuf,
+        range: Option<String>,
+        if_none_match: Vec<String>,
+    },
+    Write {
+        path: PathBuf,
+        shown: String,
+        cond: Conditions,
+    },
+    Delete {
+        path: PathBuf,
+        recursive: bool,
+    },
+    List {
+        path: PathBuf,
+        glob: Option<String>,
+        depth: Option<usize>,
+        limit: usize,
+    },
+    Search {
+        path: PathBuf,
+        shown: String,
+        q: String,
+        literal: bool,
+        ignore_case: bool,
+        glob: Option<String>,
+        before: usize,
+        after: usize,
+        limit: usize,
+    },
+}
+
+/// Why an operation failed, as the HTTP side names it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum FsErr {
+    NotFound,
+    IsDirectory,
+    NotADirectory,
+    PermissionDenied,
+    DirectoryNotEmpty,
+    PreconditionFailed,
+    RangeNotSatisfiable { size: u64 },
+    InvalidQuery(String),
+    InvalidRequest(String),
+    Io(String),
+}
+
+/// The first thing an operation says.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum Head {
+    Ok {
+        status: u16,
+        headers: Vec<(String, String)>,
+    },
+    Err(FsErr),
+}
+
+/// Where an operation's answer goes.
+pub(crate) trait Out {
+    /// The head, once; before any body.
+    fn head(&mut self, head: &Head) -> io::Result<()>;
+    /// Body bytes.
+    fn body(&mut self, bytes: Vec<u8>) -> io::Result<()>;
+}
+
+enum Fail {
+    Fs(FsErr),
+    /// The answer could not be delivered: the reader is gone.
+    Out(io::Error),
+}
+
+impl From<FsErr> for Fail {
+    fn from(e: FsErr) -> Self {
+        Fail::Fs(e)
+    }
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Self {
+        Fail::Fs(fs_err(&e))
+    }
+}
+
+fn out_err(e: io::Error) -> Fail {
+    Fail::Out(e)
+}
+
+type R<T = ()> = Result<T, Fail>;
+
+/// An `io::Error` from the filesystem, in the vocabulary of the API.
+pub(crate) fn fs_err(e: &io::Error) -> FsErr {
+    match e.raw_os_error().map(Errno::from_raw) {
+        Some(Errno::ENOENT) => FsErr::NotFound,
+        Some(Errno::ENOTDIR) => FsErr::NotADirectory,
+        Some(Errno::EISDIR) => FsErr::IsDirectory,
+        Some(Errno::EACCES | Errno::EPERM | Errno::EROFS) => FsErr::PermissionDenied,
+        Some(Errno::ENOTEMPTY | Errno::EEXIST) => FsErr::DirectoryNotEmpty,
+        Some(Errno::ENAMETOOLONG) => FsErr::InvalidRequest("a path name is too long".into()),
+        Some(Errno::ELOOP) => FsErr::InvalidRequest("too many levels of symbolic links".into()),
+        _ => FsErr::Io(crate::exec::strip_os_code(e)),
+    }
+}
+
+/// Run one operation: its head and body go to `out`, a write's body comes from `body`. An `Err` means the
+/// answer could not be delivered (the reader left); a refused or failed operation is an `Ok` that said so.
+pub(crate) fn run(req: Req, body: &mut dyn Read, out: &mut dyn Out) -> io::Result<()> {
+    let r = match req {
+        Req::Stat { path, shown } => stat(&path, &shown, out),
+        Req::Read {
+            path,
+            range,
+            if_none_match,
+        } => read(&path, range.as_deref(), &if_none_match, out),
+        Req::Write { path, shown, cond } => write(&path, &shown, &cond, body, out),
+        Req::Delete { path, recursive } => delete(&path, recursive, out),
+        Req::List {
+            path,
+            glob,
+            depth,
+            limit,
+        } => list(&path, glob.as_deref(), depth, limit, out),
+        Req::Search {
+            path,
+            shown,
+            q,
+            literal,
+            ignore_case,
+            glob,
+            before,
+            after,
+            limit,
+        } => search(
+            &path,
+            &shown,
+            &Search {
+                q,
+                literal,
+                ignore_case,
+                glob,
+                before,
+                after,
+                limit,
+            },
+            out,
+        ),
+    };
+    match r {
+        Ok(()) => Ok(()),
+        Err(Fail::Fs(e)) => out.head(&Head::Err(e)),
+        Err(Fail::Out(e)) => Err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The helper's side of the pipe
+// ---------------------------------------------------------------------------------------------
+
+/// A write's body as frames on a stream: ends at the zero-length frame; the stream ending first is an abort.
+struct FrameReader<R: Read> {
+    inner: R,
+    left: usize,
+    done: bool,
+}
+
+impl<R: Read> Read for FrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            let mut len = [0u8; 4];
+            self.inner.read_exact(&mut len)?;
+            self.left = u32::from_be_bytes(len) as usize;
+            if self.left == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+        }
+        let n = self.left.min(buf.len());
+        let got = self.inner.read(&mut buf[..n])?;
+        if got == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= got;
+        Ok(got)
+    }
+}
+
+/// The head as a line, the body as bytes, on stdout.
+struct PipeOut(io::Stdout);
+
+impl Out for PipeOut {
+    fn head(&mut self, head: &Head) -> io::Result<()> {
+        let mut line = serde_json::to_vec(head).map_err(io::Error::other)?;
+        line.push(b'\n');
+        let mut o = self.0.lock();
+        o.write_all(&line)?;
+        o.flush()
+    }
+    fn body(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        self.0.lock().write_all(&bytes)
+    }
+}
+
+/// The `fs` mode of the run-as helper, after the switch: serve the one request on stdin.
+pub(crate) fn helper_run() -> ExitCode {
+    let mut stdin = io::BufReader::new(io::stdin());
+    let mut line = String::new();
+    let req = match stdin.read_line(&mut line) {
+        Ok(n) if n > 0 => serde_json::from_str::<Req>(&line),
+        _ => {
+            eprintln!("execd: file helper: no request");
+            return ExitCode::from(2);
+        }
+    };
+    let Ok(req) = req else {
+        eprintln!("execd: file helper: bad request");
+        return ExitCode::from(2);
+    };
+    let mut body = FrameReader {
+        inner: stdin,
+        left: 0,
+        done: false,
+    };
+    match run(req, &mut body, &mut PipeOut(io::stdout())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("execd: file helper: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------------------------
+
+fn reply_json(out: &mut dyn Out, status: u16, extra: Vec<(String, String)>, v: &Value) -> R {
+    let bytes = serde_json::to_vec(v).map_err(io::Error::other)?;
+    let mut headers = vec![
+        ("content-type".to_owned(), "application/json".to_owned()),
+        ("content-length".to_owned(), bytes.len().to_string()),
+    ];
+    headers.extend(extra);
+    out.head(&Head::Ok { status, headers }).map_err(out_err)?;
+    out.body(bytes).map_err(out_err)
+}
+
+fn kind_of(m: &Metadata) -> &'static str {
+    if m.is_file() {
+        "file"
+    } else if m.is_dir() {
+        "directory"
+    } else {
+        "other"
+    }
+}
+
+/// RFC 3339 UTC with nine fractional digits.
+fn rfc3339(secs: i64, nanos: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// A strong ETag: the SHA-256 of the bytes joined to what identifies this incarnation of the file (device,
+/// inode, size, mtime, ctime), truncated to 128 bits.
+///
+/// - It follows the bytes: a rewrite of the same size inside the same clock tick, with the mtime put back,
+///   is a different file, which no combination of the times alone can tell.
+/// - It follows the commit: a REST write puts a new inode in place, so a write of identical bytes is still a
+///   new ETag, and an `If-Match` writer holding the old one is refused. Compare-and-set is then free of the ABA
+///   case (the file was changed, then changed back).
+fn make_etag(content: Option<&[u8]>, m: &Metadata) -> String {
+    let mut h = Sha256::new();
+    if let Some(c) = content {
+        h.update(c);
+    }
+    for v in [
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime() as u64,
+        m.mtime_nsec() as u64,
+        m.ctime() as u64,
+        m.ctime_nsec() as u64,
+    ] {
+        h.update(v.to_be_bytes());
+    }
+    format!("\"{}\"", hex(&h.finalize()[..16]))
+}
+
+/// The SHA-256 of a regular file's bytes, from the start of `f`.
+fn digest_of(f: &mut File) -> io::Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().into())
+}
+
+/// The ETag of an open regular file: its bytes (from the start) and its metadata.
+fn etag_of_open(f: &mut File) -> io::Result<String> {
+    let before = f.metadata()?;
+    let d = digest_of(f)?;
+    Ok(make_etag(Some(&d), &before))
+}
+
+/// The current ETag of what `path` resolves to. Stat needs no read right, so a file that cannot be read has
+/// a tag from its metadata alone (a read of it is `403` anyway).
+fn etag_of_path(path: &Path, m: &Metadata) -> String {
+    if m.is_file()
+        && let Ok(mut f) = File::open(path)
+        && let Ok(t) = etag_of_open(&mut f)
+    {
+        return t;
+    }
+    make_etag(None, m)
+}
+
+fn writable(path: &Path) -> bool {
+    nix::unistd::access(path, nix::unistd::AccessFlags::W_OK).is_ok()
+}
+
+/// The stat object (DESIGN.md "Response shapes").
+fn stat_object(shown: &str, req_path: &Path, m: &Metadata, etag: &str, may_write: bool) -> Value {
+    let mut v = json!({
+        "path": shown,
+        "kind": kind_of(m),
+        "size": m.len(),
+        "mtime": rfc3339(m.mtime(), m.mtime_nsec()),
+        "mode": format!("{:04o}", m.mode() & 0o7777),
+        "writable": may_write,
+        "etag": etag,
+    });
+    if let Ok(link) = std::fs::read_link(req_path)
+        && let Some(text) = link.to_str()
+    {
+        v["symlink"] = json!(text);
+    }
+    v
+}
+
+fn etag_header(tag: &str) -> (String, String) {
+    ("etag".to_owned(), tag.to_owned())
+}
+
+// ---------------------------------------------------------------------------------------------
+// stat, read
+// ---------------------------------------------------------------------------------------------
+
+fn stat(path: &Path, shown: &str, out: &mut dyn Out) -> R {
+    let m = std::fs::metadata(path)?;
+    let tag = etag_of_path(path, &m);
+    let v = stat_object(shown, path, &m, &tag, writable(path));
+    reply_json(out, 200, vec![etag_header(&tag)], &v)
+}
+
+/// The bytes a `Range` header selects of `size`: `Ok(None)` when the header is not one this serves (answered
+/// as the whole file, as RFC 9110 allows), `Err` when it selects nothing.
+fn byte_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, FsErr> {
+    let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((a, b)) = spec.split_once('-') else {
+        return Ok(None);
+    };
+    let unsatisfiable = FsErr::RangeNotSatisfiable { size };
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        let Ok(n) = b.parse::<u64>() else {
+            return Ok(None);
+        };
+        if n == 0 || size == 0 {
+            return Err(unsatisfiable);
+        }
+        return Ok(Some((size.saturating_sub(n), size - 1)));
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return Ok(None);
+    };
+    let end = if b.is_empty() {
+        u64::MAX
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) if e >= start => e,
+            _ => return Ok(None),
+        }
+    };
+    if start >= size {
+        return Err(unsatisfiable);
+    }
+    Ok(Some((start, end.min(size - 1))))
+}
+
+fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dyn Out) -> R {
+    let m = std::fs::metadata(path)?;
+    if m.is_dir() {
+        return Err(FsErr::IsDirectory.into());
+    }
+    if !m.is_file() {
+        return Err(FsErr::InvalidRequest("not a regular file".into()).into());
+    }
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let tag = etag_of_open(&mut f)?;
+    let ctype = ("content-type".to_owned(), "application/octet-stream".to_owned());
+    if not_modified(&tag, if_none_match) {
+        let headers = vec![etag_header(&tag)];
+        return out.head(&Head::Ok { status: 304, headers }).map_err(out_err);
+    }
+    let (status, start, len, content_range) = match byte_range(range, size)? {
+        Some((s, e)) => (206, s, e - s + 1, Some(format!("bytes {s}-{e}/{size}"))),
+        None => (200, 0, size, None),
+    };
+    let mut headers = vec![
+        ctype,
+        ("accept-ranges".to_owned(), "bytes".to_owned()),
+        etag_header(&tag),
+        ("content-length".to_owned(), len.to_string()),
+    ];
+    if let Some(cr) = content_range {
+        headers.push(("content-range".to_owned(), cr));
+    }
+    use std::io::Seek as _;
+    f.seek(io::SeekFrom::Start(start))?;
+    out.head(&Head::Ok { status, headers }).map_err(out_err)?;
+    let mut left = len;
+    while left > 0 {
+        let mut chunk = Vec::with_capacity(CHUNK.min(left as usize));
+        let n = (&mut f).take(left.min(CHUNK as u64)).read_to_end(&mut chunk)?;
+        if n == 0 {
+            // The file shrank under us: the declared length cannot be met. Fail loud, the reader sees a short body.
+            return Err(Fail::Out(io::ErrorKind::UnexpectedEof.into()));
+        }
+        left -= n as u64;
+        out.body(chunk).map_err(out_err)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// write
+// ---------------------------------------------------------------------------------------------
+
+/// Follow the last component's symlinks (at most 40 hops): the path a write lands on, and what is there.
+fn resolve_leaf(path: &Path) -> Result<(PathBuf, Option<Metadata>), FsErr> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link = std::fs::read_link(&p).map_err(|e| fs_err(&e))?;
+                p = p.parent().unwrap_or(Path::new("/")).join(link);
+            }
+            Ok(m) => return Ok((p, Some(m))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((p, None)),
+            Err(e) => return Err(fs_err(&e)),
+        }
+    }
+    Err(FsErr::InvalidRequest("too many levels of symbolic links".into()))
+}
+
+/// `create_dir_all`, with a component that is a file named for what it is.
+fn make_parents(dir: &Path) -> Result<(), FsErr> {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(FsErr::NotADirectory),
+        Err(e) => Err(fs_err(&e)),
+    }
+}
+
+/// A temporary file that is removed unless it was committed.
+struct Temp {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn unique_suffix() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| u64::from(std::process::id()))
+}
+
+/// Atomic against readers, other REST writers and an execd that dies mid-write (rename). Not synced to the
+/// device: like the route this replaces (Beyond's `PUT /files`), a power loss on the host may lose a write that
+/// was answered. An `fsync` per write costs milliseconds (p50 8 ms, p95 0.7 s on the homelab disk, DESIGN.md).
+fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: &mut dyn Out) -> R {
+    let (target, existing) = resolve_leaf(path)?;
+    if existing.as_ref().is_some_and(Metadata::is_dir) {
+        return Err(FsErr::IsDirectory.into());
+    }
+    let tag_of = |m: &Option<Metadata>| -> Option<String> {
+        m.as_ref().map(|m| {
+            if cond.needs_etag() {
+                etag_of_path(&target, m)
+            } else {
+                // Only existence can matter: every condition is `*` or absent.
+                String::new()
+            }
+        })
+    };
+    // Refuse before making anything, so a refused write leaves no parent directory behind.
+    if decide(tag_of(&existing).as_deref(), cond) == Verdict::Refuse {
+        return Err(FsErr::PreconditionFailed.into());
+    }
+    if existing.is_some() && !writable(&target) {
+        return Err(FsErr::PermissionDenied.into());
+    }
+    let parent = target.parent().unwrap_or(Path::new("/"));
+    let leaf = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp_path = parent.join(format!(".{leaf}.execd-{:016x}.tmp", unique_suffix()));
+    let open = || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(&tmp_path)
+    };
+    let mut file = match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            make_parents(parent)?;
+            open()?
+        }
+        r => r?,
+    };
+    let mut temp = Temp {
+        path: tmp_path,
+        armed: true,
+    };
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        file.write_all(&buf[..n])?;
+    }
+    // The authoritative decision, at the last moment before the file becomes visible.
+    let now = match std::fs::metadata(&target) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Fail::Fs(fs_err(&e))),
+    };
+    if decide(tag_of(&now).as_deref(), cond) == Verdict::Refuse {
+        return Err(FsErr::PreconditionFailed.into());
+    }
+    if let Some(m) = &now {
+        file.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o7777))?;
+    }
+    std::fs::rename(&temp.path, &target)?;
+    temp.armed = false;
+    // After the rename: its ctime is the one a later read will see.
+    let m = file.metadata()?;
+    let tag = make_etag(Some(&hash.finalize()), &m);
+    let v = stat_object(shown, path, &m, &tag, true);
+    let status = if now.is_some() { 200 } else { 201 };
+    reply_json(out, status, vec![etag_header(&tag)], &v)
+}
+
+// ---------------------------------------------------------------------------------------------
+// delete
+// ---------------------------------------------------------------------------------------------
+
+fn delete(path: &Path, recursive: bool, out: &mut dyn Out) -> R {
+    let m = std::fs::symlink_metadata(path)?;
+    if m.is_dir() {
+        if recursive {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_dir(path)?;
+        }
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    out.head(&Head::Ok {
+        status: 204,
+        headers: Vec::new(),
+    })
+    .map_err(out_err)
+}
+
+// ---------------------------------------------------------------------------------------------
+// list, search
+// ---------------------------------------------------------------------------------------------
+
+/// A request's `glob`: a gitignore-style pattern, as `rg --glob` takes, tested against a path after the walk.
+/// It is not handed to the walker as an override, because an override that matches beats the ignore files,
+/// and a list or a search must honour them. A leading `!` excludes what matches.
+struct Pattern {
+    matcher: Option<ignore::gitignore::Gitignore>,
+    exclude: bool,
+}
+
+impl Pattern {
+    fn new(root: &Path, glob: Option<&str>) -> Result<Self, FsErr> {
+        let Some(glob) = glob else {
+            return Ok(Self { matcher: None, exclude: false });
+        };
+        let (exclude, pat) = glob.strip_prefix('!').map_or((false, glob), |p| (true, p));
+        let bad = |e: ignore::Error| FsErr::InvalidQuery(format!("bad glob: {e}"));
+        // A gitignore line takes a pattern `rg --glob` refuses (`[`): the glob compiler is the judge.
+        OverrideBuilder::new(root).add(pat).map_err(bad)?;
+        let mut b = ignore::gitignore::GitignoreBuilder::new(root);
+        b.add_line(None, pat).map_err(bad)?;
+        Ok(Self {
+            matcher: Some(b.build().map_err(bad)?),
+            exclude,
+        })
+    }
+
+    fn admits(&self, path: &Path, is_dir: bool) -> bool {
+        match &self.matcher {
+            None => true,
+            Some(m) => m.matched_path_or_any_parents(path, is_dir).is_ignore() != self.exclude,
+        }
+    }
+}
+
+/// The tree under `root` as `rg --files --hidden --no-require-git --glob '!.git'` sees it: hidden files in,
+/// `.git` out, ignore files honoured with or without a repository, and no global ignore file (the answer
+/// must not depend on whose home directory execd runs in). Entries come in path order, component by
+/// component, byte order within a directory. An unreadable subdirectory is skipped, as `rg` skips it.
+fn walk(root: &Path, depth: Option<usize>) -> ignore::Walk {
+    let mut b = WalkBuilder::new(root);
+    b.hidden(false)
+        .git_global(false)
+        .require_git(false)
+        .max_depth(depth)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
+    b.build()
+}
+
+/// `path` must be a directory the caller may read.
+fn check_dir(path: &Path) -> Result<(), FsErr> {
+    let m = std::fs::metadata(path).map_err(|e| fs_err(&e))?;
+    if !m.is_dir() {
+        return Err(FsErr::NotADirectory);
+    }
+    std::fs::read_dir(path).map_err(|e| fs_err(&e))?;
+    Ok(())
+}
+
+fn rel_text(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned()
+}
+
+fn list(path: &Path, glob: Option<&str>, depth: Option<usize>, limit: usize, out: &mut dyn Out) -> R {
+    check_dir(path)?;
+    let pat = Pattern::new(path, glob)?;
+    let depth = depth.or(if glob.is_none() { Some(1) } else { None });
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    for e in walk(path, depth).filter_map(Result::ok) {
+        if e.depth() == 0 {
+            continue;
+        }
+        // Kind and size are the target's; a link to nothing is not listed.
+        let Ok(m) = std::fs::metadata(e.path()) else {
+            continue;
+        };
+        if glob.is_some() && (m.is_dir() || !pat.admits(e.path(), false)) {
+            continue;
+        }
+        if entries.len() == limit {
+            truncated = true;
+            break;
+        }
+        let mut v = json!({"path": rel_text(path, e.path()), "kind": kind_of(&m), "size": m.len()});
+        if let Ok(link) = std::fs::read_link(e.path())
+            && let Some(text) = link.to_str()
+        {
+            v["symlink"] = json!(text);
+        }
+        entries.push(v);
+    }
+    reply_json(out, 200, Vec::new(), &json!({"entries": entries, "truncated": truncated}))
+}
+
+struct Search {
+    q: String,
+    literal: bool,
+    ignore_case: bool,
+    glob: Option<String>,
+    before: usize,
+    after: usize,
+    limit: usize,
+}
+
+/// `fs.rs` `clip`: the first [`MAX_LINE`] characters, then the suffix that says the line was cut.
+fn clip(line: &str) -> String {
+    match line.char_indices().nth(MAX_LINE) {
+        None => line.to_owned(),
+        Some((cut, _)) => format!("{}{TRUNCATED}", &line[..cut]),
+    }
+}
+
+/// What a search has gathered so far.
+#[derive(Default)]
+struct Found {
+    hits: Vec<Value>,
+    matched: usize,
+    truncated: bool,
+}
+
+struct Collect<'a> {
+    rel: &'a str,
+    found: &'a mut Found,
+    limit: usize,
+    /// Where the context lines before a not-yet-seen match began in `hits`.
+    before_at: Option<usize>,
+}
+
+impl Collect<'_> {
+    fn push(&mut self, line: Option<u64>, bytes: &[u8], is_match: bool) {
+        let text = String::from_utf8_lossy(bytes);
+        let text = clip(text.trim_end_matches(['\n', '\r']));
+        self.found
+            .hits
+            .push(json!({"path": self.rel, "line": line.unwrap_or(0), "text": text, "is_match": is_match}));
+    }
+}
+
+impl grep_searcher::Sink for Collect<'_> {
+    type Error = io::Error;
+
+    fn matched(
+        &mut self,
+        _: &grep_searcher::Searcher,
+        m: &grep_searcher::SinkMatch<'_>,
+    ) -> Result<bool, io::Error> {
+        if self.found.matched >= self.limit {
+            // One more match than asked for: the answer is cut. Its leading context is not part of it.
+            self.found.truncated = true;
+            if let Some(at) = self.before_at {
+                self.found.hits.truncate(at);
+            }
+            return Ok(false);
+        }
+        self.found.matched += 1;
+        self.before_at = None;
+        self.push(m.line_number(), m.bytes(), true);
+        Ok(true)
+    }
+
+    fn context(
+        &mut self,
+        _: &grep_searcher::Searcher,
+        c: &grep_searcher::SinkContext<'_>,
+    ) -> Result<bool, io::Error> {
+        if matches!(c.kind(), grep_searcher::SinkContextKind::Before) && self.before_at.is_none() {
+            self.before_at = Some(self.found.hits.len());
+        }
+        self.push(c.line_number(), c.bytes(), false);
+        Ok(true)
+    }
+}
+
+fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
+    use grep_searcher::{BinaryDetection, SearcherBuilder};
+    let meta = std::fs::metadata(root)?;
+    if meta.is_dir() {
+        check_dir(root)?;
+    }
+    if s.q.is_empty() {
+        return Err(FsErr::InvalidQuery("q is empty".into()).into());
+    }
+    let matcher = grep_regex::RegexMatcherBuilder::new()
+        .case_insensitive(s.ignore_case)
+        .fixed_strings(s.literal)
+        .build(&s.q)
+        .map_err(|e| FsErr::InvalidQuery(format!("bad query: {e}")))?;
+    let pat = Pattern::new(root, s.glob.as_deref())?;
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .before_context(s.before)
+        .after_context(s.after)
+        .binary_detection(BinaryDetection::quit(0))
+        .build();
+    let mut found = Found::default();
+    let mut one = |file: &Path, rel: &str, found: &mut Found| -> R {
+        let sink = Collect {
+            rel,
+            found,
+            limit: s.limit,
+            before_at: None,
+        };
+        match searcher.search_path(&matcher, file, sink) {
+            Ok(()) => Ok(()),
+            // A file that vanished or cannot be read below the root is skipped, as `rg` skips it; the root's
+            // own readability was checked above.
+            Err(_) if file != root => Ok(()),
+            Err(e) => Err(Fail::Fs(fs_err(&e))),
+        }
+    };
+    if meta.is_dir() {
+        for e in walk(root, None).filter_map(Result::ok) {
+            if !e.file_type().is_some_and(|t| t.is_file()) || !pat.admits(e.path(), false) {
+                continue;
+            }
+            one(e.path(), &rel_text(root, e.path()), &mut found)?;
+            if found.truncated {
+                break;
+            }
+        }
+    } else {
+        one(root, shown, &mut found)?;
+    }
+    reply_json(
+        out,
+        200,
+        Vec::new(),
+        &json!({"matches": found.hits, "truncated": found.truncated}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_matches_known_instants() {
+        assert_eq!(rfc3339(1_700_000_000, 123_456_789), "2023-11-14T22:13:20.123456789Z");
+        assert_eq!(rfc3339(0, 0), "1970-01-01T00:00:00.000000000Z");
+        assert_eq!(rfc3339(951_782_400, 5), "2000-02-29T00:00:00.000000005Z");
+    }
+
+    #[test]
+    fn ranges() {
+        let r = |h, s| byte_range(Some(h), s).map(|o| o);
+        assert_eq!(r("bytes=2-5", 10).unwrap(), Some((2, 5)));
+        assert_eq!(r("bytes=7-", 10).unwrap(), Some((7, 9)));
+        assert_eq!(r("bytes=-3", 10).unwrap(), Some((7, 9)));
+        assert_eq!(r("bytes=0-999", 10).unwrap(), Some((0, 9)));
+        assert!(matches!(r("bytes=10-", 10), Err(FsErr::RangeNotSatisfiable { size: 10 })));
+        assert!(matches!(r("bytes=-0", 10), Err(_)));
+        assert!(matches!(r("bytes=0-", 0), Err(_)));
+        assert_eq!(r("bytes=5-2", 10).unwrap(), None);
+        assert_eq!(r("bytes=1-2,4-5", 10).unwrap(), None);
+        assert_eq!(r("items=1-2", 10).unwrap(), None);
+        assert_eq!(byte_range(None, 10).unwrap(), None);
+    }
+
+    #[test]
+    fn clip_cuts_at_500_characters() {
+        let long = "x".repeat(2000);
+        assert_eq!(clip(&long), format!("{}{TRUNCATED}", "x".repeat(500)));
+        assert_eq!(clip("short"), "short");
+    }
+}
