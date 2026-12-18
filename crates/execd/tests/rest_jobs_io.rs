@@ -1476,6 +1476,42 @@ async fn every_supported_signal_is_delivered() {
     }
 }
 
+/// A terminal job ended by a signal says what a pipe job does: `128 + n` and the signal `n`. The job's
+/// cgroup holds the terminal's keeper too, and a signal to "every process of the job" used to reach it:
+/// the keeper died with the signal and the job ended with the lost code (`-1`) and no `signal`.
+///
+/// row: 10, 11
+#[tokio::test]
+async fn a_terminal_ended_by_a_signal_says_128_plus_it_and_the_signal() {
+    let f = start().await;
+    let mut n = 0;
+    for (via, signal, code, num) in [
+        (Via::Rest, "SIGINT", 130, 2),
+        (Via::Rpc, "SIGINT", 130, 2),
+        (Via::Rest, "SIGTERM", 143, 15),
+        (Via::Rpc, "SIGHUP", 129, 1),
+    ] {
+        n += 1;
+        let id = format!("ts{n}");
+        let pty = json!({ "pty": { "cols": 80, "rows": 24 } });
+        start_job(&f, via, &id, "echo up; sleep 100; sleep 100", pty).await;
+        output_has!(&f, &id, b"up");
+        let a = send_signal(&f, via, &id, signal).await;
+        assert_delivered(&a, via, &id);
+        let r = wait_ended(&f, &id).await;
+        assert_eq!(
+            (r["code"].as_i64(), r["signal"].as_i64()),
+            (Some(code), Some(num)),
+            "{id} {signal}: {r}"
+        );
+        if via == Via::Rest {
+            // The same answer from the RPC's read of it.
+            let p = rpc_read(&f, &id, 0, None).await;
+            assert_eq!((p["code"].as_i64(), p["signal"].as_i64()), (Some(code), Some(num)));
+        }
+    }
+}
+
 /// row: 11
 #[tokio::test]
 async fn unsupported_ended_and_unknown_signal_requests() {

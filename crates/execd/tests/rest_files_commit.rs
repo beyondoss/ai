@@ -3,6 +3,7 @@
 //!
 //! - A conditional `PUT` decides again when its body has ended, so a change made to the file while the body was
 //!   uploading (by a writer outside execd, the one case K4 only narrows) is a `412` and the change survives.
+//! - A write to a directory is `400 is_directory` whatever its conditions say.
 //! - A search cut at its `limit` does not carry the context lines that belonged to the match it dropped.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -155,4 +156,30 @@ async fn a_write_of_identical_bytes_is_a_new_etag() {
         );
         last = tag;
     }
+}
+
+/// A write to a directory is `400 is_directory` before any condition is looked at: `If-None-Match: *` on a path
+/// that exists (a directory does) would otherwise be a `412`. Nothing is made or changed.
+///
+/// row: K4
+#[tokio::test]
+async fn a_write_to_a_directory_is_refused_as_one_whatever_the_conditions_say() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let d = e.dir.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("inside"), b"kept").unwrap();
+    let url = format!("/v1/files?path={}", d.display());
+    for (what, headers) in [
+        ("no condition", vec![]),
+        ("If-None-Match: *", vec![("If-None-Match", "*")]),
+        ("If-Match: *", vec![("If-Match", "*")]),
+    ] {
+        let a = r.call("PUT", &url, &headers, b"bytes").await;
+        assert_eq!(a.status, 400, "{what}: {}", String::from_utf8_lossy(&a.body));
+        assert_eq!(a.json()["error"]["code"], "is_directory", "{what}");
+    }
+    assert!(d.is_dir());
+    assert_eq!(std::fs::read(d.join("inside")).unwrap(), b"kept");
+    assert_eq!(names(e.dir.path()), ["d"], "no temp file was left");
 }

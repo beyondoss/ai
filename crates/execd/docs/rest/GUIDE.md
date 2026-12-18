@@ -1,6 +1,6 @@
 # execd REST API: guide
 
-One worked `curl` call per job. Every response below was captured from a release `execd` (0.1.21) on 2026-12-18, except where a
+One worked `curl` call per job. Every response below was captured from a release `execd` (0.1.21; the archive section from the merged branch at ac79ed1c) on 2026-12-18, except where a
 section says otherwise. Job ids, marks, pids, timestamps and etags change on every run. Where a file answer shows a relative `path`, that is the
 path the request sent: `path` echoes the request as written.
 
@@ -259,7 +259,7 @@ HTTP/1.1 409 Conflict
 {"error":{"code":"stdin_closed","message":"stdin is closed","written":11}}
 ```
 
-An `at` past the bytes written so far waits up to 30 s for the earlier bytes, then fails (`timeout_ms` shortens the wait):
+An `at` past the bytes written so far waits up to 30 s for the earlier bytes (the default, the same as the RPC's; `timeout_ms=T` sets it to T milliseconds instead), then fails:
 
 ```
 HTTP/1.1 409 Conflict
@@ -520,16 +520,47 @@ Add `recursive=true` to remove a tree. A symlink is removed, never its target.
 
 ### Download and upload a tree
 
-Not captured: the archive routes answer `501 not_implemented` in the build this guide was run against (execd 0.1.21 on
-`execd-openapi` at 4aae2d57). The contract below is from [DESIGN.md](DESIGN.md) and `openapi.json`.
+Download a directory as a tar stream (`application/x-tar`, chunked, `cache-control: no-store`; entries are relative, modes and
+mtimes kept). Upload merges a tar into the target, which is made if it is missing:
 
 ```sh
-c "$H/v1/files/archive?path=src" -o src.tar                                   # application/x-tar, chunked
-c -X PUT "$H/v1/files/archive?path=upload" -H 'Content-Type: application/x-tar' --data-binary @up.tar   # 204
+c "$H/v1/files/archive?path=src" -o src.tar
+tar tvf src.tar
+c -X PUT "$H/v1/files/archive?path=upload" -H 'Content-Type: application/x-tar' --data-binary @up.tar
+```
+```
+HTTP/1.1 200 OK
+content-type: application/x-tar
+cache-control: no-store
+transfer-encoding: chunked
+
+drwxrwxr-x jared/jared       0 2026-12-18 14:39 ./
+-rw-rw-r-- jared/jared      12 2026-12-18 14:39 ./hello.txt
+drwxrwxr-x jared/jared       0 2026-12-18 14:39 ./sub/
+-rw-rw-r-- jared/jared       2 2026-12-18 14:39 ./sub/a.txt
+
+HTTP/1.1 204 No Content
 ```
 
-Upload merges into the target and is all-or-nothing: a bad or unsafe tar is `400 invalid_archive` and a file over a directory is
-`409 archive_conflict`, both leaving the target untouched.
+Upload is all-or-nothing. A tar that is unreadable or unsafe (a `..` or absolute name, a path through a symlink, a hard link, a
+device) is `400 invalid_archive`, and a file over a directory (or the reverse) is `409 archive_conflict`. Both leave the target
+untouched:
+
+```sh
+c -X PUT "$H/v1/files/archive?path=upload2" -H 'Content-Type: application/x-tar' --data-binary @bad.tar     # not a tar
+c -X PUT "$H/v1/files/archive?path=upload3" -H 'Content-Type: application/x-tar' --data-binary @evil.tar    # holds ../escape.txt
+c -X PUT "$H/v1/files/archive?path=src" -H 'Content-Type: application/x-tar' --data-binary @cf.tar         # hello.txt is a directory in the tar
+```
+```
+HTTP/1.1 400 Bad Request
+{"error":{"code":"invalid_archive","message":"invalid archive: it ends inside a member"}}
+
+HTTP/1.1 400 Bad Request
+{"error":{"code":"invalid_archive","message":"invalid archive: a member name has a `..` component"}}
+
+HTTP/1.1 409 Conflict
+{"error":{"code":"archive_conflict","message":"the archive and the target disagree on whether /work/src/hello.txt is a directory"}}
+```
 
 ## Errors
 

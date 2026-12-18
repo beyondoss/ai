@@ -1019,7 +1019,7 @@ each and a job's `trap` running on each.
   | ----------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
   | `fenced` (F1)           | `true`, on `start`, `list` and the ledger                                                                           | `false`; the reason is logged once                      |
   | members, survivors (F3) | `cgroup.procs`                                                                                                      | the group's members and every process carrying the mark |
-  | signal (F2)             | the group, then each member outside it; `SIGKILL` then `cgroup.kill`, which leaves the cgroup empty whatever forked | the group, then each marked process outside it          |
+  | signal (F2)             | the group, then each member outside it except a terminal's keeper (execd's own, riding the cgroup: a signal that killed it would end the job with the lost code and no signal); `SIGKILL` then `cgroup.kill`, which leaves the cgroup empty whatever forked | the group, then each marked process outside it          |
   | end (F4)                | the leader has exited and `cgroup.events` says `populated 0`; the kernel notifies the file (one `inotify` instance) | the group is gone and nothing carries the mark          |
   | restart (F5)            | the ledger records the path; the new execd adopts the cgroup, and kills and removes one its ledger does not name    | the group and the mark, as ever                         |
 

@@ -953,7 +953,7 @@
             "name": "timeout_ms",
             "in": "query",
             "required": false,
-            "description": "Bounds the wait.",
+            "description": "Bounds the wait, in milliseconds. Without it a write ahead of `written` waits 30 s for the earlier bytes (the RPC's default, `GAP_WAIT`), then `409 gap`.",
             "schema": {
               "type": "integer",
               "minimum": 0
