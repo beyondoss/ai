@@ -16,6 +16,7 @@ pub mod matrix;
 pub mod reaper;
 pub mod relay;
 pub mod report;
+pub mod restsuite;
 pub mod run;
 pub mod trees;
 

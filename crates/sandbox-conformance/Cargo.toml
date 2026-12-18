@@ -16,6 +16,10 @@ name = "sandbox-matrix"
 path = "src/bin/sandbox-matrix.rs"
 
 [[bin]]
+name = "rest-e2b"
+path = "src/bin/rest-e2b.rs"
+
+[[bin]]
 name = "sandbox-driver-rust"
 path = "src/bin/sandbox-driver-rust.rs"
 
