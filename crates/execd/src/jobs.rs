@@ -920,6 +920,11 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
         })
         .collect();
     stop_jobs(&targets, grace).await;
+    // These groups are counted here: take them out of the set, or `groups.shutdown` counts a job
+    // whose supervisor has not yet seen it end a second time.
+    for (g, _) in &targets {
+        ctx.groups.remove(*g);
+    }
     // The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here).
     fence::release_all(targets.iter().map(|(_, m)| m.as_str()));
     targets.len()
@@ -2872,6 +2877,7 @@ async fn supervise_after(
             ended = true;
         }
     }
+    crate::fault::park("supervise_before_release").await;
     for g in release {
         ctx.groups.remove(*g);
     }

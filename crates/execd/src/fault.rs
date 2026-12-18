@@ -13,7 +13,8 @@
 //! `ledger_append_crash=<n>` (the next ledger record reaches the log's file only down to its `n`th byte, and the
 //! process exits: the torn tail a crash in the middle of an append leaves), `ledger_fold=1` (the next write of the
 //! ledger is a fold, however small the log: what a test that must reach the fold's steps needs) and
-//! `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its log is: the crash between
+//! `supervise_before_release=<file>` ([`park`]: a job's supervisor that has recorded the end waits before it
+//! leaves the group set), `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its log is: the crash between
 //! the two files).
 
 use std::path::PathBuf;
