@@ -1834,10 +1834,17 @@ impl Model for Notify {
                     && let Some(c) = found.map(usize::from)
                 {
                     if let Some(cell) = s.cell[c].as_mut() {
-                        let ev = jk::Ev::Keep {
-                            num: None,
-                            kind: None,
+                        let ev = jk::Ev::Patch {
+                            keep: Some(jk::Keeping {
+                                num: None,
+                                kind: None,
+                            }),
                             seen: None,
+                            notify: if notify {
+                                jk::Notify::Set
+                            } else {
+                                jk::Notify::Clear
+                            },
                         };
                         jk::step(&mut cell.st, ev);
                         cell.kept_ok = true;
@@ -2001,7 +2008,7 @@ impl Model for Notify {
                     }
                     cell.wiped = true;
                     if s.sb_alive && self.mutation != Mutation::HideSwitch {
-                        if jk::step(&mut cell.st, jk::Ev::Stop) == jk::Act::Stop {
+                        if jk::step(&mut cell.st, jk::Ev::Stop { mark_ok: true }) == jk::Act::Stop {
                             cell.killed = true;
                         }
                         let id = self.id_of(c);
