@@ -507,6 +507,7 @@ dependencies = [
  "getrandom 0.3.4",
  "grep-regex",
  "grep-searcher",
+ "hegeltest",
  "http-body-util",
  "hyper",
  "hyper-util",

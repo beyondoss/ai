@@ -463,6 +463,8 @@ loom = "=0.7.2"
 # against the real binary. A dev-dependency only: execd itself links neither.
 beyond-agent = { path = "../agent" }
 beyond-test-support = { path = "../test-support" }
+# The search walk's differential test (`fsops.rs`): generated trees, `walk_paid` against `ignore::Walk`.
+hegeltest = { version = "0.50.3", features = ["static-engine"] }
 hyper = { version = "1", features = ["client", "http2"] }
 # The REST suite checks every answer against that document (`tests/support/contract.rs`).
 jsonschema.workspace = true

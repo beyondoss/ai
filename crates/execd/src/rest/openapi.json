@@ -2111,7 +2111,7 @@
           "files"
         ],
         "summary": "Search file contents",
-        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines.",
+        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. A client that disconnects stops the search.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -3677,10 +3677,19 @@
               ],
               "additionalProperties": false
             },
-            "description": "Sorted by (path, line)."
+            "description": "Sorted by (path, line). Whatever was found before a cut is kept."
           },
           "truncated": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "The answer is not the whole answer: `truncated_by` says why."
+          },
+          "truncated_by": {
+            "type": "string",
+            "enum": [
+              "limit",
+              "scan"
+            ],
+            "description": "Present only when `truncated` is true. `limit`: `limit` matches were found and more exist. `scan`: the search's scan budget (see the operation) ended the walk first; narrow `path` or `glob`. `limit` wins when both would apply."
           }
         },
         "required": [

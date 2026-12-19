@@ -126,6 +126,24 @@ Response shapes (exact; tests assert these and nothing looser):
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
   by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
   `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.
+  **Bounded scan (F5):** one search reads at most 256 MiB of file content and reads at most 200,000 directory entries (counts, not
+  time: the same tree ends at the same place on every host). Fixed, not a parameter: the caller narrows `path` or `glob`.
+  An entry counts when the walk reads it, whether it is searched, gitignored or hidden by `glob`: the root, every name of every
+  directory it lists (an ignored directory is counted, not entered), and one more for each directory it cannot list or entry it
+  cannot type. `ignore::Walk` drops ignored entries and errors before any hook sees them, so the walk is our own (`walk_paid`) with
+  the same rules (`.ignore`, `.gitignore`, `.git/info/exclude` of the root, its parents and each directory; `.git` skipped; one class at a time across levels, deepest first, as `ignore` decides, proven against `ignore::Walk` over generated trees by `tests/search_walk.rs`) and
+  the client's presence is asked before every paid entry. A directory the budget ends mid-listing is not searched (its ignore
+  files may be unread). Bounded: bytes read, entries read. Not bounded: the time one entry takes to read.
+  When the budget ends the walk the answer is `200`, `truncated:true`, `truncated_by:"scan"`, the matches found so far kept;
+  `truncated_by:"limit"` is the hit limit (it wins when both apply). A line the byte cut falls inside is dropped whole, so a
+  character is never split. A client that disconnects stops the search (in the run-as helper the helper is killed). Chosen from
+  E2B `execd-rest-c2` (2 vCPU), release execd, n=30, no-match query over a 200 MiB node_modules-shaped tree (6,806 files):
+  warm p50 162 ms / p95 206 ms literal (1,236 MiB/s), regex 185 / 224 ms; 100,000 tiny files p50 465 / p95 647 ms (215k entries/s),
+  so 200,000 entries is about 1.3 s p95; 4x128 MiB cut at 256 MiB p50 70 / p95 73 ms literal, 103 / 118 ms regex. Page cache dropped
+  (n=1, one sample only): the 200 MiB tree took 1.63 s (122 MiB/s), so the byte budget on cold disk is about 2 s. Target: a
+  worst-case no-match search ends within 3 s p95 warm and about 2 s of read time cold. `rg` has only a per-file `--max-bytes`
+  and no whole-search cap (ripgrep GUIDE.md); Daytona's `files/find` documents no limit (daytona.io/docs/en/file-system-operations).
+  E2B's and Modal's file APIs were not read.
 - **Success statuses**: `PUT /v1/files` `201` when it created the file, `200` when it replaced it, body = stat object. A write is atomic (a temporary file beside the target, renamed over it) and is not `fsync`ed, as Beyond's `PUT /files` is not: a power loss on the host may lose a write that was answered.
   `DELETE /v1/files` `204`. `PUT /v1/files/archive` `204`. `GET /v1/files` sends `Accept-Ranges: bytes`, `ETag`,
   `Content-Length`; `206` + `Content-Range` for a range. Archive `GET` is `application/x-tar`, chunked.

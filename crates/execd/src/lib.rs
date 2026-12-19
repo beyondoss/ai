@@ -77,6 +77,15 @@ pub mod __fuzz {
     }
 }
 
+/// The search walk beside `ignore::Walk`, for `tests/search_walk.rs`; not part of the API.
+#[doc(hidden)]
+pub mod __walk {
+    /// `(files walk_paid visits, files ignore::Walk yields)` under `root`, each in order.
+    pub fn files(root: &std::path::Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        crate::rest::fsops::walk_files(root)
+    }
+}
+
 pub use hyper::HeaderMap;
 pub use proc::become_subreaper;
 pub use runas::{HELPER_FLAG, Resolved, RunAs, helper_main};

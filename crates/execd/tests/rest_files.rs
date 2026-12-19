@@ -1539,8 +1539,14 @@ fn hits(a: &Answer) -> Vec<Hit> {
             .is_some_and(|c| c.starts_with("application/json"))
     );
     let v = a.json();
-    assert_eq!(v.as_object().expect("an object").len(), 2, "members of {v}");
-    assert!(v["truncated"].is_boolean(), "{v}");
+    // `truncated_by` is there exactly when the answer is cut.
+    let cut = v["truncated"].as_bool().expect("truncated is a boolean");
+    assert_eq!(
+        v.as_object().expect("an object").len(),
+        if cut { 3 } else { 2 },
+        "members of {v}"
+    );
+    assert_eq!(v.get("truncated_by").is_some(), cut, "{v}");
     v["matches"]
         .as_array()
         .expect("matches array")

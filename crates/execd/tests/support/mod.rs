@@ -14,6 +14,19 @@ use beyond_test_support::ports;
 /// The binary under test.
 pub const BIN: &str = env!("CARGO_BIN_EXE_execd");
 
+/// The binary a plain start runs: [`BIN`], or what `EXECD_TEST_BIN` names (a release build, for a measurement
+/// that a debug binary would misstate).
+pub fn test_bin() -> String {
+    BIN_OVERRIDE
+        .get()
+        .cloned()
+        .or_else(|| std::env::var("EXECD_TEST_BIN").ok())
+        .unwrap_or_else(|| BIN.to_string())
+}
+
+/// Set once by a test that builds its own binary.
+pub static BIN_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// A running `execd` process, killed when dropped.
 pub struct Execd {
     pub child: Child,
@@ -122,7 +135,7 @@ impl Execd {
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cmd = match shell {
-            None => Command::new(BIN),
+            None => Command::new(test_bin()),
             Some(prelude) => {
                 let mut c = Command::new("sh");
                 c.args(["-c", &format!("{prelude}; exec \"$0\""), BIN]);
