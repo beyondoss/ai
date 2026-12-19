@@ -13,6 +13,7 @@
 //! Decisions made here are the kernel's ([`crate::file_kernel`]) and the filesystem's; the HTTP side
 //! (`files.rs`) only translates.
 
+use std::cell::Cell;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead as _, Read, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -105,6 +106,11 @@ pub(crate) trait Out {
     fn head(&mut self, head: &Head) -> io::Result<()>;
     /// Body bytes.
     fn body(&mut self, bytes: Vec<u8>) -> io::Result<()>;
+    /// Whether the reader is still there. A long operation that answers only at its end asks between
+    /// steps, so a client that left stops the work instead of letting it run to the end.
+    fn alive(&self) -> bool {
+        true
+    }
 }
 
 enum Fail {
@@ -809,6 +815,72 @@ fn clip(line: &str) -> String {
     }
 }
 
+/// What one search may read (F5 "bounded scans"): the bytes the matcher is fed and the entries the walk
+/// yields. Counts, never time, so the same tree and query end at the same place on every host. A caller
+/// cannot raise or lower them: the answer says `truncated_by: "scan"` and the caller narrows `path` or `glob`.
+pub(crate) const SEARCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const SEARCH_MAX_ENTRIES: u64 = 200_000;
+
+/// The budget of this search: the constants, or what the debug-only fault `search_budget=<bytes>:<entries>`
+/// says (`off` lifts both), so a test reaches the end of a budget without a quarter gigabyte of files.
+fn search_budget() -> (u64, u64) {
+    match crate::fault::at("search_budget").as_deref() {
+        Some("off") => (u64::MAX, u64::MAX),
+        Some(v) => v
+            .split_once(':')
+            .and_then(|(b, e)| Some((b.parse().ok()?, e.parse().ok()?)))
+            .unwrap_or((SEARCH_MAX_BYTES, SEARCH_MAX_ENTRIES)),
+        None => (SEARCH_MAX_BYTES, SEARCH_MAX_ENTRIES),
+    }
+}
+
+/// Debug-only faults on the walk (`EXECD_TEST_FAULT`): `search_slow=<ms>` makes each file cost that long and
+/// `search_progress=<file>` writes the number of entries visited to the file, so a test can see a search stop.
+fn visit_fault(visited: u64) {
+    if let Some(ms) = crate::fault::at("search_slow").and_then(|v| v.parse().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    if let Some(file) = crate::fault::at("search_progress") {
+        let _ = std::fs::write(file, visited.to_string());
+    }
+}
+
+/// A file as the matcher sees it: at most `left` more bytes of the search's byte budget. When the budget
+/// ends before the file does, the stream ends and `cut` says so (it is not a plain end of file).
+struct Capped<'a, R> {
+    inner: R,
+    left: &'a mut u64,
+    cut: &'a Cell<bool>,
+    out: &'a dyn Out,
+}
+
+impl<R: Read> Read for Capped<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.out.alive() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if *self.left == 0 {
+            // Budget spent: one byte tells a file that ends here from one that goes on.
+            let mut one = [0u8; 1];
+            if self.inner.read(&mut one)? > 0 {
+                self.cut.set(true);
+            }
+            return Ok(0);
+        }
+        let n = usize::try_from(*self.left).map_or(buf.len(), |l| l.min(buf.len()));
+        let got = self.inner.read(&mut buf[..n])?;
+        *self.left -= got as u64;
+        Ok(got)
+    }
+}
+
+/// Why a search's answer is not the whole answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    Limit,
+    Scan,
+}
+
 /// What a search has gathered so far.
 #[derive(Default)]
 struct Found {
@@ -821,11 +893,19 @@ struct Collect<'a> {
     rel: &'a str,
     found: &'a mut Found,
     limit: usize,
+    /// Set when the byte budget ended the stream inside this file: a last line without its newline is
+    /// then half a line (possibly half a character), and is not reported.
+    cut: &'a Cell<bool>,
     /// Where the context lines before a not-yet-seen match began in `hits`.
     before_at: Option<usize>,
 }
 
 impl Collect<'_> {
+    /// The stream was cut by the budget and this line has no newline: the cut fell inside it.
+    fn partial(&self, bytes: &[u8]) -> bool {
+        self.cut.get() && !bytes.ends_with(b"\n")
+    }
+
     fn push(&mut self, line: Option<u64>, bytes: &[u8], is_match: bool) {
         let text = String::from_utf8_lossy(bytes);
         let text = clip(text.trim_end_matches(['\n', '\r']));
@@ -843,6 +923,9 @@ impl grep_searcher::Sink for Collect<'_> {
         _: &grep_searcher::Searcher,
         m: &grep_searcher::SinkMatch<'_>,
     ) -> Result<bool, io::Error> {
+        if self.partial(m.bytes()) {
+            return Ok(true);
+        }
         if self.found.matched >= self.limit {
             // One more match than asked for: the answer is cut. Its leading context is not part of it.
             self.found.truncated = true;
@@ -862,6 +945,9 @@ impl grep_searcher::Sink for Collect<'_> {
         _: &grep_searcher::Searcher,
         c: &grep_searcher::SinkContext<'_>,
     ) -> Result<bool, io::Error> {
+        if self.partial(c.bytes()) {
+            return Ok(true);
+        }
         if matches!(c.kind(), grep_searcher::SinkContextKind::Before) && self.before_at.is_none() {
             self.before_at = Some(self.found.hits.len());
         }
@@ -892,40 +978,74 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
         .binary_detection(BinaryDetection::quit(0))
         .build();
     let mut found = Found::default();
-    let mut one = |file: &Path, rel: &str, found: &mut Found| -> R {
+    let (mut bytes_left, mut entries_left) = search_budget();
+    let root_entries = entries_left;
+    let mut scan_cut = false;
+    let mut one = |file: &Path, rel: &str, found: &mut Found, out: &dyn Out| -> Result<bool, Fail> {
+        let cut = Cell::new(false);
         let sink = Collect {
             rel,
             found,
             limit: s.limit,
             before_at: None,
+            cut: &cut,
         };
-        match searcher.search_path(&matcher, file, sink) {
-            Ok(()) => Ok(()),
+        let res = File::open(file).and_then(|f| {
+            let reader = Capped {
+                inner: f,
+                left: &mut bytes_left,
+                cut: &cut,
+                out,
+            };
+            searcher.search_reader(&matcher, reader, sink)
+        });
+        match res {
+            Ok(()) => Ok(cut.get()),
+            // The reader left: stop, nobody is waiting for the answer.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe && !out.alive() => {
+                Err(Fail::Out(e))
+            }
             // A file that vanished or cannot be read below the root is skipped, as `rg` skips it; the root's
             // own readability was checked above.
-            Err(_) if file != root => Ok(()),
+            Err(_) if file != root => Ok(cut.get()),
             Err(e) => Err(Fail::Fs(fs_err(&e))),
         }
     };
     if meta.is_dir() {
         for e in walk(root, None).filter_map(Result::ok) {
+            if !out.alive() {
+                return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
+            }
+            if entries_left == 0 {
+                scan_cut = true;
+                break;
+            }
+            entries_left -= 1;
             if !e.file_type().is_some_and(|t| t.is_file()) || !pat.admits(e.path(), false) {
                 continue;
             }
-            one(e.path(), &rel_text(root, e.path()), &mut found)?;
-            if found.truncated {
+            visit_fault(root_entries - entries_left);
+            scan_cut |= one(e.path(), &rel_text(root, e.path()), &mut found, out)?;
+            if found.truncated || scan_cut {
                 break;
             }
         }
     } else {
-        one(root, shown, &mut found)?;
+        scan_cut |= one(root, shown, &mut found, out)?;
     }
-    reply_json(
-        out,
-        200,
-        Vec::new(),
-        &json!({"matches": found.hits, "truncated": found.truncated}),
-    )
+    // The limit stops the walk the moment it is reached, so when both are set the limit came first.
+    let cause = match (found.truncated, scan_cut) {
+        (true, _) => Some(Cut::Limit),
+        (false, true) => Some(Cut::Scan),
+        _ => None,
+    };
+    let mut answer = json!({"matches": found.hits, "truncated": cause.is_some()});
+    match cause {
+        Some(Cut::Limit) => answer["truncated_by"] = json!("limit"),
+        Some(Cut::Scan) => answer["truncated_by"] = json!("scan"),
+        None => {}
+    }
+    reply_json(out, 200, Vec::new(), &answer)
 }
 
 #[cfg(test)]

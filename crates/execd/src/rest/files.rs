@@ -413,6 +413,12 @@ impl Out for ChanOut {
             .blocking_send(Bytes::from(bytes))
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
     }
+
+    /// The reader is gone when the request ended before the answer (the head's receiver was dropped) or the
+    /// body's was.
+    fn alive(&self) -> bool {
+        self.head.as_ref().is_none_or(|h| !h.is_closed()) && !self.tx.is_closed()
+    }
 }
 
 /// Serve an operation in the run-as helper: send the request line and the body frames, read the head line,
@@ -425,6 +431,8 @@ async fn helper(
     out_tx: mpsc::Sender<Bytes>,
 ) {
     let fail = |why: String| Head::Err(FsErr::Io(why));
+    let cancellable = matches!(req, Req::Search { .. });
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -468,7 +476,20 @@ async fn helper(
         let mut out = BufReader::new(stdout);
         let mut line = String::new();
         let mut head_tx = Some(head_tx);
-        if matches!(out.read_line(&mut line).await, Ok(n) if n > 0)
+        // A search answers only at its end. When the request ends first (the client left) nobody wants the
+        // answer: stop the helper at once instead of letting it read the rest of the tree.
+        let first = match head_tx.as_mut().filter(|_| cancellable) {
+            Some(tx) => tokio::select! {
+                r = out.read_line(&mut line) => Some(r),
+                () = tx.closed() => None,
+            },
+            None => Some(out.read_line(&mut line).await),
+        };
+        let Some(first) = first else {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            return head_tx;
+        };
+        if matches!(first, Ok(n) if n > 0)
             && let Ok(head) = serde_json::from_str::<Head>(&line)
         {
             if let Some(tx) = head_tx.take() {
@@ -489,6 +510,9 @@ async fn helper(
         head_tx
     };
     let (_, unanswered) = tokio::join!(feed, drain);
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = child.start_kill();
+    }
     let mut err = String::new();
     let _ = stderr.read_to_string(&mut err).await;
     let status = child.wait().await;
