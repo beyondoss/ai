@@ -19,7 +19,7 @@ The design and its reasons are in [DESIGN.md](DESIGN.md).
 
 - Every route is under `/v1/` and needs `Authorization: Bearer <token>`. `GET /livez` and `GET /healthz` need none.
 - Bodies are JSON. Bytes inside JSON (`stdout`, `stderr`, `stdin`, job `data`) are standard padded base64. A body that
-  *is* the bytes (file read and write, job stdin) is raw `application/octet-stream`.
+  _is_ the bytes (file read and write, job stdin) is raw `application/octet-stream`.
 - An unknown JSON field is `400 unknown_field`. A typo never changes behaviour.
 - Every error has one shape: `{"error":{"code":"...","message":"..."}}`. Branch on `code`. Some add fields (`written`, `survivors`).
 - `200` means the request worked, not that the command did. Read `exit_code`.
@@ -33,6 +33,7 @@ A request with no token:
 ```sh
 curl -si $H/v1/exec -d '{"command":"true"}'
 ```
+
 ```
 HTTP/1.1 401 Unauthorized
 content-type: application/json
@@ -45,6 +46,7 @@ content-type: application/json
 ```sh
 c -X POST $H/v1/exec -d '{"command":"sh","args":["-c","echo hi; echo oops >&2; exit 3"]}'
 ```
+
 ```
 HTTP/1.1 200 OK
 content-type: application/json
@@ -59,6 +61,7 @@ Send stdin as base64:
 ```sh
 c -X POST $H/v1/exec -d '{"command":"cat","stdin":"aGVsbG8K"}'
 ```
+
 ```
 {"exit_code":0,"stderr":"","stdout":"aGVsbG8K"}
 ```
@@ -68,6 +71,7 @@ c -X POST $H/v1/exec -d '{"command":"cat","stdin":"aGVsbG8K"}'
 ```sh
 c -X POST $H/v1/exec -d '{"command":"sleep","args":["5"],"timeout_ms":300}'
 ```
+
 ```
 {"exit_code":124,"stderr":"Y29tbWFuZCBleGNlZWRlZCBpdHMgdGltZW91dA==","stdout":""}
 ```
@@ -77,6 +81,7 @@ A command that cannot be found is exit code 127 with a message on stderr, still 
 ```sh
 c -X POST $H/v1/exec -d '{"command":"true","timeout":5}'
 ```
+
 ```
 HTTP/1.1 400 Bad Request
 
@@ -94,6 +99,7 @@ the command's process group.
 ```sh
 c -X POST $H/v1/exec -d '{"command":"sh","args":["-c","echo one; sleep 0.2; echo two"],"stream":true}'
 ```
+
 ```
 HTTP/1.1 200 OK
 content-type: application/x-ndjson
@@ -112,6 +118,7 @@ A job outlives your connection. You name it with `id`:
 ```sh
 c -X POST $H/v1/jobs -d '{"id":"build","command":"sh","args":["-c","for i in 1 2 3; do echo line $i; sleep 0.3; done; exit 2"]}'
 ```
+
 ```
 HTTP/1.1 201 Created
 
@@ -125,6 +132,7 @@ Follow the output from the start. Frames are the same as a stream, with an `atta
 ```sh
 c "$H/v1/jobs/build/output?follow=true"
 ```
+
 ```
 HTTP/1.1 200 OK
 content-type: application/x-ndjson
@@ -144,6 +152,7 @@ Come back later and ask for the job:
 ```sh
 c $H/v1/jobs/build
 ```
+
 ```
 {"args":["-c","for i in 1 2 3; do echo line $i; sleep 0.3; done; exit 2"],"code":2,"command":"sh","ended":1797630995,"fenced":true,"id":"build","kept":true,"kind":"background","label":"","mark":"b93d8ac45df1adb11","notify":null,"num":null,"outputEnd":21,"outputStart":0,"seen":0,"started":1797630994,"state":"ended"}
 ```
@@ -156,6 +165,7 @@ Read a slice instead of following. `max` defaults to 128 KiB:
 ```sh
 c "$H/v1/jobs/build/output?offset=5&max=10"
 ```
+
 ```
 {"code":2,"data":"MQpsaW5lIDIKbA==","end":21,"offset":5,"state":"ended"}
 ```
@@ -165,6 +175,7 @@ c "$H/v1/jobs/build/output?offset=5&max=10"
 ```sh
 c $H/v1/jobs/nope
 ```
+
 ```
 HTTP/1.1 404 Not Found
 
@@ -178,6 +189,7 @@ HTTP/1.1 404 Not Found
 ```sh
 c -X POST $H/v1/jobs -d '{"id":"held","command":"sh","args":["-c","echo a; sleep 0.3; echo b"],"hold":true}'
 ```
+
 ```
 HTTP/1.1 201 Created
 content-type: application/x-ndjson
@@ -196,6 +208,7 @@ Send an `Idempotency-Key`. A retry with the same key, id and command returns the
 c -X POST $H/v1/jobs -H 'Idempotency-Key: k1' -d '{"id":"build","command":"sh","args":["..."]}'   # first
 c -X POST $H/v1/jobs -H 'Idempotency-Key: k1' -d '{"id":"build","command":"sh","args":["..."]}'   # lost the answer, retry
 ```
+
 ```
 HTTP/1.1 201 Created
 
@@ -219,6 +232,7 @@ Start the job with `"stdin_open":true`. The answer has `"stdin":true`:
 ```sh
 c -X POST $H/v1/jobs -d '{"id":"cat1","command":"cat","stdin_open":true}'
 ```
+
 ```
 {"fenced":true,"mark":"9b38127f13b2abcc2","started":2594892,"stdin":true}
 ```
@@ -229,6 +243,7 @@ Write raw bytes. `at` is the offset in the stdin stream, so a retried write is n
 c -X POST "$H/v1/jobs/cat1/stdin?at=0" --data-binary 'hello'
 c -X POST "$H/v1/jobs/cat1/stdin?at=0" --data-binary 'hello'     # same answer, nothing written twice
 ```
+
 ```
 {"written":5}
 ```
@@ -238,6 +253,7 @@ Close stdin with `eof=true`. The response says it closed:
 ```sh
 c -X POST "$H/v1/jobs/cat1/stdin?at=5&eof=true" --data-binary ' world'
 ```
+
 ```
 {"closed":true,"written":11}
 ```
@@ -247,6 +263,7 @@ c -X POST "$H/v1/jobs/cat1/stdin?at=5&eof=true" --data-binary ' world'
 ```sh
 c $H/v1/jobs/cat1/output
 ```
+
 ```
 {"code":0,"data":"aGVsbG8gd29ybGQ=","end":11,"offset":0,"state":"ended"}
 ```
@@ -276,6 +293,7 @@ Start with `pty`. The job then has a terminal, so output arrives as a terminal w
 ```sh
 c -X POST $H/v1/jobs -d '{"id":"term","command":"sh","args":["-c","stty size; sleep 0.5; stty size; sleep 30"],"pty":{"cols":80,"rows":24}}'
 ```
+
 ```
 {"fenced":true,"mark":"994e0ebf4a65041b3","pty":{"cols":80,"rows":24},"started":2599392,"stdin":true}
 ```
@@ -285,6 +303,7 @@ Resize with `PATCH`:
 ```sh
 c -X PATCH $H/v1/jobs/term -d '{"pty":{"cols":120,"rows":40}}'
 ```
+
 ```
 HTTP/1.1 200 OK
 
@@ -307,6 +326,7 @@ shown again:
 ```sh
 c -X PATCH $H/v1/jobs/slow -d '{"notify":{"url":"http://127.0.0.1:18792/ended","token":"cb-secret-token"}}'
 ```
+
 ```
 {"args":["-c","sleep 1; echo done"],"code":null,...,"notify":{"url":"http://127.0.0.1:18792/ended"},...,"state":"running"}
 ```
@@ -326,6 +346,7 @@ Answer `2xx`. A failed callback is retried for about 12 minutes. `"notify":null`
 ```sh
 c -X PATCH $H/v1/jobs/slow -d '{"notify":{"url":"ftp://x","token":"t"}}'
 ```
+
 ```
 HTTP/1.1 400 Bad Request
 
@@ -342,6 +363,7 @@ Send a signal (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGUSR1`, `SIGUSR2`, `SIGQUIT`, `
 ```sh
 c -X POST $H/v1/jobs/s/signal -d '{"signal":"SIGINT"}'
 ```
+
 ```
 HTTP/1.1 204 No Content
 ```
@@ -354,6 +376,7 @@ Stop a job and keep its output. It sends `SIGTERM`, then `SIGKILL` after `grace_
 c -X POST $H/v1/jobs/srv/stop -d '{"grace_ms":300}'
 c $H/v1/jobs/srv/output
 ```
+
 ```
 {"survivors":[]}
 {"code":143,"data":"","end":0,"offset":0,"signal":15,"state":"ended"}
@@ -365,6 +388,7 @@ c $H/v1/jobs/srv/output
 c -X DELETE $H/v1/jobs/srv            # 204
 c -X DELETE "$H/v1/jobs/srv?mark=old" # 409 if this is not the run you meant
 ```
+
 ```
 {"error":{"code":"mark_mismatch","message":"the job is not the incarnation named by `mark`"}}
 ```
@@ -374,6 +398,7 @@ Remove every job in a scope. The `scope` parameter must be present, empty for th
 ```sh
 c -X DELETE "$H/v1/jobs?scope="
 ```
+
 ```
 {"survivors":[]}
 ```
@@ -381,6 +406,7 @@ c -X DELETE "$H/v1/jobs?scope="
 ```sh
 c -X DELETE $H/v1/jobs
 ```
+
 ```
 HTTP/1.1 400 Bad Request
 
@@ -396,6 +422,7 @@ The body is the bytes. Parents are made. A new file is `201`, a replacement `200
 ```sh
 c -X PUT "$H/v1/files?path=src/hello.txt" --data-binary $'hello\nworld\n'
 ```
+
 ```
 HTTP/1.1 201 Created
 etag: "b8f7fca62bff222b81939eb73fed6294"
@@ -412,6 +439,7 @@ An existing file keeps its mode. The body is the file's stat.
 ```sh
 c -X PUT "$H/v1/files?path=src/hello.txt" -H 'If-Match: "b8f7fca62bff222b81939eb73fed6294"' --data-binary $'hello\nthere\n'
 ```
+
 ```
 HTTP/1.1 200 OK
 etag: "540b69e64ad6753f0a0b33eb7ab650ea"
@@ -434,6 +462,7 @@ HTTP/1.1 412 Precondition Failed
 ```sh
 c "$H/v1/files?path=src/hello.txt"
 ```
+
 ```
 HTTP/1.1 200 OK
 content-type: application/octet-stream
@@ -450,6 +479,7 @@ A range:
 ```sh
 c "$H/v1/files?path=src/hello.txt" -H 'Range: bytes=0-4'
 ```
+
 ```
 HTTP/1.1 206 Partial Content
 content-range: bytes 0-4/12
@@ -466,6 +496,7 @@ A missing path is `404 not_found`. A directory is `400 is_directory`.
 ```sh
 c "$H/v1/files/stat?path=src/hello.txt"
 ```
+
 ```
 {"etag":"\"b8f7fca62bff222b81939eb73fed6294\"","kind":"file","mode":"0664","mtime":"2026-12-18T21:57:47.137669257Z","path":"src/hello.txt","size":12,"writable":true}
 ```
@@ -478,6 +509,7 @@ c "$H/v1/files/stat?path=src/hello.txt"
 c "$H/v1/files/list?path=."
 c "$H/v1/files/list?path=.&glob=*.rs"
 ```
+
 ```
 {"entries":[{"kind":"file","path":".gitignore","size":6},{"kind":"directory","path":"src","size":4096}],"truncated":false}
 {"entries":[{"kind":"file","path":"src/main.rs","size":37}],"truncated":false}
@@ -491,6 +523,7 @@ ignored above), `.git` is skipped, and entries are sorted. `limit` is 1 to 10000
 ```sh
 c "$H/v1/files/search?path=.&q=hello&before=0&after=1"
 ```
+
 ```
 {"matches":[{"is_match":true,"line":1,"path":"src/hello.txt","text":"hello"},{"is_match":false,"line":2,"path":"src/hello.txt","text":"there"},{"is_match":true,"line":2,"path":"src/main.rs","text":"    println!(\"hello\");"},{"is_match":false,"line":3,"path":"src/main.rs","text":"}"}],"truncated":false}
 ```
@@ -510,6 +543,7 @@ HTTP/1.1 400 Bad Request
 c -X DELETE "$H/v1/files?path=src/a.log"      # 204
 c -X DELETE "$H/v1/files?path=src"
 ```
+
 ```
 HTTP/1.1 409 Conflict
 
@@ -528,6 +562,7 @@ c "$H/v1/files/archive?path=src" -o src.tar
 tar tvf src.tar
 c -X PUT "$H/v1/files/archive?path=upload" -H 'Content-Type: application/x-tar' --data-binary @up.tar
 ```
+
 ```
 HTTP/1.1 200 OK
 content-type: application/x-tar
@@ -551,6 +586,7 @@ c -X PUT "$H/v1/files/archive?path=upload2" -H 'Content-Type: application/x-tar'
 c -X PUT "$H/v1/files/archive?path=upload3" -H 'Content-Type: application/x-tar' --data-binary @evil.tar    # holds ../escape.txt
 c -X PUT "$H/v1/files/archive?path=src" -H 'Content-Type: application/x-tar' --data-binary @cf.tar         # hello.txt is a directory in the tar
 ```
+
 ```
 HTTP/1.1 400 Bad Request
 {"error":{"code":"invalid_archive","message":"invalid archive: it ends inside a member"}}
@@ -566,48 +602,48 @@ HTTP/1.1 409 Conflict
 
 Every code, what it means, and what to do. The status is fixed per code.
 
-| status | code | meaning | do |
-|---|---|---|---|
-| 400 | `invalid_request` | malformed JSON, a wrong type, a bad number or header, `kept:false`, an out-of-range `limit` | fix the request; the `message` names the member |
-| 400 | `unknown_field` | a JSON member execd does not know | remove or correct it |
-| 400 | `invalid_job_id` | the `id` is not 1 to 64 characters of `[0-9a-z_-]` | pick another id |
-| 400 | `invalid_idempotency_key` | the key is empty or over 128 bytes | send a shorter key |
-| 400 | `invalid_pty` | `cols` or `rows` outside 1 to 1024 | send a size in range |
-| 400 | `invalid_notify` | the callback URL or token breaks a rule (the `message` names it) | use `https` (or loopback `http`) and a token68 token |
-| 400 | `unsupported_signal` | not one of the seven signal names | use a listed name |
-| 400 | `terminal_has_no_eof` | `eof` on a job with a terminal | send the end of file as a byte (`^D`) |
-| 400 | `missing_scope` | `DELETE /v1/jobs` without `?scope=` | add `?scope=` (empty for the default scope) |
-| 400 | `missing_path` | a file route without `path` | add `?path=` |
-| 400 | `is_directory` / `not_a_directory` | the path is the wrong kind | use `/files/list` for a directory |
-| 400 | `invalid_query` | a bad regex or glob | fix the pattern |
-| 400 | `invalid_archive` | the tar is unreadable or unsafe (`..`, absolute, through a symlink) | send a plain tar |
-| 401 | `unauthorized` | missing or wrong bearer | send the right token |
-| 403 | `permission_denied` | the run-as user may not do this to the path | pick another path or fix its mode |
-| 404 | `not_found` | no such `/v1` route, or no such file | check the path |
-| 404 | `job_not_found` | no such job (also a `mark` mismatch on read or follow) | list the jobs; it may have been reaped |
-| 405 | `method_not_allowed` | the route does not take this method | read the `Allow` header |
-| 409 | `job_exists` | the id is taken | pick another id, or use an `Idempotency-Key` if this is a retry |
-| 409 | `key_conflict` | the key was used for a different command or id | use a new key |
-| 409 | `job_ended` | signal or resize on an ended job | read its output instead |
-| 409 | `no_stdin` | the job was not started with `stdin_open` | start it with `stdin_open` |
-| 409 | `stdin_closed` | stdin was closed (carries `written`) | nothing more can be sent |
-| 409 | `gap` | `at` is past the bytes written (carries `written`) | resend from `written` |
-| 409 | `no_terminal` | resize on a job with no terminal | start it with `pty` |
-| 409 | `terminal_hung_up` | the terminal closed (carries `written`) | read the output; the job is ending |
-| 409 | `mark_mismatch` | `?mark=` is not this run | list the jobs; the id was reused |
-| 409 | `survivors` | the kill left processes behind (carries `survivors`); the job is kept | stop them, or retry the delete |
-| 409 | `directory_not_empty` | delete of a non-empty directory | add `recursive=true` |
-| 409 | `archive_conflict` | the tar puts a file over a directory or the reverse | fix the tar or the target |
-| 412 | `precondition_failed` | `If-Match` or `If-None-Match` does not hold | read the file again, merge, retry |
-| 413 | `too_large` | a request body over the limit, or a stdin write over 128 KiB | send less |
-| 416 | `range_not_satisfiable` | the range starts past the end (`Content-Range: bytes */<size>`) | ask within the size |
-| 422 | `output_too_large` | the command ran, but its output is over the 16 MiB cap | narrow the output, or use a job |
-| 429 | `too_many_writes` | too many writes waiting on one job (`Retry-After: 1`) | wait and retry |
-| 500 | `spawn_failed` | the process could not start; no job is left | read the `message` |
-| 501 | `not_implemented` | a route in the contract this build does not serve yet | upgrade execd |
-| 503 | `overloaded` | too many requests in flight (`Retry-After`) | retry after the wait |
-| 503 | `retiring` | this execd is shutting down (`Retry-After`) | retry; a successor takes requests |
-| 503 | `no_terminal_free` | no terminal is free (`Retry-After`) | retry; a terminal frees when a job ends |
-| 507 | `disk_full` | no room for the job's output | free disk space |
+| status | code                               | meaning                                                                                     | do                                                              |
+| ------ | ---------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| 400    | `invalid_request`                  | malformed JSON, a wrong type, a bad number or header, `kept:false`, an out-of-range `limit` | fix the request; the `message` names the member                 |
+| 400    | `unknown_field`                    | a JSON member execd does not know                                                           | remove or correct it                                            |
+| 400    | `invalid_job_id`                   | the `id` is not 1 to 64 characters of `[0-9a-z_-]`                                          | pick another id                                                 |
+| 400    | `invalid_idempotency_key`          | the key is empty or over 128 bytes                                                          | send a shorter key                                              |
+| 400    | `invalid_pty`                      | `cols` or `rows` outside 1 to 1024                                                          | send a size in range                                            |
+| 400    | `invalid_notify`                   | the callback URL or token breaks a rule (the `message` names it)                            | use `https` (or loopback `http`) and a token68 token            |
+| 400    | `unsupported_signal`               | not one of the seven signal names                                                           | use a listed name                                               |
+| 400    | `terminal_has_no_eof`              | `eof` on a job with a terminal                                                              | send the end of file as a byte (`^D`)                           |
+| 400    | `missing_scope`                    | `DELETE /v1/jobs` without `?scope=`                                                         | add `?scope=` (empty for the default scope)                     |
+| 400    | `missing_path`                     | a file route without `path`                                                                 | add `?path=`                                                    |
+| 400    | `is_directory` / `not_a_directory` | the path is the wrong kind                                                                  | use `/files/list` for a directory                               |
+| 400    | `invalid_query`                    | a bad regex or glob                                                                         | fix the pattern                                                 |
+| 400    | `invalid_archive`                  | the tar is unreadable or unsafe (`..`, absolute, through a symlink)                         | send a plain tar                                                |
+| 401    | `unauthorized`                     | missing or wrong bearer                                                                     | send the right token                                            |
+| 403    | `permission_denied`                | the run-as user may not do this to the path                                                 | pick another path or fix its mode                               |
+| 404    | `not_found`                        | no such `/v1` route, or no such file                                                        | check the path                                                  |
+| 404    | `job_not_found`                    | no such job (also a `mark` mismatch on read or follow)                                      | list the jobs; it may have been reaped                          |
+| 405    | `method_not_allowed`               | the route does not take this method                                                         | read the `Allow` header                                         |
+| 409    | `job_exists`                       | the id is taken                                                                             | pick another id, or use an `Idempotency-Key` if this is a retry |
+| 409    | `key_conflict`                     | the key was used for a different command or id                                              | use a new key                                                   |
+| 409    | `job_ended`                        | signal or resize on an ended job                                                            | read its output instead                                         |
+| 409    | `no_stdin`                         | the job was not started with `stdin_open`                                                   | start it with `stdin_open`                                      |
+| 409    | `stdin_closed`                     | stdin was closed (carries `written`)                                                        | nothing more can be sent                                        |
+| 409    | `gap`                              | `at` is past the bytes written (carries `written`)                                          | resend from `written`                                           |
+| 409    | `no_terminal`                      | resize on a job with no terminal                                                            | start it with `pty`                                             |
+| 409    | `terminal_hung_up`                 | the terminal closed (carries `written`)                                                     | read the output; the job is ending                              |
+| 409    | `mark_mismatch`                    | `?mark=` is not this run                                                                    | list the jobs; the id was reused                                |
+| 409    | `survivors`                        | the kill left processes behind (carries `survivors`); the job is kept                       | stop them, or retry the delete                                  |
+| 409    | `directory_not_empty`              | delete of a non-empty directory                                                             | add `recursive=true`                                            |
+| 409    | `archive_conflict`                 | the tar puts a file over a directory or the reverse                                         | fix the tar or the target                                       |
+| 412    | `precondition_failed`              | `If-Match` or `If-None-Match` does not hold                                                 | read the file again, merge, retry                               |
+| 413    | `too_large`                        | a request body over the limit, or a stdin write over 128 KiB                                | send less                                                       |
+| 416    | `range_not_satisfiable`            | the range starts past the end (`Content-Range: bytes */<size>`)                             | ask within the size                                             |
+| 422    | `output_too_large`                 | the command ran, but its output is over the 16 MiB cap                                      | narrow the output, or use a job                                 |
+| 429    | `too_many_writes`                  | too many writes waiting on one job (`Retry-After: 1`)                                       | wait and retry                                                  |
+| 500    | `spawn_failed`                     | the process could not start; no job is left                                                 | read the `message`                                              |
+| 501    | `not_implemented`                  | a route in the contract this build does not serve yet                                       | upgrade execd                                                   |
+| 503    | `overloaded`                       | too many requests in flight (`Retry-After`)                                                 | retry after the wait                                            |
+| 503    | `retiring`                         | this execd is shutting down (`Retry-After`)                                                 | retry; a successor takes requests                               |
+| 503    | `no_terminal_free`                 | no terminal is free (`Retry-After`)                                                         | retry; a terminal frees when a job ends                         |
+| 507    | `disk_full`                        | no room for the job's output                                                                | free disk space                                                 |
 
 Codes not run for this guide (taken from `openapi.json`): everything in the table without an example above.

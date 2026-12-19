@@ -17,15 +17,15 @@ then: negative controls (mutate each lane, suite must go red) → provider legs 
 
 Each lane owns disjoint files, so lanes run in parallel after I0.
 
-| Lane | Owns | Green when |
-|---|---|---|
-| I0 | `src/rest/mod.rs` (router, error type, strict decode, query parsing), the `/v1` + `GET /openapi.json` hook in `src/http.rs` | `rest_common` rows 28, 29, 32 (except contract); every existing test; RPC A/B within budget |
-| E | `src/rest/exec.rs` | `rest_exec`, `rest_common` rows 30, 31 |
-| J | `src/rest/jobs.rs` | `rest_jobs_lifecycle`, `rest_jobs_io` |
-| K | `crates/execd-jobs` kernel events for K1-K3, their Verus proofs, mutants, Stateright models; the call sites in `src/jobs.rs` | proofs verify; mutants red; models pass; J's K-tagged tests green |
-| F | `src/rest/files.rs`, file kernel for K4 | `rest_files` (except archive), K4 tests |
-| A | `src/rest/archive.rs`, journal + recovery, `archive_apply` fault point in `src/fault.rs`, plus `fault::park("archive_before_commit")` so W1's test proves a same-path PUT arrived and waited (today it can only show the PUT had not answered) | archive tests, K5 tests incl. crash roll-forward; tighten `a_write_inside_a_live_upload_waits_for_its_commit` to use the park |
-| O | `src/rest/openapi.rs` (+ the generator behind a feature) | row 26; document validates; lists every route; no schema library in the default runtime graph |
+| Lane | Owns                                                                                                                                                                                                                                           | Green when                                                                                                                    |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| I0   | `src/rest/mod.rs` (router, error type, strict decode, query parsing), the `/v1` + `GET /openapi.json` hook in `src/http.rs`                                                                                                                    | `rest_common` rows 28, 29, 32 (except contract); every existing test; RPC A/B within budget                                   |
+| E    | `src/rest/exec.rs`                                                                                                                                                                                                                             | `rest_exec`, `rest_common` rows 30, 31                                                                                        |
+| J    | `src/rest/jobs.rs`                                                                                                                                                                                                                             | `rest_jobs_lifecycle`, `rest_jobs_io`                                                                                         |
+| K    | `crates/execd-jobs` kernel events for K1-K3, their Verus proofs, mutants, Stateright models; the call sites in `src/jobs.rs`                                                                                                                   | proofs verify; mutants red; models pass; J's K-tagged tests green                                                             |
+| F    | `src/rest/files.rs`, file kernel for K4                                                                                                                                                                                                        | `rest_files` (except archive), K4 tests                                                                                       |
+| A    | `src/rest/archive.rs`, journal + recovery, `archive_apply` fault point in `src/fault.rs`, plus `fault::park("archive_before_commit")` so W1's test proves a same-path PUT arrived and waited (today it can only show the PUT had not answered) | archive tests, K5 tests incl. crash roll-forward; tighten `a_write_inside_a_live_upload_waits_for_its_commit` to use the park |
+| O    | `src/rest/openapi.rs` (+ the generator behind a feature)                                                                                                                                                                                       | row 26; document validates; lists every route; no schema library in the default runtime graph                                 |
 
 ## The document matches the answers
 

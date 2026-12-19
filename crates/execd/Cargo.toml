@@ -461,14 +461,14 @@ loom = "=0.7.2"
 beyond-agent = { path = "../agent" }
 beyond-test-support = { path = "../test-support" }
 hyper = { version = "1", features = ["client", "http2"] }
+# The REST suite checks every answer against that document (`tests/support/contract.rs`).
+jsonschema.workspace = true
 memchr = "2"
+# Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
+openapiv3 = "2"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.
 stateright = "0.31.0"
 tempfile = "3"
-# Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
-openapiv3 = "2"
-# The REST suite checks every answer against that document (`tests/support/contract.rs`).
-jsonschema.workspace = true
 
 # A/B comparison of execd against the reference endpoint, over HTTP on loopback.
 [[bench]]

@@ -18,6 +18,7 @@ The handoff's actual goal was to generate that same document from Rust types in 
 ## Jobs to be done (executor = a coding agent or a developer with plain HTTP)
 
 Exec
+
 1. When I need a fact from the sandbox, I want to run a command and get exit code + output, so I can decide my next step. (highest frequency)
 2. When a command is long, I want to see output as it happens and stop it by hanging up, so I'm never stuck on a hung command.
 3. When something must outlive my connection (dev server, build, test watch), I want to start it in the background and come back later.
@@ -39,33 +40,33 @@ Discovery
 
 ## JTBD analysis (earlier design)
 
-| Job | Served? | Quality |
-|---|---|---|
-| 1 run command | Yes | Friction: base64 output, `200` even when the output cap fails late (`200 {"error"}`), one op for everything |
-| 2 stream + hang-up kill | Yes | Clean semantics; discoverable only via a `stream:true` body flag on the same op |
-| 3 background job | Yes | Friction: `job:{op:"start"}` inside an exec body; `hold` vs `stream` are decoupled and confusing |
-| 4 find + resume | Yes | Semantics excellent (marks, offsets, gaps, kernel-proven); surface poor: `read` of missing = `200 gone` while `attach` = `404` |
-| 5 stdin / terminal | Yes | Friction: `command:"true"` filler; base64 stdin in JSON |
-| 6 signal / stop / clean | Yes | `kill`/`wipe`/`remove` overlap; unknown ids silently ignored |
-| 7 callbacks | Yes | Good (retry table, redaction); documented as a field of `keep` |
-| 8 safe retry | Yes | Idempotency key in the body, not the `Idempotency-Key` header everyone knows |
-| 9 read file | Partial | Whole file only, 32 MiB cap, no range |
-| 10 write file | Partial | No mkdir, no CAS, mode reset to 0600 root-owned, symlink target refused |
-| 11 stat/list/glob | Partial | No glob/recursive list; no mtime/mode |
-| 12 search | Partial | Literal only, no text returned, no ignore rules, unordered |
-| 13 delete/move/mkdir | **No** | Not in either implementation; raw `rm`/`mv` over exec |
-| 14 discovery | Partial | `GET /openapi.json` exists, but its paths don't reveal jobs: one `execute` op hides 12 capabilities in a union |
+| Job                     | Served? | Quality                                                                                                                        |
+| ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| 1 run command           | Yes     | Friction: base64 output, `200` even when the output cap fails late (`200 {"error"}`), one op for everything                    |
+| 2 stream + hang-up kill | Yes     | Clean semantics; discoverable only via a `stream:true` body flag on the same op                                                |
+| 3 background job        | Yes     | Friction: `job:{op:"start"}` inside an exec body; `hold` vs `stream` are decoupled and confusing                               |
+| 4 find + resume         | Yes     | Semantics excellent (marks, offsets, gaps, kernel-proven); surface poor: `read` of missing = `200 gone` while `attach` = `404` |
+| 5 stdin / terminal      | Yes     | Friction: `command:"true"` filler; base64 stdin in JSON                                                                        |
+| 6 signal / stop / clean | Yes     | `kill`/`wipe`/`remove` overlap; unknown ids silently ignored                                                                   |
+| 7 callbacks             | Yes     | Good (retry table, redaction); documented as a field of `keep`                                                                 |
+| 8 safe retry            | Yes     | Idempotency key in the body, not the `Idempotency-Key` header everyone knows                                                   |
+| 9 read file             | Partial | Whole file only, 32 MiB cap, no range                                                                                          |
+| 10 write file           | Partial | No mkdir, no CAS, mode reset to 0600 root-owned, symlink target refused                                                        |
+| 11 stat/list/glob       | Partial | No glob/recursive list; no mtime/mode                                                                                          |
+| 12 search               | Partial | Literal only, no text returned, no ignore rules, unordered                                                                     |
+| 13 delete/move/mkdir    | **No**  | Not in either implementation; raw `rm`/`mv` over exec                                                                          |
+| 14 discovery            | Partial | `GET /openapi.json` exists, but its paths don't reveal jobs: one `execute` op hides 12 capabilities in a union                 |
 
 ## Jakob's Law (vs Stripe/GitHub/E2B/Daytona conventions)
 
-| Convention | Ecosystem | Earlier design | Gap |
-|---|---|---|---|
-| Resources | nouns + verbs (`GET /jobs/{id}`) | one `POST /` with `job.op` | Major |
-| Errors | `{"error":{"code","message"}}` | `{"error":"<sentence>"}` in execd, `{"error":"<code>"}` in file routes | Major: two incompatible shapes on one origin |
-| Idempotency | `Idempotency-Key` header | `job.idempotency_key` body field | Minor |
-| Not found | `404` | `200 state:"gone"` for read, `404` for attach/write | Minor, inconsistent |
-| Binary | raw bytes for files, JSON for metadata | base64 everywhere in exec; raw bytes on file routes | Fine for exec output; files should be raw |
-| Filler | none | `command:"true"` required on `list` | Major signifier smell |
+| Convention  | Ecosystem                              | Earlier design                                                         | Gap                                          |
+| ----------- | -------------------------------------- | ---------------------------------------------------------------------- | -------------------------------------------- |
+| Resources   | nouns + verbs (`GET /jobs/{id}`)       | one `POST /` with `job.op`                                             | Major                                        |
+| Errors      | `{"error":{"code","message"}}`         | `{"error":"<sentence>"}` in execd, `{"error":"<code>"}` in file routes | Major: two incompatible shapes on one origin |
+| Idempotency | `Idempotency-Key` header               | `job.idempotency_key` body field                                       | Minor                                        |
+| Not found   | `404`                                  | `200 state:"gone"` for read, `404` for attach/write                    | Minor, inconsistent                          |
+| Binary      | raw bytes for files, JSON for metadata | base64 everywhere in exec; raw bytes on file routes                    | Fine for exec output; files should be raw    |
+| Filler      | none                                   | `command:"true"` required on `list`                                    | Major signifier smell                        |
 
 ## DOET
 
@@ -81,16 +82,17 @@ Discovery
 
 ## Scores (earlier design as a REST/agent surface)
 
-| Lens | Score | Rationale |
-|---|---|---|
-| JTBD | 5.2 | Every exec/job job served with excellent semantics; file jobs half-served; delete/move absent |
-| Jakob's Law | 2.9 | RPC-in-REST-clothing, two error shapes, body idempotency, `command:"true"` |
-| DOET | 3.6 | One union-typed operation hides capability; flag interactions surprise |
-| **Overall** | **3.8** | Great engine, wrong interface |
+| Lens        | Score   | Rationale                                                                                     |
+| ----------- | ------- | --------------------------------------------------------------------------------------------- |
+| JTBD        | 5.2     | Every exec/job job served with excellent semantics; file jobs half-served; delete/move absent |
+| Jakob's Law | 2.9     | RPC-in-REST-clothing, two error shapes, body idempotency, `command:"true"`                    |
+| DOET        | 3.6     | One union-typed operation hides capability; flag interactions surprise                        |
+| **Overall** | **3.8** | Great engine, wrong interface                                                                 |
 
 ## Keep / drop
 
 KEEP
+
 - The whole execution and job semantics, unchanged, by calling the same kernel/handlers (marks, offsets, gaps, held vs kept,
   idempotency digest, kill escalation, callback rules, heartbeats, disconnect kills). REST is a new front, not new behaviour.
 - The RPC itself, byte-for-byte. We don't touch its decoder, so the handoff's biggest risk (section 8) disappears.
@@ -102,6 +104,7 @@ KEEP
 - From the handoff's method: inventories, a differential test against the RPC, negative controls, and perf A/B on the RPC path (to prove REST didn't slow it).
 
 DROP
+
 - `POST /` + `job.op` as the documented interface (it stays as the RPC, described in its own section/tag).
 - `command:"true"` filler, body idempotency key (use the header), `{"error":"string"}` for REST.
 - Beyond's file semantics where they fight agents: no absolute paths, no symlinks, 0600 root-owned rewrites, whole-file-only, literal-only search, 2-slot `busy`.

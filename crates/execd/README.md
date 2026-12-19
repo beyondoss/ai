@@ -84,11 +84,11 @@ any init: it makes itself the subreaper either way.
 Beside the RPC, execd serves a resource-style HTTP API under `/v1/`. It carries the same capabilities (run a command, stream
 it, jobs, notify) as nouns and verbs, and adds files. Same bearer, same listener, same limits.
 
-| area  | routes                                                                                                                       |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------- |
-| exec  | `POST /v1/exec` (`"stream":true` for NDJSON frames)                                                                          |
+| area  | routes                                                                                                                         |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------ |
+| exec  | `POST /v1/exec` (`"stream":true` for NDJSON frames)                                                                            |
 | jobs  | `POST/GET/DELETE /v1/jobs`, `GET/PATCH/DELETE /v1/jobs/{id}`, `GET .../output` (`follow=true`), `POST .../stdin\|signal\|stop` |
-| files | `GET/PUT/DELETE /v1/files`, `GET /v1/files/stat\|list\|search`, `GET/PUT /v1/files/archive`                                  |
+| files | `GET/PUT/DELETE /v1/files`, `GET /v1/files/stat\|list\|search`, `GET/PUT /v1/files/archive`                                    |
 
 `GET /openapi.json` (with the bearer) is the entry point for an agent: it lists every route, field and error code, so a client
 needs nothing else. Every error is `{"error":{"code","message"}}`; branch on `code`. A command's exit code is in the body, so

@@ -35,11 +35,11 @@ target/debug/rest-e2b kill                      # delete any VM this tool left
 
 ## Sizing (2026-12-18, rest_exec, a one-file change in `crates/execd/src/lib.rs`)
 
-| vCPU | template build | VM start | sync | incremental build | tests |
-| ---- | -------------- | -------- | ---- | ----------------- | ----- |
-| 2    | 274 s          | 1.0 s    | 0.4 s | 34 s             | 9.0 s |
-| 4    | 193 s          | 1.1 s    | 0.4 s | 36 s             | 8.6 s |
-| 8    | 195 s          | 0.9 s    | 0.5 s | 45 s             | 9.2 s |
+| vCPU | template build | VM start | sync  | incremental build | tests |
+| ---- | -------------- | -------- | ----- | ----------------- | ----- |
+| 2    | 274 s          | 1.0 s    | 0.4 s | 34 s              | 9.0 s |
+| 4    | 193 s          | 1.1 s    | 0.4 s | 36 s              | 8.6 s |
+| 8    | 195 s          | 0.9 s    | 0.5 s | 45 s              | 9.2 s |
 
 The incremental build does not scale with vCPUs: it is one `rustc` and one link, and in a fresh VM the first touch of
 the snapshot's disk dominates (a second no-op build in the same VM takes 0.3 s; the first took 19 s after a comment-only
@@ -52,11 +52,11 @@ pass. Run it on the pooled AWS builder (16 GiB; it passes there).
 
 ## Against the pooled AWS builder (the same four suites, 2026-12-18)
 
-| | E2B (4 VMs in parallel, 2 vCPU each) | pooled AWS builder (c8i.2xlarge, warm, suites in series) |
-| --- | --- | --- |
-| nothing changed | 35 s wall (VM 1.4 s, sync 0.9 s, build 12 s, longest suite 19 s) | 73 s wall (lease and sync 11 s, build 5 s, tests about 29 s) |
-| one-file change, `rest_exec` | 30 to 46 s | 35 s (build 1 s) |
-| cold template or builder | 293 s template build (once per pin) | first run of a worktree: a throwaway builder, 62 s test build |
+|                              | E2B (4 VMs in parallel, 2 vCPU each)                             | pooled AWS builder (c8i.2xlarge, warm, suites in series)      |
+| ---------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------- |
+| nothing changed              | 35 s wall (VM 1.4 s, sync 0.9 s, build 12 s, longest suite 19 s) | 73 s wall (lease and sync 11 s, build 5 s, tests about 29 s)  |
+| one-file change, `rest_exec` | 30 to 46 s                                                       | 35 s (build 1 s)                                              |
+| cold template or builder     | 293 s template build (once per pin)                              | first run of a worktree: a throwaway builder, 62 s test build |
 
 The pool wins a one-file edit (its disk is warm); E2B wins parallel runs (a VM per suite, 1.4 s to start) and is the only
 place the tests meet E2B's kernel. Results agree: `rest_common` has the same four red tests on both (`openapi_json_lists_every_route_in_the_design`,

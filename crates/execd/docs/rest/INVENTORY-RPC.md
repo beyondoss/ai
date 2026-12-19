@@ -10,7 +10,7 @@ Counts: **16 user-facing capabilities** = 2 exec modes (one-shot, stream) + **12
 signal, resize, keep, seen, kill, wipe, remove, list) + notify (a `keep` field plus the outbound callback) + health
 (`/livez`, `/healthz`). Plus 3 internal job ops (retire, commit, reopen) and embedder-only extension points (section 4).
 
----------------------------------------------------------------------------------------------------------------
+---
 
 ## 0. Wire basics that apply to every capability
 
@@ -21,24 +21,24 @@ signal, resize, keep, seen, kill, wipe, remove, list) + notify (a `keep` field p
   stream exec; else one-shot exec.
 - **Envelope** `Request` (H:138-160), shared by exec and job ops:
 
-| field | type | default / constraint | enforced |
-|---|---|---|---|
-| `command` | string | **required for every request, job ops included** (missing -> `400 bad request: missing field \`command\``) | H:139, H:676-682 |
-| `args` | string[] | `[]` | H:141 |
-| `cwd` | string | none -> `Options::root` (the process cwd for the binary); no path validation up front | H:142, E:126-129 |
-| `timeout_ms` | u64 | none = no deadline. Used by one-shot, stream and **job `write`** only; ignored by every other job op, including `start` | H:144, E:413, E:604, J:1176 |
-| `stdin` | string, std base64 | one-shot only (H:145). Ignored by stream and by job `start` (use `write`) | E:350-359 |
-| `stream` | any JSON | only literal `true` streams; any other value/type is one-shot | H:147-149, H:238-240 |
-| `job` | any JSON | object -> job op. `null` = absent. **A non-object non-null (string, number, array, bool) falls through to foreground exec** | H:149, H:718 |
-| `env` | object<string,string> | parsed only when the request runs a command (no `job` object, or `op == "start"`); other ops ignore it, even if malformed | H:152, H:698-706 |
-| header `Keepalive-Ping-Interval` | integer seconds | 1..=240 accepted, anything else (absent/0/negative/non-integer/>240) -> server default 5 s. No "off" | H:164-178, W:129-146 |
+| field                            | type                  | default / constraint                                                                                                        | enforced                    |
+| -------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `command`                        | string                | **required for every request, job ops included** (missing -> `400 bad request: missing field \`command\``)                  | H:139, H:676-682            |
+| `args`                           | string[]              | `[]`                                                                                                                        | H:141                       |
+| `cwd`                            | string                | none -> `Options::root` (the process cwd for the binary); no path validation up front                                       | H:142, E:126-129            |
+| `timeout_ms`                     | u64                   | none = no deadline. Used by one-shot, stream and **job `write`** only; ignored by every other job op, including `start`     | H:144, E:413, E:604, J:1176 |
+| `stdin`                          | string, std base64    | one-shot only (H:145). Ignored by stream and by job `start` (use `write`)                                                   | E:350-359                   |
+| `stream`                         | any JSON              | only literal `true` streams; any other value/type is one-shot                                                               | H:147-149, H:238-240        |
+| `job`                            | any JSON              | object -> job op. `null` = absent. **A non-object non-null (string, number, array, bool) falls through to foreground exec** | H:149, H:718                |
+| `env`                            | object<string,string> | parsed only when the request runs a command (no `job` object, or `op == "start"`); other ops ignore it, even if malformed   | H:152, H:698-706            |
+| header `Keepalive-Ping-Interval` | integer seconds       | 1..=240 accepted, anything else (absent/0/negative/non-integer/>240) -> server default 5 s. No "off"                        | H:164-178, W:129-146        |
 
 - **env rules** (H:181-227), each a `400 {"error":<rule>}` that never quotes a value: not an object -> `env must be an object of strings`;
-  >128 vars -> `env has more than 128 variables`; value not string -> `env values must be strings`; name must match
-  `[A-Za-z_][A-Za-z0-9_]*` -> `an env name must match [A-Za-z_][A-Za-z0-9_]*`; name >256 bytes -> `an env name is longer than 256 bytes`;
-  name starts `EXECD_` -> `env names starting EXECD_ are reserved`; value contains NUL -> `an env value must not contain NUL`; names+values
-  >32768 bytes -> `env is larger than 32768 bytes`. Request env wins over `HOME` (E:151-168). A terminal sets `TERM=xterm-256color` unless
-  the request sets `TERM` (J:1846-1848).
+  > 128 vars -> `env has more than 128 variables`; value not string -> `env values must be strings`; name must match
+  > `[A-Za-z_][A-Za-z0-9_]*` -> `an env name must match [A-Za-z_][A-Za-z0-9_]*`; name >256 bytes -> `an env name is longer than 256 bytes`;
+  > name starts `EXECD_` -> `env names starting EXECD_ are reserved`; value contains NUL -> `an env value must not contain NUL`; names+values
+  > 32768 bytes -> `env is larger than 32768 bytes`. Request env wins over `HOME` (E:151-168). A terminal sets `TERM=xterm-256color` unless
+  > the request sets `TERM` (J:1846-1848).
 - **Error body shape everywhere:** `{"error":"<message>"}`, `Content-Type: application/json` (H:87-89, H:72-80). Exceptions that carry extra
   members are called out per row (write `409`s, commit `409`, start `409 key_conflict`).
 - **Envelope-level errors** (before any op logic), in this order:
@@ -52,7 +52,7 @@ signal, resize, keep, seen, kill, wipe, remove, list) + notify (a `keep` field p
   6. server retiring: `503 {"error":"the server is retiring"}` + `retry-after: 1` for everything except job ops `commit`/`reopen` (H:683-696).
   7. env rule violation (above) -> `400`.
 
----------------------------------------------------------------------------------------------------------------
+---
 
 ## 1. Capability table
 
@@ -71,7 +71,7 @@ signal, resize, keep, seen, kill, wipe, remove, list) + notify (a `keep` field p
   - `wait` failure: `200`, `exit_code:127`, stderr = the io error text (E:464-467).
 - **Errors:**
   - `400 {"error":"stdin is not base64"}` (E:354-357; strict `base64::STANDARD`, padding required).
-  - `422 {"error":"the command ran, but its output exceeded the 16777216-byte response cap and was discarded; narrow the output (for example pipe it through \`head\`) instead of running it again unchanged"}` (E:434-449; number is the configured `max_response_bytes`).
+  - `422 {"error":"the command ran, but its output exceeded the 16777216-byte response cap and was discarded; narrow the output (for example pipe it through \`head\`) instead of running it again unchanged"}`(E:434-449; number is the configured`max_response_bytes`).
   - plus section 0 errors (`400/401/405/413/503`).
 - **Early-headers behaviour (important for REST parity):** if the command has not finished within **one beat** (5 s default, or the header's value), execd commits `200` +
   `Content-Type: application/json` + `Cache-Control: no-store` + `X-Accel-Buffering: no` and then writes one ASCII space `" "` per beat, then the answer
@@ -84,24 +84,24 @@ signal, resize, keep, seen, kill, wipe, remove, list) + notify (a `keep` field p
 - **Fields:** as C1 except `stdin` is **ignored** (the child gets `/dev/null`, and a malformed `stdin` is never validated) (E:606).
 - **Success:** `200 Content-Type: application/x-ndjson`, `Cache-Control: no-store`, `X-Accel-Buffering: no`, chunked/DATA frames, no `Content-Length` (H:93-113).
   Frames and rules: section 2. Connection = command lifetime; closing the connection SIGKILLs the process group (E:675-686, E:219-244).
-- **Errors:** pre-stream failures are the section 0 statuses. After `200`, the only errors are frames. Spawn failure is *not* an HTTP error: a `stderr` frame with the C1 text, then `{"exit_code":127|126}` (E:607-620).
+- **Errors:** pre-stream failures are the section 0 statuses. After `200`, the only errors are frames. Spawn failure is _not_ an HTTP error: a `stderr` frame with the C1 text, then `{"exit_code":127|126}` (E:607-620).
 - **Deadline:** `timeout_ms` -> group killed, final `{"timed_out":true}` (E:701-715). No deadline when absent.
 
 ### C3. Job `start` (`job.op = "start"`)
 
 - **Invoke:** `{"command":..., "args":[..], "cwd":.., "env":{..}, "job":{"op":"start","scope":"S","id":"x","hold":false,"label":"..","stdin_open":false,"pty":{"cols":80,"rows":24},"idempotency_key":"k"}}` (+ `"stream":true` for a held start by convention).
-- **`job` fields** (struct `JobReq`, J:943-986; unknown members ignored; wrong type for *any* declared member of *any* op -> `400 bad job`, J:1388-1391):
+- **`job` fields** (struct `JobReq`, J:943-986; unknown members ignored; wrong type for _any_ declared member of _any_ op -> `400 bad job`, J:1388-1391):
 
-| field | type | default | constraint / semantics | enforced |
-|---|---|---|---|---|
-| `scope` | string | `""` | opaque; **no validation** (empty is a valid scope); every op sees only its scope | J:951, K `Table::in_scope` |
-| `id` | string | `""` | start: 1-64 bytes of `[0-9a-z_-]` else `400 {"error":"bad job id: 1 to 64 characters of [0-9a-z_-]"}` | J:1953-1955, K:2113-2138 |
-| `hold` | bool | false | true: response is a job stream, job dies with connection unless `keep`t; false: kept from the start | J:953, J:2254 |
-| `label` | string | `""` | stored, echoed in `list`; not part of idempotency digest | J:954, J:2010, J:2297-2300 |
-| `stdin_open` | bool | false | keep stdin open for `write`; default stdin = `/dev/null`. Ignored when `pty` set (terminal has its own stdin) | J:971, J:2073-2077 |
-| `pty` | `{cols,rows}` | none | both integers 1..=1024 else `400 {"error":"pty: cols and rows are integers from 1 to 1024"}` (also for non-object, missing member, float, 0, 1025) | J:1796-1803, J:1956-1961, K:1965-1978 |
-| `idempotency_key` | string | none | 1-128 bytes `[0-9A-Za-z._:-]` else `400 {"error":"bad idempotency key"}` | J:1963-1970, K:262-290 |
-| plus request-level `command,args,cwd,env` | | | the command that runs. `timeout_ms` and `stdin` ignored | J:2072 |
+| field                                     | type          | default | constraint / semantics                                                                                                                             | enforced                              |
+| ----------------------------------------- | ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `scope`                                   | string        | `""`    | opaque; **no validation** (empty is a valid scope); every op sees only its scope                                                                   | J:951, K `Table::in_scope`            |
+| `id`                                      | string        | `""`    | start: 1-64 bytes of `[0-9a-z_-]` else `400 {"error":"bad job id: 1 to 64 characters of [0-9a-z_-]"}`                                              | J:1953-1955, K:2113-2138              |
+| `hold`                                    | bool          | false   | true: response is a job stream, job dies with connection unless `keep`t; false: kept from the start                                                | J:953, J:2254                         |
+| `label`                                   | string        | `""`    | stored, echoed in `list`; not part of idempotency digest                                                                                           | J:954, J:2010, J:2297-2300            |
+| `stdin_open`                              | bool          | false   | keep stdin open for `write`; default stdin = `/dev/null`. Ignored when `pty` set (terminal has its own stdin)                                      | J:971, J:2073-2077                    |
+| `pty`                                     | `{cols,rows}` | none    | both integers 1..=1024 else `400 {"error":"pty: cols and rows are integers from 1 to 1024"}` (also for non-object, missing member, float, 0, 1025) | J:1796-1803, J:1956-1961, K:1965-1978 |
+| `idempotency_key`                         | string        | none    | 1-128 bytes `[0-9A-Za-z._:-]` else `400 {"error":"bad idempotency key"}`                                                                           | J:1963-1970, K:262-290                |
+| plus request-level `command,args,cwd,env` |               |         | the command that runs. `timeout_ms` and `stdin` ignored                                                                                            | J:2072                                |
 
 - **Validation order:** id -> pty -> idempotency key -> table decision (J:1953-1998).
 - **Idempotency** (`spec_digest`, J:2301-2332 / K:3093-3180): digest = SHA-256 over command, args, cwd, env (order-insensitive), `stdin_open`, `hold`. **`pty` and `label` are not in it.**
@@ -200,6 +200,7 @@ signal, resize, keep, seen, kill, wipe, remove, list) + notify (a `keep` field p
 ### C15. Notify (job-end callbacks)
 
 Not a request; it is a field of `keep` plus an outbound HTTP POST the sandbox makes.
+
 - **Request field:** `keep.job.notify = {"url":"https://...","token":"<token68>"}` (J:969, N:71-86, X:767-860). Rules (400 `refused notify: <rule>`): not object `notify type`; `url missing`/`url type`/`token missing`/`token type`;
   `url length` (>2048 B); `absolute` (control/space/non-ASCII bytes, no `scheme://`, bad scheme chars, bad host chars/port/IPv6); `fragment` (`#`); `userinfo` (`@` in authority); `host` (empty); `scheme` (only `https`, or `http` to `localhost`, `127.0.0.0/8`, `[::1]`);
   `token length` (empty or >512 B); `token68` (chars `A-Za-z0-9-._~+/`, then any trailing `=`). Unknown `notify` members ignored. `notify:null` = none.
@@ -212,27 +213,28 @@ Not a request; it is a field of `keep` plus an outbound HTTP POST the sandbox ma
 
 - `GET` or `HEAD` `/livez` or `/healthz`: `200 application/json` `{"ok":true}`, **no auth**, not counted as in-flight, served even while retiring or overloaded, bypasses the route hook (H:483-487, H:632-636, H:427). All other methods on these paths fall through to the normal flow (POST = exec; others `405`).
 
----------------------------------------------------------------------------------------------------------------
+---
 
 ## 2. Stream frames (NDJSON)
 
 One JSON object per line terminated by `\n`; response headers `Content-Type: application/x-ndjson`, `Cache-Control: no-store`, `X-Accel-Buffering: no` (H:93-113). Output payloads are standard base64 with padding (F:19-27). Unknown frames must be tolerated (a frame with no known member is a heartbeat, SPEC).
 
-| frame | where | when | final? |
-|---|---|---|---|
-| `{"stdout":"<b64>"}` / `{"stderr":"<b64>"}` | exec stream, job stream | bytes read; never empty. Exec stream frames <= 16 KiB raw (`READ_BUF`, F:16, E:555-557); job frames <= 64 KiB (`FRAME_MAX`, F:8, J:3430). A job frame never spans stdout/stderr (J:3431-3441). Terminal jobs only ever emit `stdout`. | no |
-| `{}` | all streams | no frame written for one beat (default 5 s = `Options::heartbeat`, or the request's header value 1-240 s) (E:41-46, E:535-543, J:3486-3489, F:37) | no |
-| `{"shell_exit":N}` | exec stream, job stream | the shell exited but its process group still has a live member; after all output up to that point; at most once per stream; N = code or `128+S` (E:750-754, J:3452-3455); stream stays open until group empties | no |
-| `{"exit_code":N}` | exec stream | command exited; N = raw code (`-1` if neither code nor signal) (E:587-593) | yes |
-| `{"signal":S}` | exec stream | command killed by signal S (note: one-shot reports `exit_code 128+S` instead) | yes |
-| `{"timed_out":true}` | exec stream | `timeout_ms` hit; group already killed (E:701-715) | yes |
-| `{"exit_code":N[,"ended":T]}` / `{"signal":S[,"ended":T]}` | job stream | job ended; `ended` = epoch second, same as `list.ended`, present when >0 (J:3464-3475) | yes |
-| `{"error":"the job is gone"}` | job stream | the job was removed/reaped mid-stream (J:3477-3481) | yes |
-| `{"started":pgid,"mark":..,"fenced":..,["stdin":true],["pty":..],["key":..]}` | held `start` stream | first frame (J:2254-2291) | no |
-| `{"attached":{"mark":"..","from":N}}` | `attach` stream | first frame (J:1456) | no |
-| `{"gap":N}` | job stream | N bytes between the requested offset and the oldest retained byte are gone (or, if a chunk vanished mid-read, the rest up to `end`); then the stream continues at the new position (J:3425-3447; ring base moves) | no |
+| frame                                                                         | where                   | when                                                                                                                                                                                                                                  | final? |
+| ----------------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| `{"stdout":"<b64>"}` / `{"stderr":"<b64>"}`                                   | exec stream, job stream | bytes read; never empty. Exec stream frames <= 16 KiB raw (`READ_BUF`, F:16, E:555-557); job frames <= 64 KiB (`FRAME_MAX`, F:8, J:3430). A job frame never spans stdout/stderr (J:3431-3441). Terminal jobs only ever emit `stdout`. | no     |
+| `{}`                                                                          | all streams             | no frame written for one beat (default 5 s = `Options::heartbeat`, or the request's header value 1-240 s) (E:41-46, E:535-543, J:3486-3489, F:37)                                                                                     | no     |
+| `{"shell_exit":N}`                                                            | exec stream, job stream | the shell exited but its process group still has a live member; after all output up to that point; at most once per stream; N = code or `128+S` (E:750-754, J:3452-3455); stream stays open until group empties                       | no     |
+| `{"exit_code":N}`                                                             | exec stream             | command exited; N = raw code (`-1` if neither code nor signal) (E:587-593)                                                                                                                                                            | yes    |
+| `{"signal":S}`                                                                | exec stream             | command killed by signal S (note: one-shot reports `exit_code 128+S` instead)                                                                                                                                                         | yes    |
+| `{"timed_out":true}`                                                          | exec stream             | `timeout_ms` hit; group already killed (E:701-715)                                                                                                                                                                                    | yes    |
+| `{"exit_code":N[,"ended":T]}` / `{"signal":S[,"ended":T]}`                    | job stream              | job ended; `ended` = epoch second, same as `list.ended`, present when >0 (J:3464-3475)                                                                                                                                                | yes    |
+| `{"error":"the job is gone"}`                                                 | job stream              | the job was removed/reaped mid-stream (J:3477-3481)                                                                                                                                                                                   | yes    |
+| `{"started":pgid,"mark":..,"fenced":..,["stdin":true],["pty":..],["key":..]}` | held `start` stream     | first frame (J:2254-2291)                                                                                                                                                                                                             | no     |
+| `{"attached":{"mark":"..","from":N}}`                                         | `attach` stream         | first frame (J:1456)                                                                                                                                                                                                                  | no     |
+| `{"gap":N}`                                                                   | job stream              | N bytes between the requested offset and the oldest retained byte are gone (or, if a chunk vanished mid-read, the rest up to `end`); then the stream continues at the new position (J:3425-3447; ring base moves)                     | no     |
 
 **Ordering and termination.**
+
 - Exec stream: output in read order across the two pipes (relative stdout/stderr order best effort); after the command's process exits, pipes are drained until closed, quiet for `PIPE_GRACE` 100 ms, or one pipe-capacity (+64 KiB late allowance) of extra bytes (E:50, E:71-114, E:568-585); then exactly one final frame (E:652-675). `shell_exit` precedes the final frame only if the group outlived the shell.
 - Job stream: per `K follow` (K:2460-2487): `gap` if `sent < base`; data while `sent < end`; then `shell_exit` once (if the shell exited with live group, or the job ended after a live-group exit and it was not yet told); then final frame once the job is `Ended`; `Wait` otherwise. A status-only attach (`output:false`) never sends output or gap.
 - Exactly one final frame, then the body ends. **Exceptions where a stream ends with no final frame:** client left (no one to read it); `proc.wait()` failing on an exec stream (E:738-741 maps to `Cut::Gone`, the group is killed and the body just ends); execd shutdown.
@@ -240,7 +242,7 @@ One JSON object per line terminated by `\n`; response headers `Content-Type: app
 - **`Keepalive-Ping-Interval`:** read per request (H:697) and applies to one-shot early-headers/spaces, exec stream, held `start`, `attach`. It does not touch other job ops. Accepted values are integers 1..=240 (`i64` parse after trim; `+5`? rust i64 parse accepts a leading `+`); everything else silently falls back to 5 s, there is no error. TCP user timeout stays `2 x Options::heartbeat` regardless (H:386-391).
 - Backpressure: bounded channels (depth 1) stall the pipe readers and thus the command when the client stops reading (E:546-562, H:93-96).
 
----------------------------------------------------------------------------------------------------------------
+---
 
 ## 3. Cross-cutting
 
@@ -255,30 +257,30 @@ One JSON object per line terminated by `\n`; response headers `Content-Type: app
   The REST API therefore must live either behind this hook (embedder) or be added to `http::route`; note `route` today treats every non-health path identically (H:637-641).
 - **Other embedder extension:** `Options::job_op_hook: Option<Arc<dyn Fn(&str,&Value)->Option<(u16,Value)>>>`: answers a `job.op` execd does not implement; `None` -> `400 unknown job op "<op>"` (J:1619-1631, L:158, L:299).
 
----------------------------------------------------------------------------------------------------------------
+---
 
 ## 4. Internal ops (not user-facing)
 
-| op / surface | what | why not user-facing | where |
-|---|---|---|---|
-| job `retire` | `{"job":{"op":"retire","lease_ms":N}}` -> `{"idle":true,"token":T,"lease_ms":L}` (intake shut under token) or `{"idle":false,"work":N}` (reopened); `500 cannot count foreign work: <e>` | host-side "can I delete this sandbox" handshake; shuts intake (`503` for everyone else) | J:1597, J:1644-1680, `execd-jobs/src/retire.rs`, ARCHITECTURE.md:1682-1692 |
-| job `commit` | `{"token":T}` -> `200 {"committed":true}` / `409 {"committed":false,"error":"the token no longer holds intake"}`; missing token `400 commit needs a token` | host deletes the server afterwards | J:1598-1610 |
-| job `reopen` | `{"token":T}` -> `200 {"reopened":bool}`; missing token `400 reopen needs a token` | host undoes retire | J:1611-1618 |
-| (note) | these three are served on the same RPC with the same bearer, so any bearer holder can shut intake (`retire` idle -> every later request `503`, until lease expiry). Served even while retiring | a REST API should keep them off the public surface or gate them | H:683-696 |
-| `Options::foreign_work`, `Options::observer`, `Handle::activity`, `Handle::activity_changed`, `Handle::shutdown/restart` | host/embedder introspection and lifecycle | no request-level equivalent | L:303, L:429-439, L:469-486, L:613-671 |
-| `SIGTERM`/`SIGINT` (stop, jobs end, ledger emptied), `SIGHUP` (restart; jobs survive with `EXECD_STATE_DIR`) | process lifecycle | OS signals | `execd/src/main.rs:305-323`, L:630-671 |
-| runtime config `EXECD_*` (listen, root, home, bearer, run_as, retention, max_streams, ...) | deployment | environment only; never per request | `execd/src/config.rs`, README Configuration |
-| retention sweeper, ledger/recovery of jobs after restart, cgroup fencing, keeper (pty holder) processes, `--execd-run-as-helper` re-exec | background / process internals | no request path | J:557-780, J:2895-3280, `execd/src/{ledger,fence,term,runas}.rs`, runas.rs:30 |
-| `EXECD_TEST_FAULT` fault injection (`park`, `claim_save`, ...) | tests only; compiled out of release builds | `cfg!(debug_assertions)` | `execd/src/fault.rs:1-40` |
-| `GET /livez` also serves as the host liveness probe | counted under C16 | user-facing enough to keep for REST | H:483 |
+| op / surface                                                                                                                             | what                                                                                                                                                                                           | why not user-facing                                                                     | where                                                                         |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| job `retire`                                                                                                                             | `{"job":{"op":"retire","lease_ms":N}}` -> `{"idle":true,"token":T,"lease_ms":L}` (intake shut under token) or `{"idle":false,"work":N}` (reopened); `500 cannot count foreign work: <e>`       | host-side "can I delete this sandbox" handshake; shuts intake (`503` for everyone else) | J:1597, J:1644-1680, `execd-jobs/src/retire.rs`, ARCHITECTURE.md:1682-1692    |
+| job `commit`                                                                                                                             | `{"token":T}` -> `200 {"committed":true}` / `409 {"committed":false,"error":"the token no longer holds intake"}`; missing token `400 commit needs a token`                                     | host deletes the server afterwards                                                      | J:1598-1610                                                                   |
+| job `reopen`                                                                                                                             | `{"token":T}` -> `200 {"reopened":bool}`; missing token `400 reopen needs a token`                                                                                                             | host undoes retire                                                                      | J:1611-1618                                                                   |
+| (note)                                                                                                                                   | these three are served on the same RPC with the same bearer, so any bearer holder can shut intake (`retire` idle -> every later request `503`, until lease expiry). Served even while retiring | a REST API should keep them off the public surface or gate them                         | H:683-696                                                                     |
+| `Options::foreign_work`, `Options::observer`, `Handle::activity`, `Handle::activity_changed`, `Handle::shutdown/restart`                 | host/embedder introspection and lifecycle                                                                                                                                                      | no request-level equivalent                                                             | L:303, L:429-439, L:469-486, L:613-671                                        |
+| `SIGTERM`/`SIGINT` (stop, jobs end, ledger emptied), `SIGHUP` (restart; jobs survive with `EXECD_STATE_DIR`)                             | process lifecycle                                                                                                                                                                              | OS signals                                                                              | `execd/src/main.rs:305-323`, L:630-671                                        |
+| runtime config `EXECD_*` (listen, root, home, bearer, run_as, retention, max_streams, ...)                                               | deployment                                                                                                                                                                                     | environment only; never per request                                                     | `execd/src/config.rs`, README Configuration                                   |
+| retention sweeper, ledger/recovery of jobs after restart, cgroup fencing, keeper (pty holder) processes, `--execd-run-as-helper` re-exec | background / process internals                                                                                                                                                                 | no request path                                                                         | J:557-780, J:2895-3280, `execd/src/{ledger,fence,term,runas}.rs`, runas.rs:30 |
+| `EXECD_TEST_FAULT` fault injection (`park`, `claim_save`, ...)                                                                           | tests only; compiled out of release builds                                                                                                                                                     | `cfg!(debug_assertions)`                                                                | `execd/src/fault.rs:1-40`                                                     |
+| `GET /livez` also serves as the host liveness probe                                                                                      | counted under C16                                                                                                                                                                              | user-facing enough to keep for REST                                                     | H:483                                                                         |
 
----------------------------------------------------------------------------------------------------------------
+---
 
 ## 5. Surprises (runtime vs documented contract)
 
 1. **`job` non-object falls through to foreground exec.** `"job":"start"`, `5`, `[]`, `true` are not job ops: the request runs `command` as a one-shot (or stream) command, and `env` is parsed as for exec (H:149, H:232-236, H:718). Only `null` is "absent" by serde; the three are indistinguishable from "no job" for dispatch.
 2. **`command` is mandatory even for pure job ops** (`list`, `read`, ...); the spec says it is `true`, execd just requires the key (H:139). Its value is only logged for non-start ops (J:1392).
-3. **Unknown fields are ignored everywhere, wrong types are not.** `Request` and `JobReq` have no `deny_unknown_fields` (H:137, J:943-945), so typos (`"timeout"`, `"hold "`) silently change behaviour. A wrong type on *any* declared `JobReq` member, relevant to the op or not, yields `400 bad job` (J:1388-1391); negative numbers and floats for `u64` fields likewise. A missing `op` is `""` -> `400 unknown job op ""`, and the **`job_op_hook` is consulted with `""`** (J:944, J:1619-1626).
+3. **Unknown fields are ignored everywhere, wrong types are not.** `Request` and `JobReq` have no `deny_unknown_fields` (H:137, J:943-945), so typos (`"timeout"`, `"hold "`) silently change behaviour. A wrong type on _any_ declared `JobReq` member, relevant to the op or not, yields `400 bad job` (J:1388-1391); negative numbers and floats for `u64` fields likewise. A missing `op` is `""` -> `400 unknown job op ""`, and the **`job_op_hook` is consulted with `""`** (J:944, J:1619-1626).
 4. **`stream` and `hold` are decoupled.** `hold:true` streams even without `"stream":true`, `"stream":true` with `hold:false` returns plain JSON, and `stream:true` on `attach` is not consulted either (J:2254, J:1446). The spec table says "with `"stream": true`".
 5. **`stream` accepts only JSON `true`**; `"true"`, `1` silently one-shot (H:238-240).
 6. **Exec stream ignores `stdin`** (and does not validate it); only one-shot honours it (E:606 vs E:350). `timeout_ms` is ignored by every job op except `write` (no job deadline).
@@ -288,13 +290,13 @@ One JSON object per line terminated by `\n`; response headers `Content-Type: app
 10. **Job `read` of a missing job is `200 state:"gone"`, not 404** (A:101, J:1464); `attach`, `write`, `resize`, `keep`, `seen` are `404 no such job`; `signal`, `kill`, `wipe`, `remove` never 404 (unknown ids silently skipped).
 11. **`attach` mismatched `mark` is indistinguishable from a missing job** (`404 no such job`) (J:1436-1438). Spec says the same, but the removed/reaped case collapses into it too (J:1422).
 12. **`attach` accepts `offset` > `end`** and echoes `from = offset`; no output is ever sent (the stream waits for the end then sends the final frame) (K:2226-2239, K:2460-2487).
-13. **`read` `max` defaults to 0** (empty data, status only) and is not capped server-side; with `max` huge a read returns whatever 8 MiB is retained as base64 in one body (J:1470, execd-ring:57-75). `offset` in a `read` answer is the *clamped* start, not the requested one.
+13. **`read` `max` defaults to 0** (empty data, status only) and is not capped server-side; with `max` huge a read returns whatever 8 MiB is retained as base64 in one body (J:1470, execd-ring:57-75). `offset` in a `read` answer is the _clamped_ start, not the requested one.
 14. **`state:"lost"` documented, never produced** (K:421-425); only `running`, `exited`, `ended` (+ `gone` on read of a missing job). A tombstoned/recovered job is `ended`. `kill`/`wipe` survivors rows include `id` for wipe too (SPEC shows `{"pids"}` only, J:1535).
 15. **Undocumented members:** `list` rows carry `fenced`; start answers carry `fenced`; both frames/rows are fine to ignore (A:57-58, J:2423).
 16. **Idempotency digest omits `pty` and `label`** (J:2297-2330): a replay with a different pty size returns the original terminal silently. `scope` is not in the digest but is part of the key lookup.
 17. **`kill` + `remove` removes ended and group-empty jobs; `wipe` ignores `ids` and `remove`** (J:1515, J:1538).
 18. **`env` is validated only for `start` and exec**; a malformed `env` on `read`/`list`/... is ignored with `200` (H:698, H:232-236). `EXECD_` prefix is checked case-sensitively (`execd_x` allowed).
-19. **Auth ordering oddities:** `405` for non-POST is returned before auth (unauthenticated users learn the method rule); the overload `503` and the retiring `503` precede auth and body parse (H:438, H:637-640, H:683). With a route hook + filter, selected paths of *any* method get `401` before `405` (H:412-417, L:331-332).
+19. **Auth ordering oddities:** `405` for non-POST is returned before auth (unauthenticated users learn the method rule); the overload `503` and the retiring `503` precede auth and body parse (H:438, H:637-640, H:683). With a route hook + filter, selected paths of _any_ method get `401` before `405` (H:412-417, L:331-332).
 20. **Admission counts unauthenticated requests** against `max_in_flight` (the guard is taken before `route`'s auth check) (H:430-441, H:640): unauthenticated floods can cause `503` for legitimate callers.
 21. **Any path is an exec endpoint.** `POST /anything/at/all` runs; `//livez` and `/livez/` are not health (H:632). A REST API sharing the listener needs the route hook or a routing change, otherwise new paths would be treated as exec POSTs (H:637-726).
 22. **`write` with no `timeout_ms` blocks unbounded on a job that does not read** (only job end/removal/disconnect releases it), and no heartbeat or early header protects it from a 295 s gateway cut (J:1176-1178, J:1249-1254). Same for `kill` with big `grace_ms`.
