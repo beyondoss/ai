@@ -126,8 +126,14 @@ Response shapes (exact; tests assert these and nothing looser):
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
   by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
   `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.
-  **Bounded scan (F5):** one search reads at most 256 MiB of file content and visits at most 200,000 entries (counts, not
+  **Bounded scan (F5):** one search reads at most 256 MiB of file content and reads at most 200,000 directory entries (counts, not
   time: the same tree ends at the same place on every host). Fixed, not a parameter: the caller narrows `path` or `glob`.
+  An entry counts when the walk reads it, whether it is searched, gitignored or hidden by `glob`: the root, every name of every
+  directory it lists (an ignored directory is counted, not entered), and one more for each directory it cannot list or entry it
+  cannot type. `ignore::Walk` drops ignored entries and errors before any hook sees them, so the walk is our own (`walk_paid`) with
+  the same rules (`.ignore`, `.gitignore`, `.git/info/exclude` of the root, its parents and each directory; `.git` skipped) and
+  the client's presence is asked before every paid entry. A directory the budget ends mid-listing is not searched (its ignore
+  files may be unread). Bounded: bytes read, entries read. Not bounded: the time one entry takes to read.
   When the budget ends the walk the answer is `200`, `truncated:true`, `truncated_by:"scan"`, the matches found so far kept;
   `truncated_by:"limit"` is the hit limit (it wins when both apply). A line the byte cut falls inside is dropped whole, so a
   character is never split. A client that disconnects stops the search (in the run-as helper the helper is killed). Chosen from

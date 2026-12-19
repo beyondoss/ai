@@ -137,8 +137,8 @@ gone, and at most 256 KiB of body or answer in flight per request (bounded chann
 buffered, and `max_request_bytes` does not apply to it. The number of requests is bounded by `max_in_flight`. A client that
 stalls a read holds its thread until the connection ends; a client that stalls a write holds the path's lock.
 
-List and search use `ignore` (the walk, `.gitignore`/`.ignore` files with or without a repository, no global ignore file, `.git`
-skipped, entries in depth-first order sorted by name) and `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). A
+List uses `ignore` (the walk, `.gitignore`/`.ignore` files with or without a repository, no global ignore file, `.git`
+skipped, entries in depth-first order sorted by name) and `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Search walks with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them and the scan budget must count them. A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
 

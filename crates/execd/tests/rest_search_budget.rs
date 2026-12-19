@@ -135,21 +135,35 @@ async fn a_budget_equal_to_the_tree_is_not_a_cut() {
     assert_eq!(cause(&a), (true, Some("scan".into())));
 }
 
-/// The entry budget ends a walk over many tiny files: the root itself counts as an entry.
+/// The entry budget ends a walk over many entries: the root counts as one, each entry read counts, and a
+/// directory is read only if the budget reaches it. 20 directories of one file: the root and its 20 entries
+/// are 21, then `d00`..`d03` hold 4 more (25); the file of `d04` is the 26th.
 /// row: F5
 #[tokio::test]
 async fn an_entry_budget_that_ends_the_walk_says_scan() {
-    let fx = Fx::with("search_budget=1000000:5\n");
-    filler(&fx.work, 20, 10);
-    std::fs::write(fx.work.join("f01.txt"), "needle\n").unwrap();
-    std::fs::write(fx.work.join("f15.txt"), "needle\n").unwrap();
+    let fx = Fx::with("search_budget=1000000:25\n");
+    for i in 0..20 {
+        let d = fx.work.join(format!("d{i:02}"));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f.txt"), "needle\n").unwrap();
+    }
     let a = fx.search("q=needle").await;
     assert_eq!(
-        paths(&a),
-        [("f01.txt".to_string(), 1)],
-        "f15 is past the budget"
+        paths(&a).iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+        ["d00/f.txt", "d01/f.txt", "d02/f.txt", "d03/f.txt"],
+        "d04 and the rest are past the budget"
     );
     assert_eq!(cause(&a), (true, Some("scan".into())));
+    // One more entry of budget and the same walk reaches one more file; 41 is the whole tree: no cut.
+    let all = Fx::with("search_budget=1000000:41\n");
+    for i in 0..20 {
+        let d = all.work.join(format!("d{i:02}"));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("f.txt"), "needle\n").unwrap();
+    }
+    let a = all.search("q=needle&limit=100").await;
+    assert_eq!(paths(&a).len(), 20);
+    assert_eq!(cause(&a), (false, None), "{}", a.json());
 }
 
 /// The hit limit still reports its own cause, and wins when the budget would also have ended the walk.
@@ -231,6 +245,118 @@ fn progress(file: &Path) -> u64 {
         .ok()
         .and_then(|t| t.trim().parse().ok())
         .unwrap_or(0)
+}
+
+/// Every entry the walk reads counts against the entry budget, whether or not the search would look at it:
+/// a directory of gitignored files and no match is a scan the budget ends (`scan`), not a free walk.
+/// row: F5
+#[tokio::test]
+async fn gitignored_entries_count_against_the_entry_budget() {
+    let fx = Fx::with("search_budget=1000000:10\n");
+    std::fs::write(fx.work.join(".gitignore"), "*.log\n").unwrap();
+    for i in 0..40 {
+        std::fs::write(fx.work.join(format!("i{i:02}.log")), "needle\n").unwrap();
+    }
+    let a = fx.search("q=needle").await;
+    assert_eq!(a.status, 200);
+    assert!(paths(&a).is_empty(), "ignored files are not searched");
+    assert_eq!(cause(&a), (true, Some("scan".into())), "{}", a.json());
+}
+
+/// The gitignore rules still decide what is searched, and a tree of ignored files within budget is no cut.
+/// row: F5
+#[tokio::test]
+async fn gitignore_still_hides_files_and_an_ignored_tree_within_budget_is_no_cut() {
+    let fx = Fx::with("search_budget=1000000:100\n");
+    std::fs::write(fx.work.join(".gitignore"), "*.log\nsub/\n").unwrap();
+    std::fs::create_dir(fx.work.join("sub")).unwrap();
+    std::fs::write(fx.work.join("sub/in.txt"), "needle\n").unwrap();
+    std::fs::write(fx.work.join("a.log"), "needle\n").unwrap();
+    std::fs::write(fx.work.join("b.txt"), "needle\n").unwrap();
+    let a = fx.search("q=needle").await;
+    assert_eq!(paths(&a), [("b.txt".to_string(), 1)]);
+    assert_eq!(cause(&a), (false, None));
+}
+
+/// A directory that cannot be read is an error the walk meets, and it costs budget too: 20 unreadable
+/// directories with a budget of 25 are 21 entries plus 20 errors. (The helper runs as `nobody`, so mode 000
+/// bars it whoever the test is.)
+/// row: F5
+#[tokio::test]
+async fn unreadable_directories_count_against_the_entry_budget() {
+    assert!(
+        Execd::can_be_root(),
+        "this test needs root or passwordless sudo"
+    );
+    let keep = tempfile::tempdir_in("/var/tmp").unwrap();
+    std::fs::set_permissions(keep.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let fault = keep.path().join("fault");
+    std::fs::write(&fault, "search_budget=1000000:25\n").unwrap();
+    std::fs::set_permissions(&fault, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let top = keep.path().join("top");
+    std::fs::create_dir(&top).unwrap();
+    std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let e = Execd::start_as_root_in(
+        Some(&top),
+        &[("EXECD_RUN_AS", "nobody")],
+        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
+    );
+    let work = top.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
+    for i in 0..20 {
+        let d = work.join(format!("d{i:02}"));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let rest = Rest::new(e.addr.into(), None);
+    let a = rest
+        .call("GET", "/v1/files/search?path=work&q=needle", &[], b"")
+        .await;
+    assert_eq!(a.status, 200);
+    assert_eq!(cause(&a), (true, Some("scan".into())), "{}", a.json());
+    let _ = std::process::Command::new("sudo")
+        .args(["-n", "rm", "-rf"])
+        .arg(keep.path())
+        .status();
+}
+
+/// A client that leaves stops a walk that only meets ignored entries: nothing is searched, nothing is a hit,
+/// and the walk still notices the connection is gone.
+/// row: F5
+#[tokio::test]
+async fn a_client_that_disconnects_stops_a_walk_over_ignored_entries() {
+    let scratch = tempfile::tempdir().unwrap();
+    let seen = scratch.path().join("seen");
+    let fault = format!("search_slow=20\nsearch_progress={}\n", seen.display());
+    let fx = Fx::with(&fault);
+    std::fs::write(fx.work.join(".gitignore"), "*.log\n").unwrap();
+    for i in 0..90 {
+        std::fs::write(fx.work.join(format!("i{i:02}.log")), "needle\n").unwrap();
+    }
+    let mut sock = TcpStream::connect(fx.e.addr).unwrap();
+    sock.write_all(&request(
+        "GET",
+        "/v1/files/search?path=work&q=needle",
+        &[],
+        b"",
+    ))
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while progress(&seen) < 5 {
+        assert!(Instant::now() < deadline, "the walk never counted an entry");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(sock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopped = progress(&seen);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        progress(&seen),
+        stopped,
+        "the walk kept going after the client left"
+    );
+    assert!(stopped < 90, "the walk had already finished");
 }
 
 /// A client that leaves stops the search: the walk's progress, written as it visits, stops growing once the

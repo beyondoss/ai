@@ -737,6 +737,172 @@ fn walk(root: &Path, depth: Option<usize>) -> ignore::Walk {
     b.build()
 }
 
+/// The ignore files of one directory, in the order `ignore` consults them: `.ignore`, `.gitignore`, then
+/// `.git/info/exclude`. The first of them with an opinion about a path decides it.
+struct Rules {
+    files: [Option<ignore::gitignore::Gitignore>; 3],
+}
+
+impl Rules {
+    /// What `dir` carries. `present` is `(.ignore, .gitignore, .git)` as the directory listing showed them;
+    /// a file that does not parse is no rule, as in `ignore`.
+    fn of(dir: &Path, present: (bool, bool, bool)) -> Self {
+        let load = |here: bool, file: PathBuf| {
+            if !here {
+                return None;
+            }
+            let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+            let _ = b.add(file);
+            b.build().ok()
+        };
+        Self {
+            files: [
+                load(present.0, dir.join(".ignore")),
+                load(present.1, dir.join(".gitignore")),
+                load(present.2, dir.join(".git/info/exclude")),
+            ],
+        }
+    }
+
+    /// `Some(true)` ignored, `Some(false)` whitelisted, `None` no opinion.
+    fn decide(&self, path: &Path, is_dir: bool) -> Option<bool> {
+        self.files
+            .iter()
+            .flatten()
+            .find_map(|g| match g.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => Some(true),
+                ignore::Match::Whitelist(_) => Some(false),
+                ignore::Match::None => None,
+            })
+    }
+}
+
+/// What a search's walk has read. Every directory entry read (listed, ignored, a name it never opens) and every
+/// failure to list a directory or to type an entry costs one of `left`; `out` is asked before each, so a walk
+/// that meets only ignored entries still ends when the client leaves and when the budget does.
+struct Spent<'a> {
+    left: u64,
+    taken: u64,
+    cut: bool,
+    out: &'a dyn Out,
+}
+
+impl Spent<'_> {
+    /// Pay for one entry or one failure: `Ok(false)` when the budget is spent (`cut` says why the walk ends).
+    fn take(&mut self) -> Result<bool, Fail> {
+        if !self.out.alive() {
+            return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
+        }
+        if self.left == 0 {
+            self.cut = true;
+            return Ok(false);
+        }
+        self.left -= 1;
+        self.taken += 1;
+        Ok(true)
+    }
+}
+
+/// The walk of `search`: what `ignore::Walk` yields (hidden files included, `.git` skipped, `.ignore`,
+/// `.gitignore` and `.git/info/exclude` of the root, its parents and each directory honoured, names in order,
+/// symlinks not followed) but with every entry read paid for in `spent`, ignored or not, because `ignore`
+/// drops ignored entries and errors before any hook sees them. `visit(path, n)` gets each non-ignored
+/// non-directory entry (`n` entries paid for so far) and answers whether the walk ends. A directory the
+/// budget ends mid-listing is not searched at all: its ignore files may be among the entries not read.
+fn walk_paid(
+    root: &Path,
+    spent: &mut Spent<'_>,
+    visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
+) -> Result<(), Fail> {
+    let mut rules: Vec<Rules> = root
+        .ancestors()
+        .skip(1)
+        .map(|a| Rules::of(a, (true, true, true)))
+        .collect();
+    rules.reverse();
+    if spent.take()? {
+        dir_paid(root, &mut rules, spent, visit)?;
+    }
+    Ok(())
+}
+
+/// Whether the walk ends.
+fn dir_paid(
+    dir: &Path,
+    rules: &mut Vec<Rules>,
+    spent: &mut Spent<'_>,
+    visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
+) -> Result<bool, Fail> {
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        spent.take()?;
+        return Ok(spent.cut);
+    };
+    // (name, is_dir, is_file, entries paid for when it was read)
+    let mut names: Vec<(std::ffi::OsString, bool, bool, u64)> = Vec::new();
+    for e in listing {
+        if !spent.take()? {
+            break;
+        }
+        let Ok(e) = e else { continue };
+        let t = e.file_type().ok();
+        if t.is_none() && !spent.take()? {
+            break;
+        }
+        names.push((
+            e.file_name(),
+            t.is_some_and(|t| t.is_dir()),
+            t.is_some_and(|t| t.is_file()),
+            spent.taken,
+        ));
+    }
+    if spent.cut {
+        // Cut mid-listing: which entries were read is the directory's order, and an ignore file may be among
+        // those not read, so nothing of this directory is searched (the answer says `scan`).
+        return Ok(true);
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let has = |n: &str| names.iter().any(|e| e.0 == n);
+    rules.push(Rules::of(
+        dir,
+        (has(".ignore"), has(".gitignore"), has(".git")),
+    ));
+    let mut ended = false;
+    for (name, is_dir, is_file, n) in names {
+        if name == ".git" {
+            continue;
+        }
+        let path = dir.join(&name);
+        if rules
+            .iter()
+            .rev()
+            .find_map(|r| r.decide(&path, is_dir))
+            .unwrap_or(false)
+        {
+            // Ignored: not searched, and a directory is not entered. It was paid for when read; the pause
+            // here is where a test (and an operator) can see the walk move.
+            if !spent.out.alive() {
+                return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
+            }
+            visit_fault(n);
+            continue;
+        }
+        if is_file && visit(&path, n)? {
+            ended = true;
+            break;
+        }
+        if is_dir && dir_paid(&path, rules, spent, visit)? {
+            ended = true;
+            break;
+        }
+        if spent.cut {
+            ended = true;
+            break;
+        }
+    }
+    rules.pop();
+    Ok(ended)
+}
+
 /// `path` must be a directory the caller may read.
 fn check_dir(path: &Path) -> Result<(), FsErr> {
     let m = std::fs::metadata(path).map_err(|e| fs_err(&e))?;
@@ -978,8 +1144,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
         .binary_detection(BinaryDetection::quit(0))
         .build();
     let mut found = Found::default();
-    let (mut bytes_left, mut entries_left) = search_budget();
-    let root_entries = entries_left;
+    let (mut bytes_left, entries_left) = search_budget();
     let mut scan_cut = false;
     let mut one =
         |file: &Path, rel: &str, found: &mut Found, out: &dyn Out| -> Result<bool, Fail> {
@@ -1013,24 +1178,22 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
             }
         };
     if meta.is_dir() {
-        for e in walk(root, None).filter_map(Result::ok) {
-            if !out.alive() {
-                return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
+        let mut spent = Spent {
+            left: entries_left,
+            taken: 0,
+            cut: false,
+            out: &*out,
+        };
+        let mut visit = |path: &Path, n: u64| -> Result<bool, Fail> {
+            if !pat.admits(path, false) {
+                return Ok(false);
             }
-            if entries_left == 0 {
-                scan_cut = true;
-                break;
-            }
-            entries_left -= 1;
-            if !e.file_type().is_some_and(|t| t.is_file()) || !pat.admits(e.path(), false) {
-                continue;
-            }
-            visit_fault(root_entries - entries_left);
-            scan_cut |= one(e.path(), &rel_text(root, e.path()), &mut found, out)?;
-            if found.truncated || scan_cut {
-                break;
-            }
-        }
+            visit_fault(n);
+            scan_cut |= one(path, &rel_text(root, path), &mut found, &*out)?;
+            Ok(found.truncated || scan_cut)
+        };
+        walk_paid(root, &mut spent, &mut visit)?;
+        scan_cut |= spent.cut;
     } else {
         scan_cut |= one(root, shown, &mut found, out)?;
     }
