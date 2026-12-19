@@ -46,6 +46,10 @@ the snapshot's disk dominates (a second no-op build in the same VM takes 0.3 s; 
 change). So 2 vCPUs give the same wall time at half the price: the default. The template build is the only step that
 gains from more.
 
+Memory is the exception: `job_model` (the Stateright model of the jobs kernel) outgrows the c2 template's 4 GiB since
+the stop-owed bit (S1) doubled its states, and the VM kills it (SIGKILL). The report shows that as a FAILED row, never a
+pass. Run it on the pooled AWS builder (16 GiB; it passes there).
+
 ## Against the pooled AWS builder (the same four suites, 2026-12-18)
 
 | | E2B (4 VMs in parallel, 2 vCPU each) | pooled AWS builder (c8i.2xlarge, warm, suites in series) |
