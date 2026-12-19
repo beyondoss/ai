@@ -11,13 +11,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use beyond_test_support::ports;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 async fn post(port: u16, body: &Value) -> String {
     let body = body.to_string();
-    let mut socket = TcpStream::connect(("::1", port)).await.unwrap();
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let wire = format!(
         "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -59,7 +60,7 @@ where
     runtime.block_on(async move {
         tokio::time::timeout(Duration::from_secs(20), async move {
             let work = tempfile::tempdir().unwrap();
-            let listener = TcpListener::bind("[::1]:0").await.unwrap();
+            let listener = ports::tokio_listener().await;
             let port = listener.local_addr().unwrap().port();
             let mut opts = execd::Options::new(work.path());
             opts.authorizer = Some(Arc::new(|headers| {
@@ -76,7 +77,7 @@ where
 
 /// Send `request` whole, let the handler take it, drop the client, and wait for the handler to go.
 async fn send_and_leave(service: &execd::Handle, port: u16, request: &[u8]) {
-    let mut socket = TcpStream::connect(("::1", port)).await.unwrap();
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     socket.write_all(request).await.unwrap();
     while service.activity().in_flight == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
