@@ -68,6 +68,8 @@ jobs:
       - run: mise check:module-tables
   clippy:
     name: clippy
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -96,6 +98,8 @@ jobs:
   # shards, and a rerun of a shard inside that day still finds it.
   archive:
     name: build tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -140,7 +144,8 @@ jobs:
     # addressed (systemd-scoped test step, nextest terminate-after and global-timeout below), they
     # run again — as their own shard, so a hang there names itself instead of hiding another's.
     name: test (${{ matrix.name }})
-    needs: archive
+    needs: [archive, changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -407,10 +412,10 @@ jobs:
   # race like D248 (red in most single runs) still fails both tries in at least one iteration.
   gateway-stress:
     name: gateway stress (contended CPUs)
-    needs: archive
+    needs: [archive, changes]
     # Merge queue and dispatch only. It has failed on 4 PRs in the run history, and costs ~10 minutes
     # of saturated runner on every push; the queue runs it before anything lands on main.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -480,7 +485,8 @@ jobs:
     # Merge queue and dispatch only: 4 failures in the run history, ~10 minutes of release compile
     # on every push. Release-only breakage (a cfg, a feature, a test seam shipping) is caught by the
     # queue before it lands on main.
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -535,6 +541,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      code: ${{ steps.diff.outputs.code }}
       deps: ${{ steps.diff.outputs.deps }}
       execd: ${{ steps.diff.outputs.execd }}
       clients: ${{ steps.diff.outputs.clients }}
@@ -549,6 +556,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
+          code=true
           deps=false
           execd=false
           clients=false
@@ -578,6 +586,16 @@ jobs:
           if git diff --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_events_conformance/|^mise\.toml$|^\.github/workflows/ci\.yml$'; then
             agent=true
           fi
+          # A change of markdown nothing reads (.github/scripts/docs-only.py: not an include_str!,
+          # not read by a test or tool, not data under verify/, deploy/, sdk/) cannot move any
+          # Rust, SDK or proof result, so those jobs skip and `Check` accepts the skip. Every doubt
+          # is code. fmt (dprint, module tables) and `changes` still run.
+          if [ -n "${base:-}" ]; then
+            code=$(git diff --name-only "$base"...HEAD | python3 -I .github/scripts/docs-only.py | sed 's/^code=//')
+            if [ "$code" = false ]; then deps=false execd=false clients=false mcpapps=false agent=false; fi
+            [ "$code" = false ] || code=true
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
           echo "deps=$deps" >>"$GITHUB_OUTPUT"
           echo "execd=$execd" >>"$GITHUB_OUTPUT"
           echo "clients=$clients" >>"$GITHUB_OUTPUT"
@@ -707,6 +725,8 @@ jobs:
   # loopback execd built here. Needs no Rust beyond that one small crate.
   sdk-ts:
     name: sdk-ts
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -736,6 +756,8 @@ jobs:
   # against a real execd built here.
   sdk-python:
     name: sdk-python
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -757,6 +779,8 @@ jobs:
   # joins by being added to KERNELS in .github/scripts/verify-kernels.sh.
   verus:
     name: verus (kernel proofs)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -801,21 +825,27 @@ jobs:
       - name: Gate on all checks
         env:
           EVENT: ${{ github.event_name }}
+          CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "event=$EVENT fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }}"
+          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }}"
           # gateway-stress and build are skipped on a pull_request and nowhere else: a skip on the
           # merge queue or a dispatch is a job that never ran, which must not read as green.
-          pr_only() { [ "$1" = "success" ] || { [ "$EVENT" = pull_request ] && [ "$1" = "skipped" ]; }; }
+          pr_only() { [ "$1" = "success" ] || { [ "$EVENT" = pull_request ] && [ "$1" = "skipped" ]; } || docs_skip "$1"; }
+          # A docs-only change (`changes` says code=false) skips the Rust, SDK and proof jobs. The skip
+          # is accepted only then: with code=true (or an empty/failed `changes`) a skipped job is a
+          # job that never ran, and reads as red.
+          docs_skip() { [ "$1" = "skipped" ] && [ "$CODE" = "false" ]; }
+          ran() { [ "$1" = "success" ] || docs_skip "$1"; }
           [ "${{ needs.fmt.result }}" = "success" ] \
-            && [ "${{ needs.clippy.result }}" = "success" ] \
-            && [ "${{ needs.verus.result }}" = "success" ] \
-            && [ "${{ needs.archive.result }}" = "success" ] \
-            && [ "${{ needs.test.result }}" = "success" ] \
+            && ran "${{ needs.clippy.result }}" \
+            && ran "${{ needs.verus.result }}" \
+            && ran "${{ needs.archive.result }}" \
+            && ran "${{ needs.test.result }}" \
             && pr_only "${{ needs.gateway-stress.result }}" \
             && pr_only "${{ needs.build.result }}" \
             && [ "${{ needs.changes.result }}" = "success" ] \
-            && [ "${{ needs.sdk-ts.result }}" = "success" ] \
-            && [ "${{ needs.sdk-python.result }}" = "success" ] \
+            && ran "${{ needs.sdk-ts.result }}" \
+            && ran "${{ needs.sdk-python.result }}" \
             && { [ "${{ needs.advisories.result }}" = "success" ] || [ "${{ needs.advisories.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
