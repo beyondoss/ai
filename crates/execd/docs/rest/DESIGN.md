@@ -245,4 +245,5 @@ is proven, a mutant red in a test calling the real kernel, and the model run in 
   a summary and description, every `/v1` error response lists its codes (`x-error-codes`), and the routes it lists are exactly the router's
   (`resolve`): every `Op` documented once, and every other method on a documented path is `405` with the documented `Allow`.
 - **Left out on purpose:** `retire`/`commit`/`reopen` (see "Deliberately not on REST"): the RPC entry describes the other twelve job ops.
+- **An embedder may replace the served bytes** (`Options::openapi`, `&'static [u8]`, so compile-time embedded): the route, its authorization and its admission are unchanged, execd does not parse them, and the embedder owns their truth. The checked-in document stays the upstream contract.
 - A change to a route, field or code edits `openapi.json` in the same change; the route-set test fails if a route is added without it.

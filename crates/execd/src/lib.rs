@@ -346,6 +346,10 @@ pub struct Options {
     /// is not bounded by [`Self::max_request_bytes`], which does not apply to a claimed request: the
     /// handler owns its own body bounds. The reference endpoint claims nothing.
     pub route_hook: Option<RouteHook>,
+    /// The document `GET /openapi.json` serves instead of the built-in one. The route, its
+    /// authorization and its admission are unchanged; execd does not parse it. The embedder owns
+    /// its truth (the checked-in document stays the upstream contract). `None`: the built-in one.
+    pub openapi: Option<&'static [u8]>,
 }
 
 impl Options {
@@ -374,6 +378,7 @@ impl Options {
             shed_when_out_of_fds: true,
             route_hook_filter: None,
             route_hook: None,
+            openapi: None,
         }
     }
 }
@@ -401,6 +406,7 @@ impl std::fmt::Debug for Options {
             .field("foreign_work", &self.foreign_work.is_some())
             .field("route_hook_filter", &self.route_hook_filter.is_some())
             .field("route_hook", &self.route_hook.is_some())
+            .field("openapi", &self.openapi.is_some())
             .finish()
     }
 }
