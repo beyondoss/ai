@@ -468,6 +468,8 @@ memchr = "2"
 openapiv3 = "2"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.
 stateright = "0.31.0"
+# The search walk's differential test (`fsops.rs`): generated trees, `walk_paid` against `ignore::Walk`.
+hegeltest = { version = "0.50.3", features = ["static-engine"] }
 tempfile = "3"
 
 # A/B comparison of execd against the reference endpoint, over HTTP on loopback.

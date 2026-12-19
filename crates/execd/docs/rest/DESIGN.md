@@ -131,7 +131,7 @@ Response shapes (exact; tests assert these and nothing looser):
   An entry counts when the walk reads it, whether it is searched, gitignored or hidden by `glob`: the root, every name of every
   directory it lists (an ignored directory is counted, not entered), and one more for each directory it cannot list or entry it
   cannot type. `ignore::Walk` drops ignored entries and errors before any hook sees them, so the walk is our own (`walk_paid`) with
-  the same rules (`.ignore`, `.gitignore`, `.git/info/exclude` of the root, its parents and each directory; `.git` skipped) and
+  the same rules (`.ignore`, `.gitignore`, `.git/info/exclude` of the root, its parents and each directory; `.git` skipped; one class at a time across levels, deepest first, as `ignore` decides, proven against `ignore::Walk` over generated trees by `tests/search_walk.rs`) and
   the client's presence is asked before every paid entry. A directory the budget ends mid-listing is not searched (its ignore
   files may be unread). Bounded: bytes read, entries read. Not bounded: the time one entry takes to read.
   When the budget ends the walk the answer is `200`, `truncated:true`, `truncated_by:"scan"`, the matches found so far kept;

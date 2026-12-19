@@ -737,8 +737,7 @@ fn walk(root: &Path, depth: Option<usize>) -> ignore::Walk {
     b.build()
 }
 
-/// The ignore files of one directory, in the order `ignore` consults them: `.ignore`, `.gitignore`, then
-/// `.git/info/exclude`. The first of them with an opinion about a path decides it.
+/// The ignore files of one directory, by class: `.ignore`, `.gitignore`, then `.git/info/exclude`.
 struct Rules {
     files: [Option<ignore::gitignore::Gitignore>; 3],
 }
@@ -763,18 +762,26 @@ impl Rules {
             ],
         }
     }
+}
 
-    /// `Some(true)` ignored, `Some(false)` whitelisted, `None` no opinion.
-    fn decide(&self, path: &Path, is_dir: bool) -> Option<bool> {
-        self.files
-            .iter()
-            .flatten()
-            .find_map(|g| match g.matched(path, is_dir) {
-                ignore::Match::Ignore(_) => Some(true),
-                ignore::Match::Whitelist(_) => Some(false),
-                ignore::Match::None => None,
-            })
-    }
+/// Whether the ignore files of `levels` (root's parents first, the directory being listed last) ignore `path`,
+/// decided as `ignore` does (`Ignore::matched_ignore`): one class at a time, in the order `.ignore`,
+/// `.gitignore`, `.git/info/exclude`, and within a class the deepest directory with an opinion decides. So a
+/// `!x` in a parent's `.ignore` beats a `x` in a child's `.gitignore`. No opinion at all: not ignored.
+fn ignored(levels: &[Rules], path: &Path, is_dir: bool) -> bool {
+    (0..3)
+        .find_map(|class| {
+            levels
+                .iter()
+                .rev()
+                .filter_map(|r| r.files[class].as_ref())
+                .find_map(|g| match g.matched(path, is_dir) {
+                    ignore::Match::Ignore(_) => Some(true),
+                    ignore::Match::Whitelist(_) => Some(false),
+                    ignore::Match::None => None,
+                })
+        })
+        .unwrap_or(false)
 }
 
 /// What a search's walk has read. Every directory entry read (listed, ignored, a name it never opens) and every
@@ -872,12 +879,7 @@ fn dir_paid(
             continue;
         }
         let path = dir.join(&name);
-        if rules
-            .iter()
-            .rev()
-            .find_map(|r| r.decide(&path, is_dir))
-            .unwrap_or(false)
-        {
+        if ignored(rules, &path, is_dir) {
             // Ignored: not searched, and a directory is not entered. It was paid for when read; the pause
             // here is where a test (and an operator) can see the walk move.
             if !spent.out.alive() {
@@ -1210,6 +1212,39 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
         None => {}
     }
     reply_json(out, 200, Vec::new(), &answer)
+}
+
+/// For the walk's differential test (`tests/search_walk.rs`, through `__walk`): the files `walk_paid` visits
+/// under `root` with an unlimited budget, in order, and the files `ignore::Walk` yields.
+pub(crate) fn walk_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    struct Nobody;
+    impl Out for Nobody {
+        fn head(&mut self, _: &Head) -> io::Result<()> {
+            Ok(())
+        }
+        fn body(&mut self, _: Vec<u8>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut spent = Spent {
+        left: u64::MAX,
+        taken: 0,
+        cut: false,
+        out: &Nobody,
+    };
+    let mut paid = Vec::new();
+    let ok = walk_paid(root, &mut spent, &mut |p: &Path, _| {
+        paid.push(p.to_path_buf());
+        Ok(false)
+    })
+    .is_ok();
+    assert!(ok, "walk_paid failed under {}", root.display());
+    let theirs = walk(root, None)
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(ignore::DirEntry::into_path)
+        .collect();
+    (paid, theirs)
 }
 
 #[cfg(test)]
