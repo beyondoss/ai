@@ -792,6 +792,9 @@ fn ignored(levels: &[Rules], path: &Path, abs: &Path, is_dir: bool) -> bool {
 struct Spent<'a> {
     left: u64,
     taken: u64,
+    /// Entries the walk has handed to `visit` or skipped as ignored, in walk order (not read order): what
+    /// `search_progress` reports, so it only grows.
+    visited: u64,
     cut: bool,
     out: &'a dyn Out,
 }
@@ -868,8 +871,8 @@ fn dir_paid(
         spent.take()?;
         return Ok(spent.cut);
     };
-    // (name, is_dir, is_file, entries paid for when it was read)
-    let mut names: Vec<(std::ffi::OsString, bool, bool, u64)> = Vec::new();
+    // (name, is_dir, is_file)
+    let mut names: Vec<(std::ffi::OsString, bool, bool)> = Vec::new();
     for e in listing {
         if !spent.take()? {
             break;
@@ -883,7 +886,6 @@ fn dir_paid(
             e.file_name(),
             t.is_some_and(|t| t.is_dir()),
             t.is_some_and(|t| t.is_file()),
-            spent.taken,
         ));
     }
     if spent.cut {
@@ -899,7 +901,7 @@ fn dir_paid(
         false,
     ));
     let mut ended = false;
-    for (name, is_dir, is_file, n) in names {
+    for (name, is_dir, is_file) in names {
         if name == ".git" {
             continue;
         }
@@ -910,12 +912,16 @@ fn dir_paid(
             if !spent.out.alive() {
                 return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
             }
-            visit_fault(n);
+            spent.visited += 1;
+            visit_fault(spent.visited);
             continue;
         }
-        if is_file && visit(&path, n)? {
-            ended = true;
-            break;
+        if is_file {
+            spent.visited += 1;
+            if visit(&path, spent.visited)? {
+                ended = true;
+                break;
+            }
         }
         if is_dir && dir_paid(&path, base, rules, spent, visit)? {
             ended = true;
@@ -1208,6 +1214,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
         let mut spent = Spent {
             left: entries_left,
             taken: 0,
+            visited: 0,
             cut: false,
             out: &*out,
         };
@@ -1254,6 +1261,7 @@ pub(crate) fn walk_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut spent = Spent {
         left: u64::MAX,
         taken: 0,
+        visited: 0,
         cut: false,
         out: &Nobody,
     };
