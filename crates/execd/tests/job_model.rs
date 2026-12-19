@@ -1720,11 +1720,13 @@ impl Model for Jobs {
             Property::always(
                 "T1-live: a resize a client was told was taken is on the terminal once the job runs",
                 |_, s: &St| {
+                    // A job whose stop was owed never runs: its spawn kills it (S1), so no size is owed to it.
                     s.sims.iter().all(|x| {
                         !(x.term
                             && x.keeper
                             && matches!(x.k.term, Term::Open { .. })
                             && !matches!(x.k.phase, Phase::Spawning)
+                            && !x.k.stop_owed
                             && x.asked.is_some())
                             || x.applied == x.asked
                     })
