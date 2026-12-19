@@ -16,8 +16,21 @@ pub struct Baseline {
 }
 
 impl Baseline {
+    /// Waits for the start-up scan to be over first: execd opens its port before its `stale-jobs`
+    /// thread has run (`main.rs`), and a baseline taken while it lives counts a thread that then
+    /// goes away. The signal is the line execd logs when the scan ends, then the thread's name
+    /// leaving `/proc/<pid>/task/*/comm` (it names itself before it scans, so after the line the
+    /// name is there or the thread is gone). No sleep.
     pub fn take(execd: &Execd) -> Self {
         let pid = execd.pid();
+        let log = execd.dir.path().join("execd.log");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("stale jobs directories scanned"))
+            || thread_named(pid, "stale-jobs")
+        {
+            assert!(Instant::now() < deadline, "execd's start-up scan never ended");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         Self {
             pid,
             fds: fd_targets(pid).len(),
@@ -79,6 +92,14 @@ fn fd_targets(pid: u32) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+fn thread_named(pid: u32, name: &str) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim_end() == name))
 }
 
 fn thread_count(pid: u32) -> usize {
