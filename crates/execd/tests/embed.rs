@@ -635,3 +635,49 @@ async fn activity_lists_each_kept_terminal_with_its_slave_attachment_and_members
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
+
+// --- the embedder's OpenAPI document ---------------------------------------------------------------
+
+/// `Options::openapi` replaces the bytes `GET /openapi.json` serves and nothing else: the route is
+/// still authorized, and `POST /openapi.json` is still the RPC.
+#[tokio::test]
+async fn an_embedder_openapi_replaces_the_served_bytes_only() {
+    const DOC: &[u8] = b"{\"x\":1}";
+    let (server, _dir) = start(|o| {
+        o.bearer = Some("k".into());
+        o.openapi = Some(DOC);
+    })
+    .await;
+    let addr = server.local_addr();
+    let auth = [("authorization", "Bearer k")];
+    let got = send(addr, "GET", "/openapi.json", &auth, b"").await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, DOC);
+    assert_eq!(
+        send(addr, "GET", "/openapi.json", &[], b"").await.status,
+        401
+    );
+    let body = run("echo", &["hi"]);
+    let rpc = post(addr, &auth, &body).await;
+    assert_eq!(rpc.status, 200);
+    let t = send(
+        addr,
+        "POST",
+        "/openapi.json",
+        &auth,
+        body.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!((t.status, t.body.clone()), (rpc.status, rpc.body.clone()));
+    server.shutdown().await;
+}
+
+/// The default is the checked-in document.
+#[tokio::test]
+async fn openapi_defaults_to_the_checked_in_document() {
+    let (server, _dir) = start(|_| {}).await;
+    let got = send(server.local_addr(), "GET", "/openapi.json", &[], b"").await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, include_bytes!("../src/rest/openapi.json"));
+    server.shutdown().await;
+}

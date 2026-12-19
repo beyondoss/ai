@@ -12,8 +12,11 @@ use crate::http::{Resp, json_bytes};
 
 const DOCUMENT: &[u8] = include_bytes!("openapi.json");
 
-pub(crate) async fn serve(_call: Call, _op: Op) -> Resp {
-    json_bytes(200, Bytes::from_static(DOCUMENT))
+pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
+    json_bytes(
+        200,
+        Bytes::from_static(call.ctx.opts.openapi.unwrap_or(DOCUMENT)),
+    )
 }
 
 #[cfg(test)]
