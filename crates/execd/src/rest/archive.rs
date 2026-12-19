@@ -67,6 +67,10 @@ fn internal(why: impl std::fmt::Display) -> ApiError {
 /// An I/O error as the file routes' statuses.
 fn io_error(e: &std::io::Error) -> ApiError {
     use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied, StorageFull};
+    // ENOSPC is `StorageFull`; a quota (EDQUOT) is its own errno and the same answer.
+    if e.raw_os_error() == Some(nix::errno::Errno::EDQUOT as i32) {
+        return ApiError::new(507, "disk_full", "no space left on the device");
+    }
     match e.kind() {
         NotFound => ApiError::new(404, "not_found", "no such file or directory"),
         PermissionDenied => ApiError::new(403, "permission_denied", "permission denied"),
@@ -87,7 +91,7 @@ fn stderr_error(stderr: &str) -> ApiError {
         ApiError::new(403, "permission_denied", "permission denied")
     } else if lower.contains("no such file") {
         ApiError::new(404, "not_found", "no such file or directory")
-    } else if lower.contains("no space left") {
+    } else if lower.contains("no space left") || lower.contains("disk quota exceeded") {
         ApiError::new(507, "disk_full", "no space left on the device")
     } else if lower.contains("not a directory") {
         ApiError::new(
@@ -619,7 +623,10 @@ async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiE
     if let Some(j) = &up.journal
         && let Err(e) = j.commit(&steps)
     {
-        let e = internal(format!("the apply cannot be journaled: {e}"));
+        let e = match io_error(&e) {
+            full if full.status == 507 => full,
+            _ => internal(format!("the apply cannot be journaled: {e}")),
+        };
         up.discard().await;
         return Err(e);
     }

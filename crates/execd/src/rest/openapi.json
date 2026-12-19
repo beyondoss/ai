@@ -1733,6 +1733,19 @@
               "overloaded",
               "retiring"
             ]
+          },
+          "507": {
+            "description": "The sandbox's disk (or the user's quota) is full: no room for the bytes or the directory entries. The target is unchanged and no temporary file is left. Error codes: `disk_full`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "disk_full"
+            ]
           }
         }
       },
@@ -2515,6 +2528,19 @@
             "x-error-codes": [
               "overloaded",
               "retiring"
+            ]
+          },
+          "507": {
+            "description": "The sandbox's disk (or the user's quota) is full: no room for the bytes or the directory entries. The target is unchanged and no temporary file is left. Error codes: `disk_full`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "disk_full"
             ]
           }
         }
