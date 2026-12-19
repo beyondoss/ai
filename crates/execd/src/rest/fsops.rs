@@ -740,12 +740,14 @@ fn walk(root: &Path, depth: Option<usize>) -> ignore::Walk {
 /// The ignore files of one directory, by class: `.ignore`, `.gitignore`, then `.git/info/exclude`.
 struct Rules {
     files: [Option<ignore::gitignore::Gitignore>; 3],
+    /// A parent of the canonical root: matched against the canonical path, as `ignore` does.
+    absolute: bool,
 }
 
 impl Rules {
     /// What `dir` carries. `present` is `(.ignore, .gitignore, .git)` as the directory listing showed them;
     /// a file that does not parse is no rule, as in `ignore`.
-    fn of(dir: &Path, present: (bool, bool, bool)) -> Self {
+    fn of(dir: &Path, present: (bool, bool, bool), absolute: bool) -> Self {
         let load = |here: bool, file: PathBuf| {
             if !here {
                 return None;
@@ -760,6 +762,7 @@ impl Rules {
                 load(present.1, dir.join(".gitignore")),
                 load(present.2, dir.join(".git/info/exclude")),
             ],
+            absolute,
         }
     }
 }
@@ -768,18 +771,17 @@ impl Rules {
 /// decided as `ignore` does (`Ignore::matched_ignore`): one class at a time, in the order `.ignore`,
 /// `.gitignore`, `.git/info/exclude`, and within a class the deepest directory with an opinion decides. So a
 /// `!x` in a parent's `.ignore` beats a `x` in a child's `.gitignore`. No opinion at all: not ignored.
-fn ignored(levels: &[Rules], path: &Path, is_dir: bool) -> bool {
+fn ignored(levels: &[Rules], path: &Path, abs: &Path, is_dir: bool) -> bool {
     (0..3)
         .find_map(|class| {
-            levels
-                .iter()
-                .rev()
-                .filter_map(|r| r.files[class].as_ref())
-                .find_map(|g| match g.matched(path, is_dir) {
+            levels.iter().rev().find_map(|r| {
+                let g = r.files[class].as_ref()?;
+                match g.matched(if r.absolute { abs } else { path }, is_dir) {
                     ignore::Match::Ignore(_) => Some(true),
                     ignore::Match::Whitelist(_) => Some(false),
                     ignore::Match::None => None,
-                })
+                }
+            })
         })
         .unwrap_or(false)
 }
@@ -821,21 +823,43 @@ fn walk_paid(
     spent: &mut Spent<'_>,
     visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
 ) -> Result<(), Fail> {
-    let mut rules: Vec<Rules> = root
-        .ancestors()
-        .skip(1)
-        .map(|a| Rules::of(a, (true, true, true)))
+    // As `ignore` does (`Ignore::add_parents`): the parents' rules are those of the canonical root's
+    // ancestors, matched against the canonical path; none at all when the root cannot be canonicalized.
+    let canon = root.canonicalize().ok();
+    let mut rules: Vec<Rules> = canon
+        .iter()
+        .flat_map(|c| c.ancestors().skip(1))
+        .map(|a| Rules::of(a, (true, true, true), true))
         .collect();
     rules.reverse();
+    let base = Base {
+        root,
+        canon: canon.as_deref().unwrap_or(root),
+    };
     if spent.take()? {
-        dir_paid(root, &mut rules, spent, visit)?;
+        dir_paid(root, &base, &mut rules, spent, visit)?;
     }
     Ok(())
+}
+
+/// The root as the client named it, and as the file system names it.
+struct Base<'a> {
+    root: &'a Path,
+    canon: &'a Path,
+}
+
+impl Base<'_> {
+    /// `path` (under the named root) as the canonical root's parents' rules see it.
+    fn abs(&self, path: &Path) -> PathBuf {
+        self.canon
+            .join(path.strip_prefix(self.root).unwrap_or(path))
+    }
 }
 
 /// Whether the walk ends.
 fn dir_paid(
     dir: &Path,
+    base: &Base<'_>,
     rules: &mut Vec<Rules>,
     spent: &mut Spent<'_>,
     visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
@@ -872,6 +896,7 @@ fn dir_paid(
     rules.push(Rules::of(
         dir,
         (has(".ignore"), has(".gitignore"), has(".git")),
+        false,
     ));
     let mut ended = false;
     for (name, is_dir, is_file, n) in names {
@@ -879,7 +904,7 @@ fn dir_paid(
             continue;
         }
         let path = dir.join(&name);
-        if ignored(rules, &path, is_dir) {
+        if ignored(rules, &path, &base.abs(&path), is_dir) {
             // Ignored: not searched, and a directory is not entered. It was paid for when read; the pause
             // here is where a test (and an operator) can see the walk move.
             if !spent.out.alive() {
@@ -892,7 +917,7 @@ fn dir_paid(
             ended = true;
             break;
         }
-        if is_dir && dir_paid(&path, rules, spent, visit)? {
+        if is_dir && dir_paid(&path, base, rules, spent, visit)? {
             ended = true;
             break;
         }

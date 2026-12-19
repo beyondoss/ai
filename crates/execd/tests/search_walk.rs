@@ -23,6 +23,41 @@ fn a_class_decides_across_levels_before_the_next_class_is_asked() {
     assert_eq!(execd::__walk::files(root).0, want);
 }
 
+/// `ignore` loads the parents' rules from the canonical root (`Ignore::add_parents` canonicalizes the path), so
+/// a root that is a symlink takes the rules of its target's ancestors, not of the link's.
+#[test]
+fn a_symlinked_root_takes_the_rules_of_its_canonical_ancestors() {
+    let t = tempfile::tempdir().unwrap();
+    let t = t.path();
+    std::fs::create_dir_all(t.join("real/proj")).unwrap();
+    std::fs::write(t.join("real/.gitignore"), "*.log\n").unwrap();
+    std::fs::write(t.join("real/proj/x.log"), "x").unwrap();
+    std::fs::write(t.join("real/proj/y.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(t.join("real/proj"), t.join("link")).unwrap();
+    let (got, want) = execd::__walk::files(&t.join("link"));
+    assert_eq!(want, vec![t.join("link/y.txt")]);
+    assert_eq!(got, want);
+}
+
+/// And the reverse: the link's own (lexical) parent has rules the target's ancestors do not.
+#[test]
+fn a_symlinked_root_ignores_the_rules_of_its_lexical_ancestors() {
+    let t = tempfile::tempdir().unwrap();
+    let t = t.path();
+    std::fs::create_dir_all(t.join("real/proj")).unwrap();
+    std::fs::create_dir_all(t.join("lex")).unwrap();
+    std::fs::write(t.join("lex/.gitignore"), "*.log\n").unwrap();
+    std::fs::write(t.join("real/proj/x.log"), "x").unwrap();
+    std::fs::write(t.join("real/proj/y.txt"), "x").unwrap();
+    std::os::unix::fs::symlink(t.join("real/proj"), t.join("lex/link")).unwrap();
+    let (got, want) = execd::__walk::files(&t.join("lex/link"));
+    assert_eq!(
+        want,
+        vec![t.join("lex/link/x.log"), t.join("lex/link/y.txt")]
+    );
+    assert_eq!(got, want);
+}
+
 /// One generated tree: ignore files (and a `.git`) at random levels, the root's parents included.
 mod gen_tree {
     use super::*;
@@ -102,9 +137,32 @@ mod gen_tree {
             return;
         }
         for d in DIRS {
-            if tc.draw(gs::integers::<u8>().max_value(2)) != 0 {
-                std::fs::create_dir(dir.join(d)).unwrap();
-                fill(tc, &dir.join(d), depth - 1, log);
+            match tc.draw(gs::integers::<u8>().max_value(5)) {
+                0 => {}
+                // A file that shares its name with a directory-only pattern (`a/`).
+                1 => std::fs::write(dir.join(d), "x").unwrap(),
+                _ => {
+                    std::fs::create_dir(dir.join(d)).unwrap();
+                    fill(tc, &dir.join(d), depth - 1, log);
+                }
+            }
+        }
+        links(tc, dir, log);
+    }
+
+    /// Symlinks inside the tree, never followed: to a file, to a directory, to the directory itself's
+    /// parent (a loop), and one that dangles.
+    fn links(tc: &TestCase, dir: &Path, log: &mut String) {
+        let all: [(&str, &str); 4] = [
+            ("lf", "x.log"),
+            ("ld", "a"),
+            ("loop", ".."),
+            ("dangling", "nowhere"),
+        ];
+        for (name, target) in all {
+            if tc.draw(gs::integers::<u8>().max_value(3)) == 0 {
+                std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+                log.push_str(&format!("{}: -> {target}\n", dir.join(name).display()));
             }
         }
     }
@@ -121,11 +179,25 @@ fn walk_paid_decides_exactly_as_ignore_walk_does() {
         .unwrap_or(10_000);
     hegel::Hegel::new(|tc: hegel::TestCase| {
         let base = tempfile::tempdir().unwrap();
-        let root = base.path().join("p/root");
-        std::fs::create_dir_all(&root).unwrap();
         let mut log = String::new();
+        std::fs::create_dir(base.path().join("p")).unwrap();
         gen_tree::rules_at(&tc, base.path(), &mut log);
         gen_tree::rules_at(&tc, &base.path().join("p"), &mut log);
+        // Sometimes the root is a symlink to a tree elsewhere: rules on the lexical ancestors (`p`) and on
+        // the canonical ones (`q`) both exist, and only the canonical ones apply.
+        let root = if tc.draw(hegel::generators::booleans()) {
+            let real = base.path().join("q/real");
+            std::fs::create_dir_all(&real).unwrap();
+            gen_tree::rules_at(&tc, &base.path().join("q"), &mut log);
+            let link = base.path().join("p/link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            log.push_str("root is a symlink to q/real\n");
+            link
+        } else {
+            let root = base.path().join("p/root");
+            std::fs::create_dir(&root).unwrap();
+            root
+        };
         gen_tree::fill(&tc, &root, 3, &mut log);
         let (got, want) = execd::__walk::files(&root);
         assert_eq!(got, want, "tree:\n{log}");
