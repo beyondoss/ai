@@ -140,6 +140,13 @@ impl Fx {
     }
 
     /// Run `script` under `sh -c` through the RPC: its exit code and stdout bytes.
+    /// A tool the RPC's reference answer uses (`rg`): the test fails, naming it, where the host lacks it,
+    /// rather than comparing against an empty reference.
+    async fn need(&self, tool: &str) {
+        let (code, _) = self.exec(&format!("command -v {tool}")).await;
+        assert_eq!(code, 0, "this test needs `{tool}` on the host (the RPC's reference answer)");
+    }
+
     async fn exec(&self, script: &str) -> (i64, Vec<u8>) {
         let a = self
             .rest
@@ -1375,6 +1382,7 @@ async fn list_glob_matches_a_tree_honouring_gitignore_and_skipping_git() {
         .await;
     assert!(entries(&d).is_empty(), "k.log is gitignored");
     // The RPC's `rg --files` names the same files.
+    fx.need("rg").await;
     let (_, rg) = fx
         .exec(&format!(
             "cd {} && rg --files --hidden --no-require-git --glob '!.git' --glob '*.rs'",
@@ -1604,6 +1612,7 @@ async fn search_is_regex_sorted_and_returns_the_matched_text() {
     let got: Vec<(String, u64)> = hits(&b).into_iter().map(|h| (h.path, h.line)).collect();
     assert_eq!(got, [("a.txt".to_string(), 1), ("a.txt".to_string(), 3)]);
     // The RPC's rg finds the same (path, line) pairs.
+    fx.need("rg").await;
     let (_, rg) = fx
         .exec(&format!(
             "cd {} && rg -n --no-heading --hidden --no-require-git --glob '!.git' 'fo+' | sort",
@@ -1743,6 +1752,7 @@ async fn search_returns_context_lines() {
         .await;
     assert_eq!(hits(&b).len(), 2);
     // The RPC's `rg -B1 -A2` shows the same lines.
+    fx.need("rg").await;
     let (_, rg) = fx
         .exec(&format!("rg -n -B1 -A2 needle {}", fx.abs("s/f.txt")))
         .await;
