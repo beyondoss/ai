@@ -1146,7 +1146,8 @@ change, and what it enforces now:
 1. **Accept** (`src/http.rs:316` `accept_loop`). Before: connections were not capped, and an accept
    error logged and paused the loop 100 ms; at `EMFILE` the connections already in the kernel's queue
    got no answer at all. Now, on `EMFILE`/`ENFILE`, the loop takes a spare descriptor (opened from
-   `/dev/null` at start), accepts up to `SHED_MAX` = 64 (`http.rs:306`) waiting connections, reads the
+   `/dev/null`, held before `serve` returns so the idle descriptor count is final by then:
+   `tests/spare_fd.rs`), accepts up to `SHED_MAX` = 64 (`http.rs:306`) waiting connections, reads the
    request bytes that have arrived (waiting at most `SHED_WAIT` = 20 ms each), writes
    `503` `{"error":"out of file descriptors"}` with `retry-after: 1`, shuts the connection down, then
    reopens the spare and pauses 100 ms as before. What the client sees: a `503` with a reason, or, for

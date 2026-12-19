@@ -13,6 +13,8 @@ pub struct Baseline {
     pid: u32,
     fds: usize,
     threads: usize,
+    /// Every descriptor at baseline time (number, target, fdinfo), kept so a failure shows what is new.
+    detail: Vec<String>,
 }
 
 impl Baseline {
@@ -35,6 +37,7 @@ impl Baseline {
             pid,
             fds: fd_targets(pid).len(),
             threads: thread_count(pid),
+            detail: fd_detail(pid),
         }
     }
 
@@ -56,7 +59,13 @@ impl Baseline {
         let mut bad = Vec::new();
         let fds = fd_targets(self.pid);
         if fds.len() != self.fds {
-            bad.push(format!("{} open fds, was {}: {fds:?}", fds.len(), self.fds));
+            bad.push(format!(
+                "{} open fds, was {}: {fds:?}\nat baseline:\n{}\nnow:\n{}",
+                fds.len(),
+                self.fds,
+                self.detail.join("\n"),
+                fd_detail(self.pid).join("\n")
+            ));
         }
         let threads = thread_count(self.pid);
         if threads != self.threads {
@@ -92,6 +101,23 @@ fn fd_targets(pid: u32) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// Each descriptor as `fd -> target [fdinfo, one line]`, for a failure message.
+fn fd_detail(pid: u32) -> Vec<String> {
+    let mut out: Vec<(u32, String)> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n: u32 = e.file_name().to_str()?.parse().ok()?;
+            let target = std::fs::read_link(e.path()).map(|p| p.display().to_string()).unwrap_or_default();
+            let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
+            Some((n, format!("  {n} -> {target} [{}]", info.split_whitespace().collect::<Vec<_>>().join(" "))))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, l)| l).collect()
 }
 
 fn thread_named(pid: u32, name: &str) -> bool {

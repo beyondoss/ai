@@ -316,6 +316,14 @@ const OVERLOADED: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nconnection: clos
 const SHED_MAX: usize = 64;
 const SHED_WAIT: Duration = Duration::from_millis(20);
 
+/// The spare descriptor [`accept_loop`] holds from the start (`None` when shedding is off).
+pub(crate) fn open_spare(ctx: &Ctx) -> Option<std::fs::File> {
+    ctx.opts
+        .shed_when_out_of_fds
+        .then(|| std::fs::File::open("/dev/null").ok())
+        .flatten()
+}
+
 /// Accept connections until `stop`.
 ///
 /// Out of descriptors (`EMFILE`, `ENFILE`) the kernel keeps completed connections in its queue and
@@ -323,16 +331,15 @@ const SHED_WAIT: Duration = Duration::from_millis(20);
 /// from the start, is released to accept each waiting connection, answer it `503` and close it
 /// (the descriptor is then free for the next), until the queue is empty; the spare is taken again
 /// and the loop pauses briefly, as for any accept error. Connections already open are untouched.
+///
+/// The caller opens the first spare ([`open_spare`]), not this task: a spawned task opens it on its
+/// first poll, and a reader of execd's descriptors just after `serve` returned would see it come.
 pub(crate) async fn accept_loop(
     listener: tokio::net::TcpListener,
     ctx: Arc<Ctx>,
     stop: CancellationToken,
+    mut spare: Option<std::fs::File>,
 ) {
-    let mut spare = ctx
-        .opts
-        .shed_when_out_of_fds
-        .then(|| std::fs::File::open("/dev/null").ok())
-        .flatten();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,

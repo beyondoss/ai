@@ -748,7 +748,10 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     // The retention of ended jobs (`Retention`): one task, asleep until a job ends or a deadline
     // arrives, started only when one of its four knobs is on, and stopped with the server.
     jobs::start_retention(&ctx, stop.clone());
-    let accept = tokio::spawn(http::accept_loop(listener, ctx.clone(), stop.clone()));
+    // The spare descriptor is held before `serve` returns: execd's descriptors are then the same
+    // from here on while idle (the tests' baseline reads them once it has logged it is up).
+    let spare = http::open_spare(&ctx);
+    let accept = tokio::spawn(http::accept_loop(listener, ctx.clone(), stop.clone(), spare));
     Ok(Handle {
         addr,
         stop,
