@@ -212,8 +212,9 @@ jobs:
           # crate lands here by default. The verify `*_live` binaries are in this set but list no
           # cells without VERIFY_LIVE=1 (they spend real money), so they run zero tests here; they
           # run under the `verify` tasks, not in PR CI.
+          # job_model is not here: it runs in a release build in `execd (arm64)` (see there).
           - name: workspace-rest
-            filter: not (package(beyond-gateway) or package(beyond-agent))
+            filter: not (package(beyond-gateway) or package(beyond-agent)) and not (package(beyond-execd) and binary(=job_model))
             extra: ""
           # The remote-exec path against a **real, isolated target**, not a mock. Every other test of
           # it runs commands on the same machine, which proves the wiring and nothing about a
@@ -595,7 +596,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.execd == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -607,8 +608,18 @@ jobs:
         with:
           tool: nextest
       - name: test
-        run: cargo nextest run -p beyond-execd --locked --profile ci
+        run: cargo nextest run -p beyond-execd --locked --profile ci -E 'not binary(=job_model)'
         timeout-minutes: 15
+      # The job-table model (tests/job_model.rs) explores millions of states (faithful_keyed: 6.7M
+      # unique), about ten minutes a test in a debug build: past `ci`'s 180s kill. A release build
+      # checks the same model, unchanged, several times faster. It is a pure model of the job-table
+      # kernel, so one architecture is enough, and this job runs exactly when that kernel changes.
+      - name: job-table model (release)
+        run: cargo nextest run -p beyond-execd --locked --release --profile ci-model -E 'binary(=job_model)'
+        timeout-minutes: 20
+      - name: report flaky model tests
+        if: always()
+        run: python3 -I .github/scripts/flaky-report.py "execd-arm64-model" target/nextest/ci-model/junit.xml
       - name: report flaky tests
         if: always()
         run: python3 -I .github/scripts/flaky-report.py "execd-arm64" target/nextest/ci/junit.xml
