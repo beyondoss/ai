@@ -13,15 +13,35 @@ pub struct Baseline {
     pid: u32,
     fds: usize,
     threads: usize,
+    /// Every descriptor at baseline time (number, target, fdinfo), kept so a failure shows what is new.
+    detail: Vec<String>,
 }
 
 impl Baseline {
+    /// Waits for the start-up scan to be over first: execd opens its port before its `stale-jobs`
+    /// thread has run (`main.rs`), and a baseline taken while it lives counts a thread that then
+    /// goes away. The signal is the line execd logs when the scan ends, then the thread's name
+    /// leaving `/proc/<pid>/task/*/comm` (it names itself before it scans, so after the line the
+    /// name is there or the thread is gone). No sleep.
     pub fn take(execd: &Execd) -> Self {
         let pid = execd.pid();
+        let log = execd.dir.path().join("execd.log");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !std::fs::read_to_string(&log)
+            .is_ok_and(|l| l.contains("stale jobs directories scanned"))
+            || thread_named(pid, "stale-jobs")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "execd's start-up scan never ended"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         Self {
             pid,
             fds: fd_targets(pid).len(),
             threads: thread_count(pid),
+            detail: fd_detail(pid),
         }
     }
 
@@ -43,7 +63,13 @@ impl Baseline {
         let mut bad = Vec::new();
         let fds = fd_targets(self.pid);
         if fds.len() != self.fds {
-            bad.push(format!("{} open fds, was {}: {fds:?}", fds.len(), self.fds));
+            bad.push(format!(
+                "{} open fds, was {}: {fds:?}\nat baseline:\n{}\nnow:\n{}",
+                fds.len(),
+                self.fds,
+                self.detail.join("\n"),
+                fd_detail(self.pid).join("\n")
+            ));
         }
         let threads = thread_count(self.pid);
         if threads != self.threads {
@@ -79,6 +105,40 @@ fn fd_targets(pid: u32) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+/// Each descriptor as `fd -> target [fdinfo, one line]`, for a failure message.
+fn fd_detail(pid: u32) -> Vec<String> {
+    let mut out: Vec<(u32, String)> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n: u32 = e.file_name().to_str()?.parse().ok()?;
+            let target = std::fs::read_link(e.path())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let info =
+                std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
+            Some((
+                n,
+                format!(
+                    "  {n} -> {target} [{}]",
+                    info.split_whitespace().collect::<Vec<_>>().join(" ")
+                ),
+            ))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, l)| l).collect()
+}
+
+fn thread_named(pid: u32, name: &str) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim_end() == name))
 }
 
 fn thread_count(pid: u32) -> usize {

@@ -1,0 +1,211 @@
+//! `GET /openapi.json`: the contract, as static bytes.
+//!
+//! The document is `openapi.json` beside this file, checked in, OpenAPI 3.0.3 (DESIGN.md "OpenAPI:
+//! decisions"). It is `include_bytes!`'d: nothing is built per request and no schema library is
+//! linked. The tests below keep it true: it validates, and it lists exactly the routes the router
+//! resolves.
+
+use bytes::Bytes;
+
+use super::{Call, Op};
+use crate::http::{Resp, json_bytes};
+
+const DOCUMENT: &[u8] = include_bytes!("openapi.json");
+
+pub(crate) async fn serve(_call: Call, _op: Op) -> Resp {
+    json_bytes(200, Bytes::from_static(DOCUMENT))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::rest::{ApiError, resolve};
+
+    /// Every `Op`, by an exhaustive match: a new route does not compile until it is listed here.
+    fn all_ops() -> Vec<Op> {
+        use Op::*;
+        let all = [
+            Exec,
+            JobStart,
+            JobList,
+            JobWipe,
+            JobGet,
+            JobPatch,
+            JobDelete,
+            JobOutput,
+            JobStdin,
+            JobSignal,
+            JobStop,
+            FileRead,
+            FileWrite,
+            FileDelete,
+            FileStat,
+            FileList,
+            FileSearch,
+            ArchiveRead,
+            ArchiveWrite,
+            OpenApi,
+        ];
+        for op in all {
+            match op {
+                Exec | JobStart | JobList | JobWipe | JobGet | JobPatch | JobDelete | JobOutput
+                | JobStdin | JobSignal | JobStop | FileRead | FileWrite | FileDelete | FileStat
+                | FileList | FileSearch | ArchiveRead | ArchiveWrite | OpenApi => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    fn doc() -> serde_json::Value {
+        serde_json::from_slice(DOCUMENT).expect("openapi.json is JSON")
+    }
+
+    const METHODS: [&str; 5] = ["get", "put", "post", "delete", "patch"];
+
+    /// The document's `(METHOD, path)` pairs under `/v1/` and `/openapi.json`.
+    fn documented(doc: &serde_json::Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            if !(path.starts_with("/v1/") || path == "/openapi.json") {
+                continue;
+            }
+            for m in METHODS {
+                if item.get(m).is_some() {
+                    out.push((m.to_uppercase(), path.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn concrete(path: &str) -> String {
+        path.replace("{id}", "x")
+    }
+
+    fn allow_of(e: &ApiError) -> Option<&str> {
+        e.allow.as_deref()
+    }
+
+    /// Document -> router and router -> document, from the router's own resolution.
+    #[test]
+    fn the_document_lists_exactly_the_routes_the_router_resolves() {
+        let doc = doc();
+        let ops = documented(&doc);
+        let mut seen = BTreeSet::new();
+        for (m, p) in &ops {
+            let (op, _) = resolve(m, &concrete(p))
+                .unwrap_or_else(|e| panic!("{m} {p} is documented but the router says {e:?}"));
+            assert!(
+                seen.insert(format!("{op:?}")),
+                "{op:?} is documented twice ({m} {p})"
+            );
+        }
+        let want: BTreeSet<String> = all_ops().into_iter().map(|o| format!("{o:?}")).collect();
+        assert_eq!(
+            seen, want,
+            "an operation the router has and the document lacks"
+        );
+        // Every other method on a documented path is `405` and its `Allow` is the documented methods.
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            // `POST /openapi.json` is the RPC's (the REST gate is GET-only), so only `/v1` has a 405.
+            if !path.starts_with("/v1/") {
+                continue;
+            }
+            let have: BTreeSet<String> = METHODS
+                .iter()
+                .filter(|m| item.get(**m).is_some())
+                .map(|m| m.to_uppercase())
+                .collect();
+            for m in ["GET", "PUT", "POST", "DELETE", "PATCH"] {
+                if have.contains(m) {
+                    continue;
+                }
+                match resolve(m, &concrete(path)) {
+                    Err(e) => {
+                        assert_eq!(e.status, 405, "{m} {path}");
+                        let allow: BTreeSet<String> = allow_of(&e)
+                            .unwrap_or("")
+                            .split(", ")
+                            .map(str::to_owned)
+                            .collect();
+                        assert_eq!(allow, have, "Allow on {path}");
+                    }
+                    Ok(_) => panic!("{m} {path} routes but is undocumented"),
+                }
+            }
+        }
+    }
+
+    /// The document is OpenAPI 3.0.x: it parses into the spec's own types, every `$ref` resolves,
+    /// every operation has a summary, an id and responses, and every `/v1` operation lists its
+    /// error codes.
+    #[test]
+    fn the_document_validates_as_openapi() {
+        let raw = doc();
+        let parsed: openapiv3::OpenAPI =
+            serde_json::from_value(raw.clone()).expect("a valid OpenAPI 3.0 document");
+        assert!(parsed.openapi.starts_with("3.0."), "{}", parsed.openapi);
+        let mut ids = BTreeSet::new();
+        for (path, item) in parsed.paths.iter() {
+            let item = item.as_item().expect("no path-level $ref");
+            for (m, op) in item.iter() {
+                let what = format!("{m} {path}");
+                assert!(
+                    op.summary.as_deref().is_some_and(|s| !s.is_empty()),
+                    "{what}: summary"
+                );
+                assert!(
+                    op.description.as_deref().is_some_and(|s| !s.is_empty()),
+                    "{what}: description"
+                );
+                assert!(
+                    ids.insert(op.operation_id.clone().expect("operationId")),
+                    "{what}: id"
+                );
+                assert!(!op.responses.responses.is_empty(), "{what}: responses");
+                if path.starts_with("/v1/") {
+                    let c401 = raw["paths"][path.as_str()][m]["responses"]["401"]["x-error-codes"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{what}: lists its 401 codes"));
+                    assert_eq!(c401, &[serde_json::json!("unauthorized")]);
+                    for (status, r) in raw["paths"][path.as_str()][m]["responses"]
+                        .as_object()
+                        .unwrap()
+                    {
+                        if status.parse::<u16>().unwrap() >= 400 {
+                            assert!(
+                                r["x-error-codes"].as_array().is_some_and(|c| !c.is_empty()),
+                                "{what} {status}: error codes listed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut refs = Vec::new();
+        collect_refs(&raw, &mut refs);
+        assert!(!refs.is_empty());
+        for r in refs {
+            let ptr = r.strip_prefix('#').expect("a local ref");
+            assert!(raw.pointer(ptr).is_some(), "{r} does not resolve");
+        }
+    }
+
+    fn collect_refs(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    match (k.as_str(), x.as_str()) {
+                        ("$ref", Some(s)) => out.push(s.to_owned()),
+                        _ => collect_refs(x, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| collect_refs(x, out)),
+            _ => {}
+        }
+    }
+}

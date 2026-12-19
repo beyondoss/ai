@@ -1061,10 +1061,10 @@ mod tests {
         fill(&mut ring, 4 * FRAME_MAX);
         let f = spool::open_pack_ro(&ring.dir.join(PACK)).unwrap();
         let held = f.metadata().unwrap();
-        if !is_sparse(&f) {
-            eprintln!("SKIPPED: this filesystem does not punch a hole (no sparse file)");
-            return;
-        }
+        assert!(
+            is_sparse(&f),
+            "this test needs a filesystem that punches holes (a sparse file), and this one does not"
+        );
         let blocks = held.blocks();
         // The ring holds one chunk (of four written): its stride is the only one with blocks.
         assert_eq!(ring.files, 1);

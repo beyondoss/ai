@@ -309,6 +309,9 @@ impl Entry {
                     }
                 }
             },
+            // The ledger holds no notify target: a restored job has none (the host `keep`s again).
+            notify: false,
+            stop_owed: false,
         }
     }
 }

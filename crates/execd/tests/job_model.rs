@@ -51,6 +51,16 @@
 //!   restart, a removal, another key's record).
 //! - K4 a start with no key never replays.
 //!
+//! - PT1 a `PATCH`'s fields apply exactly as the client sent them, in any order of patches: a `seen` never
+//!   drops the `notify` an earlier patch set, a `notify` never moves `seen`, and each of two interleaved
+//!   patches' fields lands (judged against the client's own record of what it asked, kept here).
+//! - PT2 a `DELETE ?mark=` stops and removes only the incarnation the mark names: a job restarted under the
+//!   same id between the decision and the take is neither stopped nor taken.
+//! - PT3 a `signal` or `stop` that reaches nothing says why, and says what the world was: sent to a running
+//!   job, `ended` for an ended one, `absent` for a signal to a job with no group yet (judged against the supervisor's facts).
+//! - S1 a stop of a job whose process is not spawned yet is owed, never lost: the spawn kills the group at once, so the
+//!   job never runs (judged against the model's own record of which stops reached a job before its spawn).
+//!
 //! Not modelled: bytes (the ring is two counters: its content is the fuzz target `ring`'s), stdin (its decisions, `stdin_plan` and
 //! `admit_waiter`, are the kernel's and proven in Verus; this model only checks production calls them),
 //! the notify kernel (`exec-notify`'s own), and time (the kernel reads none: `now` is only
@@ -64,8 +74,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd::job_kernel::{
-    self as kernel, Act, Admit, Alive, Attach, Begin, Ev, Follow, Gate, Key, Launch, Persist,
-    Phase, Pick, Rec, Recovery, Removal, Resizable, Size, State, Sweep, Term,
+    self as kernel, Act, Admit, Alive, Attach, Begin, Ev, Follow, Gate, Keeping, Key, Launch,
+    Notify, Persist, Phase, Pick, Rec, Recovery, Removal, Resizable, Size, State, Sweep, Term,
+    Unsent,
 };
 use stateright::{Checker, Model, Property};
 
@@ -92,6 +103,9 @@ const V_K2: u32 = 1 << 19;
 const V_K4: u32 = 1 << 20;
 const V_K10: u32 = 1 << 21;
 const V_K16: u32 = 1 << 22;
+const V_PT2: u32 = 1 << 23;
+const V_PT3: u32 = 1 << 24;
+const V_S1: u32 = 1 << 25;
 
 /// The terminal's size at its start, and the sizes a client may ask for (the last is outside the bounds).
 const START: Size = Size { cols: 80, rows: 24 };
@@ -167,6 +181,13 @@ struct Sim {
     orphan: bool,
     /// How far a keyed start's claim step is (K10): the claim's write, then the spawn.
     claimed: Claimed,
+    /// What the clients asked of the job's `notify` and `seen` (PT1): the model's own record, from each
+    /// patch's own fields, never from the kernel.
+    want_notify: bool,
+    want_seen: u8,
+    /// A stop of this job reached it while its process was not spawned yet (S1): the model's own record,
+    /// from the environment's fact (the supervisor is idle), never from the kernel.
+    stop_asked: bool,
 }
 
 /// A keyed start's claim step, as the environment saw it.
@@ -278,6 +299,8 @@ enum A {
     Evict(usize),
     Keep(u8, u8),
     Seen(u8, u8),
+    /// A `PATCH`: variant `n` of the three below (PT1).
+    Patch(u8, u8, u8),
     Read(u8, u8),
     Signal(u8, u8),
     Kill {
@@ -291,6 +314,10 @@ enum A {
     Remove(u8, u8),
     /// `remove` naming the mark of job `target` (an incarnation of the id, maybe an earlier one).
     MarkedRemove(u8, u8, usize),
+    /// `DELETE ?mark=` naming the mark of job `target`: the check, the stop and the take of that job.
+    MarkedDelete(u8, u8, usize),
+    /// The same, deciding now and taking later (`TakePending`).
+    SlowMarkedDelete(u8, u8, usize),
     /// `remove` that decides now and takes later (`TakePending`).
     SlowRemove(u8, u8),
     /// `wipe` that decides now and takes later.
@@ -373,6 +400,20 @@ const SLOW: Jobs = Jobs {
     slow: true,
     term: false,
     marks: false,
+    keys: 0,
+    specs: 0,
+    restart: false,
+};
+/// One scope, one id, two jobs, marks and a slow take: a `DELETE ?mark=` decides, the id is restarted, then it takes (PT2).
+const DELETE: Jobs = Jobs {
+    scopes: 1,
+    ids: 1,
+    max_jobs: 2,
+    clients: 0,
+    max_end: 0,
+    slow: true,
+    term: false,
+    marks: true,
     keys: 0,
     specs: 0,
     restart: false,
@@ -594,7 +635,26 @@ impl St {
         let mut stopping = Vec::new();
         for (_, h) in &named {
             self.resolved(scope, *h);
-            if kernel::step(&mut self.sims[*h].k, Ev::Stop) == Act::Stop {
+            let ended = self.sims[*h].snap.is_some();
+            let spawning = self.sims[*h].sup == Sup::Idle;
+            let act = kernel::step(&mut self.sims[*h].k, Ev::Stop { mark_ok: true });
+            // PT3: a stop of a job that has not ended stops it; of one that has, says `ended`; of one whose
+            // process is not spawned yet, owes the stop (S1).
+            let want = if ended {
+                Act::Refused { why: Unsent::Ended }
+            } else if spawning {
+                Act::StopOwed
+            } else {
+                Act::Stop
+            };
+            if act != want {
+                self.bad |= V_PT3;
+            }
+            if act == Act::StopOwed {
+                // S1: the stop waits for the spawn, which kills the group.
+                self.sims[*h].stop_asked = true;
+            }
+            if act == Act::Stop {
                 if self.sims[*h].k.ended() {
                     self.bad |= V_J8;
                 }
@@ -768,6 +828,9 @@ impl Model for Jobs {
             for id in 0..self.ids {
                 out.push(A::Keep(scope, id));
                 out.push(A::Seen(scope, id));
+                for v in 0..3 {
+                    out.push(A::Patch(scope, id, v));
+                }
                 out.push(A::Read(scope, id));
                 out.push(A::Signal(scope, id));
                 out.push(A::Remove(scope, id));
@@ -780,6 +843,10 @@ impl Model for Jobs {
                 if self.marks {
                     for target in 0..self.max_jobs {
                         out.push(A::MarkedRemove(scope, id, target));
+                        out.push(A::MarkedDelete(scope, id, target));
+                        if self.slow && s.pending.is_empty() {
+                            out.push(A::SlowMarkedDelete(scope, id, target));
+                        }
                     }
                 }
                 for client in 0..self.clients {
@@ -905,6 +972,9 @@ impl Model for Jobs {
                     idem: None,
                     orphan: false,
                     claimed: Claimed::Durable,
+                    want_notify: false,
+                    want_seen: 0,
+                    stop_asked: false,
                 });
                 s.table.insert(k, h);
                 if let Some(c) = client {
@@ -994,6 +1064,9 @@ impl Model for Jobs {
                             idem: Some((kk, spec)),
                             orphan: false,
                             claimed: Claimed::Pending,
+                            want_notify: false,
+                            want_seen: 0,
+                            stop_asked: false,
                         });
                         if let Some(old) = s.table.get(&key(scope, id))
                             && !s.sims[old].k.removed
@@ -1067,6 +1140,21 @@ impl Model for Jobs {
                 sim.desc = true;
                 sim.pumps = true;
                 sim.sup = Sup::Wait;
+                if let Act::Kill { .. } = act {
+                    // S1: the spawn answers the stop it owed: the group and everything carrying its mark die.
+                    sim.shell = false;
+                    sim.desc = false;
+                    sim.fg = false;
+                    // The job never ran: no size is owed to it (T1-live).
+                    sim.asked = sim.applied;
+                }
+                // S1: the stop the spawn was owed is answered now, or never: the job is not alive after it.
+                // The record ends here, so a job's history does not split its states.
+                let leaked = sim.stop_asked && sim.alive();
+                sim.stop_asked = false;
+                if leaked {
+                    s.bad |= V_S1;
+                }
                 for cl in &mut s.clients {
                     if cl.st == Cl::Pending && cl.job == i {
                         cl.st = Cl::Following;
@@ -1136,20 +1224,67 @@ impl Model for Jobs {
                 let h = s.table.get(&key(scope, id))?;
                 s.resolved(scope, h);
                 let sim = &mut s.sims[h];
+                // The RPC's `keep` with no `notify`: it clears the target.
                 kernel::step(
                     &mut sim.k,
-                    Ev::Keep {
-                        num: None,
-                        kind: None,
+                    Ev::Patch {
+                        keep: Some(Keeping {
+                            num: None,
+                            kind: None,
+                        }),
                         seen: None,
+                        notify: Notify::Clear,
                     },
                 );
                 sim.was_kept = true;
+                sim.want_notify = false;
             }
             A::Seen(scope, id) => {
                 let h = s.table.get(&key(scope, id))?;
                 s.resolved(scope, h);
-                kernel::step(&mut s.sims[h].k, Ev::Seen { offset: 1 });
+                kernel::step(
+                    &mut s.sims[h].k,
+                    Ev::Patch {
+                        keep: None,
+                        seen: Some(1),
+                        notify: Notify::Keep,
+                    },
+                );
+                s.sims[h].want_seen = 1;
+            }
+            A::Patch(scope, id, v) => {
+                let h = s.table.get(&key(scope, id))?;
+                s.resolved(scope, h);
+                let sim = &mut s.sims[h];
+                // What the client asks, and (here, in the model's own terms) what it wants of the job after.
+                let (keep, seen, notify) = match v {
+                    // keep it, set a target, seen 2
+                    0 => (true, Some(2u8), Notify::Set),
+                    // clear the target and nothing else
+                    1 => (false, None, Notify::Clear),
+                    // seen 2 and set a target, not kept
+                    _ => (false, Some(2u8), Notify::Set),
+                };
+                kernel::step(
+                    &mut sim.k,
+                    Ev::Patch {
+                        keep: keep.then_some(Keeping {
+                            num: None,
+                            kind: None,
+                        }),
+                        seen: seen.map(u64::from),
+                        notify,
+                    },
+                );
+                sim.was_kept |= keep;
+                if let Some(o) = seen {
+                    sim.want_seen = o;
+                }
+                match notify {
+                    Notify::Set => sim.want_notify = true,
+                    Notify::Clear => sim.want_notify = false,
+                    Notify::Keep => {}
+                }
             }
             A::Read(scope, id) => {
                 let h = s.table.get(&key(scope, id))?;
@@ -1166,8 +1301,24 @@ impl Model for Jobs {
                 let h = s.table.get(&key(scope, id))?;
                 s.resolved(scope, h);
                 let sim = &mut s.sims[h];
-                if kernel::step(&mut sim.k, Ev::Signal) == Act::Signal && sim.k.ended() {
+                let ended = sim.snap.is_some();
+                let spawned = sim.sup != Sup::Idle;
+                let act = kernel::step(&mut sim.k, Ev::Signal);
+                if act == Act::Signal && sim.k.ended() {
                     s.bad |= V_J8;
+                }
+                // PT3: the reason is what the world was.
+                let want = if ended {
+                    Act::Refused { why: Unsent::Ended }
+                } else if !spawned {
+                    Act::Refused {
+                        why: Unsent::Absent,
+                    }
+                } else {
+                    Act::Signal
+                };
+                if act != want {
+                    s.bad |= V_PT3;
                 }
             }
             A::Kill { scope, id, remove } => {
@@ -1191,6 +1342,54 @@ impl Model for Jobs {
                     }
                 }
                 s.finish(gone, slow);
+            }
+            A::MarkedDelete(scope, id, target) | A::SlowMarkedDelete(scope, id, target) => {
+                let slow = matches!(a, A::SlowMarkedDelete(..));
+                let want = Some(s.sims.get(target)?.mark.clone());
+                let k = key(scope, id);
+                let h = s.table.get(&k)?;
+                s.resolved(scope, h);
+                // One decision: this job's mark against the mark named, then the stop of this job's group.
+                let ok = kernel::mark_ok(&want, &s.sims[h].mark);
+                let ended = s.sims[h].snap.is_some();
+                match kernel::step(&mut s.sims[h].k, Ev::Stop { mark_ok: ok }) {
+                    Act::Mismatch => {
+                        // PT2, live: the incarnation named is never refused for its own mark.
+                        if h == target {
+                            s.bad |= V_PT2;
+                        }
+                        return Some(s);
+                    }
+                    Act::Stop => {
+                        // PT2: only the incarnation named is stopped.
+                        if h != target || ended {
+                            s.bad |= V_PT2;
+                        }
+                        let sim = &mut s.sims[h];
+                        sim.shell = false;
+                        sim.desc = false;
+                        sim.fg = false;
+                    }
+                    Act::StopOwed => {
+                        // PT2: only the incarnation named is stopped; its spawn answers the stop (S1).
+                        if h != target || ended || s.sims[h].sup != Sup::Idle {
+                            s.bad |= V_PT2;
+                        }
+                        s.sims[h].stop_asked = true;
+                    }
+                    Act::Refused { why: Unsent::Ended } => {
+                        if h != target || !ended {
+                            s.bad |= V_PT2;
+                        }
+                    }
+                    other => {
+                        panic!("a stop is made, refused as ended or a mismatch, not {other:?}")
+                    }
+                }
+                // Its removal: the cell checked, whatever the key holds by the time of the take.
+                if s.removable(h, false) {
+                    s.finish(vec![(k, h)], slow);
+                }
             }
             A::MarkedRemove(scope, id, target) => {
                 let ids = [format!("i{id}")];
@@ -1533,6 +1732,7 @@ impl Model for Jobs {
             Property::always(
                 "T1-live: a resize a client was told was taken is on the terminal once the job runs",
                 |_, s: &St| {
+                    // A job whose stop was owed never runs: its spawn kills it (S1), and the model owes it no size.
                     s.sims.iter().all(|x| {
                         !(x.term
                             && x.keeper
@@ -1623,6 +1823,26 @@ impl Model for Jobs {
                 |_, s: &St| s.bad & V_K16 == 0,
             ),
             Property::always(
+                "PT1: a patch's fields apply as sent: seen never drops notify, notify never moves seen",
+                |_, s: &St| {
+                    s.sims
+                        .iter()
+                        .all(|x| x.k.notify == x.want_notify && x.k.seen == u64::from(x.want_seen))
+                },
+            ),
+            Property::always(
+                "PT2: a delete naming a mark stops and takes only that incarnation",
+                |_, s: &St| s.bad & V_PT2 == 0,
+            ),
+            Property::always(
+                "PT3: a signal or stop that reaches nothing says why, as the world was",
+                |_, s: &St| s.bad & V_PT3 == 0,
+            ),
+            Property::always(
+                "S1: a stop asked while a job's process was not spawned yet is never lost: the job never runs",
+                |_, s: &St| s.bad & V_S1 == 0,
+            ),
+            Property::always(
                 "alive: a job counts as alive only with a group",
                 |_, s: &St| {
                     s.sims
@@ -1661,6 +1881,11 @@ fn faithful_slow_remove() {
 }
 
 /// ... and with two scopes.
+#[test]
+fn faithful_delete() {
+    check(DELETE);
+}
+
 #[test]
 fn faithful_scopes() {
     check(SCOPES);
@@ -1744,16 +1969,29 @@ fn ended_is_final() {
                 signal: None,
                 now: 99,
             },
-            Ev::Keep {
-                num: None,
-                kind: None,
+            Ev::Patch {
+                keep: Some(Keeping {
+                    num: None,
+                    kind: None,
+                }),
                 seen: None,
+                notify: Notify::Clear,
             },
-            Ev::Seen { offset: 4 },
+            Ev::Patch {
+                keep: None,
+                seen: Some(4),
+                notify: Notify::Keep,
+            },
+            Ev::Patch {
+                keep: None,
+                seen: None,
+                notify: Notify::Set,
+            },
             Ev::Taken,
             Ev::Push,
             Ev::Signal,
-            Ev::Stop,
+            Ev::Stop { mark_ok: true },
+            Ev::Stop { mark_ok: false },
             Ev::Remove {
                 empty: true,
                 ended_counts: true,
@@ -1786,6 +2024,8 @@ fn ended_is_final() {
                         removed,
                         started: 0,
                         term: Term::No,
+                        notify: false,
+                        stop_owed: false,
                     };
                     let before = s.clone();
                     kernel::step(&mut s, ev.clone());
@@ -1796,6 +2036,122 @@ fn ended_is_final() {
                     assert!(!before.kept() || s.kept(), "J6: {ev:?} un-kept a job");
                 }
             }
+        }
+    }
+}
+
+/// K1-K3 over every phase, calling the real kernel (the model's counterpart over interleavings): a patch
+/// applies each field as sent and nothing else, a stop of another mark stops nothing, and a refusal
+/// says why. Red under `mut_patch_drops_notify`, `mut_stop_ignores_mark`, `mut_refusal_reason_swapped`.
+#[test]
+fn patch_signal_and_stop_say_what_they_did() {
+    let phases = [
+        (Phase::Spawning, Unsent::Absent),
+        (Phase::Running { pgid: 7 }, Unsent::Absent),
+        (
+            Phase::Exited {
+                pgid: 7,
+                code: 1,
+                signal: None,
+            },
+            Unsent::Absent,
+        ),
+        (
+            Phase::Ended {
+                pgid: 7,
+                code: 1,
+                signal: None,
+                at: 5,
+                shell_told: false,
+            },
+            Unsent::Ended,
+        ),
+    ];
+    for (phase, refusal) in phases {
+        for notify in [false, true] {
+            let mut base = State::new(0, true, None);
+            base.phase = phase.clone();
+            base.notify = notify;
+            base.seen = 3;
+            // K1: each field as sent; `Keep` and an absent `seen` leave theirs.
+            for n in [Notify::Keep, Notify::Set, Notify::Clear] {
+                for seen in [None, Some(9)] {
+                    for keep in [false, true] {
+                        let mut s = base.clone();
+                        let act = kernel::step(
+                            &mut s,
+                            Ev::Patch {
+                                keep: keep.then_some(Keeping {
+                                    num: Some(1),
+                                    kind: None,
+                                }),
+                                seen,
+                                notify: n,
+                            },
+                        );
+                        let want = match n {
+                            Notify::Keep => notify,
+                            Notify::Set => true,
+                            Notify::Clear => false,
+                        };
+                        assert_eq!(s.notify, want, "K1: notify {n:?} over {notify}");
+                        assert_eq!(s.seen, seen.unwrap_or(3), "K1: seen {seen:?}");
+                        assert_eq!(s.kept(), keep, "K1: keep {keep}");
+                        assert_eq!(
+                            act,
+                            Act::Patched {
+                                feed: n != Notify::Keep
+                            },
+                            "K1: feed"
+                        );
+                    }
+                }
+            }
+            // K3: a signal is sent to a job with a group that has not ended, and refused with the reason otherwise.
+            let mut s = base.clone();
+            let act = kernel::step(&mut s, Ev::Signal);
+            let running = matches!(base.phase, Phase::Running { .. } | Phase::Exited { .. });
+            let want = if running {
+                Act::Signal
+            } else {
+                Act::Refused { why: refusal }
+            };
+            assert_eq!(act, want, "K3: signal over {:?}", base.phase);
+            // K2/K3: a stop of this incarnation stops what runs and says `ended` for what ended; another's mark stops nothing.
+            let mut s = base.clone();
+            let act = kernel::step(&mut s, Ev::Stop { mark_ok: true });
+            let want = match base.phase {
+                Phase::Ended { .. } => Act::Refused { why: Unsent::Ended },
+                // S1: nothing to signal yet: the stop is owed.
+                Phase::Spawning => Act::StopOwed,
+                _ => Act::Stop,
+            };
+            assert_eq!(act, want, "K3: stop over {:?}", base.phase);
+            assert_eq!(
+                s.stop_owed,
+                matches!(base.phase, Phase::Spawning),
+                "S1: only a stop of a spawning job is owed"
+            );
+            if let Phase::Spawning = base.phase {
+                // S1: the spawn answers the debt and discharges it.
+                assert_eq!(
+                    kernel::step(&mut s, Ev::Spawned { pgid: 7 }),
+                    Act::Kill {
+                        pgid: 7,
+                        marked: true
+                    },
+                    "S1: the spawn of a stopped job kills"
+                );
+                assert!(!s.stop_owed, "S1: the spawn discharges the debt");
+            }
+            let mut s = base.clone();
+            assert_eq!(
+                kernel::step(&mut s, Ev::Stop { mark_ok: false }),
+                Act::Mismatch,
+                "K2: a stop naming another mark over {:?}",
+                base.phase
+            );
+            assert_eq!(s, base, "K2: a mismatch changes nothing");
         }
     }
 }
@@ -1839,7 +2195,11 @@ fn ended_is_final() {
     feature = "mut_key_held_starts",
     feature = "mut_spawn_without_claim",
     feature = "mut_durable_claim_refused",
-    feature = "mut_orphan_survives"
+    feature = "mut_orphan_survives",
+    feature = "mut_patch_drops_notify",
+    feature = "mut_stop_ignores_mark",
+    feature = "mut_refusal_reason_swapped",
+    feature = "mut_stop_owed_dropped"
 ))]
 #[test]
 fn the_mutation_turns_its_property_red() {
@@ -1919,11 +2279,19 @@ fn the_mutation_turns_its_property_red() {
             "K16: "
         } else if cfg!(feature = "mut_follow_waits_after_end") {
             "L2: "
+        } else if cfg!(feature = "mut_patch_drops_notify") {
+            "PT1: "
+        } else if cfg!(feature = "mut_stop_ignores_mark") {
+            "PT2: "
+        } else if cfg!(feature = "mut_refusal_reason_swapped") {
+            "PT3: "
+        } else if cfg!(feature = "mut_stop_owed_dropped") {
+            "S1: "
         } else {
             unreachable!("a mutation with no property")
         };
     let mut red: Vec<&str> = Vec::new();
-    for m in [SLOW, REUSE, SCOPES, IDS, STREAMS, PTY, KEYED] {
+    for m in [DELETE, SLOW, REUSE, SCOPES, IDS, STREAMS, PTY, KEYED] {
         // A red run stops when the named property fails: the counterexample is the evidence.
         let named: std::collections::BTreeSet<&'static str> = m
             .properties()
@@ -1979,12 +2347,11 @@ fn production_calls_the_kernel() {
         "Ev::Spawned {",
         "Ev::ShellExit {",
         "Ev::GroupEmpty {",
-        "Ev::Keep {",
-        "Ev::Seen {",
+        "Ev::Patch {",
         "Ev::Taken",
         "Ev::Push",
         "Ev::Signal",
-        "Ev::Stop",
+        "Ev::Stop { mark_ok",
         "Ev::Remove {",
         "Ev::Disconnect {",
         "kernel::window(",

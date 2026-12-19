@@ -872,8 +872,7 @@ async fn under_run_as_the_shell_is_the_target_and_owns_its_terminal() {
             ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
         ],
         &[],
-    )
-    .expect("this test needs root (or passwordless sudo)");
+    );
     let a = SocketAddr::V4(e.addr);
     term(
         a,
@@ -899,4 +898,41 @@ async fn under_run_as_the_shell_is_the_target_and_owns_its_terminal() {
         .map(str::to_string)
         .unwrap();
     assert!(uid.split_whitespace().nth(1) == Some("0"), "{uid}");
+}
+
+/// A terminal job ended by `SIGINT` records what a pipe job does: code 130, signal 2. The job is
+/// fenced (execd runs as root so it can make the job's cgroup, and the test fails where it cannot):
+/// the terminal's keeper rides that cgroup, and a signal to the job's processes once killed it too, so
+/// the job ended with code -1 and no signal.
+#[tokio::test]
+async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
+    let jobs = tempfile::tempdir().unwrap();
+    let e = Execd::start_as_root(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
+    let a = SocketAddr::V4(e.addr);
+    for (i, script) in [
+        "echo up; sleep 100; sleep 100",
+        "echo up; sleep 100",
+        "echo up; exec sleep 100",
+        "echo up; read x",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("i{i}");
+        let started = term(a, &id, script, 80, 24).await;
+        assert_eq!(started["fenced"], json!(true), "{started}");
+        read_until(a, &id, "up").await;
+        let (s, v) = raw(
+            a,
+            json!({"op":"signal","scope":"s","ids":[id],"signal":"SIGINT"}),
+        )
+        .await;
+        assert_eq!((s, v), (200, json!({"sent":[id]})));
+        let v = ended(a, &id).await;
+        assert_eq!(
+            (&v["code"], &v["signal"]),
+            (&json!(130), &json!(2)),
+            "{script}: {v}"
+        );
+    }
 }

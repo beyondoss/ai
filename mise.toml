@@ -498,6 +498,31 @@ if [ -n "${DIFFERENTIAL_E2B:-}" ]; then
 fi
 """
 
+[tasks."test:rest:e2b"]
+description = "Run execd's own test suites inside real E2B VMs (E2B's kernel; a provider proof and a warm build runner): one VM per suite from the `execd-rest-c2` template (E2B_TEMPLATE picks another), at most 4 at once and 25 minutes each, always deleted. Opt-in and billed: needs E2B_API_KEY (read from .env into this command only). `SUITES='rest_exec rest_common'` picks the test binaries (default: the four that pass today); `E2B_HOST_LOG=file` puts this host's `cargo test` output beside E2B's; extra arguments go to libtest. Reports land in target/rest-e2b/. `mise run test:rest:e2b-template` builds the template first (once per pinned commit). See crates/execd/e2b/README.md."
+run = """
+set -e
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+cargo build -q -p beyond-sandbox-conformance --bin rest-e2b
+args=""
+for s in ${SUITES:-rest_exec rest_common endpoint shutdown_count}; do args="$args --suite $s"; done
+host=""; [ -n "${E2B_HOST_LOG:-}" ] && host="--host-log $E2B_HOST_LOG"
+target/debug/rest-e2b run --template "${E2B_TEMPLATE:-execd-rest-c2}" $args $host -- "$@"
+"""
+
+[tasks."test:rest:fargate"]
+description = "Run execd's own test suites inside real AWS Fargate tasks (Fargate's kernel; us-west-2, Fargate Spot, one task per suite, a throwaway tagged VPC/cluster/role/image, torn down and verified on exit, error and interrupt). Opt-in and billed (cents); AWS credentials stay on this host, none go into the image or a task. `SUITES='rest_exec ...'` picks the test binaries (default: the six that pass today); extra arguments go to libtest. Reports and this host's run of the same binaries land in target/rest-fargate/. `crates/execd/fargate/run.sh kill [id|all]` removes what a killed run left. See crates/execd/fargate/README.md."
+run = "crates/execd/fargate/run.sh run"
+
+[tasks."test:rest:e2b-template"]
+description = "Build (or rebuild) the E2B template `execd-rest-c<E2B_CPU>` from HEAD: pinned Rust, sudo, rg, the tree at HEAD and a pre-built beyond-execd test tree. E2B_CPU (default 2) sizes it. Billed while it builds; needs E2B_API_KEY (read from .env into this command only)."
+run = """
+set -e
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+cargo build -q -p beyond-sandbox-conformance --bin rest-e2b
+target/debug/rest-e2b template --cpu "${E2B_CPU:-2}"
+"""
+
 [tasks."test:clients:beyond"]
 description = "The client conformance matrix against an existing Beyond sandbox through the Beyond edge (every driver, plus relay pairs). Opt-in, never in CI: needs BEYOND_EXEC_URL (the exec_url of POST /sandboxes/{id}/exec-token) and BEYOND_EXEC_TOKEN_CMD (a shell command that prints a fresh bagt_v1 token); BEYOND_EXEC_WORK picks the writable directory in the sandbox. Run it under the homelab-live lock when the sandbox is on the shared homelab. Extra arguments go to sandbox-matrix."
 run = """

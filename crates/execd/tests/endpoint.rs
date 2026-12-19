@@ -246,7 +246,7 @@ async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
     let counter = dir.path().join("blocks");
     // 4000 blocks of 64 KiB (256 MiB), each counted once its write has completed.
     let script = format!(
-        "i=0; while [ $i -lt 4000 ]; do head -c 65536 /dev/zero; i=$((i+1)); echo $i > {}; done",
+        "i=0; while [ $i -lt 4000 ]; do head -c 65536 /dev/zero; i=$((i+1)); echo $i > {0}; done",
         counter.display()
     );
     let mut req = run("sh", &["-c", &script]);
@@ -260,20 +260,39 @@ async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
     ))
     .await
     .unwrap();
+    // `echo $i > f` empties the file before it writes: a read between the two sees nothing, so
+    // read again until the count is whole (no file yet is 0).
     let blocks = || -> u64 {
-        std::fs::read_to_string(&counter)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0)
+        loop {
+            match std::fs::read_to_string(&counter) {
+                Err(_) => return 0,
+                Ok(s) => {
+                    if let Ok(n) = s.trim().parse() {
+                        return n;
+                    }
+                }
+            }
+            std::thread::yield_now();
+        }
     };
     // Not reading: the command writes until the pipe, the channels and the socket's kernel
-    // buffers are full, then blocks.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let stalled_at = blocks();
-    assert!(
-        stalled_at > 0 && stalled_at < 4000,
-        "stalled at {stalled_at}"
-    );
+    // buffers are full, then blocks. How long that takes depends on the host's load, so wait for
+    // the count to stop moving (unchanged across one second) rather than for a fixed time. The
+    // count is read whole (see `blocks`).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let stalled_at = loop {
+        let before = blocks();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let after = blocks();
+        if after > 0 && after == before {
+            break after;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the command never stalled: {after} blocks written"
+        );
+    };
+    assert!(stalled_at < 4000, "stalled at {stalled_at}");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         blocks(),
@@ -282,7 +301,8 @@ async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
     );
     // Reading resumes it.
     let mut sink = vec![0u8; 1 << 20];
-    let drain = tokio::time::timeout(Duration::from_secs(20), async {
+    // A hang guard, not a speed bound: on a loaded host the 4000 `head` forks behind 256 MiB take a while.
+    let drain = tokio::time::timeout(Duration::from_secs(120), async {
         let mut total = 0usize;
         loop {
             match sock.read(&mut sink).await {

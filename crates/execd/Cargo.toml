@@ -40,6 +40,9 @@ mut_fence_orphan_survives = [
 ] # a job cgroup no ledger names is adopted (F5; `tests/job_fence.rs`)
 # A fenced job's kill signals its group alone and never `cgroup.kill`s (`jobs.escaped-child-is-killed`, `tests/job_fence.rs`)
 mut_fence_kill_group_only = []
+# `file_kernel::decide` skips the `If-Match` test (K4; `tests/file_commit_model.rs` and `tests/rest_files_races.rs` go red).
+mut_file_commit_ignores_if_match = []
+mut_lock_ignores_descendants = []
 mut_start_overwrites = [
   "beyond-execd-jobs/mut_start_overwrites",
 ] # a start of a key in the table replaces it (J1)
@@ -58,6 +61,24 @@ mut_disconnect_kills_kept = [
 mut_remove_live = [
   "beyond-execd-jobs/mut_remove_live",
 ] # a job is taken out with its group alive (J7)
+mut_patch_drops_notify = [
+  "beyond-execd-jobs/mut_patch_drops_notify",
+]
+mut_patch_feeds_a_bare_keep = [
+  "beyond-execd-jobs/mut_patch_feeds_a_bare_keep",
+]
+mut_refused_sentence_renamed = [] # the RPC's sentence for a job that has ended is reworded: no REST code may move
+mut_retry_after_dropped = [] # a refusal that says "try again" carries no `Retry-After`
+mut_delete_repeats_gone = [] # a delete of an incarnation another delete already took answers `204` too (K2)
+mut_stop_owed_dropped = [
+  "beyond-execd-jobs/mut_stop_owed_dropped",
+]
+mut_stop_ignores_mark = [
+  "beyond-execd-jobs/mut_stop_ignores_mark",
+]
+mut_refusal_reason_swapped = [
+  "beyond-execd-jobs/mut_refusal_reason_swapped",
+]
 mut_signal_ended = [
   "beyond-execd-jobs/mut_signal_ended",
 ] # `signal` reaches an ended job's group, whose number may be reused (J8)
@@ -398,10 +419,14 @@ beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
 bytes.workspace = true
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }
+# The file routes' list and search, in process: the walk and the matcher `rg` is made of (`src/rest/fsops.rs`).
+grep-regex = "0.1"
+grep-searcher = "0.1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 # `server-auto` serves HTTP/1.1 and prior-knowledge HTTP/2 (h2c) on the one listener.
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+ignore = "0.4"
 # Process groups, subreaper, the pipe-size query and the socket's user timeout, as safe wrappers:
 # the workspace forbids `unsafe_code`.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -436,7 +461,11 @@ loom = "=0.7.2"
 beyond-agent = { path = "../agent" }
 beyond-test-support = { path = "../test-support" }
 hyper = { version = "1", features = ["client", "http2"] }
+# The REST suite checks every answer against that document (`tests/support/contract.rs`).
+jsonschema.workspace = true
 memchr = "2"
+# Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
+openapiv3 = "2"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.
 stateright = "0.31.0"
 tempfile = "3"

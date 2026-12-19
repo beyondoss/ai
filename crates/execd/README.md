@@ -79,6 +79,31 @@ provider's (E2B does).
 Keep `EXECD_MAX_RESPONSE_BYTES` equal to the agent's `--exec-max-response-bytes`. Run execd as PID 1 in a container, or under
 any init: it makes itself the subreaper either way.
 
+## REST API
+
+Beside the RPC, execd serves a resource-style HTTP API under `/v1/`. It carries the same capabilities (run a command, stream
+it, jobs, notify) as nouns and verbs, and adds files. Same bearer, same listener, same limits.
+
+| area  | routes                                                                                                                         |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------ |
+| exec  | `POST /v1/exec` (`"stream":true` for NDJSON frames)                                                                            |
+| jobs  | `POST/GET/DELETE /v1/jobs`, `GET/PATCH/DELETE /v1/jobs/{id}`, `GET .../output` (`follow=true`), `POST .../stdin\|signal\|stop` |
+| files | `GET/PUT/DELETE /v1/files`, `GET /v1/files/stat\|list\|search`, `GET/PUT /v1/files/archive`                                    |
+
+`GET /openapi.json` (with the bearer) is the entry point for an agent: it lists every route, field and error code, so a client
+needs nothing else. Every error is `{"error":{"code","message"}}`; branch on `code`. A command's exit code is in the body, so
+`200` means the request worked.
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/exec \
+  -d '{"command":"sh","args":["-c","echo hi"]}'
+# {"exit_code":0,"stderr":"","stdout":"aGkK"}
+```
+
+The RPC (`POST` to any path outside `/v1/`) is unchanged, byte for byte; the REST routes call the same job code, so a job started
+on one is visible on the other. One worked example per job, with real responses, is in [docs/rest/GUIDE.md](docs/rest/GUIDE.md);
+the contract and its reasons are in [docs/rest/DESIGN.md](docs/rest/DESIGN.md).
+
 ## Configuration
 
 execd takes no command-line arguments, only environment variables, read once at startup. A value that does not parse is an

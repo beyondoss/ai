@@ -240,7 +240,7 @@ async fn a_job_is_not_ended_while_its_double_forked_daemon_runs_unfenced() {
 #[tokio::test]
 async fn a_job_is_not_ended_while_its_double_forked_daemon_runs_fenced() {
     let _reap = Reap(vec!["sleep 86"]);
-    let e = Execd::start_as_root(&[], &[]).expect("this test needs root or passwordless sudo");
+    let e = Execd::start_as_root(&[], &[]);
     job(
         &e,
         json!({ "op": "start", "id": "daemon", "hold": false, "label": "x" }),
@@ -270,7 +270,7 @@ async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent_unfenced() {
 #[tokio::test]
 async fn a_job_is_not_ended_while_a_grandchild_outlives_its_parent_fenced() {
     let _reap = Reap(vec!["sleep 87"]);
-    let e = Execd::start_as_root(&[], &[]).expect("this test needs root or passwordless sudo");
+    let e = Execd::start_as_root(&[], &[]);
     job(
         &e,
         json!({ "op": "start", "id": "grand", "hold": false, "label": "x" }),
@@ -373,10 +373,7 @@ async fn a_marked_process_that_is_no_descendant_does_not_hold_the_job_open() {
 #[tokio::test]
 async fn a_job_is_not_ended_while_its_work_runs_as_another_uid() {
     let _reap = Reap(vec!["sleep 84"]);
-    let Some(e) = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody")], &[]) else {
-        println!("SKIPPED: this host does not let the tests run execd as root");
-        return;
-    };
+    let e = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody")], &[]);
     job(
         &e,
         json!({ "op": "start", "id": "uid", "hold": false, "label": "x" }),

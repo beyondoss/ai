@@ -281,7 +281,12 @@ async fn run(
     // thread for 10 s after.
     if let Err(e) = std::thread::Builder::new()
         .name("stale-jobs".into())
-        .spawn(move || execd::remove_stale_jobs_dirs(jobs_dir.as_deref()))
+        .spawn(move || {
+            execd::remove_stale_jobs_dirs(jobs_dir.as_deref());
+            // The signal that the scan is over: its thread is on the way out and is not part of an
+            // idle execd (the tests' baseline waits for this line).
+            execd::log_info!("stale jobs directories scanned");
+        })
     {
         execd::log_warn!("cannot start the stale jobs directory scan: {e}");
     }

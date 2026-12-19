@@ -25,20 +25,24 @@ async fn start() -> (execd::Handle, tempfile::TempDir) {
 async fn a_hung_command_is_killed_with_its_group_and_answered_124() {
     let (server, dir) = start().await;
     let marker = dir.path().join("grandchild");
+    // The deadline runs from the spawn, not from the command's first output: the command has to be
+    // started, and to have printed both lines, before it. On a machine whose cores are all busy that
+    // takes the better part of a second, so the deadline is long next to it (a deadline of 500 ms
+    // answered an empty stdout whenever `sh` had not run its two `echo`s by then).
     let script = format!(
-        "echo partial; echo oops >&2; (sleep 2; touch '{}') & sleep 60",
+        "echo partial; echo oops >&2; (sleep 4; touch '{}') & sleep 60",
         marker.display()
     );
     let t0 = Instant::now();
     let a = post(
         server.local_addr(),
         &[],
-        &json!({ "command": "sh", "args": ["-c", script], "timeout_ms": 500 }),
+        &json!({ "command": "sh", "args": ["-c", script], "timeout_ms": 3000 }),
     )
     .await;
     let took = t0.elapsed();
     assert_eq!(a.status, 200);
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
     let body = a.json();
     assert_eq!(body["exit_code"], 124);
     let b = |v: &serde_json::Value| {
@@ -56,8 +60,26 @@ async fn a_hung_command_is_killed_with_its_group_and_answered_124() {
         "{stderr:?}"
     );
     // The backgrounded grandchild died with the group: its marker never appears.
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     assert!(!marker.exists(), "the grandchild outlived the timeout");
+    server.shutdown().await;
+}
+
+/// The order the test above must not depend on, forced: output the command has not produced by the
+/// deadline is not in the answer, so a deadline shorter than the command's start is an empty stdout.
+#[tokio::test]
+async fn output_not_printed_by_the_deadline_is_not_in_the_answer() {
+    let (server, _dir) = start().await;
+    let a = post(
+        server.local_addr(),
+        &[],
+        &json!({ "command": "sh", "args": ["-c", "sleep 30; echo late"], "timeout_ms": 300 }),
+    )
+    .await;
+    assert_eq!(a.status, 200);
+    let body = a.json();
+    assert_eq!(body["exit_code"], 124);
+    assert_eq!(body["stdout"], "");
     server.shutdown().await;
 }
 

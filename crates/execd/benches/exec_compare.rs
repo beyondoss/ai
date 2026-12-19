@@ -13,7 +13,8 @@
 //!
 //! Metrics: one-shot round trip (sequential and at concurrency 16), streaming throughput and server CPU per
 //! GB, time to first frame, server RSS (idle, 100 idle streams, 16 slow readers) and the latency of
-//! kill-on-disconnect. A summary (per metric, side and round: n, p50, p90, p99, max, mean) goes to
+//! kill-on-disconnect, and the job RPC's start, read, write and list (`jobs`, only when A is an execd
+//! build too). A summary (per metric, side and round: n, p50, p90, p95, p99, max, mean) goes to
 //! the JSON file `EXEC_BENCH_OUT` (default `crates/execd/benches/results/<date>.json`) and a table
 //! is printed. `EXEC_BENCH_RAW=1` also writes every sample to `EXEC_BENCH_RAW_OUT` (default under
 //! `/tmp`); `EXEC_BENCH_SUMMARIZE=<raw file>` turns such a file into the summary.
@@ -21,7 +22,9 @@
 //! Environment: `EXEC_BENCH_A` (baseline binary), `EXEC_BENCH_B` (default: this build's execd),
 //! `EXEC_BENCH_ROUNDS` (default 5), `EXEC_BENCH_SCALE` (multiplies request counts, default 1),
 //! `EXEC_BENCH_STREAM_MIB` (stream size per run, default 1024), `EXEC_BENCH_LABEL` (suffix of the
-//! results file name), `EXEC_BENCH_A_REV` (recorded only).
+//! results file name), `EXEC_BENCH_A_REV` (recorded only), `EXEC_BENCH_MEM_ROUNDS` (rounds that measure
+//! memory, default 2), `EXEC_BENCH_PARTS` (comma list of v11, sleepers, stream, stream16, ttff, kill,
+//! mem, jobs). `benches/quiet_ab_remote.sh` runs this on a dedicated quiet box, A/A then A/B.
 //!
 //! The client sizes a frame's payload from its base64 length instead of decoding it, so it is never
 //! the bottleneck of the throughput runs. Server CPU is the server process's own utime + stime; the
@@ -50,6 +53,19 @@ struct Side {
     stub: bool,
     /// Extra environment for the server, from `EXEC_BENCH_<side>_ENV=K=V,K=V`.
     env: Vec<(String, String)>,
+    /// The path requests go to (`EXEC_BENCH_<side>_PATH`, default `/exec`; `/v1/exec` is the REST route).
+    path: String,
+}
+
+/// The request path of each running server, by address: the connection helpers take only an address.
+static PATHS: std::sync::Mutex<Vec<(std::net::SocketAddr, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn path_of(addr: std::net::SocketAddr) -> String {
+    let g = PATHS.lock().unwrap();
+    g.iter()
+        .find(|(a, _)| *a == addr)
+        .map_or_else(|| "/exec".to_string(), |(_, p)| p.clone())
 }
 
 struct Server {
@@ -106,6 +122,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        PATHS.lock().unwrap().push((addr, side.path.clone()));
         Ok(Server {
             child,
             addr,
@@ -129,6 +146,17 @@ impl Server {
                 .unwrap_or(0)
         };
         (get("VmRSS:"), get("VmHWM:"))
+    }
+
+    /// Proportional set size in KiB (`/proc/<pid>/smaps_rollup`).
+    fn pss(&self) -> u64 {
+        std::fs::read_to_string(format!("/proc/{}/smaps_rollup", self.pid()))
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("Pss:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     }
 
     /// utime + stime of the server process itself, in seconds (USER_HZ is 100 on Linux).
@@ -248,7 +276,8 @@ impl Conn {
         }
         let b = body.to_string();
         let mut msg = format!(
-            "POST /exec HTTP/1.1\r\nHost: bench\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            "POST {} HTTP/1.1\r\nHost: bench\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            path_of(self.addr),
             b.len()
         )
         .into_bytes();
@@ -346,6 +375,16 @@ impl Conn {
             return Err(format!("exit {v}").into());
         }
         Ok(())
+    }
+
+    /// One job-RPC exchange: the answer's JSON. The status must be 200.
+    async fn call(&mut self, body: &Value) -> Res<Value> {
+        let st = self.request(body).await?;
+        while self.fill().await? {}
+        if st != 200 {
+            return Err(format!("status {st}: {}", String::from_utf8_lossy(&self.pending)).into());
+        }
+        Ok(serde_json::from_slice(&self.pending)?)
     }
 
     /// Open a stream.
@@ -602,7 +641,11 @@ async fn kill_latency(s: &Server) -> Res<f64> {
             let _ = killpg(pg, Signal::SIGKILL);
             return Ok(15_000.0);
         }
-        tokio::time::sleep(Duration::from_micros(500)).await;
+        // Not `sleep`: tokio's timer ticks in whole milliseconds, so a 500 us sleep wakes at the next tick or the one
+        // after it. The kill takes about a millisecond, so the samples split between ~1.1 and ~2.1 ms by timer phase and
+        // the p50 sits on the boundary: identical binaries A/A at 2.09 against 1.11 (quiet box, 12-18). Yielding polls
+        // at the speed of the `/proc` read, on a client core that has nothing else to do.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -621,10 +664,135 @@ async fn leftover_cpu(s: &Server, secs: u64) -> Res<f64> {
     Ok(used)
 }
 
-async fn mem_idle(side: &Side) -> Res<u64> {
+/// Samples of the job RPC's four paths: start, read, write, list.
+struct JobLat {
+    start: Vec<f64>,
+    read: Vec<f64>,
+    write: Vec<f64>,
+    list: Vec<f64>,
+}
+
+/// The job RPC, op by op, over one connection (the paths `jobs.rs` serves): `start` of a `true`, `read`
+/// of an ended job's 4 KiB, `write` of 256 B to a `cat`'s stdin, `list` of a scope with 50 ended jobs and one
+/// running. Each op is warmed up first; the scope is wiped between phases, outside the timing.
+async fn jobs_ops(s: &Server, n: usize) -> Res<JobLat> {
+    let scope = "bench";
+    let job = |cmd: &str, args: &[&str], j: Value| {
+        let mut b = req(cmd, args, &s.root);
+        b["job"] = j;
+        b
+    };
+    let start = |id: &str, extra: Value| {
+        let mut j = json!({"op": "start", "scope": scope, "id": id, "hold": false, "label": ""});
+        if let (Some(o), Some(e)) = (j.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        j
+    };
+    let wipe = job("true", &[], json!({"op": "wipe", "scope": scope}));
+    let mut c = Conn::open(s.addr).await?;
+    let mut out = JobLat {
+        start: Vec::with_capacity(n),
+        read: Vec::with_capacity(n),
+        write: Vec::with_capacity(n),
+        list: Vec::with_capacity(n),
+    };
+    // start
+    for i in 0..n + 20 {
+        let b = job("true", &[], start(&format!("s{i}"), json!({})));
+        let t = Instant::now();
+        c.call(&b).await.map_err(|e| format!("start {i}: {e}"))?;
+        if i >= 20 {
+            out.start.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        if i % 100 == 99 {
+            c.call(&wipe).await?;
+        }
+    }
+    c.call(&wipe).await?;
+    // read: an ended job with 4 KiB of output
+    let b = job(
+        "sh",
+        &["-c", "head -c 4096 /dev/zero"],
+        start("r", json!({})),
+    );
+    c.call(&b).await?;
+    let rd = job(
+        "true",
+        &[],
+        json!({"op": "read", "scope": scope, "id": "r", "offset": 0, "max": 4096}),
+    );
+    let t0 = Instant::now();
+    while c.call(&rd).await?["state"] != "ended" {
+        if t0.elapsed() > Duration::from_secs(10) {
+            return Err("read job never ended".into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for i in 0..n + 20 {
+        let t = Instant::now();
+        c.call(&rd).await?;
+        if i >= 20 {
+            out.read.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    c.call(&wipe).await?;
+    // write: 256 B to a cat's stdin, at the stream position
+    let b = job("cat", &[], start("w", json!({"stdin_open": true})));
+    c.call(&b).await?;
+    let data = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode([b'w'; 256])
+    };
+    for i in 0..n + 20 {
+        let w = job(
+            "true",
+            &[],
+            json!({"op": "write", "scope": scope, "id": "w", "at": i * 256, "data": data, "eof": false}),
+        );
+        let t = Instant::now();
+        c.call(&w).await.map_err(|e| format!("write {i}: {e}"))?;
+        if i >= 20 {
+            out.write.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    c.call(&wipe).await?;
+    // list: 50 ended jobs and one running
+    for i in 0..50 {
+        c.call(&job("true", &[], start(&format!("e{i}"), json!({}))))
+            .await?;
+    }
+    c.call(&job("sleep", &["600"], start("run", json!({}))))
+        .await?;
+    let ls = job("true", &[], json!({"op": "list", "scope": scope}));
+    let t0 = Instant::now();
+    loop {
+        let v = c.call(&ls).await?;
+        let ended = v.to_string().matches("\"ended\"").count();
+        if ended >= 50 {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(10) {
+            return Err(format!("list never showed 50 ended jobs: {v}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for i in 0..n + 20 {
+        let t = Instant::now();
+        c.call(&ls).await?;
+        if i >= 20 {
+            out.list.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    c.call(&wipe).await?;
+    Ok(out)
+}
+
+/// (VmRSS, Pss) in KiB of an idle server.
+async fn mem_idle(side: &Side) -> Res<(u64, u64)> {
     let s = Server::start(side)?;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    Ok(s.rss().0)
+    Ok((s.rss().0, s.pss()))
 }
 
 async fn mem_streams(side: &Side) -> Res<u64> {
@@ -687,6 +855,9 @@ struct Samples {
     ttff: Vec<Vec<f64>>,
     kill: Vec<Vec<f64>>,
     rss_idle: Vec<u64>,
+    pss_idle: Vec<u64>,
+    /// start, read, write, list of the job RPC, by round.
+    jobs: [Vec<Vec<f64>>; 4],
     rss_100: Vec<u64>,
     rss_slow_peak: Vec<u64>,
     rss_slow_hwm: Vec<u64>,
@@ -750,7 +921,7 @@ fn lat_json(rounds: &[Vec<f64>]) -> Value {
     let p99s: Vec<f64> = rounds.iter().map(|r| pct(r, 0.99)).collect();
     json!({
         "n": all.len(), "unit": "ms",
-        "p50": pct(&all, 0.5), "p99": pct(&all, 0.99), "max": pct(&all, 1.0),
+        "p50": pct(&all, 0.5), "p95": pct(&all, 0.95), "p99": pct(&all, 0.99), "max": pct(&all, 1.0),
         "round_p50_min_max": min_max(&p50s), "round_p99_min_max": min_max(&p99s),
         "samples_by_round": rounds,
     })
@@ -760,7 +931,7 @@ fn lat_json(rounds: &[Vec<f64>]) -> Value {
 fn stats(v: &[f64]) -> Value {
     let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
     json!({
-        "n": v.len(), "p50": pct(v, 0.5), "p90": pct(v, 0.9), "p99": pct(v, 0.99),
+        "n": v.len(), "p50": pct(v, 0.5), "p90": pct(v, 0.9), "p95": pct(v, 0.95), "p99": pct(v, 0.99),
         "max": pct(v, 1.0), "mean": mean,
     })
 }
@@ -778,7 +949,7 @@ fn summarize(v: &Value) -> Value {
             let mut out = o.clone();
             out.remove("samples_by_round");
             let pooled = stats(&all);
-            for k in ["p90", "mean"] {
+            for k in ["p90", "p95", "mean"] {
                 out.insert(k.into(), pooled[k].clone());
             }
             let rows: Vec<Value> = rounds.iter().map(|r| stats(r)).collect();
@@ -815,7 +986,9 @@ fn side_json(s: &Samples) -> Value {
         "stream_random_mb_s": scalar_json(&s.rand_mbs, "MB/s"),
         "stream_random_cpu_s_per_gb": scalar_json(&s.rand_cpu, "cpu-s/GB"),
         "ttff": lat_json(&s.ttff), "kill_on_disconnect": lat_json(&s.kill),
-        "rss_idle": mib(&s.rss_idle), "rss_100_streams": mib(&s.rss_100),
+        "job_start": lat_json(&s.jobs[0]), "job_read": lat_json(&s.jobs[1]),
+        "job_write": lat_json(&s.jobs[2]), "job_list": lat_json(&s.jobs[3]),
+        "rss_idle": mib(&s.rss_idle), "pss_idle": mib(&s.pss_idle), "rss_100_streams": mib(&s.rss_100),
         "rss_slow_16x256MiB_peak_sampled": mib(&s.rss_slow_peak),
         "rss_slow_16x256MiB_hwm": mib(&s.rss_slow_hwm),
         "leftover_stream_server_cpu_s": scalar_json(&s.leftover_cpu, "cpu-s"),
@@ -865,22 +1038,29 @@ async fn main() -> Res<()> {
             // `EXEC_BENCH_A_PLAIN=1`: A is an execd binary too (comparing two builds of it).
             stub: std::env::var_os("EXEC_BENCH_A_PLAIN").is_none(),
             env: side_env("EXEC_BENCH_A_ENV"),
+            path: std::env::var("EXEC_BENCH_A_PATH").unwrap_or_else(|_| "/exec".into()),
         },
         Side {
             name: "B",
             bin: b_bin.into(),
             stub: false,
             env: side_env("EXEC_BENCH_B_ENV"),
+            path: std::env::var("EXEC_BENCH_B_PATH").unwrap_or_else(|_| "/exec".into()),
         },
     ];
     let rounds = env_num("EXEC_BENCH_ROUNDS", 5) as usize;
     let scale = env_num("EXEC_BENCH_SCALE", 1) as usize;
     let stream_mib = env_num("EXEC_BENCH_STREAM_MIB", 1024);
     let (n_seq, n_conc, n_ttff, n_kill) = (400 * scale, 40 * scale, 40 * scale, 10 * scale);
-    let mem_rounds = 2.min(rounds);
-    // Which parts to run (default all): v11, sleepers, stream, stream16, ttff, kill, mem.
-    let parts = std::env::var("EXEC_BENCH_PARTS")
-        .unwrap_or_else(|_| "v11,sleepers,stream,ttff,kill,mem".to_string());
+    let mem_rounds = (env_num("EXEC_BENCH_MEM_ROUNDS", 2) as usize).min(rounds);
+    // Which parts to run: v11, sleepers, stream, stream16, ttff, kill, mem, jobs. The job RPC exists
+    // only where A is an execd build too.
+    let default_parts = if sides[0].stub {
+        "v11,sleepers,stream,ttff,kill,mem"
+    } else {
+        "v11,sleepers,stream,ttff,kill,mem,jobs"
+    };
+    let parts = std::env::var("EXEC_BENCH_PARTS").unwrap_or_else(|_| default_parts.to_string());
     let on = |p: &str| parts.split(',').any(|x| x == p);
 
     // Incompressible payload, generated once.
@@ -933,6 +1113,13 @@ async fn main() -> Res<()> {
                 }
                 r.crowded[k].push(lat?);
             }
+            if on("jobs") {
+                let j = jobs_ops(s, n_seq).await?;
+                r.jobs[0].push(j.start);
+                r.jobs[1].push(j.read);
+                r.jobs[2].push(j.write);
+                r.jobs[3].push(j.list);
+            }
             if on("stream") {
                 let zeros = req("head", &["-c", &size, "/dev/zero"], &s.root);
                 let (m, c) = throughput(s, zeros, stream_mib).await?;
@@ -959,7 +1146,9 @@ async fn main() -> Res<()> {
                 r.kill.push(k);
             }
             if on("mem") && round < mem_rounds {
-                r.rss_idle.push(mem_idle(&sides[i]).await?);
+                let (rss, pss) = mem_idle(&sides[i]).await?;
+                r.rss_idle.push(rss);
+                r.pss_idle.push(pss);
                 r.rss_100.push(mem_streams(&sides[i]).await?);
                 // Once: a baseline that buffers a slow reader's output holds gigabytes here.
                 if round == 0 {
@@ -1024,12 +1213,21 @@ async fn main() -> Res<()> {
         "v11_cat4k_conc16",
         "ttff",
         "kill_on_disconnect",
+        "job_start",
+        "job_read",
+        "job_write",
+        "job_list",
     ] {
         print_rows(
             k,
             &ra[k],
             &rb[k],
-            &[("p50", "p50 ms"), ("p99", "p99 ms"), ("max", "max ms")],
+            &[
+                ("p50", "p50 ms"),
+                ("p95", "p95 ms"),
+                ("p99", "p99 ms"),
+                ("max", "max ms"),
+            ],
         );
     }
     for k in [
@@ -1040,6 +1238,7 @@ async fn main() -> Res<()> {
         "stream16_256MiB_mb_s",
         "stream16_256MiB_cpu_s_per_gb",
         "rss_idle",
+        "pss_idle",
         "rss_100_streams",
         "rss_slow_16x256MiB_peak_sampled",
         "rss_slow_16x256MiB_hwm",

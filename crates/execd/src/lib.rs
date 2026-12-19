@@ -32,6 +32,10 @@ mod answer;
 mod exec;
 mod fault;
 mod fence;
+/// The decision a conditional file write commits on (K4); `tests/file_commit_model.rs` runs the function
+/// `rest/fsops.rs` calls.
+#[doc(hidden)]
+pub mod file_kernel;
 mod frame;
 mod http;
 /// The job table's decisions, proven in Verus (`crates/execd-jobs`); the model checks the function
@@ -47,6 +51,8 @@ mod ledger;
 pub mod log;
 mod notify;
 mod proc;
+mod refused;
+mod rest;
 mod ring;
 mod runas;
 mod spool;
@@ -736,11 +742,21 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     proc::start_reaper(reaper.clone())?;
     // The jobs a previous execd started, before the first request can name one.
     jobs::recover(&ctx);
+    // The archive uploads a crash left half applied, before the first request can name their paths.
+    rest::archive::recover(&ctx);
     let stop = CancellationToken::new();
     // The retention of ended jobs (`Retention`): one task, asleep until a job ends or a deadline
     // arrives, started only when one of its four knobs is on, and stopped with the server.
     jobs::start_retention(&ctx, stop.clone());
-    let accept = tokio::spawn(http::accept_loop(listener, ctx.clone(), stop.clone()));
+    // The spare descriptor is held before `serve` returns: execd's descriptors are then the same
+    // from here on while idle (the tests' baseline reads them once it has logged it is up).
+    let spare = http::open_spare(&ctx);
+    let accept = tokio::spawn(http::accept_loop(
+        listener,
+        ctx.clone(),
+        stop.clone(),
+        spare,
+    ));
     Ok(Handle {
         addr,
         stop,

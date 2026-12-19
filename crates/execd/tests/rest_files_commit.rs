@@ -1,0 +1,190 @@
+//! K4's last-moment decision and the search limit's edge: two behaviours of the file routes that
+//! `rest_files` and `rest_files_races` cannot see (a mutation of either stayed green).
+//!
+//! - A conditional `PUT` decides again when its body has ended, so a change made to the file while the body was
+//!   uploading (by a writer outside execd, the one case K4 only narrows) is a `412` and the change survives.
+//! - A write to a directory is `400 is_directory` whatever its conditions say.
+//! - A search cut at its `limit` does not carry the context lines that belonged to the match it dropped.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use support::Execd;
+use support::http::request;
+use support::rest::Rest;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "execd.log")
+        .collect();
+    v.sort();
+    v
+}
+
+/// row: K4
+#[tokio::test]
+async fn if_match_is_decided_again_when_the_upload_ends() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let f = e.dir.path().join("f");
+    std::fs::write(&f, b"v1").unwrap();
+    let got = r
+        .call("GET", &format!("/v1/files?path={}", f.display()), &[], b"")
+        .await;
+    let tag = got.header("etag").unwrap().to_string();
+    // A body of 1 MiB, of which 64 KiB is sent before the file changes underneath.
+    let body = vec![b'U'; 1 << 20];
+    let head = request(
+        "PUT",
+        &format!("/v1/files?path={}", f.display()),
+        &[
+            ("If-Match", &tag),
+            ("Content-Length", &body.len().to_string()),
+        ],
+        b"",
+    );
+    let mut s = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    s.write_all(&head).await.unwrap();
+    s.write_all(&body[..65_536]).await.unwrap();
+    // The upload has begun once its temp file is beside the target (state, not time).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while names(e.dir.path()) == ["f"] {
+        assert!(
+            Instant::now() < deadline,
+            "the upload's temp file never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Keep the bytes distinct in size from v1 so the new tag differs whatever the clock says.
+    std::fs::write(&f, b"changed by someone else").unwrap();
+    s.write_all(&body[65_536..]).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 412"), "{text}");
+    assert!(text.contains("precondition_failed"), "{text}");
+    assert_eq!(std::fs::read(&f).unwrap(), b"changed by someone else");
+    assert_eq!(names(e.dir.path()), ["f"], "the temp is gone");
+}
+
+/// row: 24
+#[tokio::test]
+async fn a_search_cut_at_its_limit_carries_no_context_of_the_dropped_match() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let f = e.dir.path().join("f.txt");
+    std::fs::write(&f, "1 needle\n2\n3\n4 needle\n5\n").unwrap();
+    let a = r
+        .call(
+            "GET",
+            &format!(
+                "/v1/files/search?path={}&q=needle&limit=1&before=1&after=1",
+                f.display()
+            ),
+            &[],
+            b"",
+        )
+        .await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let v = a.json();
+    let lines: Vec<(u64, bool)> = v["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["line"].as_u64().unwrap(),
+                m["is_match"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    // The kept match and its trailing context. Line 3 is the leading context of the dropped match (line 4), so
+    // it is dropped with it.
+    assert_eq!(lines, [(1, true), (2, false)]);
+    assert_eq!(v["truncated"], true);
+    // Without the cut nothing is dropped.
+    let b = r
+        .call(
+            "GET",
+            &format!(
+                "/v1/files/search?path={}&q=needle&limit=2&before=1",
+                f.display()
+            ),
+            &[],
+            b"",
+        )
+        .await;
+    // Lines 1, 3 (leading context of the second match) and 4.
+    assert_eq!(b.json()["matches"].as_array().unwrap().len(), 3);
+    assert_eq!(b.json()["truncated"], false);
+}
+
+/// A write of the bytes that are already there is a new ETag, so `If-Match` never passes across a commit
+/// that only looks like no change: the ETag follows the commit, not only the bytes and the clock. Two commits
+/// inside one clock tick (about 4 ms) are told apart by the inode alone, so the loop is fast enough to share ticks.
+/// row: K4
+#[tokio::test]
+async fn a_write_of_identical_bytes_is_a_new_etag() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let f = e.dir.path().join("same");
+    let url = format!("/v1/files?path={}", f.display());
+    let mut last = String::new();
+    for round in 0..400 {
+        let put = r.call("PUT", &url, &[], b"identical").await;
+        assert!(
+            put.status == 200 || put.status == 201,
+            "{}",
+            String::from_utf8_lossy(&put.body)
+        );
+        let tag = put.header("etag").unwrap().to_string();
+        assert_ne!(
+            tag, last,
+            "round {round}: a commit that changed nothing kept the ETag"
+        );
+        let got = r.call("GET", &url, &[], b"").await;
+        assert_eq!(
+            got.header("etag"),
+            Some(tag.as_str()),
+            "round {round}: the write's ETag is the file's"
+        );
+        last = tag;
+    }
+}
+
+/// A write to a directory is `400 is_directory` before any condition is looked at: `If-None-Match: *` on a path
+/// that exists (a directory does) would otherwise be a `412`. Nothing is made or changed.
+///
+/// row: K4
+#[tokio::test]
+async fn a_write_to_a_directory_is_refused_as_one_whatever_the_conditions_say() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let d = e.dir.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("inside"), b"kept").unwrap();
+    let url = format!("/v1/files?path={}", d.display());
+    for (what, headers) in [
+        ("no condition", vec![]),
+        ("If-None-Match: *", vec![("If-None-Match", "*")]),
+        ("If-Match: *", vec![("If-Match", "*")]),
+    ] {
+        let a = r.call("PUT", &url, &headers, b"bytes").await;
+        assert_eq!(
+            a.status,
+            400,
+            "{what}: {}",
+            String::from_utf8_lossy(&a.body)
+        );
+        assert_eq!(a.json()["error"]["code"], "is_directory", "{what}");
+    }
+    assert!(d.is_dir());
+    assert_eq!(std::fs::read(d.join("inside")).unwrap(), b"kept");
+    assert_eq!(names(e.dir.path()), ["d"], "no temp file was left");
+}

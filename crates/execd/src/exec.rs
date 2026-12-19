@@ -343,6 +343,15 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
     resp
 }
 
+/// A refusal the run itself makes: the RPC's `{"error":"sentence"}`, or REST's error object.
+fn refuse(req: &Request, status: u16, code: &'static str, msg: &str) -> Resp {
+    if req.rest {
+        crate::rest::ApiError::new(status, code, msg).into_resp()
+    } else {
+        http::error_response(status, msg)
+    }
+}
+
 /// The whole one-shot exchange, answered when the command has ended.
 async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     let ctx = &ctx;
@@ -353,7 +362,7 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
             Ok(bytes) => Some(bytes),
             Err(_) => {
                 line.done(400, "bad stdin");
-                return http::error_response(400, "stdin is not base64");
+                return refuse(&req, 400, "invalid_request", "stdin is not base64");
             }
         },
     };
@@ -438,8 +447,10 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
         // the sandbox target, as it does for any other refusal. The message says the command ran.
         let cap = ctx.opts.max_response_bytes;
         line.done(422, "output over the cap");
-        return http::error_response(
+        return refuse(
+            &req,
             422,
+            "output_too_large",
             &format!(
                 "the command ran, but its output exceeded the {cap}-byte response cap and was \
                  discarded; narrow the output (for example pipe it through `head`) instead of \

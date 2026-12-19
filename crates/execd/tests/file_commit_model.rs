@@ -1,0 +1,401 @@
+//! Stateright model of K4, the conditional file write: `file_kernel::decide`, the function production calls,
+//! under concurrent REST writers and a writer outside execd.
+//!
+//! Two things are kept apart, as `docs/rest/DESIGN.md` K4 asks:
+//!
+//! - the **world**: the file on the disk, as an ETag version (`0` = no file). Anyone may change it: a REST
+//!   writer by committing, and, when the configuration allows, a writer outside execd at any moment;
+//! - each writer's **belief**: the ETag it read after taking the path's lock. The kernel decides on the belief
+//!   alone; it is never told the world.
+//!
+//! The model owns the environment (the lock, the disk, the outside writer) and performs what the kernel's verdict
+//! names. It restates no decision: a writer commits exactly when `decide(belief, conditions)` says `Commit`.
+//!
+//! ## Properties
+//!
+//! - K4a **one winner**: among REST writers that hold the same `If-Match` ETag (or race on `If-None-Match: *`
+//!   for a file that is not there), at most one commits.
+//! - K4b **no commit on a tag not held**: an `If-Match` write commits only to a file whose ETag it listed, as
+//!   the writer saw it.
+//! - K4c **no REST writer overwrites another's unseen commit**: with no outside writer, the world at commit is
+//!   the world the writer read.
+//! - K4d (liveness, a lock handed on): every writer ends (committed or refused), under the lock being released.
+//! - K4e (documented non-guarantee): with an outside writer, a commit CAN overwrite a change made between the
+//!   writer's read and its commit. The model finds the trace: execd promises one winner among REST writers
+//!   and nothing about writers outside it.
+//!
+//! `the_mutation_turns_its_property_red` runs the kernel with `mut_file_commit_ignores_if_match` (it skips the
+//! `If-Match` test) and expects K4a and K4b red.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use execd::file_kernel::{Conditions, Verdict, decide};
+use stateright::{Checker, Model, Property};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Phase {
+    /// Has not asked for the lock.
+    Idle,
+    /// Holds the lock and has not read the file.
+    Locked,
+    /// Holds the lock and read this ETag version (`0` = no file).
+    Read(u8),
+    Committed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct St {
+    /// The file on the disk: an ETag version, `0` for none.
+    world: u8,
+    /// The next version a commit or an outside write makes.
+    next: u8,
+    lock: Option<usize>,
+    phases: Vec<Phase>,
+    /// What the file was when each committed writer read it, and when it committed.
+    read_at: Vec<u8>,
+    outside_writes: u8,
+    /// Set when a commit overwrote a change made after the writer's read.
+    overwrote_unseen: bool,
+    /// Set when an `If-Match` write committed although the tag it read was not one it listed.
+    committed_unlisted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Cfg {
+    world: u8,
+    /// Each writer's conditions: the `If-Match` version, or `None`; and `If-None-Match: *`.
+    writers: Vec<(Option<u8>, bool)>,
+    outside: u8,
+}
+
+fn tag(v: u8) -> String {
+    format!("\"v{v}\"")
+}
+
+impl Cfg {
+    fn conditions(&self, w: usize) -> Conditions {
+        let (m, none_match) = self.writers[w];
+        Conditions {
+            if_match: m.map(|v| vec![tag(v)]),
+            if_none_match: none_match.then(|| vec!["*".to_owned()]),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Act {
+    Lock(usize),
+    Read(usize),
+    Decide(usize),
+    Outside,
+}
+
+impl Model for Cfg {
+    type State = St;
+    type Action = Act;
+
+    fn init_states(&self) -> Vec<St> {
+        vec![St {
+            world: self.world,
+            next: self.world.max(1) + 1,
+            lock: None,
+            phases: vec![Phase::Idle; self.writers.len()],
+            read_at: vec![0; self.writers.len()],
+            outside_writes: 0,
+            overwrote_unseen: false,
+            committed_unlisted: false,
+        }]
+    }
+
+    fn actions(&self, s: &St, out: &mut Vec<Act>) {
+        for (w, p) in s.phases.iter().enumerate() {
+            match p {
+                Phase::Idle if s.lock.is_none() => out.push(Act::Lock(w)),
+                Phase::Locked => out.push(Act::Read(w)),
+                Phase::Read(_) => out.push(Act::Decide(w)),
+                _ => {}
+            }
+        }
+        if s.outside_writes < self.outside {
+            out.push(Act::Outside);
+        }
+    }
+
+    fn next_state(&self, s: &St, a: Act) -> Option<St> {
+        let mut n = s.clone();
+        match a {
+            Act::Lock(w) => {
+                n.lock = Some(w);
+                n.phases[w] = Phase::Locked;
+            }
+            Act::Read(w) => {
+                n.phases[w] = Phase::Read(s.world);
+                n.read_at[w] = s.world;
+            }
+            Act::Decide(w) => {
+                let Phase::Read(belief) = s.phases[w] else {
+                    return None;
+                };
+                let cond = self.conditions(w);
+                let current = (belief != 0).then(|| tag(belief));
+                match decide(current.as_deref(), &cond) {
+                    Verdict::Commit => {
+                        if let Some(v) = self.writers[w].0
+                            && belief != v
+                        {
+                            n.committed_unlisted = true;
+                        }
+                        if s.world != belief {
+                            n.overwrote_unseen = true;
+                        }
+                        n.world = s.next;
+                        n.next += 1;
+                        n.phases[w] = Phase::Committed;
+                    }
+                    Verdict::Refuse => n.phases[w] = Phase::Refused,
+                }
+                n.lock = None;
+            }
+            Act::Outside => {
+                n.world = s.next;
+                n.next += 1;
+                n.outside_writes += 1;
+            }
+        }
+        Some(n)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("K4a one winner per held tag", |m: &Cfg, s: &St| {
+                // Writers with the same conditions that all read the same file: at most one commits.
+                let committed = |w: usize| s.phases[w] == Phase::Committed;
+                (0..m.writers.len()).all(|a| {
+                    (a + 1..m.writers.len()).all(|b| {
+                        let racing = m.writers[a] == m.writers[b]
+                            && (m.writers[a].0.is_some() || m.writers[a].1)
+                            && s.read_at[a] == s.read_at[b];
+                        !(racing && committed(a) && committed(b))
+                    })
+                })
+            }),
+            Property::always(
+                "K4b an If-Match write commits only on a listed tag",
+                |_, s: &St| !s.committed_unlisted,
+            ),
+            Property::always(
+                "K4c no REST writer overwrites an unseen change",
+                |m: &Cfg, s: &St| m.outside > 0 || !s.overwrote_unseen,
+            ),
+            Property::sometimes("K4e an outside write is overwritten", |m: &Cfg, s: &St| {
+                m.outside > 0 && s.overwrote_unseen
+            }),
+            Property::eventually("K4d every writer ends", |_, s: &St| {
+                s.phases
+                    .iter()
+                    .all(|p| matches!(p, Phase::Committed | Phase::Refused))
+            }),
+        ]
+    }
+}
+
+/// (name, whether a trace was found, whether the property is a `sometimes`).
+fn check(cfg: Cfg) -> Vec<(&'static str, bool, bool)> {
+    let props = cfg.properties();
+    let checker = cfg.checker().spawn_bfs().join();
+    props
+        .into_iter()
+        .map(|p| {
+            (
+                p.name,
+                checker.discovery(p.name).is_some(),
+                matches!(p.expectation, stateright::Expectation::Sometimes),
+            )
+        })
+        .collect()
+}
+
+/// The properties that failed: an `always` or `eventually` with a counterexample.
+fn red(results: &[(&'static str, bool, bool)]) -> Vec<&'static str> {
+    results
+        .iter()
+        .filter(|(_, found, sometimes)| *found && !*sometimes)
+        .map(|(n, _, _)| *n)
+        .collect()
+}
+
+#[test]
+fn rest_writers_have_one_winner_and_never_commit_on_a_tag_they_do_not_hold() {
+    for cfg in [
+        // Two writers, one tag, a file that is there.
+        Cfg {
+            world: 1,
+            writers: vec![(Some(1), false), (Some(1), false)],
+            outside: 0,
+        },
+        // Create-only against a file that is not there.
+        Cfg {
+            world: 0,
+            writers: vec![(None, true), (None, true)],
+            outside: 0,
+        },
+        // Three writers: one holds the tag, one a stale one, one writes unconditionally.
+        Cfg {
+            world: 1,
+            writers: vec![(Some(1), false), (Some(7), false), (None, false)],
+            outside: 0,
+        },
+    ] {
+        if cfg!(feature = "mut_file_commit_ignores_if_match") {
+            continue;
+        }
+        let hit = red(&check(cfg.clone()));
+        assert!(hit.is_empty(), "{cfg:?}: red {hit:?}");
+    }
+}
+
+/// K4e: the non-guarantee is a trace the model finds, not a hope: an outside writer between a REST writer's read
+/// and its commit is overwritten. `If-Match` still never commits on a tag it does not list.
+#[test]
+fn an_outside_writer_between_read_and_commit_is_overwritten() {
+    if cfg!(feature = "mut_file_commit_ignores_if_match") {
+        return;
+    }
+    let cfg = Cfg {
+        world: 1,
+        writers: vec![(Some(1), false)],
+        outside: 1,
+    };
+    let r = check(cfg);
+    assert!(red(&r).is_empty(), "{r:?}");
+    assert!(
+        r.iter().any(|(n, found, _)| n.starts_with("K4e") && *found),
+        "the overwrite trace: {r:?}"
+    );
+}
+
+/// The kernel with its `If-Match` test removed (`mut_file_commit_ignores_if_match`) lets a writer holding a stale
+/// tag commit: K4a and K4b turn red. Without the feature this test is the green control of the same run.
+#[test]
+fn the_mutation_turns_its_property_red() {
+    let cfg = Cfg {
+        world: 1,
+        writers: vec![(Some(1), false), (Some(1), false)],
+        outside: 0,
+    };
+    let hit = red(&check(cfg));
+    if cfg!(feature = "mut_file_commit_ignores_if_match") {
+        assert!(hit.contains(&"K4a one winner per held tag"), "{hit:?}");
+        assert!(
+            hit.contains(&"K4b an If-Match write commits only on a listed tag"),
+            "{hit:?}"
+        );
+    } else {
+        assert!(hit.is_empty(), "{hit:?}");
+    }
+}
+
+// ---- K5: the path lock the file writes and the archive upload share -------------------------------------------
+
+mod lock {
+    use super::{Checker, Model, Property};
+    use execd::file_kernel::lock_conflict;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Ph {
+        Idle,
+        Held,
+        Done,
+    }
+
+    /// Who wants which path: an archive upload to `/D`, writes under and beside it.
+    #[derive(Clone, Debug)]
+    pub struct Cfg(pub Vec<&'static str>);
+
+    impl Model for Cfg {
+        type State = Vec<Ph>;
+        type Action = (usize, bool); // (actor, true = take, false = release)
+
+        fn init_states(&self) -> Vec<Vec<Ph>> {
+            vec![vec![Ph::Idle; self.0.len()]]
+        }
+
+        fn actions(&self, s: &Vec<Ph>, out: &mut Vec<(usize, bool)>) {
+            for (i, p) in s.iter().enumerate() {
+                match p {
+                    // The lock grants exactly when the kernel says no holder conflicts.
+                    Ph::Idle => {
+                        let want = Path::new(self.0[i]);
+                        let free = s.iter().enumerate().all(|(j, q)| {
+                            *q != Ph::Held || !lock_conflict(Path::new(self.0[j]), want)
+                        });
+                        if free {
+                            out.push((i, true));
+                        }
+                    }
+                    Ph::Held => out.push((i, false)),
+                    Ph::Done => {}
+                }
+            }
+        }
+
+        fn next_state(&self, s: &Vec<Ph>, (i, take): (usize, bool)) -> Option<Vec<Ph>> {
+            let mut n = s.clone();
+            n[i] = if take { Ph::Held } else { Ph::Done };
+            Some(n)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                Property::always(
+                    "K5a no two holders of one path, an ancestor or a descendant",
+                    |m: &Cfg, s: &Vec<Ph>| {
+                        let held: Vec<PathBuf> = s
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| **p == Ph::Held)
+                            .map(|(i, _)| PathBuf::from(m.0[i]))
+                            .collect();
+                        // Two held paths: neither is the other's prefix (the world's own test, not the kernel's).
+                        held.iter().enumerate().all(|(a, x)| {
+                            held.iter()
+                                .enumerate()
+                                .all(|(b, y)| a == b || !(x.starts_with(y) || y.starts_with(x)))
+                        })
+                    },
+                ),
+                Property::eventually("K5b every request gets its turn", |_, s: &Vec<Ph>| {
+                    s.iter().all(|p| *p == Ph::Done)
+                }),
+            ]
+        }
+    }
+
+    pub fn red(cfg: Cfg) -> Vec<&'static str> {
+        let props = cfg.properties();
+        let c = cfg.checker().spawn_bfs().join();
+        props
+            .into_iter()
+            .filter(|p| c.discovery(p.name).is_some())
+            .map(|p| p.name)
+            .collect()
+    }
+}
+
+/// K5: an upload to `/D`, a write to `/D/sub/f`, a write to `/D` itself and a sibling `/E`, all asking for the
+/// lock in every order. The lock, driven by `lock_conflict` (the function production calls), never holds a path
+/// with its ancestor or descendant, and every request is granted in the end.
+#[test]
+fn an_upload_and_the_writes_under_it_never_hold_the_lock_together() {
+    let hit = lock::red(lock::Cfg(vec!["/x/D", "/x/D/sub/f", "/x/D/g", "/x/E"]));
+    if cfg!(feature = "mut_lock_ignores_descendants") {
+        assert!(
+            hit.contains(&"K5a no two holders of one path, an ancestor or a descendant"),
+            "{hit:?}"
+        );
+    } else {
+        assert!(hit.is_empty(), "{hit:?}");
+    }
+}

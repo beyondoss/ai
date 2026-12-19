@@ -40,6 +40,10 @@ pub(crate) struct Fence {
     dir: PathBuf,
     /// Woken when `cgroup.events` changes.
     changed: Arc<Wake>,
+    /// The pid of a terminal's keeper, which is born in the cgroup (so a kill reaches it) but is execd's,
+    /// not a process of the job: a signal to the job's processes skips it (0: none). The keeper is what
+    /// tells execd how the shell ended, so a `SIGINT` that killed it would end the job with no status.
+    keeper: std::sync::atomic::AtomicI32,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Fence>>> {
@@ -121,6 +125,7 @@ pub(crate) fn create(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
         Ok(Arc::new(Fence {
             dir,
             changed: Arc::new(Wake::default()),
+            keeper: std::sync::atomic::AtomicI32::new(0),
         }))
     })();
     match made {
@@ -155,6 +160,7 @@ pub(crate) fn adopt(mark: &str, path: &str) -> Option<Arc<Fence>> {
     let f = Arc::new(Fence {
         dir,
         changed: Arc::new(Wake::default()),
+        keeper: std::sync::atomic::AtomicI32::new(0),
     });
     locked(registry()).insert(mark.to_string(), f.clone());
     Some(f)
@@ -177,6 +183,7 @@ pub(crate) fn sweep_orphans(owner: &str, adopted: &dyn Fn(&str) -> bool) -> usiz
             let f = Fence {
                 dir: e.path(),
                 changed: Arc::new(Wake::default()),
+                keeper: std::sync::atomic::AtomicI32::new(0),
             };
             f.kill_and_remove();
             killed += 1;
@@ -186,6 +193,18 @@ pub(crate) fn sweep_orphans(owner: &str, adopted: &dyn Fn(&str) -> bool) -> usiz
 }
 
 impl Fence {
+    /// Name the terminal keeper that rides this cgroup (see [`Fence::keeper`]).
+    pub fn set_keeper(&self, pid: i32) {
+        self.keeper.store(pid, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The keeper's pid, if the job is a terminal.
+    pub fn keeper(&self) -> Option<u32> {
+        u32::try_from(self.keeper.load(std::sync::atomic::Ordering::Relaxed))
+            .ok()
+            .filter(|&p| p > 0)
+    }
+
     pub fn path(&self) -> String {
         self.dir.to_string_lossy().into_owned()
     }

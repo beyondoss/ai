@@ -1,0 +1,325 @@
+//! What a job op refuses with: one typed value, rendered twice.
+//!
+//! The RPC answers `{"error": sentence}` (plus the members a refusal carries); a REST route answers
+//! `{"error": {"code", "message", ...}}`. Both come from the variant, so a REST code never depends on
+//! the RPC's wording: the sentence is the RPC's contract, the code is the REST contract, and this table
+//! is the only place that pairs them. A refusal rides its RPC response as an extension
+//! ([`Refused::resp`]), which a REST handler takes off ([`Refused::of`]) instead of reading the body.
+
+use serde_json::{Value, json};
+
+use crate::http::{self, Resp};
+
+/// A job op that did not happen, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The table has no such job (or a `mark` names another incarnation).
+    NoJob,
+    BadId,
+    BadPty,
+    BadKey,
+    BadSignal,
+    /// The `notify` grammar refused the token's target; the reason never quotes the token.
+    BadNotify(String),
+    /// A write's `data` is not base64 (the RPC's wire; a REST write sends raw bytes).
+    BadData,
+    NoEnd,
+    KeyConflict,
+    Exists,
+    /// The write starts past the bytes written so far, and the bytes before it did not arrive in time.
+    Gap {
+        written: u64,
+    },
+    /// The job's stdin is closed (`written` is where it stopped).
+    StdinClosed {
+        written: u64,
+    },
+    NoStdin,
+    /// The terminal hung up; a write says how much of the stream landed, a resize has nothing to say.
+    HungUp {
+        written: Option<u64>,
+    },
+    NoTerminal,
+    Ended,
+    /// The job's row exists but its process is not spawned yet (a start in flight): nothing to signal.
+    Starting,
+    TooLarge,
+    TooManyWrites,
+    NoPty,
+    /// The disk is full; the sentence says for what.
+    DiskFull(&'static str),
+    /// A start that could not run, with the reason (no job is left behind).
+    StartFailed(String),
+    /// An answer that could not be written.
+    Failed,
+}
+
+impl Refused {
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Self::NoJob => 404,
+            Self::BadId
+            | Self::BadPty
+            | Self::BadKey
+            | Self::BadSignal
+            | Self::BadNotify(_)
+            | Self::BadData
+            | Self::NoEnd => 400,
+            Self::KeyConflict
+            | Self::Exists
+            | Self::Gap { .. }
+            | Self::StdinClosed { .. }
+            | Self::NoStdin
+            | Self::HungUp { .. }
+            | Self::NoTerminal
+            | Self::Ended
+            | Self::Starting => 409,
+            Self::TooLarge => 413,
+            Self::TooManyWrites => 429,
+            Self::NoPty => 503,
+            Self::DiskFull(_) => 507,
+            Self::StartFailed(_) | Self::Failed => 500,
+        }
+    }
+
+    /// The REST error code (DESIGN.md "Jobs": the job error codes).
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NoJob => "job_not_found",
+            Self::BadId => "invalid_job_id",
+            Self::BadPty => "invalid_pty",
+            Self::BadKey => "invalid_idempotency_key",
+            Self::BadSignal => "unsupported_signal",
+            Self::BadNotify(_) => "invalid_notify",
+            Self::BadData => "invalid_request",
+            Self::NoEnd => "terminal_has_no_eof",
+            Self::KeyConflict => "key_conflict",
+            Self::Exists => "job_exists",
+            Self::Gap { .. } => "gap",
+            Self::StdinClosed { .. } => "stdin_closed",
+            Self::NoStdin => "no_stdin",
+            Self::HungUp { .. } => "terminal_hung_up",
+            Self::NoTerminal => "no_terminal",
+            Self::Ended => "job_ended",
+            Self::Starting => "job_starting",
+            Self::TooLarge => "too_large",
+            Self::TooManyWrites => "too_many_writes",
+            Self::NoPty => "no_terminal_free",
+            Self::DiskFull(_) => "disk_full",
+            Self::StartFailed(_) => "spawn_failed",
+            Self::Failed => "internal_error",
+        }
+    }
+
+    /// The RPC's sentence: its `error` member, byte for byte.
+    pub(crate) fn sentence(&self) -> String {
+        match self {
+            Self::NoJob => "no such job".into(),
+            Self::BadId => "bad job id: 1 to 64 characters of [0-9a-z_-]".into(),
+            Self::BadPty => "pty: cols and rows are integers from 1 to 1024".into(),
+            Self::BadKey => "bad idempotency key".into(),
+            Self::BadSignal => "unsupported signal".into(),
+            Self::BadNotify(why) => format!("refused notify: {why}"),
+            Self::BadData => "data is not base64".into(),
+            Self::NoEnd => "a terminal has no end of input: write 0x04 (Ctrl-D)".into(),
+            Self::KeyConflict => "the key was used for a different command or id".into(),
+            Self::Exists => "the job exists".into(),
+            Self::Gap { .. } => "gap".into(),
+            Self::StdinClosed { .. } => "stdin is closed".into(),
+            Self::NoStdin => "the job has no stdin".into(),
+            Self::HungUp { .. } => "the terminal hung up".into(),
+            Self::NoTerminal => "the job has no terminal".into(),
+            Self::Ended if cfg!(feature = "mut_refused_sentence_renamed") => {
+                "the job is over".into()
+            }
+            Self::Ended => "the job has ended".into(),
+            Self::Starting => "the job has not started yet".into(),
+            Self::TooLarge => "write too large".into(),
+            Self::TooManyWrites => "too many writes waiting on this job".into(),
+            Self::NoPty => "no pseudo-terminal is free".into(),
+            Self::DiskFull(why) => (*why).into(),
+            Self::StartFailed(why) => why.clone(),
+            Self::Failed => "the answer could not be written".into(),
+        }
+    }
+
+    /// The REST message: the sentence, but for a gap, whose one word is the RPC's and not a reader's.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Gap { .. } => "the write starts past the bytes written so far, and the bytes before it did not arrive in time".into(),
+            other => other.sentence(),
+        }
+    }
+
+    /// `Retry-After` seconds of a refusal that is "try again".
+    pub(crate) fn retry_after(&self) -> Option<u32> {
+        matches!(self, Self::TooManyWrites | Self::NoPty | Self::Starting)
+            .then_some(1)
+            .filter(|_| !cfg!(feature = "mut_retry_after_dropped"))
+    }
+
+    /// How much of the stream landed, for the refusals that say so.
+    pub(crate) fn written(&self) -> Option<u64> {
+        match self {
+            Self::Gap { written } | Self::StdinClosed { written } => Some(*written),
+            Self::HungUp { written } => *written,
+            _ => None,
+        }
+    }
+
+    /// The RPC's body.
+    fn body(&self) -> Value {
+        let error = self.sentence();
+        match self {
+            Self::Gap { written } => json!({ "written": written, "error": error }),
+            Self::StdinClosed { written } => {
+                json!({ "written": written, "closed": true, "error": error })
+            }
+            Self::HungUp {
+                written: Some(written),
+            } => {
+                json!({ "error": error, "written": written })
+            }
+            Self::KeyConflict => json!({ "error": error, "code": "key_conflict" }),
+            _ => json!({ "error": error }),
+        }
+    }
+
+    /// The RPC's answer, carrying the refusal for a REST handler to take.
+    pub(crate) fn resp(self) -> Resp {
+        let mut r = http::json_response(self.status(), &self.body());
+        r.extensions_mut().insert(self);
+        r
+    }
+
+    /// The refusal an answer carries, if it is one.
+    pub(crate) fn of(resp: &mut Resp) -> Option<Self> {
+        resp.extensions_mut().remove::<Self>()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::http::Body;
+
+    fn wire(r: Refused) -> (u16, String) {
+        let resp = r.resp();
+        let status = resp.status().as_u16();
+        match resp.body() {
+            Body::Full(Some(b)) => (status, String::from_utf8(b.to_vec()).unwrap()),
+            _ => panic!("a refusal is a document"),
+        }
+    }
+
+    /// The RPC's sentences are its contract, byte for byte: a client matches on them, and no REST code
+    /// is read from one. Reword a sentence and this goes red (and no REST code moves: they are `code()`).
+    #[test]
+    fn the_rpc_wire_is_every_variants_sentence_and_members() {
+        let table: Vec<(Refused, u16, &str)> = vec![
+            (Refused::NoJob, 404, r#"{"error":"no such job"}"#),
+            (
+                Refused::BadId,
+                400,
+                r#"{"error":"bad job id: 1 to 64 characters of [0-9a-z_-]"}"#,
+            ),
+            (
+                Refused::BadPty,
+                400,
+                r#"{"error":"pty: cols and rows are integers from 1 to 1024"}"#,
+            ),
+            (Refused::BadKey, 400, r#"{"error":"bad idempotency key"}"#),
+            (Refused::BadSignal, 400, r#"{"error":"unsupported signal"}"#),
+            (
+                Refused::BadNotify("url missing".into()),
+                400,
+                r#"{"error":"refused notify: url missing"}"#,
+            ),
+            (Refused::BadData, 400, r#"{"error":"data is not base64"}"#),
+            (
+                Refused::NoEnd,
+                400,
+                r#"{"error":"a terminal has no end of input: write 0x04 (Ctrl-D)"}"#,
+            ),
+            (
+                Refused::KeyConflict,
+                409,
+                r#"{"code":"key_conflict","error":"the key was used for a different command or id"}"#,
+            ),
+            (Refused::Exists, 409, r#"{"error":"the job exists"}"#),
+            (
+                Refused::Gap { written: 3 },
+                409,
+                r#"{"error":"gap","written":3}"#,
+            ),
+            (
+                Refused::StdinClosed { written: 3 },
+                409,
+                r#"{"closed":true,"error":"stdin is closed","written":3}"#,
+            ),
+            (Refused::NoStdin, 409, r#"{"error":"the job has no stdin"}"#),
+            (
+                Refused::HungUp { written: Some(3) },
+                409,
+                r#"{"error":"the terminal hung up","written":3}"#,
+            ),
+            (
+                Refused::HungUp { written: None },
+                409,
+                r#"{"error":"the terminal hung up"}"#,
+            ),
+            (
+                Refused::NoTerminal,
+                409,
+                r#"{"error":"the job has no terminal"}"#,
+            ),
+            (Refused::Ended, 409, r#"{"error":"the job has ended"}"#),
+            (
+                Refused::Starting,
+                409,
+                r#"{"error":"the job has not started yet"}"#,
+            ),
+            (Refused::TooLarge, 413, r#"{"error":"write too large"}"#),
+            (
+                Refused::TooManyWrites,
+                429,
+                r#"{"error":"too many writes waiting on this job"}"#,
+            ),
+            (
+                Refused::NoPty,
+                503,
+                r#"{"error":"no pseudo-terminal is free"}"#,
+            ),
+            (
+                Refused::DiskFull("the disk is full"),
+                507,
+                r#"{"error":"the disk is full"}"#,
+            ),
+            (
+                Refused::StartFailed("cannot start".into()),
+                500,
+                r#"{"error":"cannot start"}"#,
+            ),
+            (
+                Refused::Failed,
+                500,
+                r#"{"error":"the answer could not be written"}"#,
+            ),
+        ];
+        for (refused, status, body) in table {
+            let what = format!("{refused:?}");
+            assert_eq!(wire(refused), (status, body.to_string()), "{what}");
+        }
+    }
+
+    /// A refusal rides its RPC answer as the variant; a REST handler takes it off, and its code is the
+    /// variant's own, whatever the sentence says.
+    #[test]
+    fn the_answer_carries_the_variant_and_the_code_is_the_variants() {
+        let mut r = Refused::Ended.resp();
+        assert_eq!(Refused::of(&mut r), Some(Refused::Ended));
+        assert_eq!(Refused::Ended.code(), "job_ended");
+        assert_eq!(Refused::Ended.status(), 409);
+    }
+}

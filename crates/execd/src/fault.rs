@@ -12,8 +12,14 @@
 //! unlinks), `ledger_slow=<ms>` (every write of the jobs ledger costs this long, the way a slow disk does),
 //! `ledger_append_crash=<n>` (the next ledger record reaches the log's file only down to its `n`th byte, and the
 //! process exits: the torn tail a crash in the middle of an append leaves), `ledger_fold=1` (the next write of the
-//! ledger is a fold, however small the log: what a test that must reach the fold's steps needs) and
-//! `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its log is: the crash between
+//! ledger is a fold, however small the log: what a test that must reach the fold's steps needs),
+//! `start_before_spawn=<file>` ([`park`]: a start that has claimed its row waits before it spawns the process),
+//! `supervise_before_release=<file>` ([`park`]: a job's supervisor that has recorded the end waits before it leaves the
+//! group set), `archive_before_commit=<file>` ([`park`]: an archive upload that is staged and checked waits, holding its
+//! path's lock, until the file goes), `archive_apply=exit` (execd exits, status 86, once an archive's apply is journaled
+//! and its first step has run), `lock_wait=<file>` (a request that has to wait for a path lock appends the path to the
+//! file once it is waiting) and `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its
+//! log is: the crash between
 //! the two files).
 
 use std::path::PathBuf;
@@ -44,6 +50,10 @@ pub(crate) const PARK_MAX: std::time::Duration = std::time::Duration::from_secs(
 pub(crate) async fn park(point: &str) {
     let Some(hold) = at(point) else { return };
     crate::log_debug!("fault parked point={point}");
+    // Parked, observably: a test waits for this file instead of guessing from time that the request has arrived.
+    if std::path::Path::new(&hold).exists() {
+        let _ = std::fs::write(format!("{hold}.parked"), b"");
+    }
     let until = tokio::time::Instant::now() + PARK_MAX;
     while std::path::Path::new(&hold).exists() && tokio::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
