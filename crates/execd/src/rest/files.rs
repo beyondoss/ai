@@ -349,6 +349,11 @@ fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
         Some(run_as) => {
             let mut cmd = tokio::process::Command::from(run_as.fs_command());
             for name in &ctx.scrub {
+                // The helper runs no user code; a debug build lets it read the fault file, so a test can
+                // slow and watch a search that runs in it (`fault.rs`; a release build has no such knob).
+                if cfg!(debug_assertions) && name == "EXECD_TEST_FAULT" {
+                    continue;
+                }
                 cmd.env_remove(name);
             }
             cmd.stdin(Stdio::piped())

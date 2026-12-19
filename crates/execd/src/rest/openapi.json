@@ -2111,7 +2111,7 @@
           "files"
         ],
         "summary": "Search file contents",
-        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most @@BYTES@@ of file content and visits at most @@ENTRIES@@ entries (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. A client that disconnects stops the search.",
+        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most 256 MiB of file content and visits at most 200000 entries (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. A client that disconnects stops the search.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"

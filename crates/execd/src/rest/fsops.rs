@@ -981,36 +981,37 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
     let (mut bytes_left, mut entries_left) = search_budget();
     let root_entries = entries_left;
     let mut scan_cut = false;
-    let mut one = |file: &Path, rel: &str, found: &mut Found, out: &dyn Out| -> Result<bool, Fail> {
-        let cut = Cell::new(false);
-        let sink = Collect {
-            rel,
-            found,
-            limit: s.limit,
-            before_at: None,
-            cut: &cut,
-        };
-        let res = File::open(file).and_then(|f| {
-            let reader = Capped {
-                inner: f,
-                left: &mut bytes_left,
+    let mut one =
+        |file: &Path, rel: &str, found: &mut Found, out: &dyn Out| -> Result<bool, Fail> {
+            let cut = Cell::new(false);
+            let sink = Collect {
+                rel,
+                found,
+                limit: s.limit,
+                before_at: None,
                 cut: &cut,
-                out,
             };
-            searcher.search_reader(&matcher, reader, sink)
-        });
-        match res {
-            Ok(()) => Ok(cut.get()),
-            // The reader left: stop, nobody is waiting for the answer.
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe && !out.alive() => {
-                Err(Fail::Out(e))
+            let res = File::open(file).and_then(|f| {
+                let reader = Capped {
+                    inner: f,
+                    left: &mut bytes_left,
+                    cut: &cut,
+                    out,
+                };
+                searcher.search_reader(&matcher, reader, sink)
+            });
+            match res {
+                Ok(()) => Ok(cut.get()),
+                // The reader left: stop, nobody is waiting for the answer.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe && !out.alive() => {
+                    Err(Fail::Out(e))
+                }
+                // A file that vanished or cannot be read below the root is skipped, as `rg` skips it; the root's
+                // own readability was checked above.
+                Err(_) if file != root => Ok(cut.get()),
+                Err(e) => Err(Fail::Fs(fs_err(&e))),
             }
-            // A file that vanished or cannot be read below the root is skipped, as `rg` skips it; the root's
-            // own readability was checked above.
-            Err(_) if file != root => Ok(cut.get()),
-            Err(e) => Err(Fail::Fs(fs_err(&e))),
-        }
-    };
+        };
     if meta.is_dir() {
         for e in walk(root, None).filter_map(Result::ok) {
             if !out.alive() {

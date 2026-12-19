@@ -51,7 +51,12 @@ impl Fx {
 
     async fn search(&self, params: &str) -> Answer {
         self.rest
-            .call("GET", &format!("/v1/files/search?path=work&{params}"), &[], b"")
+            .call(
+                "GET",
+                &format!("/v1/files/search?path=work&{params}"),
+                &[],
+                b"",
+            )
             .await
     }
 }
@@ -83,7 +88,8 @@ fn cause(a: &Answer) -> (bool, Option<String>) {
     let v = a.json();
     (
         v["truncated"].as_bool().unwrap(),
-        v.get("truncated_by").map(|c| c.as_str().unwrap().to_string()),
+        v.get("truncated_by")
+            .map(|c| c.as_str().unwrap().to_string()),
     )
 }
 
@@ -95,10 +101,18 @@ async fn a_byte_budget_that_ends_the_walk_says_scan_and_keeps_the_hits() {
     // 20 files of 1000 bytes; the budget is 5,500 bytes: five whole files and half of the sixth.
     let fx = Fx::with("search_budget=5500:1000\n");
     filler(&fx.work, 20, 1000);
-    std::fs::write(fx.work.join("f00.txt"), "needle\n".to_string() + &"x\n".repeat(496)).unwrap();
+    std::fs::write(
+        fx.work.join("f00.txt"),
+        "needle\n".to_string() + &"x\n".repeat(496),
+    )
+    .unwrap();
     let a = fx.search("q=needle").await;
     assert_eq!(a.status, 200);
-    assert_eq!(paths(&a), [("f00.txt".to_string(), 1)], "the hit before the end is kept");
+    assert_eq!(
+        paths(&a),
+        [("f00.txt".to_string(), 1)],
+        "the hit before the end is kept"
+    );
     assert_eq!(cause(&a), (true, Some("scan".into())));
     // The same tree, a regex that cannot match: still the budget, not a hit limit.
     let a = fx.search("q=zz%2B").await;
@@ -130,7 +144,11 @@ async fn an_entry_budget_that_ends_the_walk_says_scan() {
     std::fs::write(fx.work.join("f01.txt"), "needle\n").unwrap();
     std::fs::write(fx.work.join("f15.txt"), "needle\n").unwrap();
     let a = fx.search("q=needle").await;
-    assert_eq!(paths(&a), [("f01.txt".to_string(), 1)], "f15 is past the budget");
+    assert_eq!(
+        paths(&a),
+        [("f01.txt".to_string(), 1)],
+        "f15 is past the budget"
+    );
     assert_eq!(cause(&a), (true, Some("scan".into())));
 }
 
@@ -163,22 +181,29 @@ async fn the_hit_limit_reports_limit_and_beats_the_scan_budget() {
 /// row: F5
 #[tokio::test]
 async fn a_cut_inside_a_multibyte_character_returns_no_half_line() {
-    // "needle one\n" is 11 bytes; "needle é\n": `é` is bytes 18 and 19, so 19 ends after its first byte.
-    for budget in [19u64, 18, 20, 11, 12] {
+    // "needle one\n" is 11 bytes; "needle é\n": `é` is bytes 18 and 19, the newline is 20: 19 ends after its first byte, 20 before the newline.
+    for budget in [19u64, 18, 20, 21, 11, 12] {
         let fx = Fx::with(&format!("search_budget={budget}:1000\n"));
-        std::fs::write(fx.work.join("a.txt"), "needle one\nneedle é\nneedle three\n").unwrap();
+        std::fs::write(
+            fx.work.join("a.txt"),
+            "needle one\nneedle é\nneedle three\n",
+        )
+        .unwrap();
         let a = fx.search("q=needle").await;
         let v = a.json();
         for h in v["matches"].as_array().unwrap() {
             let t = h["text"].as_str().unwrap();
-            assert!(!t.contains('\u{FFFD}'), "budget {budget}: a split character in {t:?}");
+            assert!(
+                !t.contains('\u{FFFD}'),
+                "budget {budget}: a split character in {t:?}"
+            );
             assert!(
                 t == "needle one" || t == "needle é",
                 "budget {budget}: a half line {t:?}"
             );
         }
         assert_eq!(cause(&a), (true, Some("scan".into())), "budget {budget}");
-        let want = if budget >= 20 { 2 } else { 1 };
+        let want = if budget >= 21 { 2 } else { 1 };
         assert_eq!(paths(&a).len(), want, "budget {budget}: {v}");
     }
 }
@@ -191,7 +216,12 @@ async fn a_single_file_search_is_bounded_too() {
     std::fs::write(fx.work.join("big.txt"), "x\n".repeat(1000)).unwrap();
     let a = fx
         .rest
-        .call("GET", "/v1/files/search?path=work/big.txt&q=needle", &[], b"")
+        .call(
+            "GET",
+            "/v1/files/search?path=work/big.txt&q=needle",
+            &[],
+            b"",
+        )
         .await;
     assert_eq!(cause(&a), (true, Some("scan".into())));
 }
@@ -214,8 +244,13 @@ async fn a_client_that_disconnects_stops_the_search() {
     let fx = Fx::with(&fault);
     filler(&fx.work, 90, 10);
     let mut sock = TcpStream::connect(fx.e.addr).unwrap();
-    sock.write_all(&request("GET", "/v1/files/search?path=work&q=needle", &[], b""))
-        .unwrap();
+    sock.write_all(&request(
+        "GET",
+        "/v1/files/search?path=work&q=needle",
+        &[],
+        b"",
+    ))
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while progress(&seen) < 5 {
         assert!(Instant::now() < deadline, "the search never started");
@@ -225,8 +260,15 @@ async fn a_client_that_disconnects_stops_the_search() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let stopped = progress(&seen);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(progress(&seen), stopped, "the search kept walking after the client left");
-    assert!(stopped < 90, "the walk had already finished: nothing was stopped");
+    assert_eq!(
+        progress(&seen),
+        stopped,
+        "the search kept walking after the client left"
+    );
+    assert!(
+        stopped < 90,
+        "the walk had already finished: nothing was stopped"
+    );
     // And the server is still serving.
     let a = fx.search("q=needle&limit=1").await;
     assert_eq!(a.status, 200);
@@ -236,7 +278,10 @@ async fn a_client_that_disconnects_stops_the_search() {
 /// row: F5
 #[tokio::test]
 async fn a_client_that_disconnects_stops_the_run_as_helper() {
-    assert!(Execd::can_be_root(), "this test needs root or passwordless sudo");
+    assert!(
+        Execd::can_be_root(),
+        "this test needs root or passwordless sudo"
+    );
     let keep = tempfile::tempdir_in("/var/tmp").unwrap();
     std::fs::set_permissions(keep.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let seen = keep.path().join("seen");
@@ -269,22 +314,39 @@ async fn a_client_that_disconnects_stops_the_run_as_helper() {
         .unwrap();
     }
     let mut sock = TcpStream::connect(e.addr).unwrap();
-    sock.write_all(&request("GET", "/v1/files/search?path=work&q=needle", &[], b""))
-        .unwrap();
+    sock.write_all(&request(
+        "GET",
+        "/v1/files/search?path=work&q=needle",
+        &[],
+        b"",
+    ))
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while progress(&seen) < 5 {
-        assert!(Instant::now() < deadline, "the helper's search never started");
+        assert!(
+            Instant::now() < deadline,
+            "the helper's search never started"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(sock);
     tokio::time::sleep(Duration::from_millis(400)).await;
     let stopped = progress(&seen);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(progress(&seen), stopped, "the helper kept walking after the client left");
+    assert_eq!(
+        progress(&seen),
+        stopped,
+        "the helper kept walking after the client left"
+    );
     assert!(stopped < 90);
     let rest = Rest::new(e.addr.into(), None);
     let a = rest
-        .call("GET", "/v1/files/search?path=work&q=needle&limit=1", &[], b"")
+        .call(
+            "GET",
+            "/v1/files/search?path=work&q=needle&limit=1",
+            &[],
+            b"",
+        )
         .await;
     assert_eq!(a.status, 200);
     let _ = std::process::Command::new("sudo")
@@ -308,10 +370,50 @@ impl Rng {
 }
 
 const WORDS: &[&str] = &[
-    "function", "return", "const", "module", "exports", "require", "string", "value", "options", "callback",
-    "undefined", "prototype", "length", "if", "else", "for", "while", "var", "let", "this", "null", "true",
-    "false", "new", "throw", "error", "buffer", "stream", "path", "resolve", "version", "license", "the",
-    "of", "and", "to", "in", "is", "that", "for", "with", "as", "on", "by",
+    "function",
+    "return",
+    "const",
+    "module",
+    "exports",
+    "require",
+    "string",
+    "value",
+    "options",
+    "callback",
+    "undefined",
+    "prototype",
+    "length",
+    "if",
+    "else",
+    "for",
+    "while",
+    "var",
+    "let",
+    "this",
+    "null",
+    "true",
+    "false",
+    "new",
+    "throw",
+    "error",
+    "buffer",
+    "stream",
+    "path",
+    "resolve",
+    "version",
+    "license",
+    "the",
+    "of",
+    "and",
+    "to",
+    "in",
+    "is",
+    "that",
+    "for",
+    "with",
+    "as",
+    "on",
+    "by",
 ];
 
 /// Source-like text of about `size` bytes.
@@ -376,7 +478,12 @@ async fn timed(rest: &Rest, query: &str, n: usize, label: &str, shown: (usize, u
     for _ in 0..n {
         let t = Instant::now();
         let a = rest
-            .call("GET", &format!("/v1/files/search?path=tree&{query}"), &[], b"")
+            .call(
+                "GET",
+                &format!("/v1/files/search?path=tree&{query}"),
+                &[],
+                b"",
+            )
             .await;
         ms.push(t.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(a.status, 200);
@@ -401,8 +508,14 @@ async fn timed(rest: &Rest, query: &str, n: usize, label: &str, shown: (usize, u
 #[tokio::test]
 #[ignore = "a measurement: builds a release execd and writes hundreds of MiB"]
 async fn measure_search_scan_rate() {
-    let n: usize = std::env::var("EXECD_MEASURE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-    let mib: usize = std::env::var("EXECD_MEASURE_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let n: usize = std::env::var("EXECD_MEASURE_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    let mib: usize = std::env::var("EXECD_MEASURE_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
     support::BIN_OVERRIDE.set(release_bin()).unwrap();
     let e = Execd::start(&[], &[]);
     let rest = Rest::new(e.addr.into(), None);
@@ -411,13 +524,51 @@ async fn measure_search_scan_rate() {
     // Realistic mix, under the budget: the rate.
     let t = Instant::now();
     let shown = realistic(&tree, mib * 1024 * 1024, 0x9e37_79b9_7f4a_7c15);
-    println!("MEASURE built realistic tree in {:.1}s", t.elapsed().as_secs_f64());
+    println!(
+        "MEASURE built realistic tree in {:.1}s",
+        t.elapsed().as_secs_f64()
+    );
     // The first search reads cold pages unless the writes are still cached: say which.
-    timed(&rest, "q=zzzneedle&literal=true", 1, "realistic literal first (cache as left by the writes)", shown).await;
-    timed(&rest, "q=zzzneedle&literal=true", n, "realistic literal no-match", shown).await;
-    timed(&rest, "q=%5Ba-z%5D%2B_%5B0-9%5D%7B7%7Dx&", n, "realistic regex no-match", shown).await;
-    timed(&rest, "q=zzzneedle&literal=true&ignore_case=true", n, "realistic ignore_case no-match", shown).await;
-    timed(&rest, "q=function&limit=1", n, "realistic limit=1 first-file hit", shown).await;
+    timed(
+        &rest,
+        "q=zzzneedle&literal=true",
+        1,
+        "realistic literal first (cache as left by the writes)",
+        shown,
+    )
+    .await;
+    timed(
+        &rest,
+        "q=zzzneedle&literal=true",
+        n,
+        "realistic literal no-match",
+        shown,
+    )
+    .await;
+    timed(
+        &rest,
+        "q=%5Ba-z%5D%2B_%5B0-9%5D%7B7%7Dx&",
+        n,
+        "realistic regex no-match",
+        shown,
+    )
+    .await;
+    timed(
+        &rest,
+        "q=zzzneedle&literal=true&ignore_case=true",
+        n,
+        "realistic ignore_case no-match",
+        shown,
+    )
+    .await;
+    timed(
+        &rest,
+        "q=function&limit=1",
+        n,
+        "realistic limit=1 first-file hit",
+        shown,
+    )
+    .await;
     // Page cache dropped (needs root; E2B's user has sudo): the cold-disk rate.
     let dropped = std::process::Command::new("sudo")
         .args(["-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"])
@@ -426,7 +577,14 @@ async fn measure_search_scan_rate() {
         .unwrap_or(false);
     println!("MEASURE drop_caches={dropped}");
     if dropped {
-        timed(&rest, "q=zzzneedle&literal=true", 1, "realistic literal no-match, cold cache", shown).await;
+        timed(
+            &rest,
+            "q=zzzneedle&literal=true",
+            1,
+            "realistic literal no-match, cold cache",
+            shown,
+        )
+        .await;
     }
     std::fs::remove_dir_all(&tree).unwrap();
 
@@ -441,7 +599,14 @@ async fn measure_search_scan_rate() {
             files += 1;
         }
     }
-    timed(&rest, "q=zzzneedle&literal=true", n, "100k tiny files literal no-match", (files, files * 90)).await;
+    timed(
+        &rest,
+        "q=zzzneedle&literal=true",
+        n,
+        "100k tiny files literal no-match",
+        (files, files * 90),
+    )
+    .await;
     std::fs::remove_dir_all(&tree).unwrap();
 
     // Past the byte budget: three big files.
@@ -450,6 +615,20 @@ async fn measure_search_scan_rate() {
     for i in 0..4 {
         std::fs::write(tree.join(format!("big{i}.log")), &big).unwrap();
     }
-    timed(&rest, "q=zzzneedle&literal=true", n, "4x128MiB literal no-match", (4, 4 * big.len())).await;
-    timed(&rest, "q=%5Ba-z%5D%2B_%5B0-9%5D%7B7%7Dx", n, "4x128MiB regex no-match", (4, 4 * big.len())).await;
+    timed(
+        &rest,
+        "q=zzzneedle&literal=true",
+        n,
+        "4x128MiB literal no-match",
+        (4, 4 * big.len()),
+    )
+    .await;
+    timed(
+        &rest,
+        "q=%5Ba-z%5D%2B_%5B0-9%5D%7B7%7Dx",
+        n,
+        "4x128MiB regex no-match",
+        (4, 4 * big.len()),
+    )
+    .await;
 }
