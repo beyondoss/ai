@@ -423,7 +423,11 @@ fn text(rng: &mut Rng, size: usize) -> String {
         let words = 3 + rng.next() % 12;
         for _ in 0..words {
             s.push_str(WORDS[(rng.next() % WORDS.len() as u64) as usize]);
-            s.push(if rng.next() % 5 == 0 { '_' } else { ' ' });
+            s.push(if rng.next().is_multiple_of(5) {
+                '_'
+            } else {
+                ' '
+            });
         }
         s.push_str(&format!("id{}\n", rng.next() % 100_000));
     }
