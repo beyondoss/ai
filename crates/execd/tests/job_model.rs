@@ -105,6 +105,7 @@ const V_K10: u32 = 1 << 21;
 const V_K16: u32 = 1 << 22;
 const V_PT2: u32 = 1 << 23;
 const V_PT3: u32 = 1 << 24;
+const V_S1: u32 = 1 << 25;
 
 /// The terminal's size at its start, and the sizes a client may ask for (the last is outside the bounds).
 const START: Size = Size { cols: 80, rows: 24 };
@@ -1144,6 +1145,15 @@ impl Model for Jobs {
                     sim.shell = false;
                     sim.desc = false;
                     sim.fg = false;
+                    // The job never ran: no size is owed to it (T1-live).
+                    sim.asked = sim.applied;
+                }
+                // S1: the stop the spawn was owed is answered now, or never: the job is not alive after it.
+                // The record ends here, so a job's history does not split its states.
+                let leaked = sim.stop_asked && sim.alive();
+                sim.stop_asked = false;
+                if leaked {
+                    s.bad |= V_S1;
                 }
                 for cl in &mut s.clients {
                     if cl.st == Cl::Pending && cl.job == i {
@@ -1722,13 +1732,12 @@ impl Model for Jobs {
             Property::always(
                 "T1-live: a resize a client was told was taken is on the terminal once the job runs",
                 |_, s: &St| {
-                    // A job whose stop was owed never runs: its spawn kills it (S1), so no size is owed to it.
+                    // A job whose stop was owed never runs: its spawn kills it (S1), and the model owes it no size.
                     s.sims.iter().all(|x| {
                         !(x.term
                             && x.keeper
                             && matches!(x.k.term, Term::Open { .. })
                             && !matches!(x.k.phase, Phase::Spawning)
-                            && !x.k.stop_owed
                             && x.asked.is_some())
                             || x.applied == x.asked
                     })
@@ -1831,11 +1840,7 @@ impl Model for Jobs {
             ),
             Property::always(
                 "S1: a stop asked while a job's process was not spawned yet is never lost: the job never runs",
-                |_, s: &St| {
-                    s.sims
-                        .iter()
-                        .all(|x| !(x.stop_asked && x.sup != Sup::Idle && x.alive()))
-                },
+                |_, s: &St| s.bad & V_S1 == 0,
             ),
             Property::always(
                 "alive: a job counts as alive only with a group",
@@ -2127,6 +2132,18 @@ fn patch_signal_and_stop_say_what_they_did() {
                 matches!(base.phase, Phase::Spawning),
                 "S1: only a stop of a spawning job is owed"
             );
+            if let Phase::Spawning = base.phase {
+                // S1: the spawn answers the debt and discharges it.
+                assert_eq!(
+                    kernel::step(&mut s, Ev::Spawned { pgid: 7 }),
+                    Act::Kill {
+                        pgid: 7,
+                        marked: true
+                    },
+                    "S1: the spawn of a stopped job kills"
+                );
+                assert!(!s.stop_owed, "S1: the spawn discharges the debt");
+            }
             let mut s = base.clone();
             assert_eq!(
                 kernel::step(&mut s, Ev::Stop { mark_ok: false }),

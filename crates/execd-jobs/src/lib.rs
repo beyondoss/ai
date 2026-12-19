@@ -417,7 +417,8 @@ pub struct State {
     /// The job has a notify target (the latest `keep`'s, or a `PATCH`'s). The target itself is the shell's.
     pub notify: bool,
     /// A stop was asked while the job was spawning: it had no group to signal, so the stop is owed and its
-    /// spawn answers it with a kill (S1). Only a `Stop` of a spawning job sets it; it never clears.
+    /// spawn answers it with a kill (S1). Only a `Stop` of a spawning job sets it, and the spawn discharges it
+    /// (`Spawned` answers `Kill` and clears it), so it is true only while spawning.
     pub stop_owed: bool,
 }
 
@@ -758,8 +759,9 @@ pub open spec fn notify_after(had: bool, n: Notify) -> bool {
 pub open spec fn post_life(old: State, ev: Ev, s: State) -> bool {
     // J4: ended is final (code, signal, time and shell_told included).
     &&& (old.phase is Ended ==> s.phase == old.phase)
-    // S1: a stop of a spawning job is owed from then on, and only such a stop owes one.
-    &&& (s.stop_owed == (old.stop_owed || (ev is Stop && ev->Stop_mark_ok && old.phase is Spawning)))
+    // S1: a stop of a spawning job is owed until the spawn answers it, and only such a stop owes one.
+    &&& (s.stop_owed == ((old.stop_owed && !(ev is Spawned && old.phase is Spawning))
+        || (ev is Stop && ev->Stop_mark_ok && old.phase is Spawning)))
     &&& phase_rank(old.phase) <= phase_rank(s.phase)
     &&& (s.phase != old.phase ==> (ev is Spawned || ev is ShellExit || ev is GroupEmpty))
     &&& (old.phase is Spawning && ev is Spawned ==> s.phase == (Phase::Running { pgid: ev->Spawned_pgid }))
@@ -942,7 +944,9 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
                 }
                 s.phase = Phase::Running { pgid };
                 // S1: a stop asked while the job was spawning is answered now: kill the group, whatever else.
+                // The debt is paid: nothing later reads it.
                 let owed = s.stop_owed && !cfg!(feature = "mut_stop_owed_dropped");
+                s.stop_owed = false;
                 if let Term::Open { size, applied } = s.term {
                     s.term = Term::Open { size, applied: true };
                     if !applied && !owed {
