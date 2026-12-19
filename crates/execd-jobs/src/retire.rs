@@ -143,6 +143,25 @@ impl Intake {
         Admit::In
     }
 
+    /// RT5: a request already admitted hands work to a job that may outlive it (a file write whose
+    /// client left after the last byte): the job is in flight too, from this call until its own
+    /// [`Self::leave`], so a retire never answers idle under work that has not landed. Not an admission:
+    /// the work was admitted with its request, so no gate and no cap is read, and a retire that shut
+    /// intake meanwhile still counts it.
+    pub fn hold(&mut self)
+        ensures
+            final(self).in_flight == if old(self).in_flight < u64::MAX { (old(self).in_flight + 1) as u64 } else { old(self).in_flight },
+            final(self).gate == old(self).gate,
+            final(self).next == old(self).next,
+    {
+        if cfg!(feature = "mut_hold_uncounted") {
+            return;
+        }
+        if self.in_flight < u64::MAX {
+            self.in_flight = self.in_flight + 1;
+        }
+    }
+
     /// A request admitted by [`Self::enter`] is done.
     pub fn leave(&mut self)
         ensures
@@ -333,6 +352,29 @@ mod tests {
             Admit::Retiring,
             "a committed server admits"
         );
+    }
+
+    /// RT5 (red under `mut_hold_uncounted`): a job held past its request's end keeps the retire busy
+    /// until it leaves, and the gate shut by a retire in between still counts it.
+    #[test]
+    fn a_held_job_is_work_until_it_leaves() {
+        let mut i = Intake::new(1);
+        assert_eq!(i.enter(0, None), Admit::In); // the write's request
+        i.hold(); // its job
+        i.leave(); // the client left: the request ends
+        assert_eq!(i.enter(0, None), Admit::In); // the retire
+        let (t, others) = i.close();
+        assert_eq!(others, 1, "the job is not counted");
+        assert!(matches!(
+            i.settle(t, 0, 100, others, 0, 0),
+            Verdict::Busy { work: 1 }
+        ));
+        i.hold(); // a job handed off after intake shut still counts
+        i.leave();
+        i.leave(); // the first job ends
+        assert_eq!(i.in_flight, 1);
+        i.leave();
+        assert_eq!(i.in_flight, 0);
     }
 
     /// RT2: any work answers busy and reopens.

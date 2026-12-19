@@ -163,6 +163,9 @@ mut_tail_lane_drops_attached = [
 mut_retire_counts_before_close = [
   "beyond-execd-jobs/mut_retire_counts_before_close",
 ] # a retire counts and shuts intake only at its answer (RT1)
+mut_hold_uncounted = [
+  "beyond-execd-jobs/mut_hold_uncounted",
+] # a job handed off by an admitted request is not counted (RT5)
 mut_commit_ignores_token = [
   "beyond-execd-jobs/mut_commit_ignores_token",
 ] # a commit is granted whatever the gate holds (RT3)
