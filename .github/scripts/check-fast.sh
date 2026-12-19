@@ -19,7 +19,11 @@ cd "$(git rev-parse --show-toplevel)"
 
 base=${BASE:-$(git merge-base HEAD origin/main)}
 # Committed since base, plus staged, unstaged and untracked: what a push would carry.
-changed=$( { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+# --no-renames: a rename lists its old path too, so moving a file something reads is not "docs only".
+# Each git runs on its own line so a failing one stops the script (set -e) instead of being masked.
+tracked=$(git diff --no-renames --name-only "$base")
+untracked=$(git ls-files --others --exclude-standard)
+changed=$(printf '%s\n%s\n' "$tracked" "$untracked" | sed '/^$/d' | sort -u)
 
 step() { printf '\n== %s\n' "$*"; }
 
@@ -37,7 +41,7 @@ if [ "$code" = false ]; then
 fi
 
 step "clippy -D warnings"
-if printf '%s\n' "$changed" | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/|(^|/)rust-toolchain(\.toml)?$'; then
+if grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/|(^|/)rust-toolchain(\.toml)?$' <<<"$changed"; then
   args=(--workspace)
 else
   pkgs=$(printf '%s\n' "$changed" | sed -n 's#^crates/\([^/]*\)/.*#\1#p' | sort -u)
@@ -57,7 +61,7 @@ else
   echo "no crate changed"
 fi
 
-if printf '%s\n' "$changed" | grep -q '\.rs$'; then
+if grep -q '\.rs$' <<<"$changed"; then
   step "ports_lint"
   cargo test -p beyond-agent --test it --locked -- ports_lint::
 fi

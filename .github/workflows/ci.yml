@@ -564,26 +564,26 @@ jobs:
           agent=false
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = workflow_dispatch ] || [ "$EVENT" = merge_group ]; then
             base=${BASE_SHA:-$(git rev-parse origin/main)}
-            if git diff --name-only "$base"...HEAD | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/(audit\.toml|config(\.toml)?)$|(^|/)rust-toolchain(\.toml)?$|(^|/)Dockerfile[^/]*$'; then
+            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/(audit\.toml|config(\.toml)?)$|(^|/)rust-toolchain(\.toml)?$|(^|/)Dockerfile[^/]*$'; then
               deps=true
             fi
             # execd's own code, its timing kernel, and the agent's side of the protocol it is
             # verified against, and this workflow (an edit to the job runs the job).
-            if git diff --name-only "$base"...HEAD | grep -qE '^crates/(execd|execd-jobs|exec-notify)/|^crates/(sandbox/|agent/src/exec_endpoint)|^\.github/workflows/ci\.yml$'; then
+            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/(execd|execd-jobs|exec-notify)/|^crates/(sandbox/|agent/src/exec_endpoint)|^\.github/workflows/ci\.yml$'; then
               execd=true
             fi
             # The sandbox clients: their SDKs and shared scenarios, the harness, the reference
             # implementation of the file helpers, and execd (the backend they run against).
-            if git diff --name-only "$base"...HEAD | grep -qE '^sdk/|^crates/sandbox|^crates/execd/|^crates/agent/src/(exec_endpoint|tools/fs/|tools/exec\.rs)|^crates/agent/tests/sdk_conformance|^\.github/workflows/ci\.yml$'; then
+            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^sdk/|^crates/sandbox|^crates/execd/|^crates/agent/src/(exec_endpoint|tools/fs/|tools/exec\.rs)|^crates/agent/tests/sdk_conformance|^\.github/workflows/ci\.yml$'; then
               clients=true
             fi
           fi
           # The agent's MCP client and its apps bridge, the interop check itself, and this workflow.
-          if git diff --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_apps_interop/|^\.github/workflows/ci\.yml$'; then
+          if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_apps_interop/|^\.github/workflows/ci\.yml$'; then
             mcpapps=true
           fi
           # The agent's MCP client and serve paths (tools/mcp*, tools/mcp_events/, serve/), the MCP Events conformance kit, and this workflow.
-          if git diff --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_events_conformance/|^mise\.toml$|^\.github/workflows/ci\.yml$'; then
+          if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_events_conformance/|^mise\.toml$|^\.github/workflows/ci\.yml$'; then
             agent=true
           fi
           # A change of markdown nothing reads (.github/scripts/docs-only.py: not an include_str!,
@@ -591,7 +591,7 @@ jobs:
           # Rust, SDK or proof result, so those jobs skip and `Check` accepts the skip. Every doubt
           # is code. fmt (dprint, module tables) and `changes` still run.
           if [ -n "${base:-}" ]; then
-            code=$(git diff --name-only "$base"...HEAD | python3 -I .github/scripts/docs-only.py | sed 's/^code=//')
+            code=$(git diff --no-renames --name-only "$base"...HEAD | python3 -I .github/scripts/docs-only.py | sed 's/^code=//')
             if [ "$code" = false ]; then deps=false execd=false clients=false mcpapps=false agent=false; fi
             [ "$code" = false ] || code=true
           fi
