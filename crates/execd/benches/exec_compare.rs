@@ -641,7 +641,11 @@ async fn kill_latency(s: &Server) -> Res<f64> {
             let _ = killpg(pg, Signal::SIGKILL);
             return Ok(15_000.0);
         }
-        tokio::time::sleep(Duration::from_micros(500)).await;
+        // Not `sleep`: tokio's timer ticks in whole milliseconds, so a 500 us sleep wakes at the next tick or the one
+        // after it. The kill takes about a millisecond, so the samples split between ~1.1 and ~2.1 ms by timer phase and
+        // the p50 sits on the boundary: identical binaries A/A at 2.09 against 1.11 (quiet box, 12-18). Yielding polls
+        // at the speed of the `/proc` read, on a client core that has nothing else to do.
+        tokio::task::yield_now().await;
     }
 }
 
