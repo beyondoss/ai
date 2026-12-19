@@ -27,9 +27,26 @@ mod tests {
     fn all_ops() -> Vec<Op> {
         use Op::*;
         let all = [
-            Exec, JobStart, JobList, JobWipe, JobGet, JobPatch, JobDelete, JobOutput, JobStdin,
-            JobSignal, JobStop, FileRead, FileWrite, FileDelete, FileStat, FileList, FileSearch,
-            ArchiveRead, ArchiveWrite, OpenApi,
+            Exec,
+            JobStart,
+            JobList,
+            JobWipe,
+            JobGet,
+            JobPatch,
+            JobDelete,
+            JobOutput,
+            JobStdin,
+            JobSignal,
+            JobStop,
+            FileRead,
+            FileWrite,
+            FileDelete,
+            FileStat,
+            FileList,
+            FileSearch,
+            ArchiveRead,
+            ArchiveWrite,
+            OpenApi,
         ];
         for op in all {
             match op {
@@ -80,10 +97,16 @@ mod tests {
         for (m, p) in &ops {
             let (op, _) = resolve(m, &concrete(p))
                 .unwrap_or_else(|e| panic!("{m} {p} is documented but the router says {e:?}"));
-            assert!(seen.insert(format!("{op:?}")), "{op:?} is documented twice ({m} {p})");
+            assert!(
+                seen.insert(format!("{op:?}")),
+                "{op:?} is documented twice ({m} {p})"
+            );
         }
         let want: BTreeSet<String> = all_ops().into_iter().map(|o| format!("{o:?}")).collect();
-        assert_eq!(seen, want, "an operation the router has and the document lacks");
+        assert_eq!(
+            seen, want,
+            "an operation the router has and the document lacks"
+        );
         // Every other method on a documented path is `405` and its `Allow` is the documented methods.
         for (path, item) in doc["paths"].as_object().unwrap() {
             // `POST /openapi.json` is the RPC's (the REST gate is GET-only), so only `/v1` has a 405.
@@ -129,19 +152,28 @@ mod tests {
             let item = item.as_item().expect("no path-level $ref");
             for (m, op) in item.iter() {
                 let what = format!("{m} {path}");
-                assert!(op.summary.as_deref().is_some_and(|s| !s.is_empty()), "{what}: summary");
+                assert!(
+                    op.summary.as_deref().is_some_and(|s| !s.is_empty()),
+                    "{what}: summary"
+                );
                 assert!(
                     op.description.as_deref().is_some_and(|s| !s.is_empty()),
                     "{what}: description"
                 );
-                assert!(ids.insert(op.operation_id.clone().expect("operationId")), "{what}: id");
+                assert!(
+                    ids.insert(op.operation_id.clone().expect("operationId")),
+                    "{what}: id"
+                );
                 assert!(!op.responses.responses.is_empty(), "{what}: responses");
                 if path.starts_with("/v1/") {
                     let c401 = raw["paths"][path.as_str()][m]["responses"]["401"]["x-error-codes"]
                         .as_array()
                         .unwrap_or_else(|| panic!("{what}: lists its 401 codes"));
                     assert_eq!(c401, &[serde_json::json!("unauthorized")]);
-                    for (status, r) in raw["paths"][path.as_str()][m]["responses"].as_object().unwrap() {
+                    for (status, r) in raw["paths"][path.as_str()][m]["responses"]
+                        .as_object()
+                        .unwrap()
+                    {
                         if status.parse::<u16>().unwrap() >= 400 {
                             assert!(
                                 r["x-error-codes"].as_array().is_some_and(|c| !c.is_empty()),

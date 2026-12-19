@@ -2576,7 +2576,10 @@ async fn an_rpc_kill_of_a_job_still_spawning_ends_it_once_it_is_spawned() {
     assert_eq!(a.json(), json!({ "survivors": [] }));
     let row = f.ended("", "sp").await;
     assert_eq!(row["state"], "ended");
-    assert_eq!(row["signal"], 9, "it ended killed, never by its own end: {row}");
+    assert_eq!(
+        row["signal"], 9,
+        "it ended killed, never by its own end: {row}"
+    );
     starting.await.unwrap();
 }
 
@@ -2610,8 +2613,10 @@ async fn a_delete_of_a_job_still_spawning_is_204_once_it_has_ended() {
     let (f, hold) = start_parked().await;
     let starting = park_a_start(&f, &hold, "", "sp").await;
     let rest = f.rest.clone();
-    let mut del =
-        Box::pin(async move { rest.call("DELETE", "/v1/jobs/sp?grace_ms=300", &[], b"").await });
+    let mut del = Box::pin(async move {
+        rest.call("DELETE", "/v1/jobs/sp?grace_ms=300", &[], b"")
+            .await
+    });
     still_waiting(&mut del, "the delete").await;
     std::fs::remove_file(&hold).unwrap();
     let a = del.await;
@@ -2650,9 +2655,16 @@ async fn a_wipe_of_a_scope_with_a_job_still_spawning_ends_and_removes_it() {
 async fn a_start_abandoned_before_its_spawn_leaves_no_row() {
     let (f, hold) = start_parked().await;
     let starting = park_a_start(&f, &hold, "", "sp").await;
-    assert_eq!(f.row("", "sp").await.status, 200, "the row exists while parked");
+    assert_eq!(
+        f.row("", "sp").await.status,
+        200,
+        "the row exists while parked"
+    );
     starting.abort();
-    until("the abandoned row went", async || f.row("", "sp").await.status == 404).await;
+    until("the abandoned row went", async || {
+        f.row("", "sp").await.status == 404
+    })
+    .await;
     std::fs::remove_file(&hold).unwrap();
     assert!(f.rpc_ids("").await.is_empty());
     // The id is free again.

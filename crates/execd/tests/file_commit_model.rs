@@ -349,18 +349,23 @@ mod lock {
 
         fn properties(&self) -> Vec<Property<Self>> {
             vec![
-                Property::always("K5a no two holders of one path, an ancestor or a descendant", |m: &Cfg, s: &Vec<Ph>| {
-                    let held: Vec<PathBuf> = s
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, p)| **p == Ph::Held)
-                        .map(|(i, _)| PathBuf::from(m.0[i]))
-                        .collect();
-                    // Two held paths: neither is the other's prefix (the world's own test, not the kernel's).
-                    held.iter().enumerate().all(|(a, x)| {
-                        held.iter().enumerate().all(|(b, y)| a == b || !(x.starts_with(y) || y.starts_with(x)))
-                    })
-                }),
+                Property::always(
+                    "K5a no two holders of one path, an ancestor or a descendant",
+                    |m: &Cfg, s: &Vec<Ph>| {
+                        let held: Vec<PathBuf> = s
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| **p == Ph::Held)
+                            .map(|(i, _)| PathBuf::from(m.0[i]))
+                            .collect();
+                        // Two held paths: neither is the other's prefix (the world's own test, not the kernel's).
+                        held.iter().enumerate().all(|(a, x)| {
+                            held.iter()
+                                .enumerate()
+                                .all(|(b, y)| a == b || !(x.starts_with(y) || y.starts_with(x)))
+                        })
+                    },
+                ),
                 Property::eventually("K5b every request gets its turn", |_, s: &Vec<Ph>| {
                     s.iter().all(|p| *p == Ph::Done)
                 }),
@@ -371,7 +376,11 @@ mod lock {
     pub fn red(cfg: Cfg) -> Vec<&'static str> {
         let props = cfg.properties();
         let c = cfg.checker().spawn_bfs().join();
-        props.into_iter().filter(|p| c.discovery(p.name).is_some()).map(|p| p.name).collect()
+        props
+            .into_iter()
+            .filter(|p| c.discovery(p.name).is_some())
+            .map(|p| p.name)
+            .collect()
     }
 }
 

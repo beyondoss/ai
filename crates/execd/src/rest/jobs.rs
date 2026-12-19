@@ -21,8 +21,8 @@ use super::{ApiError, Call, Op, Query, decode, read_body};
 use crate::http::{self, Body, Request, Resp};
 use crate::job_kernel::Keeping;
 use crate::jobs::{self, Deleted, NotifyPatch, Patch, Signalled, WRITE_MAX};
-use std::time::Duration;
 use crate::refused::Refused;
+use std::time::Duration;
 
 /// `max` of a non-following output read: the client's `READ_MAX` (the RPC's own default is 0).
 const OUTPUT_MAX: u64 = 128 * 1024;
@@ -151,7 +151,9 @@ fn answer(mut resp: Resp) -> Answer {
     }
     let status = resp.status().as_u16();
     match resp.body() {
-        Body::Full(Some(b)) => Answer::Doc(status, serde_json::from_slice(b).unwrap_or(Value::Null)),
+        Body::Full(Some(b)) => {
+            Answer::Doc(status, serde_json::from_slice(b).unwrap_or(Value::Null))
+        }
         Body::Full(None) => Answer::Doc(status, Value::Null),
         Body::Stream(_) => Answer::Stream(resp),
     }
@@ -289,7 +291,11 @@ async fn list(call: &Call) -> Result<Resp, ApiError> {
     let mut doc = rpc_doc(call, bare(), json!({ "op": "list", "scope": t.scope })).await?;
     if let Some(rows) = doc.get_mut("jobs").and_then(Value::as_array_mut) {
         for row in rows {
-            let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             row["notify"] = jobs::rest_notify(&call.ctx, &t.scope, &id);
         }
     }
@@ -337,7 +343,9 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
     let mark = t.query.get("mark");
     if follow {
         if t.query.get("max").is_some() {
-            return Err(ApiError::invalid_request("`max` does not apply to `follow`"));
+            return Err(ApiError::invalid_request(
+                "`max` does not apply to `follow`",
+            ));
         }
         let mut job = json!({ "op": "attach", "scope": t.scope, "id": t.id, "offset": offset });
         if let Some(m) = mark {

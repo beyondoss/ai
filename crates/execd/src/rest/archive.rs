@@ -70,7 +70,11 @@ fn io_error(e: &std::io::Error) -> ApiError {
     match e.kind() {
         NotFound => ApiError::new(404, "not_found", "no such file or directory"),
         PermissionDenied => ApiError::new(403, "permission_denied", "permission denied"),
-        NotADirectory => ApiError::new(400, "not_a_directory", "a path component is not a directory"),
+        NotADirectory => ApiError::new(
+            400,
+            "not_a_directory",
+            "a path component is not a directory",
+        ),
         StorageFull => ApiError::new(507, "disk_full", "no space left on the device"),
         _ => internal(crate::exec::strip_os_code(e)),
     }
@@ -86,7 +90,11 @@ fn stderr_error(stderr: &str) -> ApiError {
     } else if lower.contains("no space left") {
         ApiError::new(507, "disk_full", "no space left on the device")
     } else if lower.contains("not a directory") {
-        ApiError::new(400, "not_a_directory", "a path component is not a directory")
+        ApiError::new(
+            400,
+            "not_a_directory",
+            "a path component is not a directory",
+        )
     } else {
         internal(stderr.lines().next().unwrap_or("the command failed"))
     }
@@ -94,7 +102,10 @@ fn stderr_error(stderr: &str) -> ApiError {
 
 fn query_path(call: &Call) -> Result<PathBuf, ApiError> {
     let q = Query::parse(call.parts.uri.query(), &["path"])?;
-    let raw = q.get("path").filter(|p| !p.is_empty()).ok_or_else(missing_path)?;
+    let raw = q
+        .get("path")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(missing_path)?;
     let p = Path::new(raw);
     Ok(if p.is_absolute() {
         p.to_path_buf()
@@ -127,7 +138,9 @@ fn split_existing(abs: &Path) -> Result<(PathBuf, Vec<OsString>), ApiError> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let (Some(name), Some(parent)) = (cur.file_name(), cur.parent()) else {
-                    return Err(ApiError::invalid_request("this path cannot be archived into"));
+                    return Err(ApiError::invalid_request(
+                        "this path cannot be archived into",
+                    ));
                 };
                 rest.push(name.to_owned());
                 cur = parent.to_path_buf();
@@ -341,7 +354,9 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     // that does), so the final step is a rename on one filesystem.
     let (stage_parent, base) = if rest.is_empty() {
         let Some(parent) = anchor.parent() else {
-            return Err(ApiError::invalid_request("the root cannot be an archive target"));
+            return Err(ApiError::invalid_request(
+                "the root cannot be an archive target",
+            ));
         };
         (parent.to_path_buf(), anchor.file_name().map(OsString::from))
     } else {
@@ -350,7 +365,9 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     static N: AtomicU64 = AtomicU64::new(0);
     let stage = stage_parent.join(format!(
         ".{}.upload-{}-{}",
-        base.as_deref().and_then(|b| b.to_str()).unwrap_or("archive"),
+        base.as_deref()
+            .and_then(|b| b.to_str())
+            .unwrap_or("archive"),
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
@@ -364,7 +381,14 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
         lock: Some(lock),
     };
     // The stage is made by the run-as identity: that is also the check that it may write here.
-    if let Err(e) = run(command(&ctx, "mkdir", &["--".into(), utf8(&stage)?], Path::new("/"))).await {
+    if let Err(e) = run(command(
+        &ctx,
+        "mkdir",
+        &["--".into(), utf8(&stage)?],
+        Path::new("/"),
+    ))
+    .await
+    {
         up.discard().await;
         return Err(e);
     }
@@ -420,7 +444,9 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
                 return Err(ApiError::invalid_request("the upload was cut short"));
             }
         };
-        let Ok(data) = frame.into_data() else { continue };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
         if done {
             continue; // padding after the end marker: read to the body's real end, forward nothing
         }
@@ -478,38 +504,41 @@ async fn decide(
 ) -> Result<Vec<Step>, ApiError> {
     let (stage_p, target_p, absent) = (stage.to_path_buf(), target.to_path_buf(), !rest.is_empty());
     let (anchor_p, rest_p) = (anchor.to_path_buf(), rest.to_vec());
-    let planned = tokio::task::spawn_blocking(move || -> Result<(Planned, BTreeSet<String>), ApiError> {
-        let mut steps = Vec::new();
-        let mut dirs = BTreeSet::new();
-        if absent {
-            // A name below the anchor that is already there (a dangling symlink) is not absent.
-            let mut at = anchor_p.clone();
-            for n in &rest_p {
-                at.push(n);
-                if std::fs::symlink_metadata(&at).is_ok() {
-                    return Ok((Planned::Conflict(utf8(&at)?), dirs));
-                }
-            }
-            let (from, to) = (utf8(&stage_p)?, utf8(&target_p)?);
-            if let Some(parent) = target_p.parent() {
-                steps.push(Step::Mkdir { path: utf8(parent)? });
-            }
-            steps.push(Step::Move { from, to });
-        } else {
-            match std::fs::symlink_metadata(&target_p) {
-                Ok(m) if m.is_dir() => {
-                    if let Some(c) = plan_dir(&stage_p, &target_p, &mut steps, &mut dirs)? {
-                        return Ok((Planned::Conflict(c), dirs));
+    let planned =
+        tokio::task::spawn_blocking(move || -> Result<(Planned, BTreeSet<String>), ApiError> {
+            let mut steps = Vec::new();
+            let mut dirs = BTreeSet::new();
+            if absent {
+                // A name below the anchor that is already there (a dangling symlink) is not absent.
+                let mut at = anchor_p.clone();
+                for n in &rest_p {
+                    at.push(n);
+                    if std::fs::symlink_metadata(&at).is_ok() {
+                        return Ok((Planned::Conflict(utf8(&at)?), dirs));
                     }
                 }
-                Ok(_) => return Ok((Planned::Conflict(utf8(&target_p)?), dirs)),
-                Err(e) => return Err(io_error(&e)),
+                let (from, to) = (utf8(&stage_p)?, utf8(&target_p)?);
+                if let Some(parent) = target_p.parent() {
+                    steps.push(Step::Mkdir {
+                        path: utf8(parent)?,
+                    });
+                }
+                steps.push(Step::Move { from, to });
+            } else {
+                match std::fs::symlink_metadata(&target_p) {
+                    Ok(m) if m.is_dir() => {
+                        if let Some(c) = plan_dir(&stage_p, &target_p, &mut steps, &mut dirs)? {
+                            return Ok((Planned::Conflict(c), dirs));
+                        }
+                    }
+                    Ok(_) => return Ok((Planned::Conflict(utf8(&target_p)?), dirs)),
+                    Err(e) => return Err(io_error(&e)),
+                }
             }
-        }
-        Ok((Planned::Steps(steps), dirs))
-    })
-    .await
-    .map_err(internal)??;
+            Ok((Planned::Steps(steps), dirs))
+        })
+        .await
+        .map_err(internal)??;
     let (planned, dirs) = planned;
     let steps = match planned {
         Planned::Conflict(at) => {

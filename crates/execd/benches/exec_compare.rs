@@ -58,7 +58,8 @@ struct Side {
 }
 
 /// The request path of each running server, by address: the connection helpers take only an address.
-static PATHS: std::sync::Mutex<Vec<(std::net::SocketAddr, String)>> = std::sync::Mutex::new(Vec::new());
+static PATHS: std::sync::Mutex<Vec<(std::net::SocketAddr, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 fn path_of(addr: std::net::SocketAddr) -> String {
     let g = PATHS.lock().unwrap();
@@ -706,9 +707,17 @@ async fn jobs_ops(s: &Server, n: usize) -> Res<JobLat> {
     }
     c.call(&wipe).await?;
     // read: an ended job with 4 KiB of output
-    let b = job("sh", &["-c", "head -c 4096 /dev/zero"], start("r", json!({})));
+    let b = job(
+        "sh",
+        &["-c", "head -c 4096 /dev/zero"],
+        start("r", json!({})),
+    );
     c.call(&b).await?;
-    let rd = job("true", &[], json!({"op": "read", "scope": scope, "id": "r", "offset": 0, "max": 4096}));
+    let rd = job(
+        "true",
+        &[],
+        json!({"op": "read", "scope": scope, "id": "r", "offset": 0, "max": 4096}),
+    );
     let t0 = Instant::now();
     while c.call(&rd).await?["state"] != "ended" {
         if t0.elapsed() > Duration::from_secs(10) {
@@ -732,7 +741,11 @@ async fn jobs_ops(s: &Server, n: usize) -> Res<JobLat> {
         base64::engine::general_purpose::STANDARD.encode([b'w'; 256])
     };
     for i in 0..n + 20 {
-        let w = job("true", &[], json!({"op": "write", "scope": scope, "id": "w", "at": i * 256, "data": data, "eof": false}));
+        let w = job(
+            "true",
+            &[],
+            json!({"op": "write", "scope": scope, "id": "w", "at": i * 256, "data": data, "eof": false}),
+        );
         let t = Instant::now();
         c.call(&w).await.map_err(|e| format!("write {i}: {e}"))?;
         if i >= 20 {
@@ -742,9 +755,11 @@ async fn jobs_ops(s: &Server, n: usize) -> Res<JobLat> {
     c.call(&wipe).await?;
     // list: 50 ended jobs and one running
     for i in 0..50 {
-        c.call(&job("true", &[], start(&format!("e{i}"), json!({})))).await?;
+        c.call(&job("true", &[], start(&format!("e{i}"), json!({}))))
+            .await?;
     }
-    c.call(&job("sleep", &["600"], start("run", json!({})))).await?;
+    c.call(&job("sleep", &["600"], start("run", json!({}))))
+        .await?;
     let ls = job("true", &[], json!({"op": "list", "scope": scope}));
     let t0 = Instant::now();
     loop {

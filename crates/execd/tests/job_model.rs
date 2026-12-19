@@ -1372,7 +1372,9 @@ impl Model for Jobs {
                             s.bad |= V_PT2;
                         }
                     }
-                    other => panic!("a stop is made, refused as ended or a mismatch, not {other:?}"),
+                    other => {
+                        panic!("a stop is made, refused as ended or a mismatch, not {other:?}")
+                    }
                 }
                 // Its removal: the cell checked, whatever the key holds by the time of the take.
                 if s.removable(h, false) {
@@ -1829,7 +1831,11 @@ impl Model for Jobs {
             ),
             Property::always(
                 "S1: a stop asked while a job's process was not spawned yet is never lost: the job never runs",
-                |_, s: &St| s.sims.iter().all(|x| !(x.stop_asked && x.sup != Sup::Idle && x.alive())),
+                |_, s: &St| {
+                    s.sims
+                        .iter()
+                        .all(|x| !(x.stop_asked && x.sup != Sup::Idle && x.alive()))
+                },
             ),
             Property::always(
                 "alive: a job counts as alive only with a group",

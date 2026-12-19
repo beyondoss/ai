@@ -65,7 +65,10 @@ impl Journal {
         match std::fs::create_dir_all(&dir).and_then(|()| j.write(None, false)) {
             Ok(()) => Some(j),
             Err(e) => {
-                crate::log_error!("archive journal cannot be written dir={}: {e}", dir.display());
+                crate::log_error!(
+                    "archive journal cannot be written dir={}: {e}",
+                    dir.display()
+                );
                 None
             }
         }
@@ -245,5 +248,8 @@ pub(super) fn remove_stage(stage: &Path) {
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     }
-    crate::log_error!("archive stage could not be removed stage={}", stage.display());
+    crate::log_error!(
+        "archive stage could not be removed stage={}",
+        stage.display()
+    );
 }

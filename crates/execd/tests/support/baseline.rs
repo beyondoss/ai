@@ -27,10 +27,14 @@ impl Baseline {
         let pid = execd.pid();
         let log = execd.dir.path().join("execd.log");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("stale jobs directories scanned"))
+        while !std::fs::read_to_string(&log)
+            .is_ok_and(|l| l.contains("stale jobs directories scanned"))
             || thread_named(pid, "stale-jobs")
         {
-            assert!(Instant::now() < deadline, "execd's start-up scan never ended");
+            assert!(
+                Instant::now() < deadline,
+                "execd's start-up scan never ended"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
         Self {
@@ -111,9 +115,18 @@ fn fd_detail(pid: u32) -> Vec<String> {
         .flatten()
         .filter_map(|e| {
             let n: u32 = e.file_name().to_str()?.parse().ok()?;
-            let target = std::fs::read_link(e.path()).map(|p| p.display().to_string()).unwrap_or_default();
-            let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
-            Some((n, format!("  {n} -> {target} [{}]", info.split_whitespace().collect::<Vec<_>>().join(" "))))
+            let target = std::fs::read_link(e.path())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let info =
+                std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{n}")).unwrap_or_default();
+            Some((
+                n,
+                format!(
+                    "  {n} -> {target} [{}]",
+                    info.split_whitespace().collect::<Vec<_>>().join(" ")
+                ),
+            ))
         })
         .collect();
     out.sort();

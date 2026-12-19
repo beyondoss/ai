@@ -21,10 +21,17 @@ async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
         // child that has it.
         std::fs::write(&hold, "").unwrap();
         let fault = dir.path().join("fault");
-        std::fs::write(&fault, format!("supervise_before_release={}\n", hold.display())).unwrap();
+        std::fs::write(
+            &fault,
+            format!("supervise_before_release={}\n", hold.display()),
+        )
+        .unwrap();
         let me = std::env::current_exe().unwrap();
         let out = std::process::Command::new(me)
-            .args(["--exact", "shutdown_counts_a_job_group_once_when_its_supervisor_is_late"])
+            .args([
+                "--exact",
+                "shutdown_counts_a_job_group_once_when_its_supervisor_is_late",
+            ])
             .env("EXECD_TEST_FAULT", &fault)
             .output()
             .unwrap();
@@ -42,7 +49,11 @@ async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
         .split_once('=')
         .map(|(_, p)| std::path::PathBuf::from(p))
         .unwrap();
-    let server = execd::serve(ports::tokio_listener().await, execd::Options::new(dir.path())).unwrap();
+    let server = execd::serve(
+        ports::tokio_listener().await,
+        execd::Options::new(dir.path()),
+    )
+    .unwrap();
     let addr = server.local_addr();
     let pidfile = dir.path().join("job.pid");
     let script = format!("echo $$ > {}; exec sleep 300", pidfile.display());
@@ -69,7 +80,10 @@ async fn a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn() {
         std::fs::write(&fault, format!("start_before_spawn={}\n", hold.display())).unwrap();
         let me = std::env::current_exe().unwrap();
         let out = std::process::Command::new(me)
-            .args(["--exact", "a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn"])
+            .args([
+                "--exact",
+                "a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn",
+            ])
             .env("EXECD_TEST_FAULT", &fault)
             .output()
             .unwrap();
@@ -87,9 +101,14 @@ async fn a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn() {
         .split_once('=')
         .map(|(_, p)| std::path::PathBuf::from(p))
         .unwrap();
-    let server = execd::serve(ports::tokio_listener().await, execd::Options::new(dir.path())).unwrap();
+    let server = execd::serve(
+        ports::tokio_listener().await,
+        execd::Options::new(dir.path()),
+    )
+    .unwrap();
     let addr = server.local_addr();
-    let mut req = json!({ "command": "sh", "args": ["-c", "exec sleep 31415"], "timeout_ms": 30_000 });
+    let mut req =
+        json!({ "command": "sh", "args": ["-c", "exec sleep 31415"], "timeout_ms": 30_000 });
     req["job"] = json!({ "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "t" });
     let starting = tokio::spawn(async move { post(addr, &[], &req).await });
     let parked = hold.with_extension("parked");
@@ -104,18 +123,27 @@ async fn a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn() {
     // No process of the job is left: nothing on the host runs `sleep 31415`.
     let live = || {
         std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
-            let zombie = std::fs::read_to_string(e.path().join("stat"))
-                .is_ok_and(|s| s.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z')));
+            let zombie = std::fs::read_to_string(e.path().join("stat")).is_ok_and(|s| {
+                s.rsplit(')')
+                    .next()
+                    .is_some_and(|r| r.trim_start().starts_with('Z'))
+            });
             !zombie
                 && std::fs::read(e.path().join("cmdline"))
                     .is_ok_and(|c| String::from_utf8_lossy(&c).contains("31415"))
-                && e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
+                && e.file_name()
+                    .to_string_lossy()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
                 && e.file_name().to_string_lossy() != std::process::id().to_string()
         })
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while live() {
-        assert!(std::time::Instant::now() < deadline, "a job outlived the shutdown");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a job outlived the shutdown"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

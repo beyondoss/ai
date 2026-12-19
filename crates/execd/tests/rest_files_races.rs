@@ -780,7 +780,10 @@ async fn a_delete_inside_a_live_upload_waits_for_its_commit() {
     let parked = scratch.path().join("hold.parked");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !parked.exists() {
-        assert!(Instant::now() < deadline, "the upload never reached its commit");
+        assert!(
+            Instant::now() < deadline,
+            "the upload never reached its commit"
+        );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     let inside = d.join("sub/f1.txt");
@@ -799,7 +802,10 @@ async fn a_delete_inside_a_live_upload_waits_for_its_commit() {
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(!waiting.is_finished(), "the delete answered while the upload was open");
+    assert!(
+        !waiting.is_finished(),
+        "the delete answered while the upload was open"
+    );
     std::fs::remove_file(&hold).unwrap();
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), sock.read_to_end(&mut raw))
@@ -812,7 +818,10 @@ async fn a_delete_inside_a_live_upload_waits_for_its_commit() {
         .expect("the waiting delete answers within 30 s after the commit")
         .unwrap();
     assert_eq!(w.status, 204, "{}", String::from_utf8_lossy(&w.body));
-    assert!(!inside.exists(), "the delete removed the file the archive put there");
+    assert!(
+        !inside.exists(),
+        "the delete removed the file the archive put there"
+    );
 }
 
 /// A write its condition refuses is refused before it makes anything: no parent directory is left behind.
@@ -824,5 +833,8 @@ async fn a_refused_create_leaves_no_parent_directories() {
     let p = e.dir.path().join("work/new/deeper/f.txt");
     let a = put(&r, &p, &[("If-Match", "*")], b"x").await;
     assert_precondition_failed(&a);
-    assert!(!e.dir.path().join("work").exists(), "a refused write made directories");
+    assert!(
+        !e.dir.path().join("work").exists(),
+        "a refused write made directories"
+    );
 }

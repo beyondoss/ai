@@ -144,7 +144,10 @@ impl Fx {
     /// rather than comparing against an empty reference.
     async fn need(&self, tool: &str) {
         let (code, _) = self.exec(&format!("command -v {tool}")).await;
-        assert_eq!(code, 0, "this test needs `{tool}` on the host (the RPC's reference answer)");
+        assert_eq!(
+            code, 0,
+            "this test needs `{tool}` on the host (the RPC's reference answer)"
+        );
     }
 
     async fn exec(&self, script: &str) -> (i64, Vec<u8>) {

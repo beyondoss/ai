@@ -59,7 +59,8 @@ fn main() -> ExitCode {
         }
         let hostmap: Vec<_> = host.iter().filter(|h| &h.suite == s).collect();
         for t in &tests {
-            if t.status == "FAILED" && hostmap.iter().any(|h| h.name == t.name && h.status == "ok") {
+            if t.status == "FAILED" && hostmap.iter().any(|h| h.name == t.name && h.status == "ok")
+            {
                 bad = true;
             }
         }
@@ -81,13 +82,28 @@ fn main() -> ExitCode {
         });
     }
     for r in &reports {
-        std::fs::write(a.out.join(format!("{}.json", r.suite)), serde_json::to_vec_pretty(r).unwrap()).unwrap();
+        std::fs::write(
+            a.out.join(format!("{}.json", r.suite)),
+            serde_json::to_vec_pretty(r).unwrap(),
+        )
+        .unwrap();
     }
     let md = restsuite::markdown_for(&a.provider, &reports, &host);
     std::fs::write(a.out.join("report.md"), &md).unwrap();
     for r in &reports {
         let c = |st: &str| r.tests.iter().filter(|t| t.status == st).count();
-        println!("{}: exit {} ok {} FAILED {} skipped {}", r.suite, r.exit, c("ok"), c("FAILED"), c("skipped"));
+        println!(
+            "{}: exit {} ok {} FAILED {} skipped {}",
+            r.suite,
+            r.exit,
+            c("ok"),
+            c("FAILED"),
+            c("skipped")
+        );
     }
-    if bad { ExitCode::from(1) } else { ExitCode::SUCCESS }
+    if bad {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

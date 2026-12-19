@@ -91,9 +91,22 @@ async fn work(cmd: Cmd, key: String) -> ExitCode {
             }
             Err(e) => fail(e),
         },
-        Cmd::Template { name, cpu, memory_mb, repo } => {
+        Cmd::Template {
+            name,
+            cpu,
+            memory_mb,
+            repo,
+        } => {
             let name = name.unwrap_or_else(|| format!("execd-rest-c{cpu}"));
-            match restsuite::build_template(&key, &repo, &name, cpu, memory_mb.unwrap_or((cpu * 2048).min(8192))).await {
+            match restsuite::build_template(
+                &key,
+                &repo,
+                &name,
+                cpu,
+                memory_mb.unwrap_or((cpu * 2048).min(8192)),
+            )
+            .await
+            {
                 Ok(r) => {
                     println!("{r:?}");
                     ExitCode::SUCCESS
@@ -101,17 +114,42 @@ async fn work(cmd: Cmd, key: String) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        Cmd::Run { template, repo, suites, parallel, host_log, out, verbose, probe_warm, test_args } => {
+        Cmd::Run {
+            template,
+            repo,
+            suites,
+            parallel,
+            host_log,
+            out,
+            verbose,
+            probe_warm,
+            test_args,
+        } => {
             // A VM left by a run that is gone is deleted first (never a live sibling's).
             match restsuite::kill_ours(&key, true).await {
-                Ok(ids) if !ids.is_empty() => eprintln!("deleted {} leftover VM(s) {ids:?}", ids.len()),
+                Ok(ids) if !ids.is_empty() => {
+                    eprintln!("deleted {} leftover VM(s) {ids:?}", ids.len())
+                }
                 Ok(_) => {}
                 Err(e) => return fail(e),
             }
-            let run_id = format!("{}-{}", std::process::id(), std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            let run_id = format!(
+                "{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            );
             let repo = std::fs::canonicalize(&repo).unwrap_or(repo);
-            let opts = Arc::new(RunOpts { repo, template, run_id, test_args, verbose, probe_warm });
+            let opts = Arc::new(RunOpts {
+                repo,
+                template,
+                run_id,
+                test_args,
+                verbose,
+                probe_warm,
+            });
             let reports = match restsuite::run_suites(&key, &suites, parallel, opts).await {
                 Ok(r) => r,
                 Err(e) => return fail(e),
@@ -121,16 +159,25 @@ async fn work(cmd: Cmd, key: String) -> ExitCode {
                 .unwrap_or_default();
             std::fs::create_dir_all(&out).expect("create report dir");
             for r in &reports {
-                std::fs::write(out.join(format!("{}.json", r.suite)), serde_json::to_vec_pretty(r).unwrap())
-                    .expect("write report");
+                std::fs::write(
+                    out.join(format!("{}.json", r.suite)),
+                    serde_json::to_vec_pretty(r).unwrap(),
+                )
+                .expect("write report");
             }
             let md = restsuite::markdown(&reports, &host);
             std::fs::write(out.join("report.md"), &md).expect("write report");
             println!("{md}");
             let bad = reports.iter().any(|r| {
-                r.infra_error.is_some() || r.exit != 0 || r.tests.iter().any(|t| t.status == "FAILED")
+                r.infra_error.is_some()
+                    || r.exit != 0
+                    || r.tests.iter().any(|t| t.status == "FAILED")
             });
-            if bad { ExitCode::from(1) } else { ExitCode::SUCCESS }
+            if bad {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
 }

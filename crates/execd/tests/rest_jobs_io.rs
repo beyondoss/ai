@@ -1158,7 +1158,12 @@ async fn the_17th_waiting_write_is_429() {
                 if w.is_finished() {
                     respawned += 1;
                     let a = std::mem::replace(w, spawn_waiter(i as u64)).await.unwrap();
-                    assert_eq!(a.status, 429, "a waiter answers only when refused: {}", text(&a));
+                    assert_eq!(
+                        a.status,
+                        429,
+                        "a waiter answers only when refused: {}",
+                        text(&a)
+                    );
                     continue 'probing;
                 }
             }
@@ -1507,7 +1512,10 @@ async fn a_terminal_ended_by_a_signal_says_128_plus_it_and_the_signal() {
         if via == Via::Rest {
             // The same answer from the RPC's read of it.
             let p = rpc_read(&f, &id, 0, None).await;
-            assert_eq!((p["code"].as_i64(), p["signal"].as_i64()), (Some(code), Some(num)));
+            assert_eq!(
+                (p["code"].as_i64(), p["signal"].as_i64()),
+                (Some(code), Some(num))
+            );
         }
     }
 }
@@ -2098,8 +2106,22 @@ async fn refused_notify_is_400_and_records_nothing() {
 async fn the_list_shows_each_jobs_notify_url_and_null_for_a_job_with_none() {
     let f = start_embedded().await;
     let rx = Receiver::new().await;
-    start_job(&f, Via::Rest, "ln1", "read l", json!({ "stdin_open": true })).await;
-    start_job(&f, Via::Rest, "ln2", "read l", json!({ "stdin_open": true })).await;
+    start_job(
+        &f,
+        Via::Rest,
+        "ln1",
+        "read l",
+        json!({ "stdin_open": true }),
+    )
+    .await;
+    start_job(
+        &f,
+        Via::Rest,
+        "ln2",
+        "read l",
+        json!({ "stdin_open": true }),
+    )
+    .await;
     let a = patch(
         &f,
         "ln1",
@@ -2407,7 +2429,12 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
         // A job that read its line landed the write. A TERM that won killed the job before the line
         // arrived, and a write to a job that is over is `409 stdin_closed` with nothing written.
         if exited {
-            assert_eq!(w.status, 200, "round {i}: the job read the line: {}", text(&w));
+            assert_eq!(
+                w.status,
+                200,
+                "round {i}: the job read the line: {}",
+                text(&w)
+            );
         } else if w.status == 409 {
             assert_error_with(&w, 409, "stdin_closed", &[("written", json!(0))]);
         } else {

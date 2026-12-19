@@ -27,12 +27,18 @@ pub(crate) enum Refused {
     KeyConflict,
     Exists,
     /// The write starts past the bytes written so far, and the bytes before it did not arrive in time.
-    Gap { written: u64 },
+    Gap {
+        written: u64,
+    },
     /// The job's stdin is closed (`written` is where it stopped).
-    StdinClosed { written: u64 },
+    StdinClosed {
+        written: u64,
+    },
     NoStdin,
     /// The terminal hung up; a write says how much of the stream landed, a resize has nothing to say.
-    HungUp { written: Option<u64> },
+    HungUp {
+        written: Option<u64>,
+    },
     NoTerminal,
     Ended,
     /// The job's row exists but its process is not spawned yet (a start in flight): nothing to signal.
@@ -123,7 +129,9 @@ impl Refused {
             Self::NoStdin => "the job has no stdin".into(),
             Self::HungUp { .. } => "the terminal hung up".into(),
             Self::NoTerminal => "the job has no terminal".into(),
-            Self::Ended if cfg!(feature = "mut_refused_sentence_renamed") => "the job is over".into(),
+            Self::Ended if cfg!(feature = "mut_refused_sentence_renamed") => {
+                "the job is over".into()
+            }
             Self::Ended => "the job has ended".into(),
             Self::Starting => "the job has not started yet".into(),
             Self::TooLarge => "write too large".into(),
@@ -167,7 +175,9 @@ impl Refused {
             Self::StdinClosed { written } => {
                 json!({ "written": written, "closed": true, "error": error })
             }
-            Self::HungUp { written: Some(written) } => {
+            Self::HungUp {
+                written: Some(written),
+            } => {
                 json!({ "error": error, "written": written })
             }
             Self::KeyConflict => json!({ "error": error, "code": "key_conflict" }),
@@ -209,29 +219,93 @@ mod tests {
     fn the_rpc_wire_is_every_variants_sentence_and_members() {
         let table: Vec<(Refused, u16, &str)> = vec![
             (Refused::NoJob, 404, r#"{"error":"no such job"}"#),
-            (Refused::BadId, 400, r#"{"error":"bad job id: 1 to 64 characters of [0-9a-z_-]"}"#),
-            (Refused::BadPty, 400, r#"{"error":"pty: cols and rows are integers from 1 to 1024"}"#),
+            (
+                Refused::BadId,
+                400,
+                r#"{"error":"bad job id: 1 to 64 characters of [0-9a-z_-]"}"#,
+            ),
+            (
+                Refused::BadPty,
+                400,
+                r#"{"error":"pty: cols and rows are integers from 1 to 1024"}"#,
+            ),
             (Refused::BadKey, 400, r#"{"error":"bad idempotency key"}"#),
             (Refused::BadSignal, 400, r#"{"error":"unsupported signal"}"#),
-            (Refused::BadNotify("url missing".into()), 400, r#"{"error":"refused notify: url missing"}"#),
+            (
+                Refused::BadNotify("url missing".into()),
+                400,
+                r#"{"error":"refused notify: url missing"}"#,
+            ),
             (Refused::BadData, 400, r#"{"error":"data is not base64"}"#),
-            (Refused::NoEnd, 400, r#"{"error":"a terminal has no end of input: write 0x04 (Ctrl-D)"}"#),
-            (Refused::KeyConflict, 409, r#"{"code":"key_conflict","error":"the key was used for a different command or id"}"#),
+            (
+                Refused::NoEnd,
+                400,
+                r#"{"error":"a terminal has no end of input: write 0x04 (Ctrl-D)"}"#,
+            ),
+            (
+                Refused::KeyConflict,
+                409,
+                r#"{"code":"key_conflict","error":"the key was used for a different command or id"}"#,
+            ),
             (Refused::Exists, 409, r#"{"error":"the job exists"}"#),
-            (Refused::Gap { written: 3 }, 409, r#"{"error":"gap","written":3}"#),
-            (Refused::StdinClosed { written: 3 }, 409, r#"{"closed":true,"error":"stdin is closed","written":3}"#),
+            (
+                Refused::Gap { written: 3 },
+                409,
+                r#"{"error":"gap","written":3}"#,
+            ),
+            (
+                Refused::StdinClosed { written: 3 },
+                409,
+                r#"{"closed":true,"error":"stdin is closed","written":3}"#,
+            ),
             (Refused::NoStdin, 409, r#"{"error":"the job has no stdin"}"#),
-            (Refused::HungUp { written: Some(3) }, 409, r#"{"error":"the terminal hung up","written":3}"#),
-            (Refused::HungUp { written: None }, 409, r#"{"error":"the terminal hung up"}"#),
-            (Refused::NoTerminal, 409, r#"{"error":"the job has no terminal"}"#),
+            (
+                Refused::HungUp { written: Some(3) },
+                409,
+                r#"{"error":"the terminal hung up","written":3}"#,
+            ),
+            (
+                Refused::HungUp { written: None },
+                409,
+                r#"{"error":"the terminal hung up"}"#,
+            ),
+            (
+                Refused::NoTerminal,
+                409,
+                r#"{"error":"the job has no terminal"}"#,
+            ),
             (Refused::Ended, 409, r#"{"error":"the job has ended"}"#),
-            (Refused::Starting, 409, r#"{"error":"the job has not started yet"}"#),
+            (
+                Refused::Starting,
+                409,
+                r#"{"error":"the job has not started yet"}"#,
+            ),
             (Refused::TooLarge, 413, r#"{"error":"write too large"}"#),
-            (Refused::TooManyWrites, 429, r#"{"error":"too many writes waiting on this job"}"#),
-            (Refused::NoPty, 503, r#"{"error":"no pseudo-terminal is free"}"#),
-            (Refused::DiskFull("the disk is full"), 507, r#"{"error":"the disk is full"}"#),
-            (Refused::StartFailed("cannot start".into()), 500, r#"{"error":"cannot start"}"#),
-            (Refused::Failed, 500, r#"{"error":"the answer could not be written"}"#),
+            (
+                Refused::TooManyWrites,
+                429,
+                r#"{"error":"too many writes waiting on this job"}"#,
+            ),
+            (
+                Refused::NoPty,
+                503,
+                r#"{"error":"no pseudo-terminal is free"}"#,
+            ),
+            (
+                Refused::DiskFull("the disk is full"),
+                507,
+                r#"{"error":"the disk is full"}"#,
+            ),
+            (
+                Refused::StartFailed("cannot start".into()),
+                500,
+                r#"{"error":"cannot start"}"#,
+            ),
+            (
+                Refused::Failed,
+                500,
+                r#"{"error":"the answer could not be written"}"#,
+            ),
         ];
         for (refused, status, body) in table {
             let what = format!("{refused:?}");

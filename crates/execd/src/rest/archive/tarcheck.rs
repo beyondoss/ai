@@ -292,7 +292,10 @@ impl Tracker {
             at += n;
             if self.block.len() == BLOCK {
                 let h = std::mem::take(&mut self.block);
-                let data = matches!(h[156], 0 | b'0' | b'7' | b'x' | b'g' | b'L' | b'K' | b'S' | b'D' | b'M' | b'N');
+                let data = matches!(
+                    h[156],
+                    0 | b'0' | b'7' | b'x' | b'g' | b'L' | b'K' | b'S' | b'D' | b'M' | b'N'
+                );
                 if data {
                     self.left = number(&h[124..136]).and_then(padded).unwrap_or(0);
                 }
@@ -316,7 +319,8 @@ fn padded(size: u64) -> Result<u64, Invalid> {
 }
 
 fn verify_checksum(h: &[u8]) -> Result<(), Invalid> {
-    let stored = number(&h[148..156]).map_err(|_| Invalid("a header's checksum is unreadable".into()))?;
+    let stored =
+        number(&h[148..156]).map_err(|_| Invalid("a header's checksum is unreadable".into()))?;
     let (mut unsigned, mut signed) = (0u64, 0i64);
     for (i, b) in h.iter().enumerate() {
         let b = if (148..156).contains(&i) { b' ' } else { *b };
@@ -348,7 +352,10 @@ pub(super) fn number(f: &[u8]) -> Result<u64, Invalid> {
     let s: &[u8] = {
         let start = f.iter().position(|b| *b != b' ').unwrap_or(f.len());
         let f = &f[start..];
-        let end = f.iter().position(|b| *b == 0 || *b == b' ').unwrap_or(f.len());
+        let end = f
+            .iter()
+            .position(|b| *b == 0 || *b == b' ')
+            .unwrap_or(f.len());
         &f[..end]
     };
     let mut v = 0u64;
@@ -481,7 +488,11 @@ mod tests {
             ),
             (
                 "through a nested link",
-                [member("a/l", b'2', b"", "/"), member("a/l/x", b'0', b"x", "")].concat(),
+                [
+                    member("a/l", b'2', b"", "/"),
+                    member("a/l/x", b'0', b"x", ""),
+                ]
+                .concat(),
             ),
             ("device", member("dev", b'3', b"", "")),
             ("fifo", member("f", b'6', b"", "")),
@@ -514,7 +525,10 @@ mod tests {
         assert!(run(&vec![0x5A; 3000], 512).is_err(), "not a tar");
         assert!(run(&good[..700], 512).is_err(), "cut in a header");
         assert!(run(&good[..1100], 512).is_err(), "cut in data");
-        assert!(run(&good[..1536], 512).is_ok(), "a boundary without an end marker reads as complete");
+        assert!(
+            run(&good[..1536], 512).is_ok(),
+            "a boundary without an end marker reads as complete"
+        );
         assert!(run(&end(), 512).unwrap().1, "an empty archive");
     }
 

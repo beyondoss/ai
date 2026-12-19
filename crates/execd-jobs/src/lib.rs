@@ -1147,13 +1147,15 @@ pub open spec fn resize_rank(t: Term) -> int {
 
 /// T1-live, progress: a size recorded while the job was spawning is applied by the spawn, the one
 /// fair step (F1: the supervisor delivers `Spawned`), which lowers `resize_rank` to zero and tells the
-/// shell to resize at exactly the size recorded.
+/// shell to resize at exactly the size recorded. A job whose stop is owed is killed by that spawn instead
+/// (S1): it never runs, so no size is owed to it.
 pub proof fn lemma_resize_progress(old: State, ev: Ev, s: State, act: Act)
     requires
         post_life(old, ev, s),
         post_act(old, ev, act),
         old.phase is Spawning && ev is Spawned,
         old.term is Open && !old.term->Open_applied,
+        !old.stop_owed,
     ensures
         resize_rank(s.term) < resize_rank(old.term),
         act == (Act::Resize { size: old.term->Open_size }),

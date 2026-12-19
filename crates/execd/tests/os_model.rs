@@ -191,7 +191,11 @@ impl Model for Os {
                 );
             }
             A::Decide(j, stop) => {
-                let ev = if stop { Ev::Stop { mark_ok: true } } else { Ev::Signal };
+                let ev = if stop {
+                    Ev::Stop { mark_ok: true }
+                } else {
+                    Ev::Signal
+                };
                 let act = kernel::step(&mut s.jobs[j], ev);
                 if act == Act::Signal || act == Act::Stop {
                     let pgid = s.jobs[j].pgid();

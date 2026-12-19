@@ -131,7 +131,11 @@ pub fn begin(
     }
     // A HEAD is its GET without the body.
     let head = method == "HEAD";
-    let m = if head { "get".to_string() } else { method.to_ascii_lowercase() };
+    let m = if head {
+        "get".to_string()
+    } else {
+        method.to_ascii_lowercase()
+    };
     let tmpl = template(bare);
     let op = tmpl.and_then(|t| DOC["paths"][t].get(&m).map(|o| (t, o)));
     let ct = header(headers, "content-type")

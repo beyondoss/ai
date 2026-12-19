@@ -178,9 +178,17 @@ mod tests {
         let sibling = tokio::time::timeout(Duration::from_secs(5), lock(Path::new("/lock-test/E")))
             .await
             .expect("a sibling does not wait");
-        for blocked in [d.join("sub/f"), PathBuf::from("/lock-test"), d.to_path_buf()] {
+        for blocked in [
+            d.join("sub/f"),
+            PathBuf::from("/lock-test"),
+            d.to_path_buf(),
+        ] {
             let w = tokio::time::timeout(Duration::from_millis(100), lock(&blocked)).await;
-            assert!(w.is_err(), "{} took the lock while D was held", blocked.display());
+            assert!(
+                w.is_err(),
+                "{} took the lock while D was held",
+                blocked.display()
+            );
         }
         drop(held);
         let after = tokio::time::timeout(Duration::from_secs(5), lock(&d.join("sub/f")))

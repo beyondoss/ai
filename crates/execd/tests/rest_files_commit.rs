@@ -176,7 +176,12 @@ async fn a_write_to_a_directory_is_refused_as_one_whatever_the_conditions_say() 
         ("If-Match: *", vec![("If-Match", "*")]),
     ] {
         let a = r.call("PUT", &url, &headers, b"bytes").await;
-        assert_eq!(a.status, 400, "{what}: {}", String::from_utf8_lossy(&a.body));
+        assert_eq!(
+            a.status,
+            400,
+            "{what}: {}",
+            String::from_utf8_lossy(&a.body)
+        );
         assert_eq!(a.json()["error"]["code"], "is_directory", "{what}");
     }
     assert!(d.is_dir());

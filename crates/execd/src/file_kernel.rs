@@ -111,8 +111,14 @@ mod tests {
         use std::path::Path;
         let d = Path::new("/x/D");
         assert!(lock_conflict(d, d));
-        assert!(lock_conflict(d, Path::new("/x/D/sub/f")), "a write under a held directory waits");
-        assert!(lock_conflict(Path::new("/x/D/f"), d), "an upload waits for a write under it");
+        assert!(
+            lock_conflict(d, Path::new("/x/D/sub/f")),
+            "a write under a held directory waits"
+        );
+        assert!(
+            lock_conflict(Path::new("/x/D/f"), d),
+            "an upload waits for a write under it"
+        );
         assert!(lock_conflict(d, Path::new("/x")));
         assert!(!lock_conflict(d, Path::new("/x/E")));
         assert!(!lock_conflict(d, Path::new("/x/Dd")), "whole components");

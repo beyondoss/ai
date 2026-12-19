@@ -157,7 +157,13 @@ pub async fn build_template(
     sh(
         repo,
         "git",
-        &["archive", "--format=tar.gz", "-o", src.to_str().unwrap(), "HEAD"],
+        &[
+            "archive",
+            "--format=tar.gz",
+            "-o",
+            src.to_str().unwrap(),
+            "HEAD",
+        ],
     )
     .await?;
     let layer = tmp.path().join("layer.tgz");
@@ -307,19 +313,20 @@ pub fn parse_libtest(text: &str) -> Vec<TestRow> {
             cur = Some((suite.clone(), n.to_string()));
             continue;
         }
-        if let Some(rest) = line.strip_prefix("test ") {
-            if let Some((n, st)) = rest.rsplit_once(" ... ") {
-                let st = st.split_whitespace().next().unwrap_or("");
-                if matches!(st, "ok" | "FAILED" | "ignored") {
-                    rows.push(TestRow {
-                        suite: suite.clone(),
-                        name: n.to_string(),
-                        status: st.to_string(),
-                        why: String::new(),
-                    });
-                    cur = None;
-                    continue;
-                }
+        if let Some((n, st)) = line
+            .strip_prefix("test ")
+            .and_then(|rest| rest.rsplit_once(" ... "))
+        {
+            let st = st.split_whitespace().next().unwrap_or("");
+            if matches!(st, "ok" | "FAILED" | "ignored") {
+                rows.push(TestRow {
+                    suite: suite.clone(),
+                    name: n.to_string(),
+                    status: st.to_string(),
+                    why: String::new(),
+                });
+                cur = None;
+                continue;
             }
         }
         if line == "failures:" || line == "successes:" || line.starts_with("test result:") {
@@ -436,9 +443,14 @@ pub async fn run_suites(
         for id in &left {
             crate::e2b::delete_sandbox(key, id);
         }
-        return Err(format!("sandboxes left running after the run: {left:?} (deleted now)"));
+        return Err(format!(
+            "sandboxes left running after the run: {left:?} (deleted now)"
+        ));
     }
-    eprintln!("teardown verified: no sandbox of run {} is running", opts.run_id);
+    eprintln!(
+        "teardown verified: no sandbox of run {} is running",
+        opts.run_id
+    );
     Ok(out)
 }
 
@@ -593,7 +605,10 @@ async fn run_suite_inner(
             break d;
         }
         if t0.elapsed() > SUITE_DEADLINE {
-            return Err("the suite outlived its deadline (the VM's lifetime is shorter than the cap)".into());
+            return Err(
+                "the suite outlived its deadline (the VM's lifetime is shorter than the cap)"
+                    .into(),
+            );
         }
     };
     let f: Vec<&str> = done.split_whitespace().collect();
@@ -604,11 +619,13 @@ async fn run_suite_inner(
     rep.exit = f[0].parse().unwrap_or(-1);
     rep.rebuild_s = num(4);
     rep.build_s = num(2) - num(1);
-    rep.test_s = if num(3) > num(2) && rep.exit != -1 && String::from_utf8_lossy(&log).contains("=== tests") {
-        num(3) - num(2) - num(4)
-    } else {
-        0.0
-    };
+    rep.test_s =
+        if num(3) > num(2) && rep.exit != -1 && String::from_utf8_lossy(&log).contains("=== tests")
+        {
+            num(3) - num(2) - num(4)
+        } else {
+            0.0
+        };
     let text = String::from_utf8_lossy(&log).into_owned();
     let tests_part = text.split("=== tests").nth(1).unwrap_or("");
     rep.tests = parse_libtest(tests_part);
@@ -627,7 +644,14 @@ async fn run_suite_inner(
             why: format!(
                 "cargo exited {}: {}",
                 rep.exit,
-                text.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" / ")
+                text.lines()
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" / ")
             ),
         });
     }
@@ -636,7 +660,14 @@ async fn run_suite_inner(
         return Err(format!(
             "cargo exited {} before any test ran: {}",
             rep.exit,
-            text.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+            text.lines()
+                .rev()
+                .take(25)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
     }
     Ok(())
@@ -651,18 +682,23 @@ async fn delta_tar(
     let changed = sh(
         repo,
         "git",
-        &["diff", "--name-only", "--no-renames", "--diff-filter=ACMRT", "-z", pin],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=ACMRT",
+            "-z",
+            pin,
+        ],
     )
     .await?;
-    let untracked = sh(
-        repo,
-        "git",
-        &["ls-files", "-o", "--exclude-standard", "-z"],
-    )
-    .await?;
+    let untracked = sh(repo, "git", &["ls-files", "-o", "--exclude-standard", "-z"]).await?;
     let mut list: Vec<u8> = vec![];
     let mut n = 0;
-    for f in changed.split(|b| *b == 0).chain(untracked.split(|b| *b == 0)) {
+    for f in changed
+        .split(|b| *b == 0)
+        .chain(untracked.split(|b| *b == 0))
+    {
         if f.is_empty() {
             continue;
         }
@@ -698,7 +734,14 @@ async fn deleted_files(repo: &Path, pin: &str) -> Result<Vec<String>, String> {
     let out = sh(
         repo,
         "git",
-        &["diff", "--name-only", "--no-renames", "--diff-filter=D", "-z", pin],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=D",
+            "-z",
+            pin,
+        ],
     )
     .await?;
     Ok(out
@@ -727,8 +770,16 @@ pub fn markdown_for(provider: &str, reports: &[SuiteReport], host: &[TestRow]) -
         let c = |st: &str| r.tests.iter().filter(|t| t.status == st).count();
         s.push_str(&format!(
             "| {} | {:.1}s | {:.1}s ({}) | {:.1}s | {:.1}s | {:.1}s | {} | {} | {} |\n",
-            r.suite, r.vm_start_s, r.sync_s, r.synced_files, r.build_s, r.test_s, r.total_s,
-            c("ok"), c("FAILED"), c("skipped")
+            r.suite,
+            r.vm_start_s,
+            r.sync_s,
+            r.synced_files,
+            r.build_s,
+            r.test_s,
+            r.total_s,
+            c("ok"),
+            c("FAILED"),
+            c("skipped")
         ));
     }
     s.push('\n');
@@ -737,7 +788,9 @@ pub fn markdown_for(provider: &str, reports: &[SuiteReport], host: &[TestRow]) -
             s.push_str(&format!("**{}: infrastructure error**: {e}\n\n", r.suite));
         }
     }
-    s.push_str(&format!("| suite | test | {provider} | host | note |\n|---|---|---|---|---|\n"));
+    s.push_str(&format!(
+        "| suite | test | {provider} | host | note |\n|---|---|---|---|---|\n"
+    ));
     for r in reports {
         for t in &r.tests {
             let h = hostmap.get(&(t.suite.as_str(), t.name.as_str()));

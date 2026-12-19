@@ -1359,7 +1359,10 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
 
 /// `409` for a terminal that hung up, with how much of the stream landed.
 fn hung_up(written: u64) -> Resp {
-    Refused::HungUp { written: Some(written) }.resp()
+    Refused::HungUp {
+        written: Some(written),
+    }
+    .resp()
 }
 
 /// A write to a terminal: the keeper applies it (and counts it, so a retry across a restart of
@@ -1874,9 +1877,7 @@ pub(crate) async fn patch_job(ctx: &Arc<Ctx>, key: Key, patch: Patch) -> bool {
         // The latest keep governs (N6): with notify it replaces the job's (and its proof abandons
         // whatever was in flight), without it removes it.
         if act == (Act::Patched { feed: true }) {
-            let event = exec_notify::Event::Keep {
-                notify: j.k.notify,
-            };
+            let event = exec_notify::Event::Keep { notify: j.k.notify };
             notify::feed(ctx, &cell, &key, &mut j, event);
         }
     }
@@ -2014,7 +2015,9 @@ pub(crate) async fn delete_job(
         }
         // Ended: nothing to stop; the removal below counts an ended job.
         Act::Refused { why: Unsent::Ended } => {}
-        other => unreachable!("a stop is made, owed, refused as ended or a mismatch, not {other:?}"),
+        other => {
+            unreachable!("a stop is made, owed, refused as ended or a mismatch, not {other:?}")
+        }
     }
     if !removable(&cell, false).await {
         // Something entered the group after the check: the job stays, and it says so.
@@ -2227,9 +2230,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             idem.as_ref().map_or("", |i| i.digest.as_str()),
         );
         match begin {
-            Begin::Refuse(Refusal::IdExists) => {
-                Gate::Answer(Refused::Exists.resp())
-            }
+            Begin::Refuse(Refusal::IdExists) => Gate::Answer(Refused::Exists.resp()),
             Begin::Refuse(Refusal::KeyReused) => Gate::Answer(Refused::KeyConflict.resp()),
             Begin::Replay(id) => {
                 let replayed = (job.scope.clone(), id);
