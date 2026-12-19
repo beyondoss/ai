@@ -1786,8 +1786,10 @@ traffic, behind a proxy that pools connections with TCP keepalives.
 **Activity.** `Handle::activity()` answers what the server is doing now, and `Handle::activity_changed()` is a `watch::Receiver<u64>`
 that moves whenever that may have changed (a request starts or ends, a job starts, is kept, ends or is removed):
 
-- `in_flight`: requests from handler start to the end of their response body. `/livez` and `/healthz` never count. It is the same
-  guard the idle timeout counts with, summed over connections, so the two cannot disagree.
+- `in_flight`: requests from handler start to the end of their response body, and every job a request handed work to (a file
+  write, delete, list or search, an archive upload's apply: `Ctx::hold`, RT5) until that job ends, whoever dropped the handler
+  first. `/livez` and `/healthz` never count. The request's own count is the same guard the idle timeout counts with, summed
+  over connections, so the two cannot disagree.
 - `running_kept`: every job that was kept and has not ended, with its process group.
 - `jobs_alive`: every job in the table that has not ended, in any scope, held or kept.
 - `callbacks_owed`: the jobs whose notify notification is owed and not settled, as the `exec-notify` kernel defines it (`notify` set,
@@ -1823,5 +1825,6 @@ health paths and a route hook's claim is `503 the server is retiring`. Busy answ
 "work": N}` and reopens. `commit` (with `T`) is `200` only while `T` still holds the gate inside its lease,
 and then the gate never reopens: the host deletes the server. `reopen` (with `T`) opens the gate `T` holds
 and nothing else. A lease that runs out (default 10 min, at most 1 h) reopens at the next arrival; a reopen
-by any path drops the token, so its commit is `409`. The decisions are `execd_jobs::retire`'s (RT1-RT4,
-proven in Verus); a restart starts a fresh open gate with a fresh first token.
+by any path drops the token, so its commit is `409`. The decisions are `execd_jobs::retire`'s (RT1-RT5,
+proven in Verus); `tests/inflight_model.rs` checks that the count is true: against each operation's real lifetime (handler,
+job, effect), idle is never answered under an effect that has not landed; a restart starts a fresh open gate with a fresh first token.

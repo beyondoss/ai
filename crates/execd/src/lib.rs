@@ -497,6 +497,16 @@ pub struct Activity {
     pub terminals: Vec<Terminal>,
 }
 
+/// One job's count in [`Ctx::in_flight`], released when the job ends.
+pub(crate) struct Held(Arc<Ctx>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.in_flight.leave();
+        self.0.activity_changed();
+    }
+}
+
 /// Everything a request handler shares.
 pub(crate) struct Ctx {
     pub opts: Options,
@@ -530,6 +540,14 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    /// Count work an admitted request hands to a job that may outlive it, until the [`Held`] drops (RT5): the
+    /// request's own count ends with its handler, and a retire must not read idle under an effect still to land.
+    pub(crate) fn hold(self: &Arc<Self>) -> Held {
+        self.in_flight.hold();
+        self.activity_changed();
+        Held(self.clone())
+    }
+
     /// How this server keeps a job's held chunks on disk: the pack when it was asked for and the
     /// jobs directory's filesystem can punch a hole, one file per chunk otherwise.
     pub fn ring_layout(&self) -> crate::ring::Layout {

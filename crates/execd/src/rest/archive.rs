@@ -280,6 +280,8 @@ struct Upload {
     journal: Option<Journal>,
     committed: Option<Vec<Step>>,
     lock: Option<PathGuard>,
+    /// In flight until the stage is gone and the apply is done, whoever ends it (RT5).
+    held: Option<crate::Held>,
 }
 
 impl Upload {
@@ -300,12 +302,13 @@ impl Drop for Upload {
         if self.stage.as_os_str().is_empty() {
             return;
         }
-        let (ctx, stage, journal, steps, lock) = (
+        let (ctx, stage, journal, steps, lock, held) = (
             self.ctx.clone(),
             std::mem::take(&mut self.stage),
             self.journal.take(),
             self.committed.take(),
             self.lock.take(),
+            self.held.take(),
         );
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return; // the runtime is gone: the journal (if any) is for the next start
@@ -317,6 +320,7 @@ impl Drop for Upload {
                 // Journal and stage stay: the next start rolls it forward.
                 crate::log_error!("archive apply failed after the client left: {why}");
                 drop(lock);
+                drop(held);
                 return;
             }
             let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
@@ -324,6 +328,7 @@ impl Drop for Upload {
                 j.remove();
             }
             drop(lock);
+            drop(held);
         });
     }
 }
@@ -379,6 +384,7 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
         journal,
         committed: None,
         lock: Some(lock),
+        held: Some(ctx.hold()),
     };
     // The stage is made by the run-as identity: that is also the check that it may write here.
     if let Err(e) = run(command(

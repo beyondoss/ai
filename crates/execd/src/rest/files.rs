@@ -324,7 +324,10 @@ struct Link {
     output: mpsc::Receiver<Bytes>,
 }
 
-fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
+fn launch(ctx: &std::sync::Arc<Ctx>, req: Req, guard: Option<PathGuard>) -> Link {
+    // The job is in flight until it ends, not until its handler does: a client that leaves after the last byte
+    // drops the handler while the job has yet to commit (RT5).
+    let held = ctx.hold();
     let (input, rx) = mpsc::channel(4);
     let (head_tx, head) = oneshot::channel();
     let (out_tx, output) = mpsc::channel(1);
@@ -332,6 +335,7 @@ fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
         None => {
             tokio::task::spawn_blocking(move || {
                 let _guard = guard;
+                let _held = held;
                 let mut body = ChanReader {
                     rx,
                     cur: Bytes::new(),
@@ -356,6 +360,7 @@ fn launch(ctx: &Ctx, req: Req, guard: Option<PathGuard>) -> Link {
                 .stderr(Stdio::piped());
             tokio::spawn(async move {
                 let _guard = guard;
+                let _held = held;
                 helper(cmd, req, rx, head_tx, out_tx).await;
             });
         }

@@ -39,6 +39,11 @@ impl InFlightCount {
         self.with(|i| i.enter(now, max.map(|m| m as u64)))
     }
 
+    /// RT5: count a job an admitted request hands work to, until its [`Self::leave`] (see [`Intake::hold`]).
+    pub fn hold(&self) {
+        self.with(Intake::hold);
+    }
+
     pub fn leave(&self) {
         self.with(Intake::leave);
     }
