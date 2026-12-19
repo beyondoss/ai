@@ -125,7 +125,7 @@ pub fn begin(
     // The RPC answers a POST to any other path (`/exec`): not REST.
     if !bare.starts_with("/v1/")
         && method == "POST"
-        && !template(bare).is_some_and(|t| DOC["paths"][t].get("post").is_some())
+        && template(bare).is_none_or(|t| DOC["paths"][t].get("post").is_none())
     {
         return None;
     }

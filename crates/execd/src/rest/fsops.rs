@@ -929,6 +929,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -961,7 +962,7 @@ mod tests {
 
     #[test]
     fn ranges() {
-        let r = |h, s| byte_range(Some(h), s).map(|o| o);
+        let r = |h, s| byte_range(Some(h), s);
         assert_eq!(r("bytes=2-5", 10).unwrap(), Some((2, 5)));
         assert_eq!(r("bytes=7-", 10).unwrap(), Some((7, 9)));
         assert_eq!(r("bytes=-3", 10).unwrap(), Some((7, 9)));
@@ -970,8 +971,8 @@ mod tests {
             r("bytes=10-", 10),
             Err(FsErr::RangeNotSatisfiable { size: 10 })
         ));
-        assert!(matches!(r("bytes=-0", 10), Err(_)));
-        assert!(matches!(r("bytes=0-", 0), Err(_)));
+        assert!(r("bytes=-0", 10).is_err());
+        assert!(r("bytes=0-", 0).is_err());
         assert_eq!(r("bytes=5-2", 10).unwrap(), None);
         assert_eq!(r("bytes=1-2,4-5", 10).unwrap(), None);
         assert_eq!(r("items=1-2", 10).unwrap(), None);

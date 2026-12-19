@@ -17,6 +17,7 @@ pub(crate) async fn serve(_call: Call, _op: Op) -> Resp {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::BTreeSet;
 

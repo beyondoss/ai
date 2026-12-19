@@ -10,6 +10,8 @@
 //!
 //! K4 guarantees one winner among REST writers; it promises nothing against writers outside execd, so no test
 //! here writes through the filesystem while a REST write is in flight.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod support;
 
 use std::collections::BTreeMap;

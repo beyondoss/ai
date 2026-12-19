@@ -1258,7 +1258,7 @@ impl Model for Jobs {
                 kernel::step(
                     &mut sim.k,
                     Ev::Patch {
-                        keep: keep.then(|| Keeping {
+                        keep: keep.then_some(Keeping {
                             num: None,
                             kind: None,
                         }),
@@ -2076,7 +2076,7 @@ fn patch_signal_and_stop_say_what_they_did() {
                         let act = kernel::step(
                             &mut s,
                             Ev::Patch {
-                                keep: keep.then(|| Keeping {
+                                keep: keep.then_some(Keeping {
                                     num: Some(1),
                                     kind: None,
                                 }),
