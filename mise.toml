@@ -214,6 +214,10 @@ done
 [tasks."check:fmt"]
 run = "dprint check"
 
+[tasks."check:fast"]
+description = "Before every push: dprint, cargo fmt, module tables, clippy -D warnings on the crates changed against origin/main (all on a Cargo/toolchain change), ports_lint. The cheap part of CI's fmt and clippy, so a nit fails here and not 20 minutes into a run. Docs-only changes stop after the formatters."
+run = ".github/scripts/check-fast.sh"
+
 [tasks."check:module-tables"]
 description = "Fail if a src file of a crate is missing from that crate's ARCHITECTURE.md module table."
 run = "python3 -I .github/scripts/check-module-tables.py"

@@ -12,6 +12,8 @@ Search tasks:
 mise tasks | grep "search"
 ```
 
+**Before every push: `mise run check:fast`.** It is the cheap part of CI's `fmt` and `clippy` (dprint, `cargo fmt`, module tables, clippy `-D warnings` on the crates you changed against origin/main, `ports_lint`): about 10 seconds warm for one crate, so a formatting nit or lint fails here and not 20 minutes into a CI run. A docs-only change stops after the formatters, and CI skips its Rust jobs for it (`.github/scripts/docs-only.py`: a markdown file counts as code when anything reads it, e.g. `include_str!`, a test, or `verify/`, `sdk/`, `deploy/`).
+
 ## System Design
 
 **IMPORTANT**: We seek the minimum effective abstraction. Elegant simplicity. Composable parts that "just work".
