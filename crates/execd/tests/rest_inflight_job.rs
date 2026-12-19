@@ -62,7 +62,9 @@ where
             let listener = TcpListener::bind("[::1]:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let mut opts = execd::Options::new(work.path());
-            opts.authorizer = Some(Arc::new(|headers| headers["authorization"] == "Bearer test"));
+            opts.authorizer = Some(Arc::new(|headers| {
+                headers["authorization"] == "Bearer test"
+            }));
             let service = execd::serve(listener, opts).unwrap();
             let dir = work.path().to_path_buf();
             scenario(service, port, dir, release).await;
