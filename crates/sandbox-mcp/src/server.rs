@@ -61,6 +61,23 @@ struct Target {
 }
 
 impl Target {
+    // A denied directory can also be a normal permissions error. Ask
+    // about the containing mount without creating a test file. On guests
+    // without findmnt, retain the original error.
+    async fn read_only_destination(&self, dir: &str) -> bool {
+        self.sandbox
+            .exec("findmnt", ["-rn", "-o", "VFS-OPTIONS", "-T", dir])
+            .timeout(Duration::from_secs(3))
+            .run()
+            .await
+            .is_ok_and(|r| {
+                r.code == 0
+                    && r.stdout
+                        .split(|b| *b == b',')
+                        .any(|opt| opt == b"ro" || opt == b"ro\n")
+            })
+    }
+
     fn files(&self) -> &ShellFs {
         self.files.as_ref().unwrap_or_else(|| self.sandbox.files())
     }
@@ -1411,13 +1428,40 @@ impl SandboxMcp {
             ),
             (404, _) | (405, _) | (501, _) => unsupported(),
             (401, _) => ToolError::new("auth", "Guest authentication failed"),
+            // A read-only mount can fail during either stage creation
+            // or merge validation. Check only after a refusal, never retry.
+            (500, Some("internal_error"))
+                if body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("read-only file system")) =>
+            {
+                ToolError::new(
+                    "io",
+                    "Read-only file system. Inspect the destination before retrying.",
+                )
+            }
+            (403, Some("permission_denied")) if t.read_only_destination(&a.remote_dir).await => {
+                ToolError::new("io", "Read-only file system. Choose a writable directory.")
+            }
             (403, _) => ToolError::new("permission_denied", "Guest denied the upload"),
+            // GNU tar reports a partial write with a successful short byte
+            // count instead of ENOSPC. Do not claim the exact cause.
+            (400, Some("invalid_archive"))
+                if body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("wrote only ")) =>
+            {
+                ToolError::new(
+                    "io",
+                    "Guest tar wrote only part of a file. Check free space and quota.",
+                )
+            }
             (400, Some("invalid_archive")) => {
                 ToolError::new("protocol", "Guest refused an invalid archive.")
             }
             (507, _) => ToolError::new(
                 "io",
-                "Guest disk full. Inspect the destination before retrying.",
+                "No space left on the guest. Inspect the destination before retrying.",
             ),
             _ => unknown(),
         })
