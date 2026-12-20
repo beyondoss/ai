@@ -1602,3 +1602,38 @@ async fn exec_reports_service_unavailable_delay_without_replaying() {
         }
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn upload_collision_preserves_every_destination_entry() {
+    let (remote, mock) = sandbox().await;
+    let local = tempfile::tempdir().unwrap();
+    let dest = remote.path().canonicalize().unwrap().join("dst +?");
+    std::fs::create_dir_all(dest.join("z.txt")).unwrap();
+    std::fs::write(dest.join("z.txt/keep"), "keep").unwrap();
+    std::fs::write(dest.join("a.txt"), "old").unwrap();
+    for name in ["a.txt", "b.txt", "z.txt"] {
+        std::fs::write(local.path().join(name), "new").unwrap();
+    }
+    let mut cmd = server_command(&mock.url);
+    cmd.env("SANDBOX_LOCAL_ROOT", local.path());
+    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+    let result = call(
+        client.peer(),
+        "upload",
+        json!({"local":".","remote_dir":dest}),
+    )
+    .await;
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old");
+    assert!(!dest.join("b.txt").exists());
+    assert_eq!(std::fs::read(dest.join("z.txt/keep")).unwrap(), b"keep");
+    assert_eq!(error_kind(&result), "conflict");
+    let clean = call(
+        client.peer(),
+        "upload",
+        json!({"local":".","remote_dir":dest,"only":["a.txt"]}),
+    )
+    .await;
+    assert_eq!(ok(&clean)["files"], 1);
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"new");
+    assert!(!dest.join("b.txt").exists());
+}
