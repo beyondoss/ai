@@ -1377,3 +1377,105 @@ async fn remove_path_requires_explicit_recursion_and_removes_only_the_named_entr
     ok(&call(peer, "remove_path", json!({"path":"build"})).await);
     assert!(!tree.exists());
 }
+
+#[tokio::test]
+async fn marked_output_never_reads_a_reused_id() {
+    let root = tempfile::tempdir().unwrap();
+    let server = execd::serve(
+        beyond_test_support::ports::tokio_listener().await,
+        execd::Options::new(root.path()),
+    )
+    .unwrap();
+    let client = connect(&format!("http://{}/exec", server.local_addr())).await;
+    let peer = client.peer();
+    let mut previous = None;
+    for text in ["first", "other"] {
+        let start = call(
+            peer,
+            "job_start",
+            json!({"id":"same","command":format!("printf {text} >&2; exit 7")}),
+        )
+        .await;
+        let mark = &ok(&start)["mark"];
+        let done = call(peer, "job_attach", json!({"id":"same","mark":mark})).await;
+        assert_eq!(ok(&done)["code"], 7);
+        let page = call(
+            peer,
+            "job_output",
+            json!({"id":"same","mark":mark,"offset":1,"max":2}),
+        )
+        .await;
+        assert_eq!(ok(&page)["content"], &text[1..3]);
+        assert_eq!(ok(&page)["mark"], *mark);
+        assert_eq!(ok(&page)["stderr_ranges"], json!([[1, 2]]));
+        assert_eq!(ok(&page)["next_offset"], 3);
+        if let Some(old) = previous {
+            let stale = call(peer, "job_output", json!({"id":"same","mark":old})).await;
+            assert_eq!(error_kind(&stale), "not_found");
+            assert!(
+                !stale
+                    .structured_content
+                    .unwrap()
+                    .to_string()
+                    .contains("other")
+            );
+        }
+        previous = Some(mark.clone());
+        let remove = call(
+            peer,
+            "job_remove",
+            json!({"ids":["same"],"marks":{"same":mark}}),
+        )
+        .await;
+        assert_eq!(ok(&remove)["mismatch"], json!([]));
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn marked_poll_recovers_running_output_and_rejects_empty_mark() {
+    let root = tempfile::tempdir().unwrap();
+    let server = execd::serve(
+        beyond_test_support::ports::tokio_listener().await,
+        execd::Options::new(root.path()),
+    )
+    .unwrap();
+    let client = connect(&format!("http://{}/exec", server.local_addr())).await;
+    let peer = client.peer();
+    let start = call(
+        peer,
+        "job_start",
+        json!({"id":"live","stdin_open":true,"command":"printf ready; read line; printf done"}),
+    )
+    .await;
+    let mark = &ok(&start)["mark"];
+    let ready = call(
+        peer,
+        "job_attach",
+        json!({"id":"live","mark":mark,"max":5,"timeout_ms":3000}),
+    )
+    .await;
+    assert_eq!(ok(&ready)["content"], "ready");
+    let args = json!({"id":"live","mark":mark,"offset":2});
+    let page = call(peer, "job_output", args).await;
+    assert_eq!(ok(&page)["content"], "ady");
+    assert_eq!(ok(&page)["next_offset"], 5);
+    assert_eq!(ok(&page)["state"], "running");
+    let bad = call(peer, "job_output", json!({"id":"live","mark":""})).await;
+    assert_eq!(error_kind(&bad), "invalid_request");
+    let sent = call(
+        peer,
+        "job_write",
+        json!({"id":"live","content":"ok\n","at":0}),
+    )
+    .await;
+    assert_eq!(ok(&sent)["written"], 3);
+    let tail = call(
+        peer,
+        "job_attach",
+        json!({"id":"live","mark":mark,"offset":5}),
+    )
+    .await;
+    assert_eq!(ok(&tail)["content"], "done");
+    client.cancel().await.unwrap();
+}
