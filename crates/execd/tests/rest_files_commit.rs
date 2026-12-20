@@ -188,3 +188,25 @@ async fn a_write_to_a_directory_is_refused_as_one_whatever_the_conditions_say() 
     assert_eq!(std::fs::read(d.join("inside")).unwrap(), b"kept");
     assert_eq!(names(e.dir.path()), ["d"], "no temp file was left");
 }
+
+/// row: K4
+#[tokio::test]
+async fn atomic_writes_allow_the_full_filename_limit() {
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    for n in [227, 228, 255] {
+        let leaf = "x".repeat(n);
+        let f = e.dir.path().join(&leaf);
+        let url = format!("/v1/files?path={}", f.display());
+        let created = r
+            .call("PUT", &url, &[("If-None-Match", "*")], b"first")
+            .await;
+        assert_eq!(created.status, 201, "{n} bytes");
+        let guard = [("If-Match", created.header("etag").unwrap())];
+        assert_eq!(r.call("PUT", &url, &guard, b"second").await.status, 200);
+        assert_eq!(r.call("PUT", &url, &guard, b"stale").await.status, 412);
+        assert_eq!(std::fs::read(&f).unwrap(), b"second");
+        assert_eq!(names(e.dir.path()), [leaf]);
+        std::fs::remove_file(f).unwrap();
+    }
+}
