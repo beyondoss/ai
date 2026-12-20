@@ -1786,7 +1786,7 @@ async fn read_distinguishes_an_invisible_child_from_a_visible_unreadable_file() 
     std::fs::write(&child, b"test").unwrap();
     for (path, expected) in [(&parent, "not_found"), (&child, "permission_denied")] {
         let mode = path.metadata().unwrap().permissions();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         // A privileged test runner may still be able to open it.
         let denied = std::fs::File::open(&child).is_err();
         let result = call(client.peer(), "read_file", json!({"path":child})).await;
