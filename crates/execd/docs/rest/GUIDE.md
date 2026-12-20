@@ -382,7 +382,7 @@ c $H/v1/jobs/srv/output
 {"code":143,"data":"","end":0,"offset":0,"signal":15,"state":"ended"}
 ```
 
-`survivors` lists process ids that outlived the kill. Remove the job (stops it first if it runs):
+`survivors` lists process ids that outlived the kill. A `stop` or `PATCH` body may carry `"mark"`: another run's mark is `409 mark_mismatch`, checked against the job itself under its lock, so a reused id is never stopped or changed by a stale caller. Remove the job (stops it first if it runs):
 
 ```sh
 c -X DELETE $H/v1/jobs/srv            # 204
@@ -630,7 +630,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 409    | `gap`                              | `at` is past the bytes written (carries `written`)                                                                               | resend from `written`                                           |
 | 409    | `no_terminal`                      | resize on a job with no terminal                                                                                                 | start it with `pty`                                             |
 | 409    | `terminal_hung_up`                 | the terminal closed (carries `written`)                                                                                          | read the output; the job is ending                              |
-| 409    | `mark_mismatch`                    | `?mark=` is not this run                                                                                                         | list the jobs; the id was reused                                |
+| 409    | `mark_mismatch`                    | `mark` is not this run (`DELETE ?mark=`; `mark` in a `PATCH` or `stop` body)                                                     | list the jobs; the id was reused                                |
 | 409    | `survivors`                        | the kill left processes behind (carries `survivors`); the job is kept                                                            | stop them, or retry the delete                                  |
 | 409    | `directory_not_empty`              | delete of a non-empty directory                                                                                                  | add `recursive=true`                                            |
 | 409    | `archive_conflict`                 | the tar puts a file over a directory or the reverse                                                                              | fix the tar or the target                                       |

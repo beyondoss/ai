@@ -196,7 +196,7 @@ async fn put_file_that_makes_a_parent_then_runs_out_leaves_no_parent() {
 }
 
 /// A disk that fills while the archive is applied (its stage is made, the parent directories are not): the `507`
-/// says part of the archive is in place, never that nothing changed, and where it does not say so nothing is left.
+/// says part of the archive is in place only when a step ran (none of it, when the first step failed), and where it says neither nothing is left.
 #[tokio::test]
 async fn put_archive_that_runs_out_while_applying_says_it_is_partial() {
     let state = tempfile::tempdir().unwrap();
@@ -217,6 +217,12 @@ async fn put_archive_that_runs_out_while_applying_says_it_is_partial() {
         let body = String::from_utf8_lossy(&a.body).into_owned();
         if body.contains("part of it is in place") {
             partial += 1;
+            assert!(
+                body.contains("next starts"),
+                "the journal finishes it: {body}"
+            );
+        } else if body.contains("none of it is in place") {
+            // The first step failed: the target is as it was, and the journal still applies it all.
             assert!(
                 body.contains("next starts"),
                 "the journal finishes it: {body}"

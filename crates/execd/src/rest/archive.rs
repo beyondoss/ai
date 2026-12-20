@@ -338,10 +338,18 @@ impl Drop for Upload {
 }
 
 async fn run(cmd: std::process::Command) -> Result<(), ApiError> {
+    run_steps(cmd).await.map_err(|(e, _)| e)
+}
+
+/// [`run`], and on failure whether a step of this command had taken effect before it failed.
+async fn run_steps(cmd: std::process::Command) -> Result<(), (ApiError, bool)> {
     match run_cmd(cmd).await {
-        Ok((true, _)) => Ok(()),
-        Ok((false, stderr)) => Err(stderr_error(&stderr)),
-        Err(e) => Err(io_error(&e)),
+        Ok((st, _)) if st.success() => Ok(()),
+        Ok((st, stderr)) => Err((
+            stderr_error(&stderr),
+            st.code() == Some(journal::EXIT_PARTIAL),
+        )),
+        Err(e) => Err((io_error(&e), false)),
     }
 }
 
@@ -618,20 +626,25 @@ fn plan_dir(
     Ok(None)
 }
 
-/// A full disk while the apply runs: earlier steps are already in place, so the target is NOT unchanged. With a
-/// journal the next start finishes the apply (roll-forward); without one, what ran stays.
-fn apply_disk_full(journaled: bool) -> ApiError {
-    let rest = if journaled {
-        "the rest is applied when execd next starts"
+/// A full disk while the apply runs. When a step took effect (`ran`) the target is NOT unchanged; with a journal
+/// the next start finishes the apply (roll-forward), without one what ran stays. When no step ran the target is
+/// as it was, and a journal still applies the whole archive at the next start.
+fn apply_disk_full(journaled: bool, ran: bool) -> ApiError {
+    let state = if ran {
+        "part of it is in place and"
     } else {
-        "the rest is not applied"
+        "none of it is in place and"
+    };
+    let rest = match (journaled, ran) {
+        (true, true) => "the rest is applied when execd next starts",
+        (true, false) => "it is applied when execd next starts",
+        (false, true) => "the rest is not applied",
+        (false, false) => "it is not applied",
     };
     ApiError::new(
         507,
         "disk_full",
-        format!(
-            "no space left on the device while applying the archive: part of it is in place and {rest}"
-        ),
+        format!("no space left on the device while applying the archive: {state} {rest}"),
     )
 }
 
@@ -655,20 +668,23 @@ async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiE
         crate::log_error!("fault archive_apply=exit: exiting after the first step");
         std::process::exit(86);
     }
+    let mut ran = false;
     for chunk in steps.chunks(CHUNK) {
-        if let Err(e) = run(apply_command(ctx, chunk)).await {
-            // Part of the apply ran. The journal stays, so the next start finishes it, and this says so.
+        if let Err((e, ran_here)) = run_steps(apply_command(ctx, chunk)).await {
+            ran |= ran_here;
+            // Part of the apply may have run. The journal stays, so the next start finishes it, and this says so.
             crate::log_error!("archive apply failed, left for roll-forward: {}", e.message);
             let finished_at_restart = up.journal.is_some();
             up.stage = PathBuf::new();
             up.journal = None;
             up.committed = None;
             return Err(if e.status == 507 {
-                apply_disk_full(finished_at_restart)
+                apply_disk_full(finished_at_restart, ran)
             } else {
                 e
             });
         }
+        ran = true;
     }
     let stage = up.stage.clone();
     let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
@@ -678,4 +694,32 @@ async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiE
     up.committed = None;
     up.stage = PathBuf::new();
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// "Part of it is in place" is said only when a step took effect; a full disk at the first step leaves the
+    /// target as it was.
+    #[test]
+    fn a_full_disk_says_partial_only_when_a_step_ran() {
+        for journaled in [true, false] {
+            let ran = apply_disk_full(journaled, true);
+            let none = apply_disk_full(journaled, false);
+            assert_eq!((ran.status, none.status), (507, 507));
+            assert!(
+                ran.message.contains("part of it is in place"),
+                "{}",
+                ran.message
+            );
+            assert!(!none.message.contains("part of it"), "{}", none.message);
+            assert!(
+                none.message.contains("none of it is in place"),
+                "{}",
+                none.message
+            );
+        }
+    }
 }
