@@ -172,3 +172,125 @@ async fn a_stale_mark_never_reads_keeps_or_kills_the_replacement() {
     assert_eq!(a.status, 200, "{:?}", String::from_utf8_lossy(&a.body));
     assert_eq!(row(addr, "j").await["state"], "ended");
 }
+
+// ------------------------------------------------------------------ the answer is the guarded job's
+
+/// A server whose `point` parks while `hold` exists.
+fn parked(point: &str) -> (Execd, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap().keep();
+    let hold = tmp.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let fault = tmp.join("fault");
+    std::fs::write(&fault, format!("{point}={}\n", hold.display())).unwrap();
+    let execd = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    (execd, hold)
+}
+
+async fn start_sleeper(addr: SocketAddr) -> String {
+    post(
+        addr,
+        &[],
+        &json!({"command":"sleep","args":["60"],"job":{"op":"start","scope":"mg","id":"j"}}),
+    )
+    .await
+    .json()["mark"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// With the request parked after its effect, the old incarnation is removed and a replacement starts
+/// under the id; returns the replacement's mark.
+async fn replace_while_parked(
+    rest: &Rest,
+    addr: SocketAddr,
+    hold: &std::path::Path,
+    old_mark: &str,
+) -> String {
+    let parked = hold.with_extension("parked");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !parked.exists() {
+        assert!(Instant::now() < deadline, "the request never parked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    loop {
+        let a = rest
+            .call(
+                "DELETE",
+                &format!("/v1/jobs/j?scope=mg&mark={old_mark}&grace_ms=50"),
+                &[],
+                b"",
+            )
+            .await;
+        if a.status == 204 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old job was not removed: {}",
+            a.status
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let new_mark = start_sleeper(addr).await;
+    assert_ne!(old_mark, new_mark);
+    std::fs::remove_file(hold).unwrap();
+    new_mark
+}
+
+/// A `PATCH` whose mark was current answers the row of the job it patched, even when the job is removed
+/// and a replacement starts before the answer is made (the row is built under the patch's lock).
+#[tokio::test]
+async fn a_patch_answers_the_job_it_patched_not_a_replacement() {
+    let (execd, hold) = parked("patch_after_apply");
+    let addr = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(execd.addr.into(), None);
+    let old_mark = start_sleeper(addr).await;
+    let patching = {
+        let (rest, m) = (rest.clone(), old_mark.clone());
+        tokio::spawn(async move {
+            rest.json(
+                "PATCH",
+                "/v1/jobs/j?scope=mg",
+                &json!({"kept":true,"num":7,"mark":m}),
+            )
+            .await
+        })
+    };
+    let new_mark = replace_while_parked(&rest, addr, &hold, &old_mark).await;
+    let a = patching.await.unwrap();
+    assert_eq!(a.status, 200, "{:?}", String::from_utf8_lossy(&a.body));
+    let v = a.json();
+    assert_eq!(v["mark"], old_mark, "the answer is the patched job's: {v}");
+    assert_ne!(v["mark"], new_mark);
+    assert_eq!(v["num"], 7, "{v}");
+}
+
+/// A successful `stop` answers once its own job has ended, even when that job is removed and a replacement
+/// runs before the wait: the wait is on the stopped job, not on the id (the replacement never ends in time).
+#[tokio::test]
+async fn a_stop_waits_for_the_job_it_stopped_not_a_replacement() {
+    let (execd, hold) = parked("kill_before_answer");
+    let addr = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(execd.addr.into(), None);
+    let old_mark = start_sleeper(addr).await;
+    let stopping = {
+        let (rest, m) = (rest.clone(), old_mark.clone());
+        tokio::spawn(async move {
+            rest.json(
+                "POST",
+                "/v1/jobs/j/stop?scope=mg",
+                &json!({"mark":m,"grace_ms":50}),
+            )
+            .await
+        })
+    };
+    replace_while_parked(&rest, addr, &hold, &old_mark).await;
+    let a = tokio::time::timeout(Duration::from_secs(10), stopping)
+        .await
+        .expect("the stop waited on the replacement")
+        .unwrap();
+    assert_eq!(a.status, 200, "{:?}", String::from_utf8_lossy(&a.body));
+    assert_eq!(a.json()["survivors"], json!([]));
+    assert_eq!(row(addr, "j").await["state"], "running");
+}
