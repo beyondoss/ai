@@ -4,6 +4,7 @@
 
 mod conditional;
 pub mod config;
+mod download;
 pub mod error;
 pub mod http;
 pub mod server;

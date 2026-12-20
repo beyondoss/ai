@@ -976,6 +976,45 @@ async fn upload_and_download_copy_trees_below_the_local_root_only() {
             Some("a.txt")
         );
 
+        // A late collision must not leave any of the earlier entries behind,
+        // whichever order the guest chose for the archive.
+        let conflicts = ["a.txt", "sub/b.bin", "link"];
+        for (i, collision) in conflicts.iter().enumerate() {
+            let name = format!("conflict-{i}");
+            let dir = lroot.join(&name);
+            std::fs::create_dir_all(dir.join(collision)).unwrap();
+            std::fs::write(dir.join(collision).join("keep"), "unrelated").unwrap();
+            let reply = call(
+                peer,
+                "download",
+                json!({"remote_path":dest, "local_dir":name}),
+            )
+            .await;
+            assert_eq!(reply.is_error, Some(true));
+            assert_eq!(
+                std::fs::read(dir.join(collision).join("keep")).unwrap(),
+                b"unrelated"
+            );
+            for other in conflicts.iter().filter(|p| *p != collision) {
+                assert_eq!(
+                    dir.join(other).symlink_metadata().unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        }
+        let existing = lroot.join("back/here");
+        std::fs::write(existing.join("keep"), "untouched").unwrap();
+        std::fs::write(existing.join("a.txt"), "replace me").unwrap();
+        let merged = call(
+            peer,
+            "download",
+            json!({"remote_path":dest, "local_dir":"back/here"}),
+        )
+        .await;
+        assert_eq!(ok(&merged)["files"], 2);
+        assert_eq!(std::fs::read(existing.join("keep")).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(existing.join("a.txt")).unwrap(), b"alpha\n");
+
         // Nothing outside the root is reachable: `..`, an absolute path, a link out.
         for bad in ["../x", "/etc", "escape/x"] {
             let r = call(peer, "upload", json!({"local": bad, "remote_dir": dest})).await;
