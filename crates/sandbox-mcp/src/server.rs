@@ -665,7 +665,17 @@ impl SandboxMcp {
         )
     )]
     async fn exec(&self, Parameters(a): Parameters<ExecArgs>) -> ToolReply {
-        Ok(reply(self.do_exec(a).await))
+        // Preserve the gateway delay for clients waiting on readiness. The command
+        // itself may have side effects, so never retry it here.
+        let mut retry_after = None;
+        let mut result = reply(self.do_exec(a, &mut retry_after).await);
+        if let Some(delay) = retry_after
+            && let Some(body) = result.structured_content.as_mut()
+        {
+            body["error"]["retry_after_s"] = json!(delay);
+            return Ok(rmcp::model::CallToolResult::structured_error(body.take()));
+        }
+        Ok(result)
     }
 
     #[tool(
@@ -887,7 +897,7 @@ impl SandboxMcp {
 }
 
 impl SandboxMcp {
-    async fn do_exec(&self, a: ExecArgs) -> Out {
+    async fn do_exec(&self, a: ExecArgs, retry_after: &mut Option<u32>) -> Out {
         let stdin = match (a.stdin.into_inner(), a.stdin_base64.into_inner()) {
             (Some(_), Some(_)) => {
                 return Err(ToolError::invalid("give stdin or stdin_base64, not both"));
@@ -910,7 +920,11 @@ impl SandboxMcp {
         for (k, v) in a.env.into_inner().unwrap_or_default() {
             cmd = cmd.env(k, v);
         }
-        let r = cmd.run().await?;
+        let r = cmd.run().await.inspect_err(|err| {
+            *retry_after = beyond_sandbox::exec_endpoint::endpoint_status(err)
+                .filter(|s| s.status == 503 && s.retry_after_s > 0)
+                .map(|s| s.retry_after_s);
+        })?;
         let (stdout_enc, stdout) = text_or_base64(r.stdout);
         let (stderr_enc, stderr) = text_or_base64(r.stderr);
         Ok(json!({

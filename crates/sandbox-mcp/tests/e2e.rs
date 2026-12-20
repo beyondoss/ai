@@ -1537,3 +1537,29 @@ async fn job_list_reports_omissions() {
         }
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn exec_reports_service_unavailable_delay_without_replaying() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(DEADLINE, async {
+        for (status, delay, expected) in [(503, "5", json!(5)), (503, "invalid", Value::Null), (403, "5", Value::Null)] {
+            let listener = beyond_test_support::ports::tokio_listener().await;
+            let client = connect(&format!("http://{}",listener.local_addr().unwrap())).await;
+            let request = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap()>0);
+                }
+                let response = format!("HTTP/1.1 {status} Error\r\nRetry-After: {delay}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            };
+            let (result,()) = tokio::join!(call(client.peer(),"exec",json!({"command":"true"})),request);
+            assert_eq!(result.is_error,Some(true));
+            let error = &result.structured_content.unwrap()["error"];
+            assert_eq!(error["retry_after_s"],expected);
+            assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+        }
+    }).await.unwrap();
+}
