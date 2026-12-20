@@ -62,6 +62,9 @@ pub(super) struct Extractor {
     dirs: Vec<(usize, PathBuf, u32, u64)>,
     /// Regular files this archive wrote, as paths below the root: the targets a hard link may name.
     files: HashSet<PathBuf>,
+    // Only a directory declared before any of its children may displace
+    // a pre-existing link. An inferred parent must never do so.
+    pub(super) declared: Option<HashSet<PathBuf>>,
     pub(super) counts: Transfer,
 }
 
@@ -72,6 +75,7 @@ impl Extractor {
             current: None,
             dirs: Vec::new(),
             files: HashSet::new(),
+            declared: None,
             counts: Transfer::default(),
         }
     }
@@ -159,6 +163,9 @@ impl Extractor {
                 if Self::clear(&path)? {
                     // Already a real directory: merge.
                 } else {
+                    if let Some(set) = &mut self.declared {
+                        set.insert(path.clone());
+                    }
                     fs::DirBuilder::new()
                         .mode(0o700)
                         .create(&path)
