@@ -34,7 +34,7 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
 ## Tools
 
 `exec`, `read_file`, `write_file`, `edit_file`, `list_dir`, `stat`, `search`, `mkdir`, `remove_path`, `job_start`, `job_list`,
-`job_output`, `job_attach`, `job_remove`, `job_write`, `job_signal`, `job_kill`; with `SANDBOX_LOCAL_ROOT`, also `upload` and `download` (tar over exec between the server's machine and the sandbox, confined to that directory: paths are relative, `..` is refused, and an existing component that is a link leaving the root is refused). Without it the two routes are removed from the router, so the model never sees a tool that reads or writes its host. Each is one `do_*` method returning `Result<Value, ToolError>`; `reply` turns it into
+`job_output`, `job_attach`, `job_remove`, `job_write`, `job_signal`, `job_kill`; with `SANDBOX_LOCAL_ROOT`, also `upload` and `download` (staged archive PUT for upload, tar over exec for download with staged local installation, confined to that directory: paths are relative, `..` is refused, and an existing component that is a link leaving the root is refused). Without it the two routes are removed from the router, so the model never sees a tool that reads or writes its host. Each is one `do_*` method returning `Result<Value, ToolError>`; `reply` turns it into
 `CallToolResult::structured` (`isError: false`) or `structured_error` with `{"error": {"kind", "detail"}}`.
 
 - **MCP annotations.** Every tool carries `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`

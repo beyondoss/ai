@@ -772,7 +772,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "upload",
-        description = "Copy a directory or file of the server's machine (a path under its local root) into a sandbox directory, as a tar stream: modes, symlinks and empty directories survive, large trees go in chunks. Returns files, dirs, links and bytes. Merges into a destination that exists; a destination that is a file fails with not_a_directory.",
+        description = "Copy a directory or file of the server's machine (a path under its local root) into a sandbox directory, as a tar stream: modes, symlinks and empty directories survive, large trees stream to a staged guest archive. On conflict, inspect file and directory collisions. Unsupported guests refuse the transfer. Returns files, dirs, links and bytes. Merges into a destination that exists; a destination that is a file fails with not_a_directory.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1240,8 +1240,54 @@ impl SandboxMcp {
             beyond_sandbox::Sources::Paths(vec![local])
         };
         let t = self.target().await?;
-        let r = t.sandbox.upload(sources, &a.remote_dir).await?;
-        Ok(transfer(r))
+        use beyond_sandbox::bulk::{ArchiveUpload, upload_staged};
+        let unsupported = || {
+            ToolError::new(
+                "unsupported",
+                "Upload requires guest archive support. No shell fallback.",
+            )
+        };
+        let unknown = || {
+            ToolError::new(
+                "transport",
+                "Upload outcome unknown. Inspect the destination before retrying.",
+            )
+        };
+        let response = match upload_staged(&t.http, sources, &a.remote_dir).await {
+            Ok(ArchiveUpload::Applied(counts)) => return Ok(transfer(counts)),
+            Ok(ArchiveUpload::Rejected(r)) => r,
+            Err(beyond_sandbox::BulkError::Io(e))
+                if e.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                return Err(unsupported());
+            }
+            Err(beyond_sandbox::BulkError::Io(e)) if e.kind() == std::io::ErrorKind::Other => {
+                return Err(unknown());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
+        Err(match (response.status, body["error"]["code"].as_str()) {
+            (409, Some("archive_conflict")) => ToolError::new(
+                "conflict",
+                "Upload refused. A directory conflicts with a non-directory. Choose a clean destination or resolve the collision.",
+            ),
+            (_, Some("not_a_directory")) => ToolError::new(
+                "not_a_directory",
+                "The destination or a parent is not a directory.",
+            ),
+            (404, _) | (405, _) | (501, _) => unsupported(),
+            (401, _) => ToolError::new("auth", "Guest authentication failed"),
+            (403, _) => ToolError::new("permission_denied", "Guest denied the upload"),
+            (400, Some("invalid_archive")) => {
+                ToolError::new("protocol", "Guest refused an invalid archive.")
+            }
+            (507, _) => ToolError::new(
+                "io",
+                "Guest disk full. Inspect the destination before retrying.",
+            ),
+            _ => unknown(),
+        })
     }
 
     async fn do_download(&self, a: DownloadArgs) -> Out {

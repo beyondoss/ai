@@ -79,18 +79,45 @@ impl HttpExecRunner {
         Ok(url)
     }
 
+    pub(crate) async fn put_archive(
+        &self,
+        path: &str,
+        body: reqwest::Body,
+    ) -> io::Result<FileResponse> {
+        let mut url = self.file_url(path, false)?;
+        url.set_path("/v1/files/archive");
+        let request = self
+            .client
+            .put(url)
+            .header(header::CONTENT_TYPE, "application/x-tar")
+            .body(body);
+        self.send_with_timeout(request, 64 * 1024, false, crate::bulk::BULK_TIMEOUT)
+            .await
+    }
+
     async fn send_file_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        cap: usize,
+        reading: bool,
+    ) -> io::Result<FileResponse> {
+        self.send_with_timeout(request, cap, reading, Duration::from_secs(60))
+            .await
+    }
+
+    async fn send_with_timeout(
         &self,
         mut request: reqwest::RequestBuilder,
         cap: usize,
         reading: bool,
+        timeout: Duration,
     ) -> io::Result<FileResponse> {
         for (name, value) in &self.headers {
             request = request.header(name.as_str(), value.as_str());
         }
         let request = request
             .header(header::CACHE_CONTROL, "no-cache")
-            .timeout(Duration::from_secs(60));
+            .timeout(timeout);
         // Only a read can renew a command-sourced bearer and repeat. Never
         // clone or replay a mutation, even when a response is lost or ambiguous.
         let response = if let Some(auth) = &self.auth {
