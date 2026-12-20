@@ -6,7 +6,9 @@ ai = `/home/jared/ai/crates/...`: `sandbox/src/fs.rs`, `sandbox/src/fs/shell.rs`
 
 ---
 
-## 1. Beyond native routes
+## 1. Beyond native routes (retired)
+
+Historical. These Beyond `/files` routes are retired; the table below records what they did, not what execd does. execd's `/v1/files` follows symlinks wherever they point (`GUIDE.md`, `fsops.rs` `resolve_leaf`), so every "refuses symlinks", "no symlinks" and `invalid_path` on a symlink target below describes the retired routes only.
 
 Routing: `ROUTES` = `/openapi.json`, `/capabilities`, `/files`, `/files/stat`, `/files/list`, `/files/search` (B:guest_routes.rs:17-24). Hook is installed in `B:main.rs:324` with root = execd workdir (`SANDBOX_EXEC_WORKDIR`, `main.rs:56,235`). Methods: GET everywhere, PUT only on `/files`; else 405 `{"error":"method_not_allowed"}` + `Allow: GET, PUT` or `GET` (B:files.rs:61-71). No HEAD, no DELETE/POST/PATCH.
 
