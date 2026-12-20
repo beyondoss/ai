@@ -54,6 +54,7 @@ type Out = Result<Value, ToolError>;
 
 /// A connected sandbox, with what the capabilities resource needs from it.
 struct Target {
+    native_files: std::sync::atomic::AtomicBool,
     http: Arc<HttpExec>,
     sandbox: Sandbox,
     /// File helpers whose probe results were overridden (`SANDBOX_CAPS`); `None` otherwise.
@@ -214,6 +215,11 @@ pub struct ReadFileArgs {
     encoding: Opt<String>,
 }
 
+// An explicit null must never silently remove a write guard.
+fn deserialize_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Opt<String>, D::Error> {
+    String::deserialize(d).map(|s| Opt(Some(s)))
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteFileArgs {
@@ -223,12 +229,14 @@ pub struct WriteFileArgs {
     content: Opt<String>,
     /// The new contents as base64, for binary files.
     content_base64: Opt<String>,
-    /// Write only if the file's mtime is still this: the `mtime` that `stat` returned, fraction
-    /// included. If the file changed since (or was removed), nothing is written and the call fails
-    /// with kind `conflict`. Leave out to write unconditionally.
+    /// Replace only the exact version from read_file. On conflict, read again and reconcile.
+    #[serde(default, deserialize_with = "deserialize_version")]
+    #[schemars(with = "Opt<String>")]
+    if_version: Opt<String>,
+    /// Compare only the mtime from stat. Equal timestamps can hide edits. Prefer if_version.
     if_unchanged_since: Opt<f64>,
     /// Write only if no file exists at `path` yet (kind `conflict` if one does). Default false.
-    /// Not combinable with `if_unchanged_since`.
+    /// Use at most one of create_only, if_version and if_unchanged_since.
     create_only: Opt<bool>,
     /// Create missing parent directories (`mkdir -p`). Default true. With false, a missing parent
     /// fails with kind `not_found` and a detail naming the directory.
@@ -596,6 +604,7 @@ impl SandboxMcp {
         let sandbox = Sandbox::over(http.clone()).await?;
         let files = override_caps(&sandbox, &c.caps).await?;
         let target = Arc::new(Target {
+            native_files: Default::default(),
             http,
             sandbox,
             files,
@@ -812,7 +821,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "read_file",
-        description = "Read bytes of a file. Returns content, encoding (utf8, or base64 when the bytes are not UTF-8), bytes, eof and next_offset. At most max bytes (default 131072) come back: if eof is false, call again with offset = next_offset. Fails with not_found, is_directory or permission_denied.",
+        description = "Read bytes of a file. Returns content, encoding (utf8, or base64 when the bytes are not UTF-8), bytes, eof and next_offset. When present, pass version to write_file as if_version for safe replacement. Restart paged reads if version changes. At most max bytes (default 131072) come back: if eof is false, call again with offset = next_offset. Fails with not_found, is_directory or permission_denied.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn read_file(&self, Parameters(a): Parameters<ReadFileArgs>) -> ToolReply {
@@ -821,7 +830,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "write_file",
-        description = "Write content or content_base64 atomically, preserving permissions. Missing parents are created by default. For partial changes use edit_file. create_only requires an absent file. if_unchanged_since checks the mtime from stat. Both guards require native execd conditional files. On conflict read again. On unsupported stop instead of dropping a guard.",
+        description = "Write content or content_base64 atomically, preserving permissions. Missing parents are created by default. For partial changes use edit_file. create_only requires an absent file. Prefer if_version from read_file for replacement. if_unchanged_since only checks mtime. Choose one guard. Guards require native execd conditional files. On conflict read again. On unsupported stop instead of dropping a guard.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1072,20 +1081,64 @@ impl SandboxMcp {
         let offset = a.offset.unwrap_or(0);
         let max = a.max.map_or(DEFAULT_READ_MAX, count);
         let t = self.target().await?;
-        let bytes = t
-            .files()
-            .read_bytes(Path::new(&a.path), offset, max)
-            .await?;
+        let native = if max == 0 {
+            None
+        } else {
+            match t.http.read_file_window(&a.path, offset, max).await {
+                Ok(r) if matches!(r.status, 200 | 206) => Some(r),
+                Ok(r) if matches!(r.status, 401 | 403) => {
+                    let body = serde_json::from_slice::<Value>(&r.body).unwrap_or_default();
+                    if r.status == 403 && body["error"]["code"] == "permission_denied" {
+                        // Match the SDK's visibility check. A non-searchable
+                        // parent hides its children. Never retry the read.
+                        if matches!(t.files().stat(Path::new(&a.path)).await, Ok(None)) {
+                            return Err(ToolError::new(
+                                "not_found",
+                                "File is missing or its parent is inaccessible",
+                            ));
+                        }
+                        return Err(ToolError::new("permission_denied", "File access denied"));
+                    }
+                    return Err(ToolError::new("auth", "Guest authentication failed"));
+                }
+                Ok(_) => None,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    None
+                }
+                Err(_) => return Err(ToolError::new("transport", "Could not read file window")),
+            }
+        };
+        let (bytes, tag) = match native {
+            Some(r) => (r.body, r.tag),
+            // Legacy reads cannot establish an exact version. Never attach a separate stat.
+            None => (
+                t.files()
+                    .read_bytes(Path::new(&a.path), offset, max)
+                    .await?,
+                None,
+            ),
+        };
         let (encoding, content, used) = payload(&bytes, a.encoding.as_deref())?;
-        Ok(json!({
+        let mut result = json!({
             "path": a.path,
             "encoding": encoding,
             "content": content,
             "offset": offset,
             "bytes": used,
-            "next_offset": offset + used as u64,
-            "eof": bytes.len() < max,
-        }))
+            "next_offset": offset.saturating_add(used as u64),
+            "eof": bytes.len() < max && used==bytes.len(),
+        });
+        if let Some(tag) = tag.filter(|s| s.len() == 34) {
+            t.native_files
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            result["version"] = json!(&tag[1..33]);
+        }
+        Ok(result)
     }
 
     async fn do_write(&self, a: WriteFileArgs) -> Out {
@@ -1102,9 +1155,22 @@ impl SandboxMcp {
         let n = bytes.len();
         let create_only = a.create_only.unwrap_or(false);
         let expected = a.if_unchanged_since.into_inner();
-        if create_only && expected.is_some() {
+        let version = a.if_version.into_inner();
+        if version
+            .as_deref()
+            .is_some_and(|v| v.len() != 32 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return Err(ToolError::invalid(
-                "give if_unchanged_since or create_only, not both",
+                "if_version must be a version from read_file",
+            ));
+        }
+        if usize::from(create_only)
+            + usize::from(expected.is_some())
+            + usize::from(version.is_some())
+            > 1
+        {
+            return Err(ToolError::invalid(
+                "choose one of if_version, if_unchanged_since or create_only",
             ));
         }
         if expected.is_some_and(|s| {
@@ -1147,6 +1213,22 @@ impl SandboxMcp {
             conditional::request(&t.http, &a.path, FileRequest::Create(bytes))
                 .await
                 .map_err(parent_error)?;
+        } else if let Some(version) = version {
+            // A version may arrive from a different session. Probe an unknown
+            // guest before sending data. Always use the caller's original tag.
+            if !t.native_files.load(std::sync::atomic::Ordering::Relaxed) {
+                match conditional::request(&t.http, &a.path, FileRequest::Stat).await {
+                    Ok(_) => t
+                        .native_files
+                        .store(true, std::sync::atomic::Ordering::Relaxed),
+                    Err(e) if matches!(e.kind, "not_found" | "not_a_directory") => {
+                        return Err(conditional::conflict(false));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let tag = format!("\"{version}\"");
+            conditional::request(&t.http, &a.path, FileRequest::Replace(&tag, bytes)).await?;
         } else if let Some(mtime) = expected {
             // Pin the version first. Compare with the same clock and precision as
             // the stat tool, then let execd reject any intervening replacement.

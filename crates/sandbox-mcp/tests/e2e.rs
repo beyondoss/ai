@@ -1320,7 +1320,16 @@ async fn guarded_files_refuse_an_exec_only_endpoint_without_mutation() {
     let missing = dir.path().join("new");
     ok(&call(p, "write_file", json!({"path":file,"content":"plain"})).await);
     let st = call(p, "stat", json!({"path":file})).await;
+    assert!(
+        ok(&call(p, "read_file", json!({"path":file})).await)
+            .get("version")
+            .is_none()
+    );
     for (tool, args) in [
+        (
+            "write_file",
+            json!({"path":file,"if_version":"a".repeat(32),"content":"edited"}),
+        ),
         ("remove_path", json!({"path":file})),
         (
             "edit_file",
@@ -1835,4 +1844,92 @@ async fn unsupported_or_ambiguous_run_controls_never_fall_back() {
             assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
         }
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn exact_file_version_tracks_read_bytes_even_when_mtime_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = execd::serve(
+        beyond_test_support::ports::tokio_listener().await,
+        execd::Options::new(dir.path()),
+    )
+    .unwrap();
+    let client = connect(&format!("http://{}/", server.local_addr())).await;
+    let p = client.peer();
+    let path = "a +?.txt";
+    let file = dir.path().join(path);
+    std::fs::write(&file, "first").unwrap();
+    let time = file.metadata().unwrap().modified().unwrap();
+    let read = call(p, "read_file", json!({"path":path})).await;
+    let version = &ok(&read)["version"];
+    assert_eq!(version.as_str().unwrap().len(), 32);
+    let page = call(p, "read_file", json!({"path":path,"offset":1,"max":3})).await;
+    assert_eq!(ok(&page)["version"], *version);
+    assert_eq!(ok(&page)["content"], "irs");
+    for guard in [
+        json!({"if_version":"*"}),
+        json!({"if_version":""}),
+        json!({"if_version":version,"create_only":true}),
+        json!({"if_version":version,"if_unchanged_since":1}),
+    ] {
+        let mut args = guard;
+        args["path"] = json!(path);
+        args["content"] = json!("wrong");
+        assert_eq!(call(p, "write_file", args).await.is_error, Some(true));
+        assert_eq!(std::fs::read(&file).unwrap(), b"first");
+    }
+    std::fs::write(&file, "other").unwrap();
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let stale = call(
+        p,
+        "write_file",
+        json!({"path":path,"if_version":version,"content":"lost"}),
+    )
+    .await;
+    assert_eq!(error_kind(&stale), "conflict");
+    assert_eq!(std::fs::read(&file).unwrap(), b"other");
+    let fresh = call(p, "read_file", json!({"path":path})).await;
+    ok(&call(
+        p,
+        "write_file",
+        json!({"path":path,"if_version":ok(&fresh)["version"],"content":""}),
+    )
+    .await);
+    let empty = call(p, "read_file", json!({"path":path})).await;
+    assert_eq!(ok(&empty)["content"], "");
+    assert!(ok(&empty)["version"].is_string());
+    std::fs::remove_file(&file).unwrap();
+    let deleted = call(
+        p,
+        "write_file",
+        json!({"path":path,"if_version":ok(&empty)["version"],"content":"wrong"}),
+    )
+    .await;
+    assert_eq!(error_kind(&deleted), "conflict");
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn read_distinguishes_an_invisible_child_from_a_visible_unreadable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mock) = sandbox().await;
+    let client = connect(&mock.url).await;
+    let parent = dir.path().join("private");
+    let child = parent.join("file");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::write(&child, b"test").unwrap();
+    for (path, expected) in [(&parent, "not_found"), (&child, "permission_denied")] {
+        let mode = path.metadata().unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner may still be able to open it.
+        let denied = std::fs::File::open(&child).is_err();
+        let result = call(client.peer(), "read_file", json!({"path":child})).await;
+        std::fs::set_permissions(path, mode).unwrap();
+        if denied {
+            assert_eq!(error_kind(&result), expected);
+        }
+    }
 }

@@ -15,6 +15,7 @@ pub struct FileResponse {
     pub status: u16,
     pub tag: Option<String>,
     pub body: Vec<u8>,
+    pub content_range: Option<String>,
 }
 
 impl HttpExecRunner {
@@ -52,6 +53,54 @@ impl HttpExecRunner {
             }
         };
         self.send_native_request(request, cap, reading).await
+    }
+
+    /// Read a byte window with its own validator. An empty file has no
+    /// satisfiable range, so request it again with a bounded full GET.
+    pub async fn read_file_window(
+        &self,
+        path: &str,
+        offset: u64,
+        max: usize,
+    ) -> io::Result<FileResponse> {
+        if max == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let url = self.file_url(path, false)?;
+        let cap = max.min(self.max_response_bytes).max(65536);
+        let end = offset.saturating_add(max as u64 - 1);
+        let request = self
+            .client
+            .get(url.clone())
+            .header(header::RANGE, format!("bytes={offset}-{end}"));
+        let mut r = self.send_native_request(request, cap, true).await?;
+        if r.status == 416 && offset == 0 {
+            r = self
+                .send_native_request(self.client.get(url), cap, true)
+                .await?;
+        }
+        let valid = match r.status {
+            200 => offset == 0 && r.body.len() <= max,
+            206 => {
+                let last = offset
+                    .checked_add(r.body.len() as u64)
+                    .and_then(|n| n.checked_sub(1));
+                !r.body.is_empty()
+                    && last.is_some_and(|n| {
+                        n <= end
+                            && r.content_range
+                                .as_deref()
+                                .and_then(|v| v.strip_prefix(&format!("bytes {offset}-{n}/")))
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .is_some_and(|total| total > n)
+                    })
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(r)
     }
 
     /// Remove the current path, without a version guard. Never replay a deletion:
@@ -201,11 +250,21 @@ impl HttpExecRunner {
             .and_then(|v| v.to_str().ok())
             .filter(|s| valid_tag(s) && tags.next().is_none())
             .map(str::to_owned);
+        let content_range = response
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned);
         let (body, cut) = self.read_capped_to(response, cap).await?;
         if cut {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        Ok(FileResponse { status, tag, body })
+        Ok(FileResponse {
+            status,
+            tag,
+            body,
+            content_range,
+        })
     }
 }
 
