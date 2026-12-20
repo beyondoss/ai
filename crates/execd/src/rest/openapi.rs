@@ -142,6 +142,19 @@ mod tests {
         }
     }
 
+    /// A file or archive write streams to disk with no size limit; the disk is the bound (`507`). The
+    /// document must not promise a `413` the server never sends (`tests/rest_files.rs`
+    /// `put_has_no_size_limit_below_the_disk` holds the behaviour).
+    #[test]
+    fn a_file_write_documents_no_413() {
+        let d = doc();
+        for p in ["/v1/files", "/v1/files/archive"] {
+            let r = &d["paths"][p]["put"]["responses"];
+            assert!(r.get("413").is_none(), "PUT {p} documents a 413");
+            assert!(r.get("507").is_some(), "PUT {p} lacks its 507");
+        }
+    }
+
     /// The document is OpenAPI 3.0.x: it parses into the spec's own types, every `$ref` resolves,
     /// every operation has a summary, an id and responses, and every `/v1` operation lists its
     /// error codes.
