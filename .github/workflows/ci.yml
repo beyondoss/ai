@@ -99,7 +99,7 @@ jobs:
   archive:
     name: build tests
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -145,7 +145,7 @@ jobs:
     # run again — as their own shard, so a hang there names itself instead of hiding another's.
     name: test (${{ matrix.name }})
     needs: [archive, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -510,7 +510,7 @@ jobs:
   mcp-events-conformance:
     name: mcp events conformance
     needs: changes
-    if: needs.changes.outputs.agent == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.agent == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -612,7 +612,7 @@ jobs:
   execd-arm64:
     name: execd (arm64)
     needs: changes
-    if: needs.changes.outputs.execd == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.execd == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -651,7 +651,7 @@ jobs:
   clients:
     name: sandbox clients (matrix)
     needs: changes
-    if: needs.changes.outputs.clients == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.clients == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -692,7 +692,7 @@ jobs:
   mcp-apps-interop:
     name: mcp apps interop
     needs: changes
-    if: needs.changes.outputs.mcpapps == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.mcpapps == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -726,7 +726,7 @@ jobs:
   sdk-ts:
     name: sdk-ts
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -757,7 +757,7 @@ jobs:
   sdk-python:
     name: sdk-python
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -780,7 +780,7 @@ jobs:
   verus:
     name: verus (kernel proofs)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -813,8 +813,8 @@ jobs:
   # run added about an hour to every gateway change. The full mutation sweep is weekly (deep.yml).
   # Single required status check. Branch protection can require just `Check`; it stays green only if
   # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `clients`, `mcp-apps-interop` and `mcp-events-conformance` may be
-  # skipped on any event (each must pass only when it ran: the change touched dependencies / execd), and `gateway-stress` and
-  # `build` may be skipped on a pull_request only (they run in the merge queue, so every commit that
+  # skipped on any event (each must pass only when it ran: the change touched dependencies / execd), and the heavy jobs (`archive`, `test`, `verus`, `sdk-ts`,
+  # `sdk-python`, `gateway-stress`, `build`) may be skipped on a pull_request only (they run in the merge queue, so every commit that
   # reaches main passed them). Cheap (no build), and keeps the required-check name stable.
   Check:
     name: Check
@@ -828,8 +828,9 @@ jobs:
           CODE: ${{ needs.changes.outputs.code }}
         run: |
           echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }}"
-          # gateway-stress and build are skipped on a pull_request and nowhere else: a skip on the
-          # merge queue or a dispatch is a job that never ran, which must not read as green.
+          # The heavy jobs (archive, test, verus, sdk-ts, sdk-python, gateway-stress, build) are skipped on a
+          # pull_request and nowhere else: they run once, in the merge queue, on the commit that lands. A skip
+          # on the merge queue or a dispatch is a job that never ran, which must not read as green.
           pr_only() { [ "$1" = "success" ] || { [ "$EVENT" = pull_request ] && [ "$1" = "skipped" ]; } || docs_skip "$1"; }
           # A docs-only change (`changes` says code=false) skips the Rust, SDK and proof jobs. The skip
           # is accepted only then: with code=true (or an empty/failed `changes`) a skipped job is a
@@ -838,14 +839,14 @@ jobs:
           ran() { [ "$1" = "success" ] || docs_skip "$1"; }
           [ "${{ needs.fmt.result }}" = "success" ] \
             && ran "${{ needs.clippy.result }}" \
-            && ran "${{ needs.verus.result }}" \
-            && ran "${{ needs.archive.result }}" \
-            && ran "${{ needs.test.result }}" \
+            && pr_only "${{ needs.verus.result }}" \
+            && pr_only "${{ needs.archive.result }}" \
+            && pr_only "${{ needs.test.result }}" \
             && pr_only "${{ needs.gateway-stress.result }}" \
             && pr_only "${{ needs.build.result }}" \
             && [ "${{ needs.changes.result }}" = "success" ] \
-            && ran "${{ needs.sdk-ts.result }}" \
-            && ran "${{ needs.sdk-python.result }}" \
+            && pr_only "${{ needs.sdk-ts.result }}" \
+            && pr_only "${{ needs.sdk-python.result }}" \
             && { [ "${{ needs.advisories.result }}" = "success" ] || [ "${{ needs.advisories.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
