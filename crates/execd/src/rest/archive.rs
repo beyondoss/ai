@@ -626,20 +626,25 @@ fn plan_dir(
     Ok(None)
 }
 
-/// A full disk while the apply runs: earlier steps are already in place, so the target is NOT unchanged. With a
-/// journal the next start finishes the apply (roll-forward); without one, what ran stays.
-fn apply_disk_full(journaled: bool, _ran: bool) -> ApiError {
-    let rest = if journaled {
-        "the rest is applied when execd next starts"
+/// A full disk while the apply runs. When a step took effect (`ran`) the target is NOT unchanged; with a journal
+/// the next start finishes the apply (roll-forward), without one what ran stays. When no step ran the target is
+/// as it was, and a journal still applies the whole archive at the next start.
+fn apply_disk_full(journaled: bool, ran: bool) -> ApiError {
+    let state = if ran {
+        "part of it is in place and"
     } else {
-        "the rest is not applied"
+        "none of it is in place and"
+    };
+    let rest = match (journaled, ran) {
+        (true, true) => "the rest is applied when execd next starts",
+        (true, false) => "it is applied when execd next starts",
+        (false, true) => "the rest is not applied",
+        (false, false) => "it is not applied",
     };
     ApiError::new(
         507,
         "disk_full",
-        format!(
-            "no space left on the device while applying the archive: part of it is in place and {rest}"
-        ),
+        format!("no space left on the device while applying the archive: {state} {rest}"),
     )
 }
 

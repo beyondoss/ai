@@ -576,7 +576,13 @@ fn make_parents(dir: &Path) -> Result<(), FsErr> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
             Err(e) => {
                 for d in made.iter().rev() {
-                    let _ = rollback_dir(d);
+                    if let Some(re) = rollback_dir(d) {
+                        crate::log_error!(
+                            "write: could not remove the parent {} made for a refused write: {}",
+                            d.display(),
+                            crate::exec::strip_os_code(&re)
+                        );
+                    }
                 }
                 return Err(if e.kind() == io::ErrorKind::AlreadyExists {
                     FsErr::NotADirectory
@@ -594,13 +600,31 @@ fn make_parents(dir: &Path) -> Result<(), FsErr> {
     }
 }
 
-/// Remove a directory `make_parents` made, for a refused write. Pre-fix shape: every error is swallowed.
+/// Remove a directory `make_parents` made, for a refused write. Gone (`ENOENT`) and in use (`ENOTEMPTY`: a
+/// concurrent writer adopted it and has put something in it) are benign: the directory is not ours to remove any
+/// more. Any other refusal is returned for the caller to make visible; the write's own error still wins.
 fn rollback_dir(d: &Path) -> Option<io::Error> {
-    let _ = std::fs::remove_dir(d);
-    None
+    match std::fs::remove_dir(d) {
+        Ok(()) => None,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            None
+        }
+        Err(e) => Some(e),
+    }
 }
 
-/// Create the temporary file, making the missing parents first when there are none.
+/// Attempts to open the temporary file while parents are made and removed under us.
+const OPEN_ATTEMPTS: usize = 8;
+
+/// Create the temporary file, making the missing parents first when there are none. A writer that adopted a
+/// directory another writer made can have it rolled back (removed while still empty) before its own file is
+/// in it. The rollback is not made to wait for adopters: the adopter makes the parents again and retries. After
+/// `OPEN_ATTEMPTS` the loss is reported, not retried forever.
 fn open_tmp(
     tmp_path: &Path,
     mut make: impl FnMut() -> Result<(), FsErr>,
@@ -612,13 +636,13 @@ fn open_tmp(
             .mode(0o666)
             .open(tmp_path)
     };
-    match open() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            make()?;
-            Ok(open()?)
+    for _ in 1..OPEN_ATTEMPTS {
+        match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => make()?,
+            r => return Ok(r?),
         }
-        r => Ok(r?),
     }
+    Ok(open()?)
 }
 
 /// A temporary file that is removed unless it was committed.
