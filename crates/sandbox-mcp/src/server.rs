@@ -1362,7 +1362,18 @@ impl SandboxMcp {
     async fn do_download(&self, a: DownloadArgs) -> Out {
         let local = self.local_path(&a.local_dir)?;
         let t = self.target().await?;
-        let r = t.sandbox.download(&a.remote_path, &local).await?;
+        let stage = crate::download::Download::stage(&local)?;
+        let (r, declared) = beyond_sandbox::bulk::download_staged(
+            t.sandbox.raw().as_ref(),
+            &a.remote_path,
+            stage.path(),
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || stage.commit(&declared))
+            .await
+            .map_err(|_| {
+                ToolError::new("io", "Inspect the local destination before retrying.")
+            })??;
         Ok(transfer(r))
     }
 

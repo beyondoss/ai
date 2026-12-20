@@ -600,6 +600,27 @@ pub async fn download(
     remote_path: &str,
     local_dir: &Path,
 ) -> Result<Transfer, BulkError> {
+    download_inner(exec, remote_path, local_dir, false)
+        .await
+        .map(|r| r.0)
+}
+
+/// Download to an empty stage, recording which directories were explicitly
+/// introduced by the archive before any members underneath them.
+pub async fn download_staged(
+    exec: &dyn CommandRunner,
+    remote_path: &str,
+    local_dir: &Path,
+) -> Result<(Transfer, std::collections::HashSet<PathBuf>), BulkError> {
+    download_inner(exec, remote_path, local_dir, true).await
+}
+
+async fn download_inner(
+    exec: &dyn CommandRunner,
+    remote_path: &str,
+    local_dir: &Path,
+    staged: bool,
+) -> Result<(Transfer, std::collections::HashSet<PathBuf>), BulkError> {
     remote_path_check(remote_path)?;
     fs::create_dir_all(local_dir).map_err(|e| local_err(local_dir, e))?;
     // The command's stdout goes down a bounded channel to a blocking thread that reads it as a tar
@@ -611,6 +632,9 @@ pub async fn download(
         let (bad, root) = (bad.clone(), local_dir.to_path_buf());
         tokio::task::spawn_blocking(move || {
             let mut ex = Extractor::new(&root);
+            if staged {
+                ex.declared = Some(Default::default());
+            }
             let r = extract_stream(
                 ChanReader {
                     rx,
@@ -623,6 +647,7 @@ pub async fn download(
                 bad.notify_one();
             }
             r.and_then(|()| ex.finish())
+                .map(|counts| (counts, ex.declared.unwrap_or_default()))
         })
     };
     let feed = |b: &[u8]| {
