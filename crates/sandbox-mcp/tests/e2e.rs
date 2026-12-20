@@ -1563,3 +1563,139 @@ async fn exec_reports_service_unavailable_delay_without_replaying() {
         }
     }).await.unwrap();
 }
+
+fn embedded_control(url: String) -> sandbox_mcp::SandboxMcp {
+    sandbox_mcp::SandboxMcp::new(sandbox_mcp::Config {
+        url,
+        token: sandbox_mcp::config::Token::None,
+        traffic_token: None,
+        jobs_scope: "mcp".into(),
+        caps: Default::default(),
+        listen: None,
+        insecure_no_auth: false,
+        local_root: None,
+    })
+}
+
+#[tokio::test]
+async fn controls_leave_a_reused_job_alone() {
+    use sandbox_mcp::server::RunAction::{Remove, Stop};
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let server = execd::serve(
+            beyond_test_support::ports::tokio_listener().await,
+            execd::Options::new(root.path()),
+        )
+        .unwrap();
+        let url = format!("http://{}/exec", server.local_addr());
+        let a = connect(&url).await;
+        let embedded = embedded_control(url);
+        let args = json!({"scope":"run","id":"worker","command":"sleep 60"});
+        let first = call(a.peer(), "job_start", args.clone()).await;
+        let old = ok(&first)["mark"].as_str().unwrap();
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Remove)
+                .await
+                .unwrap_err()
+                .kind,
+            "running"
+        );
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Stop)
+                .await
+                .unwrap()["state"],
+            "ended"
+        );
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Remove)
+                .await
+                .unwrap()["state"],
+            "removed"
+        );
+        let next = call(a.peer(), "job_start", args).await;
+        let new = ok(&next)["mark"].as_str().unwrap();
+        assert_ne!(old, new);
+        for action in [Remove, Stop] {
+            assert_eq!(
+                embedded
+                    .control_run("run", "worker", old, action)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                "stale_run"
+            );
+        }
+        let listed = call(a.peer(), "job_list", json!({"scope":"run"})).await;
+        assert_eq!(ok(&listed)["jobs"][0]["state"], "running");
+        embedded
+            .control_run("run", "worker", new, Stop)
+            .await
+            .unwrap();
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Remove)
+                .await
+                .unwrap_err()
+                .kind,
+            "stale_run"
+        );
+        embedded
+            .control_run("run", "worker", new, Remove)
+            .await
+            .unwrap();
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", new, Stop)
+                .await
+                .unwrap_err()
+                .kind,
+            "run_not_found"
+        );
+        a.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_or_ambiguous_run_controls_never_fall_back() {
+    use sandbox_mcp::server::RunAction::{Remove, Stop};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(DEADLINE, async {
+        for (action,status,body,expected) in [
+            (Remove,404,json!({"error":{"code":"not_found"}}),"unsupported"),
+            (Stop,400,json!({"error":{"code":"invalid_request"}}),"unsupported"),
+            (Stop,200,json!({"survivors":["worker"]}),"survivors"),
+            (Stop,200,json!({}),"transport"),
+            (Stop,503,json!({}),"transport"),
+        ] {
+            let listener=beyond_test_support::ports::tokio_listener().await;
+            let client=embedded_control(format!("http://{}/exec",listener.local_addr().unwrap()));
+            let request=async {
+                let (stream,_)=listener.accept().await.unwrap();
+                let mut reader=BufReader::new(stream);
+                let mut h=String::new();
+                while !h.ends_with("\r\n\r\n"){ assert!(reader.read_line(&mut h).await.unwrap()>0); }
+                match action{
+                    Remove=>assert!(h.starts_with("GET /v1/jobs/worker?scope=run ")),
+                    Stop=>{
+                        assert!(h.starts_with("POST /v1/jobs/worker/stop?scope=run "));
+                        let mut payload=[0;14];
+                        reader.read_exact(&mut payload).await.unwrap();
+                        assert_eq!(&payload,br#"{"mark":"abc"}"#);
+                    }
+                }
+                let text=body.to_string();
+                let response=format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len());
+                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            };
+            let (result,())=tokio::join!(client.control_run("run","worker","abc",action),request);
+            assert_eq!(result.unwrap_err().kind,expected);
+            assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+        }
+    }).await.unwrap();
+}
