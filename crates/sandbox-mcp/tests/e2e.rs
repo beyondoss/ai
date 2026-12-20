@@ -1481,6 +1481,64 @@ async fn marked_poll_recovers_running_output_and_rejects_empty_mark() {
 }
 
 #[tokio::test]
+async fn keyed_job_start_recovers_the_run_across_clients() {
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let server = execd::serve(
+            beyond_test_support::ports::tokio_listener().await,
+            execd::Options::new(root.path()),
+        )
+        .unwrap();
+        let url = format!("http://{}/exec", server.local_addr());
+        let a = connect(&url).await;
+        let b = connect(&url).await;
+        let args = json!({"command":"printf x >> receipt","idempotency_key":"first.request:123"});
+        let first = call(a.peer(), "job_start", args.clone()).await;
+        let second = call(b.peer(), "job_start", args.clone()).await;
+        assert_eq!(ok(&first)["id"], ok(&second)["id"]);
+        assert_eq!(ok(&first)["mark"], ok(&second)["mark"]);
+        let mut changed = args.clone();
+        changed["command"] = json!("printf y >> receipt");
+        assert_eq!(
+            call(b.peer(), "job_start", changed).await.is_error,
+            Some(true)
+        );
+        let mut explicit = args;
+        explicit["id"] = json!("explicit");
+        explicit["idempotency_key"] = json!("another-key");
+        assert_eq!(
+            ok(&call(b.peer(), "job_start", explicit).await)["id"],
+            "explicit"
+        );
+        let one = call(a.peer(), "job_start", json!({"command":"true"})).await;
+        let two = call(a.peer(), "job_start", json!({"command":"true"})).await;
+        assert_ne!(ok(&one)["id"], ok(&two)["id"]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn job_list_reports_omissions() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(DEADLINE,async {
+        for (body,expected) in [(r#"{"jobs":[],"more":3}"#,json!(3)),(r#"{"jobs":[]}"#,json!(0))] {
+            let listener=beyond_test_support::ports::tokio_listener().await;
+            let client=connect(&format!("http://{}/exec",listener.local_addr().unwrap())).await;
+            let request=async {
+                let (stream,_)=listener.accept().await.unwrap();
+                let mut reader=BufReader::new(stream);
+                let mut h=String::new();
+                while !h.ends_with("\r\n\r\n"){assert!(reader.read_line(&mut h).await.unwrap()>0);}
+                reader.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            };
+            let (reply,())=tokio::join!(call(client.peer(),"job_list",json!({})),request);
+            assert_eq!(ok(&reply)["more"],expected);
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn exec_reports_service_unavailable_delay_without_replaying() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(DEADLINE, async {

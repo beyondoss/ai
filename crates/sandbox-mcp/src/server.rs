@@ -287,7 +287,7 @@ pub struct JobStartArgs {
     cwd: Opt<String>,
     /// A short note shown in `job_list`.
     label: Opt<String>,
-    /// The job's id: 1 to 64 characters of [0-9a-z_-]. Default: a random one, returned.
+    /// The job's id: 1 to 64 characters of [0-9a-z_-]. Defaults to a stable ID with an idempotency key, otherwise a random ID.
     id: Opt<String>,
     /// The group the job belongs to. Default: this server's.
     scope: Opt<String>,
@@ -295,9 +295,9 @@ pub struct JobStartArgs {
     env: Opt<std::collections::BTreeMap<String, String>>,
     /// Keep the job's standard input open for `job_write`. Default false: the job reads EOF.
     stdin_open: Opt<bool>,
-    /// Makes the start safe to repeat: 1 to 128 characters of [0-9A-Za-z._:-]. A job_start that repeats an
-    /// earlier call's key with the same command, cwd and env returns that job and runs nothing; the key of another
-    /// command is an error. Default: a fresh key for each call.
+    /// Retry the same request in the same scope with this key (1 to 128 characters of
+    /// [0-9A-Za-z._:-]) while the guest retains the job. Changed commands conflict.
+    /// After removal or reboot, check the result before starting again. Default: a fresh key.
     idempotency_key: Opt<String>,
 }
 
@@ -814,7 +814,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "job_list",
-        description = "List jobs: id, state (running, exited, ended, lost or gone), code (the exit status once ended), signal (only when a signal killed the job's shell: code is then 128 + signal, and a job that merely exited 137 has no signal), label, started and ended (epoch seconds). exited means the shell is done but processes it started still run.",
+        description = "List jobs. Check more for the count of omitted ended jobs before claiming the list is complete. Rows include id, state (running, exited, ended, lost or gone), code (the exit status once ended), signal (only when a signal killed the job's shell: code is then 128 + signal, and a job that merely exited 137 has no signal), label, started and ended (epoch seconds). exited means the shell is done but processes it started still run.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn job_list(&self, Parameters(a): Parameters<JobListArgs>) -> ToolReply {
@@ -1253,9 +1253,16 @@ impl SandboxMcp {
 
     async fn do_job_start(&self, a: JobStartArgs) -> Out {
         let scope = self.scope(a.scope.as_deref())?;
-        let id = match a.id.as_deref() {
-            Some(s) => job_id(s)?,
-            None => JobId::fresh(),
+        let key = a.idempotency_key.into_inner();
+        // The guest includes the ID in request equality. Derive it solely from
+        // the key so that a changed command still reaches the guest as a conflict.
+        let id = match (a.id.as_deref(), key.as_deref()) {
+            (Some(s), _) => job_id(s)?,
+            (None, Some(key)) => {
+                use sha2::{Digest, Sha256};
+                job_id(&hex::encode(Sha256::digest(key.as_bytes())))?
+            }
+            (None, None) => JobId::fresh(),
         };
         let spec = JobSpec {
             program: "sh".to_string(),
@@ -1265,7 +1272,7 @@ impl SandboxMcp {
             env: a.env.into_inner().unwrap_or_default().into_iter().collect(),
             stdin_open: a.stdin_open.unwrap_or(false),
             pty: None,
-            idempotency_key: a.idempotency_key.into_inner(),
+            idempotency_key: key,
         };
         let t = self.target().await?;
         let st = t.sandbox.jobs()?.start_kept(&scope, &id, &spec).await?;
@@ -1275,7 +1282,19 @@ impl SandboxMcp {
     async fn do_job_list(&self, a: JobListArgs) -> Out {
         let scope = self.scope(a.scope.as_deref())?;
         let t = self.target().await?;
-        let jobs = t.sandbox.jobs()?.list(&scope).await?;
+        // The convenience list returns only rows. Keep the omission count from
+        // that same native response so a busy scope cannot race a second lookup.
+        use beyond_sandbox::exec_endpoint::jobs_native::{NativeJobs, parse_list};
+        let page = NativeJobs::over(&t.http)
+            .call(json!({"op":"list", "scope":scope.name()}))
+            .await?;
+        let jobs = parse_list(&page)?;
+        let more = match page.get("more") {
+            None => 0,
+            Some(n) => n
+                .as_u64()
+                .ok_or_else(|| ToolError::new("io", "invalid omitted job count"))?,
+        };
         let jobs: Vec<Value> = jobs
             .iter()
             .map(|j| {
@@ -1290,7 +1309,7 @@ impl SandboxMcp {
                 entry
             })
             .collect();
-        Ok(json!({ "scope": scope.name(), "jobs": jobs }))
+        Ok(json!({ "scope": scope.name(), "more": more, "jobs": jobs }))
     }
 
     async fn do_job_output(&self, a: JobOutputArgs) -> Out {

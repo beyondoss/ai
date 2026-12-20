@@ -182,7 +182,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "List jobs: id, state (running, exited, ended, lost or gone), code (the exit status once ended), signal (only when a signal killed the job's shell: code is then 128 + signal, and a job that merely exited 137 has no signal), label, started and ended (epoch seconds). exited means the shell is done but processes it started still run.",
+    "description": "List jobs. Check more for the count of omitted ended jobs before claiming the list is complete. Rows include id, state (running, exited, ended, lost or gone), code (the exit status once ended), signal (only when a signal killed the job's shell: code is then 128 + signal, and a job that merely exited 137 has no signal), label, started and ended (epoch seconds). exited means the shell is done but processes it started still run.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -344,11 +344,11 @@
           "type": "object"
         },
         "id": {
-          "description": "The job's id: 1 to 64 characters of [0-9a-z_-]. Default: a random one, returned.",
+          "description": "The job's id: 1 to 64 characters of [0-9a-z_-]. Defaults to a stable ID with an idempotency key, otherwise a random ID.",
           "type": "string"
         },
         "idempotency_key": {
-          "description": "Makes the start safe to repeat: 1 to 128 characters of [0-9A-Za-z._:-]. A job_start that repeats an\nearlier call's key with the same command, cwd and env returns that job and runs nothing; the key of another\ncommand is an error. Default: a fresh key for each call.",
+          "description": "Retry the same request in the same scope with this key (1 to 128 characters of\n[0-9A-Za-z._:-]) while the guest retains the job. Changed commands conflict.\nAfter removal or reboot, check the result before starting again. Default: a fresh key.",
           "type": "string"
         },
         "label": {
