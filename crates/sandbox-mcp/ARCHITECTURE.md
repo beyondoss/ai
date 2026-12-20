@@ -10,6 +10,7 @@ native file preconditions on edits and guarded writes.
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/lib.rs`                    | the library root: `Config`, `SandboxMcp`, and the modules below                                                                                               |
 | `src/main.rs`                   | reads the environment, serves stdio or streamable HTTP, exits on SIGTERM / SIGINT / stdin closing                                                             |
+| `src/conditional.rs`            | enforce file versions and translate execd conflicts and ambiguous writes into tool errors                                                                     |
 | `src/config.rs`                 | `Config::from_env`: every variable parsed in one place, errors name the variable                                                                              |
 | `src/server.rs`                 | `SandboxMcp`: the sixteen tools (and `upload`/`download` when `SANDBOX_LOCAL_ROOT` is set), the `sandbox://capabilities` resource, the lazily made connection |
 | `src/error.rs`                  | `ToolError` and `classify`: the spec's error kinds, as a tool result                                                                                          |
