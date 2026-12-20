@@ -2,7 +2,9 @@
 //! can span several renames, so retain replaced entries until all have landed.
 use crate::error::ToolError;
 use std::{
+    collections::HashSet,
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -63,18 +65,29 @@ impl Download {
         &self.incoming
     }
 
-    pub(super) fn commit(self) -> Result<(), ToolError> {
+    pub(super) fn commit(self, declared: &HashSet<PathBuf>) -> Result<(), ToolError> {
         // Serialize only the local install, never the network transfer.
         static COMMIT: Mutex<()> = Mutex::new(());
         let _lock = COMMIT
             .lock()
             .map_err(|_| ToolError::new("io", "download install interrupted"))?;
         let mut moves = Vec::new();
-        self.plan(&self.temp.path().join("incoming"), &self.base, &mut moves)?;
+        self.plan(
+            &self.temp.path().join("incoming"),
+            &self.base,
+            declared,
+            &mut moves,
+        )?;
         install(self.temp, &moves)
     }
 
-    fn plan(&self, from: &Path, to: &Path, moves: &mut Vec<Move>) -> Result<(), ToolError> {
+    fn plan(
+        &self,
+        from: &Path,
+        to: &Path,
+        declared: &HashSet<PathBuf>,
+        moves: &mut Vec<Move>,
+    ) -> Result<(), ToolError> {
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             let target = to.join(entry.file_name());
@@ -85,17 +98,17 @@ impl Download {
             }
             let dest = directory(&target)?;
             match (entry.file_type()?.is_dir(), dest) {
-                (true, Some(true)) => self.plan(&entry.path(), &target, moves)?,
+                (true, Some(true)) => self.plan(&entry.path(), &target, declared, moves)?,
                 (false, Some(true)) => {
                     return Err(ToolError::new(
                         "is_directory",
                         "Cannot replace a local directory with a file.",
                     ));
                 }
-                (true, Some(false)) => {
+                (true, Some(false)) if !declared.contains(&entry.path()) => {
                     return Err(ToolError::new(
-                        "not_a_directory",
-                        "Cannot merge a directory over a local file or link.",
+                        "protocol",
+                        "unsafe archive member: a parent is not a directory (a link or a file)",
                     ));
                 }
                 _ => moves.push(Move {
@@ -111,6 +124,19 @@ impl Download {
 
 fn install(temp: TempDir, moves: &[Move]) -> Result<(), ToolError> {
     let backup = |i: usize| temp.path().join(i.to_string());
+    // Moving a directory between parents changes its .. entry. Linux
+    // requires write access even when the directory is already populated.
+    // Retain handles to staged directories only, never follow a link.
+    let mut modes = Vec::new();
+    for m in moves {
+        let meta = m.from.symlink_metadata()?;
+        if meta.is_dir() && meta.permissions().mode() & 0o200 == 0 {
+            let file = fs::File::open(&m.from)?;
+            let mode = meta.permissions();
+            file.set_permissions(fs::Permissions::from_mode(mode.mode() | 0o200))?;
+            modes.push((file, mode));
+        }
+    }
     for (i, m) in moves.iter().enumerate() {
         let mut saved = false;
         let mut apply = || -> io::Result<()> {
@@ -121,25 +147,43 @@ fn install(temp: TempDir, moves: &[Move]) -> Result<(), ToolError> {
             fs::rename(&m.from, &m.to)
         };
         if let Err(err) = apply() {
-            let mut restored = !saved || fs::rename(backup(i), &m.to).is_ok();
-            for (j, done) in moves[..i].iter().enumerate().rev() {
-                restored &= fs::rename(&done.to, &done.from).is_ok()
-                    && (!done.replace || fs::rename(backup(j), &done.to).is_ok());
+            let restored = !saved || fs::rename(backup(i), &m.to).is_ok();
+            return rollback(temp, &moves[..i], err, restored);
+        }
+    }
+    for (file, mode) in &modes {
+        if let Err(e) = file.set_permissions(mode.clone()) {
+            // Relax the modes again so that rollback can move every directory.
+            for (dir, perm) in &modes {
+                let _ = dir.set_permissions(fs::Permissions::from_mode(perm.mode() | 0o200));
             }
-            if !restored {
-                let path = temp.keep();
-                return Err(ToolError::new(
-                    "io",
-                    format!(
-                        "Download rollback incomplete. Inspect {} before retrying.",
-                        path.display()
-                    ),
-                ));
-            }
-            return Err(err.into());
+            return rollback(temp, moves, e, true);
         }
     }
     Ok(())
+}
+
+fn rollback(
+    temp: TempDir,
+    moves: &[Move],
+    err: io::Error,
+    mut restored: bool,
+) -> Result<(), ToolError> {
+    for (j, done) in moves.iter().enumerate().rev() {
+        restored &= fs::rename(&done.to, &done.from).is_ok()
+            && (!done.replace || fs::rename(temp.path().join(j.to_string()), &done.to).is_ok());
+    }
+    if !restored {
+        let path = temp.keep();
+        return Err(ToolError::new(
+            "io",
+            format!(
+                "Download rollback incomplete. Inspect {} before retrying.",
+                path.display()
+            ),
+        ));
+    }
+    Err(err.into())
 }
 
 #[cfg(test)]
@@ -158,7 +202,7 @@ mod tests {
         fs::create_dir(incoming.join("new")).unwrap();
         fs::write(incoming.join("new/file"), b"added").unwrap();
         let moves = ["old", "new", "last"].map(|name| Move {
-            from: incoming.join(name),
+            from: incoming.join(if name == "last" { "old" } else { name }),
             to: root.join(name),
             replace: name != "new",
         });
@@ -186,7 +230,7 @@ mod tests {
         let stage = Download::stage(dir.path()).unwrap();
         fs::create_dir(stage.path().join("child")).unwrap();
         fs::write(stage.path().join("child/file"), b"changed").unwrap();
-        assert!(stage.commit().is_err());
+        assert!(stage.commit(&HashSet::new()).is_err());
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
         assert_eq!(
             fs::read_link(dir.path().join("child")).unwrap(),
