@@ -58,6 +58,15 @@ impl Disk {
         }
     }
 
+    /// Take every free inode but `keep`.
+    fn fill_inodes_leaving(&self, keep: usize) {
+        self.fill_inodes();
+        let d = self.path().join("inodes");
+        for i in 0..keep {
+            std::fs::remove_file(d.join(i.to_string())).unwrap();
+        }
+    }
+
     /// What is on the disk besides the fillers.
     fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.path())
@@ -167,4 +176,58 @@ async fn put_archive_on_a_disk_with_no_inodes_is_507() {
         .await;
     assert_error(&a, 507, "disk_full");
     assert!(!t.exists());
+}
+
+/// `a/` can be made but `a/b/` cannot (one free inode): the refused write leaves no `a/` behind.
+#[tokio::test]
+async fn put_file_that_makes_a_parent_then_runs_out_leaves_no_parent() {
+    let disk = Disk::mount(1024, 16);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    disk.fill_inodes_leaving(1);
+    let f = disk.path().join("a/b/f");
+    let a = r.call("PUT", &files(&f), &[], b"x").await;
+    assert_error(&a, 507, "disk_full");
+    assert_eq!(
+        disk.names(),
+        Vec::<String>::new(),
+        "no parent directory is left"
+    );
+}
+
+/// A disk that fills while the archive is applied (its stage is made, the parent directories are not): the `507`
+/// says part of the archive is in place, never that nothing changed, and where it does not say so nothing is left.
+#[tokio::test]
+async fn put_archive_that_runs_out_while_applying_says_it_is_partial() {
+    let state = tempfile::tempdir().unwrap();
+    let mut partial = 0;
+    for keep in 0..10 {
+        let disk = Disk::mount(1024, 16);
+        let e = Execd::start(&[("EXECD_STATE_DIR", state.path().to_str().unwrap())], &[]);
+        let r = Rest::new(e.addr.into(), None);
+        disk.fill_inodes_leaving(keep);
+        let t = disk.path().join("a/b/out");
+        let a = r
+            .call("PUT", &archive(&t), &[], &tar_of_file("f", 10))
+            .await;
+        if a.status != 507 {
+            continue;
+        }
+        assert_error(&a, 507, "disk_full");
+        let body = String::from_utf8_lossy(&a.body).into_owned();
+        if body.contains("part of it is in place") {
+            partial += 1;
+            assert!(
+                body.contains("next starts"),
+                "the journal finishes it: {body}"
+            );
+        } else {
+            assert_eq!(
+                disk.names(),
+                Vec::<String>::new(),
+                "keep={keep}: a 507 that says nothing changed leaves nothing: {body}"
+            );
+        }
+    }
+    assert!(partial > 0, "no free-inode count reached the apply");
 }

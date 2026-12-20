@@ -557,11 +557,39 @@ fn resolve_leaf(path: &Path) -> Result<(PathBuf, Option<Metadata>), FsErr> {
     ))
 }
 
-/// `create_dir_all`, with a component that is a file named for what it is.
+/// `create_dir_all`, with a component that is a file named for what it is. A failure removes the directories
+/// this call made (and only those), so a refused write leaves no parent behind.
 fn make_parents(dir: &Path) -> Result<(), FsErr> {
-    match std::fs::create_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(FsErr::NotADirectory),
+    // The missing components, nearest the root first.
+    let mut missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|a| {
+            std::fs::symlink_metadata(a).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        })
+        .collect();
+    missing.reverse();
+    let mut made: Vec<&Path> = Vec::new();
+    for d in missing {
+        match std::fs::create_dir(d) {
+            Ok(()) => made.push(d),
+            // Another writer made it first: it is theirs.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
+            Err(e) => {
+                for d in made.iter().rev() {
+                    let _ = std::fs::remove_dir(d);
+                }
+                return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+                    FsErr::NotADirectory
+                } else {
+                    fs_err(&e)
+                });
+            }
+        }
+    }
+    // Every missing component exists; if `dir` or a parent is a file, say so.
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(FsErr::NotADirectory),
         Err(e) => Err(fs_err(&e)),
     }
 }

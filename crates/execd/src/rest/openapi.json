@@ -2531,7 +2531,7 @@
             ]
           },
           "507": {
-            "description": "The sandbox's disk (or the user's quota) is full: no room for the bytes or the directory entries. The target is unchanged and no temporary file is left. Error codes: `disk_full`.",
+            "description": "The sandbox's disk (or the user's quota) is full: no room for the bytes or the directory entries. Before the archive is applied the target is unchanged and no stage is left. If the disk fills while the archive is being applied, part of it is already in place: the answer says so, and the journal is kept so the next start of execd applies the rest (without a state directory the rest is not applied). Error codes: `disk_full`.",
             "content": {
               "application/json": {
                 "schema": {

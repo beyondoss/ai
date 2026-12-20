@@ -618,6 +618,23 @@ fn plan_dir(
     Ok(None)
 }
 
+/// A full disk while the apply runs: earlier steps are already in place, so the target is NOT unchanged. With a
+/// journal the next start finishes the apply (roll-forward); without one, what ran stays.
+fn apply_disk_full(journaled: bool) -> ApiError {
+    let rest = if journaled {
+        "the rest is applied when execd next starts"
+    } else {
+        "the rest is not applied"
+    };
+    ApiError::new(
+        507,
+        "disk_full",
+        format!(
+            "no space left on the device while applying the archive: part of it is in place and {rest}"
+        ),
+    )
+}
+
 /// Journal the steps, run them, and remove the stage and the journal.
 async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiError> {
     if let Some(j) = &up.journal
@@ -642,10 +659,15 @@ async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiE
         if let Err(e) = run(apply_command(ctx, chunk)).await {
             // Part of the apply ran. The journal stays, so the next start finishes it, and this says so.
             crate::log_error!("archive apply failed, left for roll-forward: {}", e.message);
+            let finished_at_restart = up.journal.is_some();
             up.stage = PathBuf::new();
             up.journal = None;
             up.committed = None;
-            return Err(e);
+            return Err(if e.status == 507 {
+                apply_disk_full(finished_at_restart)
+            } else {
+                e
+            });
         }
     }
     let stage = up.stage.clone();

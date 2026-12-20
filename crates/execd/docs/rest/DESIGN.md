@@ -63,7 +63,7 @@ Job error codes (standard shape): `400 invalid_job_id`, `invalid_idempotency_key
 `no_terminal`, `terminal_hung_up` (+`written`), `mark_mismatch` and `survivors` (+`survivors` list) on DELETE; `413 too_large`;
 `429 too_many_writes`; `500 spawn_failed` (+ the execd message, no job left behind); `503 no_terminal_free`, `retiring`,
 `overloaded`, each with `Retry-After: 1` (every 503 is "try again": a terminal frees when a job ends, a load
-peak passes, a retiring execd's successor takes requests); `507 disk_full` (a job's spool, and every file or archive write that hits `ENOSPC` or `EDQUOT`; the target is unchanged and no temp is left).
+peak passes, a retiring execd's successor takes requests); `507 disk_full` (a job's spool, and every file or archive write that hits `ENOSPC` or `EDQUOT`; the target is unchanged and no temp or new parent directory is left, except an archive whose apply ran out of room part-way: part of it is in place, the `507` message says so, and the kept journal lets the next start of execd apply the rest).
 
 Job response shapes (exact):
 
