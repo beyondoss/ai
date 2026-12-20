@@ -99,7 +99,7 @@ jobs:
   archive:
     name: build tests
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -145,7 +145,7 @@ jobs:
     # run again — as their own shard, so a hang there names itself instead of hiding another's.
     name: test (${{ matrix.name }})
     needs: [archive, changes]
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -510,7 +510,7 @@ jobs:
   mcp-events-conformance:
     name: mcp events conformance
     needs: changes
-    if: needs.changes.outputs.agent == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.agent == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -612,7 +612,7 @@ jobs:
   execd-arm64:
     name: execd (arm64)
     needs: changes
-    if: needs.changes.outputs.execd == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.execd == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -651,7 +651,7 @@ jobs:
   clients:
     name: sandbox clients (matrix)
     needs: changes
-    if: needs.changes.outputs.clients == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.clients == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -692,7 +692,7 @@ jobs:
   mcp-apps-interop:
     name: mcp apps interop
     needs: changes
-    if: needs.changes.outputs.mcpapps == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.mcpapps == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -726,7 +726,7 @@ jobs:
   sdk-ts:
     name: sdk-ts
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -757,7 +757,7 @@ jobs:
   sdk-python:
     name: sdk-python
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -780,7 +780,7 @@ jobs:
   verus:
     name: verus (kernel proofs)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -811,6 +811,9 @@ jobs:
       - run: cargo audit
   # Mutation testing is not a PR check: a missed mutant is a test gap, not a bug, and the per-PR
   # run added about an hour to every gateway change. The full mutation sweep is weekly (deep.yml).
+  # The heavy jobs (build tests, test shards, verus, sdk-ts, sdk-python, execd arm64, clients, mcp interop and
+  # conformance, stress, release build) run on merge_group and workflow_dispatch only; on a pull_request they are
+  # skipped, which `Check` accepts, so the PR enters the queue at once and the queue proves the exact commit.
   # Single required status check. Branch protection can require just `Check`; it stays green only if
   # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `clients`, `mcp-apps-interop` and `mcp-events-conformance` may be
   # skipped on any event (each must pass only when it ran: the change touched dependencies / execd), and `gateway-stress` and
@@ -836,16 +839,19 @@ jobs:
           # job that never ran, and reads as red.
           docs_skip() { [ "$1" = "skipped" ] && [ "$CODE" = "false" ]; }
           ran() { [ "$1" = "success" ] || docs_skip "$1"; }
+          # The heavy jobs run in the merge queue (and on dispatch), not on the pull_request: a skip is
+          # accepted on a pull_request only, so the queue run is what proves the exact commit.
+          heavy() { [ "$1" = "success" ] || { [ "$EVENT" = pull_request ] && [ "$1" = "skipped" ]; } || docs_skip "$1"; }
           [ "${{ needs.fmt.result }}" = "success" ] \
             && ran "${{ needs.clippy.result }}" \
-            && ran "${{ needs.verus.result }}" \
-            && ran "${{ needs.archive.result }}" \
-            && ran "${{ needs.test.result }}" \
+            && heavy "${{ needs.verus.result }}" \
+            && heavy "${{ needs.archive.result }}" \
+            && heavy "${{ needs.test.result }}" \
             && pr_only "${{ needs.gateway-stress.result }}" \
             && pr_only "${{ needs.build.result }}" \
             && [ "${{ needs.changes.result }}" = "success" ] \
-            && ran "${{ needs.sdk-ts.result }}" \
-            && ran "${{ needs.sdk-python.result }}" \
+            && heavy "${{ needs.sdk-ts.result }}" \
+            && heavy "${{ needs.sdk-python.result }}" \
             && { [ "${{ needs.advisories.result }}" = "success" ] || [ "${{ needs.advisories.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
