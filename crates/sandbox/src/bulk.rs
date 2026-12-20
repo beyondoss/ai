@@ -214,9 +214,9 @@ impl ChunkWriter {
             let last = force_last && self.buf.len() <= self.chunk;
             let rest = self.buf.split_off(n);
             let bytes = std::mem::replace(&mut self.buf, rest);
-            self.tx
-                .blocking_send(Chunk { bytes, last })
-                .map_err(|_| std::io::Error::other("upload aborted"))?;
+            self.tx.blocking_send(Chunk { bytes, last }).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "upload aborted")
+            })?;
             if last {
                 return Ok(());
             }
@@ -352,6 +352,52 @@ impl Builder {
             )));
         }
         Ok(())
+    }
+}
+
+/// Outcome of a native guest archive request. Only 204 confirms installation.
+pub enum ArchiveUpload {
+    Applied(Transfer),
+    Rejected(crate::exec_endpoint::conditional::FileResponse),
+}
+
+/// Stream the existing archive builder to one staged PUT. Only the final
+/// chunk permits EOF: a failed local walk must abort the guest request even
+/// if tar wrote a valid prefix while dropping its builder.
+pub async fn upload_staged(
+    http: &crate::HttpExec,
+    sources: Sources,
+    remote_dir: &str,
+) -> Result<ArchiveUpload, BulkError> {
+    remote_path("remote_dir", remote_dir, true)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+    let producer = tokio::task::spawn_blocking(move || build(sources, 256 * 1024, tx));
+    let stream = futures_util::stream::try_unfold(Some(rx), |state| async move {
+        let Some(mut rx) = state else {
+            return Ok::<_, std::io::Error>(None);
+        };
+        let chunk = rx.recv().await.ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        Ok(Some((chunk.bytes, (!chunk.last).then_some(rx))))
+    });
+    let response = http
+        .put_archive(
+            remote_dir.trim_end_matches('/'),
+            reqwest::Body::wrap_stream(stream),
+        )
+        .await;
+    let built = producer
+        .await
+        .map_err(|e| BulkError::Io(std::io::Error::other(e)))?;
+    match response {
+        Ok(r) if r.status == 204 => built.map(ArchiveUpload::Applied),
+        Ok(r) => Ok(ArchiveUpload::Rejected(r)),
+        Err(e) => match built {
+            Err(BulkError::Io(ref cause)) if cause.kind() == std::io::ErrorKind::BrokenPipe => {
+                Err(BulkError::Io(e))
+            }
+            Err(local) => Err(local),
+            Ok(_) => Err(BulkError::Io(e)),
+        },
     }
 }
 
@@ -533,7 +579,10 @@ async fn staged(
         next = rx.recv().await;
     }
     // The producer stopped before the archive was complete.
-    Err(BulkError::Io(std::io::Error::other("upload aborted")))
+    Err(BulkError::Io(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "upload aborted",
+    )))
 }
 
 fn suffix() -> String {

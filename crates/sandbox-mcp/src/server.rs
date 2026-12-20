@@ -61,6 +61,23 @@ struct Target {
 }
 
 impl Target {
+    // A denied directory can also be a normal permissions error. Ask
+    // about the containing mount without creating a test file. On guests
+    // without findmnt, retain the original error.
+    async fn read_only_destination(&self, dir: &str) -> bool {
+        self.sandbox
+            .exec("findmnt", ["-rn", "-o", "VFS-OPTIONS", "-T", dir])
+            .timeout(Duration::from_secs(3))
+            .run()
+            .await
+            .is_ok_and(|r| {
+                r.code == 0
+                    && r.stdout
+                        .split(|b| *b == b',')
+                        .any(|opt| opt == b"ro" || opt == b"ro\n")
+            })
+    }
+
     fn files(&self) -> &ShellFs {
         self.files.as_ref().unwrap_or_else(|| self.sandbox.files())
     }
@@ -887,7 +904,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "upload",
-        description = "Copy a directory or file of the server's machine (a path under its local root) into a sandbox directory, as a tar stream: modes, symlinks and empty directories survive, large trees go in chunks. Returns files, dirs, links and bytes. Merges into a destination that exists; a destination that is a file fails with not_a_directory.",
+        description = "Copy a directory or file of the server's machine (a path under its local root) into a sandbox directory, as a tar stream: modes, symlinks and empty directories survive, large trees stream to a staged guest archive. On conflict, inspect file and directory collisions. Unsupported guests refuse the transfer. Returns files, dirs, links and bytes. Merges into a destination that exists; a destination that is a file fails with not_a_directory.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1355,8 +1372,99 @@ impl SandboxMcp {
             beyond_sandbox::Sources::Paths(vec![local])
         };
         let t = self.target().await?;
-        let r = t.sandbox.upload(sources, &a.remote_dir).await?;
-        Ok(transfer(r))
+        use beyond_sandbox::bulk::{ArchiveUpload, upload_staged};
+        let unsupported = || {
+            ToolError::new(
+                "unsupported",
+                "Upload requires guest archive support. No shell fallback.",
+            )
+        };
+        let unknown = || {
+            ToolError::new(
+                "transport",
+                "Upload outcome unknown. Inspect the destination before retrying.",
+            )
+        };
+        let response = match upload_staged(&t.http, sources, &a.remote_dir).await {
+            Ok(ArchiveUpload::Applied(counts)) => return Ok(transfer(counts)),
+            Ok(ArchiveUpload::Rejected(r)) => r,
+            Err(beyond_sandbox::BulkError::Io(e))
+                if e.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                return Err(unsupported());
+            }
+            Err(beyond_sandbox::BulkError::Io(e)) if e.kind() == std::io::ErrorKind::Other => {
+                return Err(unknown());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
+        Err(match (response.status, body["error"]["code"].as_str()) {
+            (409, Some("archive_conflict")) => {
+                // The guest groups root and member collisions together. Inspect
+                // only on conflict, never parse human-readable error text.
+                let root = t
+                    .http
+                    .conditional_file(a.remote_dir.trim_end_matches('/'), FileRequest::Stat)
+                    .await
+                    .ok()
+                    .filter(|r| r.status == 200)
+                    .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+                if root.is_some_and(|v| matches!(v["kind"].as_str(), Some("file" | "other"))) {
+                    ToolError::new(
+                        "not_a_directory",
+                        "The upload destination is not a directory.",
+                    )
+                } else {
+                    ToolError::new(
+                        "conflict",
+                        "Upload refused. A directory conflicts with a non-directory. Choose a clean destination or resolve the collision.",
+                    )
+                }
+            }
+            (_, Some("not_a_directory")) => ToolError::new(
+                "not_a_directory",
+                "The destination or a parent is not a directory.",
+            ),
+            (404, _) | (405, _) | (501, _) => unsupported(),
+            (401, _) => ToolError::new("auth", "Guest authentication failed"),
+            // A read-only mount can fail during either stage creation
+            // or merge validation. Check only after a refusal, never retry.
+            (500, Some("internal_error"))
+                if body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("read-only file system")) =>
+            {
+                ToolError::new(
+                    "io",
+                    "Read-only file system. Inspect the destination before retrying.",
+                )
+            }
+            (403, Some("permission_denied")) if t.read_only_destination(&a.remote_dir).await => {
+                ToolError::new("io", "Read-only file system. Choose a writable directory.")
+            }
+            (403, _) => ToolError::new("permission_denied", "Guest denied the upload"),
+            // GNU tar reports a partial write with a successful short byte
+            // count instead of ENOSPC. Do not claim the exact cause.
+            (400, Some("invalid_archive"))
+                if body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("wrote only ")) =>
+            {
+                ToolError::new(
+                    "io",
+                    "Guest tar wrote only part of a file. Check free space and quota.",
+                )
+            }
+            (400, Some("invalid_archive")) => {
+                ToolError::new("protocol", "Guest refused an invalid archive.")
+            }
+            (507, _) => ToolError::new(
+                "io",
+                "No space left on the guest. Inspect the destination before retrying.",
+            ),
+            _ => unknown(),
+        })
     }
 
     async fn do_download(&self, a: DownloadArgs) -> Out {
