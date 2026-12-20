@@ -1070,7 +1070,11 @@ impl SandboxMcp {
             match t.http.read_file_window(&a.path, offset, max).await {
                 Ok(r) if matches!(r.status, 200 | 206) => Some(r),
                 Ok(r) if matches!(r.status, 401 | 403) => {
-                    return Err(ToolError::new("permission_denied", "File access denied"));
+                    let body = serde_json::from_slice::<Value>(&r.body).unwrap_or_default();
+                    if r.status == 403 && body["error"]["code"] == "permission_denied" {
+                        return Err(ToolError::new("permission_denied", "File access denied"));
+                    }
+                    return Err(ToolError::new("auth", "Guest authentication failed"));
                 }
                 Ok(_) => None,
                 Err(e)
