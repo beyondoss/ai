@@ -364,13 +364,13 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
         return Err(ApiError::invalid_request("`output` applies to `follow`"));
     }
     let max = t.number("max")?.unwrap_or(OUTPUT_MAX);
+    // The mark rides the read: the job answers it under its own lock, so another incarnation's mark
+    // is "gone" (404), never the replacement's bytes.
+    let mut job =
+        json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
     if let Some(m) = mark {
-        match jobs::rest_row(&call.ctx, &t.scope, &t.id) {
-            Some(row) if row["mark"] == json!(m) => {}
-            _ => return Err(not_found()),
-        }
+        job["mark"] = json!(m);
     }
-    let job = json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
     let doc = rpc_doc(call, bare(), job).await?;
     // The RPC says `gone` for a job that is not there; REST says what it is.
     if doc.get("state").and_then(Value::as_str) == Some("gone") {
@@ -415,6 +415,8 @@ fn nullable<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Value>>, D:
 #[serde(deny_unknown_fields)]
 struct PatchBody {
     kept: Option<bool>,
+    /// The incarnation the change means (the `mark` a start answered); another's is `409 mark_mismatch`.
+    mark: Option<String>,
     seen: Option<u64>,
     #[serde(default, deserialize_with = "nullable")]
     notify: Option<Option<Value>>,
@@ -471,8 +473,17 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
         seen: b.seen,
         notify,
     };
-    if !jobs::patch_job(&call.ctx, (t.scope.clone(), t.id.clone()), patch).await {
-        return Err(not_found());
+    match jobs::patch_job(
+        &call.ctx,
+        (t.scope.clone(), t.id.clone()),
+        b.mark.as_deref(),
+        patch,
+    )
+    .await
+    {
+        jobs::Patched::Done => {}
+        jobs::Patched::NoJob => return Err(not_found()),
+        jobs::Patched::Mismatch => return Err(mark_mismatch()),
     }
     match jobs::rest_row(&call.ctx, scope, id) {
         Some(row) => Ok(json_ok(200, &row)),
@@ -510,6 +521,16 @@ async fn signal(call: &mut Call) -> Result<Resp, ApiError> {
 #[serde(deny_unknown_fields)]
 struct StopBody {
     grace_ms: Option<u64>,
+    /// The incarnation to stop; another's is `409 mark_mismatch` and nothing is stopped.
+    mark: Option<String>,
+}
+
+fn mark_mismatch() -> ApiError {
+    ApiError::new(
+        409,
+        "mark_mismatch",
+        "the job is not the incarnation named by `mark`",
+    )
 }
 
 async fn stop(call: &mut Call) -> Result<Resp, ApiError> {
@@ -521,7 +542,13 @@ async fn stop(call: &mut Call) -> Result<Resp, ApiError> {
     if let Some(g) = b.grace_ms {
         job["grace_ms"] = json!(g);
     }
+    if let Some(m) = &b.mark {
+        job["marks"] = json!({ &t.id: m });
+    }
     let doc = rpc_doc(call, bare(), job).await?;
+    if doc["mismatch"].as_array().is_some_and(|m| !m.is_empty()) {
+        return Err(mark_mismatch());
+    }
     // The stop answers once the processes are gone; the job's own end is recorded a step later, and a
     // caller that reads the job after a stop must find it ended. Survivors: it is not going to end.
     if doc["survivors"].as_array().is_some_and(Vec::is_empty)
@@ -544,11 +571,7 @@ async fn delete(call: &Call) -> Result<Resp, ApiError> {
     match jobs::delete_job(&call.ctx, &key, t.query.get("mark"), grace).await {
         Deleted::Gone => Ok(no_content()),
         Deleted::NoJob => Err(not_found()),
-        Deleted::Mismatch => Err(ApiError::new(
-            409,
-            "mark_mismatch",
-            "the job is not the incarnation named by `mark`",
-        )),
+        Deleted::Mismatch => Err(mark_mismatch()),
         Deleted::Survivors(pids) => Err(ApiError::new(
             409,
             "survivors",

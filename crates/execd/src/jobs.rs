@@ -1536,11 +1536,17 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 None => Ok(Bytes::from_static(answer::GONE)),
                 Some(cell) => {
                     let j = locked(&cell);
-                    read_answer(
-                        &j,
-                        job.offset,
-                        usize::try_from(job.max).unwrap_or(usize::MAX),
-                    )
+                    // The mark is checked against this very job, under its lock (M1): another
+                    // incarnation's mark finds no job, never the replacement's bytes.
+                    if guard_ok(&job.mark, &j.mark) {
+                        read_answer(
+                            &j,
+                            job.offset,
+                            usize::try_from(job.max).unwrap_or(usize::MAX),
+                        )
+                    } else {
+                        Ok(Bytes::from_static(answer::GONE))
+                    }
                 }
             };
             match body {
@@ -1585,15 +1591,25 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
             // Never a group whose job has ended: its number may be reused.
             let pick = if wipe { Pick::All } else { Pick::Ids(&job.ids) };
             let mut owed = Vec::new();
+            // Every job the mark guard let through, by cell: the removal below takes these and no
+            // other, so a job started under a named id meanwhile is never looked up (K2).
+            let mut named: Vec<(Key, JobCell)> = Vec::new();
+            let mut mismatch: Vec<String> = Vec::new();
             let targets: Vec<(Key, JobCell, proc::Pg, String)> = jobs
                 .in_scope(&job.scope, pick)
                 .into_iter()
                 .filter_map(|(k, c)| {
                     let (act, pgid, mark) = {
                         let mut j = locked(&c);
-                        let act = kernel::step(&mut j.k, Ev::Stop { mark_ok: true });
+                        let mark_ok = guard_ok(&job.marks.get(&k.1).cloned(), &j.mark);
+                        let act = kernel::step(&mut j.k, Ev::Stop { mark_ok });
                         (act, j.pg(), j.mark.clone())
                     };
+                    if act == Act::Mismatch {
+                        mismatch.push(k.1);
+                        return None;
+                    }
+                    named.push((k.clone(), c.clone()));
                     match act {
                         Act::Stop => Some((k, c, pgid, mark)),
                         // Still spawning: the spawn kills it (S1); it is waited for below.
@@ -1623,7 +1639,6 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
             }
             if wipe || job.remove {
                 // Every named job whose group is empty goes, the ended ones included.
-                let named = jobs.in_scope(&job.scope, pick);
                 let mut gone = Vec::new();
                 for (k, c) in named {
                     if removable(&c, false).await {
@@ -1633,7 +1648,14 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 jobs.remove(ctx, &gone).await;
             }
             jobs.bump();
-            http::json_response(200, &json!({ "survivors": survivors }))
+            if mismatch.is_empty() {
+                http::json_response(200, &json!({ "survivors": survivors }))
+            } else {
+                http::json_response(
+                    200,
+                    &json!({ "survivors": survivors, "mismatch": mismatch }),
+                )
+            }
         }
         "remove" => {
             let named = jobs.in_scope(&job.scope, Pick::Ids(&job.ids));
@@ -1847,13 +1869,22 @@ pub(crate) struct Patch {
 
 /// Apply `patch` to the job at `key`: `false` when the table has no such job. A patch that kept the job
 /// bumps the activity and saves the ledger.
-pub(crate) async fn patch_job(ctx: &Arc<Ctx>, key: Key, patch: Patch) -> bool {
+pub(crate) async fn patch_job(
+    ctx: &Arc<Ctx>,
+    key: Key,
+    mark: Option<&str>,
+    patch: Patch,
+) -> Patched {
     let Some(cell) = ctx.jobs.get(&key) else {
-        return false;
+        return Patched::NoJob;
     };
     let kept = patch.keep.is_some();
     {
         let mut j = locked(&cell);
+        // The mark is checked against this very job, under its lock, before anything changes (M1).
+        if !guard_ok(&mark.map(str::to_string), &j.mark) {
+            return Patched::Mismatch;
+        }
         let (notify, target) = match patch.notify {
             NotifyPatch::Keep => (kernel::Notify::Keep, None),
             NotifyPatch::Set(t) => (kernel::Notify::Set, Some(t)),
@@ -1885,7 +1916,23 @@ pub(crate) async fn patch_job(ctx: &Arc<Ctx>, key: Key, patch: Patch) -> bool {
         ctx.jobs.bump_activity();
         ctx.save_jobs().await;
     }
-    true
+    Patched::Done
+}
+
+/// What a `keep`, `seen` or `PATCH` of one job came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Patched {
+    Done,
+    /// The table has no such job.
+    NoJob,
+    /// The mark named another incarnation: nothing changed.
+    Mismatch,
+}
+
+/// M1 for a job op that reaches one job: the request's mark (if it named one) is this incarnation's.
+/// Always asked of the job under its lock, never of the id.
+fn guard_ok(expected: &Option<String>, actual: &String) -> bool {
+    cfg!(feature = "mut_mark_guard_skipped") || kernel::mark_ok(expected, actual)
 }
 
 /// `keep` (the job is the endpoint's now, with its `notify`) and `seen` (how much output the model
@@ -1920,10 +1967,18 @@ async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
             notify,
         }
     };
-    if !patch_job(ctx, (job.scope.clone(), job.id.clone()), patch).await {
-        return Refused::NoJob.resp();
+    match patch_job(
+        ctx,
+        (job.scope.clone(), job.id.clone()),
+        job.mark.as_deref(),
+        patch,
+    )
+    .await
+    {
+        Patched::Done => http::json_response(200, &json!({})),
+        // Another incarnation's mark names no job here (M1).
+        Patched::NoJob | Patched::Mismatch => Refused::NoJob.resp(),
     }
-    http::json_response(200, &json!({}))
 }
 
 /// What a `signal` of one job came to (K3): the kernel's reason, never a lookup after the fact.
