@@ -576,7 +576,7 @@ fn make_parents(dir: &Path) -> Result<(), FsErr> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
             Err(e) => {
                 for d in made.iter().rev() {
-                    let _ = std::fs::remove_dir(d);
+                    let _ = rollback_dir(d);
                 }
                 return Err(if e.kind() == io::ErrorKind::AlreadyExists {
                     FsErr::NotADirectory
@@ -591,6 +591,33 @@ fn make_parents(dir: &Path) -> Result<(), FsErr> {
         Ok(m) if m.is_dir() => Ok(()),
         Ok(_) => Err(FsErr::NotADirectory),
         Err(e) => Err(fs_err(&e)),
+    }
+}
+
+/// Remove a directory `make_parents` made, for a refused write. Pre-fix shape: every error is swallowed.
+fn rollback_dir(d: &Path) -> Option<io::Error> {
+    let _ = std::fs::remove_dir(d);
+    None
+}
+
+/// Create the temporary file, making the missing parents first when there are none.
+fn open_tmp(
+    tmp_path: &Path,
+    mut make: impl FnMut() -> Result<(), FsErr>,
+) -> Result<std::fs::File, Fail> {
+    let open = || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(tmp_path)
+    };
+    match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            make()?;
+            Ok(open()?)
+        }
+        r => Ok(r?),
     }
 }
 
@@ -643,20 +670,7 @@ fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp_path = parent.join(format!(".{leaf}.execd-{:016x}.tmp", unique_suffix()));
-    let open = || {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o666)
-            .open(&tmp_path)
-    };
-    let mut file = match open() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            make_parents(parent)?;
-            open()?
-        }
-        r => r?,
-    };
+    let mut file = open_tmp(&tmp_path, || make_parents(parent))?;
     let mut temp = Temp {
         path: tmp_path,
         armed: true,
@@ -1317,6 +1331,51 @@ pub(crate) fn walk_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// A writer that adopted a directory another writer made, and whose temp file is not yet open, must not be
+    /// failed (ENOENT, 404) by that writer's rollback removing the directory under it.
+    #[test]
+    fn a_rollback_under_an_adopting_writer_does_not_fail_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("a/b");
+        let tmp = parent.join(".f.tmp");
+        let mut calls = 0;
+        let f = open_tmp(&tmp, || {
+            calls += 1;
+            make_parents(&parent)?;
+            if calls == 1 {
+                // The other writer's rollback lands between our adopt and our open.
+                std::fs::remove_dir(&parent).unwrap();
+                std::fs::remove_dir(dir.path().join("a")).unwrap();
+            }
+            Ok(())
+        });
+        assert!(f.is_ok(), "the adopting writer failed");
+        assert!(tmp.exists());
+    }
+
+    /// Only a directory that is gone or in use is a benign rollback; any other refusal is returned to be seen.
+    #[test]
+    fn a_rollback_error_that_is_not_benign_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        // gone: benign
+        assert!(rollback_dir(&dir.path().join("gone")).is_none());
+        // in use by another writer: benign
+        let used = dir.path().join("used");
+        std::fs::create_dir(&used).unwrap();
+        std::fs::write(used.join("f"), b"x").unwrap();
+        assert!(rollback_dir(&used).is_none());
+        assert!(used.exists());
+        // a path through a file (ENOTDIR): not benign
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(rollback_dir(&file.join("d")).is_some());
+        // an empty directory is removed
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(rollback_dir(&empty).is_none());
+        assert!(!empty.exists());
+    }
 
     /// A write that finds no room (`ENOSPC`) or no quota (`EDQUOT`) is `DiskFull`, not a bare `Io`.
     #[test]
