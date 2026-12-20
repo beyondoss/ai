@@ -106,12 +106,22 @@ impl Journal {
     }
 }
 
-/// The command that runs `steps` as the run-as identity: one `sh` over a chunk, its arguments the steps.
-pub(super) fn apply_command(ctx: &Ctx, steps: &[Step]) -> std::process::Command {
-    const SCRIPT: &str = r#"while [ "$#" -gt 0 ]; do
+/// The exit status of the apply script when a step failed after something of this run had taken effect (an
+/// earlier step, or the directories a failed `mkdir -p` made before it ran out): the target is no longer as it
+/// was. A failure with nothing made exits 1.
+pub(super) const EXIT_PARTIAL: i32 = 3;
+
+/// The arguments of the `sh` that applies `steps`: one `sh` over a chunk, its arguments the steps.
+pub(super) fn apply_args(steps: &[Step]) -> Vec<String> {
+    const SCRIPT: &str = r#"n=0
+fail() { if [ "$n" -gt 0 ]; then exit 3; fi; exit 1; }
+while [ "$#" -gt 0 ]; do
   case "$1" in
-    m) mkdir -p -- "$2" || exit 1; shift 2;;
-    v) if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$3" || exit 1; fi; shift 3;;
+    m) t=; p=$2
+       while [ -n "$p" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; do t=$p; p=${p%/*}; done
+       mkdir -p -- "$2" || { if [ -n "$t" ] && [ -e "$t" ]; then n=1; fi; fail; }
+       n=1; shift 2;;
+    v) if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$3" || fail; n=1; fi; shift 3;;
     *) exit 2;;
   esac
 done"#;
@@ -122,7 +132,12 @@ done"#;
             Step::Move { from, to } => args.extend(["v".to_string(), from.clone(), to.clone()]),
         }
     }
-    command(ctx, "sh", &args, Path::new("/"))
+    args
+}
+
+/// The command that runs `steps` as the run-as identity.
+pub(super) fn apply_command(ctx: &Ctx, steps: &[Step]) -> std::process::Command {
+    command(ctx, "sh", &apply_args(steps), Path::new("/"))
 }
 
 /// A command as the run-as identity (execd's own when there is none), from `cwd`.
@@ -132,7 +147,16 @@ pub(super) fn command(
     args: &[String],
     cwd: &Path,
 ) -> std::process::Command {
-    let mut c = match &ctx.opts.run_as {
+    command_as(ctx.opts.run_as.as_ref(), program, args, cwd)
+}
+
+fn command_as(
+    run_as: Option<&crate::runas::RunAs>,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+) -> std::process::Command {
+    let mut c = match run_as {
         Some(r) => r.wrap(program, args, cwd),
         None => {
             let mut c = std::process::Command::new(program);
@@ -140,7 +164,8 @@ pub(super) fn command(
             c
         }
     };
-    // `stderr_error` reads these commands' messages: the C locale keeps them English.
+    // `stderr_error` reads these commands' messages: the C locale keeps them English. The run-as helper
+    // (`runas.rs`, `/proc/self/exe`) never clears its environment, so the final command inherits this.
     c.env("LC_ALL", "C");
     c
 }
@@ -159,7 +184,9 @@ impl Drop for Kill {
 
 /// Run `cmd` to its end (stdin closed, stdout dropped): whether it succeeded, and the head of its stderr. Spawned
 /// the way every command is, so execd's reaper, which collects every child, gives it its status.
-pub(super) async fn run_cmd(mut cmd: std::process::Command) -> std::io::Result<(bool, String)> {
+pub(super) async fn run_cmd(
+    mut cmd: std::process::Command,
+) -> std::io::Result<(std::process::ExitStatus, String)> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
@@ -173,15 +200,15 @@ pub(super) async fn run_cmd(mut cmd: std::process::Command) -> std::io::Result<(
         }
     };
     let (status, text) = tokio::join!(p.wait(), text);
-    Ok((status?.success(), text))
+    Ok((status?, text))
 }
 
 /// Run `steps` to completion.
 pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), String> {
     for chunk in steps.chunks(CHUNK) {
         match run_cmd(apply_command(ctx, chunk)).await {
-            Ok((true, _)) => {}
-            Ok((false, why)) => return Err(why.trim().to_string()),
+            Ok((st, _)) if st.success() => {}
+            Ok((_, why)) => return Err(why.trim().to_string()),
             Err(e) => return Err(format!("cannot run the apply: {e}")),
         }
     }
@@ -255,4 +282,57 @@ pub(super) fn remove_stage(stage: &Path) {
         "archive stage could not be removed stage={}",
         stage.display()
     );
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn run_sh(steps: &[Step]) -> Option<i32> {
+        std::process::Command::new("sh")
+            .args(apply_args(steps))
+            .status()
+            .unwrap()
+            .code()
+    }
+
+    /// A failure at the first step exits 1 (nothing ran); one after a step took effect exits `EXIT_PARTIAL`.
+    #[test]
+    fn the_apply_script_says_whether_a_step_ran_before_it_failed() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let bad = |n: &str| Step::Mkdir {
+            path: file.join(n).to_str().unwrap().to_string(),
+        };
+        let good = Step::Mkdir {
+            path: d.path().join("ok/dir").to_str().unwrap().to_string(),
+        };
+        assert_eq!(run_sh(&[bad("a")]), Some(1));
+        assert_eq!(run_sh(&[good.clone(), bad("b")]), Some(EXIT_PARTIAL));
+        assert_eq!(run_sh(&[good]), Some(0));
+        assert!(d.path().join("ok/dir").is_dir());
+    }
+
+    /// Every command the archive runs sees the C locale, with or without the run-as helper in front of it:
+    /// the helper keeps its environment (`runas::helper` execs with `envs`, never `env_clear`).
+    #[test]
+    fn a_command_carries_lc_all_c_with_and_without_run_as() {
+        let lc = |c: &std::process::Command| {
+            c.get_envs()
+                .find(|(k, _)| *k == "LC_ALL")
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()))
+        };
+        let args = vec!["x".to_string()];
+        let plain = command_as(None, "tar", &args, Path::new("/"));
+        assert_eq!(lc(&plain), Some("C".into()));
+        let ra = crate::runas::RunAs {
+            uid: 65534,
+            gid: 65534,
+            groups: vec![65534],
+        };
+        let wrapped = command_as(Some(&ra), "tar", &args, Path::new("/"));
+        assert_eq!(lc(&wrapped), Some("C".into()));
+    }
 }
