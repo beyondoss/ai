@@ -146,7 +146,7 @@ async fn a_stale_mark_never_reads_keeps_or_kills_the_replacement() {
     assert_error(&a, 409, "mark_mismatch");
     let r = row(addr, "j").await;
     assert_eq!(r["state"], "running", "{r}");
-    assert_eq!(r["kept"], false, "{r}");
+    assert_eq!(r["num"], Value::Null, "{r}");
 
     // The current mark reaches the job: every guard lets its own incarnation through.
     let a = rest
