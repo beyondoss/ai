@@ -885,6 +885,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exec::{ChunkSink, CommandRunner, ExecResult, JobHooks, Kill, SpawnSink};
 
+pub mod conditional;
 pub mod jobs;
 pub mod jobs_native;
 pub mod stream;

@@ -1164,3 +1164,99 @@ async fn job_output_limits_stderr_to_returned_bytes() {
 async fn job_attach_limits_stderr_to_returned_bytes() {
     paged_stderr("job_attach").await;
 }
+
+#[tokio::test]
+async fn guarded_files_refuse_an_exec_only_endpoint_without_mutation() {
+    // The default mock embeds current execd. Force the one-shot implementation.
+    let dir = tempfile::tempdir().unwrap();
+    let mock = ExecMock::start_with(
+        dir.path(),
+        beyond_test_support::exec_mock::MockOptions {
+            bare_spawn_errors: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let client = connect(&mock.url).await;
+    let p = client.peer();
+    let file = dir.path().join("plain");
+    let missing = dir.path().join("new");
+    ok(&call(p, "write_file", json!({"path":file,"content":"plain"})).await);
+    let st = call(p, "stat", json!({"path":file})).await;
+    for (tool, args) in [
+        (
+            "edit_file",
+            json!({"path":file,"old_str":"plain","new_str":"edited"}),
+        ),
+        (
+            "write_file",
+            json!({"path":missing,"create_only":true,"content":"created"}),
+        ),
+        (
+            "write_file",
+            json!({"path":file,"if_unchanged_since":ok(&st)["mtime"],"content":"edited"}),
+        ),
+    ] {
+        let r = call(p, tool, args).await;
+        assert_eq!(error_kind(&r), "unsupported");
+        assert_eq!(std::fs::read(&file).unwrap(), b"plain");
+        assert!(!missing.exists());
+    }
+}
+
+#[tokio::test]
+async fn guarded_files_concurrent_and_encoded_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = execd::serve(
+        beyond_test_support::ports::tokio_listener().await,
+        execd::Options::new(dir.path()),
+    )
+    .unwrap();
+    let url = format!("http://{}/", server.local_addr());
+    let a = connect(&url).await;
+    let b = connect(&url).await;
+    let path = "deep/a +&?π#%.txt";
+    let file = dir.path().join(path);
+    let missing = call(
+        a.peer(),
+        "write_file",
+        json!({"path":path,"content":"x","create_only":true,"create_parents":false}),
+    )
+    .await;
+    assert_eq!(error_kind(&missing), "not_found");
+    assert!(!dir.path().join("deep").exists());
+    let create = |text| json!({"path":path,"content":text,"create_only":true});
+    let (first, second) = tokio::join!(
+        call(a.peer(), "write_file", create("red red")),
+        call(b.peer(), "write_file", create("blue blue"))
+    );
+    let winner = if first.is_error == Some(true) {
+        assert_eq!(error_kind(&first), "conflict");
+        ok(&second);
+        "blue"
+    } else {
+        ok(&first);
+        assert_eq!(error_kind(&second), "conflict");
+        "red"
+    };
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{winner} {winner}")
+    );
+    let edit = |new| json!({"path":path,"old_str":winner,"new_str":new,"replace_all":true});
+    let (first, second) = tokio::join!(
+        call(a.peer(), "edit_file", edit("one")),
+        call(b.peer(), "edit_file", edit("two"))
+    );
+    let (success, refusal, expected) = if first.is_error == Some(true) {
+        (second, first, "two two")
+    } else {
+        (first, second, "one one")
+    };
+    assert_eq!(ok(&success)["replacements"], 2);
+    assert!(matches!(
+        error_kind(&refusal).as_str(),
+        "conflict" | "invalid_request"
+    ));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+}

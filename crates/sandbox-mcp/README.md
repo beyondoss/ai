@@ -1,7 +1,7 @@
 # sandbox-mcp
 
-Give any MCP agent a sandbox: run commands, read, write, edit and search files, and run background jobs, in a sandbox
-that speaks the [exec protocol](../execd/README.md) (`execd`, or anything that implements one-shot or later).
+Give an MCP agent access to a sandbox through the [exec protocol](../execd/README.md).
+Use execd with native file routes for edits and guarded writes. One-shot endpoints still support plain writes.
 
 ```json
 {
@@ -29,7 +29,7 @@ session, with 3 scenarios reported `unsupported` (those that need frames, or a s
 | `exec`       | run a shell command line (`sh -c`) and wait: `command`, `cwd`, `timeout_ms`, `stdin`. Always present: the escape hatch                                                                                                                                                                     |
 | `read_file`  | bytes of a file from `offset`, at most `max` (default 128 KiB); `encoding` `utf8` (default; base64 when the bytes are not UTF-8) or `base64`                                                                                                                                               |
 | `write_file` | create or replace a file atomically, from `content` or `content_base64`; creates missing parent directories (`create_parents: false` to fail instead); keeps an existing file's permissions; `if_unchanged_since` (the `stat` mtime) or `create_only` refuse a lost update with `conflict` |
-| `edit_file`  | replace `old_str` (must match once, or `replace_all`) with `new_str` in a UTF-8 file that fits in memory; never overwrites a concurrent change                                                                                                                                             |
+| `edit_file`  | replace `old_str` (must match once, or `replace_all`) with `new_str` in a UTF-8 file that fits in memory; checks the version before replacing                                                                                                                                             |
 | `list_dir`   | entries with name, kind and size; `include_hidden`, `limit`                                                                                                                                                                                                                                |
 | `stat`       | exists, kind, size, mtime, writable                                                                                                                                                                                                                                                        |
 | `search`     | regular-expression search under a directory, with `context`, `glob`, `literal`, `ignore_case`, `limit`; result includes `search_engine` (`rg` / `grep` / `busybox-grep`)                                                                                                                   |
@@ -95,9 +95,14 @@ faster than it is read loses the head. A job's `code` is the shell's, 128 + N fo
 `job_list` also return `signal` (N) for such a job, and omit it for one that exited, so a kill by signal 9 and an exit of 137 differ.
 The conformance matrix reports the scenarios that depend on frames or on a stream longer than 8 MiB as `unsupported` for this driver.
 
-To write without losing a concurrent change, pass `write_file` the `mtime` that `stat` returned, as `if_unchanged_since`
-(fractional seconds, exactly as `stat` gave it): a file changed in the meantime, even within the same second, or removed,
-fails with `conflict` and nothing is written. `create_only` is the same guard for "the file must not exist".
+Guarded changes require an execd endpoint with native conditional files at the same origin.
+An older guest returns `unsupported`. Plain `write_file` remains available. Never drop a guard automatically.
+
+- `edit_file` uses the version of the bytes it read. Its input file limit is 16 MiB.
+- `write_file` with `create_only` requires an absent file.
+- `write_file` with `if_unchanged_since` checks the fractional `mtime` from `stat`, then commits against a pinned version. A prior rewrite with an identical timestamp cannot be distinguished by this argument.
+
+On `conflict`, reread the file and apply only changes that still make sense. The guest serializes competing native writes. Shell commands and external editors operate outside that lock.
 
 More: [ARCHITECTURE.md](ARCHITECTURE.md), the file helpers' spec
 [FILES-OVER-EXEC.md](../../sdk/conformance/FILES-OVER-EXEC.md).

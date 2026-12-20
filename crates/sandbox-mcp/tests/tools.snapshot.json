@@ -6,7 +6,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Replace text in an existing UTF-8 file that fits in memory (the whole file is read, then written back). old_str must match exactly once (or set replace_all). Never overwrites a concurrent change: if the file changed after it was read, fails with kind conflict and writes nothing; read the file again and retry. For large or binary files use read_file windows and write_file, or exec.",
+    "description": "Replace old_str in an existing UTF-8 file up to 16 MiB. Match exactly once or set replace_all. Uses native execd conditional files. On conflict reread before editing. On unsupported stop instead of overwriting the file.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -604,7 +604,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Create a file or replace it entirely, atomically; an existing file keeps its permissions. Missing parent directories are created (create_parents: false to fail instead). Give content (text) or content_base64 (binary). To change part of a file use edit_file. To avoid overwriting a concurrent change, pass if_unchanged_since (the mtime from stat): a changed file fails with kind conflict and nothing is written. create_only refuses to replace a file that exists.",
+    "description": "Write content or content_base64 atomically, preserving permissions. Missing parents are created by default. For partial changes use edit_file. create_only requires an absent file. if_unchanged_since checks the mtime from stat. Both guards require native execd conditional files. On conflict read again. On unsupported stop instead of dropping a guard.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
