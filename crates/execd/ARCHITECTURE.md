@@ -812,7 +812,10 @@ exact byte it stopped at (X1-X3, below), so what the job wrote while execd was d
 are the ring's chunks (`ring/chunks`, one file: see "One file a job's chunks" below) and `journal`: the cursors of `out` and `err` at its start, then every piece execd consumed
 and has not yet written to a chunk, in the order it ring-ed it, with its stream. It is appended before the bytes read are returned
 to the filesystem and replaced (written aside, renamed) whenever the ring flushes a chunk, so it never holds more than the
-unfinished chunk and a byte is always in a spool file or the journal. A restarted execd takes the chunks, then replays the
+unfinished chunk and a byte is always in a spool file or the journal. A batch holds the job's cell lock from the kernel's `Push` through the
+journal write, and a removal (`let_go`) takes that lock before the job's directory is deleted, so no journal write runs against a directory being
+removed: a write that did could re-create `journal` after `remove_dir_all` had listed it and leave the directory behind
+(`a_removal_waits_for_the_journal_write_of_a_batch_in_flight`). A restarted execd takes the chunks, then replays the
 journal, then reads each file from `execd_jobs::resume`: each stream resumes at its cursor plus its journalled bytes (X1), and the
 ring ends at the bytes consumed, `out + err` (X2), so a client's offset names the same byte before and after the restart, with
 the same stderr labels, and `read` at that offset answers the next byte with no gap. A journalled byte a chunk already holds is
