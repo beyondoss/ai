@@ -1268,10 +1268,28 @@ impl SandboxMcp {
         };
         let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
         Err(match (response.status, body["error"]["code"].as_str()) {
-            (409, Some("archive_conflict")) => ToolError::new(
-                "conflict",
-                "Upload refused. A directory conflicts with a non-directory. Choose a clean destination or resolve the collision.",
-            ),
+            (409, Some("archive_conflict")) => {
+                // The guest groups root and member collisions together. Inspect
+                // only on conflict, never parse human-readable error text.
+                let root = t
+                    .http
+                    .conditional_file(a.remote_dir.trim_end_matches('/'), FileRequest::Stat)
+                    .await
+                    .ok()
+                    .filter(|r| r.status == 200)
+                    .and_then(|r| serde_json::from_slice::<Value>(&r.body).ok());
+                if root.is_some_and(|v| matches!(v["kind"].as_str(), Some("file" | "other"))) {
+                    ToolError::new(
+                        "not_a_directory",
+                        "The upload destination is not a directory.",
+                    )
+                } else {
+                    ToolError::new(
+                        "conflict",
+                        "Upload refused. A directory conflicts with a non-directory. Choose a clean destination or resolve the collision.",
+                    )
+                }
+            }
             (_, Some("not_a_directory")) => ToolError::new(
                 "not_a_directory",
                 "The destination or a parent is not a directory.",
