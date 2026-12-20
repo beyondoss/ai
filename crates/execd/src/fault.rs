@@ -20,7 +20,8 @@
 //! and its first step has run), `lock_wait=<file>` (a request that has to wait for a path lock appends the path to the
 //! file once it is waiting) and `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its
 //! log is: the crash between
-//! the two files).
+//! the two files), `patch_after_apply=<file>` and `kill_before_answer=<file>` ([`park`]: a `PATCH`'s change is applied, or a
+//! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
