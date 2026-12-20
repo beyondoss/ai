@@ -1660,3 +1660,42 @@ async fn controls_leave_a_reused_job_alone() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn unsupported_or_ambiguous_run_controls_never_fall_back() {
+    use sandbox_mcp::server::RunAction::{Remove, Stop};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(DEADLINE, async {
+        for (action,status,body,expected) in [
+            (Remove,404,json!({"error":{"code":"not_found"}}),"unsupported"),
+            (Stop,400,json!({"error":{"code":"invalid_request"}}),"unsupported"),
+            (Stop,200,json!({"survivors":["worker"]}),"survivors"),
+            (Stop,200,json!({}),"transport"),
+            (Stop,503,json!({}),"transport"),
+        ] {
+            let listener=beyond_test_support::ports::tokio_listener().await;
+            let client=embedded_control(format!("http://{}/exec",listener.local_addr().unwrap()));
+            let request=async {
+                let (stream,_)=listener.accept().await.unwrap();
+                let mut reader=BufReader::new(stream);
+                let mut h=String::new();
+                while !h.ends_with("\r\n\r\n"){ assert!(reader.read_line(&mut h).await.unwrap()>0); }
+                match action{
+                    Remove=>assert!(h.starts_with("GET /v1/jobs/worker?scope=run ")),
+                    Stop=>{
+                        assert!(h.starts_with("POST /v1/jobs/worker/stop?scope=run "));
+                        let mut payload=[0;14];
+                        reader.read_exact(&mut payload).await.unwrap();
+                        assert_eq!(&payload,br#"{"mark":"abc"}"#);
+                    }
+                }
+                let text=body.to_string();
+                let response=format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len());
+                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            };
+            let (result,())=tokio::join!(client.control_run("run","worker","abc",action),request);
+            assert_eq!(result.unwrap_err().kind,expected);
+            assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+        }
+    }).await.unwrap();
+}
