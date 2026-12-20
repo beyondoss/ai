@@ -43,6 +43,11 @@ session, with 3 scenarios reported `unsupported` (those that need frames, or a s
 | `job_remove` | delete ended jobs; `marks` (`{id: mark}`) leaves a job of another mark alone and reports `running` and `mismatch`                                                                                                                                                                          |
 | `job_kill`   | SIGTERM, a grace, SIGKILL; `remove` also deletes the job                                                                                                                                                                                                                                   |
 
+`job_output` and `job_attach` report `stderr_ranges` as absolute byte offset and length pairs within the returned content.
+Read again at `next_offset`. A page may be shorter than `max` to keep a UTF-8 character intact.
+With output enabled, `job_attach` reports `running` while captured bytes remain to be read, then returns the exit status.
+`job_output` reports process state independently. Compare `next_offset` with `end` to check for unread bytes.
+
 `exec` and `job_start` take the one string you would type at a prompt, run by `sh -c`: pipes, `&&`, redirects and quotes work, and
 there is no `args`. The schema is closed (`additionalProperties: false`), so a call that still sends `args` is refused by name. A
 command that is not found exits 127 with the shell's `sh: 1: pytest: not found`. One encoding vocabulary runs through every
