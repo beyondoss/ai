@@ -106,8 +106,9 @@ impl Journal {
     }
 }
 
-/// The exit status of the apply script when a step failed after an earlier step of the same run had taken
-/// effect: the target is no longer as it was. A failure at the first step exits 1: nothing ran.
+/// The exit status of the apply script when a step failed after something of this run had taken effect (an
+/// earlier step, or the directories a failed `mkdir -p` made before it ran out): the target is no longer as it
+/// was. A failure with nothing made exits 1.
 pub(super) const EXIT_PARTIAL: i32 = 3;
 
 /// The arguments of the `sh` that applies `steps`: one `sh` over a chunk, its arguments the steps.
@@ -116,7 +117,10 @@ pub(super) fn apply_args(steps: &[Step]) -> Vec<String> {
 fail() { if [ "$n" -gt 0 ]; then exit 3; fi; exit 1; }
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    m) mkdir -p -- "$2" || fail; n=1; shift 2;;
+    m) t=; p=$2
+       while [ -n "$p" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; do t=$p; p=${p%/*}; done
+       mkdir -p -- "$2" || { if [ -n "$t" ] && [ -e "$t" ]; then n=1; fi; fail; }
+       n=1; shift 2;;
     v) if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$3" || fail; n=1; fi; shift 3;;
     *) exit 2;;
   esac
