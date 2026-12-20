@@ -456,6 +456,32 @@ fn state_of(s: JobStatus) -> (&'static str, Option<i32>) {
     }
 }
 
+// Reads can stop before a partial UTF-8 character. A follow stream can also
+// deliver a whole frame past max. Keep absolute offsets, only for returned bytes.
+fn put_stderr_ranges(obj: &mut Value, ranges: &[(u64, u64)], first: u64, used: usize) {
+    let next = first.saturating_add(used as u64);
+    let visible: Vec<_> = ranges
+        .iter()
+        .filter_map(|&(at, len)| {
+            let start = at.max(first);
+            let end = at.saturating_add(len).min(next);
+            (start < end).then(|| json!([start, end - start]))
+        })
+        .collect();
+    if !visible.is_empty() {
+        obj["stderr_ranges"] = Value::Array(visible);
+    }
+}
+
+#[test]
+fn stderr_ranges_exclude_other_pages_and_keep_absolute_offsets() {
+    for (first, expected) in [(0, Value::Null), (3, json!([[5, 1]])), (6, json!([[6, 3]]))] {
+        let mut page = json!({});
+        put_stderr_ranges(&mut page, &[(5, 4)], first, 3);
+        assert_eq!(page["stderr_ranges"], expected);
+    }
+}
+
 /// `signal` in a job answer: present only for a job a signal killed (its `code` is then 128 + signal).
 fn put_signal(obj: &mut Value, signal: Option<i32>) {
     if let Some(s) = signal {
@@ -1233,9 +1259,7 @@ impl SandboxMcp {
             "end": c.end,
         });
         put_signal(&mut out, c.signal);
-        if !c.stderr.is_empty() {
-            out["stderr_ranges"] = c.stderr.iter().map(|&(a, n)| json!([a, n])).collect();
-        }
+        put_stderr_ranges(&mut out, &c.stderr, c.offset, used);
         Ok(out)
     }
 
@@ -1389,6 +1413,9 @@ impl SandboxMcp {
         let (encoding, content, used) =
             payload(&h.data[..h.data.len().min(max)], a.encoding.as_deref())?;
         let first = h.at - h.data.len() as u64;
+        // Exit and the final output frame can arrive together. An attach
+        // caller stops reading at ended, so defer exit until the tail fits.
+        let end = end.filter(|_| used == h.data.len());
         let mut out = json!({
             "id": id.as_str(), "mark": mark, "from": started,
             "state": if end.is_some() { "ended" } else { "running" },
@@ -1397,10 +1424,7 @@ impl SandboxMcp {
             "next_offset": first + used as u64, "gap": h.gap,
         });
         put_signal(&mut out, end.and_then(|e| e.signal()));
-        let ranges: Vec<Value> = h.stderr.iter().map(|&(a, n)| json!([a, n])).collect();
-        if !ranges.is_empty() {
-            out["stderr_ranges"] = Value::Array(ranges);
-        }
+        put_stderr_ranges(&mut out, &h.stderr, first, used);
         Ok(out)
     }
 

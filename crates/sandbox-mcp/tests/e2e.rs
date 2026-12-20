@@ -1101,3 +1101,66 @@ async fn slow_handshake_does_not_consume_job_wait() {
     .await
     .unwrap();
 }
+
+async fn paged_stderr(tool: &str) {
+    tokio::time::timeout(DEADLINE, async {
+        let (_dir, mock) = sandbox().await;
+        let client = connect(&mock.url).await;
+        let peer = client.peer();
+        let start = call(
+            peer,
+            "job_start",
+            json!({"command":"printf 'AπZ' >&2; exit 7"}),
+        )
+        .await;
+        let id = &ok(&start)["id"];
+        let mark = &ok(&start)["mark"];
+        // Finish before attaching so the last frame and exit may arrive together.
+        loop {
+            let full = call(peer, "job_output", json!({"id":id})).await;
+            if ok(&full)["state"] == "ended" {
+                assert_eq!(ok(&full)["content"], "AπZ");
+                assert_eq!(ok(&full)["stderr_ranges"], json!([[0, 4]]));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        for (offset, text, next) in [(0, "A", 1), (1, "π", 3), (3, "Z", 4)] {
+            let mut args = json!({"id":id,"max":2,"offset":offset});
+            if tool == "job_attach" {
+                args["mark"] = mark.clone();
+            }
+            let reply = call(peer, tool, args).await;
+            let row = ok(&reply);
+            assert_eq!(row["content"], text);
+            assert_eq!(row["next_offset"], next);
+            assert_eq!(
+                row["stderr_ranges"],
+                json!([[offset, next - offset]]),
+                "{tool} at {offset}"
+            );
+            if tool == "job_attach" && next < 4 {
+                assert_eq!(row["state"], "running");
+                assert!(row["code"].is_null());
+            }
+        }
+        let end = call(peer, "job_attach", json!({"id":id,"mark":mark,"offset":4})).await;
+        assert_eq!(ok(&end)["state"], "ended");
+        assert_eq!(ok(&end)["code"], 7);
+        assert!(ok(&end).get("stderr_ranges").is_none());
+        client.cancel().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn job_output_limits_stderr_to_returned_bytes() {
+    paged_stderr("job_output").await;
+}
+
+#[tokio::test]
+async fn job_attach_limits_stderr_to_returned_bytes() {
+    paged_stderr("job_attach").await;
+}
