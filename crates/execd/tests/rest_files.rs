@@ -645,6 +645,17 @@ async fn put_has_no_32_mib_cap() {
     assert!(std::fs::read(fx.p("big")).unwrap() == big, "bytes differ");
 }
 
+/// A file write has no size limit of its own: a body past `MAX_REQUEST_BYTES` (the JSON bodies' cap, ~87 MiB)
+/// is written whole, and the document promises no `413` for it. The disk is the bound (`507`).
+#[tokio::test]
+async fn put_has_no_size_limit_below_the_disk() {
+    let fx = Fx::new();
+    let size = execd::MAX_REQUEST_BYTES + 3 * 1024 * 1024;
+    let big = noise(size, 12);
+    fx.wrote("huge", &big, true).await;
+    assert!(std::fs::read(fx.p("huge")).unwrap() == big, "bytes differ");
+}
+
 /// row: 19
 #[tokio::test]
 async fn put_replace_is_atomic_for_concurrent_readers() {

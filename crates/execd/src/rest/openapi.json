@@ -1578,7 +1578,7 @@
           "files"
         ],
         "summary": "Write a file atomically",
-        "description": "Writes the body to a temp file and renames it into place, keeping an existing file's mode and making missing parent directories. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing).",
+        "description": "Writes the body to a temp file and renames it into place, keeping an existing file's mode and making missing parent directories. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -1709,19 +1709,6 @@
             },
             "x-error-codes": [
               "precondition_failed"
-            ]
-          },
-          "413": {
-            "description": "The request body is over the server's limit. Error codes: `too_large`.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "x-error-codes": [
-              "too_large"
             ]
           },
           "503": {
@@ -2417,7 +2404,7 @@
           "files"
         ],
         "summary": "Upload a tar into a directory",
-        "description": "All or nothing: the tar is staged, checked against the target, then applied; a dropped connection or a failure leaves the target untouched. It merges into an existing directory, keeping other files, and keeps modes and mtimes.",
+        "description": "All or nothing: the tar is staged, checked against the target, then applied; a dropped connection or a failure leaves the target untouched. It merges into an existing directory, keeping other files, and keeps modes and mtimes. There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2505,19 +2492,6 @@
             },
             "x-error-codes": [
               "archive_conflict"
-            ]
-          },
-          "413": {
-            "description": "The request body is over the server's limit. Error codes: `too_large`.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "x-error-codes": [
-              "too_large"
             ]
           },
           "503": {
@@ -3505,7 +3479,7 @@
           },
           "end": {
             "type": "integer",
-            "description": "The next output byte; read from here to continue."
+            "description": "The end of the job's output so far (its total length in bytes), not the end of this window: a read bounded by `max` continues from `offset` plus the length of `data`."
           },
           "data": {
             "type": "string",
