@@ -479,7 +479,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read bytes of a file. Returns content, encoding (utf8, or base64 when the bytes are not UTF-8), bytes, eof and next_offset. At most max bytes (default 131072) come back: if eof is false, call again with offset = next_offset. Fails with not_found, is_directory or permission_denied.",
+    "description": "Read bytes of a file. Returns content, encoding (utf8, or base64 when the bytes are not UTF-8), bytes, eof and next_offset. When present, pass version to write_file as if_version for safe replacement. Restart paged reads if version changes. At most max bytes (default 131072) come back: if eof is false, call again with offset = next_offset. Fails with not_found, is_directory or permission_denied.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -636,7 +636,7 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Write content or content_base64 atomically, preserving permissions. Missing parents are created by default. For partial changes use edit_file. create_only requires an absent file. if_unchanged_since checks the mtime from stat. Both guards require native execd conditional files. On conflict read again. On unsupported stop instead of dropping a guard.",
+    "description": "Write content or content_base64 atomically, preserving permissions. Missing parents are created by default. For partial changes use edit_file. create_only requires an absent file. Prefer if_version from read_file for replacement. if_unchanged_since only checks mtime. Choose one guard. Guards require native execd conditional files. On conflict read again. On unsupported stop instead of dropping a guard.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -650,7 +650,7 @@
           "type": "string"
         },
         "create_only": {
-          "description": "Write only if no file exists at `path` yet (kind `conflict` if one does). Default false.\nNot combinable with `if_unchanged_since`.",
+          "description": "Write only if no file exists at `path` yet (kind `conflict` if one does). Default false.\nUse at most one of create_only, if_version and if_unchanged_since.",
           "type": "boolean"
         },
         "create_parents": {
@@ -658,9 +658,13 @@
           "type": "boolean"
         },
         "if_unchanged_since": {
-          "description": "Write only if the file's mtime is still this: the `mtime` that `stat` returned, fraction\nincluded. If the file changed since (or was removed), nothing is written and the call fails\nwith kind `conflict`. Leave out to write unconditionally.",
+          "description": "Compare only the mtime from stat. Equal timestamps can hide edits. Prefer if_version.",
           "format": "double",
           "type": "number"
+        },
+        "if_version": {
+          "description": "Replace only the exact version from read_file. On conflict, read again and reconcile.",
+          "type": "string"
         },
         "path": {
           "description": "Absolute path, or relative to the sandbox's working directory.",
