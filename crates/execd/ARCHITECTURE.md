@@ -172,7 +172,8 @@ Before the commit any failure, or the client leaving (the future dropping), remo
 the target is as it was. After it, the same drop runs the apply to its end on a task. At start, `archive::recover` (before the first
 request) takes each unfinished journal's lock, applies its steps (`archive_apply=exit` is the test that execd dies after the first step) or
 removes its stage, and releases the lock, so a request for that path waits for the end state. Without `EXECD_STATE_DIR` there is no
-journal, and a crash mid-apply leaves the apply as far as it got. Every child runs through `proc::spawn` (execd's reaper collects every
+journal, and a crash mid-apply leaves the apply as far as it got. An apply step that meets a full disk (`ENOSPC`, `EDQUOT`) is the same: `507 disk_full`
+whose message says part of the archive is in place; the journal stays and the next start applies the rest (no rollback: a `mv -T` replace cannot be undone). Every child runs through `proc::spawn` (execd's reaper collects every
 child, so nothing here may use `tokio::process` or `std::process::Child::wait`); `Kill` ends a command's group when its request goes.
 
 ## Request flow

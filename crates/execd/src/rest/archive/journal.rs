@@ -132,14 +132,17 @@ pub(super) fn command(
     args: &[String],
     cwd: &Path,
 ) -> std::process::Command {
-    match &ctx.opts.run_as {
+    let mut c = match &ctx.opts.run_as {
         Some(r) => r.wrap(program, args, cwd),
         None => {
             let mut c = std::process::Command::new(program);
             c.args(args).current_dir(cwd);
             c
         }
-    }
+    };
+    // `stderr_error` reads these commands' messages: the C locale keeps them English.
+    c.env("LC_ALL", "C");
+    c
 }
 
 /// Steps per `sh`: far under the kernel's argument limit.

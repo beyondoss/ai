@@ -644,6 +644,6 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 503    | `overloaded`                       | too many requests in flight (`Retry-After`)                                                 | retry after the wait                                            |
 | 503    | `retiring`                         | this execd is shutting down (`Retry-After`)                                                 | retry; a successor takes requests                               |
 | 503    | `no_terminal_free`                 | no terminal is free (`Retry-After`)                                                         | retry; a terminal frees when a job ends                         |
-| 507    | `disk_full`                        | no room for the job's output                                                                | free disk space                                                 |
+| 507    | `disk_full`                        | no room for the job's output, or for a file or archive write                                | free disk space                                                 |
 
 Codes not run for this guide (taken from `openapi.json`): everything in the table without an example above.

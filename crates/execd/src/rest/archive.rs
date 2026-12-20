@@ -67,6 +67,10 @@ fn internal(why: impl std::fmt::Display) -> ApiError {
 /// An I/O error as the file routes' statuses.
 fn io_error(e: &std::io::Error) -> ApiError {
     use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied, StorageFull};
+    // ENOSPC is `StorageFull`; a quota (EDQUOT) is its own errno and the same answer.
+    if e.raw_os_error() == Some(nix::errno::Errno::EDQUOT as i32) {
+        return ApiError::new(507, "disk_full", "no space left on the device");
+    }
     match e.kind() {
         NotFound => ApiError::new(404, "not_found", "no such file or directory"),
         PermissionDenied => ApiError::new(403, "permission_denied", "permission denied"),
@@ -87,7 +91,7 @@ fn stderr_error(stderr: &str) -> ApiError {
         ApiError::new(403, "permission_denied", "permission denied")
     } else if lower.contains("no such file") {
         ApiError::new(404, "not_found", "no such file or directory")
-    } else if lower.contains("no space left") {
+    } else if lower.contains("no space left") || lower.contains("disk quota exceeded") {
         ApiError::new(507, "disk_full", "no space left on the device")
     } else if lower.contains("not a directory") {
         ApiError::new(
@@ -614,12 +618,32 @@ fn plan_dir(
     Ok(None)
 }
 
+/// A full disk while the apply runs: earlier steps are already in place, so the target is NOT unchanged. With a
+/// journal the next start finishes the apply (roll-forward); without one, what ran stays.
+fn apply_disk_full(journaled: bool) -> ApiError {
+    let rest = if journaled {
+        "the rest is applied when execd next starts"
+    } else {
+        "the rest is not applied"
+    };
+    ApiError::new(
+        507,
+        "disk_full",
+        format!(
+            "no space left on the device while applying the archive: part of it is in place and {rest}"
+        ),
+    )
+}
+
 /// Journal the steps, run them, and remove the stage and the journal.
 async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiError> {
     if let Some(j) = &up.journal
         && let Err(e) = j.commit(&steps)
     {
-        let e = internal(format!("the apply cannot be journaled: {e}"));
+        let e = match io_error(&e) {
+            full if full.status == 507 => full,
+            _ => internal(format!("the apply cannot be journaled: {e}")),
+        };
         up.discard().await;
         return Err(e);
     }
@@ -635,10 +659,15 @@ async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiE
         if let Err(e) = run(apply_command(ctx, chunk)).await {
             // Part of the apply ran. The journal stays, so the next start finishes it, and this says so.
             crate::log_error!("archive apply failed, left for roll-forward: {}", e.message);
+            let finished_at_restart = up.journal.is_some();
             up.stage = PathBuf::new();
             up.journal = None;
             up.committed = None;
-            return Err(e);
+            return Err(if e.status == 507 {
+                apply_disk_full(finished_at_restart)
+            } else {
+                e
+            });
         }
     }
     let stage = up.stage.clone();

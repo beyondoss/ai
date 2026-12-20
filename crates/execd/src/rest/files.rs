@@ -90,6 +90,10 @@ fn api(e: FsErr) -> (ApiError, Option<u64>) {
         ),
         FsErr::InvalidQuery(m) => (ApiError::new(400, "invalid_query", m), None),
         FsErr::InvalidRequest(m) => (ApiError::invalid_request(m), None),
+        FsErr::DiskFull => (
+            ApiError::new(507, "disk_full", "no space left on the device"),
+            None,
+        ),
         FsErr::Io(m) => (ApiError::new(500, "io_error", m), None),
     }
 }

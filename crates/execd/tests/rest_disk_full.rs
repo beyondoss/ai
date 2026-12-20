@@ -1,0 +1,233 @@
+//! Every native write path answers a full disk as `507 disk_full`, never `500 io_error`/`internal_error`
+//! (the answer the keyed start already gives, README K10), and leaves the target as it was with no temp beside it.
+//!
+//! Paths: `PUT /v1/files` (the body's bytes), `PUT /v1/files` creating parent directories (the directory
+//! entries), `PUT /v1/files/archive` (the staged bytes) and the same with the stage's directory entry. The disk is a
+//! small tmpfs (root or passwordless `sudo -n`); a test fails when it cannot mount one.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use support::Execd;
+use support::rest::{Rest, assert_error};
+
+/// A tmpfs of `kib` KiB and at most `inodes` inodes, unmounted on drop.
+struct Disk(tempfile::TempDir);
+
+impl Disk {
+    fn mount(kib: u32, inodes: u32) -> Self {
+        assert!(
+            Execd::can_be_root(),
+            "this test needs a tmpfs mount: root or passwordless `sudo -n`"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ok = Command::new("sudo")
+            .args(["-n", "mount", "-t", "tmpfs", "-o"])
+            .arg(format!("size={kib}k,nr_inodes={inodes},mode=1777"))
+            .arg("tmpfs")
+            .arg(dir.path())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "`sudo -n mount -t tmpfs` failed");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// Take every free byte.
+    fn fill_bytes(&self) {
+        let mut f = std::fs::File::create(self.path().join("fill")).unwrap();
+        let block = [0u8; 4096];
+        while f.write_all(&block).is_ok() {}
+    }
+
+    /// Take every free inode.
+    fn fill_inodes(&self) {
+        let d = self.path().join("inodes");
+        std::fs::create_dir(&d).unwrap();
+        let mut i = 0;
+        while std::fs::File::create(d.join(i.to_string())).is_ok() {
+            i += 1;
+        }
+    }
+
+    /// Take every free inode but `keep`.
+    fn fill_inodes_leaving(&self, keep: usize) {
+        self.fill_inodes();
+        let d = self.path().join("inodes");
+        for i in 0..keep {
+            std::fs::remove_file(d.join(i.to_string())).unwrap();
+        }
+    }
+
+    /// What is on the disk besides the fillers.
+    fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "fill" && n != "inodes")
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = Command::new("sudo")
+            .args(["-n", "umount", "-l"])
+            .arg(self.path())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn entry(t: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8]) {
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..107].copy_from_slice(b"0000644");
+    h[108..115].copy_from_slice(b"0000000");
+    h[116..123].copy_from_slice(b"0000000");
+    h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+    h[136..147].copy_from_slice(b"00000000000");
+    h[156] = typeflag;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    t.extend_from_slice(&h);
+    t.extend_from_slice(data);
+    t.resize(t.len().div_ceil(512) * 512, 0);
+}
+
+fn tar_of_file(name: &str, len: usize) -> Vec<u8> {
+    let mut t = Vec::new();
+    entry(&mut t, name, b'0', &vec![7u8; len]);
+    t.extend_from_slice(&[0u8; 1024]);
+    t
+}
+
+fn files(p: &Path) -> String {
+    format!("/v1/files?path={}", p.display())
+}
+
+fn archive(p: &Path) -> String {
+    format!("/v1/files/archive?path={}", p.display())
+}
+
+#[tokio::test]
+async fn put_file_on_a_full_disk_is_507_and_leaves_no_trace() {
+    let disk = Disk::mount(256, 1024);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    let f = disk.path().join("f");
+    std::fs::write(&f, b"before").unwrap();
+    disk.fill_bytes();
+    let a = r.call("PUT", &files(&f), &[], &vec![b'x'; 1 << 20]).await;
+    assert_error(&a, 507, "disk_full");
+    assert_eq!(std::fs::read(&f).unwrap(), b"before");
+    assert_eq!(disk.names(), ["f"], "no temp is left beside the target");
+}
+
+#[tokio::test]
+async fn put_file_that_must_make_parents_on_a_disk_with_no_inodes_is_507() {
+    let disk = Disk::mount(1024, 16);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    disk.fill_inodes();
+    let f = disk.path().join("a/b/f");
+    let a = r.call("PUT", &files(&f), &[], b"x").await;
+    assert_error(&a, 507, "disk_full");
+    assert!(!f.exists());
+}
+
+#[tokio::test]
+async fn put_archive_on_a_full_disk_is_507_and_leaves_no_stage() {
+    let disk = Disk::mount(256, 1024);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    disk.fill_bytes();
+    let t = disk.path().join("out");
+    let a = r
+        .call("PUT", &archive(&t), &[], &tar_of_file("big.bin", 1 << 20))
+        .await;
+    assert_error(&a, 507, "disk_full");
+    assert!(!t.exists());
+    assert_eq!(disk.names(), Vec::<String>::new(), "no stage is left");
+}
+
+#[tokio::test]
+async fn put_archive_on_a_disk_with_no_inodes_is_507() {
+    let disk = Disk::mount(1024, 16);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    disk.fill_inodes();
+    let t = disk.path().join("out");
+    let a = r
+        .call("PUT", &archive(&t), &[], &tar_of_file("f", 10))
+        .await;
+    assert_error(&a, 507, "disk_full");
+    assert!(!t.exists());
+}
+
+/// `a/` can be made but `a/b/` cannot (one free inode): the refused write leaves no `a/` behind.
+#[tokio::test]
+async fn put_file_that_makes_a_parent_then_runs_out_leaves_no_parent() {
+    let disk = Disk::mount(1024, 16);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    disk.fill_inodes_leaving(1);
+    let f = disk.path().join("a/b/f");
+    let a = r.call("PUT", &files(&f), &[], b"x").await;
+    assert_error(&a, 507, "disk_full");
+    assert_eq!(
+        disk.names(),
+        Vec::<String>::new(),
+        "no parent directory is left"
+    );
+}
+
+/// A disk that fills while the archive is applied (its stage is made, the parent directories are not): the `507`
+/// says part of the archive is in place, never that nothing changed, and where it does not say so nothing is left.
+#[tokio::test]
+async fn put_archive_that_runs_out_while_applying_says_it_is_partial() {
+    let state = tempfile::tempdir().unwrap();
+    let mut partial = 0;
+    for keep in 0..10 {
+        let disk = Disk::mount(1024, 16);
+        let e = Execd::start(&[("EXECD_STATE_DIR", state.path().to_str().unwrap())], &[]);
+        let r = Rest::new(e.addr.into(), None);
+        disk.fill_inodes_leaving(keep);
+        let t = disk.path().join("a/b/out");
+        let a = r
+            .call("PUT", &archive(&t), &[], &tar_of_file("f", 10))
+            .await;
+        if a.status != 507 {
+            continue;
+        }
+        assert_error(&a, 507, "disk_full");
+        let body = String::from_utf8_lossy(&a.body).into_owned();
+        if body.contains("part of it is in place") {
+            partial += 1;
+            assert!(
+                body.contains("next starts"),
+                "the journal finishes it: {body}"
+            );
+        } else {
+            assert_eq!(
+                disk.names(),
+                Vec::<String>::new(),
+                "keep={keep}: a 507 that says nothing changed leaves nothing: {body}"
+            );
+        }
+    }
+    assert!(partial > 0, "no free-inode count reached the apply");
+}
