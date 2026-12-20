@@ -43,6 +43,13 @@ pub const DEFAULT_LIST_LIMIT: usize = 1000;
 /// How many hits `search` returns unless asked for more (the spec's default).
 pub const DEFAULT_SEARCH_LIMIT: usize = 100;
 
+/// Single-run operations for the embedding client. Removal never stops work.
+#[derive(Clone, Copy)]
+pub enum RunAction {
+    Stop,
+    Remove,
+}
+
 type Out = Result<Value, ToolError>;
 
 /// A connected sandbox, with what the capabilities resource needs from it.
@@ -597,6 +604,114 @@ impl SandboxMcp {
             beyond_sandbox::exec_endpoint::jobs::JOBS_ROOT,
             name,
         ))
+    }
+
+    /// Embedding API for clients that expose only exact-run controls. The
+    /// caller supplies the identity from start/list, never a newly looked-up mark.
+    pub async fn control_run(
+        &self,
+        scope: &str,
+        id: &str,
+        mark: &str,
+        action: RunAction,
+    ) -> Result<Value, ToolError> {
+        let scope = self.scope(Some(scope))?;
+        let id = job_id(id)?;
+        if mark.is_empty() || mark.len() > 32 || !mark.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ToolError::invalid("invalid run mark"));
+        }
+        let t = self.target().await?;
+        let response = match action {
+            RunAction::Stop => t.http.stop_marked_job(&scope, &id, mark).await,
+            RunAction::Remove => t.http.get_native_job(&scope, &id).await,
+        };
+        let unsupported = || {
+            ToolError::new(
+                "unsupported",
+                "This guest cannot enforce the run guard. Do not retry by job name.",
+            )
+        };
+        let stale = || {
+            ToolError::new(
+                "stale_run",
+                "A different run holds this name. It was left alone.",
+            )
+        };
+        let running = || {
+            ToolError::new(
+                "running",
+                "This run is still active. Stop it before removing its output.",
+            )
+        };
+        let uncertain = || {
+            ToolError::new(
+                "transport",
+                "Outcome unknown. Inspect this run before acting again.",
+            )
+        };
+        let (status, body) = response.map_err(|e| match e.kind() {
+            std::io::ErrorKind::Unsupported => unsupported(),
+            _ => uncertain(),
+        })?;
+        let doc = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        match (status, doc["error"]["code"].as_str()) {
+            (200, _) => (),
+            (409, Some("mark_mismatch")) => return Err(stale()),
+            (404, Some("job_not_found")) => {
+                return Err(ToolError::new(
+                    "run_not_found",
+                    "This run is no longer retained.",
+                ));
+            }
+            (400 | 404 | 405 | 501, _) => return Err(unsupported()),
+            (401 | 403, _) => return Err(ToolError::new("auth", "Guest access denied.")),
+            _ => return Err(uncertain()),
+        }
+        match action {
+            RunAction::Stop => {
+                let survivors = doc["survivors"].as_array().ok_or_else(uncertain)?;
+                if !survivors.is_empty() {
+                    return Err(ToolError::new(
+                        "survivors",
+                        "Processes survived the stop. Check this run before continuing.",
+                    ));
+                }
+                Ok(json!({"state":"ended"}))
+            }
+            RunAction::Remove => {
+                // All REST guests support marked RPC removal. Earlier RPC-only
+                // guests may ignore marks and must never receive this mutation.
+                // The read detects support. Only the remove itself enforces identity.
+                if doc["id"] != id.as_str() || !doc["mark"].is_string() {
+                    return Err(unsupported());
+                }
+                if doc["mark"] != mark {
+                    return Err(stale());
+                }
+                match doc["state"].as_str() {
+                    Some("running") => return Err(running()),
+                    Some("ended") => (),
+                    _ => return Err(unsupported()),
+                }
+                let result = t
+                    .sandbox
+                    .jobs()?
+                    .remove(
+                        &scope,
+                        std::slice::from_ref(&id),
+                        &[(id.clone(), mark.to_owned())],
+                    )
+                    .await
+                    .map_err(|_| uncertain())?;
+                if !result.mismatch.is_empty() {
+                    return Err(stale());
+                }
+                if !result.running.is_empty() {
+                    return Err(running());
+                }
+                Ok(json!({"state":"removed"}))
+            }
+        }
     }
 
     /// What the connected sandbox has: the capabilities resource. The first call looks at the

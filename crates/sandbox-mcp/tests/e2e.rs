@@ -78,6 +78,104 @@ async fn sandbox() -> (tempfile::TempDir, ExecMock) {
 }
 
 #[tokio::test]
+async fn upload_collision_preserves_every_destination_entry() {
+    let (remote, mock) = sandbox().await;
+    let local = tempfile::tempdir().unwrap();
+    let dest = remote.path().canonicalize().unwrap().join("dst +?");
+    std::fs::create_dir_all(dest.join("z.txt")).unwrap();
+    std::fs::write(dest.join("z.txt/keep"), "keep").unwrap();
+    std::fs::write(dest.join("a.txt"), "old").unwrap();
+    for name in ["a.txt", "b.txt", "z.txt"] {
+        std::fs::write(local.path().join(name), "new").unwrap();
+    }
+    let mut cmd = server_command(&mock.url);
+    cmd.env("SANDBOX_LOCAL_ROOT", local.path());
+    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+    let result = call(
+        client.peer(),
+        "upload",
+        json!({"local":".","remote_dir":dest}),
+    )
+    .await;
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old");
+    assert!(!dest.join("b.txt").exists());
+    assert_eq!(std::fs::read(dest.join("z.txt/keep")).unwrap(), b"keep");
+    assert_eq!(error_kind(&result), "conflict");
+    let clean = call(
+        client.peer(),
+        "upload",
+        json!({"local":".","remote_dir":dest,"only":["a.txt"]}),
+    )
+    .await;
+    assert_eq!(ok(&clean)["files"], 1);
+    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"new");
+    assert!(!dest.join("b.txt").exists());
+}
+
+#[tokio::test]
+async fn upload_aborts_when_the_local_source_fails_after_multiple_chunks() {
+    let (remote, mock) = sandbox().await;
+    let local = tempfile::tempdir().unwrap();
+    let dest = remote.path().canonicalize().unwrap().join("dst");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("first"), "original").unwrap();
+    std::fs::write(local.path().join("first"), vec![42u8; 1024 * 1024]).unwrap();
+    let mut cmd = server_command(&mock.url);
+    cmd.env("SANDBOX_LOCAL_ROOT", local.path());
+    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+    let result = call(
+        client.peer(),
+        "upload",
+        json!({"local":".","remote_dir":dest,"only":["first","missing"]}),
+    )
+    .await;
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(std::fs::read(dest.join("first")).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn upload_refuses_a_missing_route_and_never_replays_after_a_lost_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (respond, kind) in [(true, "unsupported"), (false, "transport")] {
+        let local = tempfile::tempdir().unwrap();
+        let listener = beyond_test_support::ports::tokio_listener().await;
+        let mut cmd = server_command(&format!("http://{}/exec", listener.local_addr().unwrap()));
+        cmd.env("SANDBOX_LOCAL_ROOT", local.path());
+        let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+        let endpoint = async {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n0\r\n\r\n") {
+                assert!(sock.read_buf(&mut req).await.unwrap() > 0);
+            }
+            assert!(req.starts_with(b"PUT /v1/files/archive?path=%2Ftmp%2Fdst "));
+            if respond {
+                sock.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            }
+            drop(sock);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err()
+            );
+        };
+        let action = call(
+            client.peer(),
+            "upload",
+            json!({"local":".","remote_dir":"/tmp/dst"}),
+        );
+        let (result, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(action, endpoint) })
+            .await
+            .unwrap();
+        assert_eq!(error_kind(&result), kind);
+    }
+}
+
+#[tokio::test]
 async fn an_agent_lists_the_tools_writes_a_file_runs_cat_and_reads_it_back() {
     tokio::time::timeout(DEADLINE, async {
         let (dir, mock) = sandbox().await;
@@ -1603,100 +1701,138 @@ async fn exec_reports_service_unavailable_delay_without_replaying() {
     }).await.unwrap();
 }
 
-#[tokio::test]
-async fn upload_collision_preserves_every_destination_entry() {
-    let (remote, mock) = sandbox().await;
-    let local = tempfile::tempdir().unwrap();
-    let dest = remote.path().canonicalize().unwrap().join("dst +?");
-    std::fs::create_dir_all(dest.join("z.txt")).unwrap();
-    std::fs::write(dest.join("z.txt/keep"), "keep").unwrap();
-    std::fs::write(dest.join("a.txt"), "old").unwrap();
-    for name in ["a.txt", "b.txt", "z.txt"] {
-        std::fs::write(local.path().join(name), "new").unwrap();
-    }
-    let mut cmd = server_command(&mock.url);
-    cmd.env("SANDBOX_LOCAL_ROOT", local.path());
-    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
-    let result = call(
-        client.peer(),
-        "upload",
-        json!({"local":".","remote_dir":dest}),
-    )
-    .await;
-    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old");
-    assert!(!dest.join("b.txt").exists());
-    assert_eq!(std::fs::read(dest.join("z.txt/keep")).unwrap(), b"keep");
-    assert_eq!(error_kind(&result), "conflict");
-    let clean = call(
-        client.peer(),
-        "upload",
-        json!({"local":".","remote_dir":dest,"only":["a.txt"]}),
-    )
-    .await;
-    assert_eq!(ok(&clean)["files"], 1);
-    assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"new");
-    assert!(!dest.join("b.txt").exists());
+fn embedded_control(url: String) -> sandbox_mcp::SandboxMcp {
+    sandbox_mcp::SandboxMcp::new(sandbox_mcp::Config {
+        url,
+        token: sandbox_mcp::config::Token::None,
+        traffic_token: None,
+        jobs_scope: "mcp".into(),
+        caps: Default::default(),
+        listen: None,
+        insecure_no_auth: false,
+        local_root: None,
+    })
 }
 
 #[tokio::test]
-async fn upload_aborts_when_the_local_source_fails_after_multiple_chunks() {
-    let (remote, mock) = sandbox().await;
-    let local = tempfile::tempdir().unwrap();
-    let dest = remote.path().canonicalize().unwrap().join("dst");
-    std::fs::create_dir(&dest).unwrap();
-    std::fs::write(dest.join("first"), "original").unwrap();
-    std::fs::write(local.path().join("first"), vec![42u8; 1024 * 1024]).unwrap();
-    let mut cmd = server_command(&mock.url);
-    cmd.env("SANDBOX_LOCAL_ROOT", local.path());
-    let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
-    let result = call(
-        client.peer(),
-        "upload",
-        json!({"local":".","remote_dir":dest,"only":["first","missing"]}),
-    )
-    .await;
-    assert_eq!(result.is_error, Some(true));
-    assert_eq!(std::fs::read(dest.join("first")).unwrap(), b"original");
-}
-
-#[tokio::test]
-async fn upload_refuses_a_missing_route_and_never_replays_after_a_lost_reply() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for (respond, kind) in [(true, "unsupported"), (false, "transport")] {
-        let local = tempfile::tempdir().unwrap();
-        let listener = beyond_test_support::ports::tokio_listener().await;
-        let mut cmd = server_command(&format!("http://{}/exec", listener.local_addr().unwrap()));
-        cmd.env("SANDBOX_LOCAL_ROOT", local.path());
-        let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
-        let endpoint = async {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut req = Vec::new();
-            while !req.ends_with(b"\r\n0\r\n\r\n") {
-                assert!(sock.read_buf(&mut req).await.unwrap() > 0);
-            }
-            assert!(req.starts_with(b"PUT /v1/files/archive?path=%2Ftmp%2Fdst "));
-            if respond {
-                sock.write_all(
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
+async fn controls_leave_a_reused_job_alone() {
+    use sandbox_mcp::server::RunAction::{Remove, Stop};
+    tokio::time::timeout(DEADLINE, async {
+        let root = tempfile::tempdir().unwrap();
+        let server = execd::serve(
+            beyond_test_support::ports::tokio_listener().await,
+            execd::Options::new(root.path()),
+        )
+        .unwrap();
+        let url = format!("http://{}/exec", server.local_addr());
+        let a = connect(&url).await;
+        let embedded = embedded_control(url);
+        let args = json!({"scope":"run","id":"worker","command":"sleep 60"});
+        let first = call(a.peer(), "job_start", args.clone()).await;
+        let old = ok(&first)["mark"].as_str().unwrap();
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Remove)
                 .await
-                .unwrap();
-            }
-            drop(sock);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(300), listener.accept())
-                    .await
-                    .is_err()
-            );
-        };
-        let action = call(
-            client.peer(),
-            "upload",
-            json!({"local":".","remote_dir":"/tmp/dst"}),
+                .unwrap_err()
+                .kind,
+            "running"
         );
-        let (result, ()) = tokio::time::timeout(DEADLINE, async { tokio::join!(action, endpoint) })
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Stop)
+                .await
+                .unwrap()["state"],
+            "ended"
+        );
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Remove)
+                .await
+                .unwrap()["state"],
+            "removed"
+        );
+        let next = call(a.peer(), "job_start", args).await;
+        let new = ok(&next)["mark"].as_str().unwrap();
+        assert_ne!(old, new);
+        for action in [Remove, Stop] {
+            assert_eq!(
+                embedded
+                    .control_run("run", "worker", old, action)
+                    .await
+                    .unwrap_err()
+                    .kind,
+                "stale_run"
+            );
+        }
+        let listed = call(a.peer(), "job_list", json!({"scope":"run"})).await;
+        assert_eq!(ok(&listed)["jobs"][0]["state"], "running");
+        embedded
+            .control_run("run", "worker", new, Stop)
             .await
             .unwrap();
-        assert_eq!(error_kind(&result), kind);
-    }
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", old, Remove)
+                .await
+                .unwrap_err()
+                .kind,
+            "stale_run"
+        );
+        embedded
+            .control_run("run", "worker", new, Remove)
+            .await
+            .unwrap();
+        assert_eq!(
+            embedded
+                .control_run("run", "worker", new, Stop)
+                .await
+                .unwrap_err()
+                .kind,
+            "run_not_found"
+        );
+        a.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_or_ambiguous_run_controls_never_fall_back() {
+    use sandbox_mcp::server::RunAction::{Remove, Stop};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    tokio::time::timeout(DEADLINE, async {
+        for (action,status,body,expected) in [
+            (Remove,404,json!({"error":{"code":"not_found"}}),"unsupported"),
+            (Stop,400,json!({"error":{"code":"invalid_request"}}),"unsupported"),
+            (Stop,200,json!({"survivors":["worker"]}),"survivors"),
+            (Stop,200,json!({}),"transport"),
+            (Stop,503,json!({}),"transport"),
+        ] {
+            let listener=beyond_test_support::ports::tokio_listener().await;
+            let client=embedded_control(format!("http://{}/exec",listener.local_addr().unwrap()));
+            let request=async {
+                let (stream,_)=listener.accept().await.unwrap();
+                let mut reader=BufReader::new(stream);
+                let mut h=String::new();
+                while !h.ends_with("\r\n\r\n"){ assert!(reader.read_line(&mut h).await.unwrap()>0); }
+                match action{
+                    Remove=>assert!(h.starts_with("GET /v1/jobs/worker?scope=run ")),
+                    Stop=>{
+                        assert!(h.starts_with("POST /v1/jobs/worker/stop?scope=run "));
+                        let mut payload=[0;14];
+                        reader.read_exact(&mut payload).await.unwrap();
+                        assert_eq!(&payload,br#"{"mark":"abc"}"#);
+                    }
+                }
+                let text=body.to_string();
+                let response=format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",text.len());
+                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            };
+            let (result,())=tokio::join!(client.control_run("run","worker","abc",action),request);
+            assert_eq!(result.unwrap_err().kind,expected);
+            assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+        }
+    }).await.unwrap();
 }

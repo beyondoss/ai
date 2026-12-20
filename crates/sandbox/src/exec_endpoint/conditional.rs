@@ -1,4 +1,4 @@
-//! Direct file requests on the same authenticated transport as exec.
+//! Direct conditional requests on the same authenticated transport as exec.
 //! There is no unconditional PUT and no redirect or shell fallback.
 use super::HttpExecRunner;
 use reqwest::{Url, header};
@@ -51,7 +51,7 @@ impl HttpExecRunner {
                     .body(bytes)
             }
         };
-        self.send_file_request(request, cap, reading).await
+        self.send_native_request(request, cap, reading).await
     }
 
     /// Remove the current path, without a version guard. Never replay a deletion:
@@ -61,16 +61,68 @@ impl HttpExecRunner {
         if recursive {
             url.query_pairs_mut().append_pair("recursive", "true");
         }
-        self.send_file_request(self.client.delete(url), 64 * 1024, false)
+        self.send_native_request(self.client.delete(url), 64 * 1024, false)
             .await
     }
 
-    fn file_url(&self, path: &str, stat: bool) -> io::Result<Url> {
-        let mut url = Url::parse(&self.url).map_err(io::Error::other)?;
+    /// Stop only this incarnation. Older RPC servers accept kill but ignore marks.
+    /// The REST handler rejects unknown fields before acting.
+    pub async fn stop_marked_job(
+        &self,
+        scope: &super::jobs::JobScope,
+        id: &super::jobs::JobId,
+        mark: &str,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        if mark.is_empty() || mark.len() > 32 || !mark.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let url = self.job_url(scope, id, true)?;
+        let request = self
+            .client
+            .post(url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({"mark":mark}).to_string());
+        let r = self.send_native_request(request, 64 * 1024, false).await?;
+        Ok((r.status, r.body))
+    }
+
+    /// Inspect a retained job on a guest that implements REST.
+    pub async fn get_native_job(
+        &self,
+        scope: &super::jobs::JobScope,
+        id: &super::jobs::JobId,
+    ) -> io::Result<(u16, Vec<u8>)> {
+        let url = self.job_url(scope, id, false)?;
+        let r = self
+            .send_native_request(self.client.get(url), 1024 * 1024, true)
+            .await?;
+        Ok((r.status, r.body))
+    }
+
+    fn job_url(
+        &self,
+        scope: &super::jobs::JobScope,
+        id: &super::jobs::JobId,
+        stop: bool,
+    ) -> io::Result<Url> {
+        let mut url = self.native_url()?;
+        let suffix = if stop { "/stop" } else { "" };
+        url.set_path(&format!("/v1/jobs/{}{suffix}", id.as_str()));
+        url.query_pairs_mut().append_pair("scope", scope.name());
+        Ok(url)
+    }
+
+    fn native_url(&self) -> io::Result<Url> {
+        let url = Url::parse(&self.url).map_err(io::Error::other)?;
         if !matches!(url.path(), "/" | "/exec") || url.query().is_some() || url.fragment().is_some()
         {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        Ok(url)
+    }
+
+    fn file_url(&self, path: &str, stat: bool) -> io::Result<Url> {
+        let mut url = self.native_url()?;
         url.set_path(if stat { "/v1/files/stat" } else { "/v1/files" });
         // Form encoding emits + for a space. execd follows RFC 3986 and
         // reads that as a literal plus (a plus in the input is already %2B).
@@ -95,7 +147,7 @@ impl HttpExecRunner {
             .await
     }
 
-    async fn send_file_request(
+    async fn send_native_request(
         &self,
         request: reqwest::RequestBuilder,
         cap: usize,
