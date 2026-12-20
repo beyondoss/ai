@@ -25,27 +25,14 @@ impl HttpExecRunner {
         path: &str,
         op: FileRequest<'_>,
     ) -> io::Result<FileResponse> {
-        let mut url = Url::parse(&self.url).map_err(io::Error::other)?;
-        if !matches!(url.path(), "/" | "/exec") || url.query().is_some() || url.fragment().is_some()
-        {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        url.set_path(if matches!(op, FileRequest::Stat) {
-            "/v1/files/stat"
-        } else {
-            "/v1/files"
-        });
-        // Form encoding emits + for a space. execd follows RFC 3986 and
-        // reads that as a literal plus (a plus in the input is already %2B).
-        url.query_pairs_mut().append_pair("path", path);
-        url.set_query(Some(&url.query().unwrap_or_default().replace('+', "%20")));
+        let url = self.file_url(path, matches!(op, FileRequest::Stat))?;
         let cap = if matches!(op, FileRequest::Read) {
             self.max_response_bytes
         } else {
             64 * 1024
         };
         let reading = matches!(op, FileRequest::Read | FileRequest::Stat);
-        let mut request = match op {
+        let request = match op {
             FileRequest::Read | FileRequest::Stat => self.client.get(url),
             FileRequest::Create(bytes) => self
                 .client
@@ -64,6 +51,40 @@ impl HttpExecRunner {
                     .body(bytes)
             }
         };
+        self.send_file_request(request, cap, reading).await
+    }
+
+    /// Remove the current path, without a version guard. Never replay a deletion:
+    /// a new file may already occupy this path when the first response is lost.
+    pub async fn remove_path(&self, path: &str, recursive: bool) -> io::Result<FileResponse> {
+        let mut url = self.file_url(path, false)?;
+        if recursive {
+            url.query_pairs_mut().append_pair("recursive", "true");
+        }
+        self.send_file_request(self.client.delete(url), 64 * 1024, false)
+            .await
+    }
+
+    fn file_url(&self, path: &str, stat: bool) -> io::Result<Url> {
+        let mut url = Url::parse(&self.url).map_err(io::Error::other)?;
+        if !matches!(url.path(), "/" | "/exec") || url.query().is_some() || url.fragment().is_some()
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        url.set_path(if stat { "/v1/files/stat" } else { "/v1/files" });
+        // Form encoding emits + for a space. execd follows RFC 3986 and
+        // reads that as a literal plus (a plus in the input is already %2B).
+        url.query_pairs_mut().append_pair("path", path);
+        url.set_query(Some(&url.query().unwrap_or_default().replace('+', "%20")));
+        Ok(url)
+    }
+
+    async fn send_file_request(
+        &self,
+        mut request: reqwest::RequestBuilder,
+        cap: usize,
+        reading: bool,
+    ) -> io::Result<FileResponse> {
         for (name, value) in &self.headers {
             request = request.header(name.as_str(), value.as_str());
         }
@@ -71,7 +92,7 @@ impl HttpExecRunner {
             .header(header::CACHE_CONTROL, "no-cache")
             .timeout(Duration::from_secs(60));
         // Only a read can renew a command-sourced bearer and repeat. Never
-        // clone or replay a PUT, even when a response is lost or ambiguous.
+        // clone or replay a mutation, even when a response is lost or ambiguous.
         let response = if let Some(auth) = &self.auth {
             let token = auth.token().await?;
             let retry = if reading { request.try_clone() } else { None };

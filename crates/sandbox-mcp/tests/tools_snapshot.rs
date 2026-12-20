@@ -60,7 +60,7 @@ async fn the_tool_list_is_the_pinned_one() {
 }
 
 #[tokio::test]
-async fn the_tools_are_exactly_the_documented_sixteen() {
+async fn the_tools_are_exactly_the_documented_seventeen() {
     let mut names: Vec<String> = listed()
         .await
         .iter()
@@ -83,6 +83,7 @@ async fn the_tools_are_exactly_the_documented_sixteen() {
             "list_dir",
             "mkdir",
             "read_file",
+            "remove_path",
             "search",
             "stat",
             "write_file"
@@ -132,7 +133,7 @@ async fn a_local_root_adds_exactly_upload_and_download() {
     let without = names(&listed_with(false).await);
     let mut with_root = listed_with(true).await;
     let with = names(&with_root);
-    assert_eq!(without.len(), 16);
+    assert_eq!(without.len(), 17);
     let mut expect = without.clone();
     expect.extend(["download".to_string(), "upload".to_string()]);
     expect.sort();

@@ -510,6 +510,34 @@
   },
   {
     "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Delete one current sandbox file, symlink or empty directory. A symlink itself is removed. Use recursive only when the entire tree should be deleted. No version guard. Never repeat an uncertain deletion because the path may have been replaced. Requires native execd files.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "One literal path in the sandbox. Name the final entry without a trailing slash.",
+          "type": "string"
+        },
+        "recursive": {
+          "description": "Allow removal of a nonempty directory and all contents. Default false.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "remove_path"
+  },
+  {
+    "annotations": {
       "openWorldHint": false,
       "readOnlyHint": true
     },

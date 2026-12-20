@@ -6,18 +6,18 @@ native file preconditions on edits and guarded writes.
 
 ## Modules
 
-| file                            | what                                                                                                                                                          |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/lib.rs`                    | the library root: `Config`, `SandboxMcp`, and the modules below                                                                                               |
-| `src/main.rs`                   | reads the environment, serves stdio or streamable HTTP, exits on SIGTERM / SIGINT / stdin closing                                                             |
-| `src/conditional.rs`            | enforce file versions and translate execd conflicts and ambiguous writes into tool errors                                                                     |
-| `src/config.rs`                 | `Config::from_env`: every variable parsed in one place, errors name the variable                                                                              |
-| `src/server.rs`                 | `SandboxMcp`: the sixteen tools (and `upload`/`download` when `SANDBOX_LOCAL_ROOT` is set), the `sandbox://capabilities` resource, the lazily made connection |
-| `src/error.rs`                  | `ToolError` and `classify`: the spec's error kinds, as a tool result                                                                                          |
-| `src/http.rs`                   | the streamable-HTTP listener (loopback unless told otherwise)                                                                                                 |
-| `src/bin/sandbox-driver-mcp.rs` | the conformance driver: DRIVER.md on stdin/stdout, every op a tool call over a real MCP session to a spawned `sandbox-mcp`                                    |
-| `tests/tools_snapshot.rs`       | pins the tools' names, descriptions and input schemas (`tests/tools.snapshot.json`)                                                                           |
-| `tests/e2e.rs`                  | a generic MCP client driving the real binary: list tools, write, `cat`, read back; errors; jobs; HTTP; token command                                          |
+| file                            | what                                                                                                                                                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/lib.rs`                    | the library root: `Config`, `SandboxMcp`, and the modules below                                                                                                 |
+| `src/main.rs`                   | reads the environment, serves stdio or streamable HTTP, exits on SIGTERM / SIGINT / stdin closing                                                               |
+| `src/conditional.rs`            | enforce file versions and handle native removal, conflicts and uncertain outcomes                                                                               |
+| `src/config.rs`                 | `Config::from_env`: every variable parsed in one place, errors name the variable                                                                                |
+| `src/server.rs`                 | `SandboxMcp`: the seventeen tools (and `upload`/`download` when `SANDBOX_LOCAL_ROOT` is set), the `sandbox://capabilities` resource, the lazily made connection |
+| `src/error.rs`                  | `ToolError` and `classify`: the spec's error kinds, as a tool result                                                                                            |
+| `src/http.rs`                   | the streamable-HTTP listener (loopback unless told otherwise)                                                                                                   |
+| `src/bin/sandbox-driver-mcp.rs` | the conformance driver: DRIVER.md on stdin/stdout, every op a tool call over a real MCP session to a spawned `sandbox-mcp`                                      |
+| `tests/tools_snapshot.rs`       | pins the tools' names, descriptions and input schemas (`tests/tools.snapshot.json`)                                                                             |
+| `tests/e2e.rs`                  | a generic MCP client driving the real binary: list tools, write, `cat`, read back; errors; jobs; HTTP; token command                                            |
 
 ## One connection, made on first use
 
@@ -32,7 +32,7 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
 
 ## Tools
 
-`exec`, `read_file`, `write_file`, `edit_file`, `list_dir`, `stat`, `search`, `mkdir`, `job_start`, `job_list`,
+`exec`, `read_file`, `write_file`, `edit_file`, `list_dir`, `stat`, `search`, `mkdir`, `remove_path`, `job_start`, `job_list`,
 `job_output`, `job_attach`, `job_remove`, `job_write`, `job_signal`, `job_kill`; with `SANDBOX_LOCAL_ROOT`, also `upload` and `download` (tar over exec between the server's machine and the sandbox, confined to that directory: paths are relative, `..` is refused, and an existing component that is a link leaving the root is refused). Without it the two routes are removed from the router, so the model never sees a tool that reads or writes its host. Each is one `do_*` method returning `Result<Value, ToolError>`; `reply` turns it into
 `CallToolResult::structured` (`isError: false`) or `structured_error` with `{"error": {"kind", "detail"}}`.
 
@@ -53,6 +53,8 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
   UTF-8 and base64 otherwise (`encoding` says which; `encoding: "base64"` forces it). A window that ends inside a multi-byte character gives that character up and
   reports `bytes` / `next_offset` for what it returned, so a client that follows `next_offset` never sees a split
   character. `exec` output is text: the client library already decodes it.
+- **`remove_path`** uses native `DELETE /v1/files` directly. A preceding stat could miss a dangling symlink.
+  Only a 204 confirms removal. The adapter never retries the request or escalates to recursive deletion.
 - **`edit_file`** reads UTF-8 and a strong ETag together from `GET /v1/files`. It checks the match count
   and sends one `PUT` with `If-Match`. An incomplete or unversioned read cannot trigger a write.
 - **`search` returns `search_engine`.** Every successful search names the engine (`rg`, `grep`, or `busybox-grep`) so an

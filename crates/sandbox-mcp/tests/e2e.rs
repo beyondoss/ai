@@ -93,7 +93,7 @@ async fn an_agent_lists_the_tools_writes_a_file_runs_cat_and_reads_it_back() {
         );
         assert_eq!(
             tools.len(),
-            16,
+            17,
             "upload and download need SANDBOX_LOCAL_ROOT"
         );
 
@@ -690,7 +690,7 @@ async fn an_unreachable_sandbox_starts_the_server_and_fails_each_call_with_a_kin
         // Nothing listens on port 1.
         let client = connect("http://127.0.0.1:1/").await;
         let peer = client.peer();
-        assert_eq!(peer.list_all_tools().await.unwrap().len(), 16);
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 17);
         let r = call(peer, "exec", json!({"command": "true"})).await;
         assert_eq!(error_kind(&r), "transport");
 
@@ -802,7 +802,7 @@ async fn streamable_http_serves_the_same_tools_on_loopback_and_refuses_a_public_
 
         let (mut child, url) = spawn_http(&mock.url).await;
         let client = ().serve(StreamableHttpClientTransport::from_uri(url)).await.unwrap();
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 16);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 17);
         let r = call(client.peer(), "exec", json!({"command": "echo over http"})).await;
         assert_eq!(ok(&r)["stdout"], "over http\n");
         client.cancel().await.unwrap();
@@ -952,7 +952,7 @@ async fn upload_and_download_copy_trees_below_the_local_root_only() {
         cmd.env("SANDBOX_LOCAL_ROOT", &lroot);
         let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
         let peer = client.peer();
-        assert_eq!(peer.list_all_tools().await.unwrap().len(), 18);
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 19);
 
         let dest = format!("{}/dst", remote.display());
         let up = call(peer, "upload", json!({"local": "src", "remote_dir": dest})).await;
@@ -1012,7 +1012,7 @@ async fn offline_catalog_matches_the_guest_session() {
         assert_eq!(catalog["private_traffic"], true);
         let client = ().serve(TokioChildProcess::new(live).unwrap()).await.unwrap();
         let mut tools = client.peer().list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), if transfer { 18 } else { 16 });
+        assert_eq!(tools.len(), if transfer { 19 } else { 17 });
         tools.sort_by_key(|t| t.name.clone());
         let mut offline = catalog["tools"].as_array().unwrap().clone();
         offline.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
@@ -1184,6 +1184,7 @@ async fn guarded_files_refuse_an_exec_only_endpoint_without_mutation() {
     ok(&call(p, "write_file", json!({"path":file,"content":"plain"})).await);
     let st = call(p, "stat", json!({"path":file})).await;
     for (tool, args) in [
+        ("remove_path", json!({"path":file})),
         (
             "edit_file",
             json!({"path":file,"old_str":"plain","new_str":"edited"}),
@@ -1305,4 +1306,74 @@ async fn guarded_files_preserve_conflicts_and_missing_parent_errors() {
     assert_eq!(error_kind(&r), "is_directory");
     assert_eq!(std::fs::read(&file).unwrap(), b"preserve");
     assert!(directory.is_dir() && !dir.path().join("missing").exists());
+}
+
+#[tokio::test]
+async fn remove_path_requires_explicit_recursion_and_removes_only_the_named_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = execd::serve(
+        beyond_test_support::ports::tokio_listener().await,
+        execd::Options::new(dir.path()),
+    )
+    .unwrap();
+    let client = connect(&format!("http://{}/", server.local_addr())).await;
+    let peer = client.peer();
+    let tools = peer.list_all_tools().await.unwrap();
+    let removal = tools.iter().find(|t| t.name == "remove_path").unwrap();
+    let annotations = removal.annotations.as_ref().unwrap();
+    assert_eq!(annotations.destructive_hint, Some(true));
+    assert_eq!(annotations.idempotent_hint, Some(false));
+    assert_eq!(annotations.read_only_hint, Some(false));
+    let keep = dir.path().join("keep");
+    let tree = dir.path().join("build");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(&keep, b"untouched").unwrap();
+    std::fs::write(tree.join("item"), b"item").unwrap();
+    std::os::unix::fs::symlink("../keep", tree.join("link")).unwrap();
+    std::os::unix::fs::symlink("build", dir.path().join("alias")).unwrap();
+    std::os::unix::fs::symlink("missing", dir.path().join("dangling")).unwrap();
+    for name in ["", ".", "..", "/", "alias/", "build/.", "build/.."] {
+        assert_eq!(
+            error_kind(&call(peer, "remove_path", json!({"path":name})).await),
+            "invalid_request"
+        );
+    }
+    for args in [
+        json!({"path":"build"}),
+        json!({"path":"build","recursive":false}),
+    ] {
+        assert_eq!(
+            error_kind(&call(peer, "remove_path", args).await),
+            "directory_not_empty"
+        );
+        assert!(tree.join("item").exists());
+    }
+    for name in ["alias", "dangling"] {
+        ok(&call(peer, "remove_path", json!({"path":name,"recursive":true})).await);
+        assert!(!dir.path().join(name).is_symlink());
+        assert!(tree.join("item").exists());
+    }
+    let name = "-old +&?π#%.txt";
+    let neighbor = dir.path().join(name.replace(' ', "+"));
+    std::fs::write(&neighbor, b"neighbor").unwrap();
+    std::fs::write(dir.path().join(name), b"old").unwrap();
+    let result = call(peer, "remove_path", json!({"path":name})).await;
+    assert_eq!(ok(&result), &json!({"path":name,"removed":true}));
+    assert!(!dir.path().join(name).exists());
+    assert_eq!(std::fs::read(&neighbor).unwrap(), b"neighbor");
+    assert_eq!(
+        error_kind(&call(peer, "remove_path", json!({"path":name})).await),
+        "not_found"
+    );
+    ok(&call(
+        peer,
+        "remove_path",
+        json!({"path":"build","recursive":true}),
+    )
+    .await);
+    assert!(!tree.exists());
+    assert_eq!(std::fs::read(&keep).unwrap(), b"untouched");
+    std::fs::create_dir(&tree).unwrap();
+    ok(&call(peer, "remove_path", json!({"path":"build"})).await);
+    assert!(!tree.exists());
 }
