@@ -366,7 +366,8 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
     let max = t.number("max")?.unwrap_or(OUTPUT_MAX);
     // The mark rides the read: the job answers it under its own lock, so another incarnation's mark
     // is "gone" (404), never the replacement's bytes.
-    let mut job = json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
+    let mut job =
+        json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
     if let Some(m) = mark {
         job["mark"] = json!(m);
     }

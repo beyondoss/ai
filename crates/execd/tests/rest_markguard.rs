@@ -114,7 +114,11 @@ async fn a_stale_mark_never_reads_keeps_or_kills_the_replacement() {
                 "remove":remove,"grace_ms":50}),
         )
         .await;
-        assert_eq!(k, json!({"survivors":[],"mismatch":["j"]}), "remove={remove}");
+        assert_eq!(
+            k,
+            json!({"survivors":[],"mismatch":["j"]}),
+            "remove={remove}"
+        );
         assert_eq!(row(addr, "j").await["state"], "running");
     }
 
