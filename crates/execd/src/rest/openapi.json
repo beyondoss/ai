@@ -3461,7 +3461,7 @@
           },
           "end": {
             "type": "integer",
-            "description": "The next output byte; read from here to continue."
+            "description": "The end of the job's output so far (its total length in bytes), not the end of this window: a read bounded by `max` continues from `offset` plus the length of `data`."
           },
           "data": {
             "type": "string",

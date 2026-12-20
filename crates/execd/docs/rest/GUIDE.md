@@ -170,7 +170,7 @@ c "$H/v1/jobs/build/output?offset=5&max=10"
 {"code":2,"data":"MQpsaW5lIDIKbA==","end":21,"offset":5,"state":"ended"}
 ```
 
-`data` is base64 of the bytes from `offset`; `end` is the next offset. A job that is not there is `404`:
+`data` is base64 of the bytes from `offset`; `end` is the end of the job's output so far (here all 21 bytes), not of this window: after a read bounded by `max`, continue from `offset` + the length of `data`. A job that is not there is `404`:
 
 ```sh
 c $H/v1/jobs/nope
