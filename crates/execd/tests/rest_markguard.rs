@@ -225,7 +225,11 @@ async fn replace_while_parked(
         if a.status == 204 {
             break;
         }
-        assert!(Instant::now() < deadline, "the old job was not removed: {}", a.status);
+        assert!(
+            Instant::now() < deadline,
+            "the old job was not removed: {}",
+            a.status
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let new_mark = start_sleeper(addr).await;
