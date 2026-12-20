@@ -68,6 +68,9 @@ pub async fn request(
             ToolError::new("not_found", "No such file or directory")
         }
         (404, None) | (405, _) | (501, _) => unsupported(),
+        // execd checks the target type before evaluating If-None-Match.
+        // An existing directory also violates the exclusive-create guard.
+        (400, Some("is_directory")) if create => conflict(true),
         (400, Some("is_directory")) => ToolError::new("is_directory", "The path is a directory"),
         (400, Some("not_a_directory")) => {
             ToolError::new("not_a_directory", "A path component is not a directory")

@@ -957,19 +957,31 @@ impl SandboxMcp {
                 .and_then(Path::to_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(".");
+            let parent_error = |e: ToolError| {
+                if !create_parents && matches!(e.kind, "not_found" | "not_a_directory") {
+                    ToolError::new(
+                        "not_found",
+                        format!("parent directory {parent} does not exist"),
+                    )
+                } else {
+                    e
+                }
+            };
             match conditional::request(&t.http, parent, FileRequest::Stat).await {
                 Ok(_) => {}
                 Err(e) if create_parents && e.kind == "not_found" => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(parent_error(e)),
             }
-            conditional::request(&t.http, &a.path, FileRequest::Create(bytes)).await?;
+            conditional::request(&t.http, &a.path, FileRequest::Create(bytes))
+                .await
+                .map_err(parent_error)?;
         } else if let Some(mtime) = expected {
             // Pin the version first. Compare with the same clock and precision as
             // the stat tool, then let execd reject any intervening replacement.
             let version = conditional::request(&t.http, &a.path, FileRequest::Stat)
                 .await
                 .map_err(|e| {
-                    if e.kind == "not_found" {
+                    if matches!(e.kind, "not_found" | "not_a_directory") {
                         conditional::conflict(false)
                     } else {
                         e

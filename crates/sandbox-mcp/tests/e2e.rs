@@ -1260,3 +1260,49 @@ async fn guarded_files_concurrent_and_encoded_paths() {
     ));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
 }
+
+#[tokio::test]
+async fn guarded_files_preserve_conflicts_and_missing_parent_errors() {
+    let (dir, mock) = sandbox().await;
+    let client = connect(&mock.url).await;
+    let file = dir.path().join("parent");
+    let directory = dir.path().join("d");
+    std::fs::write(&file, b"preserve").unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    for (path, expected) in [
+        (directory.clone(), "conflict"),
+        (file.join("a"), "not_found"),
+        (file.join("a/b"), "not_found"),
+        (dir.path().join("missing/a"), "not_found"),
+    ] {
+        let r = call(
+            client.peer(),
+            "write_file",
+            json!({"path":path,"create_only":true,"create_parents":false,"content":""}),
+        )
+        .await;
+        assert_eq!(error_kind(&r), expected, "{path:?}");
+        if expected == "not_found" {
+            let detail = r.structured_content.as_ref().unwrap()["error"]["detail"]
+                .as_str()
+                .unwrap();
+            assert!(detail.contains(path.parent().unwrap().to_str().unwrap()));
+        }
+    }
+    let r = call(
+        client.peer(),
+        "write_file",
+        json!({"path":file.join("a"),"if_unchanged_since":1.0,"content":"x"}),
+    )
+    .await;
+    assert_eq!(error_kind(&r), "conflict");
+    let r = call(
+        client.peer(),
+        "edit_file",
+        json!({"path":directory,"old_str":"one","new_str":"two"}),
+    )
+    .await;
+    assert_eq!(error_kind(&r), "is_directory");
+    assert_eq!(std::fs::read(&file).unwrap(), b"preserve");
+    assert!(directory.is_dir() && !dir.path().join("missing").exists());
+}
