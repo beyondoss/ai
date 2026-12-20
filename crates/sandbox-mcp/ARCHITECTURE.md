@@ -1,7 +1,8 @@
 # beyond-sandbox-mcp architecture
 
 An MCP server over one sandbox. It is a thin mapping from MCP tool calls to `beyond-sandbox` (raw exec, the file helpers,
-jobs) and back; the behaviour behind every tool is specified in `sdk/conformance/FILES-OVER-EXEC.md`, not here.
+jobs) and back. See `sdk/conformance/FILES-OVER-EXEC.md` for shell operations and `src/conditional.rs` for
+native file preconditions on edits and guarded writes.
 
 ## Modules
 
@@ -9,6 +10,7 @@ jobs) and back; the behaviour behind every tool is specified in `sdk/conformance
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/lib.rs`                    | the library root: `Config`, `SandboxMcp`, and the modules below                                                                                               |
 | `src/main.rs`                   | reads the environment, serves stdio or streamable HTTP, exits on SIGTERM / SIGINT / stdin closing                                                             |
+| `src/conditional.rs`            | enforce file versions and translate execd conflicts and ambiguous writes into tool errors                                                                     |
 | `src/config.rs`                 | `Config::from_env`: every variable parsed in one place, errors name the variable                                                                              |
 | `src/server.rs`                 | `SandboxMcp`: the sixteen tools (and `upload`/`download` when `SANDBOX_LOCAL_ROOT` is set), the `sandbox://capabilities` resource, the lazily made connection |
 | `src/error.rs`                  | `ToolError` and `classify`: the spec's error kinds, as a tool result                                                                                          |
@@ -51,20 +53,17 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
   UTF-8 and base64 otherwise (`encoding` says which; `encoding: "base64"` forces it). A window that ends inside a multi-byte character gives that character up and
   reports `bytes` / `next_offset` for what it returned, so a client that follows `next_offset` never sees a split
   character. `exec` output is text: the client library already decodes it.
-- **`edit_file`** stats the file, reads it whole into memory as UTF-8, requires exactly one match (or `replace_all`), and
-  writes with `write_if_unchanged` on the mtime it stat'ed. A false return is `conflict`; nothing is written. Large or
-  binary files belong on `read_file` / `write_file` or `exec` (the tool description says so).
+- **`edit_file`** reads UTF-8 and a strong ETag together from `GET /v1/files`. It checks the match count
+  and sends one `PUT` with `If-Match`. An incomplete or unversioned read cannot trigger a write.
 - **`search` returns `search_engine`.** Every successful search names the engine (`rg`, `grep`, or `busybox-grep`) so an
   agent that never reads `sandbox://capabilities` still knows whether `.gitignore` is honoured.
-- **`write_file` makes missing parents.** The first attempt is the plain write; when it fails with the spec's
-  `parent directory DIR does not exist` (FILES-OVER-EXEC.md section 5.3) the server runs `create_dir_all(parent)` and retries once, so
-  a write into an existing directory costs no extra command. `create_parents: false` skips the retry (the conformance driver
-  sets it, because the contract's `write` does not make parents) and the caller gets `not_found` with that same plain detail.
-- **`write_file`** is unconditional unless a guard is given. `if_unchanged_since` (an `f64` of epoch seconds, the `stat`
-  tool's `mtime`) and `create_only` (the file must not exist) both go to `write_if_unchanged`, which compares mtimes as
-  the doubles `stat` reports, so a same-second change is still a change. A false return is `conflict`; the two guards
-  together, or a negative or non-finite mtime, are `invalid_request`. Every mtime the server returns comes from `stat`
-  (`epoch_f64`, nanosecond fraction kept); `read_file` returns none.
+- **Plain writes** use the shell helper and can create a missing parent and retry once.
+- **Guarded writes** use the same pooled HTTP client, private headers and token source as exec.
+  `create_only` checks the parent first and sends `If-None-Match: *`. The parent check for
+  `create_parents: false` is best effort if a directory disappears during the call.
+  `if_unchanged_since` pins a version before comparing the existing stat tool's fractional time and
+  sends `If-Match`. Both guards together are invalid. A 412 is a conflict. Never retry a conditional
+  write on an ambiguous response or fall back to a shell write. See `src/conditional.rs`.
 - **Jobs** are kept jobs (`start_kept`): the sandbox owns them, so they outlive the MCP server and are found again by the
   next one with the same `SANDBOX_JOBS_SCOPE`. `scope` and `id` are optional arguments only so a harness can pick them.
 

@@ -689,11 +689,12 @@ fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: 
         return Err(FsErr::PermissionDenied.into());
     }
     let parent = target.parent().unwrap_or(Path::new("/"));
-    let leaf = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp_path = parent.join(format!(".{leaf}.execd-{:016x}.tmp", unique_suffix()));
+    // A valid target can already use every byte of NAME_MAX. Keep the
+    // temporary sibling independent of its name and distinct even on a collision.
+    let mut tmp_path = parent.join(format!(".execd-{:016x}.tmp", unique_suffix()));
+    if tmp_path == target {
+        tmp_path.set_extension("temp");
+    }
     let mut file = open_tmp(&tmp_path, || make_parents(parent))?;
     let mut temp = Temp {
         path: tmp_path,

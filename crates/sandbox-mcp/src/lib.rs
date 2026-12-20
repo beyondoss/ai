@@ -2,6 +2,7 @@
 // `.unwrap()` *is* the assertion in a unit test.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod conditional;
 pub mod config;
 pub mod error;
 pub mod http;

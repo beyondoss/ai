@@ -1,0 +1,116 @@
+//! Direct file requests on the same authenticated transport as exec.
+//! There is no unconditional PUT and no redirect or shell fallback.
+use super::HttpExecRunner;
+use reqwest::{Url, header};
+use std::{io, time::Duration};
+
+pub enum FileRequest<'a> {
+    Read,
+    Stat,
+    Create(Vec<u8>),
+    Replace(&'a str, Vec<u8>),
+}
+
+pub struct FileResponse {
+    pub status: u16,
+    pub tag: Option<String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpExecRunner {
+    /// Never send a guest request to a different origin or guess a route for a
+    /// custom exec endpoint. Reuse the transport, private headers and bearer.
+    pub async fn conditional_file(
+        &self,
+        path: &str,
+        op: FileRequest<'_>,
+    ) -> io::Result<FileResponse> {
+        let mut url = Url::parse(&self.url).map_err(io::Error::other)?;
+        if !matches!(url.path(), "/" | "/exec") || url.query().is_some() || url.fragment().is_some()
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        url.set_path(if matches!(op, FileRequest::Stat) {
+            "/v1/files/stat"
+        } else {
+            "/v1/files"
+        });
+        // Form encoding emits + for a space. execd follows RFC 3986 and
+        // reads that as a literal plus (a plus in the input is already %2B).
+        url.query_pairs_mut().append_pair("path", path);
+        url.set_query(Some(&url.query().unwrap_or_default().replace('+', "%20")));
+        let cap = if matches!(op, FileRequest::Read) {
+            self.max_response_bytes
+        } else {
+            64 * 1024
+        };
+        let reading = matches!(op, FileRequest::Read | FileRequest::Stat);
+        let mut request = match op {
+            FileRequest::Read | FileRequest::Stat => self.client.get(url),
+            FileRequest::Create(bytes) => self
+                .client
+                .put(url)
+                .header(header::IF_NONE_MATCH, "*")
+                .body(bytes),
+            FileRequest::Replace(tag, bytes) => {
+                // execd supplies a quoted, strong tag. Never convert a missing,
+                // weak, multi-value or wildcard validator into a broader write.
+                if !valid_tag(tag) {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                self.client
+                    .put(url)
+                    .header(header::IF_MATCH, tag)
+                    .body(bytes)
+            }
+        };
+        for (name, value) in &self.headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let request = request
+            .header(header::CACHE_CONTROL, "no-cache")
+            .timeout(Duration::from_secs(60));
+        // Only a read can renew a command-sourced bearer and repeat. Never
+        // clone or replay a PUT, even when a response is lost or ambiguous.
+        let response = if let Some(auth) = &self.auth {
+            let token = auth.token().await?;
+            let retry = if reading { request.try_clone() } else { None };
+            let first = request
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(io::Error::other)?;
+            if first.status() == reqwest::StatusCode::UNAUTHORIZED
+                && let Some(get) = retry
+                && let Some(fresh) = auth.renew(&token).await?
+            {
+                get.bearer_auth(fresh)
+                    .send()
+                    .await
+                    .map_err(io::Error::other)?
+            } else {
+                first
+            }
+        } else {
+            request.send().await.map_err(io::Error::other)?
+        };
+        let status = response.status().as_u16();
+        let mut tags = response.headers().get_all(header::ETAG).iter();
+        let tag = tags
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| valid_tag(s) && tags.next().is_none())
+            .map(str::to_owned);
+        let (body, cut) = self.read_capped_to(response, cap).await?;
+        if cut {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(FileResponse { status, tag, body })
+    }
+}
+
+fn valid_tag(tag: &str) -> bool {
+    tag.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}

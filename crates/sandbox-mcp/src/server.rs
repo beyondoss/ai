@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+use beyond_sandbox::exec_endpoint::conditional::FileRequest;
 use beyond_sandbox::exec_endpoint::jobs::{JobId, JobScope, JobSpec, JobStatus, READ_MAX};
 use beyond_sandbox::fs::shell::{Capabilities, SearchEngine, ShellFs};
 use beyond_sandbox::fs::{FileKind, FsBackend, FsError, SearchQuery};
@@ -27,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::conditional;
 use crate::config::{CapsOverride, Config, Token};
 use crate::error::{ToolError, reply};
 
@@ -45,6 +47,7 @@ type Out = Result<Value, ToolError>;
 
 /// A connected sandbox, with what the capabilities resource needs from it.
 struct Target {
+    http: Arc<HttpExec>,
     sandbox: Sandbox,
     /// File helpers whose probe results were overridden (`SANDBOX_CAPS`); `None` otherwise.
     files: Option<ShellFs>,
@@ -556,7 +559,11 @@ impl SandboxMcp {
         let http = Arc::new(http);
         let sandbox = Sandbox::over(http.clone()).await?;
         let files = override_caps(&sandbox, &c.caps).await?;
-        let target = Arc::new(Target { sandbox, files });
+        let target = Arc::new(Target {
+            http,
+            sandbox,
+            files,
+        });
         *slot = Some(target.clone());
         Ok(target)
     }
@@ -660,7 +667,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "write_file",
-        description = "Create a file or replace it entirely, atomically; an existing file keeps its permissions. Missing parent directories are created (create_parents: false to fail instead). Give content (text) or content_base64 (binary). To change part of a file use edit_file. To avoid overwriting a concurrent change, pass if_unchanged_since (the mtime from stat): a changed file fails with kind conflict and nothing is written. create_only refuses to replace a file that exists.",
+        description = "Write content or content_base64 atomically, preserving permissions. Missing parents are created by default. For partial changes use edit_file. create_only requires an absent file. if_unchanged_since checks the mtime from stat. Both guards require native execd conditional files. On conflict read again. On unsupported stop instead of dropping a guard.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -674,7 +681,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "edit_file",
-        description = "Replace text in an existing UTF-8 file that fits in memory (the whole file is read, then written back). old_str must match exactly once (or set replace_all). Never overwrites a concurrent change: if the file changed after it was read, fails with kind conflict and writes nothing; read the file again and retry. For large or binary files use read_file windows and write_file, or exec.",
+        description = "Replace old_str in an existing UTF-8 file up to 16 MiB. Match exactly once or set replace_all. Uses native execd conditional files. On conflict reread before editing. On unsupported stop instead of overwriting the file.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -922,67 +929,92 @@ impl SandboxMcp {
         };
         let n = bytes.len();
         let create_only = a.create_only.unwrap_or(false);
-        let expected = match (a.if_unchanged_since.into_inner(), create_only) {
-            (Some(_), true) => {
-                return Err(ToolError::invalid(
-                    "give if_unchanged_since or create_only, not both",
-                ));
-            }
-            (Some(secs), false) => Some(Some(
-                std::time::Duration::try_from_secs_f64(secs)
-                    .ok()
-                    .and_then(|d| std::time::UNIX_EPOCH.checked_add(d))
-                    .ok_or_else(|| {
-                        ToolError::invalid("if_unchanged_since must be a mtime from stat")
-                    })?,
-            )),
-            (None, true) => Some(None),
-            (None, false) => None,
-        };
+        let expected = a.if_unchanged_since.into_inner();
+        if create_only && expected.is_some() {
+            return Err(ToolError::invalid(
+                "give if_unchanged_since or create_only, not both",
+            ));
+        }
+        if expected.is_some_and(|s| {
+            std::time::Duration::try_from_secs_f64(s)
+                .ok()
+                .and_then(|d| std::time::UNIX_EPOCH.checked_add(d))
+                .is_none()
+        }) {
+            return Err(ToolError::invalid(
+                "if_unchanged_since must be a mtime from stat",
+            ));
+        }
         let t = self.target().await?;
         let files = t.files();
         let path = Path::new(&a.path);
-        // Agents write `a/b/c.py` without making `a/b` first, so a missing parent is made, not
-        // reported: try the write, and only when it says the parent is missing, `mkdir -p` and retry
-        // once (a write into an existing directory costs no extra command).
         let create_parents = a.create_parents.unwrap_or(true);
-        let mut made_parents = false;
-        let mut bytes = bytes;
-        loop {
-            // The first attempt keeps a copy for the retry; the retry spends the original.
-            let body = if made_parents {
-                std::mem::take(&mut bytes)
-            } else {
-                bytes.clone()
-            };
-            let done = match expected {
-                None => files.write_bytes(path, body).await.map(|()| true),
-                Some(mtime) => files.write_if_unchanged(path, body, mtime).await,
-            };
-            match done {
-                Ok(true) => break,
-                Ok(false) => {
-                    return Err(ToolError::new(
-                        "conflict",
-                        if create_only {
-                            format!(
-                                "{} already exists. create_only prevented replacement. Read the file before editing.",
-                                a.path
-                            )
-                        } else {
-                            format!("{} changed since it was read; nothing was written", a.path)
-                        },
-                    ));
+        if create_only {
+            // Confirm native support before sending data. execd creates parents
+            // implicitly, so honor the opt-out before starting the PUT.
+            let parent = path
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            let parent_error = |e: ToolError| {
+                if !create_parents && matches!(e.kind, "not_found" | "not_a_directory") {
+                    ToolError::new(
+                        "not_found",
+                        format!("parent directory {parent} does not exist"),
+                    )
+                } else {
+                    e
                 }
-                Err(FsError::Backend(m))
-                    if create_parents && !made_parents && is_missing_parent(&m) =>
-                {
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        files.create_dir_all(parent).await?;
+            };
+            match conditional::request(&t.http, parent, FileRequest::Stat).await {
+                Ok(_) => {}
+                Err(e) if create_parents && e.kind == "not_found" => {}
+                Err(e) => return Err(parent_error(e)),
+            }
+            conditional::request(&t.http, &a.path, FileRequest::Create(bytes))
+                .await
+                .map_err(parent_error)?;
+        } else if let Some(mtime) = expected {
+            // Pin the version first. Compare with the same clock and precision as
+            // the stat tool, then let execd reject any intervening replacement.
+            let version = conditional::request(&t.http, &a.path, FileRequest::Stat)
+                .await
+                .map_err(|e| {
+                    if matches!(e.kind, "not_found" | "not_a_directory") {
+                        conditional::conflict(false)
+                    } else {
+                        e
                     }
-                    made_parents = true;
+                })?;
+            let current = files.stat(path).await?.and_then(|m| m.mtime);
+            if current.map(epoch_secs) != Some(mtime) {
+                return Err(conditional::conflict(false));
+            }
+            conditional::request(&t.http, &a.path, FileRequest::Replace(&version.tag, bytes))
+                .await?;
+        } else {
+            // Only a plain write can use the shell path and retry a missing parent.
+            let mut made_parents = false;
+            let mut bytes = bytes;
+            loop {
+                let body = if made_parents {
+                    std::mem::take(&mut bytes)
+                } else {
+                    bytes.clone()
+                };
+                match files.write_bytes(path, body).await {
+                    Ok(()) => break,
+                    Err(FsError::Backend(m))
+                        if create_parents && !made_parents && is_missing_parent(&m) =>
+                    {
+                        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            files.create_dir_all(parent).await?;
+                        }
+                        made_parents = true;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
             }
         }
         Ok(json!({ "path": a.path, "bytes": n }))
@@ -992,31 +1024,9 @@ impl SandboxMcp {
         if a.old_str.is_empty() {
             return Err(ToolError::invalid("old_str is empty"));
         }
-        let path = Path::new(&a.path);
         let t = self.target().await?;
-        let files = t.files();
-        let meta = files
-            .stat(path)
-            .await?
-            .ok_or_else(|| ToolError::new("not_found", format!("{}: no such file", a.path)))?;
-        match meta.kind {
-            FileKind::File => {}
-            FileKind::Dir => {
-                return Err(ToolError::new(
-                    "is_directory",
-                    format!("{}: is a directory", a.path),
-                ));
-            }
-            FileKind::Other => {
-                return Err(ToolError::new(
-                    "io",
-                    format!("{}: not a regular file", a.path),
-                ));
-            }
-        }
-        let len = usize::try_from(meta.len).unwrap_or(usize::MAX);
-        let bytes = files.read_bytes(path, 0, len).await?;
-        let text = String::from_utf8(bytes)
+        let file = conditional::request(&t.http, &a.path, FileRequest::Read).await?;
+        let text = String::from_utf8(file.body)
             .map_err(|_| ToolError::invalid(format!("{} is not UTF-8 text", a.path)))?;
         let found = text.matches(a.old_str.as_str()).count();
         let all = a.replace_all.unwrap_or(false);
@@ -1030,15 +1040,12 @@ impl SandboxMcp {
         }
         let new = text.replace(a.old_str.as_str(), &a.new_str);
         let n = new.len();
-        if !files
-            .write_if_unchanged(path, new.into_bytes(), meta.mtime)
-            .await?
-        {
-            return Err(ToolError::new(
-                "conflict",
-                format!("{} changed since it was read; nothing was written", a.path),
-            ));
-        }
+        conditional::request(
+            &t.http,
+            &a.path,
+            FileRequest::Replace(&file.tag, new.into_bytes()),
+        )
+        .await?;
         Ok(json!({ "path": a.path, "replacements": found, "bytes": n }))
     }
 

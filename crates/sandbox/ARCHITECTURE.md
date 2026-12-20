@@ -11,6 +11,7 @@ depends on it; it depends on neither `beyond-agent` nor `beyond-agent-core`.
 | `src/error.rs`                            | `SandboxError` / `ErrorKind`: FILES-OVER-EXEC §3 vocabulary, classify from `io` / `FsError` / `BulkError`                    |
 | `src/exec.rs`                             | `CommandRunner` (`Exec`), `ExecResult`, `ExecOutput` (code and bytes), `Kill`/`LocalKill`/`kill_all`, bounded output capture |
 | `src/exec_endpoint.rs`                    | the protocol spec (module doc), `HttpExecRunner`                                                                             |
+| `src/exec_endpoint/conditional.rs`        | authenticated native file reads and conditional PUTs on the existing exec connection                                         |
 | `src/exec_endpoint/stream.rs`             | stream frames and the frame reader                                                                                           |
 | `src/exec_endpoint/jobs.rs`               | `SandboxJobs`, scopes (`JobScope::named` / `for_session`), ids                                                               |
 | `src/exec_endpoint/jobs_native.rs`        | the endpoint's jobs: `NativeJobs`, `HttpJobs`                                                                                |
