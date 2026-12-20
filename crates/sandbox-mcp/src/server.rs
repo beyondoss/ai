@@ -340,6 +340,9 @@ pub struct JobListArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JobOutputArgs {
+    /// Read only this run from job_start or job_list. Returns the job_attach page shape,
+    /// including mark, from and gap. A reused ID is not_found. Omit only to read by ID.
+    mark: Opt<String>,
     /// The job's id, from `job_start` or `job_list`.
     id: String,
     /// Byte offset in the job's combined output to start at. Default 0.
@@ -810,7 +813,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "job_output",
-        description = "Read a job's output (stdout and stderr together) from a byte offset. Returns state, code, signal (only when a signal killed the job's shell: code is then 128 + signal; a job that exited on its own has none), content, encoding (utf8, or base64 when the bytes are not UTF-8), offset, next_offset and end (the output's length so far). At most max bytes (default 131072) per call: to follow a job, call again with offset = next_offset until state is ended.",
+        description = "Read a job's output (stdout and stderr together) from a byte offset. Pass mark from job_start or job_list to read only that run. Marked reads return a job_attach page as soon as output is available, or running after 250 ms without output. Unmarked reads select the current job by ID and return state, code, signal (only when a signal killed the job's shell: code is then 128 + signal; a job that exited on its own has none), content, encoding (utf8, or base64 when the bytes are not UTF-8), offset, next_offset and end (the output's length so far). At most max bytes (default 131072) per call: to follow a job, call again with offset = next_offset until state is ended.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn job_output(&self, Parameters(a): Parameters<JobOutputArgs>) -> ToolReply {
@@ -823,7 +826,7 @@ impl SandboxMcp {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn job_attach(&self, Parameters(a): Parameters<JobAttachArgs>) -> ToolReply {
-        Ok(reply(self.do_job_attach(a).await))
+        Ok(reply(self.do_job_attach(a, false).await))
     }
 
     #[tool(
@@ -1277,6 +1280,28 @@ impl SandboxMcp {
     }
 
     async fn do_job_output(&self, a: JobOutputArgs) -> Out {
+        // Older guests silently ignore marks on the raw read RPC. A marked
+        // attachment identifies the run and streams bytes from the same job.
+        if let Some(mark) = a.mark.as_deref() {
+            if mark.is_empty() {
+                return Err(ToolError::invalid("mark must name a run"));
+            }
+            return self
+                .do_job_attach(
+                    JobAttachArgs {
+                        id: a.id,
+                        scope: a.scope,
+                        mark: a.mark,
+                        offset: a.offset,
+                        max: a.max,
+                        encoding: a.encoding,
+                        output: Opt(Some(true)),
+                        timeout_ms: Opt(Some(250)),
+                    },
+                    true,
+                )
+                .await;
+        }
         let scope = self.scope(a.scope.as_deref())?;
         let id = job_id(&a.id)?;
         let max = a.max.map_or(DEFAULT_READ_MAX, count);
@@ -1362,11 +1387,11 @@ impl SandboxMcp {
         Ok(json!({ "sent": sent }))
     }
 
-    async fn do_job_attach(&self, a: JobAttachArgs) -> Out {
+    async fn do_job_attach(&self, a: JobAttachArgs, poll: bool) -> Out {
         use beyond_sandbox::exec_endpoint::jobs::{JobEvent, Stream};
         let scope = self.scope(a.scope.as_deref())?;
         let id = job_id(&a.id)?;
-        let mark = a.mark.into_inner();
+        let a_mark = a.mark.into_inner();
         let output = a.output.into_inner().unwrap_or(true);
         let from = a.offset.into_inner().unwrap_or(0);
         let wait = Duration::from_millis(a.timeout_ms.into_inner().unwrap_or(30_000));
@@ -1398,7 +1423,7 @@ impl SandboxMcp {
                     }
                     h.at += b.len() as u64;
                     h.data.extend_from_slice(b);
-                    if h.data.len() >= max {
+                    if h.data.len() >= max || (poll && !h.data.is_empty()) {
                         full.notify_one();
                     }
                 }
@@ -1419,7 +1444,7 @@ impl SandboxMcp {
             &scope,
             &id,
             from,
-            mark.as_deref(),
+            a_mark.as_deref(),
             output,
             false,
             None,
@@ -1451,6 +1476,12 @@ impl SandboxMcp {
         let Some((mark, started)) = h.attached else {
             return Err(ToolError::new("protocol", "the attach was not answered"));
         };
+        if a_mark.as_deref().is_some_and(|expected| expected != mark) {
+            return Err(ToolError::new(
+                "not_found",
+                "The requested job run is unavailable.",
+            ));
+        }
         let (encoding, content, used) =
             payload(&h.data[..h.data.len().min(max)], a.encoding.as_deref())?;
         let first = h.at - h.data.len() as u64;

@@ -44,6 +44,12 @@ session, with 3 scenarios reported `unsupported` (those that need frames, or a s
 | `job_remove`  | delete ended jobs; `marks` (`{id: mark}`) leaves a job of another mark alone and reports `running` and `mismatch`                                                                                                                                                                          |
 | `job_kill`    | SIGTERM, a grace, SIGKILL; `remove` also deletes the job                                                                                                                                                                                                                                   |
 
+Pass the `mark` returned by `job_start` or `job_list` to `job_output` to read that exact run. This uses a marked
+attachment and returns a `job_attach` page, including `from`, `gap` and `mark`. A stale mark gives `not_found`. A
+poll returns when bytes arrive, the run ends, or 250 ms pass after acknowledgement. Continue from `next_offset`
+while running, including after an empty page. Omitting the mark selects the current job by ID and returns
+`offset` and `end`.
+
 `job_output` and `job_attach` report `stderr_ranges` as absolute byte offset and length pairs within the returned content.
 Read again at `next_offset`. A page may be shorter than `max` to keep a UTF-8 character intact.
 With output enabled, `job_attach` reports `running` while captured bytes remain to be read, then returns the exit status.
