@@ -1072,6 +1072,14 @@ impl SandboxMcp {
                 Ok(r) if matches!(r.status, 401 | 403) => {
                     let body = serde_json::from_slice::<Value>(&r.body).unwrap_or_default();
                     if r.status == 403 && body["error"]["code"] == "permission_denied" {
+                        // Match the SDK's visibility check. A non-searchable
+                        // parent hides its children. Never retry the read.
+                        if matches!(t.files().stat(Path::new(&a.path)).await, Ok(None)) {
+                            return Err(ToolError::new(
+                                "not_found",
+                                "File is missing or its parent is inaccessible",
+                            ));
+                        }
                         return Err(ToolError::new("permission_denied", "File access denied"));
                     }
                     return Err(ToolError::new("auth", "Guest authentication failed"));

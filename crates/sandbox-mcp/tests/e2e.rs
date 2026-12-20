@@ -1774,3 +1774,25 @@ async fn exact_file_version_tracks_read_bytes_even_when_mtime_matches() {
     assert_eq!(error_kind(&deleted), "conflict");
     assert!(!file.exists());
 }
+
+#[tokio::test]
+async fn read_distinguishes_an_invisible_child_from_a_visible_unreadable_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mock) = sandbox().await;
+    let client = connect(&mock.url).await;
+    let parent = dir.path().join("private");
+    let child = parent.join("file");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::write(&child, b"test").unwrap();
+    for (path, expected) in [(&parent, "not_found"), (&child, "permission_denied")] {
+        let mode = path.metadata().unwrap().permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        // A privileged test runner may still be able to open it.
+        let denied = std::fs::File::open(&child).is_err();
+        let result = call(client.peer(), "read_file", json!({"path":child})).await;
+        std::fs::set_permissions(path, mode).unwrap();
+        if denied {
+            assert_eq!(error_kind(&result), expected);
+        }
+    }
+}
