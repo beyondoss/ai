@@ -1,4 +1,4 @@
-//! The MCP server: one sandbox connection, sixteen tools (eighteen with a local root) and one resource.
+//! The MCP server: one sandbox connection, seventeen tools (nineteen with a local root) and one resource.
 //!
 //! Every tool is a thin mapping from its arguments to one call of [`beyond_sandbox`] (raw exec,
 //! the file helpers, jobs) and from its outcome to a structured result. The connection is made on
@@ -241,6 +241,15 @@ pub struct ListDirArgs {
 pub struct PathArgs {
     /// Absolute path, or relative to the sandbox's working directory.
     path: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemovePathArgs {
+    /// One literal path in the sandbox. Name the final entry without a trailing slash.
+    path: String,
+    /// Allow removal of a nonempty directory and all contents. Default false.
+    recursive: Opt<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -735,6 +744,20 @@ impl SandboxMcp {
     }
 
     #[tool(
+        name = "remove_path",
+        description = "Delete one current sandbox file, symlink or empty directory. A symlink itself is removed. Use recursive only when the entire tree should be deleted. No version guard. Never repeat an uncertain deletion because the path may have been replaced. Requires native execd files.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn remove_path(&self, Parameters(a): Parameters<RemovePathArgs>) -> ToolReply {
+        Ok(reply(self.do_remove_path(a).await))
+    }
+
+    #[tool(
         name = "upload",
         description = "Copy a directory or file of the server's machine (a path under its local root) into a sandbox directory, as a tar stream: modes, symlinks and empty directories survive, large trees go in chunks. Returns files, dirs, links and bytes. Merges into a destination that exists; a destination that is a file fails with not_a_directory.",
         annotations(
@@ -1122,6 +1145,17 @@ impl SandboxMcp {
         }))
     }
 
+    async fn do_remove_path(&self, a: RemovePathArgs) -> Out {
+        if a.path.contains('\0') || matches!(a.path.rsplit('/').next(), Some("" | "." | "..")) {
+            return Err(ToolError::invalid(
+                "Name a single entry without a trailing slash, . or ..",
+            ));
+        }
+        let t = self.target().await?;
+        conditional::remove(&t.http, &a.path, a.recursive.unwrap_or(false)).await?;
+        Ok(json!({"path": a.path, "removed": true}))
+    }
+
     async fn do_mkdir(&self, a: PathArgs) -> Out {
         let t = self.target().await?;
         t.files().create_dir_all(Path::new(&a.path)).await?;
@@ -1491,7 +1525,7 @@ impl ServerHandler for SandboxMcp {
         ))
         .with_instructions(
             "Tools for one sandbox: exec, files (read_file, write_file, edit_file, list_dir, stat, \
-             search, mkdir), bulk copy between this machine and the sandbox (upload, download; only \
+             search, mkdir, remove_path), bulk copy between this machine and the sandbox (upload, download; only \
              when the server has a local root) and background jobs (job_start, job_list, job_output, job_attach, job_remove, job_write, job_signal, job_kill). A failed \
              call returns isError with structuredContent.error.kind (not_found, permission_denied, \
              conflict, auth, transport, ...). The sandbox://capabilities resource says what the \

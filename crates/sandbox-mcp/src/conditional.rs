@@ -85,6 +85,60 @@ pub async fn request(
     })
 }
 
+/// Stat follows symlinks and can miss dangling links. Let DELETE decide on the entry itself.
+pub async fn remove(http: &HttpExec, path: &str, recursive: bool) -> Result<(), ToolError> {
+    let unsupported = || {
+        ToolError::new(
+            "unsupported",
+            "This guest lacks native file removal. Do not substitute a shell command.",
+        )
+    };
+    let unknown = || {
+        ToolError::new(
+            "transport",
+            "Removal outcome unknown. Inspect the path before deciding what to do. Do not repeat the deletion.",
+        )
+    };
+    let r = http.remove_path(path, recursive).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Unsupported {
+            unsupported()
+        } else {
+            unknown()
+        }
+    })?;
+    if r.status == 204 {
+        return Ok(());
+    }
+    let body = serde_json::from_slice::<Value>(&r.body).unwrap_or_default();
+    Err(match (r.status, body["error"]["code"].as_str()) {
+        // An exec-only endpoint can answer every route with an exec envelope.
+        // Other unexpected 2xx responses leave the outcome unknown.
+        (200, _)
+            if body["exit_code"].is_i64()
+                && body["stdout"].is_string()
+                && body["stderr"].is_string() =>
+        {
+            unsupported()
+        }
+        (404, Some("not_found")) => ToolError::new("not_found", "No such file or directory"),
+        (404, None) | (405, _) | (501, _) => unsupported(),
+        (409, Some("directory_not_empty")) => ToolError::new(
+            "directory_not_empty",
+            "Directory contains entries. Inspect it first. Only specify recursive if deleting the entire tree was intended.",
+        ),
+        (400, Some("not_a_directory")) => {
+            ToolError::new("not_a_directory", "A path component is not a directory")
+        }
+        (400, _) => ToolError::invalid("Check the file path and type"),
+        (401, _) => ToolError::new("auth", "Guest authentication failed"),
+        (403, Some("permission_denied")) => {
+            ToolError::new("permission_denied", "File access denied")
+        }
+        (403, _) => ToolError::new("auth", "Guest access denied"),
+        _ => unknown(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +206,66 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletion_never_replays_or_follows_redirects() {
+        for (reply, kind) in [
+            ("", "transport"),
+            (
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                "auth",
+            ),
+            (
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                "unsupported",
+            ),
+            (
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+                "transport",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                "transport",
+            ),
+        ] {
+            let listener = beyond_test_support::ports::tokio_listener().await;
+            let http = HttpExec::new(format!("http://{}/exec", listener.local_addr().unwrap()))
+                .unwrap()
+                .bearer(TokenSource::from_fn(|| async { Ok("private".to_string()) }))
+                .with_header("Beyond-Traffic-Access-Token", "test-ingress");
+            let endpoint = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                assert!(headers.starts_with("DELETE /v1/files?path=a%20%2Bb&recursive=true "));
+                let lower = headers.to_ascii_lowercase();
+                assert!(lower.contains("\r\nauthorization: bearer private\r\n"));
+                assert!(lower.contains("\r\nbeyond-traffic-access-token: test-ingress\r\n"));
+                reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                drop(reader);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                        .await
+                        .is_err()
+                );
+            };
+            let client = async {
+                let error = remove(&http, "a +b", true).await.unwrap_err();
+                assert_eq!(error.kind, kind);
+                assert!(!error.detail.contains("private"));
+                if kind == "transport" {
+                    assert!(error.detail.contains("unknown"));
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(endpoint, client)
+            })
+            .await
+            .unwrap();
+        }
     }
 }
