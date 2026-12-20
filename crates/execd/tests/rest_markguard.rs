@@ -114,7 +114,11 @@ async fn a_stale_mark_never_reads_keeps_or_kills_the_replacement() {
                 "remove":remove,"grace_ms":50}),
         )
         .await;
-        assert_eq!(k, json!({"survivors":[],"mismatch":["j"]}), "remove={remove}");
+        assert_eq!(
+            k,
+            json!({"survivors":[],"mismatch":["j"]}),
+            "remove={remove}"
+        );
         assert_eq!(row(addr, "j").await["state"], "running");
     }
 
@@ -221,7 +225,11 @@ async fn replace_while_parked(
         if a.status == 204 {
             break;
         }
-        assert!(Instant::now() < deadline, "the old job was not removed: {}", a.status);
+        assert!(
+            Instant::now() < deadline,
+            "the old job was not removed: {}",
+            a.status
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let new_mark = start_sleeper(addr).await;

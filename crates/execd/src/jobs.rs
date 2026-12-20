@@ -945,8 +945,16 @@ const OWED_SPAWN_WAIT: Duration = Duration::from_secs(10);
 /// the job has ended (its group is empty) or left the table (its spawn failed), at most `grace` plus
 /// [`OWED_SPAWN_WAIT`]. `false`: it did not, and the caller says so (fail loud).
 async fn await_owed(ctx: &Ctx, cell: &JobCell, grace: Duration) -> bool {
+    await_ended(ctx, cell, grace + OWED_SPAWN_WAIT).await
+}
+
+/// How long a stop that answers on its job's end waits for the end to be recorded.
+const ENDED_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait until this very job (the cell, never the id) has ended or been removed; `false`: not within `bound`.
+async fn await_ended(ctx: &Ctx, cell: &JobCell, bound: Duration) -> bool {
     let mut changes = ctx.jobs.changed.subscribe();
-    let by = tokio::time::Instant::now() + grace + OWED_SPAWN_WAIT;
+    let by = tokio::time::Instant::now() + bound;
     loop {
         {
             let j = locked(cell);
@@ -1042,6 +1050,9 @@ struct JobReq {
     /// `attach`: stream the job's output (default), or only its end (`false`).
     output: Option<bool>,
     remove: bool,
+    /// `kill`: answer only once every job it stopped (by cell, not by id) has ended; the ones that did not
+    /// within the bound are `unended`.
+    wait_ended: bool,
     grace_ms: Option<u64>,
     num: Option<u64>,
     kind: Option<String>,
@@ -1623,6 +1634,11 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 .collect();
             let stopping: Vec<(proc::Pg, String)> =
                 targets.iter().map(|(_, _, g, m)| (*g, m.clone())).collect();
+            // The cells whose processes this stop owes an end: the guard let them through and they were running.
+            let stopped: Vec<(Key, JobCell)> = targets
+                .iter()
+                .map(|(k, c, _, _)| (k.clone(), c.clone()))
+                .collect();
             stop_jobs(&stopping, grace).await;
             let mut survivors = Vec::new();
             for (id, c) in &owed {
@@ -1650,14 +1666,27 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
             jobs.bump();
             // A test parks here: the processes are gone, the answer not yet made (`tests/rest_markguard.rs`).
             crate::fault::park("kill_before_answer").await;
-            if mismatch.is_empty() {
-                http::json_response(200, &json!({ "survivors": survivors }))
-            } else {
-                http::json_response(
-                    200,
-                    &json!({ "survivors": survivors, "mismatch": mismatch }),
-                )
+            // The job's own end is recorded a step after its processes are gone: wait for that on the cell
+            // that was stopped, so a job started under the id meanwhile is never the one waited for.
+            let alive: std::collections::HashSet<&str> =
+                survivors.iter().filter_map(|v| v["id"].as_str()).collect();
+            let mut unended = Vec::new();
+            if job.wait_ended {
+                for (k, c) in &stopped {
+                    // A job with survivors is not going to end: it is reported as a survivor, not waited for.
+                    if !alive.contains(k.1.as_str()) && !await_ended(ctx, c, ENDED_WAIT).await {
+                        unended.push(k.1.clone());
+                    }
+                }
             }
+            let mut doc = json!({ "survivors": survivors });
+            if !unended.is_empty() {
+                doc["unended"] = json!(unended);
+            }
+            if !mismatch.is_empty() {
+                doc["mismatch"] = json!(mismatch);
+            }
+            http::json_response(200, &doc)
         }
         "remove" => {
             let named = jobs.in_scope(&job.scope, Pick::Ids(&job.ids));
@@ -1876,12 +1905,14 @@ pub(crate) async fn patch_job(
     key: Key,
     mark: Option<&str>,
     patch: Patch,
+    answer: bool,
 ) -> Patched {
     let Some(cell) = ctx.jobs.get(&key) else {
         return Patched::NoJob;
     };
     let kept = patch.keep.is_some();
-    {
+    // The patched job's own row, made under the lock that patched it (never a lookup of the id after).
+    let row = {
         let mut j = locked(&cell);
         // The mark is checked against this very job, under its lock, before anything changes (M1).
         if !guard_ok(&mark.map(str::to_string), &j.mark) {
@@ -1913,20 +1944,22 @@ pub(crate) async fn patch_job(
             let event = exec_notify::Event::Keep { notify: j.k.notify };
             notify::feed(ctx, &cell, &key, &mut j, event);
         }
-    }
+        answer.then(|| row_with_notify(&key.1, &j)).flatten()
+    };
     if kept {
         ctx.jobs.bump_activity();
         ctx.save_jobs().await;
     }
     // A test parks here: the patch is applied, the answer not yet made (`tests/rest_markguard.rs`).
     crate::fault::park("patch_after_apply").await;
-    Patched::Done
+    Patched::Done(row)
 }
 
 /// What a `keep`, `seen` or `PATCH` of one job came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Patched {
-    Done,
+    /// Done; with the patched job's row when the caller asked for it.
+    Done(Option<Value>),
     /// The table has no such job.
     NoJob,
     /// The mark named another incarnation: nothing changed.
@@ -1976,10 +2009,11 @@ async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         (job.scope.clone(), job.id.clone()),
         job.mark.as_deref(),
         patch,
+        false,
     )
     .await
     {
-        Patched::Done => http::json_response(200, &json!({})),
+        Patched::Done(_) => http::json_response(200, &json!({})),
         // Another incarnation's mark names no job here (M1).
         Patched::NoJob | Patched::Mismatch => Refused::NoJob.resp(),
     }
@@ -3827,38 +3861,20 @@ pub(crate) fn rest_notify(ctx: &Ctx, scope: &str, id: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Wait until the job has ended (or is gone): a stop answers once the processes are, and the job's
-/// own end is recorded a step later. `false`: it did not end within a bound (the caller says so).
-pub(crate) async fn rest_wait_ended(ctx: &Ctx, scope: &str, id: &str) -> bool {
-    let key = (scope.to_string(), id.to_string());
-    let mut changes = ctx.jobs.changed.subscribe();
-    let by = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        match ctx.jobs.get(&key) {
-            None => return true,
-            Some(c) => {
-                let j = locked(&c);
-                if j.removed || j.k.ended() {
-                    return true;
-                }
-            }
-        }
-        tokio::select! {
-            r = changes.changed() => if r.is_err() { return false },
-            () = tokio::time::sleep_until(by) => return false,
-        }
-    }
-}
-
 /// One job's row as `GET /v1/jobs/{id}` shows it: the `list` row plus `notify`. `None`: no such job.
 /// The row does not depend on the list's bound: a job the list leaves out has one.
 pub(crate) fn rest_row(ctx: &Ctx, scope: &str, id: &str) -> Option<Value> {
     let cell = ctx.jobs.get(&(scope.to_string(), id.to_string()))?;
     let j = locked(&cell);
+    row_with_notify(id, &j)
+}
+
+/// The row of a job whose lock the caller holds; `None` once it is removed.
+fn row_with_notify(id: &str, j: &Job) -> Option<Value> {
     if j.removed {
         return None;
     }
-    let mut row = serde_json::to_value(row_of(id, &j)).ok()?;
+    let mut row = serde_json::to_value(row_of(id, j)).ok()?;
     row["notify"] = j
         .notify
         .as_ref()

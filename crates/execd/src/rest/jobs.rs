@@ -366,7 +366,8 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
     let max = t.number("max")?.unwrap_or(OUTPUT_MAX);
     // The mark rides the read: the job answers it under its own lock, so another incarnation's mark
     // is "gone" (404), never the replacement's bytes.
-    let mut job = json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
+    let mut job =
+        json!({ "op": "read", "scope": t.scope, "id": t.id, "offset": offset, "max": max });
     if let Some(m) = mark {
         job["mark"] = json!(m);
     }
@@ -477,16 +478,14 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
         (t.scope.clone(), t.id.clone()),
         b.mark.as_deref(),
         patch,
+        true,
     )
     .await
     {
-        jobs::Patched::Done => {}
-        jobs::Patched::NoJob => return Err(not_found()),
-        jobs::Patched::Mismatch => return Err(mark_mismatch()),
-    }
-    match jobs::rest_row(&call.ctx, scope, id) {
-        Some(row) => Ok(json_ok(200, &row)),
-        None => Err(not_found()),
+        // The row is the patched job's own, made under the lock that patched it.
+        jobs::Patched::Done(Some(row)) => Ok(json_ok(200, &row)),
+        jobs::Patched::Done(None) | jobs::Patched::NoJob => Err(not_found()),
+        jobs::Patched::Mismatch => Err(mark_mismatch()),
     }
 }
 
@@ -537,7 +536,9 @@ async fn stop(call: &mut Call) -> Result<Resp, ApiError> {
     let bytes = read_body(call).await?;
     let b: StopBody = optional(&bytes)?;
     t.require(call)?;
-    let mut job = json!({ "op": "kill", "scope": t.scope, "ids": [&t.id] });
+    // `wait_ended`: the job's own end is recorded a step after its processes are gone, and a caller that
+    // reads the job after a stop must find it ended; the wait is on the stopped job, not on the id.
+    let mut job = json!({ "op": "kill", "scope": t.scope, "ids": [&t.id], "wait_ended": true });
     if let Some(g) = b.grace_ms {
         job["grace_ms"] = json!(g);
     }
@@ -548,11 +549,8 @@ async fn stop(call: &mut Call) -> Result<Resp, ApiError> {
     if doc["mismatch"].as_array().is_some_and(|m| !m.is_empty()) {
         return Err(mark_mismatch());
     }
-    // The stop answers once the processes are gone; the job's own end is recorded a step later, and a
-    // caller that reads the job after a stop must find it ended. Survivors: it is not going to end.
-    if doc["survivors"].as_array().is_some_and(Vec::is_empty)
-        && !jobs::rest_wait_ended(&call.ctx, &t.scope, &t.id).await
-    {
+    // Survivors: it is not going to end. Otherwise the stopped job ended, or the answer says it did not.
+    if doc["unended"].as_array().is_some_and(|u| !u.is_empty()) {
         return Err(ApiError::new(
             500,
             "internal_error",
