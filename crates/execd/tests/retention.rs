@@ -1241,3 +1241,71 @@ async fn a_restart_reaps_past_one_sweeps_action_cap() {
     assert_eq!(left[0]["id"], row_id(OLD));
     assert_eq!(read(a, &row_id(0)).await["state"], "gone");
 }
+
+/// **A removal waits for the job's tail's batch in flight.** The batch that pushes output into the ring writes the
+/// job's journal before it lets go of the job, and the removal (which deletes the job's directory right after it
+/// takes the job) takes the same lock. Held between the ring's push and the journal's write
+/// (`journal_before_record`), the removal must not answer; once the batch goes on, the answer comes and nothing is
+/// left on disk. Red when the journal is written after the job is let go of: the removal answered, and deleted the
+/// directory, while the write was still to come, and a write that lands in the middle of the deletion leaves
+/// `journal` in a directory that cannot be removed (the leak this test pins).
+#[tokio::test]
+async fn a_removal_waits_for_the_journal_write_of_a_batch_in_flight() {
+    let root = tempfile::tempdir().unwrap();
+    let ctl = tempfile::tempdir().unwrap();
+    let hold = ctl.path().join("hold");
+    std::fs::write(&hold, b"").unwrap();
+    let fault = ctl.path().join("fault");
+    std::fs::write(
+        &fault,
+        format!("journal_before_record={}\n", hold.display()),
+    )
+    .unwrap();
+    let e = Execd::start(
+        &[("EXECD_JOBS_DIR", root.path().to_str().unwrap())],
+        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
+    );
+    let a = addr(&e);
+    start(a, "j", "echo hello").await;
+    let parked = ctl.path().join("hold.parked");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !parked.exists() {
+        assert!(Instant::now() < deadline, "no batch reached the hold");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let removal =
+        tokio::spawn(
+            async move { op(a, json!({ "op": "remove", "scope": "s", "ids": ["j"] })).await },
+        );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !removal.is_finished(),
+        "the removal answered while a batch was between its push and its journal write"
+    );
+    std::fs::remove_file(&hold).unwrap();
+    let rm = removal.await.unwrap();
+    assert_eq!(rm.status, 200);
+    assert_eq!(rm.json()["mismatch"], json!([]));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut left = Vec::new();
+        let mut stack = vec![root.path().to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for f in std::fs::read_dir(&d).unwrap().flatten() {
+                if f.file_type().unwrap().is_dir() {
+                    stack.push(f.path());
+                } else {
+                    left.push(f.path());
+                }
+            }
+        }
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "left in the jobs directory: {left:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

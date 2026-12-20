@@ -2998,15 +2998,20 @@ impl Tailing {
                 gated = true;
                 tail_gate();
             }
-            let (tail_len, flushed) = {
-                let mut j = locked(&self.cell);
-                if kernel::step(&mut j.k, Ev::Push) == Act::Discard {
-                    return false;
-                }
-                let before = j.out.chunks_flushed();
-                j.out.push(data, stderr);
-                (j.out.tail_len(), j.out.chunks_flushed() > before)
-            };
+            // The cell stays locked from the kernel's `Push` to the journal's write: a removal
+            // (`let_go`, `Ev::Taken`) takes the same lock, so it lands before this batch's step (the
+            // step answers `Discard`, nothing is written) or after its journal write, and the spool is
+            // deleted only after `let_go`. A journal write that ran after the unlinks could re-create
+            // `journal` in a directory `remove_dir_all` had already listed, and leave it behind.
+            let mut j = locked(&self.cell);
+            if kernel::step(&mut j.k, Ev::Push) == Act::Discard {
+                return false;
+            }
+            let before = j.out.chunks_flushed();
+            j.out.push(data, stderr);
+            let (tail_len, flushed) = (j.out.tail_len(), j.out.chunks_flushed() > before);
+            // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
+            crate::fault::park_blocking("journal_before_record");
             // Before the spool's bytes are returned (the batch punches after this returns).
             locked(&self.journal).record(stderr, data, tail_len);
             // A test's crash with the journal's advance on disk and the chunk it names not
@@ -3016,8 +3021,9 @@ impl Tailing {
                 && cfg!(debug_assertions)
                 && crate::fault::at("pack_torn_after_journal").is_some()
             {
-                locked(&self.cell).out.lose_pack_tail();
+                j.out.lose_pack_tail();
             }
+            drop(j);
             self.ctx.jobs.bump();
             true
         })

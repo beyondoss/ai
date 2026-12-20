@@ -21,7 +21,9 @@
 //! file once it is waiting) and `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its
 //! log is: the crash between
 //! the two files), `patch_after_apply=<file>` and `kill_before_answer=<file>` ([`park`]: a `PATCH`'s change is applied, or a
-//! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile).
+//! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile) and
+//! `journal_before_record=<file>` ([`park_blocking`]: a tail's batch that has pushed a chunk's bytes into the ring waits before it
+//! writes the job's journal).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -58,5 +60,18 @@ pub(crate) async fn park(point: &str) {
     let until = tokio::time::Instant::now() + PARK_MAX;
     while std::path::Path::new(&hold).exists() && tokio::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
+/// [`park`] for a step on a blocking thread (a tail's batch, which runs off the runtime).
+pub(crate) fn park_blocking(point: &str) {
+    let Some(hold) = at(point) else { return };
+    crate::log_debug!("fault parked point={point}");
+    if std::path::Path::new(&hold).exists() {
+        let _ = std::fs::write(format!("{hold}.parked"), b"");
+    }
+    let until = std::time::Instant::now() + PARK_MAX;
+    while std::path::Path::new(&hold).exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
 }
