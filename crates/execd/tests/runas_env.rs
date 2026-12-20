@@ -15,10 +15,22 @@ fn helper_prints_lc_all(set: bool) -> String {
     if set {
         c.arg("LC_ALL=C");
     }
-    c.args([BIN, "--execd-run-as-helper", "run", "65534", "65534", "65534", "/"])
-        .args(["sh", "-c", "printf %s \"${LC_ALL-unset}\""]);
+    c.args([
+        BIN,
+        "--execd-run-as-helper",
+        "run",
+        "65534",
+        "65534",
+        "65534",
+        "/",
+    ])
+    .args(["sh", "-c", "printf %s \"${LC_ALL-unset}\""]);
     let out = c.output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).unwrap()
 }
 

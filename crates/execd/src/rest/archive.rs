@@ -697,6 +697,7 @@ async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiE
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -708,9 +709,17 @@ mod tests {
             let ran = apply_disk_full(journaled, true);
             let none = apply_disk_full(journaled, false);
             assert_eq!((ran.status, none.status), (507, 507));
-            assert!(ran.message.contains("part of it is in place"), "{}", ran.message);
+            assert!(
+                ran.message.contains("part of it is in place"),
+                "{}",
+                ran.message
+            );
             assert!(!none.message.contains("part of it"), "{}", none.message);
-            assert!(none.message.contains("none of it is in place"), "{}", none.message);
+            assert!(
+                none.message.contains("none of it is in place"),
+                "{}",
+                none.message
+            );
         }
     }
 }
