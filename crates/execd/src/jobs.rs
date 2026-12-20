@@ -1648,6 +1648,8 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                 jobs.remove(ctx, &gone).await;
             }
             jobs.bump();
+            // A test parks here: the processes are gone, the answer not yet made (`tests/rest_markguard.rs`).
+            crate::fault::park("kill_before_answer").await;
             if mismatch.is_empty() {
                 http::json_response(200, &json!({ "survivors": survivors }))
             } else {
@@ -1916,6 +1918,8 @@ pub(crate) async fn patch_job(
         ctx.jobs.bump_activity();
         ctx.save_jobs().await;
     }
+    // A test parks here: the patch is applied, the answer not yet made (`tests/rest_markguard.rs`).
+    crate::fault::park("patch_after_apply").await;
     Patched::Done
 }
 
