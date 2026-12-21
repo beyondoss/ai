@@ -46,6 +46,7 @@ pub use execd_jobs as job_kernel;
 /// (`crates/execd-wire`); `exec.rs` and `proc.rs` call it for each.
 #[doc(hidden)]
 pub use execd_wire as wire_kernel;
+pub use execd_wire::Access;
 mod jobs;
 mod ledger;
 pub mod log;
@@ -163,9 +164,9 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// the JSON that carries them, even at its worst, fits in that much again.
 pub const MAX_REQUEST_BYTES: usize = (64 * 1024 * 1024usize).div_ceil(3) * 4 + 2 * 1024 * 1024;
 
-/// Decides whether a request may run, from its headers alone: see [`Options::authorizer`]. Called
+/// What a request's credentials reach, from its headers alone: see [`Options::authorizer`]. Called
 /// inline on the connection's task, so it must be quick and must not block.
-pub type Authorizer = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
+pub type Authorizer = Arc<dyn Fn(&HeaderMap) -> Access + Send + Sync>;
 
 /// Decides whether a request may read every scope's logs, from its headers alone: see
 /// [`Options::log_grant`]. Called inline on the connection's task, so it must be quick and must not block.
@@ -265,15 +266,19 @@ pub struct Options {
     /// [`Self::insecure_no_auth`] says otherwise.
     pub bearer: Option<String>,
     /// The embedder's own authentication, instead of [`Self::bearer`]: every exec request and
-    /// every request selected for the route hook must pass this check. A refusal is
-    /// answered `401` (exactly as for a bad bearer) otherwise. Called once per request, before its
+    /// every request selected for the route hook gets an [`Access`] from this check. `Deny` is
+    /// answered `401` (exactly as for a bad bearer); `Full` runs anything (what a bearer is);
+    /// `LogsOnly` runs the RPC's `logs` op, every scope's, and nothing else: every other op and every
+    /// `/v1/` route is answered `403 forbidden`, and the route hook is never called for it. The kernel decides ([`wire_kernel::permits`]), so a route added later is refused
+    /// to `LogsOnly` until the kernel says otherwise. Called once per request, before its
     /// body is read. It counts as authentication for [`serve`]'s fail-closed rule, so a non-loopback
     /// listener needs no bearer with it. Setting both this and [`Self::bearer`] is a configuration
     /// error: [`serve`] returns `InvalidInput`. The binary has no way to set it.
     pub authorizer: Option<Authorizer>,
     /// The one exception to "an operation sees only the jobs of its own scope" (ADR 0005, L4): a `logs` request
     /// that sets `all_scopes` reads the output of every scope's named jobs when this returns `true` for its
-    /// headers (the embedder's own judgement, as for [`Self::authorizer`]: a sandbox's token, say). A request
+    /// headers (the embedder's own judgement, as for [`Self::authorizer`]: a sandbox's token, say), and for a
+    /// [`Access::LogsOnly`] request always (the reader's job; it needs no grant). A request
     /// that asks for `all_scopes` and is not granted is refused `403`, never narrowed to its own scope. `None`
     /// (the default, and the binary's only choice): nothing is granted and every `logs` request sees its own
     /// scope. Only the `logs` op consults it; no other op can read another scope.
