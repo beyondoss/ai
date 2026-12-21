@@ -53,7 +53,7 @@ pub fn name_start(valid: bool, held: bool, last_run: u64) -> (r: NameStart)
     if cfg!(feature = "mut_name_run_reused") {
         return NameStart::Run(if last_run == 0 { 1 } else { last_run });
     }
-    NameStart::Run((last_run + 1) as u64)
+    NameStart::Run(last_run + 1)
 }
 
 /// LG3, LG3-live: whether a start's `retain_bytes` is taken: at least the floor (the server's own retention) and
