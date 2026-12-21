@@ -883,14 +883,22 @@ unchanged and claims nothing. Every rename that carries marks is followed by a s
 (`ledger::tests::a_fold_syncs_the_directory_after_each_table_rename`, red under `mut_ledger_replace_no_dir_fsync`).
 
 **A ledger that cannot be read never lowers a mark (LG2-floor).** A table file that is unreadable, empty, corrupt or of an
-unknown version, or a log that cannot be read, is `lost`, not "no jobs": `Ledger::load` counts it
-(`execd::ledger_unreadable_total()`), logs at ERROR, and raises the ledger's `floor` to `floor_unreadable(prev, now)`, the
-wall clock in seconds since the epoch, which is above any run a name has had (a name would need more than one run a
-second since 1970). The floor is kept in `execd-jobs.json` (`floor`), only ever raised, and every start counts from
+unknown version, a log that cannot be read, a log with no table file (the state was lost), or a log record that is
+complete but bad (a checksum or body that does not hold, so the acked marks after it are dropped) is `lost`, not "no
+jobs": `Ledger::load` asks `ledger_lost`, counts it (`execd::ledger_unreadable_total()`), logs at ERROR, and raises the
+ledger's `floor` to `floor_unreadable(prev, now_ms)`, the wall clock in milliseconds since the epoch. A last record cut
+short is a torn, never-acked append and is no loss; a fresh directory (no file, no log) is no loss and has no floor.
+A name's runs are serialized (a running name is held) and each named start costs at least one fsync, so a name issues
+fewer than one run per millisecond and its runs stay below a millisecond clock, across any number of losses.
+**Uniqueness after a ledger loss relies on the guest wall clock not moving backwards across the loss.** The floor is
+kept in `execd-jobs.json` (`floor`), only ever raised, and every start counts from
 `mark_floor(mark, floor)` (`floored_start`): the run is strictly above the name's mark and the floor, so uniqueness holds
 across the loss. Run numbers of every name then jump to about the wall clock, once, for good: visible, and only in this
 corruption case (`tests/job_logs.rs`: `a_corrupt_ledger_raises_the_floor_and_never_lowers_a_run`, red under
-`mut_corrupt_ledger_lowers` and `mut_floor_ignored`). The next write is a fold, so the floor is on disk before a run
+`mut_corrupt_ledger_lowers` and `mut_floor_ignored`; `a_second_loss_never_reuses_a_run_issued_since_the_first`, red under
+`mut_floor_uses_seconds`; `ledger::tests`: `a_bad_record_mid_log_is_a_loss_and_a_cut_last_one_is_not`, red under
+`mut_ledger_bad_record_silent`, and `a_log_without_its_file_is_a_loss_and_a_fresh_directory_is_not`, red under
+`mut_ledger_log_no_file_silent`). The next write is a fold, so the floor is on disk before a run
 issued above it.
 
 **Retention (LG3, L10).** `start` takes `retain_bytes`, the bytes of output this job's ring keeps, from the server's
@@ -953,7 +961,7 @@ every line it emits and `cursor_resume` decides where every job's read starts, a
 | property                                                                                                                                                                                                                                              | `execd_jobs::logs`                                                                                                         | red under                                                                                                                                            |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | LG1 a bad name is `400`, a held one `409`                                                                                                                                                                                                             | `name_start`                                                                                                               | `mut_name_bad_accepted`, `mut_name_held_admitted`                                                                                                    |
-| LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore`, `claim_needed`, `mark_floor`, `floor_unreadable`, `floored_start` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`, `mut_claim_skips_named`, `mut_floor_ignored`, `mut_corrupt_ledger_lowers` |
+| LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore`, `claim_needed`, `mark_floor`, `ledger_lost`, `floor_unreadable`, `floored_start` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`, `mut_claim_skips_named`, `mut_floor_ignored`, `mut_corrupt_ledger_lowers`, `mut_ledger_bad_record_silent`, `mut_ledger_log_no_file_silent`, `mut_floor_uses_seconds` |
 | LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live)                                                                                                                                                              | `retain_admit`                                                                                                             | `mut_retain_below_floor`, `mut_retain_over_cap`                                                                                                      |
 | LG10 a run stops being its name's last exactly when a later run has started                                                                                                                                                                           | `demoted_by`                                                                                                               | `mut_last_demoted_unstarted`                                                                                                                         |
 | LG4 the index is sorted for every input; a read a millisecond on is taken (live)                                                                                                                                                                      | `index_push`                                                                                                               | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`                                                                                        |

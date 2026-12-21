@@ -7,7 +7,7 @@
 //! |---|---|
 //! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else one more than the name's high-water mark |
 //! | [`mark_raise`], [`mark_take`], [`mark_restore`] | the high-water mark of a name's runs only rises: an issued run raises it, a take never lowers it, a restart restores it |
-//! | [`claim_needed`], [`mark_floor`], [`floor_unreadable`], [`floored_start`] | a named start's run is durable before the spawn; a ledger that cannot be read raises a floor, and a run is strictly above the mark and the floor |
+//! | [`claim_needed`], [`mark_floor`], [`ledger_lost`], [`floor_unreadable`], [`floored_start`] | a named start's run is durable before the spawn; a ledger that cannot be read raises a floor, and a run is strictly above the mark and the floor |
 //! | [`retain_admit`] | a job's own retention is between the floor and the budget, or the start is refused |
 //! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
@@ -127,19 +127,48 @@ pub fn mark_floor(mark: u64, floor: u64) -> (r: u64)
     if floor > mark { floor } else { mark }
 }
 
+/// LG2-floor: whether a ledger's marks may be gone, so the floor is raised and the loss counted and logged: its table
+/// file is unreadable or does not parse (`file_bad`), its log cannot be read (`log_unreadable`), a record of its log
+/// that was not a cut-off last one did not hold together (`bad_record`: the acked marks after it are dropped), or the
+/// log exists with no table file (`file_missing && log_present`: the state was lost). A fresh start, no file and no
+/// log, is not a loss.
+pub fn ledger_lost(
+    file_bad: bool,
+    file_missing: bool,
+    log_present: bool,
+    log_unreadable: bool,
+    bad_record: bool,
+) -> (r: bool)
+    ensures
+        r <==> (file_bad || (file_missing && log_present) || log_unreadable || bad_record),
+        (!file_bad && !log_unreadable && !bad_record && !(file_missing && log_present)) ==> !r,
+{
+    if cfg!(feature = "mut_ledger_bad_record_silent") {
+        return file_bad || (file_missing && log_present) || log_unreadable;
+    }
+    if cfg!(feature = "mut_ledger_log_no_file_silent") {
+        return file_bad || log_unreadable || bad_record;
+    }
+    file_bad || (file_missing && log_present) || log_unreadable || bad_record
+}
+
 /// LG2-floor: the floor a ledger that cannot be read leaves: at least the floor it had and at least the wall clock
-/// `now` (seconds since the epoch), which is above any run issued before, so a name whose mark was lost counts on
-/// from above every run it ever had. Never lowered: a corrupt ledger raises the floor and never lowers a mark.
-pub fn floor_unreadable(prev: u64, now: u64) -> (r: u64)
+/// `now_ms` (milliseconds since the epoch). A name's runs are serialized (a running name is held) and each named
+/// start costs at least one fsync, so a name issues fewer than one run per millisecond, and its runs stay below a
+/// millisecond clock. This holds as long as the guest wall clock does not move backwards across the loss; that
+/// is the assumption uniqueness after a loss relies on, and the one this proof does not discharge. A name whose mark
+/// was lost counts on from above every run it ever had. Never lowered: a corrupt ledger raises the floor and never
+/// lowers a mark.
+pub fn floor_unreadable(prev: u64, now_ms: u64) -> (r: u64)
     ensures
         r >= prev,
-        r >= now,
-        r == prev || r == now,
+        r >= now_ms,
+        r == prev || r == now_ms,
 {
     if cfg!(feature = "mut_corrupt_ledger_lowers") {
         return prev;
     }
-    if now > prev { now } else { prev }
+    if now_ms > prev { now_ms } else { prev }
 }
 
 /// LG2, LG2-floor: [`name_start`] over the floored mark. A run it issues is strictly above the name's mark and the

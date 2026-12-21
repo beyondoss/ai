@@ -711,12 +711,12 @@ impl Ledger {
         };
         // Only a file that is not there is a fresh directory. One that cannot be read, or does not parse (an empty
         // one too), may have held marks: that is `lost`, never an empty table.
-        let (bytes, mut lost) = match fs::read(dir.join(FILE)) {
+        let (bytes, mut file_bad) = match fs::read(dir.join(FILE)) {
             Ok(b) => (b, false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
             Err(_) => (Vec::new(), true),
         };
-        let absent = !lost && !dir.join(FILE).exists();
+        let file_missing = !file_bad && !dir.join(FILE).exists();
         let mut floor = 0;
         // A file that is absent or unreadable is not a table a log can sit on: the next write folds
         // instead. (A directory nothing has written yet takes its first change as a fold of a one-row
@@ -732,36 +732,25 @@ impl Ledger {
                 }
                 f.jobs
             }
-            _ if absent => Vec::new(),
+            _ if file_missing => Vec::new(),
             _ => {
                 unreadable = true;
-                lost = true;
+                file_bad = true;
                 Vec::new()
             }
         };
         saved.note(&rows);
+        let mut log_unreadable = false;
         let log = match fs::read(dir.join(LOG)) {
             Ok(raw) => Some(raw),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => {
-                lost = true;
+                log_unreadable = true;
                 unreadable = true;
                 None
             }
         };
-        if lost {
-            // Never silently lower (LG2-floor): the marks this ledger held are gone, so every name counts on from
-            // above any run it can have had, the wall clock in seconds, and the loss is counted and logged.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            floor = crate::job_kernel::logs::floor_unreadable(floor, now);
-            UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            crate::log_error!(
-                "the jobs ledger cannot be read: run numbers of every name continue from {floor}, not from their marks dir={}",
-                dir.display()
-            );
-        }
+        let log_present = log.is_some();
         let mut st = Log {
             floor,
             len: bytes.len() as u64,
@@ -774,6 +763,32 @@ impl Ledger {
         // names changes this file does not have, and the first whole write puts them in it.
         if let Some(raw) = log {
             st.bytes = replay(&raw, (st.len, st.crc), &mut rows);
+        }
+        if crate::job_kernel::logs::ledger_lost(
+            file_bad,
+            file_missing,
+            log_present,
+            log_unreadable,
+            rows.lost,
+        ) {
+            // Never silently lower (LG2-floor): the marks this ledger held may be gone, so every name counts on from
+            // above any run it can have had, the wall clock in milliseconds, and the loss is counted and logged.
+            let now = if cfg!(feature = "mut_floor_uses_seconds") {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            } else {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            };
+            st.floor = crate::job_kernel::logs::floor_unreadable(floor, now);
+            UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::log_error!(
+                "the jobs ledger cannot be read: run numbers of every name continue from {}, not from their marks dir={}",
+                st.floor,
+                dir.display()
+            );
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
         // appending after the fragment would leave every later record unreadable behind it.
@@ -884,6 +899,8 @@ struct Rows {
     at: HashMap<(String, String), usize>,
     /// A record could not be read, so the log is not trusted from there on.
     repair: bool,
+    /// A record that was not a cut-off last one did not hold together: the acked marks after it are dropped.
+    lost: bool,
     /// The runs of every row the files held or a record put, a deleted one too.
     saved: Marks,
 }
@@ -901,6 +918,7 @@ impl Rows {
             gone,
             at,
             repair: false,
+            lost: false,
             saved,
         }
     }
@@ -938,7 +956,8 @@ impl Rows {
 /// Apply the log's records to `rows`, and return the bytes of the log after its header (what the fold's
 /// limit counts). Everything from the first record that does not hold together — a length that runs
 /// past the end, a checksum that does not match, bytes that are not a record — is left alone, and
-/// `rows.repair` says so, so the next write folds instead of appending past it.
+/// `rows.repair` says so, so the next write folds instead of appending past it. A record that is complete
+/// but bad (a checksum or a body that does not hold) is a loss (`rows.lost`): acked marks may follow it.
 fn replay(raw: &[u8], (len, crc): (u64, u32), rows: &mut Rows) -> u64 {
     let Some(nl) = raw.iter().position(|&b| b == b'\n') else {
         // No header: a log that cannot be read at all (an empty file is one that was made and never
@@ -967,13 +986,20 @@ fn replay(raw: &[u8], (len, crc): (u64, u32), rows: &mut Rows) -> u64 {
         let n = u32_at(raw, i);
         let want = u32_at(raw, i + 4) as u32;
         let start = i + 8;
-        if n > RECORD_MAX || n > (raw.len() - start) as u64 {
+        if n > RECORD_MAX {
+            rows.repair = true;
+            rows.lost = true;
+            break;
+        }
+        if n > (raw.len() - start) as u64 {
+            // A last record cut short: it was never acked, so nothing after it is lost.
             rows.repair = true;
             break;
         }
         let body = &raw[start..start + n as usize];
         if crc32(body) != want && !cfg!(feature = "mut_ledger_trusts_checksum") {
             rows.repair = true;
+            rows.lost = true;
             break;
         }
         match serde_json::from_slice::<Record>(body) {
@@ -982,6 +1008,7 @@ fn replay(raw: &[u8], (len, crc): (u64, u32), rows: &mut Rows) -> u64 {
             Ok(Record::Mark { scope, name, run }) => rows.saved.raise(&scope, &name, run),
             Err(_) => {
                 rows.repair = true;
+                rows.lost = true;
                 break;
             }
         }
@@ -1232,7 +1259,7 @@ mod tests {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs();
+            .as_millis() as u64;
         for bad in [&b"{not json"[..], b"", br#"{"version":99,"jobs":[]}"#] {
             let dir = tempfile::tempdir().unwrap();
             let ledger = Ledger::at(dir.path());
@@ -1243,7 +1270,10 @@ mod tests {
             let l = Ledger::at(dir.path());
             assert!(l.load().is_empty());
             assert!(unreadable_total() > before, "the loss is counted");
-            assert!(l.floor() >= now, "the floor is the wall clock");
+            assert!(
+                l.floor() >= now,
+                "the floor is the wall clock in milliseconds"
+            );
             // The next write is a fold: the floor is on disk, and a clean load keeps it.
             assert_eq!(
                 l.claim(false, Some(("s", "web", 6)), Vec::new),
@@ -1255,6 +1285,84 @@ mod tests {
             assert_eq!(unreadable_total(), before, "a clean ledger is not counted");
             assert!(again.floor() >= now);
         }
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// LG2-floor: a bad record in the middle of the log (a complete one whose checksum does not hold) drops the marks
+    /// acked after it, so it is a loss: counted and the floor raised. A last record cut short is not. Red under
+    /// `mut_ledger_bad_record_silent`.
+    #[test]
+    fn a_bad_record_mid_log_is_a_loss_and_a_cut_last_one_is_not() {
+        let build = || {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Ledger::at(dir.path());
+            ledger.save_whole(|| vec![named("a", "web", 1)]);
+            for run in 2..=4 {
+                assert_eq!(
+                    ledger.claim(false, Some(("s", "web", run)), Vec::new),
+                    Persist::Durable
+                );
+            }
+            dir
+        };
+        let dir = build();
+        let log = dir.path().join(LOG);
+        let mut raw = fs::read(&log).unwrap();
+        let nl = raw.iter().position(|&b| b == b'\n').unwrap();
+        raw[nl + 1 + 8] ^= 0xff; // the first record's body
+        fs::write(&log, &raw).unwrap();
+        let before = unreadable_total();
+        let l = Ledger::at(dir.path());
+        l.load();
+        assert!(unreadable_total() > before, "the loss is counted");
+        assert!(l.floor() >= now_ms(), "the floor is the wall clock");
+
+        let dir = build();
+        let log = dir.path().join(LOG);
+        let raw = fs::read(&log).unwrap();
+        fs::write(&log, &raw[..raw.len() - 3]).unwrap();
+        let before = unreadable_total();
+        let l = Ledger::at(dir.path());
+        l.load();
+        assert_eq!(
+            unreadable_total(),
+            before,
+            "a cut-off last record is no loss"
+        );
+        assert_eq!(l.floor(), 0);
+    }
+
+    /// LG2-floor: a log with no table file means the state was lost: counted, floor raised. A fresh directory (no
+    /// file, no log) is not a loss and has no floor. Red under `mut_ledger_log_no_file_silent`.
+    #[test]
+    fn a_log_without_its_file_is_a_loss_and_a_fresh_directory_is_not() {
+        let fresh = tempfile::tempdir().unwrap();
+        let before = unreadable_total();
+        let l = Ledger::at(fresh.path());
+        l.load();
+        assert_eq!(unreadable_total(), before);
+        assert_eq!(l.floor(), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.save_whole(|| vec![named("a", "web", 1)]);
+        assert_eq!(
+            ledger.claim(false, Some(("s", "web", 2)), Vec::new),
+            Persist::Durable
+        );
+        fs::remove_file(dir.path().join(FILE)).unwrap();
+        assert!(dir.path().join(LOG).exists());
+        let before = unreadable_total();
+        let l = Ledger::at(dir.path());
+        l.load();
+        assert!(unreadable_total() > before, "the loss is counted");
+        assert!(l.floor() >= now_ms());
     }
 
     /// LG2-claim, host crash: the table's rename is followed by a sync of the directory, so the log's rename cannot

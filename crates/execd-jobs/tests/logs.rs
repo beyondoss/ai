@@ -6,8 +6,9 @@
 
 use execd_jobs::logs::{
     Cursor, INDEX_GAP_NS, Key, NameStart, claim_needed, cursor_resume, demoted_by,
-    floor_unreadable, floored_start, gap_cuts, index_cover, index_load, index_push, mark_floor,
-    mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start, retain_admit,
+    floor_unreadable, floored_start, gap_cuts, index_cover, index_load, index_push, ledger_lost,
+    mark_floor, mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start,
+    retain_admit,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -58,6 +59,17 @@ fn a_named_or_keyed_start_claims_before_it_spawns() {
     assert!(claim_needed(true, false));
     assert!(claim_needed(true, true));
     assert!(!claim_needed(false, false));
+}
+
+/// `mut_ledger_bad_record_silent`, `mut_ledger_log_no_file_silent`: what counts as a loss.
+#[test]
+fn a_ledger_is_lost_by_any_of_its_four_ways_and_not_when_fresh() {
+    assert!(!ledger_lost(false, true, false, false, false));
+    assert!(!ledger_lost(false, false, true, false, false));
+    assert!(ledger_lost(true, false, false, false, false));
+    assert!(ledger_lost(false, true, true, false, false));
+    assert!(ledger_lost(false, false, true, true, false));
+    assert!(ledger_lost(false, false, true, false, true));
 }
 
 /// `mut_corrupt_ledger_lowers`, `mut_floor_ignored`: a ledger that cannot be read raises the floor to the wall clock

@@ -327,7 +327,7 @@ async fn a_corrupt_ledger_raises_the_floor_and_never_lowers_a_run() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_millis() as u64;
     let mut second = Execd::start(&settings, &[]);
     let a2 = addr(&second);
     let r = start_with(a2, "w3", "exit 0", json!({ "name": "web" })).await;
@@ -345,6 +345,40 @@ async fn a_corrupt_ledger_raises_the_floor_and_never_lowers_a_run() {
     assert_eq!(r.json()["run"].as_u64().unwrap(), run + 1);
     let r = start_with(a3, "y1", "exit 0", json!({ "name": "other" })).await;
     assert!(r.json()["run"].as_u64().unwrap() > now);
+}
+
+/// LG2-floor: the floor is the clock in milliseconds, so it stays above runs issued since an earlier loss: a name
+/// issues more than one run per second after the first loss, and a second loss still counts on from above them all.
+/// Red under `mut_floor_uses_seconds`.
+#[tokio::test]
+async fn a_second_loss_never_reuses_a_run_issued_since_the_first() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = addr(&first);
+    let r = start_with(a1, "w0", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.status, 200);
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    std::fs::write(s.join("execd-jobs.json"), b"{not json").unwrap();
+    let mut second = Execd::start(&settings, &[]);
+    let a2 = addr(&second);
+    let mut last = 0;
+    for i in 0..20 {
+        let id = format!("m{i}");
+        let r = start_with(a2, &id, "exit 0", json!({ "name": "web" })).await;
+        last = r.json()["run"].as_u64().unwrap();
+        until_state(a2, &id, "ended").await;
+    }
+    second.child.kill().unwrap();
+    second.child.wait().unwrap();
+    std::fs::write(s.join("execd-jobs.json"), b"{not json").unwrap();
+    let third = Execd::start(&settings, &[]);
+    let a3 = addr(&third);
+    let r = start_with(a3, "z", "exit 0", json!({ "name": "web" })).await;
+    let run = r.json()["run"].as_u64().unwrap();
+    assert!(run > last, "run {run} was already issued (last {last})");
 }
 
 /// LG3, L10: a job's own retention is from the server's (8 MiB) to the ended-jobs budget, else `400`; within it
