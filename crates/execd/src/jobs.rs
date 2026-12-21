@@ -146,7 +146,7 @@ pub(crate) struct Map {
     names: std::collections::HashMap<String, std::collections::HashMap<String, Vec<JobCell>>>,
     /// The name of each named job, by key: a take finds the job's place in `names` without its lock (the sweep
     /// takes a job it holds the lock of).
-    named: std::collections::HashMap<Key, String>,
+    named: std::collections::HashMap<(String, String), String>,
 }
 
 impl std::ops::Deref for Map {
