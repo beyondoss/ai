@@ -1731,37 +1731,51 @@ pub(crate) async fn serve(ctx: &Arc<Ctx>, mut req: Request) -> Resp {
     resp
 }
 
-/// The operations that change a job in more than one step. A `write` is not one: it waits on the job's pipe for
-/// as long as its client does, and its answer's offset says how much landed.
+/// The operations that must not stop halfway. Not a `write`, which waits on the job's pipe for as long as its client
+/// does (its answer's offset says how much landed), nor a `resize`, which is one frame to a keeper that may not read it.
 fn changes_a_job(op: &str) -> bool {
     matches!(
         op,
-        "start" | "signal" | "resize" | "keep" | "seen" | "kill" | "wipe" | "remove"
+        "start" | "signal" | "keep" | "seen" | "kill" | "wipe" | "remove"
     )
+}
+
+/// Dropped with a request's handler. Unless the operation has answered, its client left: the operation is told, and
+/// is handed a count of its own, taken here because the request's own ends with the handler (RT5) and a retire must
+/// see no gap between the two.
+struct Leaving(Arc<Ctx>, Option<tokio::sync::oneshot::Sender<crate::Held>>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(tell) = self.1.take() {
+            let _ = tell.send(self.0.hold());
+        }
+    }
 }
 
 /// Run `job`'s operation to its end whether or not its client stays for the answer. A `start` is the one that can
 /// still be called off, until the moment it spawns: nothing runs yet, and [`ClaimGuard`] takes its row out.
 async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
-    let left = tokio_util::sync::CancellationToken::new();
-    let _leaving = left.clone().drop_guard();
-    let (ctx, held) = (ctx.clone(), ctx.hold());
+    let (tell, left) = tokio::sync::oneshot::channel();
+    let mut leaving = Leaving(ctx.clone(), Some(tell));
+    let ctx = ctx.clone();
     let task = tokio::spawn(async move {
-        let _held = held;
         let committed = AtomicBool::new(job.op != "start");
         let mut op = std::pin::pin!(serve_op(&ctx, &req, job, Vec::new(), &committed));
-        tokio::select! {
+        let _held = tokio::select! {
             biased;
             resp = &mut op => return Some(resp),
-            () = left.cancelled() => {}
-        }
+            held = left => held,
+        };
         if committed.load(Ordering::Relaxed) {
             Some(op.await)
         } else {
             None
         }
     });
-    match task.await {
+    let answered = task.await;
+    leaving.1 = None;
+    match answered {
         Ok(Some(resp)) => resp,
         // `None` only once this handler is gone, so this is a panic in the operation (tokio reports it).
         Ok(None) | Err(_) => http::error_response(500, "the operation failed"),

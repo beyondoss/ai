@@ -422,10 +422,10 @@ removal reset the notifier to its default and such a `keep` began a callback for
 (`crates/agent/tests/notify_model.rs`, properties X1 to X4) runs this table's kernel next to the notifier to hold that seam.
 
 **A client that leaves.** hyper drops a request's handler when its client goes, so an operation that changes a job (`start`, `signal`,
-`resize`, `keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike) runs on a task of its own (`jobs::owned_op`), which the handler
+`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike) runs on a task of its own (`jobs::owned_op`), which the handler
 only waits on. It ends whether or not anyone reads its answer: a spawned job always gets its supervisor and its tail, and an accepted
 `kill` sends the `SIGKILL` its grace promised. A `start` can still be called off until the moment it spawns, and then its row goes
-(`ClaimGuard`). It counts as in flight until it ends, so a retire waits for it. Not covered: a REST `PATCH` applies all its changes in one step under
+(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. Not covered: a REST `PATCH` applies all its changes in one step under
 the job's lock, but runs in its handler, so a client that leaves then can leave them out of the ledger until its next write. Red under `mut_op_in_handler`
 (`tests/faults.rs`).
 
