@@ -146,6 +146,12 @@ impl Times {
         }
     }
 
+    /// The job ended: nothing is read again, so the file's handle goes (an ended job holds no descriptor, as the
+    /// ring's chunks do not). The index stays for readers.
+    pub fn close(&mut self) {
+        self.disk = None;
+    }
+
     /// The output was dropped (the retention): nothing is held, and the file goes with the spool.
     pub fn drop_all(&mut self) {
         self.entries.clear();
@@ -274,7 +280,11 @@ mod tests {
         assert_eq!(t.entries().len(), 52);
         assert_eq!(t.time_at(5150), Some(1_000 * MS));
         assert_eq!(t.time_at(5200), Some(1_002 * MS));
-        assert!(t.entries().windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+        assert!(
+            t.entries()
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+        );
     }
 
     /// An entry whose bytes the ring did not get back is cut, and so is a torn record, and the file is rewritten

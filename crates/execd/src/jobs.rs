@@ -53,8 +53,8 @@ use crate::proc::{self, locked};
 use crate::refused::Refused;
 use crate::ring::Ring;
 use crate::tail::{self, Drained, Journal, Spool, Start, Tail};
-use crate::times::{self, Times};
 use crate::term;
+use crate::times::{self, Times};
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
 /// `(scope, id)`: a job's address.
@@ -376,6 +376,24 @@ fn name_state(map: &kernel::Table<JobCell>, scope: &str, name: &str) -> (bool, u
         }
     }
     (held, last)
+}
+
+/// A start's `name`, decided by the kernel (LG1, LG2) over what the table holds: its run (`None` for an unnamed
+/// job), or why it is refused.
+fn admit_name(
+    map: &kernel::Table<JobCell>,
+    scope: &str,
+    name: Option<&str>,
+) -> Result<Option<u64>, Refused> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let (held, last_run) = name_state(map, scope, name);
+    match kernel::logs::name_start(kernel::id_ok(name.as_bytes()), held, last_run) {
+        kernel::logs::NameStart::Run(r) => Ok(Some(r)),
+        kernel::logs::NameStart::Taken => Err(Refused::NameTaken),
+        kernel::logs::NameStart::Bad => Err(Refused::BadName),
+    }
 }
 
 /// `new` is the latest run of its name: every other job of the scope with the name stops being the last (L10).
@@ -2373,7 +2391,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     // A name is a job id's grammar (LG1); a retention is between the floor and the budget (LG3). Refused before
     // anything is made.
     if let Some(n) = &job.name
-        && !kernel::id_ok(n.as_bytes())
+        && kernel::logs::name_start(kernel::id_ok(n.as_bytes()), false, 0)
+            == kernel::logs::NameStart::Bad
     {
         return Refused::BadName.resp();
     }
@@ -2423,62 +2442,52 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             Begin::Start => {
                 // A name's decision (LG1, LG2), made with the id's: under the table's lock, so two starts of one
                 // name cannot both be admitted.
-                let run = match job.name.as_deref() {
-                    None => Ok(None),
-                    Some(name) => {
-                        let (held, last_run) = name_state(&map, &key.0, name);
-                        match kernel::logs::name_start(true, held, last_run) {
-                            kernel::logs::NameStart::Run(r) => Ok(Some(r)),
-                            kernel::logs::NameStart::Taken => Err(Refused::NameTaken),
-                            kernel::logs::NameStart::Bad => Err(Refused::BadName),
-                        }
-                    }
-                };
+                let run = admit_name(&map, &key.0, job.name.as_deref());
                 match run {
                     Err(refused) => Gate::Answer(refused.resp()),
                     Ok(run) => {
-                // Placeholder until the spawn gives the group: the entry is the claim on the id, so two
-                // starts of one id cannot both run.
-                let cell = Arc::new(Mutex::new(Job {
-                    mark: proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed)),
-                    fence: None,
-                    sp: 0,
-                    label: job.label.clone(),
-                    name: job.name.clone(),
-                    run: run.unwrap_or(0),
-                    last: run.is_some(),
-                    retain,
-                    times: Times::memory(),
-                    argv: Argv {
-                        command: req.command.clone(),
-                        args: req.args.clone(),
-                    },
-                    out: Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout()),
-                    spool: None,
-                    k: kernel::State::new(epoch(), job.hold, pty),
-                    notify: None,
-                    notifier: Notifier::default(),
-                    stdin: None,
-                    streams: 0,
-                    idem: idem.clone(),
-                    tombstoned: false,
-                }));
-                map.insert(key.clone(), cell.clone());
-                // The runs of the name before this one are no longer its last (L10).
-                if let Some(name) = job.name.as_deref() {
-                    demote_older(&map, &key.0, name, &cell);
-                }
-                // The key's record goes in with the entry, under the same lock: no other start sees the id
-                // without it.
-                if let Some(i) = &idem {
-                    map.record(Rec {
-                        scope: key.0.clone(),
-                        key: i.key.clone(),
-                        id: key.1.clone(),
-                        digest: i.digest.clone(),
-                    });
-                }
-                Gate::Run(cell)
+                        // Placeholder until the spawn gives the group: the entry is the claim on the id, so two
+                        // starts of one id cannot both run.
+                        let cell = Arc::new(Mutex::new(Job {
+                            mark: proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed)),
+                            fence: None,
+                            sp: 0,
+                            label: job.label.clone(),
+                            name: job.name.clone(),
+                            run: run.unwrap_or(0),
+                            last: run.is_some(),
+                            retain,
+                            times: Times::memory(),
+                            argv: Argv {
+                                command: req.command.clone(),
+                                args: req.args.clone(),
+                            },
+                            out: Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout()),
+                            spool: None,
+                            k: kernel::State::new(epoch(), job.hold, pty),
+                            notify: None,
+                            notifier: Notifier::default(),
+                            stdin: None,
+                            streams: 0,
+                            idem: idem.clone(),
+                            tombstoned: false,
+                        }));
+                        map.insert(key.clone(), cell.clone());
+                        // The runs of the name before this one are no longer its last (L10).
+                        if let Some(name) = job.name.as_deref() {
+                            demote_older(&map, &key.0, name, &cell);
+                        }
+                        // The key's record goes in with the entry, under the same lock: no other start sees the id
+                        // without it.
+                        if let Some(i) = &idem {
+                            map.record(Rec {
+                                scope: key.0.clone(),
+                                key: i.key.clone(),
+                                id: key.1.clone(),
+                                digest: i.digest.clone(),
+                            });
+                        }
+                        Gate::Run(cell)
                     }
                 }
             }
@@ -3339,7 +3348,9 @@ async fn supervise_after(
         let _ = task.await;
         // Nothing writes the ring again, so its handle on the chunks goes: an ended job holds no
         // descriptor (ARCHITECTURE.md, Bounds), and a read opens the file once a read.
-        locked(cell).out.close_pack();
+        let mut j = locked(cell);
+        j.out.close_pack();
+        j.times.close();
     }
     drop(exits);
     // Nothing is left in the job's cgroup: it goes.
@@ -3714,11 +3725,7 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
 
 /// [`rebuild`]'s way out: the ring starts empty, and the job's files are read from what they still
 /// hold (a gap, and bytes may repeat, but none is lost). Logged: this is the offsets moving.
-fn restart_cold(
-    ctx: &Arc<Ctx>,
-    sp: &Spool,
-    retain: usize,
-) -> Option<(Ring, Tail, Journal, Times)> {
+fn restart_cold(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Journal, Times)> {
     crate::log_warn!(
         "a job's journal is missing or does not agree with its chunks; its output restarts with a gap dir={}",
         sp.dir().display()
@@ -3776,7 +3783,9 @@ async fn supervise_adopted(
         t.done.cancel();
         let _ = task.await;
         // An ended job holds no descriptor: the chunks' handle goes with the last write.
-        locked(&cell).out.close_pack();
+        let mut j = locked(&cell);
+        j.out.close_pack();
+        j.times.close();
     }
     {
         let mut j = locked(&cell);

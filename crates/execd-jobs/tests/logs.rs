@@ -128,7 +128,13 @@ fn a_cursor_resumes_at_its_byte_or_says_what_was_lost() {
             next: 1000
         }
     );
-    assert_eq!(cursor_resume(0, base, end), Cursor::Gap { lost: 1000, next: 1000 });
+    assert_eq!(
+        cursor_resume(0, base, end),
+        Cursor::Gap {
+            lost: 1000,
+            next: 1000
+        }
+    );
     assert_eq!(cursor_resume(5001, base, end), Cursor::Ahead);
     // A follower that resumes from what it was given loses and repeats nothing: every byte once.
     let mut at = 0;
@@ -188,7 +194,9 @@ fn a_merge_emits_every_line_once_in_order() {
         let mut t = 0;
         let mut v = Vec::new();
         for i in 0..50u64 {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             t += (x >> 33) % 3;
             v.push((t, i * 10));
         }
@@ -197,7 +205,9 @@ fn a_merge_emits_every_line_once_in_order() {
     let mut at = vec![0usize; names.len()];
     let mut out: Vec<(u64, usize, u64)> = Vec::new();
     loop {
-        let live: Vec<usize> = (0..names.len()).filter(|&i| at[i] < lines[i].len()).collect();
+        let live: Vec<usize> = (0..names.len())
+            .filter(|&i| at[i] < lines[i].len())
+            .collect();
         if live.is_empty() {
             break;
         }

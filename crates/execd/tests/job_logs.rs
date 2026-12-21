@@ -82,13 +82,21 @@ async fn a_name_is_held_by_a_running_job_and_the_next_start_is_the_next_run() {
     let a = addr(&execd);
     for bad in ["", "API", "has space", "a.b", &"x".repeat(65)] {
         let r = start_with(a, "bad", "true", json!({ "name": bad })).await;
-        assert_eq!(r.status, 400, "{bad:?}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status,
+            400,
+            "{bad:?}: {}",
+            String::from_utf8_lossy(&r.body)
+        );
     }
     assert!(row(a, "bad").await.is_none(), "a refused start left a job");
     let ok = start_with(a, "api1", "exec sleep 300", json!({ "name": "api_1-x" })).await;
     assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
     let first = ok.json();
-    assert_eq!((first["name"].as_str(), first["run"].as_u64()), (Some("api_1-x"), Some(1)));
+    assert_eq!(
+        (first["name"].as_str(), first["run"].as_u64()),
+        (Some("api_1-x"), Some(1))
+    );
     // Another id, the same name, while the first runs.
     let dup = start_with(a, "api2", "exec sleep 300", json!({ "name": "api_1-x" })).await;
     assert_eq!(dup.status, 409, "{}", String::from_utf8_lossy(&dup.body));
@@ -101,19 +109,32 @@ async fn a_name_is_held_by_a_running_job_and_the_next_start_is_the_next_run() {
                  "job": { "op": "start", "scope": "t", "id": "api1", "name": "api_1-x" } }),
     )
     .await;
-    assert_eq!(other.status, 200, "{}", String::from_utf8_lossy(&other.body));
+    assert_eq!(
+        other.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&other.body)
+    );
     assert_eq!(other.json()["run"], 1);
     // An unnamed job is not a run of anything.
     let plain = start_with(a, "plain", "exit 0", json!({})).await;
     assert!(plain.json().get("name").is_none() && plain.json().get("run").is_none());
     // The row says which run it is.
     let r = row(a, "api1").await.unwrap();
-    assert_eq!((r["name"].as_str(), r["run"].as_u64()), (Some("api_1-x"), Some(1)));
+    assert_eq!(
+        (r["name"].as_str(), r["run"].as_u64()),
+        (Some("api_1-x"), Some(1))
+    );
     assert!(row(a, "plain").await.unwrap().get("run").is_none());
     kill(a, "api1").await;
     // Its last run ended: the name is free, and the next start is run 2.
     let again = start_with(a, "api2", "exec sleep 300", json!({ "name": "api_1-x" })).await;
-    assert_eq!(again.status, 200, "{}", String::from_utf8_lossy(&again.body));
+    assert_eq!(
+        again.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&again.body)
+    );
     assert_eq!(again.json()["run"], 2);
     kill(a, "api2").await;
     let third = start_with(a, "api3", "exit 0", json!({ "name": "api_1-x" })).await;
@@ -138,7 +159,10 @@ async fn a_restart_of_execd_keeps_the_name_held_and_the_runs_counting() {
     let second = Execd::start(&settings, &[]);
     let a2 = addr(&second);
     let r = row(a2, "w1").await.expect("the job came back");
-    assert_eq!((r["name"].as_str(), r["run"].as_u64()), (Some("web"), Some(1)));
+    assert_eq!(
+        (r["name"].as_str(), r["run"].as_u64()),
+        (Some("web"), Some(1))
+    );
     let dup = start_with(a2, "w2", "exec sleep 300", json!({ "name": "web" })).await;
     assert_eq!(dup.status, 409);
     kill(a2, "w1").await;
@@ -174,16 +198,25 @@ async fn a_job_keeps_the_retention_it_asked_for_within_the_floor_and_the_budget(
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let (p, k) = (row(a, "plain").await.unwrap(), row(a, "kept").await.unwrap());
+        let (p, k) = (
+            row(a, "plain").await.unwrap(),
+            row(a, "kept").await.unwrap(),
+        );
         if p["outputEnd"] == 12_582_912 && k["outputEnd"] == 12_582_912 {
             assert!(
                 p["outputStart"].as_u64().unwrap() > 0,
                 "the default kept more than its retention: {p}"
             );
-            assert_eq!(k["outputStart"], 0, "a job that asked for 16 MiB lost output: {k}");
+            assert_eq!(
+                k["outputStart"], 0,
+                "a job that asked for 16 MiB lost output: {k}"
+            );
             return;
         }
-        assert!(Instant::now() < deadline, "the output never arrived: {p} {k}");
+        assert!(
+            Instant::now() < deadline,
+            "the output never arrived: {p} {k}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -221,7 +254,10 @@ async fn the_last_run_of_a_name_is_kept_until_the_next_run() {
     assert_eq!(next.json()["run"], 2);
     let deadline = Instant::now() + Duration::from_secs(20);
     while row(a, "n1").await.is_some() {
-        assert!(Instant::now() < deadline, "the run before the last was never reaped");
+        assert!(
+            Instant::now() < deadline,
+            "the run before the last was never reaped"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(row(a, "n2").await.is_some(), "the running run went");
@@ -315,7 +351,11 @@ async fn the_time_index_is_written_with_the_output_and_survives_a_restart() {
     // The reads are a line apart: roughly one per 20 ms, never one per byte.
     tokio::time::sleep(Duration::from_millis(700)).await;
     let all_before = times_of(&spool);
-    assert!(all_before.len() >= 10 && all_before.len() <= 40, "{}", all_before.len());
+    assert!(
+        all_before.len() >= 10 && all_before.len() <= 40,
+        "{}",
+        all_before.len()
+    );
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     std::fs::write(&flag, b"").unwrap();
@@ -327,10 +367,15 @@ async fn the_time_index_is_written_with_the_output_and_survives_a_restart() {
     let after = loop {
         let t = times_of(&spool);
         let r = row(a2, "t").await;
-        if t.len() > all_before.len() + 3 && r.is_some_and(|r| r["outputEnd"].as_u64().unwrap() > 300) {
+        if t.len() > all_before.len() + 3
+            && r.is_some_and(|r| r["outputEnd"].as_u64().unwrap() > 300)
+        {
             break t;
         }
-        assert!(Instant::now() < deadline, "no index after the restart: {t:?}");
+        assert!(
+            Instant::now() < deadline,
+            "no index after the restart: {t:?}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(sorted(&after), "{after:?}");
