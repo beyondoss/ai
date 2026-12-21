@@ -23,7 +23,10 @@
 //! the two files), `patch_after_apply=<file>` and `kill_before_answer=<file>` ([`park`]: a `PATCH`'s change is applied, or a
 //! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile) and
 //! `journal_before_record=<file>` ([`park_blocking`]: a tail's batch that has pushed a chunk's bytes into the ring waits before it
-//! writes the job's journal).
+//! writes the job's journal), `output_sync=<file>` ([`park_blocking`]: an ended job's output sync waits before it starts),
+//! `sync=eio` (every `fsync` of the ledger and of a job's output fails) and `crash_shadow=<dir>` ([`synced`]: what each `fsync`
+//! made durable is copied to `<dir>`, so a test can rebuild what a power loss would leave; a process kill keeps the page cache,
+//! so it cannot show that).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -41,6 +44,72 @@ pub(crate) fn at(point: &str) -> Option<String> {
     text.lines()
         .find_map(|l| l.strip_prefix(point)?.strip_prefix('='))
         .map(str::to_string)
+}
+
+/// The `sync=eio` fault: an `fsync` that fails.
+pub(crate) fn sync_fails() -> std::io::Result<()> {
+    match at("sync") {
+        Some(_) => Err(std::io::Error::other("injected sync fault")),
+        None => Ok(()),
+    }
+}
+
+/// Record what an `fsync` of `f` just made durable, under `crash_shadow=<dir>`: a file's bytes as `f-<key>`,
+/// a directory's entries as `d-<key>`, one `kind mode key name` line each. The key is the inode and its birth
+/// time, so a reused inode number is not mistaken for the file that was synced. What no record names was
+/// never durable. Best effort: a record that cannot be written reads as never synced.
+pub(crate) fn synced(f: &std::fs::File) {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(shadow) = at("crash_shadow").map(PathBuf::from) else {
+        return;
+    };
+    let through = PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()));
+    let Ok(meta) = f.metadata() else { return };
+    let (name, bytes) = if meta.is_dir() {
+        let mut lines = String::new();
+        for e in std::fs::read_dir(&through).into_iter().flatten().flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            let kind = match () {
+                () if m.is_dir() => "d",
+                () if m.is_file() => "f",
+                () => continue,
+            };
+            let mode = m.permissions().mode() & 0o7777;
+            let name = e.file_name();
+            lines.push_str(&format!(
+                "{kind} {mode} {} {}\n",
+                shadow_key(&m),
+                name.to_string_lossy()
+            ));
+        }
+        (format!("d-{}", shadow_key(&meta)), lines.into_bytes())
+    } else {
+        let Ok(bytes) = std::fs::read(&through) else {
+            return;
+        };
+        (format!("f-{}", shadow_key(&meta)), bytes)
+    };
+    static N: AtomicU64 = AtomicU64::new(0);
+    let tmp = shadow.join(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, shadow.join(name));
+    }
+}
+
+fn shadow_key(m: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let born = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{}-{born}", m.ino())
 }
 
 /// The longest [`park`] holds a request: longer than any test needs, short enough that a test that

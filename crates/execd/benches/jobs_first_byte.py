@@ -15,6 +15,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -57,6 +58,18 @@ def first_byte(port, body, needle=b"stdout"):
     dt = time.perf_counter() - t
     s.close()
     return dt
+
+
+def starts_at(port, root, rate, stop):
+    """Start short named jobs at `rate` a second until `stop` is set."""
+    i, due = 0, time.perf_counter()
+    while not stop.is_set():
+        call(port, {"command": "sh", "args": ["-c", "echo x"], "cwd": root, "timeout_ms": 60000,
+                    "job": {"op": "start", "scope": "l", "id": f"l{i}", "name": f"l{i}", "hold": False,
+                            "label": ""}})
+        i += 1
+        due += 1 / rate
+        stop.wait(max(0.0, due - time.perf_counter()))
 
 
 def pct(xs, q):
@@ -111,6 +124,28 @@ def main():
                     first_byte(port, req(f"w{name}{i}", job, named))
                 xs = [first_byte(port, req(f"{name}{i}", job, named)) for i in range(a.n)]
                 out[name] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
+            # A held named job that prints and exits: the time to the stream's last frame, its end.
+            def end_of(i):
+                r = req(i, True, a.state)
+                r["args"] = ["-c", "echo x"]
+                return first_byte(port, r, b'"exit_code"')
+
+            xs = [end_of(f"e{i}") for i in range(a.n)]
+            out["held_job_end"] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
+            # A one-shot command while named jobs start (and end) at 20 a second.
+            stop = threading.Event()
+            load = threading.Thread(target=starts_at, args=(port, root, 20, stop))
+            load.start()
+            time.sleep(0.5)
+            xs = []
+            for _ in range(a.n * 5):
+                t = time.perf_counter()
+                call(port, {"command": "true", "cwd": root})
+                xs.append(time.perf_counter() - t)
+                time.sleep(0.01)
+            stop.set()
+            load.join()
+            out["oneshot_while_starts_20s"] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": len(xs)}
             # A job that is running and quiet writes once; a client attached to it times the arrival.
             xs = []
             for i in range(a.n + 5):

@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admit;
 mod answer;
+mod durable;
 mod exec;
 mod fault;
 mod fence;
@@ -739,6 +740,12 @@ impl Handle {
     /// group, a job's included, with or without a ledger (S6): jobs get `SIGTERM`, then `SIGKILL`
     /// after `JOB_STOP_GRACE`; a command's group is killed. The ledger is emptied. Returns how many
     /// groups it ended.
+    /// Saves and `fsync`s of the jobs ledger and of ended jobs' output that failed: each was logged at
+    /// error, and what it covered is lost by a machine crash.
+    pub fn save_failures(&self) -> u64 {
+        self.ctx.jobs.ledger().failures()
+    }
+
     pub async fn shutdown(self) -> usize {
         self.shutdown_for(job_kernel::Stop::Term).await
     }
