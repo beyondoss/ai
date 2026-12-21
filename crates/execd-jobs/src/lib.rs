@@ -183,6 +183,21 @@ pub fn keeps_record(how: Recovery) -> (r: bool)
     }
 }
 
+/// L-out: a restarted execd keeps the output spool of every job it brings back, running (adopted) or as it
+/// ended (restored, a job lost at a memory-loss wake included, code -1): its files are the job's output, read
+/// through `logs` and history like any ended job's, until the retention drops it. Only a job `recover` drops has
+/// its spool swept. Same shape as [`keeps_record`], but it decides what the sweep (`Spool::retain`) deletes.
+pub fn keeps_spool(how: Recovery) -> (r: bool)
+    ensures
+        r == keeps_spec(how),
+{
+    match how {
+        Recovery::Drop => false,
+        Recovery::Adopt => true,
+        Recovery::Restore => !cfg!(feature = "mut_lost_job_drops_output"),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // A keyed start's claim, its key's grammar, and the answer to a replay.
 // ---------------------------------------------------------------------------------------------

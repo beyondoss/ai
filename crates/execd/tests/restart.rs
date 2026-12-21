@@ -626,6 +626,46 @@ async fn a_job_saved_running_by_another_boot_ends_lost_and_its_group_is_left_alo
         .unwrap();
 }
 
+/// A job lost at a memory-loss wake (saved running by another boot, ended `-1`) keeps its output: the lines it wrote
+/// before the sleep are read after it. Red on main (the spool of a restored job was swept) and under
+/// `mut_lost_job_drops_output`.
+#[tokio::test]
+async fn a_job_lost_at_another_boot_keeps_its_output() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-a")]);
+    let a1 = SocketAddr::V4(first.addr);
+    let pgid = start(
+        a1,
+        "lost",
+        "i=1; while [ $i -le 20 ]; do echo line$i; i=$((i+1)); done; exec sleep 300",
+    )
+    .await;
+    read_until(a1, "lost", "line20").await;
+    saved_running(&s, "lost").await;
+    crash(&mut first);
+
+    let other = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
+    let a2 = SocketAddr::V4(other.addr);
+    assert_eq!(
+        state_of(a2, "lost").await.unwrap(),
+        ("ended".to_string(), json!(-1))
+    );
+    let (data, _) = read_until(a2, "lost", "line20").await;
+    let text = String::from_utf8_lossy(&data);
+    for i in 1..=20 {
+        assert!(
+            text.contains(&format!("line{i}\n")),
+            "line{i} lost: {text:?}"
+        );
+    }
+    std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .status()
+        .unwrap();
+}
+
 /// The ledger on disk holds job `id` as running.
 async fn saved_running(dir: &std::path::Path, id: &str) {
     let id_at = format!("\"id\":\"{id}\"");
