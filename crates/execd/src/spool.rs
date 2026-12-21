@@ -123,16 +123,21 @@ impl Base {
         )
     }
 
-    /// Remove the directory `name` here and all it holds. Idempotent. It goes by way of the
-    /// descriptor's own path, whose last component is not followed.
-    pub fn remove_dir_all(&self, name: &str) {
-        let _ = fs::remove_dir_all(self.access().join(name));
+    /// Remove the directory `name` (a job's mark) here and all it holds. Idempotent. It goes by
+    /// way of the descriptor's own path, whose last component is not followed. `false`: something
+    /// is left, under the same name, for the next start's sweep (`Spool::retain`).
+    pub fn remove_dir_all(&self, name: &str) -> bool {
+        remove_tree(&self.access().join(name), name)
     }
 
     /// The names of the real directories here.
     pub fn dirs(&self) -> Vec<String> {
-        let Ok(rd) = fs::read_dir(self.access()) else {
-            return Vec::new();
+        let rd = match fs::read_dir(self.access()) {
+            Ok(rd) => rd,
+            Err(e) => {
+                crate::log_warn!("cannot list the spools dir={}: {e}", self.path.display());
+                return Vec::new();
+            }
         };
         rd.flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -140,6 +145,21 @@ impl Base {
             .collect()
     }
 }
+/// Remove `path` and all it holds. Gone already is done. Any other failure is logged under `whose`
+/// (a job's mark, `-` for a whole server's directory) and answered `false`: what is left stays.
+pub(crate) fn remove_tree(path: &Path, whose: &str) -> bool {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            crate::log_warn!(
+                "cannot remove job output mark={whose} path={}: {e}",
+                path.display()
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
 /// FNV-1a of a path's bytes: a name that is the same for every execd, of any version, that is given
 /// the same ledger directory (`DefaultHasher` makes no such promise).
 fn ledger_tag(state: &Path) -> String {
@@ -180,7 +200,7 @@ impl JobsDir {
         let path = base.join(format!("{PREFIX}{uid}-{me}-{tag}"));
         DirBuilder::new().mode(0o700).create(&path)?;
         let server = Base::open(&path, uid).inspect_err(|_| {
-            let _ = fs::remove_dir_all(&path);
+            remove_tree(&path, "-");
         })?;
         // With a ledger: made non-recursively (`0700`) unless it exists, then opened once, never
         // through a link, and checked from the descriptor. It is the only handle used from here on.
@@ -197,7 +217,7 @@ impl JobsDir {
                             dir.display(),
                             base.display()
                         );
-                        let _ = fs::remove_dir_all(&path);
+                        remove_tree(&path, "-");
                         return Err(e);
                     }
                 }
@@ -277,7 +297,7 @@ impl JobsDir {
 
     /// Remove the directory and everything under it.
     pub fn clean(&self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_tree(&self.path, "-");
     }
 }
 
@@ -354,7 +374,7 @@ fn remove_stale(base: &Path, uid: u32, me: u32) {
             Err(nix::errno::Errno::ESRCH)
         );
         if gone {
-            let _ = fs::remove_dir_all(e.path());
+            remove_tree(&e.path(), "-");
         }
     }
 }
@@ -513,6 +533,27 @@ mod tests {
     }
 
     use super::*;
+
+    /// A spool that cannot be removed (a directory in it that may not be written; not as root,
+    /// who may write any) is reported, stays under its mark, and goes at the next try.
+    #[test]
+    fn a_removal_that_fails_says_so_and_leaves_the_spool_findable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = JobsDir::open(Some(tmp.path()), None).unwrap();
+        let base = jobs.stable();
+        base.make_dir("m1").unwrap();
+        let held = base.path().join("m1/held");
+        fs::create_dir(&held).unwrap();
+        fs::write(held.join("f"), b"x").unwrap();
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!base.remove_dir_all("m1"), "a failed removal read as done");
+        assert_eq!(base.dirs(), ["m1"]);
+        fs::set_permissions(&held, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(base.remove_dir_all("m1"));
+        assert!(base.remove_dir_all("m1"), "gone already is done");
+        assert!(base.dirs().is_empty());
+    }
 
     fn dead_pid() -> u32 {
         let mut c = std::process::Command::new("true").spawn().unwrap();
