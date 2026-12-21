@@ -4218,6 +4218,37 @@ async fn stream_job(
     StreamEnd::Disconnected { killed: false }
 }
 
+/// The most a stream reads of a job's output at once: what one hop off the runtime pays for.
+const READ_AHEAD: usize = 8 * FRAME_MAX;
+
+/// Whether `w` holds the byte at `at`.
+fn covers(w: &output::Window, at: u64) -> bool {
+    at >= w.0 && at - w.0 < w.1.len() as u64
+}
+
+/// The next output frame at `at`, out of `w`: at most [`FRAME_MAX`] bytes, and never across a stream
+/// change (the stderr run at its start, or the stdout before the next stderr run). `None`: `w` does
+/// not hold the byte.
+fn cut_frame(w: &output::Window, at: u64) -> Option<(&'static str, &[u8])> {
+    if !covers(w, at) {
+        return None;
+    }
+    let (from, data, ranges) = w;
+    let rest = &data[usize::try_from(at - from).ok()?..];
+    let mut n = rest.len().min(FRAME_MAX);
+    let mut key = "stdout";
+    if let Some(&(a, len)) = ranges.iter().find(|&&(a, len)| a + len > at) {
+        let upto = if a <= at {
+            key = "stderr";
+            a + len - at
+        } else {
+            a - at
+        };
+        n = n.min(usize::try_from(upto).unwrap_or(usize::MAX));
+    }
+    Some((key, &rest[..n]))
+}
+
 /// The frames of a job stream, until its final frame (`Ok`) or the client leaves (`Err`).
 async fn follow(
     ctx: &Arc<Ctx>,
@@ -4233,6 +4264,9 @@ async fn follow(
     let mut changed = ctx.jobs.changed.subscribe();
     let mut sent = open.offset;
     let mut shell_told = false;
+    // Bytes read and not yet framed: a window on disk costs a thread, so one read serves up to
+    // [`READ_AHEAD`] of them.
+    let mut ahead: output::Window = (0, Vec::new(), Vec::new());
     loop {
         changed.mark_unchanged();
         enum Next {
@@ -4256,8 +4290,8 @@ async fn follow(
                     let (at, frame) =
                         kernel::stream_next(output, &j.k, sent, j.base, total, shell_told);
                     match (frame, &held) {
-                        (Follow::Data, None) => j.output.clone(),
-                        (Follow::Data, Some(_)) => {
+                        (Follow::Data, None) if !covers(&ahead, at) => j.output.clone(),
+                        (Follow::Data, _) => {
                             sent = at;
                             break Next::Data(total);
                         }
@@ -4288,40 +4322,35 @@ async fn follow(
                 }
             }
         };
-        let next = match (next, held) {
-            (Next::Data(total), Some(out)) => {
-                let Some((_out, (_, mut piece, ranges))) = output::read(out, sent, FRAME_MAX).await
-                else {
-                    let _ = sink
-                        .put_final(frame::json(&json!({ "error": "cannot read the output" })))
-                        .await;
-                    return Ok(StreamEnd::Finished);
-                };
-                // A frame never spans a stream change: it is the stderr run at its start,
-                // or the stdout before the first stderr run.
-                let mut key = "stdout";
-                if let Some(&(a, n)) = ranges.first() {
-                    if a == sent {
-                        key = "stderr";
-                        piece.truncate(usize::try_from(n).unwrap_or(usize::MAX));
-                    } else {
-                        piece.truncate(usize::try_from(a - sent).unwrap_or(usize::MAX));
+        let next = match next {
+            Next::Data(total) => {
+                // The lock is held exactly when what was read before does not reach `sent`.
+                if let Some(out) = held {
+                    let Some((_out, window)) = output::read(out, sent, READ_AHEAD).await else {
+                        let _ = sink
+                            .put_final(frame::json(&json!({ "error": "cannot read the output" })))
+                            .await;
+                        return Ok(StreamEnd::Finished);
+                    };
+                    ahead = window;
+                }
+                match cut_frame(&ahead, sent) {
+                    Some((key, piece)) => {
+                        sent += piece.len() as u64;
+                        Next::Frame(frame::output(key, piece))
+                    }
+                    // The chunk went away under us: the rest is a gap.
+                    None => {
+                        let n = total - sent;
+                        sent = total;
+                        Next::Frame(frame::json(&json!({ "gap": n })))
                     }
                 }
-                if piece.is_empty() {
-                    // The chunk went away under us: the rest is a gap.
-                    let n = total - sent;
-                    sent = total;
-                    Next::Frame(frame::json(&json!({ "gap": n })))
-                } else {
-                    sent += piece.len() as u64;
-                    Next::Frame(frame::output(key, &piece))
-                }
             }
-            (next, _) => next,
+            next => next,
         };
         match next {
-            // Read above, under the output's lock.
+            // Made a frame above.
             Next::Data(_) => {}
             Next::Frame(f) => sink.put(f).await?,
             Next::End(c, signal, ended) => {

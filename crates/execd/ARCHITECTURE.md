@@ -828,7 +828,8 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
   `end` always has its bytes behind it.
 - `read`, a stream and `logs` answer from the cell alone when there are no bytes to send. Otherwise they await the output and look at the cell
   again (under the output's lock its numbers are the ring's). Bytes in the unfinished chunk are copied on the runtime; a window with bytes on
-  disk is read on a thread of its own (`output::read`). A read of a job whose disk is stuck waits, and only it does; a stream keeps
+  disk is read on a thread of its own (`output::read`), and a stream reads up to 512 KiB a hop (`READ_AHEAD`) and cuts its frames from
+  that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is stuck waits, and only it does; a stream keeps
   sending heartbeats while it waits.
 - A removal and the retention mark the cell (`removed`, `tombstoned` with `base = end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
