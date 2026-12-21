@@ -1786,7 +1786,8 @@ impl SandboxMcp {
             }
         }
         let page = got.finish();
-        let more = cut_short || page.lines.len() >= limit;
+        // `limit` is the endpoint's, counted before the run filter: a page it filled has more, however few are left.
+        let more = cut_short || page.read >= limit;
         let mut out = page.into_result(scope.name(), more);
         // A broken answer is told, never swallowed: the cursor still resumes exactly where it was committed.
         if let Some(e) = interrupted {
