@@ -24,6 +24,6 @@ Each removes one guard; the proof (`mise run verify:kernels -- --features <mut>`
 | `mut_interval_off`                 | `a_clients_interval_is_taken_from_one_to_240_seconds_and_nothing_else` (this crate); `interval::an_interval_that_is_not_one_to_240_seconds_is_the_default` (`beyond-execd`) |
 | `mut_oneshot_never_commits`        | `a_one_shot_still_running_at_the_first_beat_is_committed` (this crate); `oneshot_headers::a_long_command_gets_its_headers_before_it_ends` (`beyond-execd`)                  |
 | `mut_stray_not_signalled`          | `a_marked_process_outside_the_group_is_signalled` (this crate); `job_escape::a_wipe_kills_what_timeout_and_setsid_took_out_of_the_group` (`beyond-execd`)                   |
-| `mut_access_deny_admits`           | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_denied_request_runs_nothing` (`beyond-execd`)                                                      |
+| `mut_access_deny_admits`           | `access_levels_admit_exactly_what_they_name` (this crate)                                                                                                                   |
 | `mut_access_logs_only_runs_exec`   | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_logs_only_token_runs_nothing_but_logs` (`beyond-execd`)                                            |
 | `mut_access_logs_only_reads_files` | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_logs_only_token_runs_nothing_but_logs` (`beyond-execd`)                                            |

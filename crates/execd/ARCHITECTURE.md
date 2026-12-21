@@ -1959,7 +1959,8 @@ route right after the authorizer (no body read); an RPC body right after it pars
 `logs` (not `exec`, `start`, `signal`, `write`, `commit`) is reached. A `LogsOnly` request never enters the route hook (`Hook`
 is not its target), so a claimed path is handled as an ordinary request: refused unless it is the `logs` op. Mutants
 `mut_access_deny_admits`, `mut_access_logs_only_runs_exec` and `mut_access_logs_only_reads_files` are red in Verus and in
-`tests/logs_only.rs`.
+`execd-wire`'s test of the kernel; the last two are red in `tests/logs_only.rs` too (a `Deny` is answered `401` before the kernel is
+asked, so its mutant is not reachable over HTTP).
 
 **Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op, and only for a `Full` request: its `true` lets a request that sets `all_scopes` read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. A `LogsOnly` request reads every scope without it (`wire_kernel::scope_granted`): that is what the token is for, and the hook is not asked. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM, and holds a `LogsOnly` reader token on the node).
 
