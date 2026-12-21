@@ -25,6 +25,9 @@ workspace = true
 # never mints, so the production binary leaves it out; the dev targets (tests, benches, the dev-key
 # example) turn it on through the self dev-dependency below.
 mint = []
+# Test-only mutant: `admin::readiness` ignores the live-keys fact. The readiness tests must turn red
+# under it (`--features mutant-readyz-drop-keys`); never enabled in a build that ships.
+mutant-readyz-drop-keys = []
 
 [dependencies]
 # slipstream is published — consume it from crates.io, aliased to `store` so the code's

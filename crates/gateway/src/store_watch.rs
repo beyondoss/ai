@@ -468,6 +468,8 @@ impl WatchedSet for SigningKeys {
 
     fn record_size(state: &GatewayState, len: usize) {
         state.metrics.signing_keys_live.set(len as i64);
+        // Only runs after a store read (scan, snapshot or delta): the ready flip, like allowance.
+        state.metrics.signing_keys_ready.set(1);
     }
 
     fn record_connected(state: &GatewayState, connected: bool) {

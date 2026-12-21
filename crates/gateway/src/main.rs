@@ -509,6 +509,10 @@ fn main() {
         HttpServer::new_app(AdminApp {
             metrics: state.metrics.clone(),
             managed: !state.config.signing_keys().is_empty(),
+            proxy_targets: AdminApp::probe_targets(
+                std::iter::once(listen.as_str())
+                    .chain(state.config.tls_listener().map(|l| l.addr())),
+            ),
         }),
     );
     admin.add_tcp(&metrics_listen);
