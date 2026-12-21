@@ -229,6 +229,10 @@ struct StartBody {
     env: Option<Value>,
     #[serde(default)]
     label: String,
+    /// The job's name (ADR 0005): unique among the scope's running jobs.
+    name: Option<String>,
+    /// The bytes of output the job keeps.
+    retain_bytes: Option<u64>,
     #[serde(default)]
     stdin_open: bool,
     pty: Option<Value>,
@@ -261,6 +265,12 @@ async fn start(call: &mut Call) -> Result<Resp, ApiError> {
     });
     if let Some(p) = b.pty {
         job["pty"] = p;
+    }
+    if let Some(n) = b.name {
+        job["name"] = Value::String(n);
+    }
+    if let Some(r) = b.retain_bytes {
+        job["retain_bytes"] = Value::from(r);
     }
     if let Some(k) = key {
         job["idempotency_key"] = Value::String(k);

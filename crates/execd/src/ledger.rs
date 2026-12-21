@@ -64,6 +64,15 @@ pub(crate) struct Entry {
     pub scope: String,
     pub id: String,
     pub label: String,
+    /// The job's `name` and which run of it this is (ADR 0005): a restart puts them back, so a name is still
+    /// held by its running job and the next start of it is the next run. Absent for an unnamed job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub run: u64,
+    /// The bytes of output the job's ring keeps when it is not the server's retention; 0 is the server's.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub retain: usize,
     /// What the job runs, for `list`. Never its environment.
     #[serde(default)]
     pub command: String,
@@ -107,6 +116,14 @@ pub(crate) struct Entry {
     /// does not name a job cgroup kills what runs in it). Absent for an unfenced job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What a restart needs of a terminal: the keeper to ask (its pid is what `SO_PEERCRED` must say) and
@@ -181,6 +198,8 @@ impl Entry {
     pub fn of(
         (scope, id): (&str, &str),
         label: &str,
+        named: Option<(&str, u64)>,
+        retain: usize,
         argv: &crate::jobs::Argv,
         mark: &str,
         fence: Option<&str>,
@@ -230,6 +249,9 @@ impl Entry {
             scope: scope.to_string(),
             id: id.to_string(),
             label: label.to_string(),
+            name: named.map(|(n, _)| n.to_string()),
+            run: named.map_or(0, |(_, r)| r),
+            retain,
             command: argv.command.clone(),
             args: argv.args.clone(),
             mark: mark.to_string(),

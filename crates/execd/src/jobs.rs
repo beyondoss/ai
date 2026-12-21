@@ -53,6 +53,7 @@ use crate::proc::{self, locked};
 use crate::refused::Refused;
 use crate::ring::Ring;
 use crate::tail::{self, Drained, Journal, Spool, Start, Tail};
+use crate::times::{self, Times};
 use crate::term;
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
@@ -74,6 +75,18 @@ pub(crate) struct Job {
     /// Which spawn its process group is, for a signal by number ([`proc::Pg`]); 0 before the spawn.
     sp: u64,
     label: String,
+    /// `start`'s `name` (ADR 0005, L3): unique among the scope's running jobs, and what a log reader filters by.
+    /// `label` is the other member: a free-form note `list` echoes, not unique, not checked.
+    name: Option<String>,
+    /// Which run of `name` this is: 1 for the first, one more for each later start of it; 0 for an unnamed job.
+    run: u64,
+    /// A named job's the greatest run of its name the table holds: its output is kept for the deadlines the
+    /// retention would take it at (L10), until a later run starts. Only the byte budget takes it.
+    last: bool,
+    /// The bytes of output the job's ring keeps: the server's retention, or the start's `retain_bytes`.
+    retain: usize,
+    /// When each read of its output happened ([`Times`]); written with the ring.
+    times: Times,
     /// What the job runs, as `list` reports it.
     argv: Argv,
     out: Ring,
@@ -197,6 +210,8 @@ impl Jobs {
                 Entry::of(
                     (&scope, &id),
                     &j.label,
+                    j.name.as_deref().map(|n| (n, j.run)),
+                    j.retain,
                     &j.argv,
                     &j.mark,
                     j.fence.as_deref(),
@@ -328,6 +343,50 @@ impl Jobs {
     /// second call before the sweep runs costs one stored permit.
     pub(crate) fn wake_retention(&self) {
         self.retention.notify_one();
+    }
+}
+
+/// The most a job may ask to keep when the ended-jobs budget is off: 1 GiB.
+const RETAIN_MAX_UNBUDGETED: u64 = 1 << 30;
+
+/// The retention a start may ask for (LG3): from the server's own to the ended-jobs budget (a job's output
+/// is only ever kept within it).
+fn retain_range(ctx: &Ctx) -> (u64, u64) {
+    let floor = ctx.opts.job_output_retention as u64;
+    let cap = match ctx.opts.retention.bytes {
+        0 => RETAIN_MAX_UNBUDGETED,
+        b => b,
+    };
+    (floor, cap.max(floor))
+}
+
+/// Whether a job of `scope` that has not ended holds `name`, and the greatest run of the name the table still
+/// holds (0: none), for [`kernel::logs::name_start`]. A job that is spawning, running or exited holds it; one
+/// that ended does not. Under the table's lock, each job under its own (the order everything takes them in).
+fn name_state(map: &kernel::Table<JobCell>, scope: &str, name: &str) -> (bool, u64) {
+    let (mut held, mut last) = (false, 0);
+    for ((s, _), cell) in map.all() {
+        if s != scope {
+            continue;
+        }
+        let j = locked(&cell);
+        if j.name.as_deref() == Some(name) {
+            held |= !j.k.ended();
+            last = last.max(j.run);
+        }
+    }
+    (held, last)
+}
+
+/// `new` is the latest run of its name: every other job of the scope with the name stops being the last (L10).
+fn demote_older(map: &kernel::Table<JobCell>, scope: &str, name: &str, new: &JobCell) {
+    for ((s, _), cell) in map.all() {
+        if s == scope && !Arc::ptr_eq(&cell, new) {
+            let mut j = locked(&cell);
+            if j.name.as_deref() == Some(name) {
+                j.last = false;
+            }
+        }
     }
 }
 
@@ -482,14 +541,17 @@ fn decide(j: &Job, now: u64, ret: &Retention, p: Pressure) -> Step {
         Err(why) => return Step::Keep(why),
     };
     let age_ms = now.saturating_sub(at).saturating_mul(1000);
-    let entry_due = ret.entry_ms > 0 && age_ms >= ret.entry_ms;
+    // The last run of a name is kept until the next run of it (ADR 0005, L10): no deadline and no count takes
+    // it, only the byte budget, so a restarted server's last logs are there to read.
+    let kept_last = j.last && j.name.is_some() && !cfg!(feature = "mut_retention_drops_last_run");
+    let entry_due = !kept_last && ret.entry_ms > 0 && age_ms >= ret.entry_ms;
     // Output first, whatever the numbers say: an entry deadline never lets output outlive it.
-    let output_due = entry_due || (ret.output_ms > 0 && age_ms >= ret.output_ms);
+    let output_due = entry_due || (!kept_last && ret.output_ms > 0 && age_ms >= ret.output_ms);
     let holds = j.out.base < j.out.end() || j.spool.is_some();
     let keyed = j.idem.is_some() && !cfg!(feature = "mut_retention_reaps_keyed");
     let reap = if entry_due {
         Some(Why::EntryTtl)
-    } else if p.over_count {
+    } else if p.over_count && !kept_last {
         Some(Why::Count)
     } else {
         None
@@ -626,6 +688,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                 Step::Tombstone(why) => {
                     let files = j.out.evict_all();
                     let spool = j.spool.take();
+                    j.times.drop_all();
                     j.tombstoned = true;
                     drop(j);
                     paths.extend(files);
@@ -760,6 +823,10 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Inst
             continue;
         };
         let age_ms = now.saturating_sub(at).saturating_mul(1000);
+        if j.last && j.name.is_some() {
+            // Kept until the next run of its name: no deadline of its own (`decide`).
+            continue;
+        }
         let holds = j.out.base < j.out.end() || j.spool.is_some();
         let mut deadlines = Vec::with_capacity(2);
         if holds && ret.output_ms > 0 {
@@ -842,10 +909,12 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         label: &j.label,
         fenced: j.fence.is_some(),
         mark: &j.mark,
+        name: j.name.as_deref(),
         num: j.k.num(),
         output_end: j.out.end(),
         output_start: j.out.base,
         pty: pty_of(j),
+        run: j.run,
         seen: j.k.seen,
         signal: j.k.signal(),
         started: j.k.started,
@@ -1040,6 +1109,10 @@ struct JobReq {
     id: String,
     hold: bool,
     label: String,
+    /// `start`: the job's name (1 to 64 characters of `[0-9a-z_-]`), unique among the scope's running jobs.
+    name: Option<String>,
+    /// `start`: the bytes of output to keep, from the server's retention to the ended-jobs budget.
+    retain_bytes: Option<u64>,
     offset: u64,
     max: u64,
     ids: Vec<String>,
@@ -2297,6 +2370,23 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             return Refused::BadPty.resp();
         }
     };
+    // A name is a job id's grammar (LG1); a retention is between the floor and the budget (LG3). Refused before
+    // anything is made.
+    if let Some(n) = &job.name
+        && !kernel::id_ok(n.as_bytes())
+    {
+        return Refused::BadName.resp();
+    }
+    let retain = match job.retain_bytes {
+        None => ctx.opts.job_output_retention,
+        Some(want) => {
+            let (floor, cap) = retain_range(ctx);
+            if !kernel::logs::retain_admit(want, floor, cap) {
+                return Refused::BadRetain { floor, cap }.resp();
+            }
+            usize::try_from(want).unwrap_or(ctx.opts.job_output_retention)
+        }
+    };
     let key = (job.scope.clone(), job.id.clone());
     let idem = match job.idempotency_key.as_deref() {
         None => None,
@@ -2331,6 +2421,22 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                 Gate::Replay(replayed, cell)
             }
             Begin::Start => {
+                // A name's decision (LG1, LG2), made with the id's: under the table's lock, so two starts of one
+                // name cannot both be admitted.
+                let run = match job.name.as_deref() {
+                    None => Ok(None),
+                    Some(name) => {
+                        let (held, last_run) = name_state(&map, &key.0, name);
+                        match kernel::logs::name_start(true, held, last_run) {
+                            kernel::logs::NameStart::Run(r) => Ok(Some(r)),
+                            kernel::logs::NameStart::Taken => Err(Refused::NameTaken),
+                            kernel::logs::NameStart::Bad => Err(Refused::BadName),
+                        }
+                    }
+                };
+                match run {
+                    Err(refused) => Gate::Answer(refused.resp()),
+                    Ok(run) => {
                 // Placeholder until the spawn gives the group: the entry is the claim on the id, so two
                 // starts of one id cannot both run.
                 let cell = Arc::new(Mutex::new(Job {
@@ -2338,15 +2444,16 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                     fence: None,
                     sp: 0,
                     label: job.label.clone(),
+                    name: job.name.clone(),
+                    run: run.unwrap_or(0),
+                    last: run.is_some(),
+                    retain,
+                    times: Times::memory(),
                     argv: Argv {
                         command: req.command.clone(),
                         args: req.args.clone(),
                     },
-                    out: Ring::new(
-                        ctx.opts.job_output_retention,
-                        ctx.spool.new_job(),
-                        ctx.ring_layout(),
-                    ),
+                    out: Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout()),
                     spool: None,
                     k: kernel::State::new(epoch(), job.hold, pty),
                     notify: None,
@@ -2357,6 +2464,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                     tombstoned: false,
                 }));
                 map.insert(key.clone(), cell.clone());
+                // The runs of the name before this one are no longer its last (L10).
+                if let Some(name) = job.name.as_deref() {
+                    demote_older(&map, &key.0, name, &cell);
+                }
                 // The key's record goes in with the entry, under the same lock: no other start sees the id
                 // without it.
                 if let Some(i) = &idem {
@@ -2368,6 +2479,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                     });
                 }
                 Gate::Run(cell)
+                    }
+                }
             }
         }
     };
@@ -2444,9 +2557,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     if kernel::output_sink(Kind::Job) == Dest::Spool {
         let made = Spool::create(spool_base(ctx), &mark).and_then(|(sp, w)| {
             let made = Journal::create(&sp.access(), sp.guard(), [0, 0], Vec::new(), 0)
-                .and_then(|j| Tail::open(&ctx.tails, &sp, Start::Zero).map(|t| (t, j)));
+                .and_then(|j| Times::create(&sp.access(), sp.guard()).map(|x| (j, x)))
+                .and_then(|(j, x)| Tail::open(&ctx.tails, &sp, Start::Zero).map(|t| (t, j, x)));
             match made {
-                Ok((t, j)) => Ok((sp, w, t, j)),
+                Ok((t, j, x)) => Ok((sp, w, t, j, x)),
                 Err(e) => {
                     sp.remove();
                     Err(e)
@@ -2454,7 +2568,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
             }
         });
         match made {
-            Ok((sp, w, t, journal)) => {
+            Ok((sp, w, t, journal, x)) => {
                 if kernel::sinks(locked(&cell).k.term).err {
                     cmd.stdout(Stdio::from(w.out)).stderr(Stdio::from(w.err));
                 } else {
@@ -2464,13 +2578,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                 {
                     let mut j = locked(&cell);
                     // The ring's chunks live in the spool, which a restart reads again.
-                    j.out = Ring::new(
-                        ctx.opts.job_output_retention,
-                        sp.ring_dir(),
-                        ctx.ring_layout(),
-                    )
-                    .holding(sp.guard())
-                    .kept();
+                    j.out = Ring::new(j.retain, sp.ring_dir(), ctx.ring_layout())
+                        .holding(sp.guard())
+                        .kept();
+                    j.times = x;
                     j.spool = Some(sp);
                 }
                 tail = Some((t, journal));
@@ -2590,6 +2701,14 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
 
     let opened = job.stdin_open || pty.is_some();
     let fenced = locked(&cell).fence.is_some();
+    let named = {
+        let j = locked(&cell);
+        j.name.clone().map(|n| (n, j.run))
+    };
+    if named.as_ref().is_some_and(|(_, run)| *run > 1) {
+        // The run before this one is no longer the last: the retention may now act on it.
+        ctx.jobs.wake_retention();
+    }
     let first_frame = started_json(
         pgid,
         &mark,
@@ -2597,6 +2716,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         opened,
         pty,
         job.idempotency_key.as_deref(),
+        named.as_ref().map(|(n, r)| (n.as_str(), *r)),
     );
     if job.hold {
         let (resp, out) = http::stream_response();
@@ -2721,6 +2841,10 @@ async fn replay_job(
     };
     let opened = job.stdin_open || pty.is_some();
     let fenced = locked(&cell).fence.is_some();
+    let named = {
+        let j = locked(&cell);
+        j.name.clone().map(|n| (n, j.run))
+    };
     let first = started_json(
         pgid,
         &mark,
@@ -2728,6 +2852,7 @@ async fn replay_job(
         opened,
         pty,
         job.idempotency_key.as_deref(),
+        named.as_ref().map(|(n, r)| (n.as_str(), *r)),
     );
     if job.hold {
         let (resp, out) = http::stream_response();
@@ -2766,8 +2891,13 @@ fn started_json(
     opened: bool,
     pty: Option<Size>,
     key: Option<&str>,
+    named: Option<(&str, u64)>,
 ) -> Value {
     let mut body = json!({ "started": pgid, "mark": mark, "fenced": fenced });
+    if let Some((name, run)) = named {
+        body["name"] = json!(name);
+        body["run"] = json!(run);
+    }
     if opened {
         body["stdin"] = json!(true);
     }
@@ -3008,7 +3138,15 @@ impl Tailing {
                 return false;
             }
             let before = j.out.chunks_flushed();
+            // The read's time first (LG4): every byte on disk anywhere has its entry on disk, or the one before
+            // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
+            let (at, base) = (j.out.end(), j.out.base);
+            j.times.record(at, times::now_ns());
             j.out.push(data, stderr);
+            if j.out.base != base {
+                let b = j.out.base;
+                j.times.trim(b);
+            }
             let (tail_len, flushed) = (j.out.tail_len(), j.out.chunks_flushed() > before);
             if cfg!(feature = "mut_journal_after_let_go") {
                 // The order #810 removed: the cell is let go of before the journal is written.
@@ -3354,26 +3492,29 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                 .as_deref()
                 .and_then(|d| Spool::at(base, Path::new(d)))
         });
+        let retain = if e.retain == 0 {
+            ctx.opts.job_output_retention
+        } else {
+            e.retain
+        };
         let rebuilt = spool
             .as_ref()
-            .and_then(|sp| rebuild(ctx, sp).or_else(|| restart_cold(ctx, sp)));
+            .and_then(|sp| rebuild(ctx, sp, retain).or_else(|| restart_cold(ctx, sp, retain)));
         // A job whose output the previous execd dropped keeps its offsets, so a client's reads never
         // go backwards; one whose spool the ledger still names is rebuilt from it; anything else
         // starts empty (S2).
         let tombstoned = e.out.is_some();
-        let (out, tail) = match (rebuilt, e.out) {
-            (Some((ring, tail, journal)), None) => (ring, Some((tail, journal))),
+        let (out, tail, times) = match (rebuilt, e.out) {
+            (Some((ring, tail, journal, times)), None) => (ring, Some((tail, journal)), times),
             (_, Some(end)) => (
-                Ring::evicted(ctx.opts.job_output_retention, ctx.spool.new_job(), end),
+                Ring::evicted(retain, ctx.spool.new_job(), end),
                 None,
+                Times::memory(),
             ),
             (None, None) => (
-                Ring::new(
-                    ctx.opts.job_output_retention,
-                    ctx.spool.new_job(),
-                    ctx.ring_layout(),
-                ),
+                Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout()),
                 None,
+                Times::memory(),
             ),
         };
         if let Some(sp) = &spool {
@@ -3384,6 +3525,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),
             label: e.label.clone(),
+            name: e.name.clone(),
+            run: e.run,
+            last: e.name.is_some(),
+            retain,
+            times,
             argv: Argv {
                 command: e.command.clone(),
                 args: e.args.clone(),
@@ -3404,6 +3550,20 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                 continue;
             }
             map.insert(key.clone(), cell.clone());
+            // A name's runs come back with it: the greatest is the last (L10).
+            if let Some(name) = &e.name {
+                let newer = map.all().into_iter().any(|((s, _), c)| {
+                    s == key.0 && !Arc::ptr_eq(&c, &cell) && {
+                        let o = locked(&c);
+                        o.name.as_deref() == Some(name.as_str()) && o.run > e.run
+                    }
+                });
+                if newer {
+                    locked(&cell).last = false;
+                } else {
+                    demote_older(&map, &key.0, name, &cell);
+                }
+            }
             // K6: the job came back, so does its key's record.
             if let Some(i) = &e.idem
                 && kernel::keeps_record(how)
@@ -3498,8 +3658,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
 /// byte before and after, and no byte is served twice. `None` (no journal, or one that does not
 /// agree with the chunks): the job's output is read from what the files still hold and the ring
 /// starts after a gap.
-fn rebuild(ctx: &Arc<Ctx>, sp: &Spool) -> Option<(Ring, Tail, Journal)> {
-    let retain = ctx.opts.job_output_retention;
+fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Journal, Times)> {
     let (start, pieces) = Journal::load(&sp.access())?;
     let from = start[0].checked_add(start[1])?;
     let total: u64 = pieces.iter().map(|p| p.1.len() as u64).sum();
@@ -3547,12 +3706,19 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool) -> Option<(Ring, Tail, Journal)> {
     )
     .ok()?;
     let tail = Tail::open(&ctx.tails, sp, Start::At([r.out, r.err])).ok()?;
-    Some((ring, tail, journal))
+    // The time index, cut at the ring's end: the entries of reads whose bytes were not recovered go, and the
+    // read that returns them is indexed again (LG5).
+    let times = Times::load(&sp.access(), sp.guard(), ring.end()).ok()?;
+    Some((ring, tail, journal, times))
 }
 
 /// [`rebuild`]'s way out: the ring starts empty, and the job's files are read from what they still
 /// hold (a gap, and bytes may repeat, but none is lost). Logged: this is the offsets moving.
-fn restart_cold(ctx: &Arc<Ctx>, sp: &Spool) -> Option<(Ring, Tail, Journal)> {
+fn restart_cold(
+    ctx: &Arc<Ctx>,
+    sp: &Spool,
+    retain: usize,
+) -> Option<(Ring, Tail, Journal, Times)> {
     crate::log_warn!(
         "a job's journal is missing or does not agree with its chunks; its output restarts with a gap dir={}",
         sp.dir().display()
@@ -3560,14 +3726,12 @@ fn restart_cold(ctx: &Arc<Ctx>, sp: &Spool) -> Option<(Ring, Tail, Journal)> {
     let _ = std::fs::remove_dir_all(sp.ring_dir());
     let tail = Tail::open(&ctx.tails, sp, Start::Data).ok()?;
     let journal = Journal::create(&sp.access(), sp.guard(), tail.offsets(), Vec::new(), 0).ok()?;
-    let ring = Ring::new(
-        ctx.opts.job_output_retention,
-        sp.ring_dir(),
-        ctx.ring_layout(),
-    )
-    .holding(sp.guard())
-    .kept();
-    Some((ring, tail, journal))
+    let ring = Ring::new(retain, sp.ring_dir(), ctx.ring_layout())
+        .holding(sp.guard())
+        .kept();
+    // The ring starts empty at offset 0: no recorded read names an offset it holds.
+    let times = Times::load(&sp.access(), sp.guard(), 0).ok()?;
+    Some((ring, tail, journal, times))
 }
 
 fn saved_pgid(e: &Entry) -> i32 {
@@ -3941,6 +4105,11 @@ mod retention_policy_tests {
             fence: None,
             sp: 1,
             label: String::new(),
+            name: None,
+            run: 0,
+            last: false,
+            retain: 1024,
+            times: Times::memory(),
             argv: Argv::default(),
             // A ring that touches no file until something is pushed into it.
             out: Ring::new(
@@ -4274,6 +4443,11 @@ mod answer_tests {
             fence: None,
             sp: 1,
             label: "migration".into(),
+            name: None,
+            run: 0,
+            last: false,
+            retain: 1024,
+            times: Times::memory(),
             argv: Argv {
                 command: "bash".into(),
                 args: vec!["-lc".into(), "cargo test --workspace".into()],

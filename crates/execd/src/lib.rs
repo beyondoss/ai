@@ -58,6 +58,7 @@ mod runas;
 mod spool;
 mod tail;
 mod term;
+mod times;
 
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,

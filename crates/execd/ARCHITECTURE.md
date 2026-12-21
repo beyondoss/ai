@@ -837,6 +837,83 @@ write to a file does.
 
 Measured on this host, one 8 MiB job (`head -c 8388608 /dev/zero`, 128 chunks, `strace -f -y -ff`): 4 names in the spool instead of 129, 11.2 execd syscalls per 64 KiB instead of 13.2, and a chunk's 8 KiB of labels no longer a file each. `tests/pack.rs` holds it: one file for 8 MiB, the punchless fallback (a fault seam, since an NFS mount is not available here) across a restart, the torn stride rebuilt from the journal, a pack the journal had outrun declared as a gap with no zeros served, `read` and `attach` answering the same bytes, and the stride keeping every chunk's bytes and labels its own. `ring.rs` runs its differential test over both layouts, checks that no held chunk sits on a hole, and recovers a ring directory an older build wrote — served as it is and continued as it is, so a job that spans the upgrade keeps the layout it started with. The mutations, each red: `mut_pack_keeps_short_tail` (a torn stride counted as a chunk: the torn test and the ring's own go red), `mut_pack_ignores_punch_probe` (the pack used where the filesystem cannot punch: the fallback test goes red), `mut_pack_stride_overlap` (the bits where the next chunk's bytes go: the stride test goes red), `mut_pack_ignores_journal_floor` (a pack that stops short of the journal's first byte kept as it is, its chunk served as zeros: the journal-outran test and the ring's own go red).
 
+### A job's name, run, retention and time index (LG1-LG9, ADR 0005)
+
+A job's output is the log store (ADR 0005, L1): what a reader of several jobs needs from execd besides the bytes is a
+name to filter by, a time for each read, a cursor that resumes exactly, and one order for lines of many jobs. The
+decisions are `execd_jobs::logs` (Verus, no bound; each property has a `mut_*` that is red in the proof and in
+`crates/execd-jobs/tests/logs.rs`), and `jobs.rs`, `times.rs` and `ledger.rs` call them.
+
+**Name and run (LG1, LG2).** `start` takes an optional `name`: the grammar of an `id` (1 to 64 of `[0-9a-z_-]`, else
+`400`). It is unique among the scope's jobs that have not ended: a start of a name another job holds is `409` and runs
+nothing. The check is made with the id's own, under the table's lock, so two starts of a name cannot both be admitted.
+`run` is one more than the greatest run of that name the scope's table still holds (1 for the first), so a start of
+a name whose last run ended is the next run. It is not a counter on disk: a job removed (`remove`, `wipe`, the
+retention reaping its entry) is not counted, and a name no job holds starts again from 1. `name` and `run` are in the
+ledger, so a restart puts a running job's name back (still held) and the next start is the next run
+(`tests/job_logs.rs`). `label` is not this: it is a free-form note `list` echoes, not unique, not validated; it is kept
+as it was.
+
+**Retention (LG3, L10).** `start` takes `retain_bytes`, the bytes of output this job's ring keeps, from the server's
+retention (`job_output_retention`, 8 MiB: the floor) to the ended-jobs byte budget (`EXECD_JOBS_ENDED_BYTES`, 256 MiB;
+1 GiB when the budget is off), else `400` (`retain_admit`). It is in the ledger, so a restart rebuilds the ring at the
+same size. The last run of a name (`Job::last`: the greatest run of the name in the table, set under the table's lock at
+a start and at recovery) is kept until the next run: `decide` gives it no output deadline, no entry deadline and no
+count reaping (and `next_wake` no deadline to wake for), so its logs outlive the ordinary 15 minutes and a restarted
+server's last logs are there to read. The byte budget still takes it, oldest first, as a tombstone: the budget is the
+bound, and an ended name's entry stays (it is what the next run counts from). The start of a later run wakes the
+retention, which then treats the run before as any ended job.
+
+**The time index (LG4-LG6).** For every read the tail makes into a job's ring, `times.rs` records (ring offset of the
+first byte, unix ns): a line's time is the entry with the greatest offset at or below its first byte, so it is the time of
+the read that delivered that byte. The record is a 16-byte append to `times` in the job's spool, in the same batch,
+under the same cell lock, as the journal's piece, and before it: the order is index, ring, journal, so every byte
+on disk anywhere has its entry on disk or is covered by the one before it. There is no fsync and no second write path:
+at most one `write` per millisecond of output (`INDEX_GAP_NS`; a read within a millisecond of the last indexed one shares
+its entry, so a line is out by less than that, and a burst of tiny writes costs one record, not one each). In memory it
+is a sorted `Vec` bounded by the ring's window: when the ring evicts, `trim` drops all but the entry that covers the new
+base (`index_cover`), and the file is folded (written aside, renamed) when it holds more than twice the index and 256
+records.
+
+It survives a restart as the ring does (X1-X3): `rebuild` loads the file after the ring and journal are back, takes it
+through `index_load` cut at the ring's end (an entry for a read whose bytes were not recovered is dropped, and the read
+that returns them indexes it again; a torn record, a repeated one or a clock that stepped back cannot unsort it), and
+writes the result back so what is appended next is in order with it. A job restarted without a journal (`restart_cold`)
+starts an empty index at its empty ring. A job whose output the retention dropped drops its index with the spool.
+Proven in Verus (`index_push`, `index_load`, `index_cover`): the index is sorted, offsets strictly increasing and times
+never decreasing, for every input and after any number of restarts; a read a millisecond later and at a later offset is
+never dropped (LG4-live). A write the disk refuses is logged once and stops the file (an append after a short write would
+misalign every record after it); the in-memory index goes on, and a restart reads the records that landed.
+
+**Cursor and merge (LG7-LG9).** `cursor_resume(at, base, end)` is where a read that names an offset starts: its own byte
+when the ring holds it, a gap of exactly `base - at` bytes then `base` when it does not, a refusal only for an offset past
+the end (LG7-live: never for one at or below it), so a follower resuming from where it stopped sees every byte once or
+says what it lost. `merge_lt`/`merge_pick` are the one order of the lines of several jobs: time, then name, then run, then
+offset, a strict total order (`lemma_key_order`) that keeps each job's own order whenever its times do not decrease
+(`lemma_job_order`, which `index_push` guarantees). The `logs` op that reads through them is the next task (T1b); these
+are what it calls.
+
+| property | `execd_jobs::logs` | red under |
+| --- | --- | --- |
+| LG1 a bad name is `400`, a held one `409` | `name_start` | `mut_name_bad_accepted`, `mut_name_held_admitted` |
+| LG2 runs are 1, 2, 3 and never reused; a free name always starts (live) | `name_start` | `mut_name_run_reused` |
+| LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live) | `retain_admit` | `mut_retain_below_floor`, `mut_retain_over_cap` |
+| LG4 the index is sorted for every input; a read a millisecond on is taken (live) | `index_push` | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease` |
+| LG5 a restart's index is sorted and ends before the ring's end | `index_load` | `mut_index_load_keeps_past_end` |
+| LG6 trimming keeps the entry that covers the ring's base | `index_cover` | `mut_index_cover_overdrops` |
+| LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live) | `cursor_resume` | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one` |
+| LG8 the merge order is a strict total order over (time, name, run, offset) | `merge_lt`, `merge_pick`, `lemma_key_order` | `mut_merge_time_descending`, `mut_merge_ignores_run`, `mut_merge_pick_last` |
+| LG9 a job's own lines keep their order in the merge | `lemma_job_order` | (follows from LG4 and LG8) |
+| L10 the last run of a name is kept until the next | `decide`, `Job::last` | `mut_retention_drops_last_run` (`tests/job_logs.rs`) |
+
+```sh
+cargo test -p beyond-execd-jobs --test logs
+cargo test -p beyond-execd-jobs --features mut_cursor_skips_silently --test logs   # red
+cargo test -p beyond-execd --lib times::
+cargo test -p beyond-execd --test job_logs
+mise run verify:kernels -- --features mut_cursor_skips_silently                  # red
+```
+
 **Shutdown.** Two signals stop execd, and they differ in what happens to jobs (service-init sends `SIGTERM` for a sandbox stop and
 `SIGHUP` for a restart of execd, `workload_signal`). Both stop the accept loop and drop every open connection; the kernel then decides
 each registered group (`job_kernel::shutdown_of(kind, recorded, stop)`, `recorded` is whether there is a ledger).
