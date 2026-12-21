@@ -7,6 +7,7 @@
 //! |---|---|
 //! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else the next run |
 //! | [`retain_admit`] | a job's own retention is between the floor and the budget, or the start is refused |
+//! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
 //! | [`cursor_resume`] | where a read from a cursor starts: the next byte, a gap of exactly the evicted bytes, or a refusal |
 //! | [`merge_lt`], [`merge_pick`] | one total order over `(time, name, run, offset)` for lines of several jobs, each job's own order kept |
@@ -68,6 +69,19 @@ pub fn retain_admit(want: u64, floor: u64, cap: u64) -> (r: bool)
         return floor <= want;
     }
     floor <= want && want <= cap
+}
+
+/// LG10: whether a run of a name stops being the name's last (ADR 0005, L10) when a later run `new_run` is
+/// admitted: only once that run has really started (`new_started`: its process exists), and only a run before it.
+/// A start that fails after admission never started, so the run before it stays the last and keeps its output.
+pub fn demoted_by(old_run: u64, new_run: u64, new_started: bool) -> (r: bool)
+    ensures
+        r <==> (new_started && old_run < new_run),
+{
+    if cfg!(feature = "mut_last_demoted_unstarted") {
+        return old_run < new_run;
+    }
+    new_started && old_run < new_run
 }
 
 // ---------------------------------------------------------------------------------------------

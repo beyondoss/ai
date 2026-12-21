@@ -2381,7 +2381,8 @@ fn production_calls_the_kernel() {
         "Ev::Hangup",
         "Pick::",
         ".take(checked, Arc::ptr_eq)",
-        "map: Mutex<kernel::Table<JobCell>>",
+        "table: kernel::Table<JobCell>,",
+        "kernel::logs::demoted_by(",
         ".in_scope(scope, pick)",
         ".alive()",
     ] {

@@ -138,9 +138,85 @@ impl std::ops::Deref for Job {
     }
 }
 
+/// The table, and the index of its named jobs: scope, then name, then the jobs that hold the name (every run
+/// the table still has). Changed only through [`Map::insert`] and [`Map::take`], under the same lock as the
+/// table, so a start's admission and its insert stay one critical section and a lookup of a name costs the
+/// name's runs, not the table.
+#[derive(Default)]
+pub(crate) struct Map {
+    table: kernel::Table<JobCell>,
+    names: std::collections::HashMap<String, std::collections::HashMap<String, Vec<JobCell>>>,
+    /// The name of each named job, by key: a take finds the job's place in `names` without its lock (the sweep
+    /// takes a job it holds the lock of).
+    named: std::collections::HashMap<(String, String), String>,
+}
+
+impl std::ops::Deref for Map {
+    type Target = kernel::Table<JobCell>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
+}
+
+impl std::ops::DerefMut for Map {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.table
+    }
+}
+
+impl Map {
+    /// [`kernel::Table::insert`], and the job's place in the name index.
+    fn insert(&mut self, key: Key, cell: JobCell) {
+        let name = locked(&cell).name.clone();
+        if let Some(name) = name {
+            self.named.insert(key.clone(), name.clone());
+            self.names
+                .entry(key.0.clone())
+                .or_default()
+                .entry(name)
+                .or_default()
+                .push(cell.clone());
+        }
+        self.table.insert(key, cell);
+    }
+
+    /// [`kernel::Table::take`], and the taken jobs' leaving the name index.
+    fn take(&mut self, checked: &[(Key, JobCell)]) -> Vec<(Key, JobCell)> {
+        let taken = self.table.take(checked, Arc::ptr_eq);
+        for (key, cell) in &taken {
+            let scope = &key.0;
+            let Some(name) = self.named.remove(key) else {
+                continue;
+            };
+            let Some(names) = self.names.get_mut(scope) else {
+                continue;
+            };
+            if let Some(runs) = names.get_mut(&name) {
+                runs.retain(|c| !Arc::ptr_eq(c, cell));
+                if runs.is_empty() {
+                    names.remove(&name);
+                }
+            }
+            if names.is_empty() {
+                self.names.remove(scope);
+            }
+        }
+        taken
+    }
+
+    /// The jobs of `scope` that hold `name`: its runs the table has.
+    fn runs(&self, scope: &str, name: &str) -> &[JobCell] {
+        self.names
+            .get(scope)
+            .and_then(|n| n.get(name))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 /// Every job, by `(scope, id)`, and a counter bumped on every change a stream may be waiting for.
 pub(crate) struct Jobs {
-    map: Mutex<kernel::Table<JobCell>>,
+    map: Mutex<Map>,
     changed: watch::Sender<u64>,
     /// [`crate::Handle::activity_changed`]'s counter.
     activity: Arc<watch::Sender<u64>>,
@@ -317,7 +393,7 @@ impl Jobs {
     /// Take the `checked` jobs out of the table; their pumps and timers stop. A key that now holds
     /// another job than the one checked keeps it (J10).
     async fn remove(&self, ctx: &Arc<Ctx>, checked: &[(Key, JobCell)]) -> usize {
-        let cells = locked(&self.map).take(checked, Arc::ptr_eq);
+        let cells = locked(&self.map).take(checked);
         let taken = cells.len();
         for sp in self.release(cells) {
             sp.remove();
@@ -351,6 +427,12 @@ impl Jobs {
 /// The most a job may ask to keep when the ended-jobs budget is off: 1 GiB.
 const RETAIN_MAX_UNBUDGETED: u64 = 1 << 30;
 
+/// The most output the last runs of names keep between them when the ended-jobs budget is off (`0`): 1 GiB, the
+/// most one job may ask for, so a single such run always fits, and the least that bounds a server that keeps a
+/// last run for every name it was ever given. With a budget set the last runs are inside it (they are ended jobs,
+/// and the byte pressure tombstones the oldest, last or not), so this is the same ceiling by another name there.
+const LAST_RUNS_BYTES_MAX: u64 = RETAIN_MAX_UNBUDGETED;
+
 /// The retention a start may ask for (LG3): from the server's own to the ended-jobs budget (a job's output
 /// is only ever kept within it).
 fn retain_range(ctx: &Ctx) -> (u64, u64) {
@@ -364,18 +446,13 @@ fn retain_range(ctx: &Ctx) -> (u64, u64) {
 
 /// Whether a job of `scope` that has not ended holds `name`, and the greatest run of the name the table still
 /// holds (0: none), for [`kernel::logs::name_start`]. A job that is spawning, running or exited holds it; one
-/// that ended does not. Under the table's lock, each job under its own (the order everything takes them in).
-fn name_state(map: &kernel::Table<JobCell>, scope: &str, name: &str) -> (bool, u64) {
+/// that ended does not. Read from the name's index, each job under its own lock (map first, then cell).
+fn name_state(map: &Map, scope: &str, name: &str) -> (bool, u64) {
     let (mut held, mut last) = (false, 0);
-    for ((s, _), cell) in map.all() {
-        if s != scope {
-            continue;
-        }
-        let j = locked(&cell);
-        if j.name.as_deref() == Some(name) {
-            held |= !j.k.ended();
-            last = last.max(j.run);
-        }
+    for cell in map.runs(scope, name) {
+        let j = locked(cell);
+        held |= !j.k.ended();
+        last = last.max(j.run);
     }
     (held, last)
 }
@@ -383,7 +460,7 @@ fn name_state(map: &kernel::Table<JobCell>, scope: &str, name: &str) -> (bool, u
 /// A start's `name`, decided by the kernel (LG1, LG2) over what the table holds: its run (`None` for an unnamed
 /// job), or why it is refused.
 fn admit_name(
-    map: &kernel::Table<JobCell>,
+    map: &Map,
     scope: &str,
     name: Option<&str>,
 ) -> Result<Option<u64>, Refused> {
@@ -398,12 +475,15 @@ fn admit_name(
     }
 }
 
-/// `new` is the latest run of its name: every other job of the scope with the name stops being the last (L10).
-fn demote_older(map: &kernel::Table<JobCell>, scope: &str, name: &str, new: &JobCell) {
-    for ((s, _), cell) in map.all() {
-        if s == scope && !Arc::ptr_eq(&cell, new) {
-            let mut j = locked(&cell);
-            if j.name.as_deref() == Some(name) {
+/// `new` has started, and is the latest run of its name: the runs of the name before it stop being the last (L10),
+/// as [`kernel::logs::demoted_by`] decides. Called once the run exists (its spawn, or its restore), never at
+/// admission: a start that fails leaves the run before it the last, and its output protected.
+fn demote_older(map: &Map, scope: &str, name: &str, new: &JobCell) {
+    let new_run = locked(new).run;
+    for cell in map.runs(scope, name) {
+        if !Arc::ptr_eq(cell, new) {
+            let mut j = locked(cell);
+            if kernel::logs::demoted_by(j.run, new_run, true) {
                 j.last = false;
             }
         }
@@ -486,6 +566,8 @@ enum Why {
     Count,
     /// More output is retained over ended jobs than the budget.
     Bytes,
+    /// The last runs of names hold more output than their budget ([`LAST_RUNS_BYTES_MAX`]), and this is the oldest.
+    LastBytes,
     /// Nothing is due for it.
     WithinDeadline,
     /// The gate refused a take the policy asked for (never happens for an ended job, L1).
@@ -503,6 +585,7 @@ impl Why {
             Why::EntryTtl => "entry_ttl",
             Why::Count => "count",
             Why::Bytes => "bytes",
+            Why::LastBytes => "last_bytes",
             Why::WithinDeadline => "within_deadline",
             Why::NotRemovable => "not_removable",
         }
@@ -530,6 +613,8 @@ fn let_go(j: &mut Job) -> Option<Spool> {
 struct Pressure {
     over_bytes: bool,
     over_count: bool,
+    /// The last runs of names hold more than [`LAST_RUNS_BYTES_MAX`] (only with the ended-jobs budget off).
+    over_last: bool,
 }
 
 /// The vetoes, in one place for [`decide`] and [`next_wake`]: the moment the job ended
@@ -585,6 +670,10 @@ fn decide(j: &Job, now: u64, ret: &Retention, p: Pressure) -> Step {
         }
         if p.over_bytes {
             return Step::Tombstone(Why::Bytes);
+        }
+        // A last run is kept past every deadline, but not past its budget: the oldest goes first.
+        if kept_last && p.over_last && !cfg!(feature = "mut_last_runs_unbounded") {
+            return Step::Tombstone(Why::LastBytes);
         }
     }
     match reap {
@@ -659,12 +748,15 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
             .collect()
     };
     ended.sort_by_key(|&(_, _, at)| at);
-    let (mut count, mut bytes) = (0usize, 0u64);
+    let (mut count, mut bytes, mut last_bytes) = (0usize, 0u64, 0u64);
     for (_, cell, _) in &ended {
         let j = locked(cell);
         if j.k.ended() {
             count += 1;
             bytes += j.out.end() - j.out.base;
+            if j.last && j.name.is_some() {
+                last_bytes += j.out.end() - j.out.base;
+            }
         }
     }
     let mut sweep = Swept {
@@ -688,9 +780,11 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                 Pressure {
                     over_bytes: ret.bytes > 0 && bytes > ret.bytes,
                     over_count: ret.max > 0 && count > ret.max,
+                    over_last: ret.bytes == 0 && last_bytes > LAST_RUNS_BYTES_MAX,
                 },
             );
             let freed = j.out.end() - j.out.base;
+            let was_last = j.last && j.name.is_some();
             match step {
                 Step::Keep(why) => {
                     if !matches!(why, Why::Running) {
@@ -714,13 +808,25 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                     paths.extend(files);
                     spools.extend(spool);
                     bytes = bytes.saturating_sub(freed);
+                    if was_last {
+                        last_bytes = last_bytes.saturating_sub(freed);
+                    }
                     sweep.tombstoned += 1;
-                    crate::log_debug!(
-                        "job output dropped scope={:?} id={:?} reason={} freed_bytes={freed}",
-                        key.0,
-                        key.1,
-                        why.name()
-                    );
+                    if matches!(why, Why::LastBytes) {
+                        crate::log_warn!(
+                            "job output dropped scope={:?} id={:?} reason={} freed_bytes={freed}: the last runs of names hold more than {LAST_RUNS_BYTES_MAX} bytes",
+                            key.0,
+                            key.1,
+                            why.name()
+                        );
+                    } else {
+                        crate::log_debug!(
+                            "job output dropped scope={:?} id={:?} reason={} freed_bytes={freed}",
+                            key.0,
+                            key.1,
+                            why.name()
+                        );
+                    }
                 }
                 Step::Reap(why) => {
                     // The same gate `remove` takes, asked and committed in one critical section:
@@ -739,10 +845,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                         sweep.keep(Why::NotRemovable);
                         continue;
                     }
-                    let gone = table.take(
-                        std::slice::from_ref(&(key.clone(), cell.clone())),
-                        Arc::ptr_eq,
-                    );
+                    let gone = table.take(std::slice::from_ref(&(key.clone(), cell.clone())));
                     if gone.is_empty() {
                         sweep.keep(Why::NotRemovable);
                         continue;
@@ -751,6 +854,9 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                     spools.extend(let_go(&mut j));
                     drop(j);
                     bytes = bytes.saturating_sub(freed);
+                    if was_last {
+                        last_bytes = last_bytes.saturating_sub(freed);
+                    }
                     count = count.saturating_sub(1);
                     sweep.reaped += 1;
                     crate::log_debug!(
@@ -2494,10 +2600,6 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                             tombstoned: false,
                         }));
                         map.insert(key.clone(), cell.clone());
-                        // The runs of the name before this one are no longer its last (L10).
-                        if let Some(name) = job.name.as_deref() {
-                            demote_older(&map, &key.0, name, &cell);
-                        }
                         // The key's record goes in with the entry, under the same lock: no other start sees the id
                         // without it.
                         if let Some(i) = &idem {
@@ -2675,6 +2777,11 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
         j.stdin = stdin.clone();
         act
     };
+    // The run exists now, so the runs of its name before it stop being the last (L10): not at admission, where a
+    // start that fails would leave the name with no last run.
+    if let Some(name) = job.name.as_deref() {
+        demote_older(&locked(&ctx.jobs.map), &key.0, name, &cell);
+    }
     ctx.groups.insert(pg, Kind::Job);
     if let Act::Kill { .. } = act {
         // A stop asked while the job was spawning is answered now (S1): the group and every process that
@@ -3584,12 +3691,10 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             map.insert(key.clone(), cell.clone());
             // A name's runs come back with it: the greatest is the last (L10).
             if let Some(name) = &e.name {
-                let newer = map.all().into_iter().any(|((s, _), c)| {
-                    s == key.0 && !Arc::ptr_eq(&c, &cell) && {
-                        let o = locked(&c);
-                        o.name.as_deref() == Some(name.as_str()) && o.run > e.run
-                    }
-                });
+                let newer = map
+                    .runs(&key.0, name)
+                    .iter()
+                    .any(|c| !Arc::ptr_eq(c, &cell) && locked(c).run > e.run);
                 if newer {
                     locked(&cell).last = false;
                 } else {
@@ -4180,6 +4285,7 @@ mod retention_policy_tests {
         Pressure {
             over_bytes: true,
             over_count: true,
+            over_last: false,
         }
     }
 
@@ -4320,6 +4426,7 @@ mod retention_policy_tests {
                 Pressure {
                     over_bytes: true,
                     over_count: false,
+                    ..Pressure::default()
                 }
             ),
             Step::Tombstone(Why::Bytes)
@@ -4337,6 +4444,7 @@ mod retention_policy_tests {
                 Pressure {
                     over_bytes: false,
                     over_count: true,
+                    ..Pressure::default()
                 }
             ),
             Step::Reap(Why::Count)
@@ -4352,6 +4460,54 @@ mod retention_policy_tests {
             decide(&job(ended(1)), now, &entry_first, Pressure::default()),
             Step::Reap(Why::EntryTtl)
         );
+    }
+
+    /// L10: a last run is kept past every deadline, but the last runs of all names hold at most
+    /// `LAST_RUNS_BYTES_MAX` between them: past it the oldest last run's output goes, whatever the
+    /// ended-jobs budget (off here). An ordinary job is not the last-run budget's to take.
+    #[test]
+    fn the_last_runs_of_names_keep_to_a_budget() {
+        let now = 10_000;
+        let off = every_knob(false);
+        let over = Pressure {
+            over_last: true,
+            ..Pressure::default()
+        };
+        let mut last = holding(1);
+        last.name = Some("svc".into());
+        last.run = 1;
+        last.last = true;
+        assert_eq!(decide(&last, now, &off, Pressure::default()), Step::Keep(Why::WithinDeadline));
+        assert_eq!(decide(&last, now, &off, over), Step::Tombstone(Why::LastBytes));
+        let mut older = holding(1);
+        older.name = Some("svc".into());
+        older.run = 1;
+        assert_eq!(decide(&older, now, &off, over), Step::Keep(Why::WithinDeadline));
+        assert_eq!(decide(&holding(1), now, &off, over), Step::Keep(Why::WithinDeadline));
+    }
+
+    /// The name index follows the table: `insert` adds a named job, `take` removes it, and an empty
+    /// name leaves nothing behind.
+    #[test]
+    fn the_name_index_follows_the_table() {
+        let mut map = Map::default();
+        let mut cells = Vec::new();
+        for (i, name) in ["a", "a", "b"].into_iter().enumerate() {
+            let mut j = job(ended(1));
+            j.name = Some(name.into());
+            j.run = i as u64 + 1;
+            let cell: JobCell = Arc::new(Mutex::new(j));
+            map.insert(("s".into(), format!("j{i}")), cell.clone());
+            cells.push((("s".to_string(), format!("j{i}")), cell));
+        }
+        assert_eq!(map.runs("s", "a").len(), 2);
+        assert_eq!(name_state(&map, "s", "a"), (false, 2));
+        assert_eq!(name_state(&map, "t", "a"), (false, 0));
+        map.take(&cells[1..2]);
+        assert_eq!(name_state(&map, "s", "a"), (false, 1));
+        map.take(&cells[0..1]);
+        map.take(&cells[2..3]);
+        assert!(map.names.is_empty() && map.named.is_empty());
     }
 }
 

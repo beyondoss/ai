@@ -264,6 +264,50 @@ async fn the_last_run_of_a_name_is_kept_until_the_next_run() {
     kill(a, "n2").await;
 }
 
+/// L10: a start of a name that fails after its admission (here: the command cannot be spawned) is no run, so the
+/// run before it is still the name's last and keeps its output past every deadline. Red under
+/// `mut_last_demoted_unstarted` and when the run before is demoted at admission.
+#[tokio::test]
+async fn a_start_that_fails_leaves_the_run_before_it_the_last() {
+    let execd = Execd::start(
+        &[("EXECD_JOB_OUTPUT_MS", "1"), ("EXECD_JOB_ENTRY_MS", "1")],
+        &[],
+    );
+    let a = addr(&execd);
+    let first = start_with(a, "web1", "echo run-one; exit 0", json!({ "name": "web" })).await;
+    assert_eq!(first.status, 200);
+    until_state(a, "web1", "ended").await;
+    let failed = post(
+        a,
+        &[],
+        &json!({
+            "command": "/nonexistent/beyond-no-such-binary",
+            "job": { "op": "start", "scope": "s", "id": "web2", "name": "web", "hold": false },
+        }),
+    )
+    .await;
+    assert!(failed.status >= 400, "the start ran: {}", failed.status);
+    assert!(row(a, "web2").await.is_none(), "the failed start left a row");
+    // An ordinary job that ends and is reaped wakes the sweeper after the failure: it looks at web1 then.
+    let plain = start_with(a, "p1", "echo plain; exit 0", json!({})).await;
+    assert_eq!(plain.status, 200);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while row(a, "p1").await.is_some() {
+        assert!(Instant::now() < deadline, "the plain job was never reaped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let w1 = row(a, "web1").await.expect("the last run's entry was reaped");
+    assert!(
+        w1["outputEnd"].as_u64().unwrap() > w1["outputStart"].as_u64().unwrap(),
+        "the last run's output was dropped by a start that never ran: {w1}"
+    );
+    // The name's next run is 2: the failed start used no run.
+    let next = start_with(a, "web3", "exec sleep 300", json!({ "name": "web" })).await;
+    assert_eq!(next.json()["run"], 2);
+    kill(a, "web3").await;
+}
+
 /// The spool directory of the job whose mark is `mark`, under the jobs directory.
 fn spool_of(jobs: &Path, mark: &str) -> PathBuf {
     for e in std::fs::read_dir(jobs).unwrap().flatten() {

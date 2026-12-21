@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, index_cover, index_load, index_push,
-    merge_lt, merge_pick, name_start, retain_admit,
+    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, index_cover, index_load,
+    index_push, merge_lt, merge_pick, name_start, retain_admit,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -232,4 +232,14 @@ fn a_merge_emits_every_line_once_in_order() {
         let want: Vec<u64> = l.iter().map(|x| x.1).collect();
         assert_eq!(mine, want);
     }
+}
+
+/// LG10, `mut_last_demoted_unstarted`: a later run that never started demotes nothing; one that did demotes
+/// exactly the runs before it.
+#[test]
+fn a_run_is_demoted_only_by_a_later_run_that_started() {
+    assert!(!demoted_by(1, 2, false));
+    assert!(demoted_by(1, 2, true));
+    assert!(!demoted_by(2, 2, true));
+    assert!(!demoted_by(3, 2, true));
 }
