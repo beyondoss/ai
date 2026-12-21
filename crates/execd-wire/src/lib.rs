@@ -1,6 +1,6 @@
 //! execd's wire timing and kill-scope decisions, as pure functions proven in Verus.
 //!
-//! Four decisions the exec protocol's promises rest on, each written inside `verus!` so the function
+//! Three decisions the exec protocol's promises rest on, each written inside `verus!` so the function
 //! execd runs is the one Verus checks (`execd`'s `exec.rs` and `proc.rs` call them; no other source
 //! restates them):
 //!
@@ -24,11 +24,6 @@
 //!   members and everything that carries its mark, wherever it went (`setsid`, a double fork). Proven:
 //!   every member is reached, by the group signal or by the one sent to each marked process outside
 //!   the group ([`lemma_every_member_is_signalled`]).
-//! * **W4, what an access level may run** ([`permits`]): the embedder's authorizer returns an
-//!   [`Access`], and this decides, from where a request goes and whether it is the `logs` op, whether
-//!   it runs. Proven: `LogsOnly` runs the RPC's `logs` op and nothing else, `Deny` nothing, `Full`
-//!   everything ([`lemma_logs_only_runs_only_logs`]); and a `LogsOnly` request for logs is served
-//!   ([`lemma_logs_only_logs_is_admitted`]).
 //!
 //! Times are in nanoseconds on the caller's clock; this crate reads none.
 
@@ -326,122 +321,6 @@ pub proof fn lemma_every_member_is_signalled(pgid: int, pg: int, marked: bool)
 {
 }
 
-// ---------------------------------------------------------------------------------------------
-// W4: what an access level may run.
-// ---------------------------------------------------------------------------------------------
-
-/// What the embedder's authorizer says a request may do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    /// Not authenticated: `401`, nothing runs.
-    Deny,
-    /// Authenticated for everything execd serves.
-    Full,
-    /// Authenticated to read logs and to do nothing else: a node-held reader token.
-    LogsOnly,
-}
-
-/// Where a request is going, as execd classifies it before it looks at the body. A route execd gains
-/// later is not `Rpc` until someone says so here, and `permits` refuses everything else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target {
-    /// The RPC: a `POST` to any path that is not under `/v1/` (the exec request and its `job` ops).
-    Rpc,
-    /// A `/v1/` REST route (jobs, files, archives, exec, the OpenAPI document).
-    Rest,
-    /// Entering the embedder's route hook, which may claim any request execd does not.
-    Hook,
-}
-
-/// W4. Whether a request may run. `logs` is whether it is an RPC `job` request whose `op` is `logs`
-/// (false for every other body). `Full` runs everything, `Deny` nothing, and `LogsOnly` the RPC's
-/// `logs` op and nothing else.
-pub open spec fn permits_spec(a: Access, t: Target, logs: bool) -> bool {
-    match a {
-        Access::Deny => false,
-        Access::Full => true,
-        Access::LogsOnly => t is Rpc && logs,
-    }
-}
-
-#[allow(clippy::match_like_matches_macro, reason = "Verus has no matches!")]
-pub fn permits(a: Access, t: Target, logs: bool) -> (r: bool)
-    ensures
-        r == permits_spec(a, t, logs),
-{
-    match a {
-        Access::Deny => cfg!(feature = "mut_access_deny_admits"),
-        Access::Full => true,
-        Access::LogsOnly => {
-            let rpc = match t {
-                Target::Rpc => true,
-                _ => false,
-            };
-            let rest = match t {
-                Target::Rest => true,
-                _ => false,
-            };
-            if cfg!(feature = "mut_access_logs_only_runs_exec") {
-                rpc
-            } else if cfg!(feature = "mut_access_logs_only_reads_files") {
-                rest || (rpc && logs)
-            } else {
-                rpc && logs
-            }
-        },
-    }
-}
-
-/// W4. Whether a `logs` request reads every scope: a `LogsOnly` token always (that is its job), a
-/// `Full` one when the embedder's `log_grant` says so for its headers, a `Deny` never.
-pub open spec fn scope_granted_spec(a: Access, hook: bool) -> bool {
-    match a {
-        Access::Deny => false,
-        Access::Full => hook,
-        Access::LogsOnly => true,
-    }
-}
-
-pub fn scope_granted(a: Access, hook: bool) -> (r: bool)
-    ensures
-        r == scope_granted_spec(a, hook),
-{
-    match a {
-        Access::Deny => false,
-        Access::Full => hook,
-        Access::LogsOnly => true,
-    }
-}
-
-/// **W4, safety: `LogsOnly` runs the logs op and nothing else.** What it is admitted to is the RPC's
-/// `logs` op: not exec, not a job's start, signal or stdin (every other RPC body has `logs` false),
-/// not a file, an archive or the OpenAPI document (`Rest`), and not a route the embedder's hook claims.
-pub proof fn lemma_logs_only_runs_only_logs(t: Target, logs: bool)
-    ensures
-        permits_spec(Access::LogsOnly, t, logs) ==> (t is Rpc && logs),
-        t is Rest ==> !permits_spec(Access::LogsOnly, t, logs),
-        t is Hook ==> !permits_spec(Access::LogsOnly, t, logs),
-        !logs ==> !permits_spec(Access::LogsOnly, t, logs),
-{
-}
-
-/// **W4, `Deny` runs nothing and `Full` everything.**
-pub proof fn lemma_deny_nothing_full_everything(t: Target, logs: bool)
-    ensures
-        !permits_spec(Access::Deny, t, logs),
-        permits_spec(Access::Full, t, logs),
-{
-}
-
-/// **W4, liveness: a `LogsOnly` token that asks for logs is served, across every scope.** The refusals
-/// above cannot starve the one thing the token exists for.
-pub proof fn lemma_logs_only_logs_is_admitted()
-    ensures
-        permits_spec(Access::LogsOnly, Target::Rpc, true),
-        scope_granted_spec(Access::LogsOnly, false),
-{
-}
-
 } // verus!
 
 #[cfg(test)]
@@ -535,36 +414,5 @@ mod tests {
             is_member(1, 1, true, true),
             "no real group: the mark is all there is"
         );
-    }
-
-    /// W4: the whole table, from the real kernel. Red under the three `mut_access_*` features.
-    #[test]
-    fn access_levels_admit_exactly_what_they_name() {
-        for t in [Target::Rpc, Target::Rest, Target::Hook] {
-            for logs in [false, true] {
-                assert!(permits(Access::Full, t, logs), "Full {t:?} {logs}");
-                assert!(!permits(Access::Deny, t, logs), "Deny admits {t:?} {logs}");
-                assert_eq!(
-                    permits(Access::LogsOnly, t, logs),
-                    t == Target::Rpc && logs,
-                    "LogsOnly {t:?} logs={logs}"
-                );
-            }
-        }
-    }
-
-    /// W4 liveness: `LogsOnly` asking for logs is admitted, and holds every scope.
-    #[test]
-    fn a_logs_only_token_reading_logs_is_served() {
-        assert!(permits(Access::LogsOnly, Target::Rpc, true));
-        assert!(scope_granted(Access::LogsOnly, false));
-    }
-
-    /// W4: `Full` keeps today's grant (the hook decides); `Deny` never reads all scopes.
-    #[test]
-    fn the_scope_grant_follows_the_level() {
-        assert!(scope_granted(Access::Full, true));
-        assert!(!scope_granted(Access::Full, false));
-        assert!(!scope_granted(Access::Deny, true));
     }
 }

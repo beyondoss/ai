@@ -6,7 +6,7 @@
 //! is the only place that pairs them. A refusal rides its RPC response as an extension
 //! ([`Refused::resp`]), which a REST handler takes off ([`Refused::of`]) instead of reading the body.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::http::{self, Resp};
 

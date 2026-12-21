@@ -33,7 +33,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use nix::sys::signal::Signal;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -57,7 +57,7 @@ use crate::term;
 use crate::times::{self, Times};
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
-mod logs;
+pub(crate) mod logs;
 
 /// `(scope, id)`: a job's address.
 pub(crate) type Key = kernel::Key;
@@ -4578,7 +4578,7 @@ mod retention_policy_tests {
 
 #[cfg(test)]
 mod tail_step_tests {
-    use super::{Drained, TailStep, step_after};
+    use super::{step_after, Drained, TailStep};
 
     /// A batch that filled its rounds with more to read is never the end, on either path: the bytes
     /// the spool holds past it are in no chunk and no journal, so stopping loses them until

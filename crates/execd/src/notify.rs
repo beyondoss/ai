@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::Ctx;
 use crate::jobs::{Job, JobCell, Key};
 use crate::proc::locked;
+use crate::Ctx;
 
 /// What an endpoint that offers notify adds to its probe answer.
 pub const NOTIFY_VERSION: &str = "notify";
@@ -433,7 +433,7 @@ mod trust_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod owed_tests {
     use super::Notifier;
-    use exec_notify::{Event, Outcome, step};
+    use exec_notify::{step, Event, Outcome};
 
     fn owes(kernel: exec_notify::Job) -> bool {
         Notifier {

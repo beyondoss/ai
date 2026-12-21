@@ -21,20 +21,20 @@ use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt as _;
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Sleep};
 
 use crate::frame::{self, READ_BUF};
 use crate::http::{self, Line, Request, Resp};
-use crate::proc::{self, Proc, locked};
+use crate::proc::{self, locked, Proc};
 use crate::wire_kernel as wire;
 use crate::{Ctx, StreamEnd, StreamStart};
 
@@ -786,10 +786,10 @@ async fn drive(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-    use super::{AfterExit, PIPE_GRACE, pump, reserve};
+    use super::{pump, reserve, AfterExit, PIPE_GRACE};
     use tokio::sync::watch;
 
     #[test]

@@ -28,14 +28,9 @@ fn main() -> ExitCode {
         }
         let mut opts = execd::Options::new("/tmp");
         opts.authorizer = Some(Arc::new(move |headers: &execd::HeaderMap| {
-            if headers
+            headers
                 .get("x-host-key")
                 .is_some_and(|v| v.as_bytes() == key.as_bytes())
-            {
-                execd::Access::Full
-            } else {
-                execd::Access::Deny
-            }
         }));
         opts.idle_timeout = Some(Duration::from_secs(30));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;

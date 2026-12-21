@@ -208,13 +208,11 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(g);
         waiter.await.unwrap();
-        assert!(
-            !table()
-                .held
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|p| p.starts_with("/nonexistent-pathlock-test"))
-        );
+        assert!(!table()
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.starts_with("/nonexistent-pathlock-test")));
     }
 }

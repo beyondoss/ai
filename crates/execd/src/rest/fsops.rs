@@ -20,14 +20,14 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
+use ignore::WalkBuilder;
 use nix::errno::Errno;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
-use crate::file_kernel::{Conditions, Verdict, decide, not_modified};
+use crate::file_kernel::{decide, not_modified, Conditions, Verdict};
 
 /// A chunk of a read or a copy.
 const CHUNK: usize = 256 * 1024;

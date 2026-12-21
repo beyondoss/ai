@@ -41,7 +41,7 @@ variables alone ([Configuration](#configuration)).
 | `src/times.rs`                 | a job's time index: for each read its tail made, the ring offset of its first byte and the unix time; a line's time is that of the read that delivered its first byte (ADR 0005, L3)                                                                                                        |
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
-| `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) which processes a job's signal reaches (W3) and what an access level may run (W4: `Access`, `Target`, `permits`), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                              |
+| `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
@@ -190,9 +190,7 @@ accept ──► hyper (HTTP/1.1, or prior-knowledge HTTP/2 on the same port)
               ▼
    not POST ──► 405
               ▼
-   POST ──► bearer check (one header, constant time), or `Options::authorizer` ──► 401 (Deny)
-              ▼
-   `wire_kernel::permits(access, Rpc, op == logs)` ──► 403 (LogsOnly and not the logs op)
+   POST ──► bearer check (one header, constant time), or `Options::authorizer` ──► 401
               ▼
    read the body, at most `max_request_bytes` ──► 413
               ▼
@@ -1039,8 +1037,18 @@ A quiet follower sends the `{}` heartbeat.
 
 **Scope (L4).** The request's `scope` (the spec's "an operation sees only its own scope" holds). The one exception is
 `all_scopes: true`, which only `Options::log_grant` (an `Arc<dyn Fn(&HeaderMap) -> bool>`, beside `authorizer`, called once
-per `logs` request with its headers) or an `Access::LogsOnly` authorizer verdict (always) can allow: granted, every scope's named jobs are read and each frame carries its `scope`;
+per `logs` request with its headers) can allow: granted, every scope's named jobs are read and each frame carries its `scope`;
 not granted (no hook, or the hook says no), `403`, never narrowed to the own scope. No other op consults it.
+
+**In process.** `Handle::logs(LogsQuery) -> Result<mpsc::Receiver<Bytes>, LogsError>` is the same op without HTTP, for a host embedding
+execd (Beyond's in-guest `sandbox-exec` reads a sandbox's logs this way and pushes them out itself; execd has no
+logs-only access level and knows nothing of who reads). `jobs::logs::open` is the one parser of the query and `Reader` the one
+reader: `serve` (the HTTP op) and `jobs::logs::read` (the library) both build a `Reader` there and drive it with the same `run`; they
+differ only in the sink (the response body, or the receiver) and in the grant (the library's `scope: None` is every scope; the caller is
+the host, so there is no `log_grant` to ask). The receiver yields the op's NDJSON frames in batches, each ending with a cursor frame; a
+refused query (`400` malformed `stream`/`where`/`cursor`, `409` cursor past a job's end) is a `LogsError { status, message }` before any
+frame. Dropping the receiver ends a follow. `tests/logs_lib.rs`: a cursor resumes with no gap and no duplicate, a gap says its bytes, a
+follow follows, a refused query is an error.
 
 **Activity (L5).** Every request is counted from its arrival to the end of its response body by one guard (`http::InFlight`),
 held in `http::Hold` that the response body owns. A `logs` request that follows gives it back (`Hold::release`) once it has
@@ -1966,14 +1974,9 @@ fn main() -> ExitCode {
         }
         let mut opts = execd::Options::new("/tmp");
         opts.authorizer = Some(Arc::new(move |headers: &execd::HeaderMap| {
-            if headers
+            headers
                 .get("x-host-key")
                 .is_some_and(|v| v.as_bytes() == key.as_bytes())
-            {
-                execd::Access::Full
-            } else {
-                execd::Access::Deny
-            }
         }));
         opts.idle_timeout = Some(Duration::from_secs(30));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
@@ -1994,31 +1997,17 @@ fn main() -> ExitCode {
 
 (`examples/embed.rs` is this program; clippy builds it.)
 
-**Authentication.** `Options::authorizer` is `Arc<dyn Fn(&HeaderMap) -> Access + Send + Sync>` (`pub use execd_wire::Access`). It
-returns what the request's credentials reach: `Deny` (`401`, as for a bad bearer), `Full` (everything execd serves; what a good bearer
-is) or `LogsOnly` (a reader token: the `logs` op, and only that). Every request except `/livez` and `/healthz` gets a level. It is
-called once per request, before the body is read, inline on the connection's task, so it must be quick. Setting it together with
-`bearer` makes `serve()` return `InvalidInput`. It counts as authentication for the fail-closed rule, so a non-loopback listener
-needs no bearer with it. The binary cannot supply a closure and is unchanged (a bearer is `Full` or `Deny`).
+**Authentication.** `Options::authorizer` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`. With it set, every request except
+`/livez` and `/healthz` runs if and only if it returns `true`, and gets `401` (as for a bad bearer) otherwise. It is called once
+per request, before the body is read, inline on the connection's task, so it must be quick. Setting it together with `bearer` makes
+`serve()` return `InvalidInput`. It counts as authentication for the fail-closed rule, so a non-loopback listener needs no bearer
+with it. The binary cannot supply a closure and is unchanged.
 
-**Access (W4).** What a level may run is one pure function, `wire_kernel::permits(access, target, logs)`, proven in Verus
-(`crates/execd-wire`): `Deny` runs nothing, `Full` everything, `LogsOnly` only `target == Rpc && logs`, where `logs` is "the body is
-a `job` object whose `op` is `logs`". `Target` is how `http.rs` classifies the request before it reads the body: `Rest` (every
-`/v1/` route and `/openapi.json`), `Hook` (entering the route hook) or `Rpc` (the rest). Refusal is the default: a new
-route is not `Rpc`, so a `LogsOnly` token is `403 forbidden` there until the kernel says otherwise (`GET /v1/logs` included: it is authorized like every other route). The `LogsOnly` request is
-refused (`403`, `{"error":"forbidden"}`, or the REST error shape under `/v1/`) at two points, each before anything runs: a REST
-route right after the authorizer (no body read); an RPC body right after it parses, before the retiring check, so no op but
-`logs` (not `exec`, `start`, `signal`, `write`, `commit`) is reached. A `LogsOnly` request never enters the route hook (`Hook`
-is not its target), so a claimed path is handled as an ordinary request: refused unless it is the `logs` op. Mutants
-`mut_access_deny_admits`, `mut_access_logs_only_runs_exec` and `mut_access_logs_only_reads_files` are red in Verus and in
-`execd-wire`'s test of the kernel; the last two are red in `tests/logs_only.rs` too (a `Deny` is answered `401` before the kernel is
-asked, so its mutant is not reachable over HTTP).
-
-**Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op, and only for a `Full` request: its `true` lets a request that sets `all_scopes` read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. A `LogsOnly` request reads every scope without it (`wire_kernel::scope_granted`): that is what the token is for, and the hook is not asked. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM, and holds a `LogsOnly` reader token on the node).
+**Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op that sets `all_scopes`: `true` lets that request read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM).
 
 **Route hook.** `Options::route_hook` is `Arc<dyn Fn(HttpRequest) -> Route + Send + Sync>`, where `Route` is `Claimed(future of a
 Response<RouteBody>)` or `Declined(HttpRequest)` (the request handed back untouched). It sees every request except `/livez` and `/healthz`
-after the authorizer or bearer has accepted it, and before any of the body is read. A refused request gets `401` (`403` for a `LogsOnly` one) and the hook never sees
+after the authorizer or bearer has accepted it, and before any of the body is read. A refused request gets `401` and the hook never sees
 it (so with a hook set a refused non-`POST` is a `401` rather than the unchecked `405`; without one nothing changes). A declined request
 goes on exactly as without a hook, the authorizer not run a second time. A claimed request is **not counted**: `service_fn` in
 `http.rs` returns before `InFlight::enter`, so it adds to neither `Activity::in_flight` nor the connection's idle timer, and a stream

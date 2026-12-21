@@ -25,14 +25,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
-use hyper::header::{ALLOW, CACHE_CONTROL, HeaderValue, RETRY_AFTER};
+use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, RETRY_AFTER};
 use hyper::http::request::Parts;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
+use crate::http::{authorized, json_bytes, Resp};
 use crate::Ctx;
-use crate::http::{Resp, admit, json_bytes};
-use crate::wire_kernel::{Access, Target, permits};
 
 /// Whether a request belongs to the REST surface: one prefix check on the RPC's path.
 #[inline]
@@ -142,23 +141,18 @@ fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), Api
     }
 }
 
-/// Serve one REST request, after admission. `checked`: the level the embedder's authorizer already reached.
+/// Serve one REST request, after admission. `checked`: the embedder's authorizer already said yes.
 /// `retiring`: admission refused it because intake is shut.
 pub(crate) async fn route(
     ctx: Arc<Ctx>,
     parts: Parts,
     body: Incoming,
-    checked: Option<Access>,
+    checked: bool,
     retiring: bool,
 ) -> Resp {
-    let Some(access) = admit(&ctx, &parts.headers, checked) else {
+    if !checked && !authorized(&ctx, &parts.headers) {
         crate::log_info!("request kind=auth status=401");
         return ApiError::unauthorized().into_resp();
-    };
-    // No REST route is the `logs` op: `/v1/logs` is authorized as every other route.
-    if !permits(access, Target::Rest, false) {
-        crate::log_info!("request kind=auth status=403");
-        return ApiError::new(403, "forbidden", "forbidden").into_resp();
     }
     if retiring {
         crate::log_warn!("request kind=retiring status=503");

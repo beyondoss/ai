@@ -288,11 +288,10 @@ mod tests {
         assert_eq!(t.entries().len(), 52);
         assert_eq!(t.time_at(5150), Some(1_000 * MS));
         assert_eq!(t.time_at(5200), Some(1_002 * MS));
-        assert!(
-            t.entries()
-                .windows(2)
-                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
-        );
+        assert!(t
+            .entries()
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
     }
 
     /// An entry whose bytes the ring did not get back is cut, and so is a torn record, and the file is rewritten
