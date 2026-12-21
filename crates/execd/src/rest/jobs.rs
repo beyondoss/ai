@@ -116,13 +116,13 @@ fn not_found() -> ApiError {
 
 /// Run `job` as the RPC would, from a request that carries `base`'s command (a job op without one
 /// is refused by the RPC, so the ops that run nothing carry a placeholder, as the clients do).
-async fn rpc(call: &Call, mut req: Request, job: Value) -> Resp {
+pub(super) async fn rpc(call: &Call, mut req: Request, job: Value) -> Resp {
     req.job = Some(job);
     req.beat = http::beat_of(&call.parts.headers, call.ctx.opts.heartbeat);
     jobs::serve(&call.ctx, req).await
 }
 
-fn bare() -> Request {
+pub(super) fn bare() -> Request {
     Request {
         command: "true".into(),
         args: Vec::new(),
@@ -141,13 +141,13 @@ fn bare() -> Request {
 }
 
 /// One job op's answer: its status and JSON body, its refusal, or its stream untouched.
-enum Answer {
+pub(super) enum Answer {
     Doc(u16, Value),
     Refused(Refused),
     Stream(Resp),
 }
 
-fn answer(mut resp: Resp) -> Answer {
+pub(super) fn answer(mut resp: Resp) -> Answer {
     if let Some(refused) = Refused::of(&mut resp) {
         return Answer::Refused(refused);
     }
@@ -162,7 +162,7 @@ fn answer(mut resp: Resp) -> Answer {
 }
 
 /// The REST error for a refusal: its code, message and extras are the variant's.
-fn api(r: Refused) -> ApiError {
+pub(super) fn api(r: Refused) -> ApiError {
     let mut e = ApiError::new(r.status(), r.code(), r.message());
     if let Some(secs) = r.retry_after() {
         e = e.retry_after(secs);
@@ -192,7 +192,7 @@ async fn rpc_doc(call: &Call, req: Request, job: Value) -> Result<Value, ApiErro
     }
 }
 
-fn json_ok(status: u16, v: &Value) -> Resp {
+pub(super) fn json_ok(status: u16, v: &Value) -> Resp {
     let mut r = http::json_response(status, v);
     r.headers_mut().insert(
         hyper::header::CACHE_CONTROL,

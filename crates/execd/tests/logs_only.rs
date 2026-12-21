@@ -2,7 +2,8 @@
 //! execd. The authorizer maps the `x-level` header to a level: `full`, `logs` or (anything else) `Deny`.
 //!
 //! - `LogsOnly` reads logs, its own scope's and every scope's (`all_scopes`, with no `log_grant` set), and runs
-//!   nothing else: no exec, no job op but `logs`, no `/v1/` route, no path the route hook may claim. The refusal is
+//!   nothing else: no exec, no job op but `logs`, no `/v1/` route but `GET /v1/logs`, no path the route hook may
+//!   claim. The refusal is
 //!   `403`, and nothing ran (a marker file is never made, the hook is never called);
 //! - `Full` is unchanged: everything runs, and `all_scopes` still needs the embedder's `log_grant`;
 //! - `Deny` is `401` everywhere, the health path excepted.
@@ -227,6 +228,7 @@ async fn a_logs_only_token_runs_nothing_but_logs() {
         ("GET", "/v1/files/archive?path=/"),
         ("GET", "/openapi.json"),
         ("GET", "/v1/nonesuch"),
+        ("POST", "/v1/logs"),
     ] {
         let r = rig.path(method, path, &LOGS).await;
         assert_eq!(r.status, 403, "{method} {path}");
@@ -252,6 +254,85 @@ async fn a_logs_only_token_runs_nothing_but_logs() {
     let r = rig.path("POST", CLAIMED, &FULL).await;
     assert_eq!((r.status, &r.body[..]), (200, &b"hooked"[..]));
     assert_eq!(rig.hooked.load(Ordering::SeqCst), 1);
+    rig.server.shutdown().await;
+}
+
+/// Liveness: `GET /v1/logs` is the one REST route a `LogsOnly` token reaches, and it reads the scope it names and
+/// no other. `Full` reaches it too; `Deny` is `401`.
+#[tokio::test]
+async fn a_logs_only_token_reads_logs_over_rest() {
+    let rig = rig(false).await;
+    rig.two_scopes().await;
+    let text = |a: &support::http::Answer| -> Vec<String> {
+        assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+        a.json()["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["line"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for level in [&LOGS, &FULL] {
+        assert_eq!(
+            text(&rig.path("GET", "/v1/logs?scope=a", level).await),
+            ["from-a"]
+        );
+        assert_eq!(
+            text(&rig.path("GET", "/v1/logs?scope=b", level).await),
+            ["from-b"]
+        );
+        assert!(text(&rig.path("GET", "/v1/logs?scope=c", level).await).is_empty());
+    }
+    let denied = rig.path("GET", "/v1/logs?scope=a", &DENY).await;
+    assert_eq!(denied.status, 401);
+    // Only the read: the same path with another method is refused to a reader.
+    for method in ["POST", "PUT", "DELETE", "PATCH"] {
+        let r = rig.path(method, "/v1/logs?scope=a", &LOGS).await;
+        assert_eq!(r.status, 403, "{method}");
+    }
+    rig.server.shutdown().await;
+}
+
+/// Safety, over the whole route list: every `(method, path)` the OpenAPI document names, but `GET /v1/logs`, is
+/// `403` to a `LogsOnly` token and `401` to a `Deny`. A route added to the document is in
+/// this table without anyone editing the test.
+#[tokio::test]
+async fn a_logs_only_token_reaches_exactly_one_documented_route() {
+    let rig = rig(false).await;
+    let doc: Value = serde_json::from_str(include_str!("../src/rest/openapi.json")).unwrap();
+    let mut routes = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        if !(path.starts_with("/v1/") || path == "/openapi.json") {
+            continue;
+        }
+        for m in ["get", "put", "post", "delete", "patch"] {
+            if item.get(m).is_some() {
+                routes.push((m.to_uppercase(), path.replace("{id}", "web")));
+            }
+        }
+    }
+    assert!(routes.len() >= 20, "{routes:?}");
+    assert!(routes.contains(&("GET".to_string(), "/v1/logs".to_string())));
+    for (method, path) in &routes {
+        let r = rig.path(method, path, &LOGS).await;
+        if (method.as_str(), path.as_str()) == ("GET", "/v1/logs") {
+            assert_eq!(
+                r.status,
+                200,
+                "{method} {path}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+        } else {
+            assert_eq!(r.status, 403, "{method} {path}");
+            assert_eq!(r.json()["error"]["code"], "forbidden", "{method} {path}");
+        }
+        assert_eq!(
+            rig.path(method, path, &DENY).await.status,
+            401,
+            "{method} {path}"
+        );
+    }
+    assert!(!rig.marker().exists());
     rig.server.shutdown().await;
 }
 

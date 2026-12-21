@@ -93,6 +93,12 @@ Cut:
 - **`stream` on start.** `hold` already decides streaming (INVENTORY-RPC §5.4), so a second flag that is ignored is a false signifier.
 - **Separate `keep`/`seen`/`resize` routes.** They're all attribute changes, so one PATCH.
 
+## Logs
+
+| Route          | Job                                          | Replaces RPC | Why this shape                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------- | -------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /v1/logs` | read a scope's named jobs' output, by cursor | `logs`       | One reader: the RPC op's, run through `jobs::serve`, its frames gathered into `{lines, events, cursor, more}`. Query `scope`, `name`, `run`, `stream`, `contains`, `cursor`, `limit` (1000, at most 10000), `follow_ms` (a long poll, at most 60000). Own scope only (no `all_scopes`). `LogsOnly` reaches this route and no other (`wire_kernel::permits`). `400 invalid_request`, `403 forbidden`, `409 conflict` (a cursor past a job's end). |
+
 ## Files
 
 Rule for a file route: (a) the job has code evidence (a sandbox-mcp tool, a ShellFs op, a Beyond route, or the

@@ -16,14 +16,15 @@ execd re-exports it as `execd::wire_kernel`; `exec.rs` and `proc.rs` call it and
 
 Each removes one guard; the proof (`mise run verify:kernels -- --features <mut>`) and the test go red.
 
-| Mutation                           | Test that goes red                                                                                                                                                          |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mut_beat_late`                    | `a_stream_is_never_silent_past_a_beat`, `a_335_second_silence_has_no_gap_past_a_beat` (this crate)                                                                          |
-| `mut_beat_never`                   | the same two, and `embed::a_five_second_stream_with_heartbeats_is_not_cut_over_http1` (`beyond-execd`)                                                                      |
-| `mut_interval_unbounded`           | `a_clients_interval_is_taken_from_one_to_240_seconds_and_nothing_else`, `the_longest_interval_is_under_every_idle_limit` (this crate)                                       |
-| `mut_interval_off`                 | `a_clients_interval_is_taken_from_one_to_240_seconds_and_nothing_else` (this crate); `interval::an_interval_that_is_not_one_to_240_seconds_is_the_default` (`beyond-execd`) |
-| `mut_oneshot_never_commits`        | `a_one_shot_still_running_at_the_first_beat_is_committed` (this crate); `oneshot_headers::a_long_command_gets_its_headers_before_it_ends` (`beyond-execd`)                  |
-| `mut_stray_not_signalled`          | `a_marked_process_outside_the_group_is_signalled` (this crate); `job_escape::a_wipe_kills_what_timeout_and_setsid_took_out_of_the_group` (`beyond-execd`)                   |
-| `mut_access_deny_admits`           | `access_levels_admit_exactly_what_they_name` (this crate)                                                                                                                   |
-| `mut_access_logs_only_runs_exec`   | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_logs_only_token_runs_nothing_but_logs` (`beyond-execd`)                                            |
-| `mut_access_logs_only_reads_files` | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_logs_only_token_runs_nothing_but_logs` (`beyond-execd`)                                            |
+| Mutation                                 | Test that goes red                                                                                                                                                          |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mut_beat_late`                          | `a_stream_is_never_silent_past_a_beat`, `a_335_second_silence_has_no_gap_past_a_beat` (this crate)                                                                          |
+| `mut_beat_never`                         | the same two, and `embed::a_five_second_stream_with_heartbeats_is_not_cut_over_http1` (`beyond-execd`)                                                                      |
+| `mut_interval_unbounded`                 | `a_clients_interval_is_taken_from_one_to_240_seconds_and_nothing_else`, `the_longest_interval_is_under_every_idle_limit` (this crate)                                       |
+| `mut_interval_off`                       | `a_clients_interval_is_taken_from_one_to_240_seconds_and_nothing_else` (this crate); `interval::an_interval_that_is_not_one_to_240_seconds_is_the_default` (`beyond-execd`) |
+| `mut_oneshot_never_commits`              | `a_one_shot_still_running_at_the_first_beat_is_committed` (this crate); `oneshot_headers::a_long_command_gets_its_headers_before_it_ends` (`beyond-execd`)                  |
+| `mut_stray_not_signalled`                | `a_marked_process_outside_the_group_is_signalled` (this crate); `job_escape::a_wipe_kills_what_timeout_and_setsid_took_out_of_the_group` (`beyond-execd`)                   |
+| `mut_access_deny_admits`                 | `access_levels_admit_exactly_what_they_name` (this crate)                                                                                                                   |
+| `mut_access_logs_only_runs_exec`         | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_logs_only_token_runs_nothing_but_logs` (`beyond-execd`)                                            |
+| `mut_access_logs_only_reads_files`       | `access_levels_admit_exactly_what_they_name` (this crate); `logs_only::a_logs_only_token_runs_nothing_but_logs` (`beyond-execd`)                                            |
+| `mut_access_logs_only_rest_logs_refused` | `access_levels_admit_exactly_what_they_name`, `a_logs_only_token_reading_logs_is_served` (this crate); `logs_only::a_logs_only_token_reads_logs_over_rest` (`beyond-execd`) |

@@ -42,6 +42,7 @@ mod tests {
             JobStdin,
             JobSignal,
             JobStop,
+            Logs,
             FileRead,
             FileWrite,
             FileDelete,
@@ -55,8 +56,8 @@ mod tests {
         for op in all {
             match op {
                 Exec | JobStart | JobList | JobWipe | JobGet | JobPatch | JobDelete | JobOutput
-                | JobStdin | JobSignal | JobStop | FileRead | FileWrite | FileDelete | FileStat
-                | FileList | FileSearch | ArchiveRead | ArchiveWrite | OpenApi => {}
+                | JobStdin | JobSignal | JobStop | Logs | FileRead | FileWrite | FileDelete
+                | FileStat | FileList | FileSearch | ArchiveRead | ArchiveWrite | OpenApi => {}
             }
         }
         all.to_vec()

@@ -480,6 +480,9 @@ mut_access_logs_only_runs_exec = [
 mut_access_logs_only_reads_files = [
   "beyond-execd-wire/mut_access_logs_only_reads_files",
 ]
+mut_access_logs_only_rest_logs_refused = [
+  "beyond-execd-wire/mut_access_logs_only_rest_logs_refused",
+]
 mut_stray_not_signalled = [
   "beyond-execd-wire/mut_stray_not_signalled",
 ]

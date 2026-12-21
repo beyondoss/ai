@@ -353,14 +353,14 @@ pub enum Target {
     Hook,
 }
 
-/// W4. Whether a request may run. `logs` is whether it is an RPC `job` request whose `op` is `logs`
-/// (false for every other body). `Full` runs everything, `Deny` nothing, and `LogsOnly` the RPC's
-/// `logs` op and nothing else.
+/// W4. Whether a request may run. `logs` is whether it is the logs read: an RPC `job` request whose `op`
+/// is `logs`, or the REST `GET /v1/logs` (false for every other request). `Full` runs everything, `Deny`
+/// nothing, and `LogsOnly` the logs read, over the RPC or over REST, and nothing else.
 pub open spec fn permits_spec(a: Access, t: Target, logs: bool) -> bool {
     match a {
         Access::Deny => false,
         Access::Full => true,
-        Access::LogsOnly => t is Rpc && logs,
+        Access::LogsOnly => (t is Rpc || t is Rest) && logs,
     }
 }
 
@@ -385,8 +385,10 @@ pub fn permits(a: Access, t: Target, logs: bool) -> (r: bool)
                 rpc
             } else if cfg!(feature = "mut_access_logs_only_reads_files") {
                 rest || (rpc && logs)
-            } else {
+            } else if cfg!(feature = "mut_access_logs_only_rest_logs_refused") {
                 rpc && logs
+            } else {
+                (rpc || rest) && logs
             }
         },
     }
@@ -413,13 +415,14 @@ pub fn scope_granted(a: Access, hook: bool) -> (r: bool)
     }
 }
 
-/// **W4, safety: `LogsOnly` runs the logs op and nothing else.** What it is admitted to is the RPC's
-/// `logs` op: not exec, not a job's start, signal or stdin (every other RPC body has `logs` false),
-/// not a file, an archive or the OpenAPI document (`Rest`), and not a route the embedder's hook claims.
+/// **W4, safety: `LogsOnly` runs the logs read and nothing else.** What it is admitted to is the RPC's
+/// `logs` op and `GET /v1/logs`: not exec, not a job's start, signal or stdin (every other RPC body has `logs`
+/// false), not a file, an archive, a job route or the OpenAPI document (a `Rest` request with `logs` false),
+/// and not a route the embedder's hook claims.
 pub proof fn lemma_logs_only_runs_only_logs(t: Target, logs: bool)
     ensures
-        permits_spec(Access::LogsOnly, t, logs) ==> (t is Rpc && logs),
-        t is Rest ==> !permits_spec(Access::LogsOnly, t, logs),
+        permits_spec(Access::LogsOnly, t, logs) ==> ((t is Rpc || t is Rest) && logs),
+        t is Rest && !logs ==> !permits_spec(Access::LogsOnly, t, logs),
         t is Hook ==> !permits_spec(Access::LogsOnly, t, logs),
         !logs ==> !permits_spec(Access::LogsOnly, t, logs),
 {
@@ -438,6 +441,7 @@ pub proof fn lemma_deny_nothing_full_everything(t: Target, logs: bool)
 pub proof fn lemma_logs_only_logs_is_admitted()
     ensures
         permits_spec(Access::LogsOnly, Target::Rpc, true),
+        permits_spec(Access::LogsOnly, Target::Rest, true),
         scope_granted_spec(Access::LogsOnly, false),
 {
 }
@@ -546,7 +550,7 @@ mod tests {
                 assert!(!permits(Access::Deny, t, logs), "Deny admits {t:?} {logs}");
                 assert_eq!(
                     permits(Access::LogsOnly, t, logs),
-                    t == Target::Rpc && logs,
+                    t != Target::Hook && logs,
                     "LogsOnly {t:?} logs={logs}"
                 );
             }
@@ -557,6 +561,7 @@ mod tests {
     #[test]
     fn a_logs_only_token_reading_logs_is_served() {
         assert!(permits(Access::LogsOnly, Target::Rpc, true));
+        assert!(permits(Access::LogsOnly, Target::Rest, true));
         assert!(scope_granted(Access::LogsOnly, false));
     }
 

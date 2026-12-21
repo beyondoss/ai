@@ -1,0 +1,296 @@
+//! `GET /v1/logs`: the RPC's `logs` op as one JSON document (`src/rest/logs.rs`), against the real binary. The
+//! reader is the RPC's, so these tests pin what the route adds: the document, `cursor` resume across documents, the
+//! gap's bytes, `follow_ms`, the bounds, and a scope's own jobs only.
+//!
+//! ```sh
+//! cargo test -p beyond-execd --test rest_logs
+//! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Execd;
+use support::http::post;
+use support::rest::{Rest, assert_error};
+
+async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", script],
+                 "job": { "op": "start", "scope": scope, "id": format!("log-{name}"), "name": name, "hold": false } }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+}
+
+async fn ended(a: SocketAddr, scope: &str, names: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "list", "scope": scope } }),
+        )
+        .await;
+        let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+        if names.iter().all(|n| {
+            rows.iter()
+                .any(|j| j["id"] == format!("log-{n}") && j["state"] == "ended")
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{names:?} did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn counted(name: &str, n: u64, stderr: bool) -> String {
+    let to = if stderr { " >&2" } else { "" };
+    format!("i=1; while [ $i -le {n} ]; do echo \"{name}#$i\"{to}; i=$((i+1)); done")
+}
+
+fn numbers(lines: &[Value], name: &str) -> Vec<u64> {
+    lines
+        .iter()
+        .filter(|l| l["name"] == name)
+        .map(|l| {
+            let t = l["line"].as_str().unwrap();
+            t[name.len() + 1..].parse().unwrap()
+        })
+        .collect()
+}
+
+fn rig() -> (Execd, Rest, SocketAddr) {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    (execd, Rest::new(a, None), a)
+}
+
+async fn get(rest: &Rest, query: &str) -> Value {
+    let r = rest
+        .call("GET", &format!("/v1/logs?{query}"), &[], b"")
+        .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()
+}
+
+/// Read in documents of `limit` lines until one is empty: every line once, in order, and the cursor of a
+/// document is where the next begins (no gap, no duplicate).
+#[tokio::test]
+async fn resume_by_cursor_gives_every_line_once() {
+    let (_execd, rest, a) = rig();
+    const N: u64 = 2000;
+    start_in(a, "s", "web", &counted("web", N, false)).await;
+    start_in(a, "s", "db", &counted("db", N, true)).await;
+    ended(a, "s", &["web", "db"]).await;
+    let (mut all, mut events): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
+    let mut cursor = String::new();
+    let mut pages = 0;
+    loop {
+        let q = if cursor.is_empty() {
+            "scope=s&limit=211".to_string()
+        } else {
+            format!("scope=s&limit=211&cursor={cursor}")
+        };
+        let doc = get(&rest, &q).await;
+        let lines = doc["lines"].as_array().unwrap();
+        events.extend(doc["events"].as_array().unwrap().iter().cloned());
+        cursor = doc["cursor"].as_str().unwrap().to_owned();
+        if lines.is_empty() {
+            assert_eq!(doc["more"], false);
+            break;
+        }
+        assert_eq!(
+            doc["more"],
+            lines.len() == 211,
+            "more is the limit being reached"
+        );
+        all.extend(lines.iter().cloned());
+        pages += 1;
+        assert!(pages < 100);
+    }
+    let want: Vec<u64> = (1..=N).collect();
+    assert_eq!(numbers(&all, "web"), want);
+    assert_eq!(numbers(&all, "db"), want);
+    // Each run starts once and exits once, across all the documents.
+    for kind in ["started", "exited"] {
+        let n = events.iter().filter(|e| e["event"] == kind).count();
+        assert_eq!(n, 2, "{kind}: {events:?}");
+    }
+    // The cursor of the last document is stable: the same read again is empty.
+    let again = get(&rest, &format!("scope=s&cursor={cursor}")).await;
+    assert!(again["lines"].as_array().unwrap().is_empty());
+    assert!(again["events"].as_array().unwrap().is_empty());
+}
+
+/// An evicted range is one `gap` with the exact byte count, first in its document, and told once across documents.
+#[tokio::test]
+async fn an_evicted_range_is_one_gap_with_its_bytes() {
+    let (_execd, rest, a) = rig();
+    // `flood#NNNNNNN`, 85 x and the newline: 99 bytes a line; 15 MB is past the 8 MiB floor.
+    const LINE: u64 = 99;
+    const TOTAL: u64 = 150_000;
+    let script = format!(
+        "awk 'BEGIN{{p=sprintf(\"%85s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<={TOTAL};i++)printf \"flood#%07d%s\\n\",i,p}}'"
+    );
+    start_in(a, "s", "flood", &script).await;
+    ended(a, "s", &["flood"]).await;
+    let doc = get(&rest, "scope=s&name=flood&limit=500").await;
+    let gaps: Vec<&Value> = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "gap")
+        .collect();
+    assert_eq!(gaps.len(), 1, "{:?}", doc["events"]);
+    let first = doc["lines"][0]["offset"].as_u64().unwrap();
+    assert_eq!(
+        gaps[0]["bytes"], first,
+        "the gap is the bytes before the first line given"
+    );
+    assert_eq!(first % LINE, 0, "the first line kept is whole");
+    assert_eq!(doc["lines"].as_array().unwrap().len(), 500);
+    assert_eq!(doc["more"], true);
+    // The next document continues at the next line and says no second gap.
+    let next = get(
+        &rest,
+        &format!(
+            "scope=s&name=flood&limit=500&cursor={}",
+            doc["cursor"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert!(
+        next["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["event"] != "gap")
+    );
+    assert_eq!(
+        next["lines"][0]["offset"].as_u64().unwrap(),
+        first + 500 * LINE
+    );
+}
+
+/// `name`, `run`, `stream` and `contains` select; a scope reads only its own jobs.
+#[tokio::test]
+async fn filters_and_scope_isolate_exactly() {
+    let (_execd, rest, a) = rig();
+    start_in(a, "s", "web", "echo out-1; echo err-1 >&2; echo out-2").await;
+    start_in(a, "t", "cache", &counted("cache", 50, false)).await;
+    ended(a, "s", &["web"]).await;
+    ended(a, "t", &["cache"]).await;
+    let lines = |d: &Value| -> Vec<String> {
+        d["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["line"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(lines(&get(&rest, "scope=s&stream=stderr").await), ["err-1"]);
+    assert_eq!(
+        lines(&get(&rest, "scope=s&contains=out").await),
+        ["out-1", "out-2"]
+    );
+    assert_eq!(
+        lines(&get(&rest, "scope=s&name=web&run=1&stream=stdout").await),
+        ["out-1", "out-2"]
+    );
+    assert!(lines(&get(&rest, "scope=s&name=web&run=2").await).is_empty());
+    // Another scope reads nothing of this one's, by name, by default scope or by a cursor of its own.
+    for q in ["scope=t&name=web", "name=web", "scope=u"] {
+        let d = get(&rest, q).await;
+        assert!(d["lines"].as_array().unwrap().is_empty(), "{q}");
+        assert!(d["events"].as_array().unwrap().is_empty(), "{q}");
+    }
+    let mine = get(&rest, "scope=t").await;
+    assert_eq!(mine["lines"].as_array().unwrap().len(), 50);
+    let foreign = get(
+        &rest,
+        &format!("scope=s&cursor={}", mine["cursor"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(
+        foreign["lines"].as_array().unwrap().len(),
+        3,
+        "another scope's cursor moves nothing"
+    );
+}
+
+/// `follow_ms` is a long poll: it answers with the first line, and with nothing it waits and gives the cursor back.
+#[tokio::test]
+async fn follow_ms_waits_for_the_next_line() {
+    let (_execd, rest, a) = rig();
+    start_in(a, "s", "slow", "echo first; sleep 1; echo second; sleep 30").await;
+    // A long poll may answer with an event alone (`started`): read on from its cursor until a line comes.
+    let next_line = |mut cursor: String| {
+        let rest = rest.clone();
+        async move {
+            for _ in 0..20 {
+                let q = format!("scope=s&follow_ms=10000&cursor={cursor}");
+                let doc = get(&rest, &q).await;
+                cursor = doc["cursor"].as_str().unwrap().to_owned();
+                if !doc["lines"].as_array().unwrap().is_empty() {
+                    return doc;
+                }
+            }
+            panic!("no line in twenty polls")
+        }
+    };
+    let first = get(&rest, "scope=s&follow_ms=10000").await;
+    let first = if first["lines"].as_array().unwrap().is_empty() {
+        next_line(first["cursor"].as_str().unwrap().to_owned()).await
+    } else {
+        first
+    };
+    assert_eq!(first["lines"][0]["line"], "first");
+    let t = Instant::now();
+    let second = next_line(first["cursor"].as_str().unwrap().to_owned()).await;
+    assert_eq!(second["lines"][0]["line"], "second", "{second}");
+    assert!(
+        t.elapsed() < Duration::from_secs(9),
+        "answered when the line came, not at the deadline"
+    );
+    // Nothing more: the wait runs out and the cursor comes back as it was given.
+    let c2 = second["cursor"].as_str().unwrap().to_owned();
+    let t = Instant::now();
+    let idle = get(&rest, &format!("scope=s&follow_ms=300&cursor={c2}")).await;
+    assert!(idle["lines"].as_array().unwrap().is_empty());
+    assert_eq!(idle["cursor"], c2.as_str());
+    assert!(t.elapsed() >= Duration::from_millis(250));
+    let _ = post(
+        a,
+        &[],
+        &json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["log-slow"], "remove": true } }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_bad_query_is_a_400_and_a_bad_cursor_is_refused() {
+    let (_execd, rest, _a) = rig();
+    for q in [
+        "limit=0",
+        "limit=10001",
+        "limit=x",
+        "follow_ms=60001",
+        "run=x",
+        "stream=both2",
+        "nope=1",
+        "scope=a&scope=b",
+        "cursor=!!",
+    ] {
+        let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
+        assert_error(&r, 400, "invalid_request");
+    }
+    let r = rest.call("POST", "/v1/logs", &[], b"").await;
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow"), Some("GET"));
+}
