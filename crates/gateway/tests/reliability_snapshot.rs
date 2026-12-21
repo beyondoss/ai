@@ -50,12 +50,16 @@ impl SnapPaths {
     fn allowance(&self) -> PathBuf {
         PathBuf::from(format!("{}.allowance", self.0.display()))
     }
+    fn signing_keys(&self) -> PathBuf {
+        PathBuf::from(format!("{}.signing_keys", self.0.display()))
+    }
     fn as_str(&self) -> String {
         self.0.to_str().unwrap().to_string()
     }
     fn cleanup(&self) {
         let _ = std::fs::remove_file(self.deny());
         let _ = std::fs::remove_file(self.allowance());
+        let _ = std::fs::remove_file(self.signing_keys());
     }
 }
 
@@ -137,14 +141,17 @@ async fn an_allowance_snapshot_without_a_cursor_stays_fail_closed() {
     );
 }
 
-/// The same allowance snapshot with a resumable cursor is a complete read: it seeds the set and the
-/// pod is ready before NATS is reachable. The exhausted tenant gets 402, the others are served.
+/// The same allowance snapshot with a resumable cursor is a complete read: it seeds the set and, with
+/// the signing keys' snapshot, the pod is ready before NATS is reachable. The exhausted tenant gets 402, the others are served.
 /// claim: REL-5, REL-13
 /// defect: D257
 #[tokio::test]
 async fn an_allowance_snapshot_with_a_cursor_seeds_ready() {
     let snap = SnapPaths::new("allow-cursor");
     write_snapshot(&snap.allowance(), &[("allowance.2573", b"1")], Some(5));
+    // `/readyz` also needs the live signing keys read (a request under a live kid is refused until
+    // then), so the pod is ready before NATS only with both snapshots on disk.
+    write_snapshot(&snap.signing_keys(), &[], Some(6));
     let (pubkey, sk) = test_keypair(58);
     let mock = MockUpstream::start(Mode::Json).await;
     let gw = Gateway::builder(closed_port(), &mock.authority(), &b64(&pubkey))
@@ -192,4 +199,78 @@ async fn a_deny_snapshot_without_a_cursor_still_blocks_with_nats_down() {
     );
     let (s, body) = status(&gw, &vkey(&sk, 2576)).await;
     assert_eq!(s, 200, "an undenied tenant: {body}");
+}
+
+/// `/readyz` is ready only when a request can be served: a gateway whose allowance is seeded but
+/// whose live signing keys are unread answers 503 naming the keys (and nothing else), and a token
+/// under a live-only kid is still a 401.
+/// claim: REL-5
+#[tokio::test]
+async fn readyz_names_unread_live_keys() {
+    let snap = SnapPaths::new("keys-unread");
+    write_snapshot(&snap.allowance(), &[], Some(5));
+    let (pubkey, _sk) = test_keypair(61);
+    let (_live_pub, live_sk) = test_keypair(62);
+    let mock = MockUpstream::start(Mode::Json).await;
+    let gw = Gateway::builder(closed_port(), &mock.authority(), &b64(&pubkey))
+        .snapshot_path(snap.as_str())
+        .start()
+        .await;
+    let (s, body) = status(&gw, &live_kid_key(&live_sk, 9)).await;
+    assert_eq!(s, 401, "precondition: a live-only kid is refused ({body})");
+    let (ready, body) = gw.admin_get("/readyz").await;
+    assert_eq!(
+        ready, 503,
+        "readyz {ready} {body} before live keys are read"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "not_ready", "{body}");
+    assert_eq!(v["missing"], serde_json::json!(["live_keys"]), "{body}");
+}
+
+/// Once `/readyz` says 200 the very next request is served: no 401 for a live kid, no refused
+/// connection. Both sets come from snapshots, so readiness is the only thing the test waits on.
+/// claim: REL-5
+#[tokio::test]
+async fn readyz_200_means_a_live_kid_request_is_served_at_once() {
+    let snap = SnapPaths::new("keys-read");
+    write_snapshot(&snap.allowance(), &[], Some(5));
+    let (pubkey, _sk) = test_keypair(63);
+    let (live_pub, live_sk) = test_keypair(64);
+    write_snapshot(
+        &snap.signing_keys(),
+        &[("signing_key.9", b64(&live_pub).as_bytes())],
+        Some(6),
+    );
+    let mock = MockUpstream::start(Mode::Json).await;
+    let gw = Gateway::builder(closed_port(), &mock.authority(), &b64(&pubkey))
+        .snapshot_path(snap.as_str())
+        .start()
+        .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (ready, body) = gw.admin_get("/readyz").await;
+        if ready == 200 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "readyz stayed {ready} {body}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (s, body) = status(&gw, &live_kid_key(&live_sk, 9)).await;
+    assert_eq!(s, 200, "first request after readyz 200: {s} {body}");
+}
+
+fn live_kid_key(sk: &ed25519_dalek::SigningKey, kid: u32) -> String {
+    mint(
+        &VirtualKey {
+            tenant_id: 1,
+            vpc_id: 7,
+            key_id: None,
+        },
+        kid,
+        sk,
+    )
 }

@@ -449,6 +449,10 @@ pub struct Metrics {
     /// Live signing keys held (`signing_key.{kid}` entries; at most `MAX_SIGNING_KEYS`). A value
     /// stuck at the cap means retired kids are not being deleted.
     pub signing_keys_live: IntGauge,
+    /// 1 once the live signing keys have been read (scan, snapshot or first delta; an empty read
+    /// counts). 0 at boot: a token under a live-only kid is refused until this flips; `/readyz`
+    /// gates on it. Never returns to 0.
+    pub signing_keys_ready: IntGauge,
     /// NATS connectivity for the **signing-key** watcher, separate from the other sets.
     pub signing_keys_nats_connected: IntGauge,
     /// 1 while a set's on-disk snapshot is being kept current, 0 from the first failed write,
@@ -636,6 +640,10 @@ impl Metrics {
             "ai_signing_keys_live",
             "Signing public keys held from the control plane (KV signing_key.{kid})",
         ))?;
+        let signing_keys_ready = IntGauge::with_opts(Opts::new(
+            "ai_signing_keys_ready",
+            "1 once the live signing keys have been read (empty = none published); 0 = live-kid tokens refused",
+        ))?;
         let signing_keys_nats_connected = IntGauge::with_opts(Opts::new(
             "ai_signing_keys_nats_connected",
             "Signing-key watcher NATS connectivity (1=connected, 0=disconnected)",
@@ -730,6 +738,7 @@ impl Metrics {
         r.register(Box::new(allowance_ready.clone()))?;
         r.register(Box::new(allowance_nats_connected.clone()))?;
         r.register(Box::new(signing_keys_live.clone()))?;
+        r.register(Box::new(signing_keys_ready.clone()))?;
         r.register(Box::new(signing_keys_nats_connected.clone()))?;
         r.register(Box::new(snapshot_writer_healthy.clone()))?;
         r.register(Box::new(snapshot_backlog_bytes.clone()))?;
@@ -781,6 +790,7 @@ impl Metrics {
             allowance_ready,
             allowance_nats_connected,
             signing_keys_live,
+            signing_keys_ready,
             signing_keys_nats_connected,
             snapshot_writer_healthy,
             snapshot_backlog_bytes,
