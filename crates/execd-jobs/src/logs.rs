@@ -7,6 +7,7 @@
 //! |---|---|
 //! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else one more than the name's high-water mark |
 //! | [`mark_raise`], [`mark_take`], [`mark_restore`] | the high-water mark of a name's runs only rises: an issued run raises it, a take never lowers it, a restart restores it |
+//! | [`claim_needed`], [`mark_floor`], [`floor_unreadable`], [`floored_start`] | a named start's run is durable before the spawn; a ledger that cannot be read raises a floor, and a run is strictly above the mark and the floor |
 //! | [`retain_admit`] | a job's own retention is between the floor and the budget, or the start is refused |
 //! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
@@ -97,6 +98,58 @@ pub fn mark_restore(saved: u64, row_run: u64) -> (r: u64)
         return row_run;
     }
     if row_run > saved { row_run } else { saved }
+}
+
+/// LG2-claim: whether a start makes its claim durable before it spawns anything. A start with a key claims its
+/// intent (K10); a start with a name claims its run, so a crash from the spawn on can never let a restart issue the
+/// run again, and the claim is on disk before any client can see the run. Neither: nothing to claim.
+pub fn claim_needed(keyed: bool, named: bool) -> (r: bool)
+    ensures
+        r <==> (keyed || named),
+{
+    if cfg!(feature = "mut_claim_skips_named") {
+        return keyed;
+    }
+    keyed || named
+}
+
+/// LG2-floor: the mark a name's next run counts from, given the name's own mark and the ledger's floor (the
+/// least a name's mark may be, raised when the ledger could not be read). Never below either.
+pub fn mark_floor(mark: u64, floor: u64) -> (r: u64)
+    ensures
+        r >= mark,
+        r >= floor,
+        r == mark || r == floor,
+{
+    if cfg!(feature = "mut_floor_ignored") {
+        return mark;
+    }
+    if floor > mark { floor } else { mark }
+}
+
+/// LG2-floor: the floor a ledger that cannot be read leaves: at least the floor it had and at least the wall clock
+/// `now` (seconds since the epoch), which is above any run issued before, so a name whose mark was lost counts on
+/// from above every run it ever had. Never lowered: a corrupt ledger raises the floor and never lowers a mark.
+pub fn floor_unreadable(prev: u64, now: u64) -> (r: u64)
+    ensures
+        r >= prev,
+        r >= now,
+        r == prev || r == now,
+{
+    if cfg!(feature = "mut_corrupt_ledger_lowers") {
+        return prev;
+    }
+    if now > prev { now } else { prev }
+}
+
+/// LG2, LG2-floor: [`name_start`] over the floored mark. A run it issues is strictly above the name's mark and the
+/// floor, so a `(scope, name, run)` is not issued twice, whatever the ledger lost.
+pub fn floored_start(valid: bool, held: bool, mark: u64, floor: u64) -> (r: NameStart)
+    ensures
+        r is Run ==> r->Run_0 > mark && r->Run_0 > floor,
+        !valid ==> r == NameStart::Bad,
+{
+    name_start(valid, held, mark_floor(mark, floor))
 }
 
 /// LG3, LG3-live: whether a start's `retain_bytes` is taken: at least the floor (the server's own retention) and

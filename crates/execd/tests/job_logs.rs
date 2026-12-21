@@ -272,6 +272,81 @@ async fn a_restart_of_execd_does_not_forget_a_removed_name() {
     assert_eq!(r.json()["run"], 4, "{}", String::from_utf8_lossy(&r.body));
 }
 
+/// LG2-claim: execd dies between the spawn and any save (the fault `after_spawn`), and a named start that was never
+/// saved is not issued again by the restart: the next start of the name is a later run. Red under
+/// `mut_claim_skips_named` (the mark is only saved after the spawn, so the restart finds none and says run 1).
+#[tokio::test]
+async fn a_crash_right_after_a_named_start_does_not_reissue_its_run() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let dir = tempfile::tempdir().unwrap();
+    let fault = dir.path().join("fault");
+    std::fs::write(&fault, "after_spawn=exit\n").unwrap();
+    let settings = [
+        ("EXECD_STATE_DIR", s.to_str().unwrap()),
+        ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
+    ];
+    {
+        let e = Execd::start(&settings, &[]);
+        let a = addr(&e);
+        let body = json!({ "command": "sh", "args": ["-c", "exit 0"],
+            "job": { "op": "start", "scope": "s", "id": "w1", "hold": false, "name": "web" } });
+        // The answer dies with execd.
+        let _ = tokio::spawn(async move { post(a, &[], &body).await }).await;
+    }
+    std::fs::remove_file(&fault).unwrap();
+    let second = Execd::start(&settings, &[]);
+    let a2 = addr(&second);
+    let r = start_with(a2, "w2", "exit 0", json!({ "name": "web" })).await;
+    assert!(
+        r.json()["run"].as_u64().unwrap() > 1,
+        "run 1 was issued twice: {}",
+        String::from_utf8_lossy(&r.body)
+    );
+}
+
+/// LG2-floor: a ledger that cannot be read does not lower a name's run: every name continues from above the wall
+/// clock in seconds, and the floor stays after the clean restart that follows. Red under `mut_corrupt_ledger_lowers`
+/// and `mut_floor_ignored`.
+#[tokio::test]
+async fn a_corrupt_ledger_raises_the_floor_and_never_lowers_a_run() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = addr(&first);
+    for (id, want) in [("w1", 1), ("w2", 2)] {
+        let r = start_with(a1, id, "exit 0", json!({ "name": "web" })).await;
+        assert_eq!(r.json()["run"], want);
+        until_state(a1, id, "ended").await;
+        remove(a1, id).await;
+    }
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    std::fs::write(s.join("execd-jobs.json"), b"{not json").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut second = Execd::start(&settings, &[]);
+    let a2 = addr(&second);
+    let r = start_with(a2, "w3", "exit 0", json!({ "name": "web" })).await;
+    let run = r.json()["run"].as_u64().unwrap();
+    assert!(run > now, "run {run} is not above the wall clock {now}");
+    // A name the loss never showed counts from the same floor.
+    let r = start_with(a2, "x1", "exit 0", json!({ "name": "api" })).await;
+    assert!(r.json()["run"].as_u64().unwrap() > now);
+    second.child.kill().unwrap();
+    second.child.wait().unwrap();
+    // A clean restart keeps both the marks and the floor.
+    let third = Execd::start(&settings, &[]);
+    let a3 = addr(&third);
+    let r = start_with(a3, "w4", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"].as_u64().unwrap(), run + 1);
+    let r = start_with(a3, "y1", "exit 0", json!({ "name": "other" })).await;
+    assert!(r.json()["run"].as_u64().unwrap() > now);
+}
+
 /// LG3, L10: a job's own retention is from the server's (8 MiB) to the ended-jobs budget, else `400`; within it
 /// the job keeps that much, where an ordinary one keeps 8 MiB. Red under `mut_retain_below_floor` and
 /// `mut_retain_over_cap`.
@@ -365,7 +440,7 @@ async fn the_last_run_of_a_name_is_kept_until_the_next_run() {
     kill(a, "n2").await;
 }
 
-/// L10: a start of a name that fails after its admission (here: the command cannot be spawned) is no run, so the
+/// L10: a start of a name that fails after its admission (here: the command cannot be spawned) never started, so the
 /// run before it is still the name's last and keeps its output past every deadline. Red under
 /// `mut_last_demoted_unstarted` and when the run before is demoted at admission.
 #[tokio::test]
@@ -408,9 +483,10 @@ async fn a_start_that_fails_leaves_the_run_before_it_the_last() {
         w1["outputEnd"].as_u64().unwrap() > w1["outputStart"].as_u64().unwrap(),
         "the last run's output was dropped by a start that never ran: {w1}"
     );
-    // The name's next run is 2: the failed start used no run.
+    // The failed start's run 2 was issued (its mark is durable before its spawn, and a mark never falls), so the next
+    // start is run 3: a gap, never a run twice. The run before the failed one is still the last (above).
     let next = start_with(a, "web3", "exec sleep 300", json!({ "name": "web" })).await;
-    assert_eq!(next.json()["run"], 2);
+    assert_eq!(next.json()["run"], 3);
     kill(a, "web3").await;
 }
 

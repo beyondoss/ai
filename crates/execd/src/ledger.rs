@@ -32,9 +32,13 @@
 //! restart and the server's stop (`forget` empties the rows, never the marks), so a name's next run is never
 //! one that was issued.
 //!
+//! A named start's run is claimed before its process is spawned: [`Ledger::claim`] appends the raised mark as a
+//! [`Record::Mark`] and syncs it (LG2-claim), so a crash from the spawn on never lets a restart issue it again.
+//!
 //! The files are `0600` in a `0700` directory. A file that does not parse, or names a version this
-//! execd does not know, is read as empty and never trusted; so is a log whose records stop making
-//! sense, from there on.
+//! execd does not know, is read as no rows and never trusted, and **never as no marks**: the loss is counted
+//! ([`unreadable_total`]), logged at ERROR, and raises the floor every name's run counts on from to the wall clock
+//! (LG2-floor), kept in [`FILE`]. A log whose records stop making sense is read up to there.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -45,6 +49,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
+
+/// How many times a ledger could not be read (corrupt, unreadable or of a version this execd does not know) since
+/// this process began: [`unreadable_total`].
+static UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a jobs ledger could not be read since the process began. Each is also an error in the log; names'
+/// run numbers jump to the wall clock after one (LG2-floor), which is visible and only happens here.
+pub fn unreadable_total() -> u64 {
+    UNREADABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The table, whole: the write every life change made before this crate appended, and still the form a
 /// fold, a retention sweep and a keyed start's claim leave behind. Its shape is the whole table because
@@ -173,6 +187,8 @@ struct FileRef<'a> {
     version: u32,
     jobs: &'a [Entry],
     marks: Vec<MarkRow<'a>>,
+    /// The least any name's mark is (LG2-floor); 0 until a ledger could not be read.
+    floor: u64,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +198,8 @@ struct File {
     /// Serde-default: a file written before the marks existed has none, and its rows' runs are the marks.
     #[serde(default)]
     marks: Vec<MarkRowOwned>,
+    #[serde(default)]
+    floor: u64,
 }
 
 /// One name's high-water mark in [`FILE`].
@@ -253,7 +271,16 @@ impl Marks {
 #[derive(Serialize, Deserialize)]
 enum Record {
     Put(Entry),
-    Del { scope: String, id: String },
+    Del {
+        scope: String,
+        id: String,
+    },
+    /// A name's run was issued: its mark is no less than it. Appended and synced before the run's process is spawned.
+    Mark {
+        scope: String,
+        name: String,
+        run: u64,
+    },
 }
 
 /// [`LOG`]'s header: which [`FILE`] its records belong to. A file is named by what it is (its length and
@@ -445,6 +472,8 @@ struct Log {
     forgotten: bool,
     /// The marks of the names' runs ([`Marks`]): never lowered, kept when the rows are gone.
     marks: Marks,
+    /// The least a name's mark is (`logs::floor_unreadable`): raised when the files could not be read, kept in [`FILE`].
+    floor: u64,
 }
 
 impl Log {
@@ -459,6 +488,7 @@ impl Log {
             repair: true,
             forgotten: false,
             marks: Marks::default(),
+            floor: 0,
         }
     }
 }
@@ -546,7 +576,7 @@ impl Ledger {
         if buf.is_empty() || cfg!(feature = "mut_ledger_append_skipped") {
             return;
         }
-        if let Err(e) = append(dir, &mut st, &buf) {
+        if let Err(e) = append(dir, &mut st, &buf, false) {
             crate::log_warn!(
                 "cannot append to the jobs ledger dir={} error={e}",
                 dir.display()
@@ -590,7 +620,17 @@ impl Ledger {
     /// write because it must be *synced* before anything is spawned, and the fold is the path that syncs; an appended
     /// record plus an `fsync` would do the same for less, and is the next change. A ledger that is not enabled keeps
     /// nothing across a restart, so there is nothing to lose: `Durable`.
-    pub fn claim(&self, snapshot: impl FnOnce() -> Vec<Entry>) -> Persist {
+    ///
+    /// A named start with no key (`run` set, `keyed` false) claims its run (LG2-claim): the raised mark is one
+    /// framed record appended to [`LOG`] and synced, which is cheaper than the table and as durable, before anything
+    /// is spawned and before any client can see the run. A log that cannot be appended to (`repair`) takes the
+    /// fold, which writes the marks whole.
+    pub fn claim(
+        &self,
+        keyed: bool,
+        run: Option<(&str, &str, u64)>,
+        snapshot: impl FnOnce() -> Vec<Entry>,
+    ) -> Persist {
         let Some(dir) = &self.dir else {
             return Persist::Durable;
         };
@@ -599,12 +639,23 @@ impl Ledger {
             // A start that reached here as the server stopped: its claim is not kept, so it is refused.
             return Persist::Failed;
         }
-        let rows = snapshot();
-        st.marks.note(&rows);
+        if let Some((scope, name, run)) = run {
+            st.marks.raise(scope, name, run);
+        }
+        let forced = crate::fault::at("ledger_fold").is_some();
         let written = match crate::fault::at("claim_save").as_deref() {
             Some("full") => Err(std::io::ErrorKind::StorageFull.into()),
             Some(_) => Err(std::io::Error::other("injected claim fault")),
-            None => self.fold(dir, &mut st, true, &rows),
+            None => match run {
+                Some((scope, name, run)) if !keyed && !st.repair && !forced => {
+                    self.append_mark(dir, &mut st, scope, name, run)
+                }
+                _ => {
+                    let rows = snapshot();
+                    st.marks.note(&rows);
+                    self.fold(dir, &mut st, true, &rows)
+                }
+            },
         };
         match written {
             Ok(()) => Persist::Durable,
@@ -622,6 +673,35 @@ impl Ledger {
         }
     }
 
+    /// One framed [`Record::Mark`], appended and synced (data, and the directory entry of a log made now).
+    fn append_mark(
+        &self,
+        dir: &Path,
+        st: &mut Log,
+        scope: &str,
+        name: &str,
+        run: u64,
+    ) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        let rec = Record::Mark {
+            scope: scope.to_string(),
+            name: name.to_string(),
+            run,
+        };
+        frame(&mut buf, &rec).map_err(|()| std::io::Error::other("cannot frame a mark"))?;
+        if let Err(e) = append(dir, st, &buf, true) {
+            st.repair = true;
+            return Err(e);
+        }
+        st.bytes += buf.len() as u64;
+        Ok(())
+    }
+
+    /// The least a name's mark is (`logs::mark_floor`): raised when the ledger could not be read.
+    pub fn floor(&self) -> u64 {
+        crate::proc::locked(&self.state).floor
+    }
+
     /// The saved jobs: none if there is no file, or it is not one of ours. The rows of [`FILE`] with the
     /// records of [`LOG`] applied over them, in the order the table had them — which is the order `list`
     /// answers in, so a restart never reorders a client's answer.
@@ -629,7 +709,15 @@ impl Ledger {
         let Some(dir) = &self.dir else {
             return Vec::new();
         };
-        let bytes = fs::read(dir.join(FILE)).unwrap_or_default();
+        // Only a file that is not there is a fresh directory. One that cannot be read, or does not parse (an empty
+        // one too), may have held marks: that is `lost`, never an empty table.
+        let (bytes, mut lost) = match fs::read(dir.join(FILE)) {
+            Ok(b) => (b, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+            Err(_) => (Vec::new(), true),
+        };
+        let absent = !lost && !dir.join(FILE).exists();
+        let mut floor = 0;
         // A file that is absent or unreadable is not a table a log can sit on: the next write folds
         // instead. (A directory nothing has written yet takes its first change as a fold of a one-row
         // table, so from then on a log always sits on a file.)
@@ -638,20 +726,44 @@ impl Ledger {
         let mut saved = Marks::default();
         let rows = match serde_json::from_slice::<File>(&bytes) {
             Ok(f) if f.version == VERSION => {
+                floor = f.floor;
                 for m in &f.marks {
                     saved.raise(&m.scope, &m.name, m.run);
                 }
                 f.jobs
             }
-            _ if bytes.is_empty() => Vec::new(),
+            _ if absent => Vec::new(),
             _ => {
-                crate::log_warn!("the jobs ledger is not readable; starting with none");
                 unreadable = true;
+                lost = true;
                 Vec::new()
             }
         };
         saved.note(&rows);
+        let log = match fs::read(dir.join(LOG)) {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                lost = true;
+                unreadable = true;
+                None
+            }
+        };
+        if lost {
+            // Never silently lower (LG2-floor): the marks this ledger held are gone, so every name counts on from
+            // above any run it can have had, the wall clock in seconds, and the loss is counted and logged.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            floor = crate::job_kernel::logs::floor_unreadable(floor, now);
+            UNREADABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::log_error!(
+                "the jobs ledger cannot be read: run numbers of every name continue from {floor}, not from their marks dir={}",
+                dir.display()
+            );
+        }
         let mut st = Log {
+            floor,
             len: bytes.len() as u64,
             crc: crc32(&bytes),
             table: bytes.len() as u64,
@@ -660,7 +772,7 @@ impl Ledger {
         let mut rows = Rows::of(rows, saved);
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
-        if let Ok(raw) = fs::read(dir.join(LOG)) {
+        if let Some(raw) = log {
             st.bytes = replay(&raw, (st.len, st.crc), &mut rows);
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
@@ -727,6 +839,7 @@ impl Ledger {
             version: VERSION,
             jobs: rows,
             marks: st.marks.rows(),
+            floor: st.floor,
         })
         .map_err(std::io::Error::other)?;
         let crc = crc32(&bytes);
@@ -738,7 +851,10 @@ impl Ledger {
             return Ok(());
         }
         // The table's bytes are on disk before the log that names them.
-        replace(dir, FILE, &bytes, true, durable)?;
+        // The directory is synced after the table's rename, whatever the caller asked: the log's rename follows and
+        // carries the folded records' facts, and a host crash must not keep that rename without this one (the marks
+        // of the old log would be in neither file).
+        replace(dir, FILE, &bytes, true, true)?;
         // A test's crash between the two files (`fault.rs`): the table is renamed and the process is
         // gone before its log is, which is the one window the pair is not written as one step.
         if crate::fault::at("ledger_fold_crash").as_deref() == Some("exit") {
@@ -863,6 +979,7 @@ fn replay(raw: &[u8], (len, crc): (u64, u32), rows: &mut Rows) -> u64 {
         match serde_json::from_slice::<Record>(body) {
             Ok(Record::Put(e)) => rows.put(e),
             Ok(Record::Del { scope, id }) => rows.del(&scope, &id),
+            Ok(Record::Mark { scope, name, run }) => rows.saved.raise(&scope, &name, run),
             Err(_) => {
                 rows.repair = true;
                 break;
@@ -902,7 +1019,7 @@ fn header(len: u64, crc: u32) -> std::io::Result<Vec<u8>> {
 
 /// Open the log for appending (once) and append `buf`. A log file that is not there is not recreated: a
 /// log with no header is one nothing can read, so the caller folds instead (`st.repair`).
-fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<()> {
+fn append(dir: &Path, st: &mut Log, buf: &[u8], durable: bool) -> std::io::Result<()> {
     if let Some(ms) = slow() {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
@@ -910,7 +1027,7 @@ fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<()> {
         // A log that is not there is made, header first: a state directory nothing has written yet
         // (a first job, or one that ran with `append` off) gets its log at its first change.
         if !dir.join(LOG).exists() {
-            replace(dir, LOG, &header(st.len, st.crc)?, false, false)?;
+            replace(dir, LOG, &header(st.len, st.crc)?, durable, durable)?;
         }
         let opened = fs::OpenOptions::new()
             .append(true)
@@ -928,7 +1045,11 @@ fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<()> {
         let _ = f.sync_all();
         std::process::exit(87);
     }
-    f.write_all(buf)
+    f.write_all(buf)?;
+    if durable {
+        f.sync_data()?;
+    }
+    Ok(())
 }
 
 /// A test's slow disk (`fault.rs`): every ledger write costs this long, on the thread that wrote it.
@@ -965,8 +1086,10 @@ fn replace(
         }
         drop(f);
         fs::rename(&tmp, dir.join(name))?;
-        if sync_dir {
+        if sync_dir && !cfg!(feature = "mut_ledger_replace_no_dir_fsync") {
             fs::File::open(dir)?.sync_all()?;
+            #[cfg(test)]
+            DIR_SYNCS.with(|c| c.set(c.get() + 1));
         }
         Ok(())
     };
@@ -975,6 +1098,12 @@ fn replace(
         let _ = fs::remove_file(&tmp);
     }
     r
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The syncs of a directory [`replace`] made on this thread: what a test counts.
+    static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// CRC-32 (the checksum gzip uses): each record and each table file is named by it, so a record cut
@@ -1041,7 +1170,7 @@ mod tests {
         ledger.forget();
         ledger.save(|| vec![row("a")]);
         ledger.save_whole(|| vec![row("a")]);
-        assert_eq!(ledger.claim(|| vec![row("a")]), Persist::Failed);
+        assert_eq!(ledger.claim(true, None, || vec![row("a")]), Persist::Failed);
         assert!(Ledger::at(dir.path()).load().is_empty());
     }
 
@@ -1071,5 +1200,81 @@ mod tests {
         let l = Ledger::at(dir.path());
         assert!(l.load().is_empty());
         assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
+    }
+
+    /// LG2-claim: a named start's mark is on disk when the claim returns, as a record appended to a log that sits
+    /// on a file, with no save after it. Red under `mut_claim_skips_named` (the start never claims) in the
+    /// binary's test; here the ledger's half: the claim alone is read back by a load.
+    #[test]
+    fn a_claimed_run_is_read_back_without_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.load();
+        // The first claim of a directory is a fold (no table to append to); the next is a record.
+        assert_eq!(
+            ledger.claim(false, Some(("s", "web", 1)), Vec::new),
+            Persist::Durable
+        );
+        assert_eq!(
+            ledger.claim(false, Some(("s", "web", 2)), Vec::new),
+            Persist::Durable
+        );
+        let l = Ledger::at(dir.path());
+        assert!(l.load().is_empty());
+        assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
+    }
+
+    /// LG2-floor: a table file that does not parse, is empty, or has a version this execd does not know is counted,
+    /// and raises the floor to at least the wall clock; a mark is never read as lower. Red under
+    /// `mut_corrupt_ledger_lowers`.
+    #[test]
+    fn a_ledger_that_cannot_be_read_raises_the_floor() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for bad in [&b"{not json"[..], b"", br#"{"version":99,"jobs":[]}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = Ledger::at(dir.path());
+            ledger.save(|| vec![named("a", "web", 5)]);
+            ledger.save_whole(|| vec![named("a", "web", 5)]);
+            std::fs::write(dir.path().join(FILE), bad).unwrap();
+            let before = unreadable_total();
+            let l = Ledger::at(dir.path());
+            assert!(l.load().is_empty());
+            assert!(unreadable_total() > before, "the loss is counted");
+            assert!(l.floor() >= now, "the floor is the wall clock");
+            // The next write is a fold: the floor is on disk, and a clean load keeps it.
+            assert_eq!(
+                l.claim(false, Some(("s", "web", 6)), Vec::new),
+                Persist::Durable
+            );
+            let again = Ledger::at(dir.path());
+            let before = unreadable_total();
+            again.load();
+            assert_eq!(unreadable_total(), before, "a clean ledger is not counted");
+            assert!(again.floor() >= now);
+        }
+    }
+
+    /// LG2-claim, host crash: the table's rename is followed by a sync of the directory, so the log's rename cannot
+    /// persist without it. Red under `mut_ledger_replace_no_dir_fsync`.
+    #[test]
+    fn a_fold_syncs_the_directory_after_each_table_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        let syncs = || DIR_SYNCS.with(std::cell::Cell::get);
+        let before = syncs();
+        ledger.save_whole(|| vec![named("a", "web", 1)]);
+        assert!(
+            syncs() > before,
+            "a whole write renamed the table without syncing its directory"
+        );
+        let before = syncs();
+        ledger.forget();
+        assert!(
+            syncs() > before,
+            "a forget renamed the table without syncing its directory"
+        );
     }
 }

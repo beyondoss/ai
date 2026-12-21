@@ -4,7 +4,7 @@ carries the job's output, and of a streamed (non-job) command as the control; an
 running job's write to its arrival at an attached client (`date +%s%N` prints the clock at the write,
 the client reads the same clock on arrival: one host, one clock).
 
-    benches/jobs_first_byte.py --bin /path/to/execd [--n 40] [--env K=V ...]
+    benches/jobs_first_byte.py --bin /path/to/execd [--n 40] [--env K=V ...] [--state]
 
 A job's output reaches a client through the job's spool file (execd tails it); a streamed command's
 through a pipe. Prints JSON: p50 and p95 in ms over `n` runs of each. Standard library only.
@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--n", type=int, default=40)
     ap.add_argument("--env", action="append", default=[])
+    ap.add_argument("--state", action="store_true",
+                    help="run with EXECD_STATE_DIR, and measure a named held start too (its run's claim is a synced append)")
     a = ap.parse_args()
     port = free_port()
     env = dict(os.environ)
@@ -78,6 +80,8 @@ def main():
     env["EXECD_LISTEN"] = f"127.0.0.1:{port}"
     with tempfile.TemporaryDirectory() as root:
         env["EXECD_ROOT"] = env["EXECD_HOME"] = root
+        if a.state:
+            env["EXECD_STATE_DIR"] = os.path.join(root, "ledger")
         p = subprocess.Popen([a.bin], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
         try:
@@ -90,17 +94,22 @@ def main():
             # Output at once, then the command stays alive past the first byte.
             script = "echo x; sleep 0.3"
 
-            def req(i, job):
+            def req(i, job, named=False):
                 r = {"command": "sh", "args": ["-c", script], "cwd": root, "timeout_ms": 60000, "stream": True}
                 if job:
                     r["job"] = {"op": "start", "scope": "b", "id": f"j{i}", "hold": True, "label": ""}
+                    if named:
+                        r["job"]["name"] = f"n{i}".replace("_", "-").lower()
                 return r
 
             out = {"bin": a.bin, "n": a.n}
-            for name, job in (("streamed_command", False), ("held_job_start", True)):
+            cases = [("streamed_command", False, False), ("held_job_start", True, False)]
+            if a.state:
+                cases.append(("held_job_start_named", True, True))
+            for name, job, named in cases:
                 for i in range(5):  # warm up
-                    first_byte(port, req(f"w{name}{i}", job))
-                xs = [first_byte(port, req(f"{name}{i}", job)) for i in range(a.n)]
+                    first_byte(port, req(f"w{name}{i}", job, named))
+                xs = [first_byte(port, req(f"{name}{i}", job, named)) for i in range(a.n)]
                 out[name] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
             # A job that is running and quiet writes once; a client attached to it times the arrival.
             xs = []
