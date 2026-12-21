@@ -70,7 +70,7 @@ pub(crate) mod usage;
 pub(crate) mod usage_file;
 
 // The binary's surface: what `main.rs` wires into the Pingora server.
-pub use admin::{AdminApp, BindAware, Binds};
+pub use admin::AdminApp;
 pub use capture_sink::{CaptureDrain, CaptureSink};
 pub use config::{AiConfig, ValidConfig};
 pub use metrics::Metrics;
