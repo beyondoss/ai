@@ -1055,7 +1055,7 @@ async fn upload_and_download_copy_trees_below_the_local_root_only() {
         cmd.env("SANDBOX_LOCAL_ROOT", &lroot);
         let client = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
         let peer = client.peer();
-        assert_eq!(peer.list_all_tools().await.unwrap().len(), 19);
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 20);
 
         let dest = format!("{}/dst", remote.display());
         let up = call(peer, "upload", json!({"local": "src", "remote_dir": dest})).await;
