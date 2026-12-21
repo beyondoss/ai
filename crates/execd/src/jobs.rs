@@ -57,7 +57,7 @@ use crate::term;
 use crate::times::{self, Times};
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
-mod logs;
+pub(crate) mod logs;
 
 /// `(scope, id)`: a job's address.
 pub(crate) type Key = kernel::Key;

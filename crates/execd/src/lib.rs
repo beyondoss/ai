@@ -46,7 +46,6 @@ pub use execd_jobs as job_kernel;
 /// (`crates/execd-wire`); `exec.rs` and `proc.rs` call it for each.
 #[doc(hidden)]
 pub use execd_wire as wire_kernel;
-pub use execd_wire::Access;
 mod jobs;
 mod ledger;
 pub mod log;
@@ -164,9 +163,9 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// the JSON that carries them, even at its worst, fits in that much again.
 pub const MAX_REQUEST_BYTES: usize = (64 * 1024 * 1024usize).div_ceil(3) * 4 + 2 * 1024 * 1024;
 
-/// What a request's credentials reach, from its headers alone: see [`Options::authorizer`]. Called
+/// Decides whether a request may run, from its headers alone: see [`Options::authorizer`]. Called
 /// inline on the connection's task, so it must be quick and must not block.
-pub type Authorizer = Arc<dyn Fn(&HeaderMap) -> Access + Send + Sync>;
+pub type Authorizer = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
 /// Decides whether a request may read every scope's logs, from its headers alone: see
 /// [`Options::log_grant`]. Called inline on the connection's task, so it must be quick and must not block.
@@ -266,19 +265,15 @@ pub struct Options {
     /// [`Self::insecure_no_auth`] says otherwise.
     pub bearer: Option<String>,
     /// The embedder's own authentication, instead of [`Self::bearer`]: every exec request and
-    /// every request selected for the route hook gets an [`Access`] from this check. `Deny` is
-    /// answered `401` (exactly as for a bad bearer); `Full` runs anything (what a bearer is);
-    /// `LogsOnly` runs the RPC's `logs` op, every scope's, and nothing else: every other op and every
-    /// `/v1/` route is answered `403 forbidden`, and the route hook is never called for it. The kernel decides ([`wire_kernel::permits`]), so a route added later is refused
-    /// to `LogsOnly` until the kernel says otherwise. Called once per request, before its
+    /// every request selected for the route hook must pass this check. A refusal is
+    /// answered `401` (exactly as for a bad bearer) otherwise. Called once per request, before its
     /// body is read. It counts as authentication for [`serve`]'s fail-closed rule, so a non-loopback
     /// listener needs no bearer with it. Setting both this and [`Self::bearer`] is a configuration
     /// error: [`serve`] returns `InvalidInput`. The binary has no way to set it.
     pub authorizer: Option<Authorizer>,
     /// The one exception to "an operation sees only the jobs of its own scope" (ADR 0005, L4): a `logs` request
     /// that sets `all_scopes` reads the output of every scope's named jobs when this returns `true` for its
-    /// headers (the embedder's own judgement, as for [`Self::authorizer`]: a sandbox's token, say), and for a
-    /// [`Access::LogsOnly`] request always (the reader's job; it needs no grant). A request
+    /// headers (the embedder's own judgement, as for [`Self::authorizer`]: a sandbox's token, say). A request
     /// that asks for `all_scopes` and is not granted is refused `403`, never narrowed to its own scope. `None`
     /// (the default, and the binary's only choice): nothing is granted and every `logs` request sees its own
     /// scope. Only the `logs` op consults it; no other op can read another scope.
@@ -665,6 +660,44 @@ impl Ctx {
     }
 }
 
+/// What the `logs` op asks, for a caller in this process ([`Handle::logs`]): the op's own members, with the
+/// same meaning. `scope` is the scope whose jobs are read; `None` reads every scope's, and each line then
+/// carries its `scope` (the in-process caller needs no `log_grant`).
+#[derive(Clone, Debug, Default)]
+pub struct LogsQuery {
+    pub scope: Option<String>,
+    /// Only these jobs' names (empty: every named job).
+    pub names: Vec<String>,
+    /// `stdout`, `stderr` or `both` (`None`).
+    pub stream: Option<String>,
+    /// Only lines containing this text (ANSI escapes ignored).
+    pub match_: Option<String>,
+    /// Only lines that are JSON objects whose top-level fields have these string values.
+    pub where_: Option<serde_json::Map<String, Value>>,
+    /// Keep the stream open for new lines.
+    pub follow: bool,
+    /// Where to resume: the text of a `{"cursor":..}` frame an earlier read gave.
+    pub cursor: Option<String>,
+    /// At most this many lines.
+    pub limit: Option<u64>,
+}
+
+/// A `logs` query execd refused: `400` (a malformed `stream`, `where` or `cursor`) or `409` (a cursor past a
+/// job's end), as the op would answer it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogsError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for LogsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "logs {}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for LogsError {}
+
 /// A running server.
 pub struct Handle {
     addr: SocketAddr,
@@ -677,6 +710,21 @@ pub struct Handle {
 impl Handle {
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The `logs` op without HTTP: the same reader the op runs (one implementation), for a host embedding
+    /// execd. The receiver yields the op's NDJSON frames in batches (each batch ends with a `{"cursor":..}`
+    /// frame naming exactly what it gave): a line is `{"t","name","run","stream","offset","line"[,"partial"][,"scope"]}`,
+    /// an event `{"event":"started"|"gap"|"exited","name","run",..}` (`gap` with `bytes`, `exited` with `code`
+    /// and `signal`), and a quiet follow gets `{}` heartbeats. The receiver ends when a non-follow query is
+    /// drained or its limit is met; dropping it ends a follow. A cursor past a job's end is [`LogsError`] `409`
+    /// when the query starts, or an `{"error":..}` frame if a follow meets it later. Must be called inside a
+    /// tokio runtime.
+    pub fn logs(
+        &self,
+        query: LogsQuery,
+    ) -> Result<tokio::sync::mpsc::Receiver<bytes::Bytes>, LogsError> {
+        jobs::logs::read(&self.ctx, query)
     }
 
     /// What the server is doing now.

@@ -846,61 +846,92 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
             "all_scopes is not granted to this request: a logs request sees its own scope",
         );
     }
-    let stream = match job.stream.as_deref() {
+    let follow = job.follow;
+    let query = crate::LogsQuery {
+        scope: (!job.all_scopes).then(|| job.scope),
+        names: job.names,
+        stream: job.stream,
+        match_: job.match_,
+        where_: job.where_,
+        follow,
+        cursor: job.cursor,
+        limit: job.limit,
+    };
+    let reader = match open(ctx, query) {
+        Ok(r) => r,
+        Err(e) => return http::error_response(e.status, &e.message),
+    };
+    let (resp, out) = http::stream_response();
+    let hold = req.hold.clone();
+    let sink = Sink::new(out, req.beat, None);
+    tokio::spawn(drive(reader, follow, hold, sink));
+    resp
+}
+
+/// The library's `logs`: the same reader as the op, for a caller in this process (no grant to ask: the caller
+/// chooses `scope: None` for every scope). The frames of the op, as NDJSON batches, until the query ends, or
+/// the receiver is dropped.
+pub(crate) fn read(
+    ctx: &Arc<Ctx>,
+    query: crate::LogsQuery,
+) -> Result<tokio::sync::mpsc::Receiver<Bytes>, crate::LogsError> {
+    let follow = query.follow;
+    let reader = open(ctx, query)?;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let sink = Sink::new(tx, ctx.opts.heartbeat, None);
+    tokio::spawn(drive(reader, follow, None, sink));
+    Ok(rx)
+}
+
+/// The query's reader, its cursor checked against the jobs it names. The one place `logs` is parsed.
+fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError> {
+    let bad = |status, message: &str| crate::LogsError {
+        status,
+        message: message.to_string(),
+    };
+    let stream = match q.stream.as_deref() {
         None | Some("" | "both") => [true, true],
         Some("stdout") => [true, false],
         Some("stderr") => [false, true],
-        Some(_) => return http::error_response(400, "stream is stdout, stderr or both"),
+        Some(_) => return Err(bad(400, "stream is stdout, stderr or both")),
     };
     let mut wh = Vec::new();
-    if let Some(m) = &job.where_ {
+    if let Some(m) = &q.where_ {
         for (k, v) in m {
             match v {
                 Value::String(s) => wh.push((k.clone(), s.clone())),
-                _ => {
-                    return http::error_response(
-                        400,
-                        "where takes strings: {\"field\": \"value\"}",
-                    );
-                }
+                _ => return Err(bad(400, "where takes strings: {\"field\": \"value\"}")),
             }
         }
     }
-    let cin = match job.cursor.as_deref().filter(|c| !c.is_empty()) {
+    let cin = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
         None => HashMap::new(),
-        Some(c) => match decode_cursor(c) {
-            Some(m) => m,
-            None => return http::error_response(400, "cursor is not one this endpoint gave"),
-        },
+        Some(c) => {
+            decode_cursor(c).ok_or_else(|| bad(400, "cursor is not one this endpoint gave"))?
+        }
     };
-    let needle = job
+    let needle = q
         .match_
         .as_deref()
         .filter(|m| !m.is_empty())
         .map(|m| memmem::Finder::new(m.as_bytes()).into_owned());
     let mut reader = Reader {
         ctx: ctx.clone(),
-        scope: (!job.all_scopes).then(|| job.scope.clone()),
+        scope: q.scope,
         want: Want {
-            names: job.names.clone(),
+            names: q.names,
             stream,
             needle,
             wh,
         },
-        limit: job.limit.filter(|&n| n > 0),
+        limit: q.limit.filter(|&n| n > 0),
         sent: 0,
         srcs: Vec::new(),
         cin,
         dirty: false,
     };
-    if let Err(why) = reader.discover() {
-        return http::error_response(409, &why);
-    }
-    let (resp, out) = http::stream_response();
-    let hold = req.hold.clone();
-    let sink = Sink::new(out, req.beat, None);
-    tokio::spawn(drive(reader, job.follow, hold, sink));
-    resp
+    reader.discover().map_err(|why| bad(409, &why))?;
+    Ok(reader)
 }
 
 async fn drive(mut r: Reader, follow: bool, hold: Option<Weak<Hold>>, mut sink: Sink) {
