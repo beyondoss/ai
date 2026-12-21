@@ -140,6 +140,49 @@ pub(crate) fn create(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
     }
 }
 
+/// Empty cgroups of finished one-shot commands, kept to be lent again: making and removing a cgroup
+/// per command costs more than the command (`mkdir` and `rmdir` of a cgroup are the slow calls).
+fn pool() -> &'static Mutex<Vec<Arc<Fence>>> {
+    static POOL: OnceLock<Mutex<Vec<Arc<Fence>>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// How many empty cgroups a server keeps: the commands it runs at once, in the common case.
+const POOL_MAX: usize = 16;
+
+/// A cgroup for the one-shot command `mark`: a kept empty one, else a new one ([`create`]).
+pub(crate) fn lease(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
+    let kept = locked(pool()).pop();
+    match kept {
+        Some(f) => {
+            locked(registry()).insert(mark.to_string(), f.clone());
+            Ok(f)
+        }
+        None => create(owner, mark),
+    }
+}
+
+/// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool;
+/// one that is not has its members killed and is removed, so nothing a command left is ever lent on.
+pub(crate) fn give_back(mark: &str) {
+    let f = locked(registry()).remove(mark);
+    let Some(f) = f else { return };
+    if f.empty() && locked(pool()).len() < POOL_MAX {
+        locked(pool()).push(f);
+    } else {
+        f.kill_and_remove();
+    }
+}
+
+/// Guards a one-shot's lease: given back on every way out.
+pub(crate) struct Lease<'a>(pub &'a str);
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        give_back(self.0);
+    }
+}
+
 /// The job's cgroup, if it has one that is up.
 pub(crate) fn of(mark: &str) -> Option<Arc<Fence>> {
     locked(registry()).get(mark).cloned()

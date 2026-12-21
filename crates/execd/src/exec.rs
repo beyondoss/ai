@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Sleep};
 
+use crate::fence;
 use crate::frame::{self, READ_BUF};
 use crate::http::{self, Line, Request, Resp};
 use crate::proc::{self, Proc, locked};
@@ -372,6 +373,23 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     } else {
         Stdio::null()
     });
+    // Everything the command starts is its, wherever it goes: it is born in a cgroup of its own, as a
+    // job is (`crate::fence`), so what it leaves behind is found and stopped even after `setsid`.
+    // Where none can be made (`crate::fence`, "Not fenced") only its group is found: no `EXECD_*`
+    // reaches a command, so there is no mark to find the rest by.
+    let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
+    let _fence = fence::Lease(&mark);
+    if let Ok(f) = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
+        match f.procs_for_child() {
+            Ok(p) => execd_cgroup::enter_on_spawn(&mut cmd, p),
+            Err(e) => {
+                crate::log_warn!(
+                    "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
+                );
+                fence::give_back(&mark);
+            }
+        }
+    }
     let mut proc = match proc::spawn(&mut cmd) {
         Ok(p) => p,
         // `Argument list too long` lands here: an ordinary result, as a shell reports it.
@@ -435,6 +453,11 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // The command is done. The readers take what its pipes hold, and give a pipe a descendant
     // holds open the grace before letting it go (`AfterExit`).
     exited.send_replace(true);
+    // The command's end is the answer's: what it started and left running is stopped now, and named,
+    // before the pipes are drained. A chatty one would otherwise keep them open (and the answer
+    // waiting) until it had written a full pipe more. The pipes then close, and the readers take
+    // what they hold.
+    let stopped = stop_background(proc.pg(), &mark).await;
     for r in readers.into_iter().flatten() {
         let _ = r.await;
     }
@@ -477,7 +500,83 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
             answer(127, &take(&out), e.to_string().as_bytes())
         }
     };
-    http::json_response(200, &payload)
+    http::json_response(200, &with_background(payload, &stopped))
+}
+
+/// A process the command left running when it ended, and which the answer stopped.
+pub(crate) struct Stopped {
+    pid: u32,
+    argv0: String,
+}
+
+/// The answer with its `background` field: present only when something was stopped, so an answer
+/// to a command that left nothing is byte-for-byte what it was.
+fn with_background(mut payload: Value, stopped: &[Stopped]) -> Value {
+    if !stopped.is_empty() {
+        payload["background"] = stopped
+            .iter()
+            .map(|s| json!({ "pid": s.pid, "argv0": s.argv0 }))
+            .collect();
+    }
+    payload
+}
+
+/// How long to wait for the stopped processes to leave: `SIGKILL` is delivered at once, so this
+/// bounds a process stuck in the kernel (uninterruptible sleep), which is then named all the same.
+const STOP_WAIT: Duration = Duration::from_millis(500);
+
+/// A one-shot command is one-shot: when it has ended, every process it started that is still alive
+/// (in its group, or gone from it by `setsid`, `timeout` or a double fork) is `SIGKILL`ed, and the
+/// answer names each. A server is a job's work (`POST /jobs`), not a one-shot's. Nothing is left
+/// running, so none of its output can be lost to the closed pipes.
+async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
+    // A fenced command's are one read of its cgroup's `cgroup.procs`; an unfenced one's, only when its
+    // group still exists, a scan of `/proc` off the runtime.
+    let alive = if fence::of(mark).is_some() {
+        proc::job_members(pg.id, mark)
+    } else if proc::group_exists(pg.id) {
+        proc::job_members_async(pg.id, mark).await
+    } else {
+        Vec::new()
+    };
+    if alive.is_empty() {
+        return Vec::new();
+    }
+    let stopped = proc::off_runtime(move || {
+        alive
+            .into_iter()
+            .map(|pid| Stopped {
+                pid,
+                argv0: argv0(pid),
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    proc::signal_job(pg, mark, nix::sys::signal::Signal::SIGKILL);
+    let t0 = Instant::now();
+    while t0.elapsed() < STOP_WAIT {
+        if proc::job_members_async(pg.id, mark).await.is_empty() {
+            return stopped;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    crate::log_warn!(
+        "one-shot: {} process(es) of the command did not leave {} ms after SIGKILL",
+        stopped.len(),
+        STOP_WAIT.as_millis()
+    );
+    stopped
+}
+
+/// The first word of `/proc/<pid>/cmdline`; empty for a process that is gone or a kernel thread.
+fn argv0(pid: u32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline")).map_or_else(
+        |_| String::new(),
+        |b| {
+            let first = b.split(|&c| c == 0).next().unwrap_or(&[]);
+            String::from_utf8_lossy(first).into_owned()
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

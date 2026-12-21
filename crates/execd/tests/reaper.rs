@@ -60,8 +60,9 @@ async fn orphans_are_reaped_and_awaited_statuses_survive_the_reaper() {
     let execd = Execd::start(&[], &[]);
     let addr = std::net::SocketAddr::V4(execd.addr);
     // An orphan is adopted by execd rather than by the host's init.
-    let req =
-        json!({ "command": "sh", "args": ["-c", "setsid sleep 1 & exit 0"], "timeout_ms": 30_000 });
+    // (A job: a one-shot's answer kills what its command left behind, so it would be gone at once.)
+    let req = json!({ "command": "sh", "args": ["-c", "setsid sleep 1 & exit 0"],
+        "job": { "op": "start", "id": "orphan", "hold": false, "scope": "reaper", "label": "x" } });
     post(addr, &[], &req).await;
     let deadline = Instant::now() + Duration::from_secs(5);
     while children(execd.pid()).is_empty() {
