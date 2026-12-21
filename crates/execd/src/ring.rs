@@ -625,6 +625,8 @@ impl Ring {
             let ends = ends_of(&self.tail[..FRAME_MAX], bits.as_deref());
             let made = self.made || spool::make_job_dir(&self.dir).is_ok();
             self.made = made;
+            // A test's disk that never answers a chunk's write (`EXECD_TEST_FAULT`).
+            crate::fault::park_blocking("chunk_before_write");
             let wrote = made && self.write_chunk(at, bits.as_deref());
             if wrote {
                 self.record_ends(at / FRAME_MAX as u64, ends);
@@ -741,6 +743,12 @@ impl Ring {
         }
     }
 
+    /// Whether [`Self::read`] of this window reads no file.
+    pub fn in_memory(&self, offset: u64, max: usize) -> bool {
+        let (from, want) = kernel::window(offset, self.base, self.end(), max);
+        want == 0 || from >= self.base + (self.files * FRAME_MAX) as u64
+    }
+
     /// Up to `max` bytes from `offset` (or from the oldest byte held, when that is later); where
     /// they start, and the absolute `(from, len)` ranges of them that came from stderr: ascending,
     /// disjoint, at most [`RANGES_MAX`] (the window is cut before the range that would exceed it).
@@ -751,7 +759,7 @@ impl Ring {
         let mut done = 0;
         // An ended job holds no descriptor: one open serves the whole read, not one a chunk.
         let idle: Option<File> = match self.layout {
-            Layout::Pack if self.pack.is_none() && self.files > 0 => {
+            Layout::Pack if self.pack.is_none() && !self.in_memory(offset, max) => {
                 spool::open_pack_ro(&self.dir.join(PACK)).ok()
             }
             _ => None,
@@ -768,6 +776,8 @@ impl Ring {
             #[allow(unused_assignments)]
             let mut side: Option<Vec<u8>> = None;
             let (n, bits): (usize, Option<&[u8]>) = if seg.disk {
+                // A test's disk that never answers a chunk's read.
+                crate::fault::park_blocking("chunk_before_read");
                 let dst = &mut out[done..done + seg.n];
                 match self.layout {
                     Layout::Pack => {

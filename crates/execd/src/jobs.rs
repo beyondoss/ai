@@ -52,12 +52,15 @@ use crate::notify::{self, Notifier, NotifyTarget};
 use crate::proc::{self, locked};
 use crate::refused::Refused;
 use crate::ring::Ring;
-use crate::tail::{self, Drained, Journal, Spool, Start, Tail};
+use crate::tail::{self, Drained, Journal, Spool, Start, Tail, Took};
 use crate::term;
 use crate::times::{self, Times};
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
 pub(crate) mod logs;
+pub(crate) mod output;
+
+use output::Output;
 
 /// `(scope, id)`: a job's address.
 pub(crate) type Key = kernel::Key;
@@ -87,13 +90,16 @@ pub(crate) struct Job {
     last: bool,
     /// The bytes of output the job's ring keeps: the server's retention, or the start's `retain_bytes`.
     retain: usize,
-    /// When each read of its output happened ([`Times`]); written with the ring.
-    times: Times,
     /// What the job runs, as `list` reports it.
     argv: Argv,
-    out: Ring,
-    /// Where its output goes while it runs ([`Spool`]), until it is removed.
-    spool: Option<Spool>,
+    /// The offsets of the first byte its output holds and of the next one, as the holder of `output`'s lock
+    /// last published them: every byte in `base..end` is readable there.
+    base: u64,
+    end: u64,
+    /// The output itself ([`output`]): never locked with this cell's lock held.
+    output: output::Shared,
+    /// Its spool's directory, which the ledger records, while it has one.
+    spool_dir: Option<std::path::PathBuf>,
     k: kernel::State,
     /// The latest `keep`'s `notify` (notify), if it carried one.
     pub notify: Option<NotifyTarget>,
@@ -326,8 +332,8 @@ impl Jobs {
                     &j.mark,
                     j.fence.as_deref(),
                     &j.k,
-                    j.spool.as_ref().map(Spool::dir),
-                    j.tombstoned.then(|| j.out.end()),
+                    j.spool_dir.as_deref(),
+                    j.tombstoned.then_some(j.end),
                     keeper,
                     j.idem.as_ref(),
                 )
@@ -427,26 +433,40 @@ impl Jobs {
     async fn remove(&self, ctx: &Arc<Ctx>, checked: &[(Key, JobCell)]) -> usize {
         let cells = locked(&self.map).take(checked);
         let taken = cells.len();
-        for sp in self.release(cells) {
-            sp.remove();
-        }
+        let outputs = self.release(cells);
+        // The files go on a thread of their own, after a batch still writing them ([`output::delete`]). A task,
+        // so a handler dropped here still deletes them, counted as work in flight until it has (RT5).
+        let deleted = (!outputs.is_empty()).then(|| {
+            let held = ctx.hold();
+            tokio::spawn(proc::off_runtime(move || {
+                for out in &outputs {
+                    output::delete(out);
+                }
+                drop(held);
+            }))
+        });
         self.bump();
         ctx.save_jobs().await;
+        if let Some(task) = deleted
+            && let Err(e) = task.await
+        {
+            crate::log_warn!("cannot delete a removed job's output: {e}");
+        }
         taken
     }
 
     /// The table's half of a removal, for cells already taken out of it: the kernel lets each go
     /// (`Ev::Taken`, the only step that sets `removed`), its callback is abandoned and its stdin
-    /// closed, and its spool is handed back. No I/O and no ledger write: the caller deletes the
-    /// spools and writes the ledger where that is cheap ([`sweep`], off the runtime thread) — which
+    /// closed, and its output is handed back if it has files. No I/O and no ledger write: the caller deletes
+    /// them and writes the ledger where that is cheap ([`sweep`], off the runtime thread) — which
     /// is what [`Self::remove`] does inline.
-    fn release(&self, cells: Vec<(Key, JobCell)>) -> Vec<Spool> {
-        let mut spools = Vec::new();
+    fn release(&self, cells: Vec<(Key, JobCell)>) -> Vec<output::Shared> {
+        let mut outputs = Vec::new();
         for (_, cell) in cells {
             let mut j = locked(&cell);
-            spools.extend(let_go(&mut j));
+            outputs.extend(let_go(&mut j));
         }
-        spools
+        outputs
     }
 
     /// Ask the retention sweeper to look at the table soon ([`start_retention`]). Coalescing: a
@@ -621,16 +641,16 @@ impl Why {
 }
 
 /// The kernel's `Taken` step for a cell the table has let go, and what the shell does with it: the
-/// callback is abandoned, stdin closed, the spool handed back. `removed` is set here, final, and it
+/// callback is abandoned, stdin closed, the output handed back if it has files. `removed` is set here, final, and it
 /// is what an `attach` that lost the race with a take answers `404` for; idempotent, so a second
 /// `Taken` (a retried release) does nothing.
-fn let_go(j: &mut Job) -> Option<Spool> {
+fn let_go(j: &mut Job) -> Option<output::Shared> {
     if let Act::Release { .. } = kernel::step(&mut j.k, Ev::Taken) {
         j.notifier = Notifier::removed();
         if let Some(s) = &j.stdin {
             s.close();
         }
-        return j.spool.take();
+        return j.spool_dir.take().map(|_| j.output.clone());
     }
     None
 }
@@ -680,7 +700,7 @@ fn decide(j: &Job, now: u64, ret: &Retention, p: Pressure) -> Step {
     let entry_due = !kept_last && ret.entry_ms > 0 && age_ms >= ret.entry_ms;
     // Output first, whatever the numbers say: an entry deadline never lets output outlive it.
     let output_due = entry_due || (!kept_last && ret.output_ms > 0 && age_ms >= ret.output_ms);
-    let holds = j.out.base < j.out.end() || j.spool.is_some();
+    let holds = j.base < j.end || j.spool_dir.is_some();
     let keyed = j.idem.is_some() && !cfg!(feature = "mut_retention_reaps_keyed");
     let reap = if entry_due {
         Some(Why::EntryTtl)
@@ -781,9 +801,9 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
         let j = locked(cell);
         if j.k.ended() {
             count += 1;
-            bytes += j.out.end() - j.out.base;
+            bytes += j.end - j.base;
             if j.last && j.name.is_some() {
-                last_bytes += j.out.end() - j.out.base;
+                last_bytes += j.end - j.base;
             }
         }
     }
@@ -792,8 +812,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
         bytes,
         ..Swept::default()
     };
-    let mut paths: Vec<std::path::PathBuf> = Vec::new();
-    let mut spools: Vec<Spool> = Vec::new();
+    let mut outputs: Vec<output::Shared> = Vec::new();
     {
         let mut table = locked(&jobs.map);
         for (key, cell, _) in &ended {
@@ -811,10 +830,11 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                     over_last: ret.bytes == 0 && last_bytes > LAST_RUNS_BYTES_MAX,
                 },
             );
-            let freed = j.out.end() - j.out.base;
+            let freed = j.end - j.base;
             let was_last = j.last && j.name.is_some();
             match step {
                 Step::Keep(why) => {
+                    drop(j);
                     if !matches!(why, Why::Running) {
                         sweep.keep(why);
                     }
@@ -828,13 +848,12 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                     }
                 }
                 Step::Tombstone(why) => {
-                    let files = j.out.evict_all();
-                    let spool = j.spool.take();
-                    j.times.drop_all();
+                    // A read is a gap from here; the bytes go with the files, below.
+                    j.base = j.end;
+                    j.spool_dir = None;
                     j.tombstoned = true;
+                    outputs.push(j.output.clone());
                     drop(j);
-                    paths.extend(files);
-                    spools.extend(spool);
                     bytes = bytes.saturating_sub(freed);
                     if was_last {
                         last_bytes = last_bytes.saturating_sub(freed);
@@ -879,7 +898,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                         continue;
                     }
                     debug_assert_eq!(gone.len(), 1);
-                    spools.extend(let_go(&mut j));
+                    outputs.extend(let_go(&mut j));
                     drop(j);
                     bytes = bytes.saturating_sub(freed);
                     if was_last {
@@ -926,11 +945,8 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                 // A test's crash between the durable marker and the unlinks.
                 std::process::exit(86);
             }
-            for sp in spools {
-                sp.remove();
-            }
-            for path in paths {
-                let _ = std::fs::remove_file(path);
+            for out in &outputs {
+                output::delete(out);
             }
         })
         .await;
@@ -981,7 +997,7 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Inst
             // Kept until the next run of its name: no deadline of its own (`decide`).
             continue;
         }
-        let holds = j.out.base < j.out.end() || j.spool.is_some();
+        let holds = j.base < j.end || j.spool_dir.is_some();
         let mut deadlines = Vec::with_capacity(2);
         if holds && ret.output_ms > 0 {
             deadlines.push(ret.output_ms);
@@ -1065,8 +1081,8 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         mark: &j.mark,
         name: j.name.as_deref(),
         num: j.k.num(),
-        output_end: j.out.end(),
-        output_start: j.out.base,
+        output_end: j.end,
+        output_start: j.base,
         pty: pty_of(j),
         run: j.run,
         seen: j.k.seen,
@@ -1076,21 +1092,83 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
     }
 }
 
-/// One `read` answer of `j`: the window, and the job's status beside it.
-fn read_answer(j: &Job, offset: u64, max: usize) -> Result<Bytes, serde_json::Error> {
-    let (from, data, ranges) = j.out.read(offset, max);
+/// The job's status as a `read` answers it beside its window, taken in one look at the cell.
+struct Status {
+    code: Option<i32>,
+    end: u64,
+    pty: Option<answer::Pty>,
+    signal: Option<i32>,
+    state: &'static str,
+}
+
+fn status_of(j: &Job) -> Status {
     let (state, code) = state_of(j);
-    let body = answer::ReadBody {
+    Status {
         code,
-        data: answer::B64(&data),
-        end: j.out.end(),
-        offset: from,
+        end: j.end,
         pty: pty_of(j),
         signal: j.k.signal(),
         state,
+    }
+}
+
+/// One `read` answer: the window, and the job's status beside it.
+fn read_answer(
+    s: Status,
+    (from, data, ranges): output::Window,
+) -> Result<Bytes, serde_json::Error> {
+    let body = answer::ReadBody {
+        code: s.code,
+        data: answer::B64(&data),
+        end: s.end,
+        offset: from,
+        pty: s.pty,
+        signal: s.signal,
+        state: s.state,
         stderr_ranges: &ranges,
     };
     answer::body(&body, data.len().div_ceil(3) * 4 + 512)
+}
+
+/// `read` of the job in `cell`. The mark is checked against this very job, under its lock (M1): another
+/// incarnation's mark finds no job, never the replacement's bytes. A window with no bytes is answered from the
+/// cell alone; one with bytes takes the output's lock and looks again, where the cell's numbers are the ring's.
+/// `None`: the read panicked.
+async fn read_job(
+    cell: &JobCell,
+    mark: &Option<String>,
+    offset: u64,
+    max: usize,
+) -> Option<Result<Bytes, serde_json::Error>> {
+    let gone = || Some(Ok(Bytes::from_static(answer::GONE)));
+    let empty = |j: &Job| {
+        let (from, want) = execd_ring::window(offset, j.base, j.end, max);
+        (want == 0).then(|| read_answer(status_of(j), (from, Vec::new(), Vec::new())))
+    };
+    let out = {
+        let j = locked(cell);
+        if !guard_ok(mark, &j.mark) {
+            return gone();
+        }
+        if let Some(body) = empty(&j) {
+            return Some(body);
+        }
+        j.output.clone()
+    };
+    let out = out.lock_owned().await;
+    let status = {
+        let j = locked(cell);
+        // The table let it go while this waited: its files may be next.
+        if j.k.removed {
+            return gone();
+        }
+        if let Some(body) = empty(&j) {
+            return Some(body);
+        }
+        status_of(&j)
+    };
+    let (_out, window) = output::read(out, offset, max).await?;
+    Some(read_answer(status, window))
 }
 
 /// `SIGTERM` the jobs (each `(pgid, mark)`), wait up to `grace` for them to empty, `SIGKILL` what is
@@ -1753,7 +1831,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                     return Refused::NoJob.resp();
                 }
                 let ok = kernel::mark_ok(&job.mark, &j.mark);
-                match kernel::attach_plan(ok, output, job.offset, j.out.end()) {
+                match kernel::attach_plan(ok, output, job.offset, j.end) {
                     Attach::Refuse => None,
                     Attach::Stream { from } => Some((
                         from,
@@ -1793,17 +1871,10 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
             let body = match jobs.get(&key(&job.id)) {
                 None => Ok(Bytes::from_static(answer::GONE)),
                 Some(cell) => {
-                    let j = locked(&cell);
-                    // The mark is checked against this very job, under its lock (M1): another
-                    // incarnation's mark finds no job, never the replacement's bytes.
-                    if guard_ok(&job.mark, &j.mark) {
-                        read_answer(
-                            &j,
-                            job.offset,
-                            usize::try_from(job.max).unwrap_or(usize::MAX),
-                        )
-                    } else {
-                        Ok(Bytes::from_static(answer::GONE))
+                    let max = usize::try_from(job.max).unwrap_or(usize::MAX);
+                    match read_job(&cell, &job.mark, job.offset, max).await {
+                        Some(body) => body,
+                        None => return answer::failed(),
                     }
                 }
             };
@@ -2614,13 +2685,19 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                             run: run.unwrap_or(0),
                             last: run.is_some(),
                             retain,
-                            times: Times::memory(),
                             argv: Argv {
                                 command: req.command.clone(),
                                 args: req.args.clone(),
                             },
-                            out: Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout()),
-                            spool: None,
+                            base: 0,
+                            end: 0,
+                            output: Output::new(Ring::new(
+                                retain,
+                                ctx.spool.new_job(),
+                                ctx.ring_layout(),
+                            ))
+                            .shared(),
+                            spool_dir: None,
                             k: kernel::State::new(epoch(), job.hold, pty),
                             notify: None,
                             notifier: Notifier::default(),
@@ -2739,14 +2816,21 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                 spool_dir = Some(sp.dir().to_path_buf());
                 {
                     let mut j = locked(&cell);
-                    // The ring's chunks live in the spool, which a restart reads again.
-                    j.out = Ring::new(j.retain, sp.ring_dir(), ctx.ring_layout())
+                    // The ring's chunks live in the spool, which a restart reads again. A new output, not a
+                    // locked one: nothing has been written to the old.
+                    let ring = Ring::new(j.retain, sp.ring_dir(), ctx.ring_layout())
                         .holding(sp.guard())
                         .kept();
-                    j.times = x;
-                    j.spool = Some(sp);
+                    j.spool_dir = Some(sp.dir().to_path_buf());
+                    j.output = Output {
+                        ring,
+                        times: x,
+                        journal: Some(journal),
+                        spool: Some(sp),
+                    }
+                    .shared();
                 }
-                tail = Some((t, journal));
+                tail = Some(t);
             }
             Err(e) => {
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
@@ -2827,7 +2911,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     ctx.jobs.bump_activity();
     ctx.save_jobs().await;
 
-    let tail = tail.map(|(t, journal)| Tailing::start(ctx, &cell, t, journal));
+    let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
     match lead {
         Lead::Proc(proc) => {
             tokio::spawn(supervise(
@@ -3103,8 +3187,8 @@ struct Tailing {
     ctx: Arc<Ctx>,
     cell: JobCell,
     tail: Mutex<Tail>,
-    /// The unfinished chunk, on disk beside the ring ([`Journal`]).
-    journal: Mutex<Journal>,
+    /// The job's output, which this writes.
+    out: output::Shared,
     done: tokio_util::sync::CancellationToken,
     /// What a write to the job's files wakes (the task, or its hot lane's thread).
     wake: Arc<tail::Wake>,
@@ -3115,14 +3199,13 @@ impl Tailing {
         ctx: &Arc<Ctx>,
         cell: &JobCell,
         tail: Tail,
-        journal: Journal,
     ) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let wake = tail.wake.clone();
         let t = Arc::new(Self {
             ctx: ctx.clone(),
             cell: cell.clone(),
             tail: Mutex::new(tail),
-            journal: Mutex::new(journal),
+            out: locked(cell).output.clone(),
             done: tokio_util::sync::CancellationToken::new(),
             wake: wake.clone(),
         });
@@ -3295,38 +3378,46 @@ impl Tailing {
                 gated = true;
                 tail_gate();
             }
-            // The cell stays locked from the kernel's `Push` to the journal's write: a removal
-            // (`let_go`, `Ev::Taken`) takes the same lock, so it lands before this batch's step (the
-            // step answers `Discard`, nothing is written) or after its journal write, and the spool is
-            // deleted only after `let_go`. A journal write that ran after the unlinks could re-create
-            // `journal` in a directory `remove_dir_all` had already listed, and leave it behind.
-            let mut j = locked(&self.cell);
-            if kernel::step(&mut j.k, Ev::Push) == Act::Discard {
-                return false;
+            // The output stays locked from the kernel's `Push` to the journal's write: a removal marks the cell
+            // and then deletes under this lock ([`output::delete`]), so it lands before this batch's step (the
+            // step answers `Discard`, nothing is written) or waits for its journal write. A journal write that
+            // ran after the unlinks could re-create `journal` in a directory `remove_dir_all` had already listed,
+            // and leave it behind. The cell itself is locked only to ask and, below, to publish.
+            let mut out = output::lock_blocking(&self.out);
+            {
+                let mut j = locked(&self.cell);
+                // A tombstoned job's output was dropped: nothing more of it is kept.
+                if kernel::step(&mut j.k, Ev::Push) == Act::Discard || j.tombstoned {
+                    return Took::Gone;
+                }
             }
-            let before = j.out.chunks_flushed();
+            let o = &mut *out;
+            let before = o.ring.chunks_flushed();
             // The read's time first (LG4): every byte on disk anywhere has its entry on disk, or the one before
             // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
-            let (at, base) = (j.out.end(), j.out.base);
-            j.times.record(at, times::now_ns());
-            j.out.push(data, stderr);
-            if j.out.base != base {
-                let b = j.out.base;
-                j.times.trim(b);
+            let (at, base) = (o.ring.end(), o.ring.base);
+            o.times.record(at, times::now_ns());
+            o.ring.push(data, stderr);
+            if o.ring.base != base {
+                o.times.trim(o.ring.base);
             }
-            let (tail_len, flushed) = (j.out.tail_len(), j.out.chunks_flushed() > before);
+            let (tail_len, flushed) = (o.ring.tail_len(), o.ring.chunks_flushed() > before);
             if cfg!(feature = "mut_journal_after_let_go") {
-                // The order #810 removed: the cell is let go of before the journal is written.
-                drop(j);
+                // The order #810 removed: the output is let go of before the journal is written.
+                self.publish(&out);
+                drop(out);
                 crate::fault::park_blocking("journal_before_record");
-                locked(&self.journal).record(stderr, data, tail_len);
-                self.ctx.jobs.bump();
-                return true;
+                out = output::lock_blocking(&self.out);
+            } else {
+                // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
+                crate::fault::park_blocking("journal_before_record");
             }
-            // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
-            crate::fault::park_blocking("journal_before_record");
-            // Before the spool's bytes are returned (the batch punches after this returns).
-            locked(&self.journal).record(stderr, data, tail_len);
+            // Before the spool's bytes are returned (the batch punches after this returns), and only if the
+            // journal took them.
+            let held = out
+                .journal
+                .as_mut()
+                .is_none_or(|journal| journal.record(stderr, data, tail_len));
             // A test's crash with the journal's advance on disk and the chunk it names not
             // (`EXECD_TEST_FAULT`, debug builds only; nothing in a shipped build). Only after a
             // flush: a record that followed no flush has advanced nothing.
@@ -3334,12 +3425,23 @@ impl Tailing {
                 && cfg!(debug_assertions)
                 && crate::fault::at("pack_torn_after_journal").is_some()
             {
-                j.out.lose_pack_tail();
+                out.ring.lose_pack_tail();
             }
-            drop(j);
+            // After the journal: no client is told of a byte a restart could put at another offset.
+            self.publish(&out);
+            drop(out);
             self.ctx.jobs.bump();
-            true
+            if held { Took::Held } else { Took::Unheld }
         })
+    }
+
+    /// Tell the cell what the ring holds. The caller holds the output's lock.
+    fn publish(&self, out: &Output) {
+        let mut j = locked(&self.cell);
+        if !j.tombstoned {
+            j.base = out.ring.base;
+            j.end = out.ring.end();
+        }
     }
 }
 
@@ -3449,10 +3551,7 @@ async fn supervise_term(
         });
     }
     let status = exit.await.ok().flatten().or_else(|| {
-        let dir = locked(&cell)
-            .spool
-            .as_ref()
-            .map(|s| s.dir().to_path_buf())?;
+        let dir = locked(&cell).spool_dir.clone()?;
         term::read_status(&dir)
     });
     // No status at all (the keeper died before it wrote one): the shell's exit is unknown, so it is
@@ -3506,9 +3605,8 @@ async fn supervise_after(
         let _ = task.await;
         // Nothing writes the ring again, so its handle on the chunks goes: an ended job holds no
         // descriptor (ARCHITECTURE.md, Bounds), and a read opens the file once a read.
-        let mut j = locked(cell);
-        j.out.close_pack();
-        j.times.close();
+        let out = locked(cell).output.clone();
+        out.lock().await.close();
     }
     drop(exits);
     // Nothing is left in the job's cgroup: it goes.
@@ -3708,6 +3806,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         if let Some(sp) = &spool {
             adopted.push(sp.dir().to_path_buf());
         }
+        let (tail, journal) = match tail {
+            Some((t, j)) => (Some(t), Some(j)),
+            None => (None, None),
+        };
+        let spool_dir = spool.as_ref().map(|s| s.dir().to_path_buf());
         let cell: JobCell = Arc::new(Mutex::new(Job {
             mark: e.mark.clone(),
             fence: fence_path,
@@ -3717,13 +3820,20 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             run: e.run,
             last: e.name.is_some(),
             retain,
-            times,
             argv: Argv {
                 command: e.command.clone(),
                 args: e.args.clone(),
             },
-            out,
-            spool,
+            base: out.base,
+            end: out.end(),
+            output: Output {
+                ring: out,
+                times,
+                journal,
+                spool,
+            }
+            .shared(),
+            spool_dir,
             k: state,
             notify: None,
             notifier: Notifier::default(),
@@ -3764,7 +3874,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         }
         if let Some(pg) = pg {
             ctx.groups.insert(pg, Kind::Job);
-            let tail = tail.map(|(t, j)| Tailing::start(ctx, &cell, t, j));
+            let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
             let open = matches!(locked(&cell).k.term, Term::Open { .. });
             match conn {
                 // An adopted terminal: its keeper still holds the master, the count of what landed
@@ -3810,16 +3920,15 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                     tokio::spawn(supervise_adopted(ctx.clone(), cell, key, pg, tail));
                 }
             }
-        } else if let Some((t, j)) = tail {
+        } else if let Some(t) = tail {
             // Restored ended: nothing writes the files now. One last read puts what the old execd had not yet
             // consumed into the ring, then the chunks' handle closes, as an ended job's does.
-            let (t, task) = Tailing::start(ctx, &cell, t, j);
+            let (t, task) = Tailing::start(ctx, &cell, t);
             tokio::spawn(async move {
                 t.done.cancel();
                 let _ = task.await;
-                let mut j = locked(&cell);
-                j.out.close_pack();
-                j.times.close();
+                let out = locked(&cell).output.clone();
+                out.lock().await.close();
             });
         }
     }
@@ -3969,9 +4078,8 @@ async fn supervise_adopted(
         t.done.cancel();
         let _ = task.await;
         // An ended job holds no descriptor: the chunks' handle goes with the last write.
-        let mut j = locked(&cell);
-        j.out.close_pack();
-        j.times.close();
+        let out = locked(&cell).output.clone();
+        out.lock().await.close();
     }
     {
         let mut j = locked(&cell);
@@ -4128,59 +4236,93 @@ async fn follow(
     loop {
         changed.mark_unchanged();
         enum Next {
+            /// Bytes to read, up to this end.
+            Data(u64),
             Frame(Bytes),
             End(i32, Option<i32>, u64),
             Wait,
             Missing,
         }
-        let next = match bound(ctx, key, attached) {
-            None => Next::Missing,
-            Some(cell) => {
-                let j = locked(&cell);
-                let total = j.out.end();
-                // A status-only stream is never behind: it sends no bytes and no gap (M7).
-                let (at, frame) =
-                    kernel::stream_next(output, &j.k, sent, j.out.base, total, shell_told);
-                sent = at;
-                match frame {
-                    Follow::Gap(n) => {
-                        sent = j.out.base;
-                        Next::Frame(frame::json(&json!({ "gap": n })))
-                    }
-                    Follow::Data => {
-                        let (_, mut piece, ranges) = j.out.read(sent, FRAME_MAX);
-                        // A frame never spans a stream change: it is the stderr run at its start,
-                        // or the stdout before the first stderr run.
-                        let mut key = "stdout";
-                        if let Some(&(a, n)) = ranges.first() {
-                            if a == sent {
-                                key = "stderr";
-                                piece.truncate(usize::try_from(n).unwrap_or(usize::MAX));
-                            } else {
-                                piece.truncate(usize::try_from(a - sent).unwrap_or(usize::MAX));
-                            }
+        // The output's lock, taken only when the kernel says there are bytes to send, and then the decision is
+        // made again under it, where the cell's numbers are the ring's.
+        let mut held: Option<output::Guard> = None;
+        let next = loop {
+            let want = match bound(ctx, key, attached) {
+                None => break Next::Missing,
+                Some(cell) => {
+                    let j = locked(&cell);
+                    let total = j.end;
+                    // A status-only stream is never behind: it sends no bytes and no gap (M7).
+                    let (at, frame) =
+                        kernel::stream_next(output, &j.k, sent, j.base, total, shell_told);
+                    match (frame, &held) {
+                        (Follow::Data, None) => j.output.clone(),
+                        (Follow::Data, Some(_)) => {
+                            sent = at;
+                            break Next::Data(total);
                         }
-                        if piece.is_empty() {
-                            // The chunk went away under us: the rest is a gap.
-                            let n = total - sent;
-                            sent = total;
-                            Next::Frame(frame::json(&json!({ "gap": n })))
-                        } else {
-                            sent += piece.len() as u64;
-                            Next::Frame(frame::output(key, &piece))
+                        (Follow::Gap(n), _) => {
+                            sent = j.base;
+                            break Next::Frame(frame::json(&json!({ "gap": n })));
+                        }
+                        (Follow::ShellExit(c), _) => {
+                            sent = at;
+                            shell_told = true;
+                            break Next::Frame(frame::json(&json!({ "shell_exit": c })));
+                        }
+                        // The end time is the one `info` and `list` report: one read of the kernel's phase.
+                        (Follow::End(c, signal), _) => break Next::End(c, signal, j.k.ended_at()),
+                        (Follow::Wait, _) => {
+                            sent = at;
+                            break Next::Wait;
                         }
                     }
-                    Follow::ShellExit(c) => {
-                        shell_told = true;
-                        Next::Frame(frame::json(&json!({ "shell_exit": c })))
-                    }
-                    // The end time is the one `info` and `list` report: one read of the kernel's phase.
-                    Follow::End(c, signal) => Next::End(c, signal, j.k.ended_at()),
-                    Follow::Wait => Next::Wait,
+                }
+            };
+            // A batch stuck on the disk holds it: the client still hears from the stream.
+            tokio::select! {
+                g = want.lock_owned() => held = Some(g),
+                r = sink.quiet() => {
+                    r?;
+                    sink.put(frame::heartbeat()).await?;
                 }
             }
         };
+        let next = match (next, held) {
+            (Next::Data(total), Some(out)) => {
+                let Some((_out, (_, mut piece, ranges))) = output::read(out, sent, FRAME_MAX).await
+                else {
+                    let _ = sink
+                        .put_final(frame::json(&json!({ "error": "cannot read the output" })))
+                        .await;
+                    return Ok(StreamEnd::Finished);
+                };
+                // A frame never spans a stream change: it is the stderr run at its start,
+                // or the stdout before the first stderr run.
+                let mut key = "stdout";
+                if let Some(&(a, n)) = ranges.first() {
+                    if a == sent {
+                        key = "stderr";
+                        piece.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+                    } else {
+                        piece.truncate(usize::try_from(a - sent).unwrap_or(usize::MAX));
+                    }
+                }
+                if piece.is_empty() {
+                    // The chunk went away under us: the rest is a gap.
+                    let n = total - sent;
+                    sent = total;
+                    Next::Frame(frame::json(&json!({ "gap": n })))
+                } else {
+                    sent += piece.len() as u64;
+                    Next::Frame(frame::output(key, &piece))
+                }
+            }
+            (next, _) => next,
+        };
         match next {
+            // Read above, under the output's lock.
+            Next::Data(_) => {}
             Next::Frame(f) => sink.put(f).await?,
             Next::End(c, signal, ended) => {
                 // As a stream reports it: `signal` in place of `exit_code` for a death by signal, and
@@ -4304,15 +4446,17 @@ mod retention_policy_tests {
             run: 0,
             last: false,
             retain: 1024,
-            times: Times::memory(),
             argv: Argv::default(),
+            base: 0,
+            end: 0,
             // A ring that touches no file until something is pushed into it.
-            out: Ring::new(
+            output: Output::new(Ring::new(
                 1024,
                 std::path::PathBuf::from("/nonexistent/job"),
                 crate::ring::Layout::PerChunk,
-            ),
-            spool: None,
+            ))
+            .shared(),
+            spool_dir: None,
             k,
             notify: None,
             notifier: Notifier::default(),
@@ -4327,7 +4471,7 @@ mod retention_policy_tests {
     /// file (a chunk is written only at 64 KiB).
     fn holding(at: u64) -> Job {
         let mut j = job(ended(at));
-        j.out.push(b"out", false);
+        j.push(b"out", false);
         j
     }
 
@@ -4655,8 +4799,8 @@ mod answer_tests {
             "fenced": j.fence.is_some(),
             "command": j.argv.command,
             "args": j.argv.args,
-            "outputStart": j.out.base,
-            "outputEnd": j.out.end(),
+            "outputStart": j.base,
+            "outputEnd": j.end,
             "state": state,
             "code": code,
             "kept": j.k.kept(),
@@ -4674,12 +4818,12 @@ mod answer_tests {
 
     fn old_read(j: &Job, offset: u64, max: usize) -> Value {
         let (state, code) = old_state_of(j);
-        let (from, data, ranges) = j.out.read(offset, max);
+        let (from, data, ranges) = j.window(offset, max);
         let mut body = json!({
             "state": state,
             "code": code,
             "offset": from,
-            "end": j.out.end(),
+            "end": j.end,
             "data": base64::engine::general_purpose::STANDARD.encode(&data),
         });
         if !ranges.is_empty() {
@@ -4708,18 +4852,20 @@ mod answer_tests {
             run: 0,
             last: false,
             retain: 1024,
-            times: Times::memory(),
             argv: Argv {
                 command: "bash".into(),
                 args: vec!["-lc".into(), "cargo test --workspace".into()],
             },
+            base: 0,
+            end: 0,
             // A ring that touches no file until a chunk is full.
-            out: Ring::new(
+            output: Output::new(Ring::new(
                 1024,
                 std::path::PathBuf::from("/nonexistent/job"),
                 crate::ring::Layout::PerChunk,
-            ),
-            spool: None,
+            ))
+            .shared(),
+            spool_dir: None,
             k,
             notify: None,
             notifier: Notifier::default(),
@@ -4744,7 +4890,7 @@ mod answer_tests {
         let mut out: Vec<(&'static str, Job)> = Vec::new();
 
         let mut j = job();
-        j.out.push(b"hello\n", false);
+        j.push(b"hello\n", false);
         j.k.seen = 6;
         out.push(("running with output read", j));
 
@@ -4777,15 +4923,16 @@ mod answer_tests {
 
         let mut j = job();
         j.k.phase = ended(0, None, 1_700_000_100);
-        j.out.push(b"out:", false);
-        j.out.push(b"err", true);
-        j.out.push(b"\n", false);
+        j.push(b"out:", false);
+        j.push(b"err", true);
+        j.push(b"\n", false);
         out.push(("ended, both streams", j));
 
         let mut j = job();
         j.k.phase = ended(3, None, 1_700_000_200);
-        j.out.push(b"dropped\n", false);
-        j.out.evict_all();
+        j.push(b"dropped\n", false);
+        j.output.try_lock().unwrap().ring.evict_all();
+        j.base = j.end;
         j.tombstoned = true;
         out.push(("tombstoned output", j));
 
@@ -4908,10 +5055,10 @@ mod answer_tests {
                 (2, 5),
                 (3, 7),
                 (u64::MAX, 64),
-                (j.out.end(), 16),
+                (j.end, 16),
             ];
             for (offset, max) in windows {
-                let new = read_answer(&j, offset, max).unwrap();
+                let new = read_answer(status_of(&j), j.window(offset, max)).unwrap();
                 assert_eq!(
                     String::from_utf8(new.to_vec()).unwrap(),
                     old_read(&j, offset, max).to_string(),

@@ -704,6 +704,158 @@ async fn a_stuck_output_write_does_not_stall_an_unrelated_caller() {
     wipe(&e).await;
 }
 
+// ---- a disk that stops answering under one job's output, and everyone else ----
+
+/// The hold seams (`EXECD_TEST_FAULT` `<point>=<file>`, `fault::park_blocking`): armed when the test says, so
+/// another job can be made first.
+struct Hold {
+    _dir: tempfile::TempDir,
+    fault: PathBuf,
+    held: PathBuf,
+}
+
+/// The longest execd holds a parked step (`fault::PARK_MAX`): everything a test asserts about a held step
+/// must be over well before it.
+const PARKS_FOR: Duration = Duration::from_secs(5);
+
+impl Hold {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fault = dir.path().join("fault");
+        std::fs::write(&fault, "").unwrap();
+        let held = dir.path().join("hold");
+        Self {
+            _dir: dir,
+            fault,
+            held,
+        }
+    }
+
+    fn env(&self) -> (&'static str, &str) {
+        ("EXECD_TEST_FAULT", self.fault.to_str().unwrap())
+    }
+
+    fn arm(&self, point: &str) {
+        std::fs::write(&self.held, b"").unwrap();
+        std::fs::write(&self.fault, format!("{point}={}\n", self.held.display())).unwrap();
+    }
+
+    async fn parked(&self) -> Instant {
+        let parked = self.held.with_extension("parked");
+        until("the step held on the disk", || async { parked.exists() }).await;
+        Instant::now()
+    }
+
+    fn release(&self) {
+        std::fs::write(&self.fault, "").unwrap();
+        let _ = std::fs::remove_file(&self.held);
+    }
+}
+
+/// With one job's disk step held: `list`, a `read` of another job and of the held one (nothing is published
+/// yet), and `/livez` are each answered promptly, while the step is still held.
+async fn the_rest_is_served(e: &Execd, since: Instant, held_reads_empty: bool) {
+    let within = Duration::from_secs(2);
+    let list = try_call(e, job_op(json!({ "op": "list" })), within)
+        .await
+        .expect("`list` was not answered while one job's disk was stuck");
+    assert_eq!(list.json()["jobs"].as_array().unwrap().len(), 2);
+    let other = tokio::time::timeout(within, read(e, "other", 0))
+        .await
+        .expect("a `read` of another job was not answered");
+    assert_eq!(other.data, b"other\n");
+    if held_reads_empty {
+        let held = tokio::time::timeout(within, read(e, "slow", 0))
+            .await
+            .expect("a `read` with nothing published was not answered");
+        assert_eq!(
+            (held.end, held.data.len()),
+            (0, 0),
+            "an end with no bytes behind it"
+        );
+    }
+    assert_eq!(livez_within(e, within).await, Some(200));
+    assert!(
+        since.elapsed() < PARKS_FOR - Duration::from_secs(1),
+        "the hold may have expired before the answers: they prove nothing"
+    );
+}
+
+async fn other_job(e: &Execd) {
+    assert_eq!(start_job(e, "other", "echo other").await.status, 200);
+    until("the other job ended", || async {
+        read(e, "other", 0).await.state == "ended"
+    })
+    .await;
+}
+
+/// A stuck **journal** write. Red when the batch holds the job's cell across it: `list` takes every cell's
+/// lock on the runtime, and the whole server stops.
+#[tokio::test]
+async fn a_stuck_journal_write_does_not_stall_list_or_another_jobs_read() {
+    let hold = Hold::new();
+    let e = Execd::start(&[], &[hold.env()]);
+    other_job(&e).await;
+    hold.arm("journal_before_record");
+    assert_eq!(start_job(&e, "slow", CHATTER).await.status, 200);
+    let since = hold.parked().await;
+    the_rest_is_served(&e, since, true).await;
+    hold.release();
+    until("the job's output", || async {
+        read(&e, "slow", 0).await.end >= 8
+    })
+    .await;
+    wipe(&e).await;
+}
+
+/// A stuck **chunk** write (the ring's flush of 64 KiB). Red as above.
+#[tokio::test]
+async fn a_stuck_chunk_write_does_not_stall_list_or_another_jobs_read() {
+    let hold = Hold::new();
+    let e = Execd::start(&[], &[hold.env()]);
+    other_job(&e).await;
+    hold.arm("chunk_before_write");
+    let job = start_job(&e, "slow", "head -c 65536 /dev/zero; exec sleep 30").await;
+    assert_eq!(job.status, 200);
+    let since = hold.parked().await;
+    the_rest_is_served(&e, since, false).await;
+    hold.release();
+    until("the job's output", || async {
+        read(&e, "slow", 0).await.end == 65536
+    })
+    .await;
+    wipe(&e).await;
+}
+
+/// A stuck **chunk read**: a `read` of bytes on disk. Red under `mut_ring_read_inline` (the read runs on the
+/// runtime's thread).
+#[tokio::test]
+async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
+    let hold = Hold::new();
+    let e = Execd::start(&[], &[hold.env()]);
+    other_job(&e).await;
+    assert_eq!(
+        start_job(&e, "slow", "head -c 200000 /dev/zero")
+            .await
+            .status,
+        200
+    );
+    until("the job ended", || async {
+        read(&e, "slow", 199_999).await.state == "ended"
+    })
+    .await;
+    hold.arm("chunk_before_read");
+    let a = addr(&e);
+    let request = job_op(json!({ "op": "read", "id": "slow", "offset": 0, "max": 100 }));
+    let stuck = tokio::spawn(async move { post(a, &[], &request).await });
+    let since = hold.parked().await;
+    the_rest_is_served(&e, since, false).await;
+    assert!(!stuck.is_finished(), "the held read answered");
+    hold.release();
+    assert_eq!(stuck.await.unwrap().status, 200);
+    wipe(&e).await;
+}
+
 /// A job with a reader attached drains on a hot lane (a thread of its own, holding a disk-writer permit).
 /// With the disk stuck again, the lane is what is stuck: an unrelated caller, and a command, are served
 /// (the same isolation as the pool's). Red under `mut_tail_write_inline`'s path only for the unwatched

@@ -1,6 +1,7 @@
 //! The `logs` op (ADR 0005, L3 to L7): the output of a scope's named jobs, as lines, merged by time, filtered,
 //! resumable by a cursor, optionally followed. Nothing here is a second store: it reads each job's ring
-//! ([`crate::ring::Ring`]) and its time index ([`crate::times::Times`]) where they are, under the job's own lock.
+//! ([`crate::ring::Ring`]) and its time index ([`crate::times::Times`]) where they are, under the job's output lock
+//! ([`super::output`]).
 //!
 //! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline, its identity the job's mark, its
 //! run and the offset of its first byte (L7). A line over [`PART_MAX`] is split into parts of at most that many
@@ -52,6 +53,7 @@ use memchr::memmem;
 use serde::Serialize;
 use serde_json::Map;
 
+use super::output::Output;
 use super::*;
 use crate::http::Hold;
 
@@ -164,6 +166,9 @@ pub(crate) fn strip_ansi(line: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// What times a job's line: its time index, and when it started.
+type When<'a> = (&'a Times, u64);
 
 /// One job of the query: where its two streams are, what is ready from them, and what it has told.
 struct Src {
@@ -283,54 +288,90 @@ impl Src {
     }
 
     /// For each stream, whether the ring knows its bytes begin a line at `at`: only the ring's base is known.
-    fn line_starts(j: &Job, at: u64) -> [bool; 2] {
-        [OUT, ERR].map(|s| at == j.out.base && j.out.line_start(s == ERR))
+    fn line_starts(out: &Output, at: u64) -> [bool; 2] {
+        [OUT, ERR].map(|s| at == out.ring.base && out.ring.line_start(s == ERR))
     }
 
-    /// One ring read, under the job's lock. `true`: something was read or decided; `false`: nothing more now.
-    fn fill(&mut self, w: &Want) -> bool {
-        let cell = self.cell.clone();
-        let j = locked(&cell);
-        if j.removed {
-            self.gone = true;
-            return false;
-        }
-        let (base, end) = (j.out.base, j.out.end());
+    /// One ring read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
+    /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
+    /// under it, where its numbers are the ring's.
+    async fn fill(&mut self, w: &Want) -> bool {
+        let out = {
+            let j = locked(&self.cell);
+            if j.removed {
+                self.gone = true;
+                return false;
+            }
+            let behind = !matches!(cursor_resume(self.at, j.base, j.end), Cursor::Next(_));
+            if !behind && self.at >= j.end && !(self.fin.is_none() && j.k.ended()) {
+                drop(j);
+                self.caught_up();
+                return false;
+            }
+            j.output.clone()
+        };
+        let out = out.lock_owned().await;
+        let (base, end, started) = {
+            let j = locked(&self.cell);
+            if j.removed {
+                self.gone = true;
+                return false;
+            }
+            (j.base, j.end, j.k.started)
+        };
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
-            Cursor::Gap { next, .. } => self.evict(w, next, Self::line_starts(&j, next)),
+            Cursor::Gap { next, .. } => self.evict(w, next, Self::line_starts(&out, next)),
             // A cursor past the end was refused at the open; the ring never shrinks, so this is a job that restarted
             // from nothing. Begin at what it has.
-            Cursor::Ahead => self.evict(w, base, Self::line_starts(&j, base)),
+            Cursor::Ahead => self.evict(w, base, Self::line_starts(&out, base)),
         }
         let mut progressed = false;
-        if self.at < end {
-            let (from, data, ranges) = j.out.read(self.at, CHUNK);
+        let out = if self.at < end {
+            let Some((out, (from, data, ranges))) = output::read(out, self.at, CHUNK).await else {
+                crate::log_warn!("logs: cannot read the output of job {}", self.name);
+                self.evict(w, end, [false; 2]);
+                return true;
+            };
             if data.is_empty() {
                 // The chunk went away under the read: what is left of it is evicted.
                 self.evict(w, end, [false; 2]);
             } else {
-                self.feed(&j, w, from, data, &ranges);
+                self.feed((&out.times, started), w, from, data, &ranges);
             }
             progressed = true;
-        }
+            out
+        } else {
+            out
+        };
         if self.at >= end {
-            // Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the ring
-            // holds nothing of it): what it writes next is a whole line, and its cursor is where the reader is.
-            for s in 0..2 {
-                if self.skip[s] && !self.saw[s] {
-                    self.skip[s] = false;
-                }
-            }
+            self.caught_up();
         }
-        if self.at >= end && self.fin.is_none() && j.k.ended() {
-            self.finish(&j, w);
-            progressed = true;
+        if self.at >= end && self.fin.is_none() {
+            let done = {
+                let j = locked(&self.cell);
+                // The end as the output's holder left it: a job ends only after its last byte is published.
+                (j.k.ended() && self.at >= j.end).then(|| (j.k.named().1, j.k.signal()))
+            };
+            if let Some((code, signal)) = done {
+                self.finish((&out.times, started), w, code, signal);
+                progressed = true;
+            }
         }
         progressed
     }
 
-    fn feed(&mut self, j: &Job, w: &Want, from: u64, data: Vec<u8>, ranges: &[(u64, u64)]) {
+    /// Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the ring
+    /// holds nothing of it): what it writes next is a whole line, and its cursor is where the reader is.
+    fn caught_up(&mut self) {
+        for s in 0..2 {
+            if self.skip[s] && !self.saw[s] {
+                self.skip[s] = false;
+            }
+        }
+    }
+
+    fn feed(&mut self, t: When<'_>, w: &Want, from: u64, data: Vec<u8>, ranges: &[(u64, u64)]) {
         let chunk = Bytes::from(data);
         let end = from + chunk.len() as u64;
         let (mut pos, mut ri) = (from, 0);
@@ -341,7 +382,7 @@ impl Src {
                 None => (OUT, end),
             };
             let piece = chunk.slice(usize_of(pos - from)..usize_of(seg_end - from));
-            self.segment(j, w, s, pos, piece);
+            self.segment(t, w, s, pos, piece);
             pos = seg_end;
             if ranges.get(ri).is_some_and(|&(a, n)| a + n <= pos) {
                 ri += 1;
@@ -351,7 +392,7 @@ impl Src {
     }
 
     /// `data`, the bytes of stream `s` from offset `a`.
-    fn segment(&mut self, j: &Job, w: &Want, s: usize, mut a: u64, mut data: Bytes) {
+    fn segment(&mut self, t: When<'_>, w: &Want, s: usize, mut a: u64, mut data: Bytes) {
         if !w.stream[s] || data.is_empty() {
             return;
         }
@@ -382,9 +423,9 @@ impl Src {
                     match self.open[s].take() {
                         Some(mut o) => {
                             o.buf.extend_from_slice(&part);
-                            self.split(j, w, s, o.start, Bytes::from(o.buf));
+                            self.split(t, w, s, o.start, Bytes::from(o.buf));
                         }
-                        None => self.split(j, w, s, a, part),
+                        None => self.split(t, w, s, a, part),
                     }
                     a += i as u64 + 1;
                 }
@@ -402,7 +443,7 @@ impl Src {
                         o.start += PART_MAX as u64;
                     }
                     for (at, head) in parts {
-                        self.close(j, w, s, at, Bytes::from(head), true);
+                        self.close(t, w, s, at, Bytes::from(head), true);
                     }
                     return;
                 }
@@ -411,30 +452,30 @@ impl Src {
     }
 
     /// A whole line starting at `start` (its newline gone): split into parts when over [`PART_MAX`].
-    fn split(&mut self, j: &Job, w: &Want, s: usize, start: u64, text: Bytes) {
+    fn split(&mut self, t: When<'_>, w: &Want, s: usize, start: u64, text: Bytes) {
         if text.len() <= PART_MAX {
-            self.close(j, w, s, start, text, false);
+            self.close(t, w, s, start, text, false);
             return;
         }
         let mut off = 0;
         while off < text.len() {
             let n = (text.len() - off).min(PART_MAX);
             let last = off + n == text.len();
-            self.close(j, w, s, start + off as u64, text.slice(off..off + n), !last);
+            self.close(t, w, s, start + off as u64, text.slice(off..off + n), !last);
             off += n;
         }
     }
 
     /// One line (or part) is whole: time it, apply the filters, queue it.
-    fn close(&mut self, j: &Job, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
+    fn close(&mut self, t: When<'_>, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
         self.announce_gap(start);
         if !w.keep(&text) {
             return;
         }
-        let ns = j
-            .times
+        let (times, started) = t;
+        let ns = times
             .time_at(start)
-            .unwrap_or_else(|| j.k.started.saturating_mul(1_000_000_000));
+            .unwrap_or_else(|| started.saturating_mul(1_000_000_000));
         self.ready[s].push_back(Ln {
             stream: s,
             start,
@@ -445,15 +486,14 @@ impl Src {
     }
 
     /// The job ended and its output is all read: an unterminated last line is a line now.
-    fn finish(&mut self, j: &Job, w: &Want) {
+    fn finish(&mut self, t: When<'_>, w: &Want, code: Option<i32>, signal: Option<i32>) {
         for s in 0..2 {
             if let Some(o) = self.open[s].take() {
-                self.split(j, w, s, o.start, Bytes::from(o.buf));
+                self.split(t, w, s, o.start, Bytes::from(o.buf));
             }
         }
         self.announce_gap(self.at);
-        let (_, code) = j.k.named();
-        self.fin = Some((code.unwrap_or(-1), j.k.signal()));
+        self.fin = Some((code.unwrap_or(-1), signal));
     }
 }
 
@@ -667,7 +707,7 @@ impl Reader {
             let given = self.cin.get(&j.mark).copied();
             let below = given.map_or([0, 0], |(o, e, _, _)| [o, e]);
             let cut = given.map_or([false; 2], |g| g.3);
-            let end = j.out.end();
+            let end = j.end;
             for (s, &b) in below.iter().enumerate() {
                 if self.want.stream[s] && b > end {
                     return Err(format!(
@@ -735,7 +775,7 @@ impl Reader {
     }
 
     /// Merge what the jobs have into `out`, until it is a batch, the jobs are drained, or the limit.
-    fn round(&mut self, out: &mut Vec<u8>) -> Round {
+    async fn round(&mut self, out: &mut Vec<u8>) -> Round {
         // Scratch for the pick, made once for the round, not a line: the heads and their keys. The names are
         // copied so the keys borrow nothing a line's pop changes.
         let names: Vec<String> = self.srcs.iter().map(|s| s.name.clone()).collect();
@@ -750,7 +790,7 @@ impl Reader {
         let mut tbuf: (u64, String) = (0, String::new());
         loop {
             for i in 0..self.srcs.len() {
-                while self.srcs[i].wants_more(&self.want) && self.srcs[i].fill(&self.want) {
+                while self.srcs[i].wants_more(&self.want) && self.srcs[i].fill(&self.want).await {
                     if !self.srcs[i].events.is_empty() {
                         self.write_events(i, out);
                     }
@@ -963,7 +1003,7 @@ async fn run(
             return Ok(());
         }
         loop {
-            match r.round(&mut out) {
+            match r.round(&mut out).await {
                 Round::Full => {
                     r.cursor_frame(&mut out, false);
                     sink.put(take(&mut out)).await?;
@@ -1106,13 +1146,12 @@ mod tests {
     fn named_job(mark: &str) -> Job {
         let mut k = kernel::State::new(0, false, None);
         k.phase = kernel::Phase::Running { pgid: 7 };
-        let mut out = Ring::new(
+        let ring = Ring::new(
             1024,
             std::path::PathBuf::from("/nonexistent/job"),
             crate::ring::Layout::PerChunk,
         );
-        out.push(b"abc\n", false);
-        Job {
+        let mut job = Job {
             mark: mark.into(),
             fence: None,
             sp: 1,
@@ -1121,10 +1160,11 @@ mod tests {
             run: 1,
             last: false,
             retain: 1024,
-            times: Times::memory(),
             argv: Argv::default(),
-            out,
-            spool: None,
+            base: 0,
+            end: 0,
+            output: Output::new(ring).shared(),
+            spool_dir: None,
             k,
             notify: None,
             notifier: Notifier::default(),
@@ -1132,7 +1172,9 @@ mod tests {
             streams: 0,
             idem: None,
             tombstoned: false,
-        }
+        };
+        job.push(b"abc\n", false);
+        job
     }
 
     /// A follow that finds a job whose cursor entry is past the job's end ends with an `error` frame naming it,
