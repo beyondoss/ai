@@ -453,12 +453,15 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // The command is done. The readers take what its pipes hold, and give a pipe a descendant
     // holds open the grace before letting it go (`AfterExit`).
     exited.send_replace(true);
+    // The command's end is the answer's: what it started and left running is stopped now, and named,
+    // before the pipes are drained. A chatty one would otherwise keep them open (and the answer
+    // waiting) until it had written a full pipe more. The pipes then close, and the readers take
+    // what they hold.
+    let stopped = stop_background(proc.pg(), &mark).await;
     for r in readers.into_iter().flatten() {
         let _ = r.await;
     }
     feeder.abort();
-    // The answer is the command's end: what it started and left running is stopped now, and named.
-    let stopped = stop_background(proc.pg(), &mark).await;
     let take = |m: &Arc<std::sync::Mutex<Vec<u8>>>| std::mem::take(&mut *locked(m));
     if dropped.load(Ordering::Acquire) {
         // Output past the cap was thrown away, so there is no honest result to return: a prefix
