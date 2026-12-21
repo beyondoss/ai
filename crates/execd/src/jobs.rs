@@ -144,6 +144,9 @@ impl std::ops::Deref for Job {
 pub(crate) struct Map {
     table: kernel::Table<JobCell>,
     names: std::collections::HashMap<String, std::collections::HashMap<String, Vec<JobCell>>>,
+    /// The name of each named job, by key: a take finds the job's place in `names` without its lock (the sweep
+    /// takes a job it holds the lock of).
+    named: std::collections::HashMap<Key, String>,
 }
 
 impl std::ops::Deref for Map {
@@ -165,6 +168,7 @@ impl Map {
     fn insert(&mut self, key: Key, cell: JobCell) {
         let name = locked(&cell).name.clone();
         if let Some(name) = name {
+            self.named.insert(key.clone(), name.clone());
             self.names
                 .entry(key.0.clone())
                 .or_default()
@@ -178,8 +182,9 @@ impl Map {
     /// [`kernel::Table::take`], and the taken jobs' leaving the name index.
     fn take(&mut self, checked: &[(Key, JobCell)]) -> Vec<(Key, JobCell)> {
         let taken = self.table.take(checked, Arc::ptr_eq);
-        for ((scope, _), cell) in &taken {
-            let Some(name) = locked(cell).name.clone() else {
+        for (key, cell) in &taken {
+            let scope = &key.0;
+            let Some(name) = self.named.remove(key) else {
                 continue;
             };
             let Some(names) = self.names.get_mut(scope) else {
@@ -4481,7 +4486,7 @@ mod retention_policy_tests {
         assert_eq!(name_state(&map, "s", "a"), (false, 1));
         map.take(&cells[0..1]);
         map.take(&cells[2..3]);
-        assert!(map.names.is_empty());
+        assert!(map.names.is_empty() && map.named.is_empty());
     }
 }
 
