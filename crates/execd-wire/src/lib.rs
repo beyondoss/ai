@@ -364,6 +364,7 @@ pub open spec fn permits_spec(a: Access, t: Target, logs: bool) -> bool {
     }
 }
 
+#[allow(clippy::match_like_matches_macro, reason = "Verus has no matches!")]
 pub fn permits(a: Access, t: Target, logs: bool) -> (r: bool)
     ensures
         r == permits_spec(a, t, logs),
@@ -372,12 +373,20 @@ pub fn permits(a: Access, t: Target, logs: bool) -> (r: bool)
         Access::Deny => cfg!(feature = "mut_access_deny_admits"),
         Access::Full => true,
         Access::LogsOnly => {
+            let rpc = match t {
+                Target::Rpc => true,
+                _ => false,
+            };
+            let rest = match t {
+                Target::Rest => true,
+                _ => false,
+            };
             if cfg!(feature = "mut_access_logs_only_runs_exec") {
-                t is Rpc
+                rpc
             } else if cfg!(feature = "mut_access_logs_only_reads_files") {
-                t is Rest || (t is Rpc && logs)
+                rest || (rpc && logs)
             } else {
-                t is Rpc && logs
+                rpc && logs
             }
         },
     }
