@@ -356,7 +356,7 @@ mod tests {
         let app = AdminApp {
             metrics: Metrics::new().unwrap(),
             managed: false,
-            proxy_binds: vec!["127.0.0.1:0".into()],
+            proxy_binds: vec!["127.0.0.1:7443".into()],
             binds: Binds::default(),
         };
         assert!(!app.proxy_bound());
