@@ -5,9 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, claim_needed, cursor_resume, demoted_by,
-    floor_unreadable, floored_start, gap_cuts, index_cover, index_load, index_push, ledger_lost,
-    mark_floor, mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start,
+    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover,
+    index_load, index_push, mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start,
     retain_admit,
 };
 
@@ -50,52 +49,6 @@ fn the_mark_of_a_name_never_falls() {
     assert_eq!(mark_restore(5, 7), 7);
     assert_eq!(mark_restore(0, 0), 0);
     assert_eq!(mark_raise(5, 3), 5);
-}
-
-/// `mut_claim_skips_named`: a start with a name, a key or both claims before it spawns; one with neither does not.
-#[test]
-fn a_named_or_keyed_start_claims_before_it_spawns() {
-    assert!(claim_needed(false, true));
-    assert!(claim_needed(true, false));
-    assert!(claim_needed(true, true));
-    assert!(!claim_needed(false, false));
-}
-
-/// `mut_ledger_bad_record_silent`, `mut_ledger_log_no_file_silent`: what counts as a loss.
-#[test]
-fn a_ledger_is_lost_by_any_of_its_four_ways_and_not_when_fresh() {
-    assert!(!ledger_lost(false, true, false, false, false));
-    assert!(!ledger_lost(false, false, true, false, false));
-    assert!(ledger_lost(true, false, false, false, false));
-    assert!(ledger_lost(false, true, true, false, false));
-    assert!(ledger_lost(false, false, true, true, false));
-    assert!(ledger_lost(false, false, true, false, true));
-}
-
-/// `mut_corrupt_ledger_lowers`, `mut_floor_ignored`: a ledger that cannot be read raises the floor to the wall clock
-/// and never lowers it, and a run is strictly above the name's mark and the floor.
-#[test]
-fn a_lost_ledger_raises_the_floor_and_a_run_stays_above_it() {
-    assert_eq!(floor_unreadable(0, 1_800_000_000), 1_800_000_000);
-    assert_eq!(
-        floor_unreadable(1_900_000_000, 1_800_000_000),
-        1_900_000_000
-    );
-    assert_eq!(mark_floor(3, 1_800_000_000), 1_800_000_000);
-    assert_eq!(mark_floor(2_000_000_000, 1_800_000_000), 2_000_000_000);
-    // The mark the loss forgot (0) counts from the floor; the run is above both, and strictly above anything issued
-    // before the loss (any run below the wall clock).
-    let NameStart::Run(run) = floored_start(true, false, 0, floor_unreadable(0, 1_800_000_000))
-    else {
-        panic!("a free name was refused");
-    };
-    assert_eq!(run, 1_800_000_001);
-    let NameStart::Run(next) = floored_start(true, false, mark_raise(0, run), 1_800_000_000) else {
-        panic!("a free name was refused");
-    };
-    assert_eq!(next, run + 1);
-    assert_eq!(floored_start(true, true, 0, 5), NameStart::Taken);
-    assert_eq!(floored_start(false, false, 0, 5), NameStart::Bad);
 }
 
 /// `mut_retain_below_floor`, `mut_retain_over_cap`.

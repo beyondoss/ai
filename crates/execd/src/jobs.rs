@@ -155,8 +155,6 @@ pub(crate) struct Map {
     /// takes a job it holds the lock of).
     named: std::collections::HashMap<(String, String), String>,
     marks: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
-    /// The least any name's mark is (`logs::mark_floor`): the ledger's, raised when it could not be read (LG2-floor).
-    floor: u64,
 }
 
 impl std::ops::Deref for Map {
@@ -303,8 +301,8 @@ impl Jobs {
 
     /// [`Self::save`] for a keyed start's claim: durable, and how it came out (K10). Blocking; a start
     /// runs it off the runtime ([`crate::Ctx::claim_jobs`]).
-    pub(crate) fn claim(&self, keyed: bool, run: Option<(&str, &str, u64)>) -> Persist {
-        self.ledger.claim(keyed, run, || self.entries())
+    pub(crate) fn claim(&self) -> Persist {
+        self.ledger.claim(|| self.entries())
     }
 
     /// What the ledger holds of the table: each job that has a group (or a keyed intent) and is not removed.
@@ -498,7 +496,7 @@ fn admit_name(map: &Map, scope: &str, name: Option<&str>) -> Result<Option<u64>,
         return Ok(None);
     };
     let (held, last_run) = name_state(map, scope, name);
-    match kernel::logs::floored_start(kernel::id_ok(name.as_bytes()), held, last_run, map.floor) {
+    match kernel::logs::name_start(kernel::id_ok(name.as_bytes()), held, last_run) {
         kernel::logs::NameStart::Run(r) => Ok(Some(r)),
         kernel::logs::NameStart::Taken => Err(Refused::NameTaken),
         kernel::logs::NameStart::Bad => Err(Refused::BadName),
@@ -2661,17 +2659,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     // A keyed start's claim is durable before anything is spawned (K9, K10): a crash from here to the group's save
     // leaves an intent a restart answers as lost, never a start to run again. A claim that cannot be written is a
     // start that does not run: the kernel says which refusal, and the retry, once the disk takes it, starts.
-    // A named start's run is claimed the same way (LG2-claim): its mark is on disk before the process exists, so a
-    // crash from the spawn on never lets a restart issue the run again, and the run is never removed before a save
-    // has seen it.
-    let claim = match kernel::logs::claim_needed(idem.is_some(), job.name.is_some()) {
-        true => {
-            let run = job
-                .name
-                .clone()
-                .map(|n| (key.0.clone(), n, locked(&cell).run));
-            Some(ctx.claim_jobs(idem.is_some(), run).await)
-        }
+    let claim = match idem.is_some() {
+        true => Some(ctx.claim_jobs().await),
         false => None,
     };
     match kernel::launch(claim) {
@@ -3574,7 +3563,6 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
     // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
     {
         let mut map = locked(&ctx.jobs.map);
-        map.floor = ctx.jobs.ledger.floor();
         for (scope, name, run) in ctx.jobs.ledger.marks() {
             map.raise_mark(&scope, &name, run);
         }
