@@ -141,14 +141,17 @@ async fn an_allowance_snapshot_without_a_cursor_stays_fail_closed() {
     );
 }
 
-/// The same allowance snapshot with a resumable cursor is a complete read: it seeds the set and the
-/// pod is ready before NATS is reachable. The exhausted tenant gets 402, the others are served.
+/// The same allowance snapshot with a resumable cursor is a complete read: it seeds the set and, with
+/// the signing keys' snapshot, the pod is ready before NATS is reachable. The exhausted tenant gets 402, the others are served.
 /// claim: REL-5, REL-13
 /// defect: D257
 #[tokio::test]
 async fn an_allowance_snapshot_with_a_cursor_seeds_ready() {
     let snap = SnapPaths::new("allow-cursor");
     write_snapshot(&snap.allowance(), &[("allowance.2573", b"1")], Some(5));
+    // `/readyz` also needs the live signing keys read (a request under a live kid is refused until
+    // then), so the pod is ready before NATS only with both snapshots on disk.
+    write_snapshot(&snap.signing_keys(), &[], Some(6));
     let (pubkey, sk) = test_keypair(58);
     let mock = MockUpstream::start(Mode::Json).await;
     let gw = Gateway::builder(closed_port(), &mock.authority(), &b64(&pubkey))
