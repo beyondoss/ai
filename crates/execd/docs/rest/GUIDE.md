@@ -413,6 +413,24 @@ HTTP/1.1 400 Bad Request
 {"error":{"code":"missing_scope","message":"name the scope to wipe: `?scope=`, empty for the default scope"}}
 ```
 
+## Read a scope's logs
+
+`GET /v1/logs` reads the output of the scope's named jobs (`name` at start) as lines, merged by time. Resume with the answer's `cursor`:
+every line comes once, none twice, none skipped.
+
+```sh
+c "$H/v1/logs?scope=s&name=web&limit=100"
+```
+
+```
+{"cursor":"eyJ2IjoyLCJqIjp7...","events":[{"event":"started","name":"web","run":1}],"lines":[{"t":"2026-12-21T17:00:00.000000000Z","name":"web","run":1,"stream":"stdout","offset":0,"line":"listening"}],"more":false}
+```
+
+`name`, `run`, `stream` (`stdout`, `stderr`, `both`) and `contains` select. `limit` is 1000 by default and at most 10000; `more:true` means the
+answer stopped at it, so read again from `cursor`. `follow_ms=N` waits up to N ms (at most 60000) for the next line or event and answers at
+once with it; with nothing it answers empty and the cursor you sent. A `gap` event says how many bytes the ring dropped before the first
+line you were given, once. A `cursor` that is not a position of these jobs is `409 conflict` (or `400` if it is not one this route gave).
+
 ## Files
 
 ### Write a file

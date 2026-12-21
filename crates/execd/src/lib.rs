@@ -656,6 +656,8 @@ pub struct LogsQuery {
     pub scope: Option<String>,
     /// Only these jobs' names (empty: every named job).
     pub names: Vec<String>,
+    /// Only this run of each named job (`None`: every run).
+    pub run: Option<u64>,
     /// `stdout`, `stderr` or `both` (`None`).
     pub stream: Option<String>,
     /// Only lines containing this text (ANSI escapes ignored).

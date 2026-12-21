@@ -15,6 +15,7 @@ pub(crate) mod exec;
 pub(crate) mod files;
 pub(crate) mod fsops;
 pub(crate) mod jobs;
+pub(crate) mod logs;
 pub(crate) mod openapi;
 pub(crate) mod pathlock;
 
@@ -52,6 +53,7 @@ pub(crate) enum Op {
     JobStdin,
     JobSignal,
     JobStop,
+    Logs,
     FileRead,
     FileWrite,
     FileDelete,
@@ -116,6 +118,7 @@ fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), Api
             };
             (t, Some(id))
         }
+        (Some("logs"), None, None, None) => (&[("GET", Op::Logs)], None),
         (Some("files"), None, None, None) => (FILES, None),
         (Some("files"), Some(leaf), None, None) => {
             let t: Table = match leaf {
@@ -179,6 +182,7 @@ pub(crate) async fn route(
         | Op::JobStdin
         | Op::JobSignal
         | Op::JobStop => jobs::serve(call, op).await,
+        Op::Logs => logs::serve(call, op).await,
         Op::FileRead
         | Op::FileWrite
         | Op::FileDelete
@@ -483,6 +487,7 @@ mod tests {
         assert_eq!(ok("DELETE", "/v1/jobs/j1"), (Op::JobDelete, Some("j1")));
         assert_eq!(ok("POST", "/v1/jobs/j1/stop"), (Op::JobStop, Some("j1")));
         assert_eq!(ok("PUT", "/v1/files/archive"), (Op::ArchiveWrite, None));
+        assert_eq!(ok("GET", "/v1/logs"), (Op::Logs, None));
         assert_eq!(ok("GET", "/openapi.json"), (Op::OpenApi, None));
         for p in [
             "/v1/",
@@ -498,6 +503,8 @@ mod tests {
         }
         let e = resolve("GET", "/v1/exec").unwrap_err();
         assert_eq!((e.status, e.allow.as_deref()), (405, Some("POST")));
+        let e = resolve("POST", "/v1/logs").unwrap_err();
+        assert_eq!((e.status, e.allow.as_deref()), (405, Some("GET")));
         let e = resolve("POST", "/v1/files").unwrap_err();
         assert_eq!(e.allow.as_deref(), Some("GET, PUT, DELETE"));
     }

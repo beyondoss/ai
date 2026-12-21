@@ -1287,6 +1287,8 @@ struct JobReq {
     notify: Option<Value>,
     /// `logs`: only these jobs' names (empty: every named job of the scope).
     names: Vec<String>,
+    /// `logs`: only this run of each name (REST `run`).
+    run: Option<u64>,
     /// `logs`: `stdout`, `stderr` or `both` (default).
     stream: Option<String>,
     /// `logs`: only lines containing this text (ANSI escapes ignored).

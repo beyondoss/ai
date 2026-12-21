@@ -88,6 +88,7 @@ it, jobs, notify) as nouns and verbs, and adds files. Same bearer, same listener
 | ----- | ------------------------------------------------------------------------------------------------------------------------------ |
 | exec  | `POST /v1/exec` (`"stream":true` for NDJSON frames)                                                                            |
 | jobs  | `POST/GET/DELETE /v1/jobs`, `GET/PATCH/DELETE /v1/jobs/{id}`, `GET .../output` (`follow=true`), `POST .../stdin\|signal\|stop` |
+| logs  | `GET /v1/logs` (`name`, `run`, `stream`, `contains`, `cursor`, `limit`, `follow_ms`: the `logs` op as one document)            |
 | files | `GET/PUT/DELETE /v1/files`, `GET /v1/files/stat\|list\|search`, `GET/PUT /v1/files/archive`                                    |
 
 `GET /openapi.json` (with the bearer) is the entry point for an agent: it lists every route, field and error code, so a client
