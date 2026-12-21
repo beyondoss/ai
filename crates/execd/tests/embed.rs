@@ -27,8 +27,13 @@ async fn start(opts: impl FnOnce(&mut execd::Options)) -> (execd::Handle, tempfi
 
 fn accept_header(value: &'static str) -> execd::Authorizer {
     Arc::new(move |h: &execd::HeaderMap| {
-        h.get("x-embed-key")
+        if h.get("x-embed-key")
             .is_some_and(|v| v.as_bytes() == value.as_bytes())
+        {
+            execd::Access::Full
+        } else {
+            execd::Access::Deny
+        }
     })
 }
 
@@ -99,7 +104,7 @@ async fn an_authorizer_runs_once_per_request_before_the_body_is_read() {
     let (server, _dir) = start(|o| {
         o.authorizer = Some(Arc::new(move |_| {
             c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            false
+            execd::Access::Deny
         }));
     })
     .await;

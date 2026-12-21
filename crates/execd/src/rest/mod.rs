@@ -30,7 +30,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::Ctx;
-use crate::http::{Resp, authorized, json_bytes};
+use crate::http::{Resp, admit, json_bytes};
+use crate::wire_kernel::{Access, Target, permits};
 
 /// Whether a request belongs to the REST surface: one prefix check on the RPC's path.
 #[inline]
@@ -138,18 +139,23 @@ fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), Api
     }
 }
 
-/// Serve one REST request, after admission. `checked`: the embedder's authorizer already said yes.
+/// Serve one REST request, after admission. `checked`: the level the embedder's authorizer already reached.
 /// `retiring`: admission refused it because intake is shut.
 pub(crate) async fn route(
     ctx: Arc<Ctx>,
     parts: Parts,
     body: Incoming,
-    checked: bool,
+    checked: Option<Access>,
     retiring: bool,
 ) -> Resp {
-    if !checked && !authorized(&ctx, &parts.headers) {
+    let Some(access) = admit(&ctx, &parts.headers, checked) else {
         crate::log_info!("request kind=auth status=401");
         return ApiError::unauthorized().into_resp();
+    };
+    // No REST route is the `logs` op: what a reader token may run is not here.
+    if !permits(access, Target::Rest, false) {
+        crate::log_info!("request kind=auth status=403");
+        return ApiError::new(403, "forbidden", "forbidden").into_resp();
     }
     if retiring {
         crate::log_warn!("request kind=retiring status=503");

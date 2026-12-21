@@ -64,7 +64,11 @@ where
             let port = listener.local_addr().unwrap().port();
             let mut opts = execd::Options::new(work.path());
             opts.authorizer = Some(Arc::new(|headers| {
-                headers["authorization"] == "Bearer test"
+                if headers["authorization"] == "Bearer test" {
+                    execd::Access::Full
+                } else {
+                    execd::Access::Deny
+                }
             }));
             let service = execd::serve(listener, opts).unwrap();
             let dir = work.path().to_path_buf();

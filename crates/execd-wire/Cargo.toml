@@ -31,4 +31,7 @@ mut_beat_never = [] # a quiet stream is never due a heartbeat
 mut_interval_unbounded = [] # a client's interval is taken at any size: a heartbeat slower than an idle limit
 mut_interval_off = [] # an interval of zero is taken: the heartbeat is off
 mut_oneshot_never_commits = [] # a one-shot still running at the first silence is not committed: its headers wait for the end
+mut_access_deny_admits = [] # a request the authorizer denied is admitted
+mut_access_logs_only_runs_exec = [] # a logs-only token is admitted to every RPC request, exec and job ops included
+mut_access_logs_only_reads_files = [] # a logs-only token is admitted to the REST routes (files, jobs, archives)
 mut_stray_not_signalled = [] # a job's signal reaches its group and not the marked processes that left it
