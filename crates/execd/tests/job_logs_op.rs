@@ -1,0 +1,587 @@
+//! The `logs` op (ADR 0005, T1b; LOG1 to LOG5, LOG7, LOG8, LOG9 as far as one execd shows them), through the real
+//! binary: a merge of named jobs by time, filters, a cursor that resumes exactly once, a gap when the ring evicted,
+//! the `exited` event, long lines in parts, and a scope's own jobs only. The decisions are `execd_jobs::logs`
+//! (`cursor_resume`, `merge_pick`; Verus), called by `src/jobs/logs.rs`. Without the op every test here fails at its
+//! first request (`unknown job op "logs"`, 400):
+//!
+//! ```sh
+//! cargo test -p beyond-execd --test job_logs_op
+//! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Execd;
+use support::http::post;
+use support::stream::Stream;
+
+fn addr(e: &Execd) -> SocketAddr {
+    SocketAddr::V4(e.addr)
+}
+
+async fn op(a: SocketAddr, job: Value) -> support::http::Answer {
+    post(a, &[], &json!({ "command": "true", "job": job })).await
+}
+
+/// Start `script` as the named job `name` (id `log-<name>`) of scope `scope`; its process group.
+async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) -> i64 {
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", script],
+                 "job": { "op": "start", "scope": scope, "id": format!("log-{name}"), "name": name, "hold": false } }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()["started"].as_i64().unwrap()
+}
+
+async fn start(a: SocketAddr, name: &str, script: &str) -> i64 {
+    start_in(a, "s", name, script).await
+}
+
+async fn ended(a: SocketAddr, scope: &str, names: &[&str]) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = op(a, json!({ "op": "list", "scope": scope })).await;
+        let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+        let done = names.iter().all(|n| {
+            rows.iter()
+                .any(|j| j["id"] == format!("log-{n}") && j["state"] == "ended")
+        });
+        if done {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{names:?} did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What one answer carried.
+struct Got {
+    status: u16,
+    lines: Vec<Value>,
+    events: Vec<Value>,
+    cursor: Option<String>,
+    body: String,
+}
+
+fn sort_frames(frames: Vec<Value>) -> (Vec<Value>, Vec<Value>, Option<String>) {
+    let (mut lines, mut events, mut cursor) = (Vec::new(), Vec::new(), None);
+    for f in frames {
+        if f.get("cursor").is_some() {
+            cursor = f["cursor"].as_str().map(str::to_string);
+        } else if f.get("event").is_some() {
+            events.push(f);
+        } else if f.get("line").is_some() {
+            lines.push(f);
+        } else {
+            panic!("a frame that is none of line, event, cursor: {f}");
+        }
+    }
+    (lines, events, cursor)
+}
+
+async fn logs_with(a: SocketAddr, headers: &[(&str, &str)], mut job: Value) -> Got {
+    job["op"] = json!("logs");
+    let r = post(a, headers, &json!({ "command": "true", "job": job })).await;
+    let body = String::from_utf8_lossy(&r.body).to_string();
+    if r.status != 200 {
+        return Got {
+            status: r.status,
+            lines: vec![],
+            events: vec![],
+            cursor: None,
+            body,
+        };
+    }
+    let (lines, events, cursor) = sort_frames(r.frames());
+    Got {
+        status: 200,
+        lines,
+        events,
+        cursor,
+        body,
+    }
+}
+
+async fn logs(a: SocketAddr, job: Value) -> Got {
+    let g = logs_with(a, &[], job).await;
+    assert_eq!(g.status, 200, "{}", g.body);
+    g
+}
+
+/// The numbers of `name`'s lines (`<name>#<n>`) in the order they came.
+fn numbers(lines: &[Value], name: &str) -> Vec<u64> {
+    lines
+        .iter()
+        .filter(|l| l["name"] == name)
+        .map(|l| {
+            let t = l["line"].as_str().unwrap();
+            let rest = t
+                .find(&format!("{name}#"))
+                .map(|i| &t[i + name.len() + 1..])
+                .unwrap_or_else(|| panic!("a line of {name} that is not numbered: {t:?}"));
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+fn exactly(label: &str, got: &[u64], from: u64, to: u64) {
+    let want: Vec<u64> = (from..=to).collect();
+    if got != want.as_slice() {
+        let at = got
+            .iter()
+            .zip(&want)
+            .position(|(g, w)| g != w)
+            .unwrap_or(got.len().min(want.len()));
+        panic!(
+            "{label}: {} lines, want {}; first difference at position {at}: got {:?}, want {:?}",
+            got.len(),
+            want.len(),
+            got.get(at),
+            want.get(at)
+        );
+    }
+}
+
+fn counted(name: &str, n: u64, stderr: bool) -> String {
+    let to = if stderr { " >&2" } else { "" };
+    format!("i=1; while [ $i -le {n} ]; do echo \"{name}#$i\"{to}; i=$((i+1)); done")
+}
+
+fn kinds(events: &[Value], kind: &str) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|e| e["event"] == kind)
+        .cloned()
+        .collect()
+}
+
+/// LOG1: four servers (one on stderr), every line once and in order per server, the lines in time order, each
+/// run's `started` and `exited` once and no gap; the answer ends with a cursor frame.
+#[tokio::test]
+async fn four_jobs_merge_exactly_once_in_time_order() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    const N: u64 = 3000;
+    let names = ["web", "worker", "db", "api"];
+    for n in names {
+        start(a, n, &counted(n, N, n == "db")).await;
+    }
+    ended(a, "s", &names).await;
+    let g = logs(a, json!({ "scope": "s" })).await;
+    for n in names {
+        exactly(n, &numbers(&g.lines, n), 1, N);
+    }
+    assert_eq!(g.lines.len() as u64, 4 * N);
+    // One total order: by time (fixed-width RFC 3339, so text order is time order), then name, run, offset.
+    let key = |l: &Value| {
+        (
+            l["t"].as_str().unwrap().to_string(),
+            l["name"].as_str().unwrap().to_string(),
+            l["run"].as_u64().unwrap(),
+            l["offset"].as_u64().unwrap(),
+        )
+    };
+    let keys: Vec<_> = g.lines.iter().map(key).collect();
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "the merge is not in (time, name, run, offset) order"
+    );
+    for l in &g.lines {
+        assert_eq!(
+            l["stream"],
+            if l["name"] == "db" { "stderr" } else { "stdout" }
+        );
+        assert_eq!(l["run"], 1);
+    }
+    assert_eq!(kinds(&g.events, "started").len(), 4, "{:?}", g.events);
+    let exits = kinds(&g.events, "exited");
+    assert_eq!(exits.len(), 4, "{:?}", g.events);
+    assert!(exits.iter().all(|e| e["code"] == 0));
+    assert!(kinds(&g.events, "gap").is_empty());
+    assert!(g.cursor.is_some(), "the answer ends with a cursor frame");
+}
+
+/// LOG2: `names` answers exactly those jobs' lines, `stream` exactly one stream's.
+#[tokio::test]
+async fn names_and_streams_isolate_exactly() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    for (n, err) in [("web", false), ("api", false), ("db", true)] {
+        start(a, n, &counted(n, 500, err)).await;
+    }
+    ended(a, "s", &["web", "api", "db"]).await;
+    let only = logs(a, json!({ "scope": "s", "names": ["api"] })).await;
+    exactly("api", &numbers(&only.lines, "api"), 1, 500);
+    assert_eq!(only.lines.len(), 500);
+    let two = logs(a, json!({ "scope": "s", "names": ["api", "db"] })).await;
+    assert_eq!(two.lines.len(), 1000);
+    let se = logs(a, json!({ "scope": "s", "stream": "stderr" })).await;
+    assert!(
+        se.lines
+            .iter()
+            .all(|l| l["name"] == "db" && l["stream"] == "stderr")
+    );
+    exactly("db", &numbers(&se.lines, "db"), 1, 500);
+    let so = logs(a, json!({ "scope": "s", "stream": "stdout" })).await;
+    assert_eq!(so.lines.len(), 1000);
+    let bad = logs_with(a, &[], json!({ "scope": "s", "stream": "both-ish" })).await;
+    assert_eq!(bad.status, 400);
+}
+
+/// LOG3: `where` matches a top-level field of a JSON line and nothing else (not a line that only says the word, not
+/// a line that is not JSON); `match` is a substring, ANSI escapes ignored and returned.
+#[tokio::test]
+async fn where_matches_fields_and_match_ignores_escapes() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let script = r#"i=1; while [ $i -le 600 ]; do
+ if [ $((i % 97)) -eq 0 ]; then l=error; else l=info; fi
+ m="api#$i"; if [ $l = info ] && [ $((i % 53)) -eq 0 ]; then m="api#$i error"; fi
+ printf '{"level":"%s","msg":"%s"}\n' "$l" "$m"
+ i=$((i+1)); done
+echo "level=error api#601 not json"
+echo '{"level":{"nested":"error"},"msg":"api#602"}'
+printf 'api#603 \033[31mboom\033[0m\n'
+printf 'api#604 bo\033[1mom\n'"#;
+    start(a, "api", script).await;
+    ended(a, "s", &["api"]).await;
+    let wh = logs(a, json!({ "scope": "s", "where": { "level": "error" } })).await;
+    let want: Vec<u64> = (1..=600).filter(|i| i % 97 == 0).collect();
+    assert_eq!(numbers(&wh.lines, "api"), want);
+    assert!(
+        wh.lines
+            .iter()
+            .all(|l| l["line"].as_str().unwrap().contains(r#""level":"error""#))
+    );
+    let sub = logs(a, json!({ "scope": "s", "match": "error" })).await;
+    let mut want: Vec<u64> = (1..=600)
+        .filter(|i| i % 97 == 0 || i % 53 == 0)
+        .collect();
+    want.extend([601, 602]);
+    assert_eq!(numbers(&sub.lines, "api"), want);
+    let esc = logs(a, json!({ "scope": "s", "match": "boom" })).await;
+    assert_eq!(numbers(&esc.lines, "api"), vec![603, 604]);
+    let raw = esc.lines[0]["line"].as_str().unwrap();
+    assert!(raw.contains('\u{1b}'), "the line keeps its escapes: {raw:?}");
+    // Both together: the field and the text.
+    let both = logs(
+        a,
+        json!({ "scope": "s", "where": { "level": "info" }, "match": "error" }),
+    )
+    .await;
+    let want: Vec<u64> = (1..=600).filter(|i| i % 53 == 0 && i % 97 != 0).collect();
+    assert_eq!(numbers(&both.lines, "api"), want);
+}
+
+/// LOG4 (resume): a query cut by `limit` and resumed by its cursor, again and again, gives every line once; a
+/// cursor of a finished query reads nothing more.
+#[tokio::test]
+async fn a_cursor_resumes_with_no_duplicate_and_no_line_missing() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    const N: u64 = 2000;
+    for n in ["web", "db"] {
+        start(a, n, &counted(n, N, n == "db")).await;
+    }
+    ended(a, "s", &["web", "db"]).await;
+    let mut all: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut rounds = 0;
+    loop {
+        let mut q = json!({ "scope": "s", "limit": 211 });
+        if let Some(c) = &cursor {
+            q["cursor"] = json!(c);
+        }
+        let g = logs(a, q).await;
+        cursor = g.cursor.clone();
+        if g.lines.is_empty() {
+            break;
+        }
+        all.extend(g.lines);
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    exactly("web", &numbers(&all, "web"), 1, N);
+    exactly("db", &numbers(&all, "db"), 1, N);
+    // The same cursor again: still nothing.
+    let again = logs(a, json!({ "scope": "s", "cursor": cursor.unwrap() })).await;
+    assert!(again.lines.is_empty() && again.events.is_empty(), "{:?}", again.events);
+    // A cursor that is not one this endpoint gave is 400.
+    let junk = logs_with(a, &[], json!({ "scope": "s", "cursor": "!!" })).await;
+    assert_eq!(junk.status, 400);
+}
+
+/// LOG4 (follow): a follower cut at random points and resumed by the last cursor frame it saw sees every line
+/// once, new lines as they are written (no polling: the follow is woken by the write).
+#[tokio::test]
+async fn a_follower_cut_and_resumed_sees_every_line_once() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    const N: u64 = 3000;
+    start(
+        a,
+        "web",
+        &format!(
+            "i=1; while [ $i -le {N} ]; do echo \"web#$i\"; if [ $((i % 100)) -eq 0 ]; then sleep 0.02; fi; i=$((i+1)); done; sleep 0.3"
+        ),
+    )
+    .await;
+    let mut seen: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut cuts = 0;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while numbers(&seen, "web").len() < N as usize {
+        assert!(Instant::now() < deadline, "the follower never saw it all");
+        let mut q = json!({ "op": "logs", "scope": "s", "follow": true });
+        if let Some(c) = &cursor {
+            q["cursor"] = json!(c);
+        }
+        let mut s = Stream::open(a, &[], &json!({ "command": "true", "job": q })).await;
+        assert_eq!(s.status, 200);
+        // Read until this many lines, then drop the connection: what came after its last cursor frame is not counted.
+        let want = (250 + (cuts * 37) % 400).min(N as usize - seen.len());
+        let frames = s
+            .frames_until(Duration::from_secs(10), |f| {
+                f.iter().filter(|x| x.get("line").is_some()).count() >= want
+            })
+            .await;
+        drop(s);
+        let (lines, _, cur) = sort_frames_committed(frames);
+        if let Some(c) = cur {
+            seen.extend(lines);
+            cursor = Some(c);
+        }
+        cuts += 1;
+    }
+    exactly("web", &numbers(&seen, "web"), 1, N);
+    assert!(cuts > 2, "the follower was cut {cuts} times");
+}
+
+/// The lines and events up to the last cursor frame, and that frame.
+fn sort_frames_committed(frames: Vec<Value>) -> (Vec<Value>, Vec<Value>, Option<String>) {
+    let Some(last) = frames.iter().rposition(|f| f.get("cursor").is_some()) else {
+        return (vec![], vec![], None);
+    };
+    sort_frames(frames[..=last].to_vec())
+}
+
+/// LOG5: execd crashed mid-write and restarted: the job's lines before and after are one sequence, resumed by the
+/// cursor from before the crash, with no gap and no duplicate.
+#[tokio::test]
+async fn a_restart_mid_write_loses_and_repeats_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let flag = state.path().join("go");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = addr(&first);
+    let script = format!(
+        "i=1; while [ $i -le 400 ]; do echo \"web#$i\"; i=$((i+1)); done; while [ ! -e {} ]; do sleep 0.05; done; while [ $i -le 1200 ]; do echo \"web#$i\"; i=$((i+1)); done",
+        flag.display()
+    );
+    start(a1, "web", &script).await;
+    // Read what is there (400 lines, a cursor), then crash execd.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let before = loop {
+        let g = logs(a1, json!({ "scope": "s" })).await;
+        if g.lines.len() == 400 {
+            break g;
+        }
+        assert!(Instant::now() < deadline, "{} lines", g.lines.len());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Give the ledger its save of the job, then crash.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    std::fs::write(&flag, b"").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let second = Execd::start(&settings, &[]);
+    let a2 = addr(&second);
+    let mut all = before.lines.clone();
+    let mut cursor = before.cursor.clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while numbers(&all, "web").len() < 1200 {
+        assert!(Instant::now() < deadline, "{} lines", all.len());
+        let mut q = json!({ "scope": "s" });
+        q["cursor"] = json!(cursor.clone().unwrap());
+        let g = logs(a2, q).await;
+        assert!(kinds(&g.events, "gap").is_empty(), "a gap: {:?}", g.events);
+        assert!(
+            kinds(&g.events, "started").is_empty(),
+            "the same run is not started again: {:?}",
+            g.events
+        );
+        all.extend(g.lines);
+        cursor = g.cursor;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    exactly("web", &numbers(&all, "web"), 1, 1200);
+}
+
+/// LOG7: a flood past the ring: one `gap` event whose `bytes` is exactly the distance to the first line kept
+/// (which is that line's offset), then the surviving suffix, each line once.
+#[tokio::test]
+async fn an_evicted_range_is_one_gap_with_the_exact_byte_count() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    // `flood#NNNNNNN`, 85 x and the newline: 13 + 85 + 1 bytes.
+    const LINE: u64 = 99;
+    const TOTAL: u64 = 150_000; // 15 MB: past the 8 MiB floor
+    let script = format!(
+        "awk 'BEGIN{{p=sprintf(\"%85s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<={TOTAL};i++)printf \"flood#%07d%s\\n\",i,p}}'"
+    );
+    start(a, "flood", &script).await;
+    ended(a, "s", &["flood"]).await;
+    let g = logs(a, json!({ "scope": "s", "names": ["flood"] })).await;
+    let gaps = kinds(&g.events, "gap");
+    let got = numbers(&g.lines, "flood");
+    let first = got[0];
+    assert_eq!(gaps.len(), 1, "{:?}: the first line kept is #{first}", g.events);
+    assert_eq!(gaps[0]["bytes"], (first - 1) * LINE);
+    assert_eq!(g.lines[0]["offset"], (first - 1) * LINE);
+    exactly("flood", &got, first, TOTAL);
+    // The gap comes before the line it precedes.
+    let pos = g.body.find(r#""event":"gap""#).unwrap();
+    assert!(pos < g.body.find(r#""line""#).unwrap());
+    // Resumed from the answer's cursor, nothing is repeated and no gap is said again.
+    let again = logs(a, json!({ "scope": "s", "cursor": g.cursor.unwrap() })).await;
+    assert!(again.lines.is_empty() && kinds(&again.events, "gap").is_empty());
+}
+
+/// LOG8: a job killed with `SIGKILL`: `exited` once, code 137 and signal 9, after its last line; a resume does not
+/// say it again.
+#[tokio::test]
+async fn a_killed_job_is_one_exited_event_with_its_last_lines() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let pgid = start(
+        a,
+        "crash",
+        "i=1; while [ $i -le 200 ]; do echo \"crash#$i\"; i=$((i+1)); done; exec sleep 3600",
+    )
+    .await;
+    // Running: its lines are there, and no `exited`.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let live = loop {
+        let g = logs(a, json!({ "scope": "s" })).await;
+        if g.lines.len() == 200 {
+            break g;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(kinds(&live.events, "exited").is_empty());
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(i32::try_from(pgid).unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    ended(a, "s", &["crash"]).await;
+    let g = logs(a, json!({ "scope": "s", "cursor": live.cursor.clone().unwrap() })).await;
+    let exits = kinds(&g.events, "exited");
+    assert_eq!(exits.len(), 1, "{:?}", g.events);
+    assert_eq!((exits[0]["code"].clone(), exits[0]["signal"].clone()), (json!(137), json!(9)));
+    assert!(g.lines.is_empty(), "nothing after the 200 the cursor had");
+    let all = logs(a, json!({ "scope": "s" })).await;
+    exactly("crash", &numbers(&all.lines, "crash"), 1, 200);
+    let after = logs(a, json!({ "scope": "s", "cursor": g.cursor.unwrap() })).await;
+    assert!(after.events.is_empty() && after.lines.is_empty(), "{:?}", after.events);
+}
+
+/// L10: a line over 64 KiB is parts of at most 64 KiB, each at its own offset, every part but the last `partial`,
+/// and the parts together are the line.
+#[tokio::test]
+async fn a_long_line_is_parts_and_never_cut() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(
+        a,
+        "big",
+        "echo before; head -c 200000 /dev/zero | tr '\\0' x; echo; echo after",
+    )
+    .await;
+    ended(a, "s", &["big"]).await;
+    let g = logs(a, json!({ "scope": "s" })).await;
+    let texts: Vec<&str> = g.lines.iter().map(|l| l["line"].as_str().unwrap()).collect();
+    assert_eq!(texts[0], "before");
+    assert_eq!(*texts.last().unwrap(), "after");
+    let parts: Vec<&Value> = g.lines[1..g.lines.len() - 1].iter().collect();
+    assert_eq!(parts.len(), 4, "200000 bytes are 3 parts of 65536 and one of 3392");
+    let mut offset = "before\n".len() as u64;
+    for (i, p) in parts.iter().enumerate() {
+        let last = i == parts.len() - 1;
+        assert_eq!(p["offset"], offset);
+        assert_eq!(p.get("partial").is_some(), !last, "part {i}: {p}");
+        if !last {
+            assert_eq!(p["partial"], true);
+        }
+        let len = p["line"].as_str().unwrap().len();
+        assert_eq!(len, if last { 3392 } else { 65536 });
+        offset += len as u64;
+    }
+    assert!(g.lines[0].get("partial").is_none());
+}
+
+/// LOG9 (execd's part): a request sees its own scope, and a name that is another scope's job answers nothing;
+/// `all_scopes` is refused where the embedder gave no grant.
+#[tokio::test]
+async fn a_scope_sees_only_its_own_jobs() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start_in(a, "s", "web", &counted("web", 200, false)).await;
+    start_in(a, "t", "cache", &counted("cache", 200, false)).await;
+    ended(a, "s", &["web"]).await;
+    ended(a, "t", &["cache"]).await;
+    let mine = logs(a, json!({ "scope": "s" })).await;
+    assert!(mine.lines.iter().all(|l| l["name"] == "web"));
+    exactly("web", &numbers(&mine.lines, "web"), 1, 200);
+    let theirs = logs(a, json!({ "scope": "t" })).await;
+    assert!(theirs.lines.iter().all(|l| l["name"] == "cache"));
+    let cross = logs(a, json!({ "scope": "s", "names": ["cache"] })).await;
+    assert!(cross.lines.is_empty() && cross.events.is_empty());
+    // A job of another scope's mark in a cursor is not a position of ours.
+    let c = logs(a, json!({ "scope": "t" })).await.cursor.unwrap();
+    let foreign = logs(a, json!({ "scope": "s", "cursor": c })).await;
+    assert_eq!(foreign.lines.len(), 200, "a cursor of another scope moves nothing");
+    // No grant: all_scopes is a refusal, never a narrowing.
+    let all = logs_with(a, &[], json!({ "scope": "s", "all_scopes": true })).await;
+    assert_eq!(all.status, 403, "{}", all.body);
+}
+
+/// A map of marks is the cursor's, so a different query on the same cursor keeps each job's place.
+#[tokio::test]
+async fn a_cursor_names_jobs_by_mark_and_streams_by_offset() {
+    use base64::Engine as _;
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "web", &counted("web", 10, false)).await;
+    ended(a, "s", &["web"]).await;
+    let g = logs(a, json!({ "scope": "s" })).await;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(g.cursor.unwrap())
+        .unwrap();
+    let doc: BTreeMap<String, Value> = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(doc["v"], 1);
+    let jobs = doc["j"].as_object().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let (out, err, exited) = {
+        let e = jobs.values().next().unwrap().as_array().unwrap();
+        (e[0].as_u64().unwrap(), e[1].as_u64().unwrap(), e[2].as_bool().unwrap())
+    };
+    assert_eq!(out, 9 * "web#1\n".len() as u64 + "web#10\n".len() as u64);
+    assert_eq!(err, out, "an unused stream is consumed to where the job's output is read");
+    assert!(exited);
+}

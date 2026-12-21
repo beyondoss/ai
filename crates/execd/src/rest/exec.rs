@@ -69,6 +69,8 @@ pub(crate) async fn serve(mut call: Call, _op: Op) -> Resp {
         env_pairs,
         beat: beat_of(&call.parts.headers, call.ctx.opts.heartbeat),
         rest: true,
+        hold: None,
+        log_granted: false,
     };
     if body.stream {
         crate::exec::stream(&call.ctx, req)

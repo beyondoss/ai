@@ -211,7 +211,8 @@
 //! **Requests.** Every job operation is a request (the same URL, headers and envelope) plus a
 //! `"job"` object naming `op` and `scope`. A **scope** is an opaque name for one session's jobs
 //! (the agent sends a digest of tenant and session); an operation MUST only ever see the jobs of
-//! its own scope. A job **id** is chosen by the agent (1 to 64 characters of `[0-9a-z_-]`; any other is a 400) and is
+//! its own scope, with the one exception of `logs` below: an endpoint's embedder MAY grant a `logs` request every
+//! scope's named jobs (`all_scopes`), and an endpoint with no such grant refuses the request. A job **id** is chosen by the agent (1 to 64 characters of `[0-9a-z_-]`; any other is a 400) and is
 //! unique within its scope. A **status** is a job's exit code, or 128 + N for signal N; a job a signal
 //! killed also reports **`signal`**: N (see "States"). Except for
 //! `start`, the request's `command` is `true` with no arguments: harmless if run. Unknown fields are
@@ -233,6 +234,7 @@
 //! | `write` | `id`, `at`, `data`, `eof` | `{"written": N, "closed"?: true}` |
 //! | `signal` | `ids`, `signal` | `{"sent": [id, ..]}` |
 //! | `resize` | `id`, `cols`, `rows` | `{"cols", "rows"}` |
+//! | `logs` | `names`?, `stream`? (`stdout`, `stderr`, `both`: default), `match`?, `where`?, `follow`?, `cursor`?, `limit`?, `all_scopes`? (see "Logs") | a stream of NDJSON: line frames `{"t", "name", "run", "stream", "offset", "line", "partial"?}`, event frames `{"event": "started"\|"gap"\|"exited", "name", "run", "code"?, "signal"?, "bytes"?}`, `{"cursor"}` frames, and `{}` heartbeats while it follows |
 //!
 //! - **A job** runs in a process group (or cgroup) of its own, its stdin empty unless it was
 //!   started with `stdin_open` ("Job stdin"), its stdout and stderr one combined **output**, of
@@ -256,6 +258,26 @@
 //!   a tombstone then: `outputStart` meets `outputEnd`, offsets never move). `retain_bytes` is how many bytes of
 //!   output the job keeps, from the endpoint's own retention (8 MiB: this is the floor) to its budget for ended
 //!   jobs (256 MiB by default), else `400`; absent is the endpoint's own.
+//! - **Logs.** `logs` reads the output of the scope's *named* jobs (an unnamed job is not a log source) as lines, merged
+//!   across jobs. A **line** is the bytes of one stream up to a newline; its identity is the job's `mark`, its `run` and
+//!   the `offset` of its first byte; its `t` is the time (RFC 3339, nine fractional digits, UTC) of the read that delivered
+//!   that byte. `line` is the bytes as UTF-8 text. A line over 64 KiB is sent as parts of at most 64 KiB, each at its own
+//!   `offset`, every part but the last with `"partial": true`: nothing is cut. The answer is ordered by `(t, name, run,
+//!   offset)` and keeps each job's own order; every line is sent once. `names` (default: all) and `stream` select;
+//!   `match` keeps the lines that contain the text, ANSI escape sequences ignored for the comparison and kept in the
+//!   line; `where` (`{"field": "value"}`, values strings) keeps the lines that are JSON objects whose top-level field has
+//!   that value (a string equals it, a number or boolean has that text), and a line that is not a JSON object never
+//!   matches; `limit` ends the answer after that many lines. A `cursor` frame follows every batch of frames and ends a
+//!   non-following answer; its text is opaque, and passed back as `cursor` it resumes at the first line the frame's
+//!   batch did not give (no line twice, none missed); a cursor the endpoint did not give is `400`, one that is not a
+//!   position of a job `409`. An **event**: `started` the first time a reader sees a run, `exited` once after the run's
+//!   last line (`code`, and `signal` when a signal killed it), `gap` when the endpoint no longer holds output the reader
+//!   had not read, with `bytes` the distance from where the reader was to the first line it is given: never silent. With
+//!   `follow` the stream stays open, sends new lines as they are written, and a heartbeat when quiet. **A request that only
+//!   follows is not activity:** it MUST NOT count toward what keeps the sandbox awake (the endpoint's in-flight and idle
+//!   accounting), once it has sent what exists and waits; reading a sleeping sandbox wakes it by arriving. `all_scopes` is
+//!   the exception to "own scope": only an endpoint whose embedder granted it for the request reads every scope's jobs
+//!   (each frame then names its `scope`); otherwise `403`, never narrowed to the own scope.
 //! - **Signal.** `signal` is an integer member of a `read` answer and of a `list` entry, present
 //!   only in `exited` and `ended`, and only when a signal killed the shell: `signal` is that signal
 //!   (9 for SIGKILL) and `code` is `128 + signal`, the shell's convention. A shell that exited

@@ -444,6 +444,8 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 # `server-auto` serves HTTP/1.1 and prior-knowledge HTTP/2 (h2c) on the one listener.
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ignore = "0.4"
+# A log line's newline and a substring match, in the `logs` op (`src/jobs/logs.rs`).
+memchr = "2"
 # Process groups, subreaper, the pipe-size query and the socket's user timeout, as safe wrappers:
 # the workspace forbids `unsafe_code`.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -482,7 +484,6 @@ hegeltest = { version = "0.50.3", features = ["static-engine"] }
 hyper = { version = "1", features = ["client", "http2"] }
 # The REST suite checks every answer against that document (`tests/support/contract.rs`).
 jsonschema.workspace = true
-memchr = "2"
 # Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
 openapiv3 = "2"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.

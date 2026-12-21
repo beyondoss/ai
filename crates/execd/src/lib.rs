@@ -166,6 +166,10 @@ pub const MAX_REQUEST_BYTES: usize = (64 * 1024 * 1024usize).div_ceil(3) * 4 + 2
 /// inline on the connection's task, so it must be quick and must not block.
 pub type Authorizer = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
 
+/// Decides whether a request may read every scope's logs, from its headers alone: see
+/// [`Options::log_grant`]. Called inline on the connection's task, so it must be quick and must not block.
+pub type LogGrant = Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>;
+
 /// Answers a `job` op this server does not implement: `Some((status, body))`, or `None` for the
 /// usual 400. See [`Options::job_op_hook`].
 /// [`Options::foreign_work`].
@@ -266,6 +270,13 @@ pub struct Options {
     /// listener needs no bearer with it. Setting both this and [`Self::bearer`] is a configuration
     /// error: [`serve`] returns `InvalidInput`. The binary has no way to set it.
     pub authorizer: Option<Authorizer>,
+    /// The one exception to "an operation sees only the jobs of its own scope" (ADR 0005, L4): a `logs` request
+    /// that sets `all_scopes` reads the output of every scope's named jobs when this returns `true` for its
+    /// headers (the embedder's own judgement, as for [`Self::authorizer`]: a sandbox's token, say). A request
+    /// that asks for `all_scopes` and is not granted is refused `403`, never narrowed to its own scope. `None`
+    /// (the default, and the binary's only choice): nothing is granted and every `logs` request sees its own
+    /// scope. Only the `logs` op consults it; no other op can read another scope.
+    pub log_grant: Option<LogGrant>,
     /// Allow [`serve`] with no bearer on a listener that is not loopback: anyone who can reach it
     /// runs commands. Off by default, so an embedding host cannot do it by forgetting the bearer.
     pub insecure_no_auth: bool,
@@ -369,6 +380,7 @@ impl Options {
             home: None,
             bearer: None,
             authorizer: None,
+            log_grant: None,
             insecure_no_auth: false,
             heartbeat: HEARTBEAT_INTERVAL,
             run_as: None,
@@ -401,6 +413,7 @@ impl std::fmt::Debug for Options {
             .field("home", &self.home)
             .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
             .field("authorizer", &self.authorizer.is_some())
+            .field("log_grant", &self.log_grant.is_some())
             .field("insecure_no_auth", &self.insecure_no_auth)
             .field("heartbeat", &self.heartbeat)
             .field("run_as", &self.run_as)

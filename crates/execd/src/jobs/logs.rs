@@ -1,0 +1,803 @@
+//! The `logs` op (ADR 0005, L3 to L7): the output of a scope's named jobs, as lines, merged by time, filtered,
+//! resumable by a cursor, optionally followed. Nothing here is a second store: it reads each job's ring
+//! ([`crate::ring::Ring`]) and its time index ([`crate::times::Times`]) where they are, under the job's own lock.
+//!
+//! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline, its identity the job's mark, its
+//! run and the offset of its first byte (L7). A line over [`PART_MAX`] is split into parts of at most that many
+//! bytes, each its own offset, all but the last marked `partial` (never cut short, never dropped). A line's time
+//! is the time of the read that delivered its first byte ([`crate::times::Times::time_at`]). The text is the
+//! raw bytes as UTF-8 text (a byte that is not UTF-8 is U+FFFD); a match ignores ANSI escapes and the line keeps
+//! them.
+//!
+//! **The merge.** Each job is two sources, one per stream, each in offset order. A source's next line is its head;
+//! the answer is, repeatedly, the head that [`execd_jobs::logs::merge_pick`] says sorts first by
+//! `(time, name, run, offset)`, so a job's lines keep their own order and every line is taken once. A job is read
+//! (one ring read of [`CHUNK`] bytes under its lock) only when every wanted stream of it has no line ready, so a
+//! 4 x 8 MiB query holds a chunk a job, not the output. A line is held back from the merge only until it ends:
+//! an unterminated last line of a running job is not delivered (the cursor stays before it), and is delivered
+//! when it ends or when the job does. Two streams of one job interleaved inside a line are ordered by where each
+//! line began; a line still open when the other stream's later line is ready does not hold it back (the merge
+//! never waits on a job that may not write a newline), so such a pair can come in completion order.
+//!
+//! **The cursor** is opaque: URL-safe base64 of `{"v":1,"j":{mark:[stdout_offset, stderr_offset, exited]}}`. An
+//! offset is the first byte of the first line of that stream the reader has not been given, so every line the
+//! cursor names is delivered by the next read once, and none before it again. A cursor frame follows each batch
+//! of lines and events and names exactly what the batch gave (a client counts a line once the frame after it
+//! arrived). A resume goes through [`execd_jobs::logs::cursor_resume`]: a byte in the ring is read; one the ring
+//! evicted is one `gap` event whose `bytes` is the distance from where the reader was to the first line it is
+//! given (the evicted bytes and the fragment of the line that was cut at the ring's edge); one past the job's end
+//! is `409`. A cursor names jobs by mark, so a job that has gone is not in the next one.
+//!
+//! **Events.** `started`: the first time this reader sees a run (no cursor entry for its mark). `gap`: above.
+//! `exited`: once, after the run's last line, with `code` (and `signal` when a signal killed it); the cursor says
+//! it was told, so a resume never repeats it.
+//!
+//! **Follow** waits on the table's change signal (the tail bumps it when it has written, the same wake-up
+//! `attach` waits on): no polling. A follower is not activity (L5): once it has caught up it gives its request's
+//! count back ([`crate::http::Hold::release`]), so it neither keeps the server awake nor holds its connection
+//! against the idle timeout. Reading a sleeping sandbox wakes it by arriving; nothing else is owed.
+//!
+//! **Scope** (L4): the request's own. The one exception is `all_scopes`, which only an embedder that set
+//! [`crate::Options::log_grant`] can allow; otherwise it is `403`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Weak;
+
+use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, merge_pick};
+use memchr::memmem;
+use serde::Serialize;
+use serde_json::Map;
+
+use super::*;
+use crate::http::Hold;
+
+/// The longest text of one line frame: longer lines are parts, all but the last marked `partial`.
+pub(crate) const PART_MAX: usize = 64 * 1024;
+/// How much of a job's output one ring read takes.
+const CHUNK: usize = 64 * 1024;
+/// A batch of frames is handed to the connection once it is this big (and ends with a cursor frame).
+const BATCH: usize = 32 * 1024;
+
+const OUT: usize = 0;
+const ERR: usize = 1;
+const STREAMS: [&str; 2] = ["stdout", "stderr"];
+
+/// One line (or part of one) ready for the merge.
+struct Ln {
+    stream: usize,
+    start: u64,
+    ns: u64,
+    partial: bool,
+    text: Bytes,
+}
+
+/// A line of a stream that has not ended yet.
+struct Open {
+    start: u64,
+    buf: Vec<u8>,
+}
+
+/// What a frame other than a line says.
+enum Ev2 {
+    Started,
+    Gap(u64),
+    Exited(i32, Option<i32>),
+}
+
+/// What the query asks to see of each line.
+struct Want {
+    names: Vec<String>,
+    stream: [bool; 2],
+    needle: Option<memmem::Finder<'static>>,
+    wh: Vec<(String, String)>,
+}
+
+impl Want {
+    fn keep(&self, line: &[u8]) -> bool {
+        if let Some(n) = &self.needle {
+            let hit = if memchr::memchr(0x1b, line).is_none() {
+                n.find(line).is_some()
+            } else {
+                n.find(&strip_ansi(line)).is_some()
+            };
+            if !hit {
+                return false;
+            }
+        }
+        if self.wh.is_empty() {
+            return true;
+        }
+        // Only a JSON object can match a field: a line that is not one never does.
+        let Ok(obj) = serde_json::from_slice::<Map<String, Value>>(line) else {
+            return false;
+        };
+        self.wh.iter().all(|(k, want)| match obj.get(k) {
+            Some(Value::String(s)) => s == want,
+            Some(Value::Number(n)) => n.to_string() == *want,
+            Some(Value::Bool(b)) => b.to_string() == *want,
+            _ => false,
+        })
+    }
+}
+
+/// `line` without its ANSI escape sequences (CSI `ESC [ ... final`, OSC `ESC ] ... BEL|ESC \`, and the two-byte `ESC x`).
+pub(crate) fn strip_ansi(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] != 0x1b {
+            out.push(line[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match line.get(i) {
+            Some(b'[') => {
+                i += 1;
+                while i < line.len() && !(0x40..=0x7e).contains(&line[i]) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some(b']') => {
+                i += 1;
+                while i < line.len() {
+                    if line[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if line[i] == 0x1b && line.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            Some(_) => i += 1,
+            None => {}
+        }
+    }
+    out
+}
+
+/// One job of the query: where its two streams are, what is ready from them, and what it has told.
+struct Src {
+    cell: JobCell,
+    mark: String,
+    scope: String,
+    name: String,
+    run: u64,
+    /// The next byte to read from the ring.
+    at: u64,
+    /// Each stream's resume offset from the cursor: its bytes below are already given.
+    below: [u64; 2],
+    ready: [VecDeque<Ln>; 2],
+    open: [Option<Open>; 2],
+    /// The ring evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
+    /// gone, dropped (the gap says so). `frag` is the offset the cursor keeps meanwhile, so a resume sees the gap again.
+    skip: [bool; 2],
+    frag: [u64; 2],
+    /// Where the reader was when the ring evicted bytes it had not read, until the next line says how far the gap went.
+    gap_from: Option<u64>,
+    events: Vec<Ev2>,
+    exited: bool,
+    /// The job has ended and every byte of its output is read: its code and signal.
+    fin: Option<(i32, Option<i32>)>,
+    gone: bool,
+}
+
+impl Src {
+    /// The offset of the first line of stream `s` this reader has not been given.
+    fn pos(&self, w: &Want, s: usize) -> u64 {
+        if !w.stream[s] {
+            return self.below[s];
+        }
+        if self.skip[s] {
+            return self.frag[s];
+        }
+        if let Some(l) = self.ready[s].front() {
+            return l.start;
+        }
+        if let Some(o) = &self.open[s] {
+            return o.start;
+        }
+        self.at.max(self.below[s])
+    }
+
+    fn idle(&self, w: &Want) -> bool {
+        (0..2).all(|s| !w.stream[s] || self.ready[s].is_empty())
+    }
+
+    /// Whether the merge needs more of this job before it can pick: nothing wanted is ready and output may remain.
+    fn wants_more(&self, w: &Want) -> bool {
+        !self.gone && self.fin.is_none() && self.idle(w)
+    }
+
+    /// The ring evicted what this reader had not read: say so once, and begin at `next`.
+    fn evict(&mut self, w: &Want, next: u64) {
+        let from = (0..2)
+            .filter(|&s| w.stream[s])
+            .map(|s| self.pos(w, s))
+            .min()
+            .unwrap_or(self.at);
+        for s in 0..2 {
+            if !w.stream[s] {
+                continue;
+            }
+            let p = self.pos(w, s);
+            self.open[s] = None;
+            if p < next && !self.skip[s] {
+                self.skip[s] = true;
+                self.frag[s] = p;
+            }
+        }
+        self.gap_from.get_or_insert(from);
+        self.at = next;
+    }
+
+    /// One ring read, under the job's lock. `true`: something was read or decided; `false`: nothing more now.
+    fn fill(&mut self, w: &Want) -> bool {
+        let cell = self.cell.clone();
+        let j = locked(&cell);
+        if j.removed {
+            self.gone = true;
+            return false;
+        }
+        let (base, end) = (j.out.base, j.out.end());
+        match cursor_resume(self.at, base, end) {
+            Cursor::Next(_) => {}
+            Cursor::Gap { next, .. } => self.evict(w, next),
+            // A cursor past the end was refused at the open; the ring never shrinks, so this is a job that restarted
+            // from nothing. Begin at what it has.
+            Cursor::Ahead => self.evict(w, base),
+        }
+        let mut progressed = false;
+        if self.at < end {
+            let (from, data, ranges) = j.out.read(self.at, CHUNK);
+            if data.is_empty() {
+                // The chunk went away under the read: what is left of it is evicted.
+                self.evict(w, end);
+            } else {
+                self.feed(&j, w, from, data, &ranges);
+            }
+            progressed = true;
+        }
+        if self.at >= end && self.fin.is_none() && j.k.ended() {
+            self.finish(&j, w);
+            progressed = true;
+        }
+        progressed
+    }
+
+    fn feed(&mut self, j: &Job, w: &Want, from: u64, data: Vec<u8>, ranges: &[(u64, u64)]) {
+        let chunk = Bytes::from(data);
+        let end = from + chunk.len() as u64;
+        let (mut pos, mut ri) = (from, 0);
+        while pos < end {
+            let (s, seg_end) = match ranges.get(ri) {
+                Some(&(a, n)) if a <= pos => (ERR, (a + n).min(end)),
+                Some(&(a, _)) => (OUT, a.min(end)),
+                None => (OUT, end),
+            };
+            let piece = chunk.slice(usize_of(pos - from)..usize_of(seg_end - from));
+            self.segment(j, w, s, pos, piece);
+            pos = seg_end;
+            if ranges.get(ri).is_some_and(|&(a, n)| a + n <= pos) {
+                ri += 1;
+            }
+        }
+        self.at = end;
+    }
+
+    /// `data`, the bytes of stream `s` from offset `a`.
+    fn segment(&mut self, j: &Job, w: &Want, s: usize, mut a: u64, mut data: Bytes) {
+        if !w.stream[s] || data.is_empty() {
+            return;
+        }
+        let top = a + data.len() as u64;
+        if top <= self.below[s] {
+            return;
+        }
+        if a < self.below[s] {
+            data = data.slice(usize_of(self.below[s] - a)..);
+            a = self.below[s];
+        }
+        if self.skip[s] {
+            match memchr::memchr(b'\n', &data) {
+                None => return,
+                Some(i) => {
+                    self.skip[s] = false;
+                    data = data.slice(i + 1..);
+                    a += i as u64 + 1;
+                }
+            }
+        }
+        while !data.is_empty() {
+            match memchr::memchr(b'\n', &data) {
+                Some(i) => {
+                    let part = data.slice(..i);
+                    match self.open[s].take() {
+                        Some(mut o) => {
+                            o.buf.extend_from_slice(&part);
+                            self.split(j, w, s, o.start, Bytes::from(o.buf));
+                        }
+                        None => self.split(j, w, s, a, part),
+                    }
+                    a += i as u64 + 1;
+                    data = data.slice(i + 1..);
+                }
+                None => {
+                    let o = self.open[s].get_or_insert_with(|| Open {
+                        start: a,
+                        buf: Vec::new(),
+                    });
+                    o.buf.extend_from_slice(&data);
+                    // A line that has outgrown a part: the part is whole (and partial), the rest still open.
+                    let mut parts = Vec::new();
+                    while o.buf.len() > PART_MAX {
+                        let rest = o.buf.split_off(PART_MAX);
+                        parts.push((o.start, std::mem::replace(&mut o.buf, rest)));
+                        o.start += PART_MAX as u64;
+                    }
+                    for (at, head) in parts {
+                        self.close(j, w, s, at, Bytes::from(head), true);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A whole line starting at `start` (its newline gone): split into parts when over [`PART_MAX`].
+    fn split(&mut self, j: &Job, w: &Want, s: usize, start: u64, text: Bytes) {
+        if text.len() <= PART_MAX {
+            self.close(j, w, s, start, text, false);
+            return;
+        }
+        let mut off = 0;
+        while off < text.len() {
+            let n = (text.len() - off).min(PART_MAX);
+            let last = off + n == text.len();
+            self.close(j, w, s, start + off as u64, text.slice(off..off + n), !last);
+            off += n;
+        }
+    }
+
+    /// One line (or part) is whole: time it, apply the filters, queue it.
+    fn close(&mut self, j: &Job, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
+        if let Some(from) = self.gap_from.take() {
+            self.events.push(Ev2::Gap(start.saturating_sub(from)));
+        }
+        if !w.keep(&text) {
+            return;
+        }
+        let ns = j
+            .times
+            .time_at(start)
+            .unwrap_or_else(|| j.k.started.saturating_mul(1_000_000_000));
+        self.ready[s].push_back(Ln {
+            stream: s,
+            start,
+            ns,
+            partial,
+            text,
+        });
+    }
+
+    /// The job ended and its output is all read: an unterminated last line is a line now.
+    fn finish(&mut self, j: &Job, w: &Want) {
+        for s in 0..2 {
+            if let Some(o) = self.open[s].take() {
+                self.split(j, w, s, o.start, Bytes::from(o.buf));
+            }
+        }
+        if let Some(from) = self.gap_from.take() {
+            self.events.push(Ev2::Gap(self.at.saturating_sub(from)));
+        }
+        let (_, code) = j.k.named();
+        self.fin = Some((code.unwrap_or(-1), j.k.signal()));
+    }
+}
+
+fn usize_of(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// The cursor on the wire.
+#[derive(Serialize, Deserialize)]
+struct CursorDoc {
+    v: u8,
+    j: BTreeMap<String, (u64, u64, bool)>,
+}
+
+fn encode_cursor(srcs: &[Src], w: &Want) -> String {
+    use base64::Engine as _;
+    let j = srcs
+        .iter()
+        .filter(|s| !s.gone)
+        .map(|s| {
+            (
+                s.mark.clone(),
+                (s.pos(w, OUT), s.pos(w, ERR), s.exited),
+            )
+        })
+        .collect();
+    let doc = CursorDoc { v: 1, j };
+    let raw = serde_json::to_vec(&doc).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+}
+
+fn decode_cursor(text: &str) -> Option<HashMap<String, (u64, u64, bool)>> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()?;
+    let doc: CursorDoc = serde_json::from_slice(&raw).ok()?;
+    (doc.v == 1).then(|| doc.j.into_iter().collect())
+}
+
+#[derive(Serialize)]
+struct LineFrame<'a> {
+    t: &'a str,
+    name: &'a str,
+    run: u64,
+    stream: &'a str,
+    offset: u64,
+    line: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct EventFrame<'a> {
+    event: &'static str,
+    name: &'a str,
+    run: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
+}
+
+/// A query in progress.
+struct Reader {
+    ctx: Arc<Ctx>,
+    /// `Some`: this scope's jobs; `None`: every scope's (`all_scopes`, granted).
+    scope: Option<String>,
+    want: Want,
+    limit: Option<u64>,
+    sent: u64,
+    srcs: Vec<Src>,
+    cin: HashMap<String, (u64, u64, bool)>,
+    /// Something was written since the last cursor frame.
+    dirty: bool,
+}
+
+enum Round {
+    /// A batch is full: send it and ask again.
+    Full,
+    /// Everything read so far is delivered.
+    Drained,
+    /// The limit was reached.
+    Limit,
+}
+
+impl Reader {
+    /// Look for jobs of the query that the reader does not have yet. `Err`: a cursor past a job's end.
+    fn discover(&mut self) -> Result<(), String> {
+        let cells = match &self.scope {
+            Some(s) => locked(&self.ctx.jobs.map).in_scope(s, Pick::All),
+            None => locked(&self.ctx.jobs.map).all(),
+        };
+        for ((scope, _id), cell) in cells {
+            let j = locked(&cell);
+            let Some(name) = j.name.as_deref() else {
+                continue;
+            };
+            if j.removed || (!self.want.names.is_empty() && !self.want.names.iter().any(|n| n == name)) {
+                continue;
+            }
+            if self.srcs.iter().any(|s| s.mark == j.mark) {
+                continue;
+            }
+            let given = self.cin.get(&j.mark).copied();
+            let below = given.map_or([0, 0], |(o, e, _)| [o, e]);
+            let end = j.out.end();
+            for s in 0..2 {
+                if self.want.stream[s] && below[s] > end {
+                    return Err(format!(
+                        "the cursor is past the end of job {name} run {}: it is not a position of this job",
+                        j.run
+                    ));
+                }
+            }
+            let at = (0..2)
+                .filter(|&s| self.want.stream[s])
+                .map(|s| below[s])
+                .min()
+                .unwrap_or(0);
+            let mut src = Src {
+                cell: cell.clone(),
+                mark: j.mark.clone(),
+                scope,
+                name: name.to_string(),
+                run: j.run,
+                at,
+                below,
+                ready: [VecDeque::new(), VecDeque::new()],
+                open: [None, None],
+                skip: [false; 2],
+                frag: [0; 2],
+                gap_from: None,
+                events: Vec::new(),
+                exited: given.is_some_and(|g| g.2),
+                fin: None,
+                gone: false,
+            };
+            if given.is_none() {
+                src.events.push(Ev2::Started);
+            }
+            drop(j);
+            self.srcs.push(src);
+        }
+        Ok(())
+    }
+
+    fn write_events(&mut self, i: usize, out: &mut Vec<u8>) {
+        let all = self.scope.is_none();
+        let src = &mut self.srcs[i];
+        for ev in src.events.drain(..) {
+            let (event, code, signal, bytes) = match ev {
+                Ev2::Started => ("started", None, None, None),
+                Ev2::Gap(n) => ("gap", None, None, Some(n)),
+                Ev2::Exited(c, s) => ("exited", Some(c), s, None),
+            };
+            let f = EventFrame {
+                event,
+                name: &src.name,
+                run: src.run,
+                code,
+                signal,
+                bytes,
+                scope: all.then_some(src.scope.as_str()),
+            };
+            let _ = serde_json::to_writer(&mut *out, &f);
+            out.push(b'\n');
+        }
+        self.dirty = true;
+    }
+
+    /// Merge what the jobs have into `out`, until it is a batch, the jobs are drained, or the limit.
+    fn round(&mut self, out: &mut Vec<u8>) -> Round {
+        loop {
+            for i in 0..self.srcs.len() {
+                while self.srcs[i].wants_more(&self.want) && self.srcs[i].fill(&self.want) {
+                    if !self.srcs[i].events.is_empty() {
+                        self.write_events(i, out);
+                    }
+                }
+                if !self.srcs[i].events.is_empty() {
+                    self.write_events(i, out);
+                }
+            }
+            // The heads: each wanted stream's next line of each job.
+            let mut who: Vec<(usize, usize)> = Vec::new();
+            for (i, s) in self.srcs.iter().enumerate() {
+                for st in 0..2 {
+                    if !s.ready[st].is_empty() {
+                        who.push((i, st));
+                    }
+                }
+            }
+            let picked = {
+                let keys: Vec<MergeKey<'_>> = who
+                    .iter()
+                    .map(|&(i, st)| {
+                        let s = &self.srcs[i];
+                        let l = &s.ready[st][0];
+                        MergeKey {
+                            time: l.ns,
+                            name: s.name.as_bytes(),
+                            run: s.run,
+                            offset: l.start,
+                        }
+                    })
+                    .collect();
+                (!keys.is_empty()).then(|| merge_pick(&keys))
+            };
+            let Some(p) = picked else {
+                break;
+            };
+            let (i, st) = who[p];
+            let all = self.scope.is_none();
+            let Some(l) = self.srcs[i].ready[st].pop_front() else {
+                break;
+            };
+            {
+                let s = &self.srcs[i];
+                let t = times::rfc3339(l.ns);
+                let text = String::from_utf8_lossy(&l.text);
+                let f = LineFrame {
+                    t: &t,
+                    name: &s.name,
+                    run: s.run,
+                    stream: STREAMS[l.stream],
+                    offset: l.start,
+                    line: &text,
+                    partial: l.partial,
+                    scope: all.then_some(s.scope.as_str()),
+                };
+                let _ = serde_json::to_writer(&mut *out, &f);
+                out.push(b'\n');
+            }
+            self.dirty = true;
+            self.sent += 1;
+            if self.limit.is_some_and(|n| self.sent >= n) {
+                return Round::Limit;
+            }
+            if out.len() >= BATCH {
+                return Round::Full;
+            }
+        }
+        // Drained: a job that ended with every line given says how it ended, once.
+        for i in 0..self.srcs.len() {
+            let s = &mut self.srcs[i];
+            if let Some((c, sig)) = s.fin
+                && !s.exited
+                && s.ready.iter().all(VecDeque::is_empty)
+            {
+                s.exited = true;
+                s.events.push(Ev2::Exited(c, sig));
+                self.write_events(i, out);
+            }
+        }
+        Round::Drained
+    }
+
+    /// End a batch: the cursor frame that names what it gave.
+    fn cursor_frame(&mut self, out: &mut Vec<u8>, always: bool) {
+        if !self.dirty && !always {
+            return;
+        }
+        self.dirty = false;
+        let c = encode_cursor(&self.srcs, &self.want);
+        let _ = serde_json::to_writer(&mut *out, &json!({ "cursor": c }));
+        out.push(b'\n');
+    }
+
+    /// Jobs removed from the table since: not in the cursor, nothing to read.
+    fn sweep_gone(&mut self) {
+        for s in &mut self.srcs {
+            if !s.gone && locked(&s.cell).removed {
+                s.gone = true;
+            }
+        }
+    }
+}
+
+/// `logs`: the request's own scope, or every scope when granted and asked.
+pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
+    if job.all_scopes && !req.log_granted {
+        return http::error_response(
+            403,
+            "all_scopes is not granted to this request: a logs request sees its own scope",
+        );
+    }
+    let stream = match job.stream.as_deref() {
+        None | Some("" | "both") => [true, true],
+        Some("stdout") => [true, false],
+        Some("stderr") => [false, true],
+        Some(_) => return http::error_response(400, "stream is stdout, stderr or both"),
+    };
+    let mut wh = Vec::new();
+    if let Some(m) = &job.where_ {
+        for (k, v) in m {
+            match v {
+                Value::String(s) => wh.push((k.clone(), s.clone())),
+                _ => return http::error_response(400, "where takes strings: {\"field\": \"value\"}"),
+            }
+        }
+    }
+    let cin = match job.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => HashMap::new(),
+        Some(c) => match decode_cursor(c) {
+            Some(m) => m,
+            None => return http::error_response(400, "cursor is not one this endpoint gave"),
+        },
+    };
+    let needle = job
+        .match_
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .map(|m| memmem::Finder::new(m.as_bytes()).into_owned());
+    let mut reader = Reader {
+        ctx: ctx.clone(),
+        scope: (!job.all_scopes).then(|| job.scope.clone()),
+        want: Want {
+            names: job.names.clone(),
+            stream,
+            needle,
+            wh,
+        },
+        limit: job.limit.filter(|&n| n > 0),
+        sent: 0,
+        srcs: Vec::new(),
+        cin,
+        dirty: false,
+    };
+    if let Err(why) = reader.discover() {
+        return http::error_response(409, &why);
+    }
+    let (resp, out) = http::stream_response();
+    let hold = req.hold.clone();
+    let sink = Sink::new(out, req.beat, None);
+    tokio::spawn(drive(reader, job.follow, hold, sink));
+    resp
+}
+
+async fn drive(mut r: Reader, follow: bool, hold: Option<Weak<Hold>>, mut sink: Sink) {
+    let _ = run(&mut r, follow, hold, &mut sink).await;
+}
+
+async fn run(
+    r: &mut Reader,
+    follow: bool,
+    hold: Option<Weak<Hold>>,
+    sink: &mut Sink,
+) -> Result<(), Cut> {
+    let ctx = r.ctx.clone();
+    let mut changed = ctx.jobs.changed.subscribe();
+    let mut out: Vec<u8> = Vec::with_capacity(BATCH + 4096);
+    loop {
+        // Before anything is read: a change after this is seen by the wait below.
+        changed.mark_unchanged();
+        if r.discover().is_err() {
+            return Ok(());
+        }
+        loop {
+            match r.round(&mut out) {
+                Round::Full => {
+                    r.cursor_frame(&mut out, false);
+                    sink.put(take(&mut out)).await?;
+                }
+                Round::Drained => break,
+                Round::Limit => {
+                    r.cursor_frame(&mut out, true);
+                    sink.put_final(take(&mut out)).await?;
+                    return Ok(());
+                }
+            }
+        }
+        r.sweep_gone();
+        r.cursor_frame(&mut out, !follow);
+        if !out.is_empty() {
+            sink.put(take(&mut out)).await?;
+        }
+        if !follow {
+            return Ok(());
+        }
+        // Caught up and only waiting: no longer activity (L5).
+        if let Some(h) = hold.as_ref().and_then(Weak::upgrade) {
+            h.release();
+        }
+        tokio::select! {
+            _ = changed.changed() => {}
+            q = sink.quiet() => {
+                q?;
+                sink.put(frame::heartbeat()).await?;
+            }
+        }
+    }
+}
+
+fn take(out: &mut Vec<u8>) -> Bytes {
+    let b = Bytes::copy_from_slice(out);
+    out.clear();
+    b
+}

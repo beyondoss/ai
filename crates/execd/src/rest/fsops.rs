@@ -312,7 +312,7 @@ fn kind_of(m: &Metadata) -> &'static str {
 }
 
 /// RFC 3339 UTC with nine fractional digits.
-fn rfc3339(secs: i64, nanos: i64) -> String {
+pub(crate) fn rfc3339(secs: i64, nanos: i64) -> String {
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;

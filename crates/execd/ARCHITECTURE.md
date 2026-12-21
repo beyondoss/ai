@@ -35,6 +35,7 @@ variables alone ([Configuration](#configuration)).
 | `src/term.rs`                  | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                                                                                                               |
 | `src/exec.rs`                  | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                                                                                                                   |
 | `src/jobs.rs`                  | jobs: the table, the supervisor, job streams                                                                                                                                                                                                                                                |
+| `src/jobs/logs.rs`             | the `logs` op (ADR 0005, T1b): the named jobs' output as lines, merged by `execd_jobs::logs::merge_pick`, filtered, resumed through `cursor_resume`, followed on the table's change signal; a follower gives its request's count back (`http::Hold`)                                      |
 | `src/ring.rs`                  | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                                                                                                                  |
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
@@ -890,8 +891,8 @@ when the ring holds it, a gap of exactly `base - at` bytes then `base` when it d
 the end (LG7-live: never for one at or below it), so a follower resuming from where it stopped sees every byte once or
 says what it lost. `merge_lt`/`merge_pick` are the one order of the lines of several jobs: time, then name, then run, then
 offset, a strict total order (`lemma_key_order`) that keeps each job's own order whenever its times do not decrease
-(`lemma_job_order`, which `index_push` guarantees). The `logs` op that reads through them is the next task (T1b); these
-are what it calls.
+(`lemma_job_order`, which `index_push` guarantees). The `logs` op (next section) reads through them: `merge_pick` picks
+every line it emits and `cursor_resume` decides where every job's read starts, at the open and again at each ring read.
 
 | property | `execd_jobs::logs` | red under |
 | --- | --- | --- |
@@ -913,6 +914,75 @@ cargo test -p beyond-execd --lib times::
 cargo test -p beyond-execd --test job_logs
 mise run verify:kernels -- --features mut_cursor_skips_silently                  # red
 ```
+
+### The `logs` op (L3-L7, L10, ADR 0005; `src/jobs/logs.rs`, `tests/job_logs_op.rs`, `tests/logs_scope.rs`)
+
+`{"job": {"op": "logs", "scope", "names"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?}}` answers NDJSON:
+line frames `{"t", "name", "run", "stream", "offset", "line", "partial"?}`, event frames `{"event": "started"|"gap"|"exited",
+"name", "run", "code"?, "signal"?, "bytes"?}`, `{"cursor"}` frames, and the stream's `{}` heartbeat while it follows. It reads
+the named jobs' rings and time index where they are (no second store): a job with no `name` is not a log source.
+
+**Lines.** A job's output is two sources, one per stream, each a run of lines in offset order. A line's identity is
+`(mark, run, offset of its first byte)` (L7); its `t` is `Times::time_at(offset)`, the time of the read that delivered its
+first byte. `line` is the raw bytes as text (a byte that is not UTF-8 is U+FFFD). A line over 64 KiB is parts of at most
+64 KiB, each at its own offset, all but the last `"partial": true`; nothing is cut or dropped (L10). An unterminated last
+line of a running job is not delivered (the cursor stays before it) until it ends or the job does.
+
+**The merge.** Per round the reader refills every job whose wanted streams have no line ready (one 64 KiB ring read under
+the job's lock) and emits `merge_pick` of the ready heads, again and again: memory is a chunk of lines a job, whatever the
+output, and a 4 x 8 MiB query is one pass. The order is `(time, name, run, offset)` (LG8); a job's own lines keep theirs (LG9).
+One limit of the order: a line still open on one stream does not hold back the other stream's later line (a job that prints
+a prompt with no newline must not stop the merge), so two streams of one job interleaved inside a line can come in
+completion order. The cursor stays exact either way.
+
+**Filters** run when a line closes, before it is queued: `names`; `stream` (`stdout`, `stderr`, `both`); `match`, a substring
+of the line with ANSI escapes (CSI, OSC, two-byte) removed for the comparison (the line returned keeps them); `where`, `{field:
+"value"}` on the top-level fields of a line that parses as a JSON object (parsed at query time only; a string equals, a
+number or boolean equals its text; a line that is not a JSON object never matches). A filtered line is consumed: the cursor
+passes it. `limit` ends the answer after that many lines, with the cursor frame that names them.
+
+**The cursor** is URL-safe base64 of `{"v":1,"j":{mark: [stdout_offset, stderr_offset, exited]}}`: for each stream the offset of
+the first line not yet given, and whether `exited` was told. A cursor frame follows every batch (about 32 KiB) and the end of
+a non-follow answer, and names exactly what the batch gave: a client counts a line once the frame after it arrived. Marks
+name incarnations (so a restarted run is a different entry, and a cursor of another scope's job moves nothing); a removed job
+is not in the next cursor. A cursor that is not this encoding is `400`; one past a job's end `409`.
+
+**Events.** `started`: a run with no cursor entry (the first time this reader sees it). `exited`: once, when the job has ended and
+every line is given: `code` (128 + N for a signal) and `signal`. `gap`: `cursor_resume(at, base, end)` said `Gap` (the ring
+evicted bytes the reader had not read): one event per eviction, before the next line, whose `bytes` is the distance from where
+the reader was to the first line it is given (the evicted bytes and the fragment of the line cut at the ring's edge, which
+is dropped: the ring cannot say where a line began before its base). A ring edge that falls on a line start therefore costs
+that one line, said in the gap's count.
+
+**Follow** waits on `Jobs::changed`, the signal the tail bumps after every write and every start (the wake-up `attach`
+waits on): `mark_unchanged` before the round, `changed()` after it, so a write between them is not lost; it polls nothing.
+A quiet follower sends the `{}` heartbeat.
+
+**Scope (L4).** The request's `scope` (the spec's "an operation sees only its own scope" holds). The one exception is
+`all_scopes: true`, which only `Options::log_grant` (an `Arc<dyn Fn(&HeaderMap) -> bool>`, beside `authorizer`, called once
+per `logs` request with its headers) can allow: granted, every scope's named jobs are read and each frame carries its `scope`;
+not granted (no hook, or the hook says no), `403`, never narrowed to the own scope. No other op consults it.
+
+**Activity (L5).** Every request is counted from its arrival to the end of its response body by one guard (`http::InFlight`),
+held in `http::Hold` that the response body owns. A `logs` request that follows gives it back (`Hold::release`) once it has
+caught up and is only waiting: it is then in neither `Activity::in_flight` nor its connection's idle count, so it keeps
+neither the server nor a sandbox awake and an idle timeout does not close its connection (hyper finishes a response in
+flight). A query that does not follow, or a follower catching up, is a request like any other. The request holds only a
+`Weak` to the guard, so a stream that outlives its body never keeps a request counted. Reading a sleeping sandbox wakes it
+by arriving; execd does nothing for that.
+
+| what fails | what happens |
+| --- | --- |
+| the client leaves | the stream's send fails; the reader and its chunk buffers are dropped; nothing is held in the job (no `streams` count) |
+| the job is removed under a query | its source is marked gone and dropped; no event, and it is not in the next cursor |
+| the ring evicts what the reader had not read (a slow follower, a resume from far back) | one `gap` with the byte count, then the surviving suffix; the cursor never names an evicted byte |
+| the time index has no entry for a line (no read was recorded) | the line takes the job's start second, never an earlier time than the index gives |
+| a restart of execd | marks and offsets persist (the ledger, the spool): a resume from a cursor before the crash gives no gap and no duplicate (`tests/job_logs_op.rs`) |
+| a `where` value that is not a string, an unknown `stream`, a cursor that is not ours | `400` before any byte |
+
+Costs (`benches/logs_query.py`, n = 30 on one c8i.2xlarge; the table is in the PR): the answer is built from chunks of the
+ring and written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.
+
 
 **Shutdown.** Two signals stop execd, and they differ in what happens to jobs (service-init sends `SIGTERM` for a sandbox stop and
 `SIGHUP` for a restart of execd, `workload_signal`). Both stop the accept loop and drop every open connection; the kernel then decides
@@ -1847,6 +1917,8 @@ per request, before the body is read, inline on the connection's task, so it mus
 `serve()` return `InvalidInput`. It counts as authentication for the fail-closed rule, so a non-loopback listener needs no bearer
 with it. The binary cannot supply a closure and is unchanged.
 
+**Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op that sets `all_scopes`: `true` lets that request read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM).
+
 **Route hook.** `Options::route_hook` is `Arc<dyn Fn(HttpRequest) -> Route + Send + Sync>`, where `Route` is `Claimed(future of a
 Response<RouteBody>)` or `Declined(HttpRequest)` (the request handed back untouched). It sees every request except `/livez` and `/healthz`
 after the authorizer or bearer has accepted it, and before any of the body is read. A refused request gets `401` and the hook never sees
@@ -1862,7 +1934,7 @@ reference endpoint, which claims nothing; an embedder that claims a path owns it
 **Idle connections.** `Options::idle_timeout` (`EXECD_IDLE_TIMEOUT_MS` for the binary; unset or 0 is off) closes a connection with
 no request in flight for that long: HTTP/1.1 is closed, h2 gets a GOAWAY. A request is in flight from the moment hyper hands it to
 execd until its response body is dropped, so a stream, a held job start or an `attach` counts for as long as it lasts, even while it
-sends only heartbeats. Each connection has one counter and, only when the timeout is set, one timer armed for the remaining idle
+sends only heartbeats. The one exception is a `logs` follower that has caught up (L5, "The `logs` op"): it gives its count back. Each connection has one counter and, only when the timeout is set, one timer armed for the remaining idle
 time; unset, no timer exists and the connection loop is exactly what it was (an idle execd holding one idle connection made 0 context switches in 20 s unset, and 0 with a 100 s timeout set). This is for a VM that sleeps when it has no network
 traffic, behind a proxy that pools connections with TCP keepalives.
 

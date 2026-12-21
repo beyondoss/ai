@@ -57,6 +57,8 @@ use crate::term;
 use crate::times::{self, Times};
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
+mod logs;
+
 /// `(scope, id)`: a job's address.
 pub(crate) type Key = kernel::Key;
 
@@ -1149,6 +1151,24 @@ struct JobReq {
     kind: Option<String>,
     seen: Option<u64>,
     notify: Option<Value>,
+    /// `logs`: only these jobs' names (empty: every named job of the scope).
+    names: Vec<String>,
+    /// `logs`: `stdout`, `stderr` or `both` (default).
+    stream: Option<String>,
+    /// `logs`: only lines containing this text (ANSI escapes ignored).
+    #[serde(rename = "match")]
+    match_: Option<String>,
+    /// `logs`: only lines that are JSON objects whose top-level fields have these values.
+    #[serde(rename = "where")]
+    where_: Option<serde_json::Map<String, Value>>,
+    /// `logs`: keep the stream open for new lines.
+    follow: bool,
+    /// `logs`: where to resume (a cursor frame's text).
+    cursor: Option<String>,
+    /// `logs`: at most this many lines.
+    limit: Option<u64>,
+    /// `logs`: every scope's jobs, if the embedder's `log_grant` allows (else `403`).
+    all_scopes: bool,
     /// `start`: keep the job's stdin open for `write` (default: `/dev/null`).
     stdin_open: bool,
     /// `start`: the idempotency key. A start that carries the key of an earlier start of the same spec
@@ -1657,6 +1677,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
             }
         }
         "write" => write_stdin(ctx, req, &job, data).await,
+        "logs" => logs::serve(ctx, req, job),
         "signal" => {
             let Some(sig) = job.signal.as_deref().and_then(parse_signal) else {
                 return Refused::BadSignal.resp();

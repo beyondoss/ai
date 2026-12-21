@@ -135,6 +135,8 @@ fn bare() -> Request {
         env_pairs: Vec::new(),
         beat: std::time::Duration::ZERO,
         rest: false,
+        hold: None,
+        log_granted: false,
     }
 }
 
