@@ -530,7 +530,13 @@ const STOP_WAIT: Duration = Duration::from_millis(500);
 /// answer names each. A server is a job's work (`POST /jobs`), not a one-shot's. Nothing is left
 /// running, so none of its output can be lost to the closed pipes.
 async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
-    let alive = proc::job_members_async(pg.id, mark).await;
+    // A fenced command's are one read of its cgroup's `cgroup.procs`; only an unfenced one's is a scan
+    // of `/proc`, which runs off the runtime.
+    let alive = if fence::of(mark).is_some() {
+        proc::job_members(pg.id, mark)
+    } else {
+        proc::job_members_async(pg.id, mark).await
+    };
     if alive.is_empty() {
         return Vec::new();
     }
