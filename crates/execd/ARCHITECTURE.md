@@ -1952,11 +1952,12 @@ needs no bearer with it. The binary cannot supply a closure and is unchanged (a 
 **Access (W4).** What a level may run is one pure function, `wire_kernel::permits(access, target, logs)`, proven in Verus
 (`crates/execd-wire`): `Deny` runs nothing, `Full` everything, `LogsOnly` only `target == Rpc && logs`, where `logs` is "the body is
 a `job` object whose `op` is `logs`". `Target` is how `http.rs` classifies the request before it reads the body: `Rest` (every
-`/v1/` route and `/openapi.json`), `Hook` (a path the route hook is asked about) or `Rpc` (the rest). Refusal is the default: a new
+`/v1/` route and `/openapi.json`), `Hook` (entering the route hook) or `Rpc` (the rest). Refusal is the default: a new
 route is not `Rpc`, so a `LogsOnly` token is `403 forbidden` there until the kernel says otherwise. The `LogsOnly` request is
-refused (`403`, `{"error":"forbidden"}`, or the REST error shape under `/v1/`) at three points, each before anything runs: a REST
-route right after the authorizer (no body read); a hook path before the hook is called; an RPC body right after it parses, before
-the retiring check, so no op but `logs` (not `exec`, `start`, `signal`, `write`, `commit`) is reached. Mutants
+refused (`403`, `{"error":"forbidden"}`, or the REST error shape under `/v1/`) at two points, each before anything runs: a REST
+route right after the authorizer (no body read); an RPC body right after it parses, before the retiring check, so no op but
+`logs` (not `exec`, `start`, `signal`, `write`, `commit`) is reached. A `LogsOnly` request never enters the route hook (`Hook`
+is not its target), so a claimed path is handled as an ordinary request: refused unless it is the `logs` op. Mutants
 `mut_access_deny_admits`, `mut_access_logs_only_runs_exec` and `mut_access_logs_only_reads_files` are red in Verus and in
 `tests/logs_only.rs`.
 

@@ -349,7 +349,7 @@ pub enum Target {
     Rpc,
     /// A `/v1/` REST route (jobs, files, archives, exec, the OpenAPI document).
     Rest,
-    /// A path the embedder's route hook may claim.
+    /// Entering the embedder's route hook, which may claim any request execd does not.
     Hook,
 }
 

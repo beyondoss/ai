@@ -267,9 +267,8 @@ pub struct Options {
     /// The embedder's own authentication, instead of [`Self::bearer`]: every exec request and
     /// every request selected for the route hook gets an [`Access`] from this check. `Deny` is
     /// answered `401` (exactly as for a bad bearer); `Full` runs anything (what a bearer is);
-    /// `LogsOnly` runs the RPC's `logs` op, every scope's, and nothing else: every other op, every
-    /// `/v1/` route and every path the route hook may claim is answered `403 forbidden`, and the hook is never
-    /// called. The kernel decides ([`wire_kernel::permits`]), so a route added later is refused
+    /// `LogsOnly` runs the RPC's `logs` op, every scope's, and nothing else: every other op and every
+    /// `/v1/` route is answered `403 forbidden`, and the route hook is never called for it. The kernel decides ([`wire_kernel::permits`]), so a route added later is refused
     /// to `LogsOnly` until the kernel says otherwise. Called once per request, before its
     /// body is read. It counts as authentication for [`serve`]'s fail-closed rule, so a non-loopback
     /// listener needs no bearer with it. Setting both this and [`Self::bearer`] is a configuration

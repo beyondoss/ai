@@ -75,6 +75,22 @@ impl Rig {
         post(self.server.local_addr(), headers, &body).await
     }
 
+    async fn rpc_at(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> support::http::Answer {
+        send(
+            self.server.local_addr(),
+            "POST",
+            path,
+            headers,
+            body.to_string().as_bytes(),
+        )
+        .await
+    }
+
     async fn path(
         &self,
         method: &str,
@@ -221,9 +237,16 @@ async fn a_logs_only_token_runs_nothing_but_logs() {
             String::from_utf8_lossy(&r.body)
         );
     }
-    // A path the route hook claims: refused before the hook sees it.
-    let r = rig.path("POST", CLAIMED, &LOGS).await;
+    // A path the route hook claims: the hook never sees a `LogsOnly` request, which is refused as any other.
+    let r = rig
+        .rpc_at(
+            CLAIMED,
+            &LOGS,
+            json!({ "command": "sh", "args": ["-c", touch] }),
+        )
+        .await;
     assert_eq!(r.status, 403);
+    assert!(!ran(), "a refused request ran its command");
     assert_eq!(rig.hooked.load(Ordering::SeqCst), 0, "the hook ran");
     // `Full` reaches it.
     let r = rig.path("POST", CLAIMED, &FULL).await;

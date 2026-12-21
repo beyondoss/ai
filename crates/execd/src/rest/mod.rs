@@ -155,7 +155,7 @@ pub(crate) async fn route(
     // No REST route is the `logs` op: what a reader token may run is not here.
     if !permits(access, Target::Rest, false) {
         crate::log_info!("request kind=auth status=403");
-        return ApiError::refused(403, "forbidden").into_resp();
+        return ApiError::new(403, "forbidden", "forbidden").into_resp();
     }
     if retiring {
         crate::log_warn!("request kind=retiring status=503");
@@ -233,12 +233,7 @@ impl ApiError {
     }
 
     pub(crate) fn unauthorized() -> Self {
-        Self::refused(401, "unauthorized")
-    }
-
-    /// The authorizer's refusal: `401 unauthorized` (no credentials) or `403 forbidden` (a token that may not do this).
-    pub(crate) fn refused(status: u16, code: &'static str) -> Self {
-        Self::new(status, code, code)
+        Self::new(401, "unauthorized", "unauthorized")
     }
 
     pub(crate) fn not_found() -> Self {

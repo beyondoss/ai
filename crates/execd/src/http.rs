@@ -449,35 +449,28 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                         .route_hook_filter
                         .is_none_or(|select| select(req.uri().path()))
             }) {
-                // A path the hook may claim is not execd's to vouch for: it is `Hook`, which only a
-                // `Full` request reaches, and a refused one never sees the hook.
-                let verdict = match admit(&ctx, req.headers(), None) {
-                    None => Some((401, "unauthorized")),
-                    Some(a) if !wire_kernel::permits(a, Target::Hook, false) => {
-                        Some((403, "forbidden"))
-                    }
-                    Some(a) => {
-                        checked = Some(a);
-                        None
-                    }
-                };
-                if let Some((status, why)) = verdict {
-                    crate::log_info!("request kind=auth status={status}");
+                // A request the kernel does not let into the hook (a `LogsOnly` one) never sees it: it is
+                // handled as a declined request is, and the RPC refuses it unless it is the `logs` op.
+                let Some(access) = admit(&ctx, req.headers(), None) else {
+                    crate::log_info!("request kind=auth status=401");
                     let guard = InFlight::enter(&tracked, &ctx)
                         .ok()
                         .map(|g| Arc::new(Hold(Mutex::new(Some(g)))));
                     let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
-                        crate::rest::ApiError::refused(status, why).into_resp()
+                        crate::rest::ApiError::unauthorized().into_resp()
                     } else {
-                        error_response(status, why)
+                        error_response(401, "unauthorized")
                     };
                     return Ok::<_, Infallible>(resp.map(|b| Tracked::own(b, guard)));
-                }
-                match hook(req) {
-                    Route::Claimed(answer) => {
-                        return Ok(answer.await.map(Tracked::claimed));
+                };
+                checked = Some(access);
+                if wire_kernel::permits(access, Target::Hook, false) {
+                    match hook(req) {
+                        Route::Claimed(answer) => {
+                            return Ok(answer.await.map(Tracked::claimed));
+                        }
+                        Route::Declined(r) => req = r,
                     }
-                    Route::Declined(r) => req = r,
                 }
             }
             // The health paths are not work: they neither count nor keep a connection awake.
