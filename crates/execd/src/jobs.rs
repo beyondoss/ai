@@ -459,11 +459,7 @@ fn name_state(map: &Map, scope: &str, name: &str) -> (bool, u64) {
 
 /// A start's `name`, decided by the kernel (LG1, LG2) over what the table holds: its run (`None` for an unnamed
 /// job), or why it is refused.
-fn admit_name(
-    map: &Map,
-    scope: &str,
-    name: Option<&str>,
-) -> Result<Option<u64>, Refused> {
+fn admit_name(map: &Map, scope: &str, name: Option<&str>) -> Result<Option<u64>, Refused> {
     let Some(name) = name else {
         return Ok(None);
     };
@@ -4477,13 +4473,25 @@ mod retention_policy_tests {
         last.name = Some("svc".into());
         last.run = 1;
         last.last = true;
-        assert_eq!(decide(&last, now, &off, Pressure::default()), Step::Keep(Why::WithinDeadline));
-        assert_eq!(decide(&last, now, &off, over), Step::Tombstone(Why::LastBytes));
+        assert_eq!(
+            decide(&last, now, &off, Pressure::default()),
+            Step::Keep(Why::WithinDeadline)
+        );
+        assert_eq!(
+            decide(&last, now, &off, over),
+            Step::Tombstone(Why::LastBytes)
+        );
         let mut older = holding(1);
         older.name = Some("svc".into());
         older.run = 1;
-        assert_eq!(decide(&older, now, &off, over), Step::Keep(Why::WithinDeadline));
-        assert_eq!(decide(&holding(1), now, &off, over), Step::Keep(Why::WithinDeadline));
+        assert_eq!(
+            decide(&older, now, &off, over),
+            Step::Keep(Why::WithinDeadline)
+        );
+        assert_eq!(
+            decide(&holding(1), now, &off, over),
+            Step::Keep(Why::WithinDeadline)
+        );
     }
 
     /// The name index follows the table: `insert` adds a named job, `take` removes it, and an empty

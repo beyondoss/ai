@@ -520,7 +520,11 @@ async fn a_line_at_the_ring_edge_is_served_and_the_gap_counts_only_what_was_evic
     let gaps = kinds(&g.events, "gap");
     assert_eq!(gaps.len(), 1, "{:?}", g.events);
     let first = g.lines[0]["offset"].as_u64().unwrap();
-    assert_eq!(first % 65_536, 0, "the first line served is at the ring's edge");
+    assert_eq!(
+        first % 65_536,
+        0,
+        "the first line served is at the ring's edge"
+    );
     assert_eq!(gaps[0]["bytes"], first, "the gap is the evicted bytes");
     exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
 }
@@ -544,8 +548,15 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
         let gaps = kinds(&g.events, "gap");
         assert_eq!(gaps.len(), 1, "{when}: {:?}", g.events);
         let first = g.lines[0]["offset"].as_u64().unwrap();
-        assert_eq!(first % 65_536, 0, "{when}: the first line served is at the ring's edge");
-        assert_eq!(gaps[0]["bytes"], first, "{when}: the gap is the evicted bytes");
+        assert_eq!(
+            first % 65_536,
+            0,
+            "{when}: the first line served is at the ring's edge"
+        );
+        assert_eq!(
+            gaps[0]["bytes"], first,
+            "{when}: the gap is the evicted bytes"
+        );
         exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
         first
     };
@@ -571,7 +582,12 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
     let a2 = addr(&second);
     let g = logs(a2, json!({ "scope": "s", "names": ["flood"] })).await;
     assert_eq!(g.status, 200, "{} [execd: {}]", g.body, second.log());
-    assert_eq!(check(&g, "after the restart"), edge, "[execd: {}]", second.log());
+    assert_eq!(
+        check(&g, "after the restart"),
+        edge,
+        "[execd: {}]",
+        second.log()
+    );
     op(
         a2,
         json!({ "op": "kill", "scope": "s", "ids": ["log-flood"], "grace_ms": 200 }),
@@ -600,7 +616,10 @@ async fn a_gap_is_told_once_across_resumes() {
         }
         let g = logs(a, q).await;
         gaps += kinds(&g.events, "gap").len();
-        assert!(g.lines.iter().all(|l| l["stream"] == "stdout"), "the stderr fragment was served");
+        assert!(
+            g.lines.iter().all(|l| l["stream"] == "stdout"),
+            "the stderr fragment was served"
+        );
         if g.lines.is_empty() {
             break;
         }
@@ -754,7 +773,11 @@ async fn a_cursor_names_jobs_by_mark_and_streams_by_offset() {
     assert_eq!(jobs.len(), 1);
     let (out, err, exited) = {
         let e = jobs.values().next().unwrap().as_array().unwrap();
-        assert_eq!(e[3], json!([false, false]), "no stream is inside a skipped fragment");
+        assert_eq!(
+            e[3],
+            json!([false, false]),
+            "no stream is inside a skipped fragment"
+        );
         (
             e[0].as_u64().unwrap(),
             e[1].as_u64().unwrap(),

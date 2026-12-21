@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover, index_load,
-    index_push, merge_lt, merge_pick, name_start, retain_admit,
+    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover,
+    index_load, index_push, merge_lt, merge_pick, name_start, retain_admit,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.

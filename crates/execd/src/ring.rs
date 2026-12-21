@@ -1268,7 +1268,10 @@ mod tests {
                 }
                 assert_eq!(ring.base, 5 * FRAME_MAX as u64);
                 assert_eq!(ring.line_start(false), whole, "{layout:?}: live");
-                assert!(ring.line_start(true), "{layout:?}: no stderr byte was evicted");
+                assert!(
+                    ring.line_start(true),
+                    "{layout:?}: no stderr byte was evicted"
+                );
                 let path = ring.dir.clone();
                 drop(ring);
                 let end = 6 * FRAME_MAX as u64;
@@ -1280,7 +1283,10 @@ mod tests {
                 drop(ring);
                 std::fs::remove_file(path.join(ENDS)).unwrap();
                 let ring = Ring::recover(FRAME_MAX, path, end, layout);
-                assert!(!ring.line_start(false), "{layout:?}: no record is no answer");
+                assert!(
+                    !ring.line_start(false),
+                    "{layout:?}: no record is no answer"
+                );
             }
         }
     }

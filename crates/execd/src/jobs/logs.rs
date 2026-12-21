@@ -258,14 +258,14 @@ impl Src {
             .map(|s| self.pos(w, s))
             .min()
             .unwrap_or(self.at);
-        for s in 0..2 {
+        for (s, &start) in starts.iter().enumerate() {
             if !w.stream[s] {
                 continue;
             }
             let p = self.pos(w, s);
             self.open[s] = None;
             if p < next {
-                if gap_cuts(p, next, starts[s]) {
+                if gap_cuts(p, next, start) {
                     if !self.skip[s] {
                         self.skip[s] = true;
                         self.saw[s] = false;
@@ -666,8 +666,8 @@ impl Reader {
             let below = given.map_or([0, 0], |(o, e, _, _)| [o, e]);
             let cut = given.map_or([false; 2], |g| g.3);
             let end = j.out.end();
-            for s in 0..2 {
-                if self.want.stream[s] && below[s] > end {
+            for (s, &b) in below.iter().enumerate() {
+                if self.want.stream[s] && b > end {
                     return Err(format!(
                         "the cursor is past the end of job {name} run {}: it is not a position of this job",
                         j.run
@@ -924,7 +924,8 @@ async fn run(
         if let Err(why) = r.discover() {
             // A cursor past a job's end that a follow met on a job it found later: say so, never a quiet 200.
             if !cfg!(feature = "mut_logs_follow_ends_silently") {
-                sink.put_final(frame::json(&json!({ "error": why }))).await?;
+                sink.put_final(frame::json(&json!({ "error": why })))
+                    .await?;
             }
             return Ok(());
         }
@@ -1128,7 +1129,9 @@ mod tests {
         let frame = rx.recv().await.expect("a frame: the follow ended silently");
         let v: Value = serde_json::from_slice(&frame).unwrap();
         assert!(
-            v["error"].as_str().is_some_and(|e| e.contains("past the end")),
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("past the end")),
             "{v}"
         );
         assert!(rx.recv().await.is_none());
