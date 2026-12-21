@@ -76,6 +76,18 @@ c -X POST $H/v1/exec -d '{"command":"sleep","args":["5"],"timeout_ms":300}'
 {"exit_code":124,"stderr":"Y29tbWFuZCBleGNlZWRlZCBpdHMgdGltZW91dA==","stdout":""}
 ```
 
+A one-shot command is one-shot. When it ends, everything it started and left running is killed, including what `setsid` moved out of its process group, and the answer lists each in `background` (the field is absent when nothing was left):
+
+```sh
+c -X POST $H/v1/exec -d '{"command":"sh","args":["-c","sleep 100 & echo launched"]}'
+```
+
+```
+{"background":[{"argv0":"sleep","pid":4242}],"exit_code":0,"stderr":"","stdout":"bGF1bmNoZWQK"}
+```
+
+To run a server, use a job (`POST /v1/jobs`): it keeps running after the request, and its output is kept.
+
 A command that cannot be found is exit code 127 with a message on stderr, still `200`. A typo in the request is not:
 
 ```sh

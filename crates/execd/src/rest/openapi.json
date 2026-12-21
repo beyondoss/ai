@@ -3037,6 +3037,19 @@
             "type": "string",
             "description": "Standard base64, exact bytes.",
             "format": "byte"
+          },
+          "background": {
+            "type": "array",
+            "description": "Present only when the command left processes running. A one-shot is one-shot: every process it started that was still alive when it ended, in its group or gone from it by `setsid`, was killed before this answer. Run a server as a job (`POST /jobs`) instead.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "pid": { "type": "integer" },
+                "argv0": { "type": "string" }
+              },
+              "required": ["pid", "argv0"],
+              "additionalProperties": false
+            }
           }
         },
         "required": [

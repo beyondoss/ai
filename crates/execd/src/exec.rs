@@ -386,7 +386,9 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
         match f.procs_for_child() {
             Ok(p) => execd_cgroup::enter_on_spawn(&mut cmd, p),
             Err(e) => {
-                crate::log_warn!("a command is not fenced by a cgroup: cannot open cgroup.procs: {e}");
+                crate::log_warn!(
+                    "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
+                );
                 fence::release(&mark);
             }
         }

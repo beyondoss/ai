@@ -41,7 +41,9 @@ fn alive(needle: &str) -> Vec<u32> {
         .filter(|&p| {
             let cmd = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
             let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
-            let zombie = stat.rsplit_once(')').is_some_and(|(_, r)| r.trim_start().starts_with('Z'));
+            let zombie = stat
+                .rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'));
             !zombie && String::from_utf8_lossy(&cmd).contains(needle)
         })
         .collect()
@@ -49,9 +51,12 @@ fn alive(needle: &str) -> Vec<u32> {
 
 async fn check(tag: &str, bg: &str) {
     // The server is a shell loop whose argv0 is `sh`; its command line carries `tag`.
-    let loop_ = format!("i=0; while [ $i -lt 2000 ]; do echo {tag}$i; i=$((i+1)); sleep 0.05; done");
+    let loop_ =
+        format!("i=0; while [ $i -lt 2000 ]; do echo {tag}$i; i=$((i+1)); sleep 0.05; done");
     let body = run(&format!("{bg}sh -c '{loop_}' & echo launched")).await;
-    let named = body["background"].as_array().unwrap_or_else(|| panic!("no `background` in {body}"));
+    let named = body["background"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `background` in {body}"));
     assert!(!named.is_empty(), "{body}");
     for n in named {
         assert!(n["pid"].as_u64().unwrap() > 0, "{body}");
@@ -60,7 +65,11 @@ async fn check(tag: &str, bg: &str) {
     assert!(named.iter().any(|n| n["argv0"] == "sh"), "{body}");
     // It is gone when the answer arrives; allow the reaper a moment, not a second.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(alive(tag).is_empty(), "the server is still running: {:?}", alive(tag));
+    assert!(
+        alive(tag).is_empty(),
+        "the server is still running: {:?}",
+        alive(tag)
+    );
 }
 
 #[tokio::test]
