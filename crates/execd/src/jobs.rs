@@ -3010,6 +3010,14 @@ impl Tailing {
             let before = j.out.chunks_flushed();
             j.out.push(data, stderr);
             let (tail_len, flushed) = (j.out.tail_len(), j.out.chunks_flushed() > before);
+            if cfg!(feature = "mut_journal_after_let_go") {
+                // The order #810 removed: the cell is let go of before the journal is written.
+                drop(j);
+                crate::fault::park_blocking("journal_before_record");
+                locked(&self.journal).record(stderr, data, tail_len);
+                self.ctx.jobs.bump();
+                return true;
+            }
             // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
             crate::fault::park_blocking("journal_before_record");
             // Before the spool's bytes are returned (the batch punches after this returns).
