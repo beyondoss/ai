@@ -7738,6 +7738,11 @@ cursor inclusively, bursts, changes schemas, and verifies via the receiver docum
 in CI): `eval/mcp_events_interop/check.py` against the independent `mcp-webhook-events` 0.2.0 server
 on the official Python SDK, over both transports — a server written to the sketch, which advertises
 no `extensions` entry, so it is now refused by the capability gate until it is updated to the SEP.
+`eval/mcp_events_conformance/` (also not in CI: `mise run eval:mcp-events-conformance`) drives the
+real `serve` against a second independent server, written from the SEP's text in Python, over both
+transports and every delivery mode; it validates each `events/*` request the client sends against
+the extension's own published JSON Schema (`schema/ext-events.beta.schema.json`, pinned) as well as
+the client MUSTs it can observe.
 
 MCP Apps interop (CI job `mcp apps interop`, when the MCP client or apps bridge changes):
 `eval/mcp_apps_interop/check.mjs` drives the real `serve` against servers built on the official

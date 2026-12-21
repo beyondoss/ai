@@ -22,7 +22,8 @@ from standardwebhooks import Webhook
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "server.py")
-META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+META = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}}  # both are required by the published schema
 SECRET = "whsec_" + base64.b64encode(os.urandom(32)).decode()
 results = []
 
@@ -326,6 +327,24 @@ def main():
         r = s.rpc("events/subscribe", {"name": "ticket.updated", "arguments": {"ticket_id": "T-1"},
                                        "delivery": {"mode": "webhook", "url": "http://127.0.0.1:1/hook", "secret": SECRET}}, auth=True)
         check("webhook: non-https callback -> InvalidParams -32602 without --allow-http-callback", err(r) == -32602, r.text)
+    finally:
+        s.stop()
+
+    # the extension's published JSON Schema: every events/* request is validated against it
+    s = Srv("--allow-http-callback")
+    try:
+        poll = s.rpc("events/poll", {"name": "ticket.updated", "cursor": None})
+        check("schema: a conformant events/poll is clean", err(poll) is None and not s.violations(), s.violations())
+        h = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+             "mcp-protocol-version": "2026-07-28", "mcp-method": "events/poll", "mcp-name": "ticket.updated"}
+        bare = s.c.post(f"http://127.0.0.1:{s.port}/mcp", headers=h,
+                        json={"jsonrpc": "2.0", "id": 1, "method": "events/poll", "params": {"name": "ticket.updated"}})
+        check("schema: events/poll without the required _meta is a violation",
+              err(bare) is None and s.violations() == ["request-valid-for-published-schema"], s.violations())
+        s.rpc("events/subscribe", {"name": "ticket.updated",
+                                   "delivery": {"url": "http://127.0.0.1:1/hook", "secret": SECRET}}, auth=True)
+        check("schema: a delivery without mode is a violation",
+              len([v for v in s.violations() if v == "request-valid-for-published-schema"]) == 2, s.violations())
     finally:
         s.stop()
 

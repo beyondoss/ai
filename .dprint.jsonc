@@ -12,6 +12,9 @@
     // table generated from them: formatting either would break `rates_generated_from_sources`.
     "verify/rates_sources/**",
     "crates/providers/src/rates/generated.rs",
+    // The MCP Events extension's published JSON Schema, kept byte for byte as vendored (its commit
+    // is pinned in the conformance kit's README); reformatting it would break "verbatim".
+    "crates/agent/eval/mcp_events_conformance/schema/**",
     // The shell scripts the TypeScript client sends byte for byte, generated from the spec
     // (sdk/ts/sandbox/scripts/gen-scripts.mjs); a formatter must not requote them.
     "sdk/ts/sandbox/src/scripts.ts",
