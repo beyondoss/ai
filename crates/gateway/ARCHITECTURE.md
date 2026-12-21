@@ -303,12 +303,13 @@ set the same way deny does. Auth, signing keys, and pool keys stay in boot confi
 `/readyz` is a pure function (`admin::readiness`) of three facts and is **200** only when all hold:
 the allowance-set is seeded (`ai_allowance_ready` = 1), the live signing keys have been read from the
 store (`ai_signing_keys_ready` = 1; until then a token under a live-only kid is a 401), and the proxy
-listener (and the TLS listener, when configured) accepts a loopback connect (the admin listener can
-come up before the proxy binds, and Pingora starts services concurrently, so readiness probes the
-bind instead of assuming an order). Otherwise it is **503** (`"status":"not_ready"`) with `missing`
-naming each absent fact (`allowance`, `live_keys`, `proxy_listener`) and a fixed-text `reason`; no
+listener (and the TLS listener, when configured) is bound. Pingora starts services concurrently, so
+the admin listener can answer before the proxy socket exists; readiness reads Pingora's own table of
+bound sockets (the one it hands every service, kept by `admin::BindAware`), so there is no probe
+connection and a `:0` bind is seen under its configured address. Otherwise it is **503**
+(`"status":"not_ready"`) with `missing` naming each absent fact (`allowance`, `live_keys`, `proxy_listener`) and a fixed-text `reason`; no
 config or store value reaches the body. The allowance and key facts apply to managed deployments
-(config `signing_keys`); a BYO-only deployment is ready once the proxy accepts. "Keys read" means a
+(config `signing_keys`); a BYO-only deployment is ready once the proxy is bound. "Keys read" means a
 scan, snapshot or delta ran, not "non-empty": an empty read is the truth, and once read it stays
 read, so retiring or revoking every live key never flips `/readyz` back to 503 (config keys still
 verify, and refusing a retired kid is the correct answer, not an outage). Likewise a seeded set never

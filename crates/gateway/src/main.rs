@@ -11,9 +11,9 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use beyond_gateway::doctor;
 use beyond_gateway::{
-    AdminApp, AiConfig, AiProxy, Allowance, Capture, CaptureDrain, CaptureSink, Deny, GatewayState,
-    Metrics, SigningKeys, USAGE_TARGET, UsageFiles, UsageRow, ValidConfig, WatcherService,
-    usage_log_filter,
+    AdminApp, AiConfig, AiProxy, Allowance, BindAware, Binds, Capture, CaptureDrain, CaptureSink,
+    Deny, GatewayState, Metrics, SigningKeys, USAGE_TARGET, UsageFiles, UsageRow, ValidConfig,
+    WatcherService, usage_log_filter,
 };
 use clap::{Parser, Subcommand};
 use pingora_core::apps::HttpServerOptions;
@@ -504,19 +504,23 @@ fn main() {
 
     // Metrics listener now also serves /livez + /readyz for the ECS/k8s probes. Pingora's built-in
     // prometheus service only does /metrics, so we hand-route all three in one small ServeHttp.
+    let binds = Binds::default();
     let mut admin = ListeningService::new(
         "ai-admin".to_string(),
         HttpServer::new_app(AdminApp {
             metrics: state.metrics.clone(),
             managed: !state.config.signing_keys().is_empty(),
-            proxy_targets: AdminApp::probe_targets(
-                std::iter::once(listen.as_str())
-                    .chain(state.config.tls_listener().map(|l| l.addr())),
-            ),
+            proxy_binds: std::iter::once(listen.clone())
+                .chain(state.config.tls_listener().map(|l| l.addr().to_owned()))
+                .collect(),
+            binds: Binds::clone(&binds),
         }),
     );
     admin.add_tcp(&metrics_listen);
-    server.add_service(admin);
+    server.add_service(BindAware {
+        inner: admin,
+        binds,
+    });
 
     tracing::info!(
         %listen,

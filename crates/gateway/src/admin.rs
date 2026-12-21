@@ -16,12 +16,14 @@
 //!
 //! `readyz` is a pure function ([`readiness`]) of three facts, and is `200` only when all hold:
 //! the allowance-set is seeded, the live signing keys have been read from the store (until then a
-//! token under a live-only kid is a 401), and the proxy listener is bound and accepting (probed with
-//! a loopback connect; the admin listener can come up first, and a probe that says ready before the
-//! proxy binds sends traffic to a refused connection). A `503` body names every missing fact. The
-//! allowance and key facts apply to managed deployments only (BYO-only is ready once the proxy
-//! accepts). Keys are *read*, not non-empty: an empty read is still the truth, and once read it
-//! stays read, so revoking or retiring every live key never flips `readyz` back (config keys still
+//! token under a live-only kid is a 401), and every proxy listener is bound. Pingora starts services
+//! concurrently, so the admin listener can answer before the proxy socket exists, and a probe that
+//! says ready then sends traffic to a refused connection. Bound is read from Pingora's own table of
+//! listening sockets (the one it hands every service; [`BindAware`] captures it), so there is no
+//! probe connection and a `:0` bind is seen under the address it was configured with. A `503` body
+//! names every missing fact. The allowance and key facts apply to managed deployments only (BYO-only
+//! is ready once the proxy is bound). Keys are *read*, not non-empty: an empty read is still the
+//! truth, and once read it stays read, so revoking or retiring every live key never flips `readyz` back (config keys still
 //! verify, and the refusal for a retired kid is the correct answer, not an outage).
 //!
 //! `readyz` also carries a distinct *body* signal that `livez` doesn't: when the deny-set
@@ -39,9 +41,11 @@ use async_trait::async_trait;
 use http::Response;
 use pingora_core::apps::http_app::ServeHttp;
 use pingora_core::protocols::http::ServerSession;
+use pingora_core::server::{ListenFds, ShutdownWatch};
+use pingora_core::services::{ServiceReadyNotifier, ServiceWithDependents};
 use prometheus::{Encoder, TextEncoder};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Render one `{"status","version"}` body at compile time. The shape is fixed and the version is a
 /// compile-time constant (`CARGO_PKG_VERSION`), so there is nothing to build per probe — `concat!`
@@ -74,8 +78,8 @@ pub struct ReadyFacts {
     pub allowance_seeded: bool,
     /// The live signing keys have been read from the store (`ai_signing_keys_ready`).
     pub live_keys_read: bool,
-    /// Every proxy listener accepted a loopback connect.
-    pub proxy_accepting: bool,
+    /// Every proxy listener is bound and listening (its socket is in Pingora's table).
+    pub proxy_bound: bool,
 }
 
 /// The facts that are missing, in the order `readyz` names them. Empty = ready.
@@ -106,7 +110,7 @@ impl NotReady {
         }
         if self.proxy {
             missing.push("\"proxy_listener\"");
-            reason.push("proxy listener not accepting connections");
+            reason.push("proxy listener not bound: connections are refused");
         }
         format!(
             r#"{{"status":"not_ready","missing":[{}],"reason":"{}","version":"{}"}}"#,
@@ -117,32 +121,13 @@ impl NotReady {
     }
 }
 
-/// The readiness rule: pure, no I/O. A request can be served only if the proxy accepts it, and (when
+/// The readiness rule: pure, no I/O. A request can be served only if the proxy socket exists, and (when
 /// managed) its token can be verified against the keys it may name and its allowance can be read.
 pub fn readiness(f: ReadyFacts) -> NotReady {
     NotReady {
         allowance: f.managed && !f.allowance_seeded,
         live_keys: !cfg!(feature = "mutant-readyz-drop-keys") && f.managed && !f.live_keys_read,
-        proxy: !f.proxy_accepting,
-    }
-}
-
-/// How long a loopback connect to a local listener may take before it counts as not accepting.
-const PROXY_PROBE: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Where to connect to reach a listener bound at `addr`: a wildcard bind is reached on loopback.
-fn probe_target(addr: &str) -> String {
-    match addr.parse::<std::net::SocketAddr>() {
-        Ok(mut sa) => {
-            if sa.ip().is_unspecified() {
-                sa.set_ip(match sa {
-                    std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
-                    std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
-                });
-            }
-            sa.to_string()
-        }
-        Err(_) => addr.to_string(),
+        proxy: !f.proxy_bound,
     }
 }
 
@@ -161,26 +146,62 @@ pub struct AdminApp {
     /// Whether this deployment serves managed keys (`signing_keys` configured). Only then does an
     /// unseeded allowance-set make the pod unready.
     pub managed: bool,
-    /// Loopback targets of the proxy listeners (plaintext, and TLS when configured) that `/readyz`
-    /// must be able to connect to. Built with [`AdminApp::probe_targets`].
-    pub proxy_targets: Vec<String>,
+    /// The bind strings of the proxy listeners (plaintext, and TLS when configured), exactly as
+    /// handed to Pingora: its socket table is keyed by them.
+    pub proxy_binds: Vec<String>,
+    /// Filled when the admin service starts; see [`BindAware`].
+    pub binds: Binds,
+}
+
+/// Pingora's table of bound listening sockets, once the admin service has been started with it.
+pub type Binds = Arc<OnceLock<ListenFds>>;
+
+/// A service that keeps the socket table Pingora hands it in `binds`. Pingora gives every service
+/// the same table and a listener adds its socket to it as it binds, so a configured address that is
+/// in the table is bound and listening: that is `readyz`'s proxy fact, with no probe connection.
+pub struct BindAware<S> {
+    pub inner: S,
+    pub binds: Binds,
+}
+
+#[async_trait]
+impl<S: ServiceWithDependents> ServiceWithDependents for BindAware<S> {
+    async fn start_service(
+        &mut self,
+        fds: Option<ListenFds>,
+        shutdown: ShutdownWatch,
+        listeners_per_fd: usize,
+        ready_notifier: ServiceReadyNotifier,
+    ) {
+        if let Some(table) = &fds {
+            let _ = self.binds.set(Arc::clone(table));
+        }
+        self.inner
+            .start_service(fds, shutdown, listeners_per_fd, ready_notifier)
+            .await;
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn threads(&self) -> Option<usize> {
+        self.inner.threads()
+    }
+
+    fn listen_addresses(&self) -> Option<Vec<String>> {
+        self.inner.listen_addresses()
+    }
 }
 
 impl AdminApp {
-    /// The loopback connect targets for the proxy's bind addresses.
-    pub fn probe_targets<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-        addrs.into_iter().map(probe_target).collect()
-    }
-
-    /// Whether every proxy listener accepts a connection right now.
-    async fn proxy_accepting(&self) -> bool {
-        for target in &self.proxy_targets {
-            let c = tokio::time::timeout(PROXY_PROBE, tokio::net::TcpStream::connect(target)).await;
-            if !matches!(c, Ok(Ok(_))) {
-                return false;
-            }
-        }
-        true
+    /// Whether every proxy listener's socket is bound.
+    fn proxy_bound(&self) -> bool {
+        let Some(table) = self.binds.get() else {
+            return false;
+        };
+        let table = table.lock();
+        self.proxy_binds.iter().all(|a| table.get(a).is_some())
     }
 
     /// Build a health response from one of the pre-rendered `HEALTH_*` bodies, whose `status` field
@@ -259,7 +280,7 @@ impl ServeHttp for AdminApp {
                     managed: self.managed,
                     allowance_seeded: self.metrics.allowance_ready.get() == 1,
                     live_keys_read: self.metrics.signing_keys_ready.get() == 1,
-                    proxy_accepting: self.proxy_accepting().await,
+                    proxy_bound: self.proxy_bound(),
                 });
                 if !missing.is_ready() {
                     return Self::not_ready(&missing);
@@ -302,7 +323,7 @@ mod tests {
             managed,
             allowance_seeded: a,
             live_keys_read: k,
-            proxy_accepting: p,
+            proxy_bound: p,
         }
     }
 
@@ -330,29 +351,15 @@ mod tests {
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     }
 
-    #[tokio::test]
-    async fn the_proxy_probe_sees_a_bound_listener_and_a_closed_port() {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bound = l.local_addr().unwrap().to_string();
-        let metrics = Metrics::new().unwrap();
-        let app = |t: String| AdminApp {
-            metrics: metrics.clone(),
-            managed: false,
-            proxy_targets: vec![t],
-        };
-        assert!(app(bound.clone()).proxy_accepting().await);
-        drop(l);
-        assert!(
-            !app(bound).proxy_accepting().await,
-            "closed port is not accepting"
-        );
-    }
-
     #[test]
-    fn a_wildcard_bind_is_probed_on_loopback() {
-        assert_eq!(probe_target("0.0.0.0:8080"), "127.0.0.1:8080");
-        assert_eq!(probe_target("[::]:8080"), "[::1]:8080");
-        assert_eq!(probe_target("127.0.0.2:9"), "127.0.0.2:9");
+    fn the_proxy_is_not_bound_before_the_admin_service_has_the_socket_table() {
+        let app = AdminApp {
+            metrics: Metrics::new().unwrap(),
+            managed: false,
+            proxy_binds: vec!["127.0.0.1:0".into()],
+            binds: Binds::default(),
+        };
+        assert!(!app.proxy_bound());
     }
 
     #[test]
