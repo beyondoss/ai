@@ -7,27 +7,19 @@ mod support;
 
 use std::time::Duration;
 
-use beyond_test_support::ports;
 use serde_json::{Value, json};
+use support::Execd;
 use support::http::post;
 
-async fn run(script: &str) -> Value {
-    let dir = tempfile::tempdir().unwrap();
-    let server = execd::serve(
-        ports::tokio_listener().await,
-        execd::Options::new(dir.path()),
-    )
-    .unwrap();
+async fn run(e: &Execd, script: &str) -> Value {
     let a = post(
-        server.local_addr(),
+        std::net::SocketAddr::V4(e.addr),
         &[],
         &json!({ "command": "sh", "args": ["-c", script], "timeout_ms": 30000 }),
     )
     .await;
     assert_eq!(a.status, 200);
-    let body = a.json();
-    server.shutdown().await;
-    body
+    a.json()
 }
 
 /// The live (non-zombie) processes whose command line holds `needle`.
@@ -49,11 +41,11 @@ fn alive(needle: &str) -> Vec<u32> {
         .collect()
 }
 
-async fn check(tag: &str, bg: &str) {
+async fn check(e: &Execd, tag: &str, bg: &str) {
     // The server is a shell loop whose argv0 is `sh`; its command line carries `tag`.
     let loop_ =
         format!("i=0; while [ $i -lt 2000 ]; do echo {tag}$i; i=$((i+1)); sleep 0.05; done");
-    let body = run(&format!("{bg}sh -c '{loop_}' & echo launched")).await;
+    let body = run(e, &format!("{bg}sh -c '{loop_}' & echo launched")).await;
     let named = body["background"]
         .as_array()
         .unwrap_or_else(|| panic!("no `background` in {body}"));
@@ -74,17 +66,24 @@ async fn check(tag: &str, bg: &str) {
 
 #[tokio::test]
 async fn a_backgrounded_server_is_stopped_and_named() {
-    check("fateplain", "").await;
+    // Fenced: execd as root makes the command a cgroup.
+    check(&Execd::start_as_root(&[], &[]), "fateplain", "").await;
 }
 
 #[tokio::test]
 async fn a_setsid_server_is_stopped_and_named() {
-    check("fatesetsid", "setsid ").await;
+    check(&Execd::start_as_root(&[], &[]), "fatesetsid", "setsid ").await;
+}
+
+/// Where no cgroup can be made, what stays in the command's group is still stopped and named.
+#[tokio::test]
+async fn an_unfenced_one_shot_still_stops_and_names_its_group() {
+    check(&Execd::start_unfenced(&[], &[]), "fateunfenced", "").await;
 }
 
 #[tokio::test]
 async fn a_command_that_leaves_nothing_has_no_background_field() {
-    let body = run("echo hi").await;
+    let body = run(&Execd::start(&[], &[]), "echo hi").await;
     assert_eq!(body["exit_code"], 0);
     assert!(body.get("background").is_none(), "{body}");
 }

@@ -375,9 +375,9 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     });
     // Everything the command starts is its, wherever it goes: it is born in a cgroup of its own, as a
     // job is (`crate::fence`), so what it leaves behind is found and stopped even after `setsid`.
-    // Where none can be made the mark in its environment finds them (`proc::job_members`).
+    // Where none can be made (`crate::fence`, "Not fenced") only its group is found: no `EXECD_*`
+    // reaches a command, so there is no mark to find the rest by.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
-    cmd.env(proc::JOB_MARK_ENV, &mark);
     let _fence = fence::Lease(&mark);
     if let Ok(f) = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
         match f.procs_for_child() {
@@ -527,12 +527,14 @@ const STOP_WAIT: Duration = Duration::from_millis(500);
 /// answer names each. A server is a job's work (`POST /jobs`), not a one-shot's. Nothing is left
 /// running, so none of its output can be lost to the closed pipes.
 async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
-    // A fenced command's are one read of its cgroup's `cgroup.procs`; only an unfenced one's is a scan
-    // of `/proc`, which runs off the runtime.
+    // A fenced command's are one read of its cgroup's `cgroup.procs`; an unfenced one's, only when its
+    // group still exists, a scan of `/proc` off the runtime.
     let alive = if fence::of(mark).is_some() {
         proc::job_members(pg.id, mark)
-    } else {
+    } else if proc::group_exists(pg.id) {
         proc::job_members_async(pg.id, mark).await
+    } else {
+        Vec::new()
     };
     if alive.is_empty() {
         return Vec::new();
