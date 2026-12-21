@@ -1262,15 +1262,24 @@ async fn a_removal_waits_for_the_journal_write_of_a_batch_in_flight() {
     )
     .unwrap();
     let e = Execd::start(
-        &[("EXECD_JOBS_DIR", root.path().to_str().unwrap())],
+        &[
+            ("EXECD_JOBS_DIR", root.path().to_str().unwrap()),
+            ("EXECD_LOG", "debug"),
+        ],
         &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
     );
     let a = addr(&e);
     start(a, "j", "echo hello").await;
     let parked = ctl.path().join("hold.parked");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Generous: the batch arrives when the output is read, which a loaded host can delay by seconds; the
+    // assertions below, not this wait, are what the test pins.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !parked.exists() {
-        assert!(Instant::now() < deadline, "no batch reached the hold");
+        assert!(
+            Instant::now() < deadline,
+            "no batch reached the hold\nexecd log:\n{}",
+            e.log()
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let removal =
