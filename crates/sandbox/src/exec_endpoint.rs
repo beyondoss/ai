@@ -249,10 +249,10 @@
 //!   answering no `name`). `name` is 1 to 64 characters of `[0-9a-z_-]` (the grammar of an `id`, else `400`)
 //!   and is unique among the scope's jobs that have not ended: a start of a name another job of the scope still
 //!   holds is `409` and runs nothing. It is a different member from `label`, which is a free-form note `list`
-//!   echoes and nothing checks. `run` counts the starts of a name that the endpoint still holds: 1 for the
-//!   first, then one more than the greatest run of the name it has, so a start of a name whose last run ended
-//!   is the next run; a job that was removed (`remove`, `wipe`, or the retention taking its entry) is not
-//!   counted. A start, a `list` row and a replay of a keyed start answer `name` and `run` for a named job and
+//!   echoes and nothing checks. `run` counts the starts of a name in the scope: 1 for the
+//!   first, then one more than the greatest run ever issued for it, so a start of a name whose last run ended
+//!   is the next run, and a `(scope, name, run)` is never issued twice: a job that was removed (`remove`,
+//!   `wipe`, or the retention taking its entry) is still counted, across a restart of execd too. A start, a `list` row and a replay of a keyed start answer `name` and `run` for a named job and
 //!   neither for an unnamed one. A named job's last run keeps its output until the name starts again: no
 //!   deadline and no ceiling on ended entries takes it, the byte budget for ended jobs alone does (it is still
 //!   a tombstone then: `outputStart` meets `outputEnd`, offsets never move). `retain_bytes` is how many bytes of

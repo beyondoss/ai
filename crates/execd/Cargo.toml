@@ -35,6 +35,12 @@ mut_name_held_admitted = [
 mut_name_run_reused = [
   "beyond-execd-jobs/mut_name_run_reused",
 ] # a start's run repeats the last one's (LG2)
+mut_mark_take_lowers = [
+  "beyond-execd-jobs/mut_mark_take_lowers",
+] # a take (remove, sweep) lowers a name's high-water mark to the greatest run still held (LG2)
+mut_mark_restart_forgets = [
+  "beyond-execd-jobs/mut_mark_restart_forgets",
+] # a restart continues from the rows it holds, not the mark the ledger kept (LG2)
 mut_retain_below_floor = [
   "beyond-execd-jobs/mut_retain_below_floor",
 ] # a retention under the floor is taken (LG3)

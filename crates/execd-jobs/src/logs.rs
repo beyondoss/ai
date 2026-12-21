@@ -5,7 +5,8 @@
 //!
 //! | decision | what it fixes |
 //! |---|---|
-//! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else the next run |
+//! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else one more than the name's high-water mark |
+//! | [`mark_raise`], [`mark_take`], [`mark_restore`] | the high-water mark of a name's runs only rises: an issued run raises it, a take never lowers it, a restart restores it |
 //! | [`retain_admit`] | a job's own retention is between the floor and the budget, or the start is refused |
 //! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
@@ -33,28 +34,69 @@ pub enum NameStart {
 }
 
 /// LG1, LG2, LG2-live: a start's `name`, given whether it is a valid name, whether a running job of the same
-/// scope holds it, and the greatest run of that name the scope still holds (0: none).
+/// scope holds it, and the name's high-water mark in the scope: the greatest run ever issued for it, held or
+/// not (0: none), which only [`mark_raise`], [`mark_take`] and [`mark_restore`] move, and only upward.
 ///
 /// - LG1: an invalid name is `Bad`, a held name is `Taken`, and neither ever becomes a run.
-/// - LG2: the run is exactly one more than the last, so a name's runs are 1, 2, 3 and none is reused.
+/// - LG2: the run is exactly one more than the high-water mark, so a `(scope, name, run)` is never issued
+///   twice, whatever was removed, swept or restarted since (LG2-mark: the mark is monotonic).
 /// - LG2-live (the completeness half of LG1): a valid name no running job holds always gets its run, so a
 ///   refusal clears once the holder has ended.
-pub fn name_start(valid: bool, held: bool, last_run: u64) -> (r: NameStart)
+pub fn name_start(valid: bool, held: bool, mark: u64) -> (r: NameStart)
     ensures
         !valid ==> r == NameStart::Bad,
-        valid && (held || last_run == u64::MAX) ==> r == NameStart::Taken,
-        valid && !held && last_run < u64::MAX ==> r == NameStart::Run((last_run + 1) as u64),
+        valid && (held || mark == u64::MAX) ==> r == NameStart::Taken,
+        valid && !held && mark < u64::MAX ==> r == NameStart::Run((mark + 1) as u64),
 {
     if !valid && !cfg!(feature = "mut_name_bad_accepted") {
         return NameStart::Bad;
     }
-    if (held && !cfg!(feature = "mut_name_held_admitted")) || last_run == u64::MAX {
+    if (held && !cfg!(feature = "mut_name_held_admitted")) || mark == u64::MAX {
         return NameStart::Taken;
     }
     if cfg!(feature = "mut_name_run_reused") {
-        return NameStart::Run(if last_run == 0 { 1 } else { last_run });
+        return NameStart::Run(if mark == 0 { 1 } else { mark });
     }
-    NameStart::Run(last_run + 1)
+    NameStart::Run(mark + 1)
+}
+
+/// LG2-mark: a run of the name exists (it was issued, or a restart found it): the mark is the greater of the
+/// two, so it never falls and never trails a run that exists.
+pub fn mark_raise(mark: u64, run: u64) -> (r: u64)
+    ensures
+        r >= mark,
+        r >= run,
+        r == mark || r == run,
+{
+    if run > mark { run } else { mark }
+}
+
+/// LG2-mark: a run of the name leaves the table (a client's remove, the retention sweep), `held_last` being
+/// the greatest run the table still holds (0: none). The mark is what it was: a take never lowers it, so the
+/// name's next run is not one that was issued before.
+pub fn mark_take(mark: u64, held_last: u64) -> (r: u64)
+    ensures
+        r == mark,
+{
+    if cfg!(feature = "mut_mark_take_lowers") {
+        return held_last;
+    }
+    mark
+}
+
+/// LG2-mark: a restart reads the mark the ledger kept (`saved`, which outlives the rows of removed jobs) and the
+/// greatest run of the name among the rows it holds. The mark it continues from is at least both, so a restart
+/// never forgets a run that was removed before it.
+pub fn mark_restore(saved: u64, row_run: u64) -> (r: u64)
+    ensures
+        r >= saved,
+        r >= row_run,
+        r == saved || r == row_run,
+{
+    if cfg!(feature = "mut_mark_restart_forgets") {
+        return row_run;
+    }
+    if row_run > saved { row_run } else { saved }
 }
 
 /// LG3, LG3-live: whether a start's `retain_bytes` is taken: at least the floor (the server's own retention) and

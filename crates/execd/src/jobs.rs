@@ -142,6 +142,11 @@ impl std::ops::Deref for Job {
 /// the table still has). Changed only through [`Map::insert`] and [`Map::take`], under the same lock as the
 /// table, so a start's admission and its insert stay one critical section and a lookup of a name costs the
 /// name's runs, not the table.
+///
+/// `marks` is the other half of a name's identity: the greatest run ever issued for each `(scope, name)`, which
+/// [`Map::insert`] raises and [`Map::take`] never lowers (LG2), so a run number is never issued twice. It is
+/// seeded from the ledger's marks at a restart ([`recover`]), which keeps them across the rows of removed jobs.
+/// It holds one number for every name a scope ever used (see `ARCHITECTURE.md`, "A name's run").
 #[derive(Default)]
 pub(crate) struct Map {
     table: kernel::Table<JobCell>,
@@ -149,6 +154,7 @@ pub(crate) struct Map {
     /// The name of each named job, by key: a take finds the job's place in `names` without its lock (the sweep
     /// takes a job it holds the lock of).
     named: std::collections::HashMap<(String, String), String>,
+    marks: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
 }
 
 impl std::ops::Deref for Map {
@@ -170,6 +176,8 @@ impl Map {
     fn insert(&mut self, key: Key, cell: JobCell) {
         let name = locked(&cell).name.clone();
         if let Some(name) = name {
+            let run = locked(&cell).run;
+            self.raise_mark(&key.0, &name, run);
             self.named.insert(key.clone(), name.clone());
             self.names
                 .entry(key.0.clone())
@@ -181,7 +189,27 @@ impl Map {
         self.table.insert(key, cell);
     }
 
-    /// [`kernel::Table::take`], and the taken jobs' leaving the name index.
+    /// A run of `name` exists (issued, or restored from the ledger): its mark is no less than it.
+    fn raise_mark(&mut self, scope: &str, name: &str, run: u64) {
+        let m = self
+            .marks
+            .entry(scope.to_string())
+            .or_default()
+            .entry(name.to_string())
+            .or_insert(0);
+        *m = kernel::logs::mark_raise(*m, run);
+    }
+
+    /// The name's high-water mark in `scope`: the greatest run ever issued for it (0: none).
+    fn mark(&self, scope: &str, name: &str) -> u64 {
+        self.marks
+            .get(scope)
+            .and_then(|n| n.get(name))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// [`kernel::Table::take`], and the taken jobs' leaving the name index (never the name's mark).
     fn take(&mut self, checked: &[(Key, JobCell)]) -> Vec<(Key, JobCell)> {
         let taken = self.table.take(checked, Arc::ptr_eq);
         for (key, cell) in &taken {
@@ -194,6 +222,10 @@ impl Map {
             };
             if let Some(runs) = names.get_mut(&name) {
                 runs.retain(|c| !Arc::ptr_eq(c, cell));
+                let held_last = runs.iter().map(|c| locked(c).run).max().unwrap_or(0);
+                if let Some(m) = self.marks.get_mut(scope).and_then(|n| n.get_mut(&name)) {
+                    *m = kernel::logs::mark_take(*m, held_last);
+                }
                 if runs.is_empty() {
                     names.remove(&name);
                 }
@@ -444,17 +476,17 @@ fn retain_range(ctx: &Ctx) -> (u64, u64) {
     (floor, cap.max(floor))
 }
 
-/// Whether a job of `scope` that has not ended holds `name`, and the greatest run of the name the table still
-/// holds (0: none), for [`kernel::logs::name_start`]. A job that is spawning, running or exited holds it; one
-/// that ended does not. Read from the name's index, each job under its own lock (map first, then cell).
+/// Whether a job of `scope` that has not ended holds `name`, and the name's high-water mark (the greatest run
+/// ever issued for it, 0: none), for [`kernel::logs::name_start`]. A job that is spawning, running or exited
+/// holds it; one that ended does not. Read from the name's index, each job under its own lock (map first, then
+/// cell). The mark is the table's, not the greatest run it still holds: a name whose runs were all removed
+/// continues where it stopped.
 fn name_state(map: &Map, scope: &str, name: &str) -> (bool, u64) {
-    let (mut held, mut last) = (false, 0);
-    for cell in map.runs(scope, name) {
-        let j = locked(cell);
-        held |= !j.k.ended();
-        last = last.max(j.run);
-    }
-    (held, last)
+    let held = map
+        .runs(scope, name)
+        .iter()
+        .any(|cell| !locked(cell).k.ended());
+    (held, map.mark(scope, name))
 }
 
 /// A start's `name`, decided by the kernel (LG1, LG2) over what the table holds: its run (`None` for an unnamed
@@ -3527,7 +3559,15 @@ const SWEEP_PASSES: usize = 5;
 pub(crate) fn recover(ctx: &Arc<Ctx>) {
     let base = spool_base(ctx);
     let mut adopted: Vec<std::path::PathBuf> = Vec::new();
-    for e in ctx.jobs.ledger.load() {
+    let saved = ctx.jobs.ledger.load();
+    // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
+    {
+        let mut map = locked(&ctx.jobs.map);
+        for (scope, name, run) in ctx.jobs.ledger.marks() {
+            map.raise_mark(&scope, &name, run);
+        }
+    }
+    for e in saved {
         // The job's cgroup, if the ledger names one that is still there: its members are the job's,
         // wherever they went. A job whose cgroup is gone is unfenced from here.
         let held = e.fence.as_deref().and_then(|p| fence::adopt(&e.mark, p));
@@ -4512,10 +4552,13 @@ mod retention_policy_tests {
         assert_eq!(name_state(&map, "s", "a"), (false, 2));
         assert_eq!(name_state(&map, "t", "a"), (false, 0));
         map.take(&cells[1..2]);
-        assert_eq!(name_state(&map, "s", "a"), (false, 1));
+        // A take never lowers the mark: the next run of "a" is 3, not 2.
+        assert_eq!(name_state(&map, "s", "a"), (false, 2));
         map.take(&cells[0..1]);
         map.take(&cells[2..3]);
         assert!(map.names.is_empty() && map.named.is_empty());
+        assert_eq!(name_state(&map, "s", "a"), (false, 2));
+        assert_eq!(name_state(&map, "s", "b"), (false, 3));
     }
 }
 

@@ -25,6 +25,13 @@
 //! (`Entry::spool`, see `tail.rs`), where the job's files, the journal and the ring's chunks are,
 //! and a restarted execd rebuilds the ring from there.
 //!
+//! **The mark of a name's runs.** A removed job's row is gone from both files, but its run is not forgotten: the
+//! table also keeps, for every `(scope, name)` that ever had a saved row, the greatest run it ever had (its
+//! high-water mark, `execd_jobs::logs::mark_raise`), and it only rises. [`FILE`] holds it (`marks`); a record of
+//! [`LOG`] carries a run in its row, so replaying one raises it. It outlives the rows, a retention sweep, a
+//! restart and the server's stop (`forget` empties the rows, never the marks), so a name's next run is never
+//! one that was issued.
+//!
 //! The files are `0600` in a `0700` directory. A file that does not parse, or names a version this
 //! execd does not know, is read as empty and never trusted; so is a log whose records stop making
 //! sense, from there on.
@@ -165,12 +172,79 @@ pub(crate) enum Saved {
 struct FileRef<'a> {
     version: u32,
     jobs: &'a [Entry],
+    marks: Vec<MarkRow<'a>>,
 }
 
 #[derive(Deserialize)]
 struct File {
     version: u32,
     jobs: Vec<Entry>,
+    /// Serde-default: a file written before the marks existed has none, and its rows' runs are the marks.
+    #[serde(default)]
+    marks: Vec<MarkRowOwned>,
+}
+
+/// One name's high-water mark in [`FILE`].
+#[derive(Serialize)]
+struct MarkRow<'a> {
+    scope: &'a str,
+    name: &'a str,
+    run: u64,
+}
+
+#[derive(Deserialize)]
+struct MarkRowOwned {
+    scope: String,
+    name: String,
+    run: u64,
+}
+
+/// The greatest run ever saved for each `(scope, name)`: scope, then name. Only ever raised.
+#[derive(Default)]
+struct Marks(HashMap<String, HashMap<String, u64>>);
+
+impl Marks {
+    /// The saved row of a named job exists: its name's mark is no less than its run (`logs::mark_raise`).
+    fn raise(&mut self, scope: &str, name: &str, run: u64) {
+        if let Some(m) = self.0.get_mut(scope).and_then(|n| n.get_mut(name)) {
+            *m = crate::job_kernel::logs::mark_raise(*m, run);
+            return;
+        }
+        self.0
+            .entry(scope.to_string())
+            .or_default()
+            .insert(name.to_string(), run);
+    }
+
+    fn get(&self, scope: &str, name: &str) -> u64 {
+        self.0
+            .get(scope)
+            .and_then(|n| n.get(name))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn rows(&self) -> Vec<MarkRow<'_>> {
+        let mut v: Vec<_> = self
+            .0
+            .iter()
+            .flat_map(|(scope, names)| {
+                names
+                    .iter()
+                    .map(|(name, &run)| MarkRow { scope, name, run })
+            })
+            .collect();
+        v.sort_by(|a, b| (a.scope, a.name).cmp(&(b.scope, b.name)));
+        v
+    }
+
+    fn note(&mut self, rows: &[Entry]) {
+        for e in rows {
+            if let Some(n) = &e.name {
+                self.raise(&e.scope, n, e.run);
+            }
+        }
+    }
 }
 
 /// One change of a job's life, as [`LOG`] records it: the job's row as it now is, or the fact that the
@@ -369,6 +443,8 @@ struct Log {
     /// ledger again, so a save that was already on its way (a job's end, seen after the forget) cannot
     /// put the table back for the next execd to find.
     forgotten: bool,
+    /// The marks of the names' runs ([`Marks`]): never lowered, kept when the rows are gone.
+    marks: Marks,
 }
 
 impl Log {
@@ -382,6 +458,7 @@ impl Log {
             table: 0,
             repair: true,
             forgotten: false,
+            marks: Marks::default(),
         }
     }
 }
@@ -435,6 +512,7 @@ impl Ledger {
             return;
         }
         let rows = snapshot();
+        st.marks.note(&rows);
         // The rows the log does not have as they now are, and the ones it has that the table does not.
         let live: HashSet<(&str, &str)> = rows
             .iter()
@@ -495,6 +573,7 @@ impl Ledger {
             return;
         }
         let rows = snapshot();
+        st.marks.note(&rows);
         self.whole(dir, &mut st, false, &rows);
     }
 
@@ -521,6 +600,7 @@ impl Ledger {
             return Persist::Failed;
         }
         let rows = snapshot();
+        st.marks.note(&rows);
         let written = match crate::fault::at("claim_save").as_deref() {
             Some("full") => Err(std::io::ErrorKind::StorageFull.into()),
             Some(_) => Err(std::io::Error::other("injected claim fault")),
@@ -554,8 +634,15 @@ impl Ledger {
         // instead. (A directory nothing has written yet takes its first change as a fold of a one-row
         // table, so from then on a log always sits on a file.)
         let mut unreadable = !dir.join(FILE).is_file();
+        // `saved`: every run the files say existed, rows since removed included.
+        let mut saved = Marks::default();
         let rows = match serde_json::from_slice::<File>(&bytes) {
-            Ok(f) if f.version == VERSION => f.jobs,
+            Ok(f) if f.version == VERSION => {
+                for m in &f.marks {
+                    saved.raise(&m.scope, &m.name, m.run);
+                }
+                f.jobs
+            }
             _ if bytes.is_empty() => Vec::new(),
             _ => {
                 crate::log_warn!("the jobs ledger is not readable; starting with none");
@@ -563,13 +650,14 @@ impl Ledger {
                 Vec::new()
             }
         };
+        saved.note(&rows);
         let mut st = Log {
             len: bytes.len() as u64,
             crc: crc32(&bytes),
             table: bytes.len() as u64,
             ..Log::none()
         };
-        let mut rows = Rows::of(rows);
+        let mut rows = Rows::of(rows, saved);
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
         if let Ok(raw) = fs::read(dir.join(LOG)) {
@@ -582,13 +670,33 @@ impl Ledger {
         } else {
             rows.repair || unreadable
         };
-        let rows = rows.entries();
+        let (rows, saved) = rows.entries();
+        // What a restart continues from: at least the mark the files kept and at least the runs of the rows it holds.
+        let mut held = Marks::default();
+        held.note(&rows);
+        for (scope, names) in &saved.0 {
+            for (name, &run) in names {
+                let mark = crate::job_kernel::logs::mark_restore(run, held.get(scope, name));
+                st.marks.raise(scope, name, mark);
+            }
+        }
         st.base = rows
             .iter()
             .map(|e| ((e.scope.clone(), e.id.clone()), e.clone()))
             .collect();
         *crate::proc::locked(&self.state) = st;
         rows
+    }
+
+    /// The marks of names' runs [`Self::load`] read: `(scope, name, run)`, the greatest run each name ever had
+    /// among the rows the files held, those since removed included.
+    pub fn marks(&self) -> Vec<(String, String, u64)> {
+        let st = crate::proc::locked(&self.state);
+        st.marks
+            .rows()
+            .into_iter()
+            .map(|m| (m.scope.to_string(), m.name.to_string(), m.run))
+            .collect()
     }
 
     /// [`Self::fold`], best effort: a failure is logged and the previous state stands.
@@ -618,6 +726,7 @@ impl Ledger {
         let bytes = serde_json::to_vec(&FileRef {
             version: VERSION,
             jobs: rows,
+            marks: st.marks.rows(),
         })
         .map_err(std::io::Error::other)?;
         let crc = crc32(&bytes);
@@ -659,10 +768,12 @@ struct Rows {
     at: HashMap<(String, String), usize>,
     /// A record could not be read, so the log is not trusted from there on.
     repair: bool,
+    /// The runs of every row the files held or a record put, a deleted one too.
+    saved: Marks,
 }
 
 impl Rows {
-    fn of(v: Vec<Entry>) -> Self {
+    fn of(v: Vec<Entry>, saved: Marks) -> Self {
         let at = v
             .iter()
             .enumerate()
@@ -674,10 +785,12 @@ impl Rows {
             gone,
             at,
             repair: false,
+            saved,
         }
     }
 
     fn put(&mut self, e: Entry) {
+        self.saved.note(std::slice::from_ref(&e));
         let key = (e.scope.clone(), e.id.clone());
         match self.at.get(&key) {
             Some(&i) => self.v[i] = e,
@@ -695,12 +808,14 @@ impl Rows {
         }
     }
 
-    fn entries(self) -> Vec<Entry> {
-        self.v
+    fn entries(self) -> (Vec<Entry>, Marks) {
+        let rows = self
+            .v
             .into_iter()
             .zip(self.gone)
             .filter_map(|(e, gone)| (!gone).then_some(e))
-            .collect()
+            .collect();
+        (rows, self.saved)
     }
 }
 
@@ -928,5 +1043,33 @@ mod tests {
         ledger.save_whole(|| vec![row("a")]);
         assert_eq!(ledger.claim(|| vec![row("a")]), Persist::Failed);
         assert!(Ledger::at(dir.path()).load().is_empty());
+    }
+
+    fn named(id: &str, name: &str, run: u64) -> Entry {
+        let mut e = row(id);
+        e.name = Some(name.into());
+        e.run = run;
+        e
+    }
+
+    /// A name's mark outlives its rows: saved by a record, folded into the file, and kept by the stop that
+    /// empties the table. Red under `mut_mark_restart_forgets` (a load continues from the rows it holds).
+    #[test]
+    fn a_mark_outlives_the_rows_of_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.save(|| vec![named("a", "web", 1)]);
+        ledger.save(|| vec![named("b", "web", 2)]);
+        // Run 2 was only ever a record of the log; its row is removed too.
+        ledger.save(Vec::new);
+        let l = Ledger::at(dir.path());
+        assert!(l.load().is_empty());
+        assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
+        // A fold writes the marks into the file; the stop keeps them.
+        l.save_whole(Vec::new);
+        l.forget();
+        let l = Ledger::at(dir.path());
+        assert!(l.load().is_empty());
+        assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
     }
 }

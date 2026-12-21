@@ -171,6 +171,107 @@ async fn a_restart_of_execd_keeps_the_name_held_and_the_runs_counting() {
     kill(a2, "w2").await;
 }
 
+async fn remove(a: SocketAddr, id: &str) {
+    let r = op(a, json!({ "op": "remove", "scope": "s", "ids": [id] })).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(row(a, id).await.is_none(), "{id} is still in the table");
+}
+
+/// LG2-mark: a run is never issued twice. Start "web", run it to its end, remove it, start "web" again: run 2,
+/// not run 1 again. Red under `mut_mark_take_lowers` (the take drops the mark to the greatest run still held, none)
+/// and `mut_name_run_reused`.
+#[tokio::test]
+async fn a_removed_name_continues_its_runs() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let r = start_with(a, "w1", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 1);
+    until_state(a, "w1", "ended").await;
+    remove(a, "w1").await;
+    let r = start_with(a, "w2", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 2, "{}", String::from_utf8_lossy(&r.body));
+    until_state(a, "w2", "ended").await;
+    // A name of its own, in another scope, counts on its own.
+    let other = post(
+        a,
+        &[],
+        &json!({ "command": "true",
+                 "job": { "op": "start", "scope": "t", "id": "w1", "name": "web" } }),
+    )
+    .await;
+    assert_eq!(other.json()["run"], 1);
+    remove(a, "w2").await;
+    let r = start_with(a, "w3", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 3);
+}
+
+/// LG2-mark through the retention: the sweep reaps run 1 when run 2 starts, and a remove of run 2 leaves the table
+/// with no run of "web"; the next start is run 3. Red under `mut_mark_take_lowers`.
+#[tokio::test]
+async fn a_swept_name_continues_its_runs() {
+    let execd = Execd::start(
+        &[("EXECD_JOB_OUTPUT_MS", "1"), ("EXECD_JOB_ENTRY_MS", "1")],
+        &[],
+    );
+    let a = addr(&execd);
+    let r = start_with(a, "w1", "echo one", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 1);
+    until_state(a, "w1", "ended").await;
+    let r = start_with(a, "w2", "echo two", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while row(a, "w1").await.is_some() {
+        assert!(Instant::now() < deadline, "the sweep never reaped run 1");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    until_state(a, "w2", "ended").await;
+    remove(a, "w2").await;
+    assert!(list(a).await.is_empty(), "the table still has a run");
+    let r = start_with(a, "w3", "echo three", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 3);
+}
+
+/// LG2-mark across a restart: a name whose every run was removed before execd died continues at the next run in
+/// the next execd, after a crash and after a stop (`SIGTERM`, which empties the ledger's rows and keeps its marks).
+/// Red under `mut_mark_restart_forgets`.
+#[tokio::test]
+async fn a_restart_of_execd_does_not_forget_a_removed_name() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = addr(&first);
+    for (id, want) in [("w1", 1), ("w2", 2)] {
+        let r = start_with(a1, id, "exit 0", json!({ "name": "web" })).await;
+        assert_eq!(r.json()["run"], want);
+        until_state(a1, id, "ended").await;
+        remove(a1, id).await;
+    }
+    // The ledger names the removal once it is saved; a crash right after the answer may precede the save.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let mut second = Execd::start(&settings, &[]);
+    let a2 = addr(&second);
+    assert!(list(a2).await.is_empty(), "a removed job came back");
+    let r = start_with(a2, "w3", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 3, "{}", String::from_utf8_lossy(&r.body));
+    until_state(a2, "w3", "ended").await;
+    remove(a2, "w3").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A stop: every row goes, every mark stays.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(second.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    second.child.wait().unwrap();
+    let third = Execd::start(&settings, &[]);
+    let a3 = addr(&third);
+    let r = start_with(a3, "w4", "exit 0", json!({ "name": "web" })).await;
+    assert_eq!(r.json()["run"], 4, "{}", String::from_utf8_lossy(&r.body));
+}
+
 /// LG3, L10: a job's own retention is from the server's (8 MiB) to the ended-jobs budget, else `400`; within it
 /// the job keeps that much, where an ordinary one keeps 8 MiB. Red under `mut_retain_below_floor` and
 /// `mut_retain_over_cap`.

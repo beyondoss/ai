@@ -6,7 +6,8 @@
 
 use execd_jobs::logs::{
     Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover,
-    index_load, index_push, merge_lt, merge_pick, name_start, retain_admit,
+    index_load, index_push, mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start,
+    retain_admit,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -21,6 +22,33 @@ fn a_name_is_refused_while_held_and_runs_count_up() {
     // The liveness partner: a name nobody holds is never refused.
     assert_eq!(name_start(true, false, 7), NameStart::Run(8));
     assert_eq!(name_start(true, false, u64::MAX), NameStart::Taken);
+}
+
+/// `mut_mark_take_lowers`, `mut_mark_restart_forgets`, `mut_name_run_reused`: the mark of a name's runs only
+/// rises, so a run a name was given once is never given again, whatever was taken or restarted in between.
+#[test]
+fn the_mark_of_a_name_never_falls() {
+    let mut mark = 0;
+    let mut issued = Vec::new();
+    for _ in 0..3 {
+        let NameStart::Run(run) = name_start(true, false, mark) else {
+            panic!("a free name was refused");
+        };
+        issued.push(run);
+        mark = mark_raise(mark, run);
+        // Every run of the name leaves the table: the mark stays.
+        assert_eq!(mark_take(mark, 0), mark);
+        mark = mark_take(mark, 0);
+        // A restart finds no row of the name, only the mark the ledger kept.
+        assert_eq!(mark_restore(mark, 0), mark);
+        mark = mark_restore(mark, 0);
+    }
+    assert_eq!(issued, [1, 2, 3]);
+    // A take with runs still held, and a restart that sees a row ahead of the saved mark.
+    assert_eq!(mark_take(5, 2), 5);
+    assert_eq!(mark_restore(5, 7), 7);
+    assert_eq!(mark_restore(0, 0), 0);
+    assert_eq!(mark_raise(5, 3), 5);
 }
 
 /// `mut_retain_below_floor`, `mut_retain_over_cap`.
