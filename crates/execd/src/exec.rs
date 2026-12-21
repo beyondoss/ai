@@ -378,18 +378,15 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // Where none can be made the mark in its environment finds them (`proc::job_members`).
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
     cmd.env(proc::JOB_MARK_ENV, &mark);
-    let _fence = fence::Guard {
-        mark: &mark,
-        keep: false,
-    };
-    if let Ok(f) = fence::create(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
+    let _fence = fence::Lease(&mark);
+    if let Ok(f) = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
         match f.procs_for_child() {
             Ok(p) => execd_cgroup::enter_on_spawn(&mut cmd, p),
             Err(e) => {
                 crate::log_warn!(
                     "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
                 );
-                fence::release(&mark);
+                fence::give_back(&mark);
             }
         }
     }
