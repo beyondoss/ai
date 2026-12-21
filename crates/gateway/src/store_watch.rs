@@ -585,8 +585,9 @@ impl<W: WatchedSet> BackgroundService for WatcherService<W> {
                             set = W::NOUN,
                             count, complete, resumable, "seeded from on-disk snapshot"
                         );
-                        W::record_size(&self.state, count);
+                        // Publish the set before the size: record_size flips readiness.
                         W::slot(&self.state).0.store(Arc::new(set));
+                        W::record_size(&self.state, count);
                     } else {
                         warn!(
                             set = W::NOUN,
@@ -974,8 +975,9 @@ async fn watch_set<W: WatchedSet>(
                     resumable = baseline_rev > 0,
                     "seeded from scan"
                 );
-                W::record_size(state, count);
+                // Publish the set before the size: record_size flips readiness.
                 W::slot(state).0.store(Arc::new(set));
+                W::record_size(state, count);
                 *cursor = WatchCursor::from_u64(baseline_rev);
                 // Persist the freshly-scanned baseline so a later restart can skip the scan. We
                 // *rebuild* the file (not append): this path runs on a cold boot or after a
