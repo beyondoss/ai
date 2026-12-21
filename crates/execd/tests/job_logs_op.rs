@@ -201,7 +201,11 @@ async fn four_jobs_merge_exactly_once_in_time_order() {
     for l in &g.lines {
         assert_eq!(
             l["stream"],
-            if l["name"] == "db" { "stderr" } else { "stdout" }
+            if l["name"] == "db" {
+                "stderr"
+            } else {
+                "stdout"
+            }
         );
         assert_eq!(l["run"], 1);
     }
@@ -266,15 +270,16 @@ printf 'api#604 bo\033[1mom\n'"#;
             .all(|l| l["line"].as_str().unwrap().contains(r#""level":"error""#))
     );
     let sub = logs(a, json!({ "scope": "s", "match": "error" })).await;
-    let mut want: Vec<u64> = (1..=600)
-        .filter(|i| i % 97 == 0 || i % 53 == 0)
-        .collect();
+    let mut want: Vec<u64> = (1..=600).filter(|i| i % 97 == 0 || i % 53 == 0).collect();
     want.extend([601, 602]);
     assert_eq!(numbers(&sub.lines, "api"), want);
     let esc = logs(a, json!({ "scope": "s", "match": "boom" })).await;
     assert_eq!(numbers(&esc.lines, "api"), vec![603, 604]);
     let raw = esc.lines[0]["line"].as_str().unwrap();
-    assert!(raw.contains('\u{1b}'), "the line keeps its escapes: {raw:?}");
+    assert!(
+        raw.contains('\u{1b}'),
+        "the line keeps its escapes: {raw:?}"
+    );
     // Both together: the field and the text.
     let both = logs(
         a,
@@ -317,7 +322,11 @@ async fn a_cursor_resumes_with_no_duplicate_and_no_line_missing() {
     exactly("db", &numbers(&all, "db"), 1, N);
     // The same cursor again: still nothing.
     let again = logs(a, json!({ "scope": "s", "cursor": cursor.unwrap() })).await;
-    assert!(again.lines.is_empty() && again.events.is_empty(), "{:?}", again.events);
+    assert!(
+        again.lines.is_empty() && again.events.is_empty(),
+        "{:?}",
+        again.events
+    );
     // A cursor that is not one this endpoint gave is 400.
     let junk = logs_with(a, &[], json!({ "scope": "s", "cursor": "!!" })).await;
     assert_eq!(junk.status, 400);
@@ -388,7 +397,7 @@ async fn a_restart_mid_write_loses_and_repeats_nothing() {
     let mut first = Execd::start(&settings, &[]);
     let a1 = addr(&first);
     let script = format!(
-        "i=1; while [ $i -le 400 ]; do echo \"web#$i\"; i=$((i+1)); done; while [ ! -e {} ]; do sleep 0.05; done; while [ $i -le 1200 ]; do echo \"web#$i\"; i=$((i+1)); done",
+        "i=1; while [ $i -le 400 ]; do echo \"web#$i\"; i=$((i+1)); done; while [ ! -e {} ]; do sleep 0.05; done; while [ $i -le 1200 ]; do echo \"web#$i\"; i=$((i+1)); done; exec sleep 300",
         flag.display()
     );
     start(a1, "web", &script).await;
@@ -417,7 +426,30 @@ async fn a_restart_mid_write_loses_and_repeats_nothing() {
         assert!(Instant::now() < deadline, "{} lines", all.len());
         let mut q = json!({ "scope": "s" });
         q["cursor"] = json!(cursor.clone().unwrap());
-        let g = logs(a2, q).await;
+        let g = logs_with(a2, &[], {
+            q["op"] = json!("logs");
+            q
+        })
+        .await;
+        if g.status != 200 {
+            let row = op(a2, json!({ "op": "list", "scope": "s" })).await;
+            let rd = op(
+                a2,
+                json!({ "op": "read", "scope": "s", "id": "log-web", "offset": 0, "max": 16 }),
+            )
+            .await;
+            panic!(
+                "{} [cursor {:?}] [list {}] [read {}] [execd: {}]",
+                g.body,
+                cursor,
+                String::from_utf8_lossy(&row.body),
+                String::from_utf8_lossy(&rd.body)
+                    .chars()
+                    .take(400)
+                    .collect::<String>(),
+                second.log()
+            );
+        }
         assert!(kinds(&g.events, "gap").is_empty(), "a gap: {:?}", g.events);
         assert!(
             kinds(&g.events, "started").is_empty(),
@@ -429,6 +461,12 @@ async fn a_restart_mid_write_loses_and_repeats_nothing() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     exactly("web", &numbers(&all, "web"), 1, 1200);
+    // The job lived through the restart (it is running now), and one run is told started once, in the first execd only.
+    op(
+        a2,
+        json!({ "op": "kill", "scope": "s", "ids": ["log-web"], "grace_ms": 200 }),
+    )
+    .await;
 }
 
 /// LOG7: a flood past the ring: one `gap` event whose `bytes` is exactly the distance to the first line kept
@@ -449,7 +487,12 @@ async fn an_evicted_range_is_one_gap_with_the_exact_byte_count() {
     let gaps = kinds(&g.events, "gap");
     let got = numbers(&g.lines, "flood");
     let first = got[0];
-    assert_eq!(gaps.len(), 1, "{:?}: the first line kept is #{first}", g.events);
+    assert_eq!(
+        gaps.len(),
+        1,
+        "{:?}: the first line kept is #{first}",
+        g.events
+    );
     assert_eq!(gaps[0]["bytes"], (first - 1) * LINE);
     assert_eq!(g.lines[0]["offset"], (first - 1) * LINE);
     exactly("flood", &got, first, TOTAL);
@@ -490,15 +533,26 @@ async fn a_killed_job_is_one_exited_event_with_its_last_lines() {
     )
     .unwrap();
     ended(a, "s", &["crash"]).await;
-    let g = logs(a, json!({ "scope": "s", "cursor": live.cursor.clone().unwrap() })).await;
+    let g = logs(
+        a,
+        json!({ "scope": "s", "cursor": live.cursor.clone().unwrap() }),
+    )
+    .await;
     let exits = kinds(&g.events, "exited");
     assert_eq!(exits.len(), 1, "{:?}", g.events);
-    assert_eq!((exits[0]["code"].clone(), exits[0]["signal"].clone()), (json!(137), json!(9)));
+    assert_eq!(
+        (exits[0]["code"].clone(), exits[0]["signal"].clone()),
+        (json!(137), json!(9))
+    );
     assert!(g.lines.is_empty(), "nothing after the 200 the cursor had");
     let all = logs(a, json!({ "scope": "s" })).await;
     exactly("crash", &numbers(&all.lines, "crash"), 1, 200);
     let after = logs(a, json!({ "scope": "s", "cursor": g.cursor.unwrap() })).await;
-    assert!(after.events.is_empty() && after.lines.is_empty(), "{:?}", after.events);
+    assert!(
+        after.events.is_empty() && after.lines.is_empty(),
+        "{:?}",
+        after.events
+    );
 }
 
 /// L10: a line over 64 KiB is parts of at most 64 KiB, each at its own offset, every part but the last `partial`,
@@ -515,11 +569,19 @@ async fn a_long_line_is_parts_and_never_cut() {
     .await;
     ended(a, "s", &["big"]).await;
     let g = logs(a, json!({ "scope": "s" })).await;
-    let texts: Vec<&str> = g.lines.iter().map(|l| l["line"].as_str().unwrap()).collect();
+    let texts: Vec<&str> = g
+        .lines
+        .iter()
+        .map(|l| l["line"].as_str().unwrap())
+        .collect();
     assert_eq!(texts[0], "before");
     assert_eq!(*texts.last().unwrap(), "after");
     let parts: Vec<&Value> = g.lines[1..g.lines.len() - 1].iter().collect();
-    assert_eq!(parts.len(), 4, "200000 bytes are 3 parts of 65536 and one of 3392");
+    assert_eq!(
+        parts.len(),
+        4,
+        "200000 bytes are 3 parts of 65536 and one of 3392"
+    );
     let mut offset = "before\n".len() as u64;
     for (i, p) in parts.iter().enumerate() {
         let last = i == parts.len() - 1;
@@ -555,7 +617,11 @@ async fn a_scope_sees_only_its_own_jobs() {
     // A job of another scope's mark in a cursor is not a position of ours.
     let c = logs(a, json!({ "scope": "t" })).await.cursor.unwrap();
     let foreign = logs(a, json!({ "scope": "s", "cursor": c })).await;
-    assert_eq!(foreign.lines.len(), 200, "a cursor of another scope moves nothing");
+    assert_eq!(
+        foreign.lines.len(),
+        200,
+        "a cursor of another scope moves nothing"
+    );
     // No grant: all_scopes is a refusal, never a narrowing.
     let all = logs_with(a, &[], json!({ "scope": "s", "all_scopes": true })).await;
     assert_eq!(all.status, 403, "{}", all.body);
@@ -579,9 +645,16 @@ async fn a_cursor_names_jobs_by_mark_and_streams_by_offset() {
     assert_eq!(jobs.len(), 1);
     let (out, err, exited) = {
         let e = jobs.values().next().unwrap().as_array().unwrap();
-        (e[0].as_u64().unwrap(), e[1].as_u64().unwrap(), e[2].as_bool().unwrap())
+        (
+            e[0].as_u64().unwrap(),
+            e[1].as_u64().unwrap(),
+            e[2].as_bool().unwrap(),
+        )
     };
     assert_eq!(out, 9 * "web#1\n".len() as u64 + "web#10\n".len() as u64);
-    assert_eq!(err, out, "an unused stream is consumed to where the job's output is read");
+    assert_eq!(
+        err, out,
+        "an unused stream is consumed to where the job's output is read"
+    );
     assert!(exited);
 }

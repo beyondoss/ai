@@ -449,19 +449,20 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                 checked = true;
             }
             // The health paths are not work: they neither count nor keep a connection awake.
+            let mut weak = None;
             let guard = if is_health(&req) {
                 None
             } else {
                 match InFlight::enter(&tracked, &ctx) {
                     Ok(guard) => {
                         let hold = Arc::new(Hold(Mutex::new(Some(guard))));
-                        req.extensions_mut().insert(Arc::downgrade(&hold));
+                        weak = Some(Arc::downgrade(&hold));
                         Some(hold)
                     }
                     Err(Admit::Retiring) => {
                         // Intake is shut: only the host's `commit` and `reopen` are served, uncounted (they are
                         // not work, and the gate is what they act on); everything else is `503`.
-                        let resp = route(ctx, req, checked, true).await;
+                        let resp = route(ctx, req, checked, true, None).await;
                         return Ok(resp.map(|b| Tracked::own(b, None)));
                     }
                     Err(_) => {
@@ -474,7 +475,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                     }
                 }
             };
-            let resp = route(ctx, req, checked, false).await;
+            let resp = route(ctx, req, checked, false, weak).await;
             // The guard rides the body: a stream is in flight until its last frame is written.
             Ok(resp.map(|b| Tracked::own(b, guard)))
         }
@@ -684,7 +685,13 @@ impl HttpBody for Tracked {
 
 /// `retiring`: admission refused the request because intake is shut; only a `commit` or `reopen`
 /// job op is served, anything else is `503 the server is retiring`.
-async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool, retiring: bool) -> Resp {
+async fn route(
+    ctx: Arc<Ctx>,
+    req: HttpRequest<Incoming>,
+    checked: bool,
+    retiring: bool,
+    hold: Option<std::sync::Weak<Hold>>,
+) -> Resp {
     let (parts, body) = req.into_parts();
     // The one unauthenticated answer, and only to a read: it says the process is up and nothing
     // else. `/healthz` is the same answer under the common name. A POST to either path is an exec request like any other, and is authenticated.
@@ -758,7 +765,7 @@ async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool, retirin
         return resp;
     }
     req.beat = beat_of(&parts.headers, ctx.opts.heartbeat);
-    req.hold = parts.extensions.get::<std::sync::Weak<Hold>>().cloned();
+    req.hold = hold;
     // The embedder's grant is asked for the one op it governs, once, from this request's own headers.
     if req
         .job

@@ -95,7 +95,12 @@ async fn without_a_grant_a_request_sees_only_its_own_scope() {
     let (st, own) = read(&server, &[], json!({ "scope": "a" })).await;
     assert_eq!(st, 200);
     assert_eq!(own, vec![(None, "web".into(), "from-a".into())]);
-    let (st, _) = read(&server, &[("x-logs-all", "yes")], json!({ "scope": "a", "all_scopes": true })).await;
+    let (st, _) = read(
+        &server,
+        &[("x-logs-all", "yes")],
+        json!({ "scope": "a", "all_scopes": true }),
+    )
+    .await;
     assert_eq!(st, 403, "all_scopes without a hook is refused");
     server.shutdown().await;
 }
@@ -123,10 +128,21 @@ async fn the_embedders_grant_is_the_one_way_to_read_another_scope() {
     let (st, _) = read(&server, &[], json!({ "scope": "a", "all_scopes": true })).await;
     assert_eq!(st, 403, "not granted: refused, never narrowed");
     let (st, own) = read(&server, &grant, json!({ "scope": "a" })).await;
-    assert_eq!((st, own), (200, vec![(None, "web".into(), "from-a".into())]));
+    assert_eq!(
+        (st, own),
+        (200, vec![(None, "web".into(), "from-a".into())])
+    );
     // The grant widens scope and nothing else: the other filters still apply.
-    let (_, only) = read(&server, &grant, json!({ "scope": "a", "all_scopes": true, "names": ["cache"] })).await;
-    assert_eq!(only, vec![(Some("b".into()), "cache".into(), "from-b".into())]);
+    let (_, only) = read(
+        &server,
+        &grant,
+        json!({ "scope": "a", "all_scopes": true, "names": ["cache"] }),
+    )
+    .await;
+    assert_eq!(
+        only,
+        vec![(Some("b".into()), "cache".into(), "from-b".into())]
+    );
     server.shutdown().await;
 }
 
@@ -138,7 +154,10 @@ async fn a_follower_is_not_activity_and_still_gets_the_next_line() {
     let (server, _dir) = start(|o| o.idle_timeout = Some(idle)).await;
     let addr = server.local_addr();
     job_start(&server, "s", "one", "echo first").await;
-    until("the job to end", || server.activity() == execd::Activity::default()).await;
+    until("the job to end", || {
+        server.activity() == execd::Activity::default()
+    })
+    .await;
     let mut f = Stream::open(
         addr,
         &[],
@@ -147,7 +166,9 @@ async fn a_follower_is_not_activity_and_still_gets_the_next_line() {
     .await;
     assert_eq!(f.status, 200);
     let head = f
-        .frames_until(Duration::from_secs(10), |fr| fr.iter().any(|x| x.get("cursor").is_some()))
+        .frames_until(Duration::from_secs(10), |fr| {
+            fr.iter().any(|x| x.get("cursor").is_some())
+        })
         .await;
     assert!(head.iter().any(|x| x["line"] == "first"), "{head:?}");
     // Several idle timeouts later: nothing is in flight, the server is idle.
@@ -160,7 +181,9 @@ async fn a_follower_is_not_activity_and_still_gets_the_next_line() {
     // And the stream is alive: a line written now arrives.
     job_start(&server, "s", "two", "echo second").await;
     let more = f
-        .frames_until(Duration::from_secs(10), |fr| fr.iter().any(|x| x["line"] == "second"))
+        .frames_until(Duration::from_secs(10), |fr| {
+            fr.iter().any(|x| x["line"] == "second")
+        })
         .await;
     assert!(more.iter().any(|x| x["line"] == "second"), "{more:?}");
     // Leaving it ends it; the count never went up for it again.

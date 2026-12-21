@@ -119,7 +119,8 @@ def main():
                     assert st == 200, body
                 nl = sum(1 for l in body.split(b"\n") if l.startswith(b'{"t"'))
                 last = [l for l in body.split(b"\n") if l.startswith(b'{"cursor"')][-1]
-                cursor = json.loads(last)["cursor"]
+                if name == "merge_all":
+                    cursor = json.loads(last)["cursor"]
                 p50 = pct(xs, 0.5)
                 out[name] = {"p50_ms": round(p50, 2), "p95_ms": round(pct(xs, 0.95), 2), "lines": nl,
                              "answer_bytes": len(body), "answer_MBps_at_p50": round(len(body) / 1e6 / (p50 / 1e3), 1)}

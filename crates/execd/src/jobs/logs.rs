@@ -177,6 +177,8 @@ struct Src {
     /// gone, dropped (the gap says so). `frag` is the offset the cursor keeps meanwhile, so a resume sees the gap again.
     skip: [bool; 2],
     frag: [u64; 2],
+    /// A byte of the stream was seen while it was skipping: its fragment is real (and the cursor keeps `frag`).
+    saw: [bool; 2],
     /// Where the reader was when the ring evicted bytes it had not read, until the next line says how far the gap went.
     gap_from: Option<u64>,
     events: Vec<Ev2>,
@@ -196,7 +198,11 @@ impl Src {
             return self.frag[s];
         }
         if let Some(l) = self.ready[s].front() {
-            return l.start;
+            return if cfg!(feature = "mut_logs_cursor_repeats") {
+                l.start.saturating_sub(1)
+            } else {
+                l.start
+            };
         }
         if let Some(o) = &self.open[s] {
             return o.start;
@@ -228,6 +234,7 @@ impl Src {
             self.open[s] = None;
             if p < next && !self.skip[s] {
                 self.skip[s] = true;
+                self.saw[s] = false;
                 self.frag[s] = p;
             }
         }
@@ -261,6 +268,15 @@ impl Src {
                 self.feed(&j, w, from, data, &ranges);
             }
             progressed = true;
+        }
+        if self.at >= end {
+            // Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the ring
+            // holds nothing of it): what it writes next is a whole line, and its cursor is where the reader is.
+            for s in 0..2 {
+                if self.skip[s] && !self.saw[s] {
+                    self.skip[s] = false;
+                }
+            }
         }
         if self.at >= end && self.fin.is_none() && j.k.ended() {
             self.finish(&j, w);
@@ -303,6 +319,7 @@ impl Src {
             a = self.below[s];
         }
         if self.skip[s] {
+            self.saw[s] = true;
             match memchr::memchr(b'\n', &data) {
                 None => return,
                 Some(i) => {
@@ -415,12 +432,7 @@ fn encode_cursor(srcs: &[Src], w: &Want) -> String {
     let j = srcs
         .iter()
         .filter(|s| !s.gone)
-        .map(|s| {
-            (
-                s.mark.clone(),
-                (s.pos(w, OUT), s.pos(w, ERR), s.exited),
-            )
-        })
+        .map(|s| (s.mark.clone(), (s.pos(w, OUT), s.pos(w, ERR), s.exited)))
         .collect();
     let doc = CursorDoc { v: 1, j };
     let raw = serde_json::to_vec(&doc).unwrap_or_default();
@@ -492,15 +504,19 @@ impl Reader {
     /// Look for jobs of the query that the reader does not have yet. `Err`: a cursor past a job's end.
     fn discover(&mut self) -> Result<(), String> {
         let cells = match &self.scope {
-            Some(s) => locked(&self.ctx.jobs.map).in_scope(s, Pick::All),
-            None => locked(&self.ctx.jobs.map).all(),
+            Some(s) if !cfg!(feature = "mut_logs_ignores_scope") => {
+                locked(&self.ctx.jobs.map).in_scope(s, Pick::All)
+            }
+            _ => locked(&self.ctx.jobs.map).all(),
         };
         for ((scope, _id), cell) in cells {
             let j = locked(&cell);
             let Some(name) = j.name.as_deref() else {
                 continue;
             };
-            if j.removed || (!self.want.names.is_empty() && !self.want.names.iter().any(|n| n == name)) {
+            if j.removed
+                || (!self.want.names.is_empty() && !self.want.names.iter().any(|n| n == name))
+            {
                 continue;
             }
             if self.srcs.iter().any(|s| s.mark == j.mark) {
@@ -534,6 +550,7 @@ impl Reader {
                 open: [None, None],
                 skip: [false; 2],
                 frag: [0; 2],
+                saw: [false; 2],
                 gap_from: None,
                 events: Vec::new(),
                 exited: given.is_some_and(|g| g.2),
@@ -700,7 +717,12 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
         for (k, v) in m {
             match v {
                 Value::String(s) => wh.push((k.clone(), s.clone())),
-                _ => return http::error_response(400, "where takes strings: {\"field\": \"value\"}"),
+                _ => {
+                    return http::error_response(
+                        400,
+                        "where takes strings: {\"field\": \"value\"}",
+                    );
+                }
             }
         }
     }
@@ -783,7 +805,9 @@ async fn run(
             return Ok(());
         }
         // Caught up and only waiting: no longer activity (L5).
-        if let Some(h) = hold.as_ref().and_then(Weak::upgrade) {
+        if !cfg!(feature = "mut_logs_follower_counts")
+            && let Some(h) = hold.as_ref().and_then(Weak::upgrade)
+        {
             h.release();
         }
         tokio::select! {
