@@ -565,7 +565,11 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let last = format!("flood#{TOTAL:07}");
-        let g = logs(a1, json!({ "scope": "s", "names": ["flood"], "match": last })).await;
+        let g = logs(
+            a1,
+            json!({ "scope": "s", "names": ["flood"], "match": last }),
+        )
+        .await;
         if !g.lines.is_empty() {
             break;
         }

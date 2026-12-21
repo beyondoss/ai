@@ -46,8 +46,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Weak;
 
-use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick};
 use bytes::Buf;
+use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick};
 use memchr::memmem;
 use serde::Serialize;
 use serde_json::Map;
@@ -742,9 +742,7 @@ impl Reader {
         let heads: Vec<[Vec<u8>; 2]> = self
             .srcs
             .iter()
-            .map(|s| {
-                [OUT, ERR].map(|st| line_head(&s.name, s.run, STREAMS[st]))
-            })
+            .map(|s| [OUT, ERR].map(|st| line_head(&s.name, s.run, STREAMS[st])))
             .collect();
         let tails: Vec<Vec<u8>> = self.srcs.iter().map(|s| scope_tail(&s.scope)).collect();
         let mut tbuf: (u64, String) = (0, String::new());
@@ -1027,7 +1025,9 @@ mod tests {
         ];
         for text in texts {
             for (partial, scope) in [(false, None), (true, Some("sc\"ope")), (false, Some("s"))] {
-                for (name, run, st, offset) in [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)] {
+                for (name, run, st, offset) in
+                    [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)]
+                {
                     let l = Ln {
                         stream: st,
                         start: offset,
