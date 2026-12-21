@@ -191,7 +191,7 @@ async fn an_agent_lists_the_tools_writes_a_file_runs_cat_and_reads_it_back() {
         );
         assert_eq!(
             tools.len(),
-            17,
+            18,
             "upload and download need SANDBOX_LOCAL_ROOT"
         );
 
@@ -203,12 +203,12 @@ async fn an_agent_lists_the_tools_writes_a_file_runs_cat_and_reads_it_back() {
         .await;
         assert_eq!(ok(&w)["bytes"], 7);
 
-        let cat = call(peer, "exec", json!({"command": format!("cat {file}")})).await;
+        let cat = call(peer, "exec", json!({ "command": format!("cat {file}") })).await;
         let cat = ok(&cat);
         assert_eq!(cat["exit_code"], 0);
         assert_eq!(cat["stdout"], "héllo\n");
 
-        let r = call(peer, "read_file", json!({"path": file})).await;
+        let r = call(peer, "read_file", json!({ "path": file })).await;
         let r = ok(&r);
         assert_eq!(r["content"], "héllo\n");
         assert_eq!(r["encoding"], "utf8");
@@ -352,7 +352,7 @@ async fn write_file_guarded_by_the_mtime_from_stat_refuses_a_lost_update() {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "v1");
 
         // The mtime stat returns is fractional, and writing against it works.
-        let st = call(peer, "stat", json!({"path": f})).await;
+        let st = call(peer, "stat", json!({ "path": f })).await;
         let m = ok(&st)["mtime"].as_f64().unwrap();
         assert!(m > 1.0e9);
         ok(&call(
@@ -370,7 +370,7 @@ async fn write_file_guarded_by_the_mtime_from_stat_refuses_a_lost_update() {
         )
         .await;
         assert_eq!(error_kind(&r), "conflict");
-        let r = call(peer, "read_file", json!({"path": f})).await;
+        let r = call(peer, "read_file", json!({ "path": f })).await;
         assert_eq!(ok(&r)["content"], "v2");
 
         // A removed file is a conflict too; the two guards do not combine; a negative mtime is refused.
@@ -431,7 +431,7 @@ async fn binary_files_travel_as_base64_and_a_cut_character_is_left_for_the_next_
             json!({"path": file, "content_base64": "/wCA"}),
         )
         .await);
-        let r = call(peer, "read_file", json!({"path": file})).await;
+        let r = call(peer, "read_file", json!({ "path": file })).await;
         let r = ok(&r);
         assert_eq!(
             (r["encoding"].clone(), r["content"].clone()),
@@ -455,7 +455,7 @@ async fn failures_are_tool_results_with_the_spec_kind_never_protocol_errors() {
         let r = call(
             peer,
             "read_file",
-            json!({"path": format!("{}/missing", root.display())}),
+            json!({ "path": format!("{}/missing", root.display()) }),
         )
         .await;
         assert_eq!(error_kind(&r), "not_found");
@@ -658,7 +658,12 @@ async fn one_encoding_vocabulary_in_every_tool_what_a_result_says_is_what_a_call
         let said = ok(&e)["stdout_encoding"].as_str().unwrap().to_string();
         assert_eq!(said, "utf8");
 
-        let j = call(peer, "job_start", json!({"command": format!("cat {file}")})).await;
+        let j = call(
+            peer,
+            "job_start",
+            json!({ "command": format!("cat {file}") }),
+        )
+        .await;
         let id = ok(&j)["id"].as_str().unwrap().to_string();
         // Wait for the job to end.
         let mut o;
@@ -788,7 +793,7 @@ async fn an_unreachable_sandbox_starts_the_server_and_fails_each_call_with_a_kin
         // Nothing listens on port 1.
         let client = connect("http://127.0.0.1:1/").await;
         let peer = client.peer();
-        assert_eq!(peer.list_all_tools().await.unwrap().len(), 17);
+        assert_eq!(peer.list_all_tools().await.unwrap().len(), 18);
         let r = call(peer, "exec", json!({"command": "true"})).await;
         assert_eq!(error_kind(&r), "transport");
 
@@ -900,7 +905,7 @@ async fn streamable_http_serves_the_same_tools_on_loopback_and_refuses_a_public_
 
         let (mut child, url) = spawn_http(&mock.url).await;
         let client = ().serve(StreamableHttpClientTransport::from_uri(url)).await.unwrap();
-        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 17);
+        assert_eq!(client.peer().list_all_tools().await.unwrap().len(), 18);
         let r = call(client.peer(), "exec", json!({"command": "echo over http"})).await;
         assert_eq!(ok(&r)["stdout"], "over http\n");
         client.cancel().await.unwrap();
@@ -1149,7 +1154,7 @@ async fn offline_catalog_matches_the_guest_session() {
         assert_eq!(catalog["private_traffic"], true);
         let client = ().serve(TokioChildProcess::new(live).unwrap()).await.unwrap();
         let mut tools = client.peer().list_all_tools().await.unwrap();
-        assert_eq!(tools.len(), if transfer { 19 } else { 17 });
+        assert_eq!(tools.len(), if transfer { 20 } else { 18 });
         tools.sort_by_key(|t| t.name.clone());
         let mut offline = catalog["tools"].as_array().unwrap().clone();
         offline.sort_by_key(|t| t["name"].as_str().unwrap().to_owned());
@@ -1254,7 +1259,7 @@ async fn paged_stderr(tool: &str) {
         let mark = &ok(&start)["mark"];
         // Finish before attaching so the last frame and exit may arrive together.
         loop {
-            let full = call(peer, "job_output", json!({"id":id})).await;
+            let full = call(peer, "job_output", json!({ "id": id })).await;
             if ok(&full)["state"] == "ended" {
                 assert_eq!(ok(&full)["content"], "AπZ");
                 assert_eq!(ok(&full)["stderr_ranges"], json!([[0, 4]]));
@@ -1319,9 +1324,9 @@ async fn guarded_files_refuse_an_exec_only_endpoint_without_mutation() {
     let file = dir.path().join("plain");
     let missing = dir.path().join("new");
     ok(&call(p, "write_file", json!({"path":file,"content":"plain"})).await);
-    let st = call(p, "stat", json!({"path":file})).await;
+    let st = call(p, "stat", json!({ "path": file })).await;
     assert!(
-        ok(&call(p, "read_file", json!({"path":file})).await)
+        ok(&call(p, "read_file", json!({ "path": file })).await)
             .get("version")
             .is_none()
     );
@@ -1330,7 +1335,7 @@ async fn guarded_files_refuse_an_exec_only_endpoint_without_mutation() {
             "write_file",
             json!({"path":file,"if_version":"a".repeat(32),"content":"edited"}),
         ),
-        ("remove_path", json!({"path":file})),
+        ("remove_path", json!({ "path": file })),
         (
             "edit_file",
             json!({"path":file,"old_str":"plain","new_str":"edited"}),
@@ -1480,7 +1485,7 @@ async fn remove_path_requires_explicit_recursion_and_removes_only_the_named_entr
     std::os::unix::fs::symlink("missing", dir.path().join("dangling")).unwrap();
     for name in ["", ".", "..", "/", "alias/", "build/.", "build/.."] {
         assert_eq!(
-            error_kind(&call(peer, "remove_path", json!({"path":name})).await),
+            error_kind(&call(peer, "remove_path", json!({ "path": name })).await),
             "invalid_request"
         );
     }
@@ -1503,12 +1508,12 @@ async fn remove_path_requires_explicit_recursion_and_removes_only_the_named_entr
     let neighbor = dir.path().join(name.replace(' ', "+"));
     std::fs::write(&neighbor, b"neighbor").unwrap();
     std::fs::write(dir.path().join(name), b"old").unwrap();
-    let result = call(peer, "remove_path", json!({"path":name})).await;
+    let result = call(peer, "remove_path", json!({ "path": name })).await;
     assert_eq!(ok(&result), &json!({"path":name,"removed":true}));
     assert!(!dir.path().join(name).exists());
     assert_eq!(std::fs::read(&neighbor).unwrap(), b"neighbor");
     assert_eq!(
-        error_kind(&call(peer, "remove_path", json!({"path":name})).await),
+        error_kind(&call(peer, "remove_path", json!({ "path": name })).await),
         "not_found"
     );
     ok(&call(
@@ -1860,7 +1865,7 @@ async fn exact_file_version_tracks_read_bytes_even_when_mtime_matches() {
     let file = dir.path().join(path);
     std::fs::write(&file, "first").unwrap();
     let time = file.metadata().unwrap().modified().unwrap();
-    let read = call(p, "read_file", json!({"path":path})).await;
+    let read = call(p, "read_file", json!({ "path": path })).await;
     let version = &ok(&read)["version"];
     assert_eq!(version.as_str().unwrap().len(), 32);
     let page = call(p, "read_file", json!({"path":path,"offset":1,"max":3})).await;
@@ -1891,14 +1896,14 @@ async fn exact_file_version_tracks_read_bytes_even_when_mtime_matches() {
     .await;
     assert_eq!(error_kind(&stale), "conflict");
     assert_eq!(std::fs::read(&file).unwrap(), b"other");
-    let fresh = call(p, "read_file", json!({"path":path})).await;
+    let fresh = call(p, "read_file", json!({ "path": path })).await;
     ok(&call(
         p,
         "write_file",
         json!({"path":path,"if_version":ok(&fresh)["version"],"content":""}),
     )
     .await);
-    let empty = call(p, "read_file", json!({"path":path})).await;
+    let empty = call(p, "read_file", json!({ "path": path })).await;
     assert_eq!(ok(&empty)["content"], "");
     assert!(ok(&empty)["version"].is_string());
     std::fs::remove_file(&file).unwrap();
@@ -1926,10 +1931,274 @@ async fn read_distinguishes_an_invisible_child_from_a_visible_unreadable_file() 
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         // A privileged test runner may still be able to open it.
         let denied = std::fs::File::open(&child).is_err();
-        let result = call(client.peer(), "read_file", json!({"path":child})).await;
+        let result = call(client.peer(), "read_file", json!({ "path": child })).await;
         std::fs::set_permissions(path, mode).unwrap();
         if denied {
             assert_eq!(error_kind(&result), expected);
         }
     }
+}
+
+// ---- job_logs: the execd `logs` op through the tool, against the real execd --------------------
+
+async fn real_execd() -> (tempfile::TempDir, execd::Handle) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = execd::serve(
+        beyond_test_support::ports::tokio_listener().await,
+        execd::Options::new(dir.path()),
+    )
+    .unwrap();
+    (dir, server)
+}
+
+fn exec_url(server: &execd::Handle) -> String {
+    format!("http://{}/exec", server.local_addr())
+}
+
+/// Start `command` as the named job `name` of `scope`; its answer.
+async fn start_named(peer: &Peer<RoleClient>, scope: &str, name: &str, command: &str) -> Value {
+    let r = call(
+        peer,
+        "job_start",
+        json!({"command": command, "name": name, "id": format!("log-{name}"), "scope": scope}),
+    )
+    .await;
+    ok(&r).clone()
+}
+
+async fn wait_ended(peer: &Peer<RoleClient>, scope: &str, name: &str) {
+    loop {
+        let l = call(peer, "job_list", json!({ "scope": scope })).await;
+        let ended = ok(&l)["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["id"] == format!("log-{name}") && j["state"] == "ended");
+        if ended {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn texts(page: &Value) -> Vec<String> {
+    page["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["line"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn events_of<'a>(page: &'a Value, kind: &str) -> Vec<&'a Value> {
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == kind)
+        .collect()
+}
+
+/// A page, a new server process (a reconnect: nothing is kept between them but the cursor), the next page: every
+/// line once, in order, none missing, and `started` and `exited` once each.
+#[tokio::test]
+async fn job_logs_resumes_by_cursor_across_reconnects_with_no_gap_and_no_duplicate() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_dir, server) = real_execd().await;
+        let url = exec_url(&server);
+        let first = connect(&url).await;
+        let started = start_named(
+            first.peer(),
+            "alpha",
+            "web",
+            "for i in $(seq 1 50); do echo line$i; done",
+        )
+        .await;
+        assert_eq!(
+            (started["name"].clone(), started["run"].clone()),
+            (json!("web"), json!(1))
+        );
+        wait_ended(first.peer(), "alpha", "web").await;
+
+        let mut seen = Vec::new();
+        let (mut started_n, mut exited_n) = (0, 0);
+        let mut cursor: Option<String> = None;
+        let mut client = first;
+        let mut pages = 0;
+        loop {
+            let mut args = json!({"scope": "alpha", "name": "web", "limit": 20});
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let r = call(client.peer(), "job_logs", args).await;
+            let page = ok(&r).clone();
+            assert!(texts(&page).len() <= 20, "{page}");
+            seen.extend(texts(&page));
+            started_n += events_of(&page, "started").len();
+            exited_n += events_of(&page, "exited").len();
+            cursor = page["cursor"].as_str().map(str::to_string);
+            pages += 1;
+            if page["more"] != true {
+                break;
+            }
+            // The reconnect: the next page is asked by another server process.
+            client.cancel().await.unwrap();
+            client = connect(&url).await;
+        }
+        let want: Vec<String> = (1..=50).map(|i| format!("line{i}")).collect();
+        assert_eq!(seen, want, "every line once, in order");
+        assert_eq!((started_n, exited_n), (1, 1));
+        assert!(pages >= 3, "{pages} pages of at most 20 lines");
+
+        // Caught up: a resume is empty, tells nothing again and keeps its place.
+        let r = call(
+            client.peer(),
+            "job_logs",
+            json!({"scope": "alpha", "cursor": cursor.clone().unwrap()}),
+        )
+        .await;
+        let again = ok(&r);
+        assert!(
+            texts(again).is_empty() && again["events"].as_array().unwrap().is_empty(),
+            "{again}"
+        );
+
+        client.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// The ring keeps the last 8 MiB: a 15 MB flood read afterwards is one `gap` event whose `bytes` is the offset of the
+/// first line kept, told once across the resumes.
+#[tokio::test]
+async fn job_logs_tells_a_gap_with_its_byte_count_once() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_dir, server) = real_execd().await;
+        let client = connect(&exec_url(&server)).await;
+        let peer = client.peer();
+        let script = "awk 'BEGIN{p=sprintf(\"%85s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<=150000;i++)printf \"flood#%07d%s\\n\",i,p}'";
+        start_named(peer, "alpha", "flood", script).await;
+        wait_ended(peer, "alpha", "flood").await;
+
+        let r = call(peer, "job_logs", json!({"scope": "alpha", "name": "flood", "limit": 7})).await;
+        let page = ok(&r).clone();
+        let gaps = events_of(&page, "gap");
+        assert_eq!(gaps.len(), 1, "{page}");
+        let first = &page["lines"][0];
+        assert!(first["offset"].as_u64().unwrap() > 0, "{first}");
+        assert_eq!(gaps[0]["bytes"], first["offset"], "the gap is the distance to the first line kept");
+        assert_eq!(texts(&page).len(), 7);
+        assert_eq!(page["more"], true);
+
+        let r = call(
+            peer,
+            "job_logs",
+            json!({"scope": "alpha", "name": "flood", "limit": 7, "cursor": page["cursor"]}),
+        )
+        .await;
+        let next = ok(&r);
+        assert!(events_of(next, "gap").is_empty(), "a gap is told once: {next}");
+        assert_eq!(
+            next["lines"][0]["line"].as_str().unwrap()[..13],
+            format!("flood#{:07}", {
+                let last = page["lines"][6]["line"].as_str().unwrap();
+                last[6..13].parse::<u64>().unwrap() + 1
+            })
+        );
+
+        client.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// A scope reads its own jobs only: another scope's jobs and cursor give nothing, and the tool has no way to ask
+/// for every scope.
+#[tokio::test]
+async fn job_logs_never_reads_another_scope() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_dir, server) = real_execd().await;
+        let client = connect(&exec_url(&server)).await;
+        let peer = client.peer();
+        start_named(peer, "alpha", "web", "echo mine").await;
+        wait_ended(peer, "alpha", "web").await;
+
+        let r = call(peer, "job_logs", json!({"scope": "alpha"})).await;
+        let mine = ok(&r).clone();
+        assert_eq!(texts(&mine), ["mine"]);
+
+        let r = call(peer, "job_logs", json!({"scope": "beta"})).await;
+        assert!(texts(ok(&r)).is_empty(), "{:?}", ok(&r));
+        let r = call(peer, "job_logs", json!({"scope": "beta", "name": "web"})).await;
+        assert!(texts(ok(&r)).is_empty());
+        let r = call(
+            peer,
+            "job_logs",
+            json!({"scope": "beta", "cursor": mine["cursor"]}),
+        )
+        .await;
+        assert!(
+            texts(ok(&r)).is_empty(),
+            "a cursor of another scope moves nothing"
+        );
+
+        let r = call(
+            peer,
+            "job_logs",
+            json!({"scope": "alpha", "all_scopes": true}),
+        )
+        .await;
+        assert_eq!(error_kind(&r), "invalid_request");
+        let r = call(peer, "job_logs", json!({"scope": "Not A Scope"})).await;
+        assert_eq!(error_kind(&r), "invalid_request");
+        let r = call(peer, "job_logs", json!({"stream": "both-ish"})).await;
+        assert_eq!(error_kind(&r), "invalid_request");
+
+        client.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// `follow_ms` waits for lines written after the call began, then answers with them and a cursor.
+#[tokio::test]
+async fn job_logs_follows_a_job_that_writes_later() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_dir, server) = real_execd().await;
+        let client = connect(&exec_url(&server)).await;
+        let peer = client.peer();
+        start_named(
+            peer,
+            "alpha",
+            "slow",
+            "sleep 1; echo late; echo err >&2; sleep 300",
+        )
+        .await;
+
+        let r = call(
+            peer,
+            "job_logs",
+            json!({"scope": "alpha", "follow_ms": 20000, "stream": "stdout", "limit": 1}),
+        )
+        .await;
+        let page = ok(&r);
+        assert_eq!(texts(page), ["late"], "{page}");
+        assert!(page["cursor"].is_string());
+
+        let k = call(
+            peer,
+            "job_kill",
+            json!({"scope": "alpha", "ids": ["log-slow"], "remove": true}),
+        )
+        .await;
+        ok(&k);
+        client.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
 }

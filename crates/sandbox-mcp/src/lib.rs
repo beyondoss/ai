@@ -7,6 +7,7 @@ pub mod config;
 mod download;
 pub mod error;
 pub mod http;
+mod logs;
 pub mod server;
 
 pub use config::Config;

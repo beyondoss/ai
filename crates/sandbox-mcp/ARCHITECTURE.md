@@ -6,19 +6,20 @@ native file preconditions on edits and guarded writes.
 
 ## Modules
 
-| file                            | what                                                                                                                                                            |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/lib.rs`                    | the library root: `Config`, `SandboxMcp`, and the modules below                                                                                                 |
-| `src/main.rs`                   | reads the environment, serves stdio or streamable HTTP, exits on SIGTERM / SIGINT / stdin closing                                                               |
-| `src/conditional.rs`            | enforce file versions and handle native removal, conflicts and uncertain outcomes                                                                               |
-| `src/download.rs`               | stage downloads, check local merge conflicts and restore displaced entries on installation errors                                                               |
-| `src/config.rs`                 | `Config::from_env`: every variable parsed in one place, errors name the variable                                                                                |
-| `src/server.rs`                 | `SandboxMcp`: the seventeen tools (and `upload`/`download` when `SANDBOX_LOCAL_ROOT` is set), the `sandbox://capabilities` resource, the lazily made connection |
-| `src/error.rs`                  | `ToolError` and `classify`: the spec's error kinds, as a tool result                                                                                            |
-| `src/http.rs`                   | the streamable-HTTP listener (loopback unless told otherwise)                                                                                                   |
-| `src/bin/sandbox-driver-mcp.rs` | the conformance driver: DRIVER.md on stdin/stdout, every op a tool call over a real MCP session to a spawned `sandbox-mcp`                                      |
-| `tests/tools_snapshot.rs`       | pins the tools' names, descriptions and input schemas (`tests/tools.snapshot.json`)                                                                             |
-| `tests/e2e.rs`                  | a generic MCP client driving the real binary: list tools, write, `cat`, read back; errors; jobs; HTTP; token command                                            |
+| file                            | what                                                                                                                                                           |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/lib.rs`                    | the library root: `Config`, `SandboxMcp`, and the modules below                                                                                                |
+| `src/main.rs`                   | reads the environment, serves stdio or streamable HTTP, exits on SIGTERM / SIGINT / stdin closing                                                              |
+| `src/conditional.rs`            | enforce file versions and handle native removal, conflicts and uncertain outcomes                                                                              |
+| `src/download.rs`               | stage downloads, check local merge conflicts and restore displaced entries on installation errors                                                              |
+| `src/config.rs`                 | `Config::from_env`: every variable parsed in one place, errors name the variable                                                                               |
+| `src/server.rs`                 | `SandboxMcp`: the eighteen tools (and `upload`/`download` when `SANDBOX_LOCAL_ROOT` is set), the `sandbox://capabilities` resource, the lazily made connection |
+| `src/logs.rs`                   | `Collector`: the frames of one `logs` answer, kept only up to the last cursor frame                                                                            |
+| `src/error.rs`                  | `ToolError` and `classify`: the spec's error kinds, as a tool result                                                                                           |
+| `src/http.rs`                   | the streamable-HTTP listener (loopback unless told otherwise)                                                                                                  |
+| `src/bin/sandbox-driver-mcp.rs` | the conformance driver: DRIVER.md on stdin/stdout, every op a tool call over a real MCP session to a spawned `sandbox-mcp`                                     |
+| `tests/tools_snapshot.rs`       | pins the tools' names, descriptions and input schemas (`tests/tools.snapshot.json`)                                                                            |
+| `tests/e2e.rs`                  | a generic MCP client driving the real binary: list tools, write, `cat`, read back; errors; jobs; HTTP; token command                                           |
 
 ## One connection, made on first use
 
@@ -34,7 +35,7 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
 ## Tools
 
 `exec`, `read_file`, `write_file`, `edit_file`, `list_dir`, `stat`, `search`, `mkdir`, `remove_path`, `job_start`, `job_list`,
-`job_output`, `job_attach`, `job_remove`, `job_write`, `job_signal`, `job_kill`; with `SANDBOX_LOCAL_ROOT`, also `upload` and `download` (staged archive PUT for upload, tar over exec for download with staged local installation, confined to that directory: paths are relative, `..` is refused, and an existing component that is a link leaving the root is refused). Without it the two routes are removed from the router, so the model never sees a tool that reads or writes its host. Each is one `do_*` method returning `Result<Value, ToolError>`; `reply` turns it into
+`job_output`, `job_attach`, `job_logs`, `job_remove`, `job_write`, `job_signal`, `job_kill`; with `SANDBOX_LOCAL_ROOT`, also `upload` and `download` (staged archive PUT for upload, tar over exec for download with staged local installation, confined to that directory: paths are relative, `..` is refused, and an existing component that is a link leaving the root is refused). Without it the two routes are removed from the router, so the model never sees a tool that reads or writes its host. Each is one `do_*` method returning `Result<Value, ToolError>`; `reply` turns it into
 `CallToolResult::structured` (`isError: false`) or `structured_error` with `{"error": {"kind", "detail"}}`.
 
 - **MCP annotations.** Every tool carries `readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`
@@ -70,8 +71,17 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
 - **Jobs** are kept jobs (`start_kept`): the sandbox owns them, so they outlive the MCP server and are found again by the
   next one with the same `SANDBOX_JOBS_SCOPE`. `scope` and `id` are optional arguments only so a harness can pick them.
 
+- **`job_logs`** is the execd `logs` op (ADR 0005) as one call: `send_job` with `"op": "logs"` in the job's own scope, read
+  as NDJSON by the client library's `FrameReader`, and no new auth path. Only the sources the endpoint names are read: named jobs
+  (`job_start` with `name`, a raw `start` with `hold: false`: the client library's `JobSpec` has no name, and an endpoint that does
+  not echo `run` is `unsupported`, never a silently unnamed job). The endpoint's cursor frame "names exactly what the batch gave",
+  so `logs::Collector` commits lines and events only when a cursor frame arrives, and the answer's `cursor` is the last one: what
+  followed it (a batch cut by the page size, the `follow_ms` deadline or a broken connection) is read again by the next call.
+  A broken answer is reported as `interrupted` beside the committed page, never swallowed. `all_scopes` is not an argument.
+  `run` filters after the read (the endpoint filters by name); the cursor moves past the runs it hides.
+
 Defaults that bound a response: `read_file` / `job_output` 128 KiB (`READ_MAX`, the size the exec client already
-reads in), `list_dir` 1000 entries, `search` 100 hits. Each is a default for the argument, not a ceiling.
+reads in), `list_dir` 1000 entries, `search` 100 hits, `job_logs` 200 lines (at most 1000) and about 128 KiB of text. Each is a default for the argument, not a ceiling.
 
 ## Capabilities
 
