@@ -15,14 +15,14 @@ mod support;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
+use support::http::{post, send, Answer};
 use support::Execd;
-use support::http::{Answer, post, send};
 
 const SCOPE: &str = "faults";
 
@@ -1186,4 +1186,71 @@ fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
         1,
         "another batch runs on the runtime"
     );
+}
+
+/// Send `body` and hang up once `when` is true, as a client that gives up does. The answer is never read.
+async fn send_and_leave(e: &Execd, body: &Value, when: impl Fn() -> bool) {
+    use tokio::io::AsyncWriteExt as _;
+    let body = serde_json::to_vec(body).unwrap();
+    let mut req = format!(
+        "POST /exec HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(&body);
+    let mut s = tokio::net::TcpStream::connect(addr(e)).await.unwrap();
+    s.write_all(&req).await.unwrap();
+    until("the moment to hang up", || async { when() }).await;
+}
+
+/// **Every job that runs is supervised, whoever is still listening.** The client leaves after the job's process ran
+/// and before its start is saved (a slow disk). The job must still end and its output still be read: with the start
+/// dropped along with its client nothing ever does either, and the row says "running" for ever, which keeps a
+/// sandbox awake. Red under `mut_op_in_handler`.
+#[tokio::test]
+async fn a_start_whose_client_leaves_after_the_spawn_is_still_supervised() {
+    let t = tempfile::tempdir().unwrap();
+    let (state, fault, ran) = (
+        t.path().join("ledger"),
+        t.path().join("fault"),
+        t.path().join("ran"),
+    );
+    std::fs::write(&fault, "ledger_slow=1500\n").unwrap();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.to_str().unwrap())],
+        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
+    );
+    let mut r = sh(&format!("echo out; touch {}", ran.display()));
+    r["job"] = json!({ "op": "start", "scope": SCOPE, "id": "left", "hold": false });
+    send_and_leave(&e, &r, || ran.exists()).await;
+    std::fs::write(&fault, "").unwrap();
+    until("the job's end", || async {
+        read(&e, "left", 0).await.state == "ended"
+    })
+    .await;
+    assert_eq!(read(&e, "left", 0).await.data, b"out\n");
+    assert_no_panic(&e);
+}
+
+/// **A kill that was accepted kills.** The job ignores `SIGTERM` and the client leaves during the grace: the
+/// `SIGKILL` that follows must still be sent. Red under `mut_op_in_handler`.
+#[tokio::test]
+async fn a_kill_whose_client_leaves_during_the_grace_still_kills() {
+    let e = Execd::start(&[], &[]);
+    let t = tempfile::tempdir().unwrap();
+    let (ready, termed) = (t.path().join("ready"), t.path().join("termed"));
+    let script = format!(
+        "trap 'touch {}' TERM; touch {}; while :; do sleep 0.05; done",
+        termed.display(),
+        ready.display()
+    );
+    assert_eq!(start_job(&e, "stubborn", &script).await.status, 200);
+    until("the trap", || async { ready.exists() }).await;
+    let kill = job_op(json!({ "op": "kill", "ids": ["stubborn"], "grace_ms": 1000 }));
+    send_and_leave(&e, &kill, || termed.exists()).await;
+    until("the job's end", || async {
+        read(&e, "stubborn", 0).await.state == "ended"
+    })
+    .await;
+    assert_no_panic(&e);
 }

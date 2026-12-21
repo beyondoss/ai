@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::contract;
-use super::http::{Answer, parse, request, send};
+use super::http::{parse, request, send, Answer};
 
 /// A server's address and, when it has one, the bearer every request carries.
 #[derive(Clone)]

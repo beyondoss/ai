@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Weak;
 
 use bytes::Buf;
-use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick};
+use execd_jobs::logs::{cursor_resume, gap_cuts, merge_pick, Cursor, Key as MergeKey};
 use memchr::memmem;
 use serde::Serialize;
 use serde_json::Map;
