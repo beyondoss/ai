@@ -51,6 +51,7 @@ fn the_decisions_are_in_the_verified_block() {
         "pub fn admit(",
         "pub fn start_decision(",
         "pub fn keeps_record(",
+        "pub fn keeps_spool(",
         "pub fn begin(",
         "pub fn record(",
         "fn forget(",

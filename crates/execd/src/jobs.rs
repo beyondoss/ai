@@ -3673,11 +3673,13 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         }
         // The job's spool, which the old execd made and the ledger names, and which the job still
         // writes: the ring is rebuilt from it and its files are read from where execd stopped.
-        let spool = pg.and_then(|_| {
-            e.spool
-                .as_deref()
-                .and_then(|d| Spool::at(base, Path::new(d)))
-        });
+        // A job restored ended (one lost at a memory-loss wake, -1, included) keeps its spool as well: its
+        // output is read like any ended job's (`kernel::keeps_spool`).
+        let spool = e
+            .spool
+            .as_deref()
+            .filter(|_| kernel::keeps_spool(how))
+            .and_then(|d| Spool::at(base, Path::new(d)));
         let retain = if e.retain == 0 {
             ctx.opts.job_output_retention
         } else {
@@ -3808,6 +3810,17 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                     tokio::spawn(supervise_adopted(ctx.clone(), cell, key, pg, tail));
                 }
             }
+        } else if let Some((t, j)) = tail {
+            // Restored ended: nothing writes the files now. One last read puts what the old execd had not yet
+            // consumed into the ring, then the chunks' handle closes, as an ended job's does.
+            let (t, task) = Tailing::start(ctx, &cell, t, j);
+            tokio::spawn(async move {
+                t.done.cancel();
+                let _ = task.await;
+                let mut j = locked(&cell);
+                j.out.close_pack();
+                j.times.close();
+            });
         }
     }
     // F5: a job cgroup of this ledger that no entry came back for belongs to a job nobody can find or

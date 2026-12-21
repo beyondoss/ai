@@ -772,6 +772,10 @@ process, and the group number may be an unrelated group's, so a different boot's
 | exited                   | gone  | ended with the shell's saved code and signal (R3)                              |
 | no group yet, or removed |       | not in the table (R4)                                                          |
 
+A job's spool follows the table: every job `recover` brings back, running or restored ended (a job lost at a memory-loss wake,
+`-1`, included), keeps it (`keeps_spool`; red under `mut_lost_job_drops_output`), so its output is read like any ended job's until
+the retention drops it; only a dropped job's spool is swept (`Spool::retain`).
+
 A file that does not parse is read as empty; a log of a file that is not the one there (a fold renamed its file and died
 before its log) is dropped, which costs nothing because the file it names already holds those records.
 
