@@ -404,6 +404,7 @@ mut_gap_serves_fragment = [
 mut_logs_follow_ends_silently = [] # a follow whose discovery fails ends with a 200 and no error frame
 mut_logs_gap_repeats = [] # a cursor taken while a fragment is skipped keeps the pre-gap offset (a resume announces the gap again)
 mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not the first one not given (a resume repeats it)
+mut_op_in_handler = [] # a job operation runs in its request's handler and is dropped with it (`tests/faults.rs`)
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
 mut_journal_after_let_go = [] # the tail batch lets go of the job before it writes the journal (the order #810 removed; `tests/retention.rs` `a_removal_waits_for_the_journal_write_of_a_batch_in_flight`)
