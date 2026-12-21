@@ -1165,7 +1165,8 @@ mod tests {
         // layout exists to remove.
         let (mut files, d2) = ring_in(16 * 1024 * 1024, Layout::PerChunk);
         fill(&mut files, 8 * 1024 * 1024);
-        assert_eq!(std::fs::read_dir(&files.dir).unwrap().count(), 128);
+        // 128 chunks and the record of how they end.
+        assert_eq!(std::fs::read_dir(&files.dir).unwrap().count(), 129);
         drop((files, d2));
         drop(d);
     }

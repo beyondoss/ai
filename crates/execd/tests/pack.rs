@@ -290,7 +290,11 @@ async fn a_punchless_filesystem_keeps_one_file_a_chunk() {
     labelled(&data, &ranges, b'e');
     let after = names(&spool_of(&jobs, &mark).unwrap().join("ring"));
     assert!(
-        after.iter().filter(|n| !n.ends_with(".e")).count() == CHUNKS as usize,
+        after
+            .iter()
+            .filter(|n| !n.ends_with(".e") && *n != "chunks.ends")
+            .count()
+            == CHUNKS as usize,
         "the restart changed the layout: {after:?}"
     );
 }
