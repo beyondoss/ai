@@ -838,7 +838,8 @@ async fn run(
         if let Err(why) = r.discover() {
             // A cursor past a job's end that a follow met on a job it found later: say so, never a quiet 200.
             if !cfg!(feature = "mut_logs_follow_ends_silently") {
-                sink.put_final(frame::json(&json!({ "error": why }))).await?;
+                sink.put_final(frame::json(&json!({ "error": why })))
+                    .await?;
             }
             return Ok(());
         }
@@ -973,7 +974,9 @@ mod tests {
         let frame = rx.recv().await.expect("a frame: the follow ended silently");
         let v: Value = serde_json::from_slice(&frame).unwrap();
         assert!(
-            v["error"].as_str().is_some_and(|e| e.contains("past the end")),
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("past the end")),
             "{v}"
         );
         assert!(rx.recv().await.is_none());

@@ -26,16 +26,36 @@ mimalloc = ["dep:mimalloc"]
 # The last run of a name is held to the deadlines and the count like any ended job (ADR 0005, L10; `tests/retention.rs`).
 mut_retention_drops_last_run = []
 mut_last_runs_unbounded = [] # the last runs of names have no byte budget when the ended-jobs budget is off
-mut_name_bad_accepted = ["beyond-execd-jobs/mut_name_bad_accepted"] # a name that is not a valid one starts a run (LG1)
-mut_name_held_admitted = ["beyond-execd-jobs/mut_name_held_admitted"] # a name a running job holds is taken again (LG1)
-mut_name_run_reused = ["beyond-execd-jobs/mut_name_run_reused"] # a start's run repeats the last one's (LG2)
-mut_retain_below_floor = ["beyond-execd-jobs/mut_retain_below_floor"] # a retention under the floor is taken (LG3)
-mut_retain_over_cap = ["beyond-execd-jobs/mut_retain_over_cap"] # a retention over the budget is taken (LG3)
-mut_last_demoted_unstarted = ["beyond-execd-jobs/mut_last_demoted_unstarted"] # a run is demoted by a run that never started (LG10)
-mut_index_cover_overdrops = ["beyond-execd-jobs/mut_index_cover_overdrops"] # the trim drops the entry that covers the ring's base (LG6)
-mut_index_load_keeps_past_end = ["beyond-execd-jobs/mut_index_load_keeps_past_end"] # a restart keeps index entries past the ring's end (LG5)
-mut_index_offsets_not_strict = ["beyond-execd-jobs/mut_index_offsets_not_strict"] # an entry at the last offset is appended (LG4)
-mut_index_time_may_decrease = ["beyond-execd-jobs/mut_index_time_may_decrease"] # an entry earlier than the last is appended (LG4)
+mut_name_bad_accepted = [
+  "beyond-execd-jobs/mut_name_bad_accepted",
+] # a name that is not a valid one starts a run (LG1)
+mut_name_held_admitted = [
+  "beyond-execd-jobs/mut_name_held_admitted",
+] # a name a running job holds is taken again (LG1)
+mut_name_run_reused = [
+  "beyond-execd-jobs/mut_name_run_reused",
+] # a start's run repeats the last one's (LG2)
+mut_retain_below_floor = [
+  "beyond-execd-jobs/mut_retain_below_floor",
+] # a retention under the floor is taken (LG3)
+mut_retain_over_cap = [
+  "beyond-execd-jobs/mut_retain_over_cap",
+] # a retention over the budget is taken (LG3)
+mut_last_demoted_unstarted = [
+  "beyond-execd-jobs/mut_last_demoted_unstarted",
+] # a run is demoted by a run that never started (LG10)
+mut_index_cover_overdrops = [
+  "beyond-execd-jobs/mut_index_cover_overdrops",
+] # the trim drops the entry that covers the ring's base (LG6)
+mut_index_load_keeps_past_end = [
+  "beyond-execd-jobs/mut_index_load_keeps_past_end",
+] # a restart keeps index entries past the ring's end (LG5)
+mut_index_offsets_not_strict = [
+  "beyond-execd-jobs/mut_index_offsets_not_strict",
+] # an entry at the last offset is appended (LG4)
+mut_index_time_may_decrease = [
+  "beyond-execd-jobs/mut_index_time_may_decrease",
+] # an entry earlier than the last is appended (LG4)
 mut_fence_claims_fenced_without_cgroup = [
   "beyond-execd-jobs/mut_fence_claims_fenced_without_cgroup",
 ] # a job is reported fenced with no cgroup (F1)
@@ -363,8 +383,12 @@ mut_attach_ignores_removed = [] # an attach of a job taken after its lookup stre
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
 mut_logs_ignores_scope = [] # the op reads every scope's jobs whatever the request names (L4)
-mut_gap_drops_line_at_base = ["beyond-execd-jobs/mut_gap_drops_line_at_base"] # a gap skips a line that begins at the ring's first byte (LG11)
-mut_gap_serves_fragment = ["beyond-execd-jobs/mut_gap_serves_fragment"] # a gap serves the fragment of a cut line as a line (LG11)
+mut_gap_drops_line_at_base = [
+  "beyond-execd-jobs/mut_gap_drops_line_at_base",
+] # a gap skips a line that begins at the ring's first byte (LG11)
+mut_gap_serves_fragment = [
+  "beyond-execd-jobs/mut_gap_serves_fragment",
+] # a gap serves the fragment of a cut line as a line (LG11)
 mut_logs_follow_ends_silently = [] # a follow whose discovery fails ends with a 200 and no error frame
 mut_logs_gap_repeats = [] # a cursor taken while a fragment is skipped keeps the pre-gap offset (a resume announces the gap again)
 mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not the first one not given (a resume repeats it)

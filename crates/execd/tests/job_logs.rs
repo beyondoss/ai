@@ -287,7 +287,10 @@ async fn a_start_that_fails_leaves_the_run_before_it_the_last() {
     )
     .await;
     assert!(failed.status >= 400, "the start ran: {}", failed.status);
-    assert!(row(a, "web2").await.is_none(), "the failed start left a row");
+    assert!(
+        row(a, "web2").await.is_none(),
+        "the failed start left a row"
+    );
     // An ordinary job that ends and is reaped wakes the sweeper after the failure: it looks at web1 then.
     let plain = start_with(a, "p1", "echo plain; exit 0", json!({})).await;
     assert_eq!(plain.status, 200);
@@ -297,7 +300,9 @@ async fn a_start_that_fails_leaves_the_run_before_it_the_last() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let w1 = row(a, "web1").await.expect("the last run's entry was reaped");
+    let w1 = row(a, "web1")
+        .await
+        .expect("the last run's entry was reaped");
     assert!(
         w1["outputEnd"].as_u64().unwrap() > w1["outputStart"].as_u64().unwrap(),
         "the last run's output was dropped by a start that never ran: {w1}"
