@@ -155,7 +155,9 @@ pub(crate) fn boot_id() -> Option<&'static str> {
         match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
             Ok(id) => Some(id.trim().to_string()),
             Err(e) => {
-                tracing::error!(error = %e, "boot id unreadable: saved running jobs end at the next start");
+                crate::log_error!(
+                    "boot id unreadable: saved running jobs end at the next start: {e}"
+                );
                 None
             }
         }
