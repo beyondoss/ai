@@ -474,12 +474,6 @@ mut_interval_off = [
 mut_oneshot_never_commits = [
   "beyond-execd-wire/mut_oneshot_never_commits",
 ]
-mut_access_logs_only_runs_exec = [
-  "beyond-execd-wire/mut_access_logs_only_runs_exec",
-]
-mut_access_logs_only_reads_files = [
-  "beyond-execd-wire/mut_access_logs_only_reads_files",
-]
 mut_stray_not_signalled = [
   "beyond-execd-wire/mut_stray_not_signalled",
 ]

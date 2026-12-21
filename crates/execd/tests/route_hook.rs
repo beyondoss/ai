@@ -108,13 +108,7 @@ async fn open_echo(
 }
 
 fn accept_key() -> execd::Authorizer {
-    Arc::new(|h: &execd::HeaderMap| {
-        if h.get("x-key").is_some_and(|v| v == "k") {
-            execd::Access::Full
-        } else {
-            execd::Access::Deny
-        }
-    })
+    Arc::new(|h: &execd::HeaderMap| h.get("x-key").is_some_and(|v| v == "k"))
 }
 
 /// A claimed handler's head arrives before any request frame is sent, and then bytes flow both ways.
@@ -201,11 +195,7 @@ async fn unclaimed_paths_behave_as_without_a_hook() {
     let (server, _dir) = start(|o| {
         o.authorizer = Some(Arc::new(move |h: &execd::HeaderMap| {
             c.fetch_add(1, Ordering::SeqCst);
-            if h.get("x-key").is_some_and(|v| v == "k") {
-                execd::Access::Full
-            } else {
-                execd::Access::Deny
-            }
+            h.get("x-key").is_some_and(|v| v == "k")
         }));
         o.route_hook = Some(echo_hook(seen.clone()));
     })
@@ -261,11 +251,7 @@ async fn only_selected_paths_enter_the_hook_authorizer() {
         let (server, _dir) = start(|o| {
             o.authorizer = Some(Arc::new(move |h| {
                 checks.fetch_add(1, Ordering::SeqCst);
-                if h.contains_key("x-key") {
-                    execd::Access::Full
-                } else {
-                    execd::Access::Deny
-                }
+                h.contains_key("x-key")
             }));
             o.route_hook = Some(echo_hook(Arc::new(AtomicUsize::new(0))));
             if filtered {

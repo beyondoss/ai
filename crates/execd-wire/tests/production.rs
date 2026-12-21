@@ -22,20 +22,6 @@ fn production_calls_the_verified_kernel() {
     for needle in ["wire::is_member(", "wire::group_reaches("] {
         assert!(proc.contains(needle), "proc.rs no longer calls {needle}");
     }
-    // Every request is admitted by the kernel's access decision, and the shell keeps no copy of it.
-    let http = read("execd/src/http.rs");
-    assert!(
-        http.contains("wire_kernel::permits("),
-        "http.rs no longer asks the kernel"
-    );
-    assert!(
-        http.contains("wire_kernel::scope_granted("),
-        "http.rs no longer asks the kernel for the scope grant"
-    );
-    assert!(
-        read("execd/src/lib.rs").contains("pub use execd_wire::Access;"),
-        "the authorizer's Access is not the kernel's"
-    );
     // The beat is the kernel's constant, not a second number.
     assert!(
         read("execd/src/lib.rs").contains("execd_wire::HEARTBEAT_MS"),
@@ -66,10 +52,6 @@ fn the_decisions_are_in_the_verified_block() {
         "pub fn quiet_wait(",
         "pub fn oneshot_mode(",
         "pub fn is_member(",
-        "pub fn permits(",
-        "pub fn scope_granted(",
-        "pub proof fn lemma_logs_only_runs_only_logs(",
-        "pub proof fn lemma_logs_only_logs_is_admitted(",
         "pub fn group_reaches(",
         "pub proof fn lemma_never_silent_past_a_beat(",
         "pub proof fn lemma_silence_is_carried(",
