@@ -190,7 +190,12 @@ impl Matrix {
                     let want = format!("Bearer {TOKEN}");
                     o.authorizer = Some(std::sync::Arc::new(move |h: &execd::HeaderMap| {
                         let mut all = h.get_all("authorization").iter();
-                        matches!((all.next(), all.next()), (Some(v), None) if v.as_bytes() == want.as_bytes())
+                        if matches!((all.next(), all.next()), (Some(v), None) if v.as_bytes() == want.as_bytes())
+                        {
+                            execd::Access::Full
+                        } else {
+                            execd::Access::Deny
+                        }
                     }));
                     let listener = beyond_test_support::ports::tokio_listener().await;
                     let server = execd::serve(listener, o).unwrap();

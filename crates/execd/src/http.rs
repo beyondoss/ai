@@ -30,6 +30,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::wire_kernel::{self, Access, Target};
 use crate::{Ctx, Route, RouteBody};
 use execd_jobs::retire::Admit;
 
@@ -290,28 +291,48 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Whether the request carries the bearer. Strict, and fail closed: exactly one `Authorization`
+/// What the request's credentials reach: the embedder's authorizer says, else the bearer is `Full` or
+/// `Deny`. The bearer is strict, and fails closed: exactly one `Authorization`
 /// header (two are ambiguous, so neither order is believed), whose value is `Bearer`, one space and
 /// the token. The scheme is matched case-sensitively, as the agent sends it; `bearer <token>`,
 /// `Bearer  <token>` and a token with a prefix, suffix or trailing bytes of its own are all refused.
 /// (HTTP/1.1 strips optional whitespace around a header value before this sees it, so a trailing
 /// space on the wire is not part of the credential; over HTTP/2 nothing is stripped.) Nothing but
 /// `Authorization` is consulted: `Proxy-Authorization` is for a proxy.
-pub(crate) fn authorized(ctx: &Ctx, headers: &hyper::HeaderMap) -> bool {
+pub(crate) fn access(ctx: &Ctx, headers: &hyper::HeaderMap) -> Access {
     if let Some(authorizer) = &ctx.opts.authorizer {
         return authorizer(headers);
     }
     let Some(want) = &ctx.opts.bearer else {
-        return true;
+        return Access::Full;
     };
     let mut all = headers.get_all(AUTHORIZATION).iter();
     let (Some(value), None) = (all.next(), all.next()) else {
-        return false;
+        return Access::Deny;
     };
-    value
+    if value
         .as_bytes()
         .strip_prefix(b"Bearer ")
         .is_some_and(|got| ct_eq(got, want.as_bytes()))
+    {
+        Access::Full
+    } else {
+        Access::Deny
+    }
+}
+
+/// The level a request's credentials reach, asked once: the one the route hook's check already reached
+/// (`checked`), else the authorizer's or the bearer's. `None` is `Deny`, the `401`; the caller shapes
+/// the answer for its surface.
+pub(crate) fn admit(
+    ctx: &Ctx,
+    headers: &hyper::HeaderMap,
+    checked: Option<Access>,
+) -> Option<Access> {
+    match checked.unwrap_or_else(|| access(ctx, headers)) {
+        Access::Deny => None,
+        a => Some(a),
+    }
 }
 
 /// What a connection is told when execd has no descriptor left for it. A connection nobody
@@ -420,7 +441,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             // reads it. A claimed request is not execd's work and is never counted, so a stream
             // it holds open keeps neither the server nor its connection awake. A declined one is
             // counted and handled as ever, with the authorizer's verdict already in hand.
-            let mut checked = false;
+            let mut checked = None;
             if let Some(hook) = ctx.opts.route_hook.as_ref().filter(|_| {
                 !is_health(&req)
                     && ctx
@@ -428,15 +449,27 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                         .route_hook_filter
                         .is_none_or(|select| select(req.uri().path()))
             }) {
-                if !authorized(&ctx, req.headers()) {
-                    crate::log_info!("request kind=auth status=401");
+                // A path the hook may claim is not execd's to vouch for: it is `Hook`, which only a
+                // `Full` request reaches, and a refused one never sees the hook.
+                let verdict = match admit(&ctx, req.headers(), None) {
+                    None => Some((401, "unauthorized")),
+                    Some(a) if !wire_kernel::permits(a, Target::Hook, false) => {
+                        Some((403, "forbidden"))
+                    }
+                    Some(a) => {
+                        checked = Some(a);
+                        None
+                    }
+                };
+                if let Some((status, why)) = verdict {
+                    crate::log_info!("request kind=auth status={status}");
                     let guard = InFlight::enter(&tracked, &ctx)
                         .ok()
                         .map(|g| Arc::new(Hold(Mutex::new(Some(g)))));
                     let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
-                        crate::rest::ApiError::unauthorized().into_resp()
+                        crate::rest::ApiError::refused(status, why).into_resp()
                     } else {
-                        error_response(401, "unauthorized")
+                        error_response(status, why)
                     };
                     return Ok::<_, Infallible>(resp.map(|b| Tracked::own(b, guard)));
                 }
@@ -446,7 +479,6 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                     }
                     Route::Declined(r) => req = r,
                 }
-                checked = true;
             }
             // The health paths are not work: they neither count nor keep a connection awake.
             let mut weak = None;
@@ -688,7 +720,7 @@ impl HttpBody for Tracked {
 async fn route(
     ctx: Arc<Ctx>,
     req: HttpRequest<Incoming>,
-    checked: bool,
+    checked: Option<Access>,
     retiring: bool,
     hold: Option<std::sync::Weak<Hold>>,
 ) -> Resp {
@@ -707,10 +739,10 @@ async fn route(
     if parts.method != Method::POST {
         return error_response(405, "POST an exec request");
     }
-    if !checked && !authorized(&ctx, &parts.headers) {
+    let Some(access) = admit(&ctx, &parts.headers, checked) else {
         crate::log_info!("request kind=auth status=401");
         return error_response(401, "unauthorized");
-    }
+    };
     let max = ctx.opts.max_request_bytes;
     let declared = parts
         .headers
@@ -750,6 +782,17 @@ async fn route(
             return error_response(400, &format!("bad request: {e}"));
         }
     };
+    // What this level may run is the kernel's call, once the body says what it is. Before the retiring answer:
+    // a refused request learns nothing of the server's state.
+    let op = req
+        .job
+        .as_ref()
+        .and_then(|j| j.get("op"))
+        .and_then(Value::as_str);
+    if !wire_kernel::permits(access, Target::Rpc, op == Some("logs")) {
+        crate::log_info!("request kind=auth status=403");
+        return error_response(403, "forbidden");
+    }
     if retiring
         && !req
             .job
@@ -767,18 +810,13 @@ async fn route(
     req.beat = beat_of(&parts.headers, ctx.opts.heartbeat);
     req.hold = hold;
     // The embedder's grant is asked for the one op it governs, once, from this request's own headers.
-    if req
-        .job
-        .as_ref()
-        .and_then(|j| j.get("op"))
-        .and_then(Value::as_str)
-        == Some("logs")
-    {
-        req.log_granted = ctx
+    if op == Some("logs") {
+        let hook = ctx
             .opts
             .log_grant
             .as_ref()
             .is_some_and(|grant| grant(&parts.headers));
+        req.log_granted = wire_kernel::scope_granted(access, hook);
     }
     if let Some(env) = req.env.take().filter(|_| req.runs_command()) {
         match parse_env(&env) {
