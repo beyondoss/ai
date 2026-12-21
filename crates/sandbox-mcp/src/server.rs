@@ -1,4 +1,4 @@
-//! The MCP server: one sandbox connection, seventeen tools (nineteen with a local root) and one resource.
+//! The MCP server: one sandbox connection, eighteen tools (twenty with a local root) and one resource.
 //!
 //! Every tool is a thin mapping from its arguments to one call of [`beyond_sandbox`] (raw exec,
 //! the file helpers, jobs) and from its outcome to a structured result. The connection is made on
@@ -331,6 +331,10 @@ pub struct JobStartArgs {
     /// [0-9A-Za-z._:-]) while the guest retains the job. Changed commands conflict.
     /// After removal or reboot, check the result before starting again. Default: a fresh key.
     idempotency_key: Opt<String>,
+    /// Make this a log source for `job_logs`: 1 to 64 characters of [0-9a-z_-], unique among the scope's
+    /// jobs that have not ended (else `conflict`). Each start of a name is the next `run`; the answer says
+    /// which. An unnamed job is not read by `job_logs`.
+    name: Opt<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -409,6 +413,31 @@ pub struct JobAttachArgs {
     /// `utf8` (default) or `base64`, as for `job_output`.
     encoding: Opt<String>,
     /// The group the job belongs to. Default: this server's.
+    scope: Opt<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JobLogsArgs {
+    /// Read only this named job (`name` of `job_start`). Default: every named job of the scope.
+    name: Opt<String>,
+    /// Keep only this run of the name (the `run` `job_start` answered). The cursor still moves past the
+    /// other runs, and `limit` counts them. Default: every run.
+    run: Opt<u64>,
+    /// `stdout`, `stderr` or `both` (default).
+    stream: Opt<String>,
+    /// Keep only lines that contain this text (ANSI escapes ignored for the comparison).
+    contains: Opt<String>,
+    /// Resume after the `cursor` an earlier call answered: its lines are not repeated and none is
+    /// skipped. Default: from the start of what the sandbox still holds.
+    cursor: Opt<String>,
+    /// The most lines to read. Default 200, at most 1000. The text returned is also capped near 128 KiB;
+    /// `more` says there is more, and the same `cursor` call continues.
+    limit: Opt<u64>,
+    /// Milliseconds to keep waiting for new lines once caught up (default 0: answer with what exists;
+    /// at most 120000). New lines that arrive are returned with the cursor to resume from.
+    follow_ms: Opt<u64>,
+    /// The group the jobs belong to. Default: this server's. Another scope's jobs are never read.
     scope: Opt<String>,
 }
 
@@ -543,6 +572,15 @@ fn is_missing_parent(detail: &str) -> bool {
 
 fn transfer(t: beyond_sandbox::Transfer) -> Value {
     json!({ "files": t.files, "dirs": t.dirs, "links": t.links, "bytes": t.bytes })
+}
+
+/// A job name has an id's grammar (1 to 64 characters of `[0-9a-z_-]`).
+fn job_name(s: &str) -> Result<String, ToolError> {
+    JobId::parse(s).map(|_| s.to_string()).ok_or_else(|| {
+        ToolError::invalid(format!(
+            "bad job name {s:?}: 1 to 64 characters of [0-9a-z_-]"
+        ))
+    })
 }
 
 fn job_id(s: &str) -> Result<JobId, ToolError> {
@@ -978,6 +1016,15 @@ impl SandboxMcp {
     )]
     async fn job_attach(&self, Parameters(a): Parameters<JobAttachArgs>) -> ToolReply {
         Ok(reply(self.do_job_attach(a, false).await))
+    }
+
+    #[tool(
+        name = "job_logs",
+        description = "Read the output of the scope's named jobs (job_start with name) as lines, merged by time, with a cursor. Returns lines (t, name, run, stream, offset, line; partial is true for all but the last part of a line over 64 KiB), events (started, gap with bytes the sandbox no longer held, exited with code and signal), cursor and more. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn job_logs(&self, Parameters(a): Parameters<JobLogsArgs>) -> ToolReply {
+        Ok(reply(self.do_job_logs(a).await))
     }
 
     #[tool(
@@ -1569,6 +1616,7 @@ impl SandboxMcp {
 
     async fn do_job_start(&self, a: JobStartArgs) -> Out {
         let scope = self.scope(a.scope.as_deref())?;
+        let name = a.name.into_inner().map(|n| job_name(&n)).transpose()?;
         let key = a.idempotency_key.into_inner();
         // The guest includes the ID in request equality. Derive it solely from
         // the key so that a changed command still reaches the guest as a conflict.
@@ -1591,8 +1639,160 @@ impl SandboxMcp {
             idempotency_key: key,
         };
         let t = self.target().await?;
+        if let Some(name) = name {
+            return Self::start_named(&t, &scope, &id, &name, &spec).await;
+        }
         let st = t.sandbox.jobs()?.start_kept(&scope, &id, &spec).await?;
         Ok(json!({ "id": id.as_str(), "scope": scope.name(), "pgid": st.pgid, "mark": st.mark }))
+    }
+
+    /// A kept start of a named job: one request, no retry (the answer is the job's `mark` and `run`, and a
+    /// request whose answer was lost is the caller's to check with `job_list`).
+    async fn start_named(
+        t: &Target,
+        scope: &JobScope,
+        id: &JobId,
+        name: &str,
+        spec: &JobSpec,
+    ) -> Out {
+        let mut job = json!({
+            "op": "start", "scope": scope.name(), "id": id.as_str(), "hold": false,
+            "label": spec.label, "stdin_open": spec.stdin_open, "name": name,
+        });
+        if let Some(k) = &spec.idempotency_key {
+            job["idempotency_key"] = json!(k);
+        }
+        let resp = t
+            .http
+            .send_env(
+                &spec.program,
+                &spec.args,
+                spec.cwd.as_deref(),
+                Duration::from_secs(30),
+                None,
+                false,
+                Some(&job),
+                &spec.env,
+            )
+            .await?;
+        let (body, over) = t.http.read_capped(resp).await?;
+        let said: Value = serde_json::from_slice(&body)
+            .ok()
+            .filter(|_| !over)
+            .ok_or_else(|| ToolError::new("io", "unparseable answer to a named job start"))?;
+        let (Some(pgid), Some(mark), Some(run)) = (
+            said["started"].as_u64(),
+            said["mark"].as_str(),
+            said["run"].as_u64(),
+        ) else {
+            // An endpoint that predates names starts the job unnamed and says nothing of a run: it is
+            // running, and `job_logs` would never read it, so say so instead of answering success.
+            return Err(ToolError::new(
+                "unsupported",
+                format!(
+                    "the sandbox did not name the job: it predates named jobs; job {} runs unnamed",
+                    id.as_str()
+                ),
+            ));
+        };
+        Ok(json!({
+            "id": id.as_str(), "scope": scope.name(), "pgid": pgid, "mark": mark,
+            "name": name, "run": run,
+        }))
+    }
+
+    async fn do_job_logs(&self, a: JobLogsArgs) -> Out {
+        use crate::logs::Collector;
+        use beyond_sandbox::exec_endpoint::stream::{FrameReader, silence_limit};
+        const DEFAULT_LINES: usize = 200;
+        const MAX_LINES: usize = 1000;
+        const MAX_FOLLOW: u64 = 120_000;
+        let scope = self.scope(a.scope.as_deref())?;
+        let stream = match a.stream.as_deref() {
+            None | Some("both") => "both",
+            Some("stdout") => "stdout",
+            Some("stderr") => "stderr",
+            Some(other) => {
+                return Err(ToolError::invalid(format!(
+                    "bad stream {other:?}: stdout, stderr or both"
+                )));
+            }
+        };
+        let limit = a.limit.map_or(DEFAULT_LINES, count).clamp(1, MAX_LINES);
+        let follow = Duration::from_millis(a.follow_ms.unwrap_or(0).min(MAX_FOLLOW));
+        let cursor = a.cursor.into_inner();
+        let mut job = json!({
+            "op": "logs", "scope": scope.name(), "stream": stream, "limit": limit,
+        });
+        if let Some(name) = a.name.into_inner() {
+            job["names"] = json!([job_name(&name)?]);
+        }
+        if let Some(text) = a.contains.into_inner() {
+            job["match"] = json!(text);
+        }
+        if let Some(c) = &cursor {
+            job["cursor"] = json!(c);
+        }
+        if !follow.is_zero() {
+            job["follow"] = json!(true);
+        }
+        let t = self.target().await?;
+        let resp = t
+            .http
+            .send_job(
+                "true",
+                &[],
+                None,
+                follow + Duration::from_secs(30),
+                None,
+                true,
+                Some(&job),
+            )
+            .await?;
+        let mut reader = FrameReader::new(resp);
+        let mut got = Collector::new(cursor, a.run.into_inner());
+        let deadline = tokio::time::Instant::now() + follow;
+        let mut interrupted = None;
+        let mut cut_short = false;
+        loop {
+            let next = reader.next_line(silence_limit(None));
+            let line = if follow.is_zero() {
+                next.await
+            } else {
+                match tokio::time::timeout_at(deadline, next).await {
+                    Ok(r) => r,
+                    Err(_) => break,
+                }
+            };
+            match line {
+                Ok(Some(line)) => {
+                    let frame = serde_json::from_slice::<Value>(&line)
+                        .map_err(|e| format!("unparseable logs frame ({e})"))
+                        .and_then(|f| got.push(f));
+                    if let Err(e) = frame {
+                        interrupted = Some(e);
+                        break;
+                    }
+                    if got.full(READ_MAX) {
+                        cut_short = true;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    interrupted = Some(e);
+                    break;
+                }
+            }
+        }
+        let page = got.finish();
+        let more = cut_short || page.lines.len() >= limit;
+        let mut out = page.into_result(scope.name(), more);
+        // A broken answer is told, never swallowed: the cursor still resumes exactly where it was committed.
+        if let Some(e) = interrupted {
+            out["interrupted"] = json!(e);
+        }
+        Ok(out)
     }
 
     async fn do_job_list(&self, a: JobListArgs) -> Out {
@@ -1906,7 +2106,7 @@ impl ServerHandler for SandboxMcp {
         .with_instructions(
             "Tools for one sandbox: exec, files (read_file, write_file, edit_file, list_dir, stat, \
              search, mkdir, remove_path), bulk copy between this machine and the sandbox (upload, download; only \
-             when the server has a local root) and background jobs (job_start, job_list, job_output, job_attach, job_remove, job_write, job_signal, job_kill). A failed \
+             when the server has a local root) and background jobs (job_start, job_list, job_output, job_attach, job_logs, job_remove, job_write, job_signal, job_kill). A failed \
              call returns isError with structuredContent.error.kind (not_found, permission_denied, \
              conflict, auth, transport, ...). The sandbox://capabilities resource says what the \
              sandbox supports.",
