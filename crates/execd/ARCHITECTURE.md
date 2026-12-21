@@ -485,6 +485,11 @@ Each of the three costs that scales with the table is answered here:
 
 - **`list` is bounded** (`LIST_ENDED_MAX`, below), and a first sweep after a restart reaps a full table in 64 passes
   (`SWEEP_ACTIONS_MAX`), which leaves the ledger and the table empty and every reaped id answering `gone`/`404`.
+- **A ledger write that fails is retried** (`jobs::start_ledger_retry`), 100 ms later and then doubling to every 5 s, until
+  one succeeds, and is logged at ERROR each time. Without it the row waited for the next change of some job's life, and a
+  restart before that killed the job as unknown. What this does not cover: the start (or other change) still answers
+  as it did, so its caller is not told, and a restart while every retry still fails loses the change (`tests/cleanup.rs`,
+  red under `mut_ledger_no_retry`).
 - **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on a thread
   of its own (`proc::off_runtime`), one write per change of a job's life, and the change's own answer awaits it. What that keeps is
   the promise the inline write made — when a `start` answers, the file names the job; when a `remove` answers, it does not — and
@@ -1257,6 +1262,12 @@ each and a job's `trap` running on each.
   instance (`tail::Hub`), with the 5 s tick as the backstop for a watch that cannot be made, so an idle fenced job costs no
   wake-ups and an end follows the last exit by the kernel's notification, not a scan. `fenced` reads the job's own record, so
   a job adopted after a restart whose cgroup is gone reports `false` from then on and falls back to the scan.
+  **Removal never waits on the caller's thread** (`Fence::kill_and_remove`): one `rmdir` is tried at once, and a cgroup
+  that is still busy (a dying member) is retried for about a second on a thread of its own. This matters because a
+  one-shot's lease is dropped on the runtime's only thread. A give-up is logged with the job's mark, and the next
+  start's orphan sweep finds the cgroup (with a ledger). A stop of execd waits for the removals in flight.
+  **A spool that cannot be removed** is logged with its mark and stays under it, where the next start's sweep
+  (`Spool::retain`) tries again (`tests/cleanup.rs`).
 - **The end of a job.** (An unfenced job; a fenced job's end is its cgroup's, above.) A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
   `job_gone_owned` for a job this server spawned). The mark is read from `/proc/<pid>/environ`, one `openat` and one read per
   process on the box: measured at 679 file opens of a 13.0 ms cycle over 329 processes, 1 483 and 28.7 ms over 731, while
