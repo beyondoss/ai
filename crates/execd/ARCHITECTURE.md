@@ -27,6 +27,7 @@ variables alone ([Configuration](#configuration)).
 | `src/rest/archive/journal.rs`  | the archive apply journal (K5): one file per upload, written before staging, so a crash rolls the apply forward                                                                                                                                                                             |
 | `src/refused.rs`               | what a job op refuses with: one typed value, rendered as the RPC's byte-identical sentence and as REST's status and code (no string matching)                                                                                                                                               |
 | `src/rest/mod.rs`              | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes                                                                                              |
+| `src/rest/logs.rs`             | `GET /v1/logs`: the `logs` op, run through `jobs::serve`, its NDJSON frames gathered into `{lines, events, cursor, more}`; no second reader                                                                                                                                                 |
 | `src/rest/files.rs`            | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                                                                                                              |
 | `src/rest/fsops.rs`            | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode)                                                                                            |
 | `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: a path waits for held ancestors and descendants (`file_kernel::lock_conflict`)                                                                                                                                         |
@@ -983,10 +984,19 @@ mise run verify:kernels -- --features mut_cursor_skips_silently                 
 
 ### The `logs` op (L3-L7, L10, ADR 0005; `src/jobs/logs.rs`, `tests/job_logs_op.rs`, `tests/logs_scope.rs`)
 
-`{"job": {"op": "logs", "scope", "names"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?}}` answers NDJSON:
+`{"job": {"op": "logs", "scope", "names"?, "run"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?}}` answers NDJSON:
 line frames `{"t", "name", "run", "stream", "offset", "line", "partial"?}`, event frames `{"event": "started"|"gap"|"exited",
 "name", "run", "code"?, "signal"?, "bytes"?}`, `{"cursor"}` frames, and the stream's `{}` heartbeat while it follows. It reads
 the named jobs' rings and time index where they are (no second store): a job with no `name` is not a log source.
+
+**Over REST** (`GET /v1/logs`, `src/rest/logs.rs`, `tests/rest_logs.rs`). The same op, run through `jobs::serve` with the request's
+own scope (`scope`, default `""`; no REST read takes `all_scopes`), its frames gathered into one document
+`{"lines", "events", "cursor", "more"}`. Query: `name` (the op's `names`), `run`, `stream`, `contains` (the op's `match`), `cursor`,
+`limit` (default 1000, at most 10000) and `follow_ms` (0 to 60000). The cursor is the last cursor frame the document took: a
+line or event that arrived after it is dropped, never returned, so the next read from `cursor` gives it once. `follow_ms` is a
+long poll (the op runs with `follow`): it answers at the first cursor frame that follows a line or event, and at the deadline with
+nothing and the cursor it was given. `more` is true when the answer stopped at `limit` or at 4 MiB of lines and events. An
+`error` frame is `409 conflict`; the op's `400` and `403` are `invalid_request` and `forbidden`.
 
 **Lines.** A job's output is two sources, one per stream, each a run of lines in offset order. A line's identity is
 `(mark, run, offset of its first byte)` (L7); its `t` is `Times::time_at(offset)`, the time of the read that delivered its
@@ -1995,7 +2005,7 @@ needs no bearer with it. The binary cannot supply a closure and is unchanged (a 
 (`crates/execd-wire`): `Deny` runs nothing, `Full` everything, `LogsOnly` only `target == Rpc && logs`, where `logs` is "the body is
 a `job` object whose `op` is `logs`". `Target` is how `http.rs` classifies the request before it reads the body: `Rest` (every
 `/v1/` route and `/openapi.json`), `Hook` (entering the route hook) or `Rpc` (the rest). Refusal is the default: a new
-route is not `Rpc`, so a `LogsOnly` token is `403 forbidden` there until the kernel says otherwise. The `LogsOnly` request is
+route is not `Rpc`, so a `LogsOnly` token is `403 forbidden` there until the kernel says otherwise (`GET /v1/logs` included: it is authorized like every other route). The `LogsOnly` request is
 refused (`403`, `{"error":"forbidden"}`, or the REST error shape under `/v1/`) at two points, each before anything runs: a REST
 route right after the authorizer (no body read); an RPC body right after it parses, before the retiring check, so no op but
 `logs` (not `exec`, `start`, `signal`, `write`, `commit`) is reached. A `LogsOnly` request never enters the route hook (`Hook`

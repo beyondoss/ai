@@ -91,6 +91,7 @@ enum Ev2 {
 /// What the query asks to see of each line.
 struct Want {
     names: Vec<String>,
+    run: Option<u64>,
     stream: [bool; 2],
     needle: Option<memmem::Finder<'static>>,
     wh: Vec<(String, String)>,
@@ -656,6 +657,7 @@ impl Reader {
             };
             if j.removed
                 || (!self.want.names.is_empty() && !self.want.names.iter().any(|n| n == name))
+                || self.want.run.is_some_and(|r| r != j.run)
             {
                 continue;
             }
@@ -883,6 +885,7 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
         scope: (!job.all_scopes).then(|| job.scope.clone()),
         want: Want {
             names: job.names.clone(),
+            run: job.run,
             stream,
             needle,
             wh,
@@ -1112,6 +1115,7 @@ mod tests {
             scope: Some("s".into()),
             want: Want {
                 names: Vec::new(),
+                run: None,
                 stream: [true, true],
                 needle: None,
                 wh: Vec::new(),
