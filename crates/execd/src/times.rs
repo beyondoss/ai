@@ -163,6 +163,7 @@ impl Times {
     /// below it. An offset before the first entry (the output before the index began, after a restart that
     /// lost the journal) answers the first entry's time, never an earlier one than was recorded. `None`: no
     /// read was recorded.
+    #[cfg(test)] // only the tests read a time back until the logs op serves one
     pub fn time_at(&self, off: u64) -> Option<u64> {
         let i = self.entries.partition_point(|e| e.0 <= off);
         self.entries.get(i.saturating_sub(1)).map(|e| e.1)
