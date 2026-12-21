@@ -161,6 +161,14 @@ pub(crate) struct Request {
     /// cap) are answered in REST's error shape. The run is the same code.
     #[serde(skip)]
     pub rest: bool,
+    /// This request's count in [`crate::Handle::activity`], which only the op that is not work may give back
+    /// ([`Hold::release`]). Weak: the response body owns it, so a stream that outlives its body never keeps a
+    /// request counted.
+    #[serde(skip)]
+    pub hold: Option<std::sync::Weak<Hold>>,
+    /// Set by the handler: the embedder's [`crate::Options::log_grant`] said yes for this request's headers.
+    #[serde(skip)]
+    pub log_granted: bool,
 }
 
 /// The request header a client names its heartbeat interval in, whole seconds (E2B's envd takes the
@@ -422,7 +430,9 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             }) {
                 if !authorized(&ctx, req.headers()) {
                     crate::log_info!("request kind=auth status=401");
-                    let guard = InFlight::enter(&tracked, &ctx).ok();
+                    let guard = InFlight::enter(&tracked, &ctx)
+                        .ok()
+                        .map(|g| Arc::new(Hold(Mutex::new(Some(g)))));
                     let resp = if crate::rest::is_rest(req.uri().path(), req.method()) {
                         crate::rest::ApiError::unauthorized().into_resp()
                     } else {
@@ -439,15 +449,20 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                 checked = true;
             }
             // The health paths are not work: they neither count nor keep a connection awake.
+            let mut weak = None;
             let guard = if is_health(&req) {
                 None
             } else {
                 match InFlight::enter(&tracked, &ctx) {
-                    Ok(guard) => Some(guard),
+                    Ok(guard) => {
+                        let hold = Arc::new(Hold(Mutex::new(Some(guard))));
+                        weak = Some(Arc::downgrade(&hold));
+                        Some(hold)
+                    }
                     Err(Admit::Retiring) => {
                         // Intake is shut: only the host's `commit` and `reopen` are served, uncounted (they are
                         // not work, and the gate is what they act on); everything else is `503`.
-                        let resp = route(ctx, req, checked, true).await;
+                        let resp = route(ctx, req, checked, true, None).await;
                         return Ok(resp.map(|b| Tracked::own(b, None)));
                     }
                     Err(_) => {
@@ -460,7 +475,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                     }
                 }
             };
-            let resp = route(ctx, req, checked, false).await;
+            let resp = route(ctx, req, checked, false, weak).await;
             // The guard rides the body: a stream is in flight until its last frame is written.
             Ok(resp.map(|b| Tracked::own(b, guard)))
         }
@@ -596,11 +611,24 @@ impl Drop for InFlight {
     }
 }
 
+/// A request's count in flight, which its response body holds until the body is dropped, and which the one
+/// op that is not work (a `logs` follower, ADR 0005 L5) gives back early with [`Hold::release`].
+pub(crate) struct Hold(Mutex<Option<InFlight>>);
+
+impl Hold {
+    /// Stop counting this request now (the connection's idle clock and [`crate::Handle::activity`] see it
+    /// end). Idempotent.
+    pub(crate) fn release(&self) {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(taken);
+    }
+}
+
 /// A response body that keeps its request counted as in flight, or the embedder's own, which is not
 /// counted at all.
 struct Tracked {
     body: Inner,
-    _guard: Option<InFlight>,
+    _guard: Option<Arc<Hold>>,
 }
 
 enum Inner {
@@ -609,7 +637,7 @@ enum Inner {
 }
 
 impl Tracked {
-    fn own(body: Body, guard: Option<InFlight>) -> Self {
+    fn own(body: Body, guard: Option<Arc<Hold>>) -> Self {
         Self {
             body: Inner::Own(body),
             _guard: guard,
@@ -657,7 +685,13 @@ impl HttpBody for Tracked {
 
 /// `retiring`: admission refused the request because intake is shut; only a `commit` or `reopen`
 /// job op is served, anything else is `503 the server is retiring`.
-async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool, retiring: bool) -> Resp {
+async fn route(
+    ctx: Arc<Ctx>,
+    req: HttpRequest<Incoming>,
+    checked: bool,
+    retiring: bool,
+    hold: Option<std::sync::Weak<Hold>>,
+) -> Resp {
     let (parts, body) = req.into_parts();
     // The one unauthenticated answer, and only to a read: it says the process is up and nothing
     // else. `/healthz` is the same answer under the common name. A POST to either path is an exec request like any other, and is authenticated.
@@ -731,6 +765,21 @@ async fn route(ctx: Arc<Ctx>, req: HttpRequest<Incoming>, checked: bool, retirin
         return resp;
     }
     req.beat = beat_of(&parts.headers, ctx.opts.heartbeat);
+    req.hold = hold;
+    // The embedder's grant is asked for the one op it governs, once, from this request's own headers.
+    if req
+        .job
+        .as_ref()
+        .and_then(|j| j.get("op"))
+        .and_then(Value::as_str)
+        == Some("logs")
+    {
+        req.log_granted = ctx
+            .opts
+            .log_grant
+            .as_ref()
+            .is_some_and(|grant| grant(&parts.headers));
+    }
     if let Some(env) = req.env.take().filter(|_| req.runs_command()) {
         match parse_env(&env) {
             Ok(pairs) => req.env_pairs = pairs,

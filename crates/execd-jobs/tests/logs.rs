@@ -5,8 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, index_cover, index_load,
-    index_push, merge_lt, merge_pick, name_start, retain_admit,
+    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover,
+    index_load, index_push, merge_lt, merge_pick, name_start, retain_admit,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -104,6 +104,18 @@ fn the_cover_keeps_the_entry_that_names_the_base() {
     assert_eq!(index_cover(&e, 250), 2);
     assert_eq!(index_cover(&e, 10_000), 3);
     assert_eq!(index_cover(&[], 5), 0);
+}
+
+/// `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`.
+#[test]
+fn a_gap_skips_a_fragment_only_when_the_first_byte_held_begins_no_line() {
+    // Bytes were evicted and the first byte held begins no line: its fragment is dropped.
+    assert!(gap_cuts(10, 100, false));
+    // It begins a line (the evicted bytes ended on a newline): the line is served.
+    assert!(!gap_cuts(10, 100, true));
+    // The liveness partner: nothing evicted, nothing skipped.
+    assert!(!gap_cuts(100, 100, false));
+    assert!(!gap_cuts(150, 100, false));
 }
 
 /// `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`.

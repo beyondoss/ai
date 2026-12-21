@@ -380,6 +380,18 @@ mut_retention_ignores_owed = [] # a job whose notify callback is owed is tombsto
 mut_retention_reaps_keyed = [] # a keyed job's entry, and its key's record (K8), is reaped
 mut_attach_registers_late = [] # an attach counts its stream after deciding to stream (the old order)
 mut_attach_ignores_removed = [] # an attach of a job taken after its lookup streams it anyway
+# Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
+mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
+mut_logs_ignores_scope = [] # the op reads every scope's jobs whatever the request names (L4)
+mut_gap_drops_line_at_base = [
+  "beyond-execd-jobs/mut_gap_drops_line_at_base",
+] # a gap skips a line that begins at the ring's first byte (LG11)
+mut_gap_serves_fragment = [
+  "beyond-execd-jobs/mut_gap_serves_fragment",
+] # a gap serves the fragment of a cut line as a line (LG11)
+mut_logs_follow_ends_silently = [] # a follow whose discovery fails ends with a 200 and no error frame
+mut_logs_gap_repeats = [] # a cursor taken while a fragment is skipped keeps the pre-gap offset (a resume announces the gap again)
+mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not the first one not given (a resume repeats it)
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
 mut_journal_after_let_go = [] # the tail batch lets go of the job before it writes the journal (the order #810 removed; `tests/retention.rs` `a_removal_waits_for_the_journal_write_of_a_batch_in_flight`)
@@ -421,6 +433,7 @@ mut_pack_keeps_short_tail = [] # recovery counts a stride the crash cut short as
 mut_pack_ignores_punch_probe = [] # the pack is used where the filesystem cannot punch (eviction frees nothing)
 mut_pack_stride_overlap = [] # a chunk's stderr bits start where the next chunk's bytes do
 mut_pack_ignores_journal_floor = [] # a pack that stops short of the journal's first byte keeps it (its chunk reads back as zeros)
+mut_ring_recovers_blind = [] # a recovered ring does not read how its chunks end: a line at its base is skipped (LOG5)
 # Mutations of the wire kernel (the crate `execd-wire`, which Verus proves): the one-shot headers test, the
 # stream heartbeat test and the job escape test go red under them.
 mut_beat_late = [
@@ -466,6 +479,8 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 # `server-auto` serves HTTP/1.1 and prior-knowledge HTTP/2 (h2c) on the one listener.
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 ignore = "0.4"
+# A log line's newline and a substring match, in the `logs` op (`src/jobs/logs.rs`).
+memchr = "2"
 # Process groups, subreaper, the pipe-size query and the socket's user timeout, as safe wrappers:
 # the workspace forbids `unsafe_code`.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
@@ -504,7 +519,6 @@ hegeltest = { version = "0.50.3", features = ["static-engine"] }
 hyper = { version = "1", features = ["client", "http2"] }
 # The REST suite checks every answer against that document (`tests/support/contract.rs`).
 jsonschema.workspace = true
-memchr = "2"
 # Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
 openapiv3 = "2"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.

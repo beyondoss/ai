@@ -205,8 +205,8 @@ async fn a_jobs_chunks_are_one_file() {
     );
     assert_eq!(
         names(&spool.join("ring")),
-        vec!["chunks"],
-        "one file, 128 chunks"
+        vec!["chunks", "chunks.ends"],
+        "one file, 128 chunks, and the record of how each ends"
     );
 }
 
@@ -266,7 +266,10 @@ async fn a_punchless_filesystem_keeps_one_file_a_chunk() {
         "the pack was used where the filesystem cannot punch: {wrote:?}"
     );
     assert_eq!(
-        wrote.iter().filter(|n| !n.ends_with(".e")).count(),
+        wrote
+            .iter()
+            .filter(|n| !n.ends_with(".e") && *n != "chunks.ends")
+            .count(),
         2,
         "{wrote:?}"
     );
@@ -287,7 +290,11 @@ async fn a_punchless_filesystem_keeps_one_file_a_chunk() {
     labelled(&data, &ranges, b'e');
     let after = names(&spool_of(&jobs, &mark).unwrap().join("ring"));
     assert!(
-        after.iter().filter(|n| !n.ends_with(".e")).count() == CHUNKS as usize,
+        after
+            .iter()
+            .filter(|n| !n.ends_with(".e") && *n != "chunks.ends")
+            .count()
+            == CHUNKS as usize,
         "the restart changed the layout: {after:?}"
     );
 }

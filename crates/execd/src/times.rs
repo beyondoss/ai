@@ -43,6 +43,14 @@ pub(crate) fn now_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// `ns` unix nanoseconds as RFC 3339 UTC with nine fractional digits (a log line's `t`).
+pub(crate) fn rfc3339(ns: u64) -> String {
+    crate::rest::fsops::rfc3339(
+        i64::try_from(ns / 1_000_000_000).unwrap_or(0),
+        i64::try_from(ns % 1_000_000_000).unwrap_or(0),
+    )
+}
+
 struct Disk {
     dir: PathBuf,
     /// Keeps the descriptor `dir` names open (see `tail::Spool::guard`).
@@ -163,7 +171,6 @@ impl Times {
     /// below it. An offset before the first entry (the output before the index began, after a restart that
     /// lost the journal) answers the first entry's time, never an earlier one than was recorded. `None`: no
     /// read was recorded.
-    #[cfg(test)] // only the tests read a time back until the logs op serves one
     pub fn time_at(&self, off: u64) -> Option<u64> {
         let i = self.entries.partition_point(|e| e.0 <= off);
         self.entries.get(i.saturating_sub(1)).map(|e| e.1)
