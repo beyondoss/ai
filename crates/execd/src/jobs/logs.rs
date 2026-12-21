@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Weak;
 
 use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick};
+use bytes::Buf;
 use memchr::memmem;
 use serde::Serialize;
 use serde_json::Map;
@@ -375,7 +376,8 @@ impl Src {
         while !data.is_empty() {
             match memchr::memchr(b'\n', &data) {
                 Some(i) => {
-                    let part = data.slice(..i);
+                    let part = data.split_to(i);
+                    data.advance(1);
                     match self.open[s].take() {
                         Some(mut o) => {
                             o.buf.extend_from_slice(&part);
@@ -384,7 +386,6 @@ impl Src {
                         None => self.split(j, w, s, a, part),
                     }
                     a += i as u64 + 1;
-                    data = data.slice(i + 1..);
                 }
                 None => {
                     let o = self.open[s].get_or_insert_with(|| Open {
@@ -502,18 +503,103 @@ fn decode_cursor(text: &str) -> Option<HashMap<String, Given>> {
     (doc.v == 2).then(|| doc.j.into_iter().collect())
 }
 
-#[derive(Serialize)]
-struct LineFrame<'a> {
-    t: &'a str,
-    name: &'a str,
-    run: u64,
-    stream: &'a str,
-    offset: u64,
-    line: &'a str,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    partial: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scope: Option<&'a str>,
+/// What of a line's frame depends on its job and stream, not on the line: `"name":..,"run":..,"stream":"..","offset":`
+/// (a JSON member list, ending where the offset's digits begin). Made once per round for each of a job's streams.
+fn line_head(name: &str, run: u64, stream: &str) -> Vec<u8> {
+    let mut h = Vec::with_capacity(64 + name.len());
+    h.extend_from_slice(b"\"name\":");
+    let _ = serde_json::to_writer(&mut h, name);
+    h.extend_from_slice(b",\"run\":");
+    push_u64(&mut h, run);
+    h.extend_from_slice(b",\"stream\":\"");
+    h.extend_from_slice(stream.as_bytes());
+    h.extend_from_slice(b"\",\"offset\":");
+    h
+}
+
+/// `,"scope":".."` for a query over every scope; nothing otherwise.
+fn scope_tail(scope: &str) -> Vec<u8> {
+    let mut t = b",\"scope\":".to_vec();
+    let _ = serde_json::to_writer(&mut t, scope);
+    t
+}
+
+fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut d = [0u8; 20];
+    let mut i = d.len();
+    loop {
+        i -= 1;
+        d[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&d[i..]);
+}
+
+/// A string's bytes as JSON string contents, as `serde_json` writes them: a byte is copied as it is unless it is
+/// `"`, `\\` or a control character, which get `serde_json`'s escapes.
+fn push_json_text(out: &mut Vec<u8>, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let needs = |b: u8| b < 0x20 || b == b'"' || b == b'\\';
+    let bytes = text.as_bytes();
+    let mut run = 0;
+    for (ci, chunk) in bytes.chunks(32).enumerate() {
+        // A branch-free pass over each 32 bytes (the compiler vectorizes it): most chunks have nothing to escape.
+        if !chunk.iter().fold(false, |bad, &b| bad | needs(b)) {
+            continue;
+        }
+        for (j, &c) in chunk.iter().enumerate() {
+            if !needs(c) {
+                continue;
+            }
+            let at = ci * 32 + j;
+            out.extend_from_slice(&bytes[run..at]);
+            run = at + 1;
+            match c {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                _ => out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(c >> 4)],
+                    HEX[usize::from(c & 15)],
+                ]),
+            }
+        }
+    }
+    out.extend_from_slice(&bytes[run..]);
+}
+
+/// One line's frame, `{"t":..,"name":..,"run":..,"stream":..,"offset":..,"line":..,"partial"?:true,"scope"?:..}` and a
+/// newline: byte for byte what `serde_json` writes for the struct of those members (a test holds it to that).
+fn write_line(out: &mut Vec<u8>, t: &str, head: &[u8], l: &Ln, tail: Option<&[u8]>) {
+    out.extend_from_slice(b"{\"t\":\"");
+    out.extend_from_slice(t.as_bytes());
+    out.extend_from_slice(b"\",");
+    out.extend_from_slice(head);
+    push_u64(out, l.start);
+    out.extend_from_slice(b",\"line\":\"");
+    match std::str::from_utf8(&l.text) {
+        Ok(text) => push_json_text(out, text),
+        Err(_) => push_json_text(out, &String::from_utf8_lossy(&l.text)),
+    }
+    out.push(b'"');
+    if l.partial {
+        out.extend_from_slice(b",\"partial\":true");
+    }
+    if let Some(t) = tail {
+        out.extend_from_slice(t);
+    }
+    out.extend_from_slice(b"}\n");
 }
 
 #[derive(Serialize)]
@@ -648,6 +734,20 @@ impl Reader {
 
     /// Merge what the jobs have into `out`, until it is a batch, the jobs are drained, or the limit.
     fn round(&mut self, out: &mut Vec<u8>) -> Round {
+        // Scratch for the pick, made once for the round, not a line: the heads and their keys. The names are
+        // copied so the keys borrow nothing a line's pop changes.
+        let names: Vec<String> = self.srcs.iter().map(|s| s.name.clone()).collect();
+        let mut who: Vec<(usize, usize)> = Vec::with_capacity(2 * names.len());
+        let mut keys: Vec<MergeKey<'_>> = Vec::with_capacity(2 * names.len());
+        let heads: Vec<[Vec<u8>; 2]> = self
+            .srcs
+            .iter()
+            .map(|s| {
+                [OUT, ERR].map(|st| line_head(&s.name, s.run, STREAMS[st]))
+            })
+            .collect();
+        let tails: Vec<Vec<u8>> = self.srcs.iter().map(|s| scope_tail(&s.scope)).collect();
+        let mut tbuf: (u64, String) = (0, String::new());
         loop {
             for i in 0..self.srcs.len() {
                 while self.srcs[i].wants_more(&self.want) && self.srcs[i].fill(&self.want) {
@@ -660,7 +760,7 @@ impl Reader {
                 }
             }
             // The heads: each wanted stream's next line of each job.
-            let mut who: Vec<(usize, usize)> = Vec::new();
+            who.clear();
             for (i, s) in self.srcs.iter().enumerate() {
                 for st in 0..2 {
                     if !s.ready[st].is_empty() {
@@ -668,47 +768,33 @@ impl Reader {
                     }
                 }
             }
-            let picked = {
-                let keys: Vec<MergeKey<'_>> = who
-                    .iter()
-                    .map(|&(i, st)| {
-                        let s = &self.srcs[i];
-                        let l = &s.ready[st][0];
-                        MergeKey {
-                            time: l.ns,
-                            name: s.name.as_bytes(),
-                            run: s.run,
-                            offset: l.start,
-                        }
-                    })
-                    .collect();
-                (!keys.is_empty()).then(|| merge_pick(&keys))
-            };
-            let Some(p) = picked else {
+            keys.clear();
+            keys.extend(who.iter().map(|&(i, st)| MergeKey {
+                time: self.srcs[i].ready[st][0].ns,
+                name: names[i].as_bytes(),
+                run: self.srcs[i].run,
+                offset: self.srcs[i].ready[st][0].start,
+            }));
+            if keys.is_empty() {
                 break;
-            };
-            let (i, st) = who[p];
+            }
+            let (i, st) = who[merge_pick(&keys)];
             let all = self.scope.is_none();
             let Some(l) = self.srcs[i].ready[st].pop_front() else {
                 break;
             };
-            {
-                let s = &self.srcs[i];
-                let t = times::rfc3339(l.ns);
-                let text = String::from_utf8_lossy(&l.text);
-                let f = LineFrame {
-                    t: &t,
-                    name: &s.name,
-                    run: s.run,
-                    stream: STREAMS[l.stream],
-                    offset: l.start,
-                    line: &text,
-                    partial: l.partial,
-                    scope: all.then_some(s.scope.as_str()),
-                };
-                let _ = serde_json::to_writer(&mut *out, &f);
-                out.push(b'\n');
+            // Lines of one read share its time: the text is made once for a run of them.
+            if tbuf.0 != l.ns || tbuf.1.is_empty() {
+                tbuf.0 = l.ns;
+                tbuf.1 = times::rfc3339(l.ns);
             }
+            write_line(
+                out,
+                &tbuf.1,
+                &heads[i][l.stream],
+                &l,
+                all.then_some(tails[i].as_slice()),
+            );
             self.dirty = true;
             self.sent += 1;
             if self.limit.is_some_and(|n| self.sent >= n) {
@@ -881,9 +967,7 @@ async fn run(
 }
 
 fn take(out: &mut Vec<u8>) -> Bytes {
-    let b = Bytes::copy_from_slice(out);
-    out.clear();
-    b
+    Bytes::from(std::mem::replace(out, Vec::with_capacity(BATCH + 4096)))
 }
 
 #[cfg(test)]
@@ -910,6 +994,77 @@ mod tests {
             hot_lanes: AtomicUsize::new(0),
             activity,
         })
+    }
+
+    /// The hand-written line frame is `serde_json`'s of the same members, byte for byte.
+    #[test]
+    fn a_line_frame_is_what_serde_writes() {
+        #[derive(Serialize)]
+        struct Frame<'a> {
+            t: &'a str,
+            name: &'a str,
+            run: u64,
+            stream: &'a str,
+            offset: u64,
+            line: &'a str,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            partial: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scope: Option<&'a str>,
+        }
+        let texts: [&[u8]; 10] = [
+            b"",
+            b"plain text 12345",
+            b"quote \" back \\ slash",
+            b"tab\tnl\nbell\x07 del\x7f",
+            "unicode \u{e9}\u{4e16}\u{1f600}".as_bytes(),
+            b"bad \xff\xfe utf8 \xc3",
+            &[b'x'; 31],
+            &[b'x'; 33],
+            b"0123456789012345678901234567890\"2",
+            b"0123456789012345678901234567890123456789012345678901234567890\"\x01\x1f\x08\x0c\r y",
+        ];
+        for text in texts {
+            for (partial, scope) in [(false, None), (true, Some("sc\"ope")), (false, Some("s"))] {
+                for (name, run, st, offset) in [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)] {
+                    let l = Ln {
+                        stream: st,
+                        start: offset,
+                        ns: 0,
+                        partial,
+                        text: Bytes::copy_from_slice(text),
+                    };
+                    let t = times::rfc3339(1_700_000_000_123_456_789);
+                    let mut got = Vec::new();
+                    let tail = scope.map(scope_tail);
+                    write_line(
+                        &mut got,
+                        &t,
+                        &line_head(name, run, STREAMS[st]),
+                        &l,
+                        tail.as_deref(),
+                    );
+                    let lossy = String::from_utf8_lossy(text);
+                    let mut want = serde_json::to_vec(&Frame {
+                        t: &t,
+                        name,
+                        run,
+                        stream: STREAMS[st],
+                        offset,
+                        line: &lossy,
+                        partial,
+                        scope,
+                    })
+                    .unwrap();
+                    want.push(b'\n');
+                    assert_eq!(
+                        String::from_utf8_lossy(&got),
+                        String::from_utf8_lossy(&want)
+                    );
+                    assert_eq!(got, want);
+                }
+            }
+        }
     }
 
     fn named_job(mark: &str) -> Job {

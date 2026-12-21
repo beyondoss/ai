@@ -549,15 +549,19 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
         exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
         first
     };
+    // The writer is done once its last line is in the ring: a read that starts before it could keep up with it
+    // (no gap) or fall behind it (gaps of what it evicted meanwhile); one that starts after sees a still ring.
     let deadline = Instant::now() + Duration::from_secs(60);
-    let live = loop {
-        let g = logs(a1, json!({ "scope": "s", "names": ["flood"] })).await;
-        if numbers(&g.lines, "flood").last() == Some(&TOTAL) {
-            break g;
+    loop {
+        let last = format!("flood#{TOTAL:07}");
+        let g = logs(a1, json!({ "scope": "s", "names": ["flood"], "match": last })).await;
+        if !g.lines.is_empty() {
+            break;
         }
-        assert!(Instant::now() < deadline, "{} lines", g.lines.len());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+        assert!(Instant::now() < deadline, "the flood never finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let live = logs(a1, json!({ "scope": "s", "names": ["flood"] })).await;
     let edge = check(&live, "before the restart");
     // Give the ledger its save of the job, then crash.
     tokio::time::sleep(Duration::from_millis(400)).await;

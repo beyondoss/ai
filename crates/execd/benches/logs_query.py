@@ -55,6 +55,24 @@ def post(port, body):
     return status, rest
 
 
+def drain(port, body):
+    """Send `body`; read the answer into one reused buffer and drop it (the wire time: no join, no de-chunking).
+    Returns the bytes read."""
+    s = socket.create_connection(("127.0.0.1", port))
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    b = json.dumps(body).encode()
+    s.sendall(b"POST /exec HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(b) + b)
+    buf = bytearray(1 << 20)
+    n = 0
+    while True:
+        k = s.recv_into(buf)
+        if not k:
+            break
+        n += k
+    s.close()
+    return n
+
+
 def pct(xs, q):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(len(xs) * q))] * 1e3
@@ -65,6 +83,8 @@ def main():
     ap.add_argument("--bin", required=True)
     ap.add_argument("--n", type=int, default=30)
     ap.add_argument("--lines", type=int, default=80000)
+    ap.add_argument("--only", default="", help="run only this query (e.g. merge_all); skips the resume leg")
+    ap.add_argument("--ready-file", default="", help="write execd's pid here once the jobs have ended (for a profiler)")
     a = ap.parse_args()
     port = free_port()
     env = dict(os.environ)
@@ -107,7 +127,13 @@ def main():
                 "match_error": {"scope": "b", "match": "error"},
                 "name_api": {"scope": "b", "names": ["api"]},
             }
+            if a.ready_file:
+                with open(a.ready_file, "w") as f:
+                    f.write(str(p.pid))
+                time.sleep(2)
             for name, q in queries.items():
+                if a.only and name != a.only:
+                    continue
                 q = dict(q, op="logs")
                 for _ in range(3):  # warm up
                     post(port, {"command": "true", "job": q})
@@ -122,8 +148,17 @@ def main():
                 if name == "merge_all":
                     cursor = json.loads(last)["cursor"]
                 p50 = pct(xs, 0.5)
+                ws = []
+                for _ in range(a.n):
+                    t = time.perf_counter()
+                    drain(port, {"command": "true", "job": q})
+                    ws.append(time.perf_counter() - t)
+                out[name + "_wire"] = {"p50_ms": round(pct(ws, 0.5), 2), "p95_ms": round(pct(ws, 0.95), 2)}
                 out[name] = {"p50_ms": round(p50, 2), "p95_ms": round(pct(xs, 0.95), 2), "lines": nl,
                              "answer_bytes": len(body), "answer_MBps_at_p50": round(len(body) / 1e6 / (p50 / 1e3), 1)}
+            if a.only:
+                print(json.dumps(out, indent=1))
+                return
             q = {"op": "logs", "scope": "b", "cursor": cursor}
             xs = []
             for _ in range(a.n):
