@@ -2070,6 +2070,55 @@ async fn job_logs_resumes_by_cursor_across_reconnects_with_no_gap_and_no_duplica
     .unwrap();
 }
 
+/// `limit` is counted before the `run` filter: a page another run filled still says `more`, so a caller that reads
+/// until `more` is false gets every line of the run it asked for.
+#[tokio::test]
+async fn job_logs_of_one_run_says_more_while_other_runs_fill_the_pages() {
+    tokio::time::timeout(DEADLINE, async {
+        let (_dir, server) = real_execd().await;
+        let client = connect(&exec_url(&server)).await;
+        let peer = client.peer();
+        start_named(
+            peer,
+            "alpha",
+            "web",
+            "for i in $(seq 1 50); do echo old$i; done",
+        )
+        .await;
+        wait_ended(peer, "alpha", "web").await;
+        let r = call(
+            peer,
+            "job_start",
+            json!({"command": "echo new1; echo new2", "name": "web", "id": "log-web2", "scope": "alpha"}),
+        )
+        .await;
+        assert_eq!(ok(&r)["run"], 2);
+        wait_ended(peer, "alpha", "web2").await;
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut args = json!({"scope": "alpha", "name": "web", "run": 2, "limit": 20});
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let r = call(peer, "job_logs", args).await;
+            let page = ok(&r).clone();
+            seen.extend(texts(&page));
+            cursor = page["cursor"].as_str().map(str::to_string);
+            if page["more"] != true {
+                break;
+            }
+        }
+        assert_eq!(seen, ["new1", "new2"]);
+
+        client.cancel().await.unwrap();
+        server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 /// The ring keeps the last 8 MiB: a 15 MB flood read afterwards is one `gap` event whose `bytes` is the offset of the
 /// first line kept, told once across the resumes.
 #[tokio::test]
