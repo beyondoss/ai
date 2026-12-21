@@ -4568,7 +4568,7 @@ mod retention_policy_tests {
             Step::Keep(Why::Keyed)
         );
         // ...and while it still holds output, the output goes and the entry stays.
-        keyed.out.push(b"out", false);
+        keyed.push(b"out", false);
         assert_eq!(
             decide(&keyed, 10_000, &ret, pressure()),
             Step::Tombstone(Why::OutputTtl)
