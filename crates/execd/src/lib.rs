@@ -20,8 +20,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -61,7 +61,7 @@ mod term;
 mod times;
 
 pub use notify::{
-    parse_notify, CallbackAttempt, CallbackKind, NotifyTarget, ATTEMPT_TIMEOUT, NOTIFY_VERSION,
+    ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
 };
 /// Entry points for the fuzz targets and the parser tests; not part of the API.
 #[doc(hidden)]
@@ -90,7 +90,7 @@ pub mod __walk {
 pub use hyper::HeaderMap;
 pub use ledger::unreadable_total as ledger_unreadable_total;
 pub use proc::become_subreaper;
-pub use runas::{helper_main, Resolved, RunAs, HELPER_FLAG};
+pub use runas::{HELPER_FLAG, Resolved, RunAs, helper_main};
 pub use spool::remove_stale_jobs_dirs;
 
 /// How long a stop (`SIGTERM`) gives a job's processes to leave after their own `SIGTERM` before

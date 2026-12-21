@@ -1006,9 +1006,11 @@ mod tests {
         }
         let (from, data, ranges) = ring.read(0, 1 << 20);
         assert_eq!(from, ring.base);
-        assert!(ranges
-            .iter()
-            .all(|&(a, n)| n == 1 && a % FRAME_MAX as u64 == 0));
+        assert!(
+            ranges
+                .iter()
+                .all(|&(a, n)| n == 1 && a % FRAME_MAX as u64 == 0)
+        );
         for (i, b) in data.iter().enumerate() {
             let off = from + i as u64;
             assert_eq!(*b == b'e', ranges.iter().any(|&(a, _)| a == off), "{off}");

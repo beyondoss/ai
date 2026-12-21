@@ -25,13 +25,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Limited};
 use hyper::body::Incoming;
-use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, RETRY_AFTER};
+use hyper::header::{ALLOW, CACHE_CONTROL, HeaderValue, RETRY_AFTER};
 use hyper::http::request::Parts;
 use serde::de::DeserializeOwned;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::http::{authorized, json_bytes, Resp};
 use crate::Ctx;
+use crate::http::{Resp, authorized, json_bytes};
 
 /// Whether a request belongs to the REST surface: one prefix check on the RPC's path.
 #[inline]

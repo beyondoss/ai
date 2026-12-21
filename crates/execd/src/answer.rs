@@ -26,7 +26,7 @@ use bytes::Bytes;
 use serde::{Serialize, Serializer};
 use serde_json::Error;
 
-use crate::jobs::{row_of, JobCell, Key};
+use crate::jobs::{JobCell, Key, row_of};
 use crate::proc::locked;
 
 /// What one listed row is given up front: the measured answer is 181 776 B for 512 rows of the

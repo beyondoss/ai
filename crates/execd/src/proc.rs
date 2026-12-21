@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use nix::errno::Errno;
-use nix::sys::signal::{killpg, Signal};
-use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
+use nix::sys::signal::{Signal, killpg};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 use tokio::sync::{oneshot, watch};
 
@@ -667,7 +667,7 @@ fn parse_stat(text: &[u8]) -> Option<(char, i32, i32)> {
 /// How many bytes a pipe holds before its writer blocks: the pipe's own capacity
 /// (`F_GETPIPE_SZ`, 64 KiB unless the command raised it), read from the kernel.
 pub(crate) fn pipe_capacity<F: AsFd>(pipe: &F) -> usize {
-    use nix::fcntl::{fcntl, FcntlArg};
+    use nix::fcntl::{FcntlArg, fcntl};
     fcntl(pipe, FcntlArg::F_GETPIPE_SZ)
         .ok()
         .and_then(|n| usize::try_from(n).ok())

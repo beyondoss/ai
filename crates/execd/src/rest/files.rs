@@ -15,17 +15,17 @@ use std::process::Stdio;
 
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
-use hyper::header::{HeaderName, HeaderValue};
 use hyper::Response;
+use hyper::header::{HeaderName, HeaderValue};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use super::fsops::{self, FsErr, Head, Out, Req};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
-use crate::file_kernel::{parse_tags, Conditions};
-use crate::http::{Body, Resp};
 use crate::Ctx;
+use crate::file_kernel::{Conditions, parse_tags};
+use crate::http::{Body, Resp};
 
 /// `limit`'s ceiling (`fs.rs` `HARD_CAP`) and the context window's (`fs.rs` `MAX_CONTEXT`).
 const MAX_LIMIT: usize = 10_000;

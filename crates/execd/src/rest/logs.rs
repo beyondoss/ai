@@ -16,9 +16,9 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::jobs::{answer, bare, json_ok, rpc, Answer};
+use super::jobs::{Answer, answer, bare, json_ok, rpc};
 use super::{ApiError, Call, Op, Query};
 use crate::http::{Body, Resp};
 

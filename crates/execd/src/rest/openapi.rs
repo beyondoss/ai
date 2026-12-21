@@ -8,7 +8,7 @@
 use bytes::Bytes;
 
 use super::{Call, Op};
-use crate::http::{json_bytes, Resp};
+use crate::http::{Resp, json_bytes};
 
 const DOCUMENT: &[u8] = include_bytes!("openapi.json");
 
@@ -25,7 +25,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::rest::{resolve, ApiError};
+    use crate::rest::{ApiError, resolve};
 
     /// Every `Op`, by an exhaustive match: a new route does not compile until it is listed here.
     fn all_ops() -> Vec<Op> {

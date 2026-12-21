@@ -34,10 +34,10 @@ use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nix::fcntl::{fallocate, openat, FallocateFlags, OFlag};
+use nix::fcntl::{FallocateFlags, OFlag, fallocate, openat};
 use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
 use nix::sys::stat::Mode;
-use nix::unistd::{lseek, Whence};
+use nix::unistd::{Whence, lseek};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 
@@ -759,8 +759,10 @@ mod hold_tests {
             b"precious",
             "a link's target was touched"
         );
-        assert!(fs::symlink_metadata(root.join("planted"))
-            .unwrap()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(root.join("planted"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 }

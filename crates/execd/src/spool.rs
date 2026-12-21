@@ -33,8 +33,8 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
-use nix::fcntl::{open, openat, OFlag};
-use nix::sys::stat::{fstat, mkdirat, Mode};
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::{Mode, fstat, mkdirat};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -249,7 +249,7 @@ impl JobsDir {
     /// Say what the directory is on, and warn where retained output would be RAM.
     #[allow(clippy::unnecessary_cast)] // `f_type` is signed on glibc and unsigned on musl
     fn log_filesystem(&self) {
-        use nix::sys::statfs::{statfs, TMPFS_MAGIC};
+        use nix::sys::statfs::{TMPFS_MAGIC, statfs};
         const RAMFS_MAGIC: u64 = 0x8584_58f6;
         let Ok(st) = statfs(&self.path) else { return };
         let kind = st.filesystem_type();

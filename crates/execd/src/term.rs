@@ -30,9 +30,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use execd_jobs::keeper::{exit_status, start, step, KAct, KEv, Shell, K};
+use execd_jobs::keeper::{K, KAct, KEv, Shell, exit_status, start, step};
 use execd_jobs::{
-    admit_peer, keeper_of, Expected, Keeper, Peer, PeerCred, Reply, Size, KEEPER_VERSION,
+    Expected, KEEPER_VERSION, Keeper, Peer, PeerCred, Reply, Size, admit_peer, keeper_of,
 };
 
 /// The helper modes this module serves (the `HELPER_FLAG`'s first argument).
@@ -217,7 +217,7 @@ fn arg(args: &[OsString], i: usize) -> io::Result<&str> {
 }
 
 fn keeper(args: &[OsString]) -> io::Result<()> {
-    use rustix::event::{poll, PollFd, PollFlags};
+    use rustix::event::{PollFd, PollFlags, poll};
     use rustix::io::Errno;
     let dir = arg(args, 0)?;
     let cols: u16 = arg(args, 1)?.parse().map_err(io::Error::other)?;
@@ -306,10 +306,10 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                 );
             }
             if act.write_status
-                        && let Some((code, signal)) = exit_status(&k)
-                    {
-                        write_status(code, signal);
-                    }
+                && let Some((code, signal)) = exit_status(&k)
+            {
+                write_status(code, signal);
+            }
             if act.send_ready {
                 want_ready = true;
             }
@@ -318,10 +318,10 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                 send(&mut conn, &ready_frame(pgid, &k));
             }
             if act.send_exit
-                        && let Some((code, signal)) = exit_status(&k)
-                    {
-                        send(&mut conn, &exit_frame(code, signal));
-                    }
+                && let Some((code, signal)) = exit_status(&k)
+            {
+                send(&mut conn, &exit_frame(code, signal));
+            }
             act.exit
         }};
     }
