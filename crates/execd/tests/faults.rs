@@ -15,14 +15,14 @@ mod support;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use serde_json::{json, Value};
-use support::http::{post, send, Answer};
+use serde_json::{Value, json};
 use support::Execd;
+use support::http::{Answer, post, send};
 
 const SCOPE: &str = "faults";
 

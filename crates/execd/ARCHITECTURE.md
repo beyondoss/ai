@@ -425,8 +425,8 @@ removal reset the notifier to its default and such a `keep` began a callback for
 `resize`, `keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike) runs on a task of its own (`jobs::owned_op`), which the handler
 only waits on. It ends whether or not anyone reads its answer: a spawned job always gets its supervisor and its tail, and an accepted
 `kill` sends the `SIGKILL` its grace promised. A `start` can still be called off until the moment it spawns, and then its row goes
-(`ClaimGuard`). It counts as in flight until it ends, so a retire waits for it. Not covered: a REST `PATCH` that changes several things
-runs one operation for each, so a client that leaves between two of them leaves the later ones undone. Red under `mut_op_in_handler`
+(`ClaimGuard`). It counts as in flight until it ends, so a retire waits for it. Not covered: a REST `PATCH` applies all its changes in one step under
+the job's lock, but runs in its handler, so a client that leaves then can leave them out of the ledger until its next write. Red under `mut_op_in_handler`
 (`tests/faults.rs`).
 
 ### The job kernel: `job_kernel`

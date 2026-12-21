@@ -33,7 +33,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use nix::sys::signal::Signal;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -4640,7 +4640,7 @@ mod retention_policy_tests {
 
 #[cfg(test)]
 mod tail_step_tests {
-    use super::{step_after, Drained, TailStep};
+    use super::{Drained, TailStep, step_after};
 
     /// A batch that filled its rounds with more to read is never the end, on either path: the bytes
     /// the spool holds past it are in no chunk and no journal, so stopping loses them until

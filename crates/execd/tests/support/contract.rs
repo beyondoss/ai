@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 static DOC: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../src/rest/openapi.json")).expect("openapi.json parses")
