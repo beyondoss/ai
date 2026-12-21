@@ -861,8 +861,17 @@ same size. The last run of a name (`Job::last`: the greatest run of the name in 
 a start and at recovery) is kept until the next run: `decide` gives it no output deadline, no entry deadline and no
 count reaping (and `next_wake` no deadline to wake for), so its logs outlive the ordinary 15 minutes and a restarted
 server's last logs are there to read. The byte budget still takes it, oldest first, as a tombstone: the budget is the
-bound, and an ended name's entry stays (it is what the next run counts from). The start of a later run wakes the
-retention, which then treats the run before as any ended job.
+bound, and an ended name's entry stays (it is what the next run counts from). The run before stops being the last only
+once the later run has really started (`demoted_by`, called after the spawn and at recovery, never at admission): a start
+that fails after admission (spawn error, full disk, spool failure) removes its own entry and leaves the run before it the
+last, its output protected. The start of a later run then wakes the retention, which treats the run before as any ended
+job. The last runs are bounded in every configuration: with the ended-jobs budget set they are ended jobs inside it; with
+it off (`0`) they may hold `LAST_RUNS_BYTES_MAX` between them (1 GiB, the most one job may ask for, so one always fits),
+past which the sweep tombstones the oldest last run first (`Why::LastBytes`, logged at warn).
+
+The scope's names are indexed (`Map::names`: scope, name, the runs the table holds), in the same mutex as the table and
+changed only through `Map::insert` and `Map::take`, so a start's admission, its name decision and its insert are one
+critical section, and a named start reads the name's runs, not the table.
 
 **The time index (LG4-LG6).** For every read the tail makes into a job's ring, `times.rs` records (ring offset of the
 first byte, unix ns): a line's time is the entry with the greatest offset at or below its first byte, so it is the time of
@@ -874,6 +883,15 @@ its entry, so a line is out by less than that, and a burst of tiny writes costs 
 is a sorted `Vec` bounded by the ring's window: when the ring evicts, `trim` drops all but the entry that covers the new
 base (`index_cover`), and the file is folded (written aside, renamed) when it holds more than twice the index and 256
 records.
+
+The index has no fsync, so after a machine crash (power loss or a kernel panic, not a crash of execd, which loses
+nothing the kernel holds) the file may be missing its newest records, or hold records for bytes the ring's or journal's
+files did not keep. `index_load` takes the file through the sorted rule and cuts it at the ring's end, so what survives
+is always sorted and never past the bytes; the cost is that a line whose own record was lost takes the time of the
+nearest earlier surviving entry (its time is early, never later than the true one, and its order among the job's lines
+is unchanged). That is acceptable: the output itself has no fsync either, so a machine crash already loses a tail of
+the log, and the time is a display and merge key accurate to the read, not a record of truth; an fsync per record would
+add a disk flush to every millisecond of output, the hottest path, for a value the lost bytes make moot.
 
 It survives a restart as the ring does (X1-X3): `rebuild` loads the file after the ring and journal are back, takes it
 through `index_load` cut at the ring's end (an entry for a read whose bytes were not recovered is dropped, and the read
@@ -898,13 +916,14 @@ are what it calls.
 | LG1 a bad name is `400`, a held one `409` | `name_start` | `mut_name_bad_accepted`, `mut_name_held_admitted` |
 | LG2 runs are 1, 2, 3 and never reused; a free name always starts (live) | `name_start` | `mut_name_run_reused` |
 | LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live) | `retain_admit` | `mut_retain_below_floor`, `mut_retain_over_cap` |
+| LG10 a run stops being its name's last exactly when a later run has started | `demoted_by` | `mut_last_demoted_unstarted` |
 | LG4 the index is sorted for every input; a read a millisecond on is taken (live) | `index_push` | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease` |
 | LG5 a restart's index is sorted and ends before the ring's end | `index_load` | `mut_index_load_keeps_past_end` |
 | LG6 trimming keeps the entry that covers the ring's base | `index_cover` | `mut_index_cover_overdrops` |
 | LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live) | `cursor_resume` | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one` |
 | LG8 the merge order is a strict total order over (time, name, run, offset) | `merge_lt`, `merge_pick`, `lemma_key_order` | `mut_merge_time_descending`, `mut_merge_ignores_run`, `mut_merge_pick_last` |
 | LG9 a job's own lines keep their order in the merge | `lemma_job_order` | (follows from LG4 and LG8) |
-| L10 the last run of a name is kept until the next | `decide`, `Job::last` | `mut_retention_drops_last_run` (`tests/job_logs.rs`) |
+| L10 the last run of a name is kept until the next run has started (`demoted_by`) | `decide`, `Job::last` | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`) |
 
 ```sh
 cargo test -p beyond-execd-jobs --test logs
