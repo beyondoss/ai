@@ -1122,8 +1122,8 @@ mod tests {
         assert_eq!(ring.files, 3);
         assert_eq!(
             std::fs::read_dir(&ring.dir).unwrap().count(),
-            1,
-            "a pack is one file"
+            2,
+            "a pack is one file, and the record of how its chunks end"
         );
         let f = spool::open_pack_ro(&ring.dir.join(PACK)).unwrap();
         use std::os::unix::fs::FileExt as _;
@@ -1149,14 +1149,15 @@ mod tests {
         let (mut ring, d) = packed(16 * 1024 * 1024);
         fill(&mut ring, 8 * 1024 * 1024);
         assert_eq!(ring.files, 128);
-        let names: Vec<String> = std::fs::read_dir(&ring.dir)
+        let mut names: Vec<String> = std::fs::read_dir(&ring.dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        names.sort();
         assert_eq!(
             names,
-            vec![PACK.to_string()],
+            vec![PACK.to_string(), ENDS.to_string()],
             "8 MiB, {} files",
             names.len()
         );
@@ -1523,6 +1524,8 @@ mod tests {
             }
             if name == PACK {
                 pack = true;
+            } else if name == ENDS {
+                // The record of how the chunks end: not a chunk.
             } else if let Some(stem) = name.strip_suffix(".e") {
                 assert!(
                     ring.dir.join(stem).exists(),
