@@ -334,8 +334,9 @@ mod tests {
     async fn the_proxy_probe_sees_a_bound_listener_and_a_closed_port() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bound = l.local_addr().unwrap().to_string();
+        let metrics = Metrics::new().unwrap();
         let app = |t: String| AdminApp {
-            metrics: Arc::new(Metrics::new().unwrap()),
+            metrics: metrics.clone(),
             managed: false,
             proxy_targets: vec![t],
         };
