@@ -53,6 +53,13 @@ fn ends_of(chunk: &[u8], bits: Option<&[u8]>) -> [u8; 2] {
 /// The pack's name in a job's ring directory.
 const PACK: &str = "chunks";
 
+/// The file beside the chunks that keeps how each chunk's bytes end ([`ends_of`]), so a ring recovered after a restart
+/// decides a line at its base as the live one did. One version byte (`1`), then two bytes per chunk index, at
+/// `1 + 2 * index`: stdout's and stderr's `kind + 1` (`0`: not recorded, which reads back as [`MID`]). A ring directory
+/// an older build wrote has no such file, and recovers as that build did (every chunk ends mid-line).
+const ENDS: &str = "chunks.ends";
+const ENDS_VERSION: u8 = 1;
+
 /// The pack's stride: chunk `k`'s bytes at `k * stride()`, its stderr bits at `+ FRAME_MAX`.
 ///
 /// A stride rather than a packing, so a chunk's file offset is arithmetic on its index: no table to
@@ -133,6 +140,10 @@ pub(crate) struct Ring {
     bits: Vec<u8>,
     /// The punch failure was reported once.
     warned_punch: bool,
+    /// [`ENDS`], open while the ring writes to it (a running job); `None` at rest.
+    ends_file: Option<File>,
+    /// A refused write to [`ENDS`] was reported once (the chunk reads back as ending mid-line after a restart).
+    warned_ends: bool,
     /// The directory is not this ring's to delete: its owner (a job's spool) removes it.
     keep: bool,
     /// Per stream (stdout, stderr), how the bytes evicted so far end: [`NONE`] (none were ever evicted),
@@ -160,6 +171,8 @@ impl Ring {
             pack: None,
             bits: Vec::new(),
             warned_punch: false,
+            ends_file: None,
+            warned_ends: false,
             keep: false,
             before: [NONE; 2],
             ends: std::collections::VecDeque::new(),
@@ -218,6 +231,9 @@ impl Ring {
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = e.file_name();
             let Some(name) = name.to_str() else { continue };
+            if name == ENDS {
+                continue;
+            }
             let stem = name.strip_suffix(".e").unwrap_or(name);
             let Ok(idx) = u64::from_str_radix(stem, 16) else {
                 junk.push(e.path());
@@ -314,7 +330,7 @@ impl Ring {
         // of a build that wrote them, a sidecar, anything planted. The pack names its own chunks.
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                if e.file_name() != PACK {
+                if e.file_name() != PACK && e.file_name() != ENDS {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -387,9 +403,86 @@ impl Ring {
     /// The ring's front was not seen being evicted: how the bytes before `base` end is not known, so the
     /// first byte held is not claimed to start a line (a reader skips to the next newline, as it must when it
     /// cannot tell).
+    ///
+    /// Unless [`ENDS`] says: a ring a build that records them wrote has the answer for every chunk it
+    /// held, and for the ones evicted before `base`, so the recovered ring answers as the live one did. A chunk
+    /// with no record (a crash between its bytes and its record, a refused write) ends mid-line, which is the
+    /// answer that skips to the next newline: a fragment is dropped, a line is never half given. A ring directory
+    /// with no record at all is one an older build wrote: it recovers as that build did, and says so.
     fn recovered(&mut self) {
         self.ends = std::iter::repeat_n([MID; 2], self.files).collect();
         self.before = if self.base > 0 { [MID; 2] } else { [NONE; 2] };
+        if self.base == 0 && self.files == 0 {
+            return;
+        }
+        if cfg!(feature = "mut_ring_recovers_blind") {
+            // The mutant: the record is not read, so a recovered ring cannot tell a line start.
+            return;
+        }
+        let rec = spool::open_pack_ro(&self.dir.join(ENDS)).and_then(|mut f| {
+            let mut v = Vec::new();
+            std::io::Read::read_to_end(&mut f, &mut v).map(|_| v)
+        });
+        let Some(rec) = rec.ok().filter(|r| r.first() == Some(&ENDS_VERSION)) else {
+            crate::log_warn!(
+                "a job's ring was written by a build that did not record how its chunks end; its lines at the ring's edge \
+                 are skipped to the next newline dir={}",
+                self.dir.display()
+            );
+            return;
+        };
+        // `None`: no record for the chunk (or one this build does not know).
+        let get = |idx: u64| -> Option<[u8; 2]> {
+            let at = usize::try_from(idx).ok()?.checked_mul(2)?.checked_add(1)?;
+            let b = rec.get(at..at + 2)?;
+            let k = |v: u8| (1..=3).contains(&v).then(|| v - 1);
+            Some([k(b[0])?, k(b[1])?])
+        };
+        let first = self.base / FRAME_MAX as u64;
+        for (i, e) in self.ends.iter_mut().enumerate() {
+            if let Some(r) = get(first + i as u64) {
+                *e = r;
+            }
+        }
+        // Where the evicted bytes end, per stream: the last chunk before `base` that had a byte of the stream; a
+        // chunk with no record is not known, and the answer is then mid-line.
+        for s in 0..2 {
+            self.before[s] = NONE;
+            for idx in (0..first).rev() {
+                match get(idx) {
+                    None => {
+                        self.before[s] = MID;
+                        break;
+                    }
+                    Some(e) if e[s] != NONE => {
+                        self.before[s] = e[s];
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    /// Record how the chunk at index `idx` ends, beside the chunks. A refusal is reported once and costs only
+    /// the answer for that chunk after a restart (mid-line).
+    fn record_ends(&mut self, idx: u64, ends: [u8; 2]) {
+        let ok = (|| {
+            if self.ends_file.is_none() {
+                let f = spool::open_pack(&self.dir.join(ENDS)).ok()?;
+                spool::write_at(&f, 0, &[ENDS_VERSION]).ok()?;
+                self.ends_file = Some(f);
+            }
+            let f = self.ends_file.as_ref()?;
+            spool::write_at(f, 1 + 2 * idx, &[ends[0] + 1, ends[1] + 1]).ok()
+        })();
+        if ok.is_none() && !self.warned_ends {
+            self.warned_ends = true;
+            crate::log_warn!(
+                "cannot record how a chunk ends: {}; after a restart its lines at the ring's edge are skipped to the next newline",
+                self.dir.display()
+            );
+        }
     }
 
     /// Drop every byte the ring holds, in memory and on disk, keeping only the offset: `base` moves
@@ -412,6 +505,7 @@ impl Ring {
             Layout::Pack if self.made => files.push(self.dir.join(PACK)),
             Layout::Pack => {}
         }
+        let was_made = self.made;
         let last = ends_of(&self.tail, self.tail_e.as_deref());
         self.fold_ends(self.ends.len(), last);
         self.base = self.end();
@@ -423,7 +517,11 @@ impl Ring {
         // An ended job holds no descriptor (ARCHITECTURE.md, Bounds): the ring's handle on the spool
         // directory goes with the spool, and so does its handle on the pack.
         self.pack = None;
+        self.ends_file = None;
         self._hold = None;
+        if was_made {
+            files.push(self.dir.join(ENDS));
+        }
         files
     }
 
@@ -431,6 +529,7 @@ impl Ring {
     /// ended job holds none (ARCHITECTURE.md, Bounds), so its reads open the file once a read.
     pub fn close_pack(&mut self) {
         self.pack = None;
+        self.ends_file = None;
     }
 
     /// The test seam for a journal write whose chunk's bytes never reached the disk
@@ -527,6 +626,9 @@ impl Ring {
             let made = self.made || spool::make_job_dir(&self.dir).is_ok();
             self.made = made;
             let wrote = made && self.write_chunk(at, bits.as_deref());
+            if wrote {
+                self.record_ends(at / FRAME_MAX as u64, ends);
+            }
             self.tail.drain(..FRAME_MAX);
             if !wrote {
                 // The disk refused it: what was held and this chunk read back as a gap.
@@ -875,11 +977,11 @@ mod tests {
             assert_eq!(from, ring.base);
             assert_eq!(data.len(), 5);
             // Evicted chunks are gone from disk: one file holds the pack, and a per-chunk ring
-            // keeps exactly the chunks it holds.
+            // keeps exactly the chunks it holds; the record of how they end is beside them.
             let n = std::fs::read_dir(&ring.dir).unwrap().count();
             assert_eq!(
                 n,
-                if layout == Layout::Pack {
+                1 + if layout == Layout::Pack {
                     1
                 } else {
                     ring.files
@@ -1144,6 +1246,41 @@ mod tests {
             "{blocks} blocks held for {} chunks",
             ring.files
         );
+    }
+
+    /// **A recovered ring decides a line at its base as the live one did** (LOG5): the record beside the chunks says
+    /// how each chunk ended, so a base that follows a newline is a line start after a restart, and one that follows
+    /// a fragment is not. A directory an older build wrote has no record and answers no.
+    ///
+    /// Red under `mut_ring_recovers_blind`.
+    #[test]
+    fn a_recovered_ring_knows_whether_its_base_is_a_line_start() {
+        for layout in [Layout::Pack, Layout::PerChunk] {
+            for (last, whole) in [(b'\n', true), (b'x', false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ring = Ring::new(FRAME_MAX, dir.path().join("job"), layout).kept();
+                let mut chunk = vec![b'x'; FRAME_MAX];
+                chunk[FRAME_MAX - 1] = last;
+                for _ in 0..6 {
+                    ring.push(&chunk, false);
+                }
+                assert_eq!(ring.base, 5 * FRAME_MAX as u64);
+                assert_eq!(ring.line_start(false), whole, "{layout:?}: live");
+                assert!(ring.line_start(true), "{layout:?}: no stderr byte was evicted");
+                let path = ring.dir.clone();
+                drop(ring);
+                let end = 6 * FRAME_MAX as u64;
+                let ring = Ring::recover(FRAME_MAX, path.clone(), end, layout);
+                assert_eq!(ring.base, 5 * FRAME_MAX as u64);
+                assert_eq!(ring.line_start(false), whole, "{layout:?}: recovered");
+                assert!(ring.line_start(true), "{layout:?}: recovered, stderr");
+                // An older build's directory: no record, and the answer is the old one.
+                drop(ring);
+                std::fs::remove_file(path.join(ENDS)).unwrap();
+                let ring = Ring::recover(FRAME_MAX, path, end, layout);
+                assert!(!ring.line_start(false), "{layout:?}: no record is no answer");
+            }
+        }
     }
 
     /// A pack opened again from what is on disk: the base is where the first data byte is, so a

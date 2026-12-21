@@ -525,6 +525,56 @@ async fn a_line_at_the_ring_edge_is_served_and_the_gap_counts_only_what_was_evic
     exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
 }
 
+/// LOG5 at the ring's edge: every line is 64 bytes, so the chunk before the ring's base ended on a newline and the
+/// line at the base is whole. After execd restarts the ring is read from disk, and it decides exactly as it did live
+/// (`chunks.ends`): the line at the base is served and the gap is exactly the evicted bytes, not a line more.
+#[tokio::test]
+async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = addr(&first);
+    const TOTAL: u64 = 200_000; // 12.8 MB: past the 8 MiB floor
+    let script = format!(
+        "awk 'BEGIN{{p=sprintf(\"%50s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<={TOTAL};i++)printf \"flood#%07d%s\\n\",i,p}}'; exec sleep 300"
+    );
+    start(a1, "flood", &script).await;
+    let check = |g: &Got, when: &str| {
+        let gaps = kinds(&g.events, "gap");
+        assert_eq!(gaps.len(), 1, "{when}: {:?}", g.events);
+        let first = g.lines[0]["offset"].as_u64().unwrap();
+        assert_eq!(first % 65_536, 0, "{when}: the first line served is at the ring's edge");
+        assert_eq!(gaps[0]["bytes"], first, "{when}: the gap is the evicted bytes");
+        exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
+        first
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let live = loop {
+        let g = logs(a1, json!({ "scope": "s", "names": ["flood"] })).await;
+        if numbers(&g.lines, "flood").last() == Some(&TOTAL) {
+            break g;
+        }
+        assert!(Instant::now() < deadline, "{} lines", g.lines.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let edge = check(&live, "before the restart");
+    // Give the ledger its save of the job, then crash.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let second = Execd::start(&settings, &[]);
+    let a2 = addr(&second);
+    let g = logs(a2, json!({ "scope": "s", "names": ["flood"] })).await;
+    assert_eq!(g.status, 200, "{} [execd: {}]", g.body, second.log());
+    assert_eq!(check(&g, "after the restart"), edge, "[execd: {}]", second.log());
+    op(
+        a2,
+        json!({ "op": "kill", "scope": "s", "ids": ["log-flood"], "grace_ms": 200 }),
+    )
+    .await;
+}
+
 /// A gap is told once however the read is cut: stdout's lines are given (the gap told) while stderr is still
 /// skipping the fragment of a line cut at the ring's edge, and a cursor taken there resumes without the gap.
 #[tokio::test]
