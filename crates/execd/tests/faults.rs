@@ -315,17 +315,16 @@ impl SmallDisk {
         let _ = std::fs::remove_file(self.path().join("fill"));
     }
 
-    /// Every file execd keeps under the mount, the filler and each job's two spool files excluded.
+    /// Every file execd keeps under the mount, the filler and each job's spool files (output, journal, time index) excluded.
     fn job_files(&self) -> usize {
         fn walk(p: &Path, n: &mut usize) {
             for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
                 let path: PathBuf = e.path();
                 if path.is_dir() {
                     walk(&path, n);
-                } else if path
-                    .file_name()
-                    .is_some_and(|f| f != "fill" && f != "out" && f != "err" && f != "journal")
-                {
+                } else if path.file_name().is_some_and(|f| {
+                    f != "fill" && f != "out" && f != "err" && f != "journal" && f != "times"
+                }) {
                     *n += 1;
                 }
             }

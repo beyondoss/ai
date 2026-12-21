@@ -200,8 +200,8 @@ async fn a_jobs_chunks_are_one_file() {
     entries.sort();
     assert_eq!(
         entries,
-        vec!["err", "journal", "out", "ring"],
-        "a job is four files, whatever it wrote"
+        vec!["err", "journal", "out", "ring", "times"],
+        "a job is five files, whatever it wrote"
     );
     assert_eq!(
         names(&spool.join("ring")),

@@ -221,13 +221,13 @@
 //!
 //! | op | `job` fields | answer |
 //! |---|---|---|
-//! | `start` | `id`, `hold`, `label`, `stdin_open`, `pty`, `idempotency_key` — the command is the request's `command`/`args`/`cwd`/`env` | `hold: true` (with `"stream": true`): a job stream; `hold: false`: `{"started": pgid, "mark"}`; A start whose key (1 to 128 characters of `[0-9A-Za-z._:-]`) an earlier start of the same command, args, cwd, env, `stdin_open` and `hold` used answers that job as the first answer did and runs nothing, echoing the `key` beside the `mark`; the key of another command is `409`; a key an endpoint does not know is ignored and not echoed. Both name the job's `mark` (this incarnation of the id), say `"stdin": true` when `stdin_open` was honoured, and `"pty": {"cols", "rows"}` when `pty` was ("Job terminals") |
+//! | `start` | `id`, `hold`, `label`, `name`?, `retain_bytes`?, `stdin_open`, `pty`, `idempotency_key` — the command is the request's `command`/`args`/`cwd`/`env` | `hold: true` (with `"stream": true`): a job stream; `hold: false`: `{"started": pgid, "mark", "name"?, "run"?}`; A start whose key (1 to 128 characters of `[0-9A-Za-z._:-]`) an earlier start of the same command, args, cwd, env, `stdin_open` and `hold` used answers that job as the first answer did and runs nothing, echoing the `key` beside the `mark`; the key of another command is `409`; a key an endpoint does not know is ignored and not echoed. Both name the job's `mark` (this incarnation of the id), say `"stdin": true` when `stdin_open` was honoured, and `"pty": {"cols", "rows"}` when `pty` was ("Job terminals") |
 //! | `attach` | `id`, `offset`, `mark`?, `output`? (default true) (with `"stream": true`) | a job stream from `offset`, `{"attached": {"mark", "from"}}` first; a `mark` that is not the job's is 404; `output: false` streams no output and no gap, only the end, and `from` is the output's end |
 //! | `read` | `id`, `offset`, `max` | `{"state", "code", "signal"?, "offset", "end", "data", "stderr_ranges"?, "pty"?}` |
 //! | `keep` | `id`, `num`, `kind`, `seen` | `{}` |
 //! | `seen` | `id`, `offset` | `{}` |
 //! | `kill` | `ids`, `remove`, `grace_ms` | `{"survivors": [{"id", "pids": [..]}]}` |
-//! | `list` | | `{"jobs": [{"id", "mark", "command", "args", "outputStart", "outputEnd", "state", "code", "signal"?, "kept", "num", "kind", "seen", "started", "ended", "label", "pty"?}], "more"?}`: `more` is the count of ended rows the answer left out (it lists the newest 512) |
+//! | `list` | | `{"jobs": [{"id", "mark", "command", "args", "outputStart", "outputEnd", "state", "code", "signal"?, "kept", "num", "kind", "seen", "started", "ended", "label", "name"?, "run"?, "pty"?}], "more"?}`: `more` is the count of ended rows the answer left out (it lists the newest 512) |
 //! | `remove` | `ids`, `marks`? (`{id: mark}`) | `{"running": [ids], "mismatch": [ids]}`: a job whose group is not empty, or whose mark is not the one named, is left |
 //! | `wipe` | `grace_ms` | `{"survivors": [{"pids": [..]}]}` |
 //! | `write` | `id`, `at`, `data`, `eof` | `{"written": N, "closed"?: true}` |
@@ -243,6 +243,19 @@
 //!   processes of its group run on; `ended` — the group is empty, `code` the shell's status and
 //!   `ended` its epoch second; `lost` — the endpoint no longer knows how it ended; `gone` — no such
 //!   job. `started` is the job's epoch second, `label` what `start` sent.
+//! - **Name, run and retention** (`start`; an endpoint that does not know them ignores them, and says so by
+//!   answering no `name`). `name` is 1 to 64 characters of `[0-9a-z_-]` (the grammar of an `id`, else `400`)
+//!   and is unique among the scope's jobs that have not ended: a start of a name another job of the scope still
+//!   holds is `409` and runs nothing. It is a different member from `label`, which is a free-form note `list`
+//!   echoes and nothing checks. `run` counts the starts of a name that the endpoint still holds: 1 for the
+//!   first, then one more than the greatest run of the name it has, so a start of a name whose last run ended
+//!   is the next run; a job that was removed (`remove`, `wipe`, or the retention taking its entry) is not
+//!   counted. A start, a `list` row and a replay of a keyed start answer `name` and `run` for a named job and
+//!   neither for an unnamed one. A named job's last run keeps its output until the name starts again: no
+//!   deadline and no ceiling on ended entries takes it, the byte budget for ended jobs alone does (it is still
+//!   a tombstone then: `outputStart` meets `outputEnd`, offsets never move). `retain_bytes` is how many bytes of
+//!   output the job keeps, from the endpoint's own retention (8 MiB: this is the floor) to its budget for ended
+//!   jobs (256 MiB by default), else `400`; absent is the endpoint's own.
 //! - **Signal.** `signal` is an integer member of a `read` answer and of a `list` entry, present
 //!   only in `exited` and `ended`, and only when a signal killed the shell: `signal` is that signal
 //!   (9 for SIGKILL) and `code` is `128 + signal`, the shell's convention. A shell that exited

@@ -62,6 +62,9 @@ pub(crate) struct Row<'a> {
     pub kind: Option<&'a str>,
     pub label: &'a str,
     pub mark: &'a str,
+    /// The job's name (ADR 0005); absent for an unnamed job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<&'a str>,
     /// The `keep`'s number; `null` for a held start.
     pub num: Option<u64>,
     #[serde(rename = "outputEnd")]
@@ -70,12 +73,19 @@ pub(crate) struct Row<'a> {
     pub output_start: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pty: Option<Pty>,
+    /// Which run of its name the job is; absent for an unnamed job.
+    #[serde(skip_serializing_if = "run_is_none")]
+    pub run: u64,
     pub seen: u64,
     /// The signal that killed the shell, once the job has a code; absent for an exit, even of 137.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
     pub started: u64,
     pub state: &'static str,
+}
+
+fn run_is_none(run: &u64) -> bool {
+    *run == 0
 }
 
 /// A `read` answer: the window, the job's status, and which bytes of the window are stderr.

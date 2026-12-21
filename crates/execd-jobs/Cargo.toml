@@ -28,6 +28,22 @@ verify = true
 # Mutations of the kernel's decisions, each removing one guard. `execd` forwards them: its model
 # (`cargo test -p beyond-execd --features <mut> --test job_model the_mutation`) and the proof
 # (`mise run verify:kernels -- --features <mut>`, which runs here) both go red under them.
+mut_name_bad_accepted = [] # an invalid name starts a run (LG1)
+mut_name_held_admitted = [] # a name a running job holds is taken again (LG1)
+mut_name_run_reused = [] # a start's run repeats the last one's (LG2)
+mut_retain_below_floor = [] # a retention under the floor is taken (LG3)
+mut_retain_over_cap = [] # a retention over the budget is taken (LG3)
+mut_last_demoted_unstarted = [] # a run is demoted by a run that never started (LG10)
+mut_index_offsets_not_strict = [] # an entry at the last offset is appended (LG4)
+mut_index_time_may_decrease = [] # an entry earlier in time than the last is appended (LG4)
+mut_index_cover_overdrops = [] # the trim drops the entry that covers the ring's base (LG6)
+mut_index_load_keeps_past_end = [] # a restart keeps entries past the ring's end (LG5)
+mut_cursor_duplicates = [] # a cursor in the window resumes one byte early (LG7)
+mut_cursor_skips_silently = [] # a cursor below the window resumes at its base with no gap (LG7)
+mut_cursor_gap_off_by_one = [] # a gap counts one byte more than was evicted (LG7)
+mut_merge_time_descending = [] # the merge puts the later read first (LG8)
+mut_merge_ignores_run = [] # the merge does not tell two runs of a name apart (LG8)
+mut_merge_pick_last = [] # the merge takes the last head, not the first in order (LG8)
 mut_fence_claims_fenced_without_cgroup = [] # a job is reported fenced with no cgroup made for it (F1)
 mut_fence_survivors_from_scan = [] # a fenced job's members and survivors are read by a scan, not from its cgroup (F3)
 mut_fence_kill_skips_cgroup_kill = [] # a fenced job's SIGKILL is not followed by cgroup.kill (F2)

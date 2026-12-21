@@ -18,6 +18,15 @@ pub(crate) enum Refused {
     BadId,
     BadPty,
     BadKey,
+    /// `name` is not 1 to 64 characters of `[0-9a-z_-]`.
+    BadName,
+    /// `retain_bytes` is outside what a job may keep.
+    BadRetain {
+        floor: u64,
+        cap: u64,
+    },
+    /// A running job of the scope already has the name.
+    NameTaken,
     BadSignal,
     /// The `notify` grammar refused the token's target; the reason never quotes the token.
     BadNotify(String),
@@ -61,11 +70,14 @@ impl Refused {
             Self::BadId
             | Self::BadPty
             | Self::BadKey
+            | Self::BadName
+            | Self::BadRetain { .. }
             | Self::BadSignal
             | Self::BadNotify(_)
             | Self::BadData
             | Self::NoEnd => 400,
             Self::KeyConflict
+            | Self::NameTaken
             | Self::Exists
             | Self::Gap { .. }
             | Self::StdinClosed { .. }
@@ -89,6 +101,9 @@ impl Refused {
             Self::BadId => "invalid_job_id",
             Self::BadPty => "invalid_pty",
             Self::BadKey => "invalid_idempotency_key",
+            Self::BadName => "invalid_job_name",
+            Self::BadRetain { .. } => "invalid_retain_bytes",
+            Self::NameTaken => "name_taken",
             Self::BadSignal => "unsupported_signal",
             Self::BadNotify(_) => "invalid_notify",
             Self::BadData => "invalid_request",
@@ -118,6 +133,11 @@ impl Refused {
             Self::BadId => "bad job id: 1 to 64 characters of [0-9a-z_-]".into(),
             Self::BadPty => "pty: cols and rows are integers from 1 to 1024".into(),
             Self::BadKey => "bad idempotency key".into(),
+            Self::BadName => "bad job name: 1 to 64 characters of [0-9a-z_-]".into(),
+            Self::BadRetain { floor, cap } => {
+                format!("retain_bytes: an integer from {floor} to {cap}")
+            }
+            Self::NameTaken => "a running job has the name".into(),
             Self::BadSignal => "unsupported signal".into(),
             Self::BadNotify(why) => format!("refused notify: {why}"),
             Self::BadData => "data is not base64".into(),
@@ -230,6 +250,24 @@ mod tests {
                 r#"{"error":"pty: cols and rows are integers from 1 to 1024"}"#,
             ),
             (Refused::BadKey, 400, r#"{"error":"bad idempotency key"}"#),
+            (
+                Refused::BadName,
+                400,
+                r#"{"error":"bad job name: 1 to 64 characters of [0-9a-z_-]"}"#,
+            ),
+            (
+                Refused::BadRetain {
+                    floor: 8_388_608,
+                    cap: 268_435_456,
+                },
+                400,
+                r#"{"error":"retain_bytes: an integer from 8388608 to 268435456"}"#,
+            ),
+            (
+                Refused::NameTaken,
+                409,
+                r#"{"error":"a running job has the name"}"#,
+            ),
             (Refused::BadSignal, 400, r#"{"error":"unsupported signal"}"#),
             (
                 Refused::BadNotify("url missing".into()),

@@ -134,3 +134,35 @@ fn no_second_copy() {
         "a second copy of the job kernel: {copies:?}"
     );
 }
+
+/// The log decisions (`execd_jobs::logs`) are called by production, and no second copy decides a name, a
+/// retention or an index entry.
+#[test]
+fn production_calls_the_log_kernels() {
+    let read = |p: &str| std::fs::read_to_string(crates().join(p)).unwrap();
+    let jobs = read("execd/src/jobs.rs");
+    for needle in ["kernel::logs::name_start(", "kernel::logs::retain_admit("] {
+        assert!(jobs.contains(needle), "jobs.rs no longer calls {needle}");
+    }
+    let times = read("execd/src/times.rs");
+    for needle in ["index_push(", "index_load(", "index_cover("] {
+        assert!(times.contains(needle), "times.rs no longer calls {needle}");
+    }
+    // The kernel is inside `verus!`.
+    let src = read("execd-jobs/src/logs.rs");
+    let open = src.find("verus! {").expect("verus! block");
+    let close = src.find("} // verus!").expect("end of verus! block");
+    let verified = &src[open..close];
+    for decision in [
+        "pub fn name_start(",
+        "pub fn retain_admit(",
+        "pub fn index_push(",
+        "pub fn index_load(",
+        "pub fn index_cover(",
+        "pub fn cursor_resume(",
+        "pub fn merge_lt(",
+        "pub fn merge_pick(",
+    ] {
+        assert!(verified.contains(decision), "{decision} is outside verus!");
+    }
+}
