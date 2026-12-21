@@ -14,17 +14,13 @@
 //! again (a later NATS outage keeps the last-known set), so this only holds a pod back at boot. A
 //! BYO-only deployment (no `signing_keys`) never consults the allowance-set and is ready at once.
 //!
-//! `readyz` is a pure function ([`readiness`]) of three facts, and is `200` only when all hold:
-//! the allowance-set is seeded, the live signing keys have been read from the store (until then a
-//! token under a live-only kid is a 401), and every proxy listener is bound. Pingora starts services
-//! concurrently, so the admin listener can answer before the proxy socket exists, and a probe that
-//! says ready then sends traffic to a refused connection. Bound is read from Pingora's own table of
-//! listening sockets (the one it hands every service; [`BindAware`] captures it), so there is no
-//! probe connection and a `:0` bind is seen under the address it was configured with. A `503` body
-//! names every missing fact. The allowance and key facts apply to managed deployments only (BYO-only
-//! is ready once the proxy is bound). Keys are *read*, not non-empty: an empty read is still the
-//! truth, and once read it stays read, so revoking or retiring every live key never flips `readyz` back (config keys still
-//! verify, and the refusal for a retired kid is the correct answer, not an outage).
+//! `readyz` is a pure function ([`readiness`]) of two facts, and is `200` only when both hold:
+//! the allowance-set is seeded and the live signing keys have been read from the store (until then a
+//! token under a live-only kid is a 401). A `503` body names every missing fact. Both apply to managed
+//! deployments only (a BYO-only deployment is ready at once). Keys are *read*, not non-empty: an empty
+//! read is still the truth, and once read it stays read, so revoking or retiring every live key never
+//! flips `readyz` back (config keys still verify, and the refusal for a retired kid is the correct
+//! answer, not an outage).
 //!
 //! `readyz` also carries a distinct *body* signal that `livez` doesn't: when the deny-set
 //! watcher is disconnected from NATS, `readyz` reports `"status":"degraded"` (still 200). This lets
@@ -41,11 +37,9 @@ use async_trait::async_trait;
 use http::Response;
 use pingora_core::apps::http_app::ServeHttp;
 use pingora_core::protocols::http::ServerSession;
-use pingora_core::server::{ListenFds, ShutdownWatch};
-use pingora_core::services::{ServiceReadyNotifier, ServiceWithDependents};
 use prometheus::{Encoder, TextEncoder};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// Render one `{"status","version"}` body at compile time. The shape is fixed and the version is a
 /// compile-time constant (`CARGO_PKG_VERSION`), so there is nothing to build per probe — `concat!`
@@ -78,8 +72,6 @@ pub struct ReadyFacts {
     pub allowance_seeded: bool,
     /// The live signing keys have been read from the store (`ai_signing_keys_ready`).
     pub live_keys_read: bool,
-    /// Every proxy listener is bound and listening (its socket is in Pingora's table).
-    pub proxy_bound: bool,
 }
 
 /// The facts that are missing, in the order `readyz` names them. Empty = ready.
@@ -87,12 +79,11 @@ pub struct ReadyFacts {
 pub struct NotReady {
     pub allowance: bool,
     pub live_keys: bool,
-    pub proxy: bool,
 }
 
 impl NotReady {
     pub fn is_ready(&self) -> bool {
-        !(self.allowance || self.live_keys || self.proxy)
+        !(self.allowance || self.live_keys)
     }
 
     /// `{"status":"not_ready","missing":[...],"reason":"...","version":"..."}`; fixed words only,
@@ -108,10 +99,6 @@ impl NotReady {
             missing.push("\"live_keys\"");
             reason.push("live signing keys not read: tokens under a live kid are refused until the control plane is read");
         }
-        if self.proxy {
-            missing.push("\"proxy_listener\"");
-            reason.push("proxy listener not bound: connections are refused");
-        }
         format!(
             r#"{{"status":"not_ready","missing":[{}],"reason":"{}","version":"{}"}}"#,
             missing.join(","),
@@ -121,13 +108,12 @@ impl NotReady {
     }
 }
 
-/// The readiness rule: pure, no I/O. A request can be served only if the proxy socket exists, and (when
-/// managed) its token can be verified against the keys it may name and its allowance can be read.
+/// The readiness rule: pure, no I/O. A managed request can be served only if its token can be verified
+/// against the keys it may name and its allowance can be read.
 pub fn readiness(f: ReadyFacts) -> NotReady {
     NotReady {
         allowance: f.managed && !f.allowance_seeded,
         live_keys: !cfg!(feature = "mutant-readyz-drop-keys") && f.managed && !f.live_keys_read,
-        proxy: !f.proxy_bound,
     }
 }
 
@@ -146,64 +132,9 @@ pub struct AdminApp {
     /// Whether this deployment serves managed keys (`signing_keys` configured). Only then does an
     /// unseeded allowance-set make the pod unready.
     pub managed: bool,
-    /// The bind strings of the proxy listeners (plaintext, and TLS when configured), exactly as
-    /// handed to Pingora: its socket table is keyed by them.
-    pub proxy_binds: Vec<String>,
-    /// Filled when the admin service starts; see [`BindAware`].
-    pub binds: Binds,
-}
-
-/// Pingora's table of bound listening sockets, once the admin service has been started with it.
-pub type Binds = Arc<OnceLock<ListenFds>>;
-
-/// A service that keeps the socket table Pingora hands it in `binds`. Pingora gives every service
-/// the same table and a listener adds its socket to it as it binds, so a configured address that is
-/// in the table is bound and listening: that is `readyz`'s proxy fact, with no probe connection.
-pub struct BindAware<S> {
-    pub inner: S,
-    pub binds: Binds,
-}
-
-#[async_trait]
-impl<S: ServiceWithDependents> ServiceWithDependents for BindAware<S> {
-    async fn start_service(
-        &mut self,
-        fds: Option<ListenFds>,
-        shutdown: ShutdownWatch,
-        listeners_per_fd: usize,
-        ready_notifier: ServiceReadyNotifier,
-    ) {
-        if let Some(table) = &fds {
-            let _ = self.binds.set(Arc::clone(table));
-        }
-        self.inner
-            .start_service(fds, shutdown, listeners_per_fd, ready_notifier)
-            .await;
-    }
-
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn threads(&self) -> Option<usize> {
-        self.inner.threads()
-    }
-
-    fn listen_addresses(&self) -> Option<Vec<String>> {
-        self.inner.listen_addresses()
-    }
 }
 
 impl AdminApp {
-    /// Whether every proxy listener's socket is bound.
-    fn proxy_bound(&self) -> bool {
-        let Some(table) = self.binds.get() else {
-            return false;
-        };
-        let table = table.lock();
-        self.proxy_binds.iter().all(|a| table.get(a).is_some())
-    }
-
     /// Build a health response from one of the pre-rendered `HEALTH_*` bodies, whose `status` field
     /// (`"ok"`/`"degraded"`/`"not_found"`) lets a human or a probe read intent without parsing the
     /// code. Header values are all static or integer, so the builder can't fail — `expect` documents
@@ -280,7 +211,6 @@ impl ServeHttp for AdminApp {
                     managed: self.managed,
                     allowance_seeded: self.metrics.allowance_ready.get() == 1,
                     live_keys_read: self.metrics.signing_keys_ready.get() == 1,
-                    proxy_bound: self.proxy_bound(),
                 });
                 if !missing.is_ready() {
                     return Self::not_ready(&missing);
@@ -318,48 +248,32 @@ mod tests {
         }
     }
 
-    fn facts(managed: bool, a: bool, k: bool, p: bool) -> ReadyFacts {
+    fn facts(managed: bool, a: bool, k: bool) -> ReadyFacts {
         ReadyFacts {
             managed,
             allowance_seeded: a,
             live_keys_read: k,
-            proxy_bound: p,
         }
     }
 
     #[test]
     fn readiness_is_every_fact_at_once() {
-        for bits in 0..16u8 {
-            let (m, a, k, p) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
-            let got = readiness(facts(m, a, k, p));
+        for bits in 0..8u8 {
+            let (m, a, k) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let got = readiness(facts(m, a, k));
             assert_eq!(got.allowance, m && !a, "{bits:04b}");
             assert_eq!(got.live_keys, m && !k, "{bits:04b}");
-            assert_eq!(got.proxy, !p, "{bits:04b}");
-            assert_eq!(got.is_ready(), p && (!m || (a && k)), "{bits:04b}");
+            assert_eq!(got.is_ready(), !m || (a && k), "{bits:04b}");
         }
     }
 
     #[test]
     fn a_not_ready_body_is_json_naming_each_missing_fact() {
         let v: serde_json::Value =
-            serde_json::from_str(&readiness(facts(true, true, false, false)).body()).unwrap();
+            serde_json::from_str(&readiness(facts(true, true, false)).body()).unwrap();
         assert_eq!(v["status"], "not_ready");
-        assert_eq!(
-            v["missing"],
-            serde_json::json!(["live_keys", "proxy_listener"])
-        );
+        assert_eq!(v["missing"], serde_json::json!(["live_keys"]));
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
-    }
-
-    #[test]
-    fn the_proxy_is_not_bound_before_the_admin_service_has_the_socket_table() {
-        let app = AdminApp {
-            metrics: Metrics::new().unwrap(),
-            managed: false,
-            proxy_binds: vec!["127.0.0.1:7443".into()],
-            binds: Binds::default(),
-        };
-        assert!(!app.proxy_bound());
     }
 
     #[test]

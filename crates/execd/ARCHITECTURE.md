@@ -40,7 +40,7 @@ variables alone ([Configuration](#configuration)).
 | `src/times.rs`                 | a job's time index: for each read its tail made, the ring offset of its first byte and the unix time; a line's time is that of the read that delivered its first byte (ADR 0005, L3)                                                                                                        |
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
-| `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) which processes a job's signal reaches (W3) and what an access level may run (W4: `Access`, `Target`, `permits`), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                              |
+| `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
@@ -189,9 +189,7 @@ accept ──► hyper (HTTP/1.1, or prior-knowledge HTTP/2 on the same port)
               ▼
    not POST ──► 405
               ▼
-   POST ──► bearer check (one header, constant time), or `Options::authorizer` ──► 401 (Deny)
-              ▼
-   `wire_kernel::permits(access, Rpc, op == logs)` ──► 403 (LogsOnly and not the logs op)
+   POST ──► bearer check (one header, constant time), or `Options::authorizer` ──► 401
               ▼
    read the body, at most `max_request_bytes` ──► 413
               ▼
@@ -858,7 +856,7 @@ nothing. The check is made with the id's own, under the table's lock, so two sta
 first), so a start of a name whose last run ended is the next run, and a `(scope, name, run)` is never issued twice. A
 log's line is identified by `(scope, name, run, stream, offset)` for good (cursors, ADR 0005 L7, and the exporter's
 dedupe), so the mark is never lowered: not by a client's `remove` or `wipe`, not by the retention reaping an entry (the
-take, `Map::take`, calls `mark_take`, which returns the mark it was given), not by a restart, a crash or a stop. It is
+take, `Map::take`, calls `mark_take`, which returns the mark it was given), not by a restart or a stop. It is
 `Map::marks` in memory (`Map::insert` raises it with `mark_raise`) and `marks` in `execd-jobs.json` (`ledger.rs`;
 a record's row carries its run, so replaying a `Put` raises it, and a fold writes the marks whole). `jobs::recover`
 seeds `Map::marks` from `Ledger::marks`, which `mark_restore` makes at least the saved mark and at least the runs of the
@@ -873,35 +871,12 @@ is the next run (`tests/job_logs.rs`: `a_removed_name_continues_its_runs`, `a_sw
 into the next). `label` is not this: it is a free-form note `list` echoes, not unique, not validated; it is kept
 as it was.
 
-**A run is durable before it exists (LG2-claim).** A start with a name (and no key) makes its mark durable under
-`claim_needed`, before the process is spawned and before any client can see the run: `Ledger::claim` raises the
-mark and appends one `Record::Mark` to `execd-jobs.log`, synced (`fdatasync`, and the directory when the log is made
-then); a log that cannot be appended to takes the fold instead. A keyed start's fold (K10) carries the mark too. A claim
-that cannot be written is a start that does not run (`launch`: `507` or `500`), never a spawn. So a crash right after the
-answer, or a run removed before any save, never lets a restart issue the run again (`tests/job_logs.rs`:
-`a_named_start_survives_a_kill_right_after_it_answers`, red under `mut_claim_skips_named`). A start with no name is
-unchanged and claims nothing. Every rename that carries marks is followed by a sync of the directory: the table's rename in
-`fold` always, so the log's rename (which drops the records the fold carried) cannot persist without it
-(`ledger::tests::a_fold_syncs_the_directory_after_each_table_rename`, red under `mut_ledger_replace_no_dir_fsync`).
-
-**A ledger that cannot be read never lowers a mark (LG2-floor).** A table file that is unreadable, empty, corrupt or of an
-unknown version, a log that cannot be read, a log with no table file (the state was lost), or a log record that is
-complete but bad (a checksum or body that does not hold, so the acked marks after it are dropped) is `lost`, not "no
-jobs": `Ledger::load` asks `ledger_lost`, counts it (`execd::ledger_unreadable_total()`), logs at ERROR, and raises the
-ledger's `floor` to `floor_unreadable(prev, now_ms)`, the wall clock in milliseconds since the epoch. A last record cut
-short is a torn, never-acked append and is no loss; a fresh directory (no file, no log) is no loss and has no floor.
-A name's runs are serialized (a running name is held) and each named start costs at least one fsync, so a name issues
-fewer than one run per millisecond and its runs stay below a millisecond clock, across any number of losses.
-**Uniqueness after a ledger loss relies on the guest wall clock not moving backwards across the loss.** The floor is
-kept in `execd-jobs.json` (`floor`), only ever raised, and every start counts from
-`mark_floor(mark, floor)` (`floored_start`): the run is strictly above the name's mark and the floor, so uniqueness holds
-across the loss. Run numbers of every name then jump to about the wall clock, once, for good: visible, and only in this
-corruption case (`tests/job_logs.rs`: `a_corrupt_ledger_raises_the_floor_and_never_lowers_a_run`, red under
-`mut_corrupt_ledger_lowers` and `mut_floor_ignored`; `a_second_loss_never_reuses_a_run_issued_since_the_first`, red under
-`mut_floor_uses_seconds`; `ledger::tests`: `a_bad_record_mid_log_is_a_loss_and_a_cut_last_one_is_not`, red under
-`mut_ledger_bad_record_silent`, and `a_log_without_its_file_is_a_loss_and_a_fresh_directory_is_not`, red under
-`mut_ledger_log_no_file_silent`). The next write is a fold, so the floor is on disk before a run
-issued above it.
+**What a crash can lose (LG2).** The mark rides the ledger's ordinary persistence: a saved row's run raises it, and a
+fold writes it whole (an atomic write and rename, no per-start fsync). A named start claims nothing before its spawn, so
+a run whose row was never saved (execd or the host dying between the spawn and the group's save) can be issued again by
+the restart, as can the runs of a ledger that cannot be read. The only visible effect is that a "run N" label repeats
+after such a crash: a cursor is keyed by the job's spool mark and never continues into another run, and the rows differ
+by id. Where the ledger lives on tmpfs, a loss of memory loses the marks with the rows; on disk they survive.
 
 **Retention (LG3, L10).** `start` takes `retain_bytes`, the bytes of output this job's ring keeps, from the server's
 retention (`job_output_retention`, 8 MiB: the floor) to the ended-jobs byte budget (`EXECD_JOBS_ENDED_BYTES`, 256 MiB;
@@ -960,20 +935,20 @@ offset, a strict total order (`lemma_key_order`) that keeps each job's own order
 (`lemma_job_order`, which `index_push` guarantees). The `logs` op (next section) reads through them: `merge_pick` picks
 every line it emits and `cursor_resume` decides where every job's read starts, at the open and again at each ring read.
 
-| property                                                                                                                                                                                                                                              | `execd_jobs::logs`                                                                                                                        | red under                                                                                                                                                                                                                                       |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| LG1 a bad name is `400`, a held one `409`                                                                                                                                                                                                             | `name_start`                                                                                                                              | `mut_name_bad_accepted`, `mut_name_held_admitted`                                                                                                                                                                                               |
-| LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore`, `claim_needed`, `mark_floor`, `ledger_lost`, `floor_unreadable`, `floored_start` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`, `mut_claim_skips_named`, `mut_floor_ignored`, `mut_corrupt_ledger_lowers`, `mut_ledger_bad_record_silent`, `mut_ledger_log_no_file_silent`, `mut_floor_uses_seconds` |
-| LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live)                                                                                                                                                              | `retain_admit`                                                                                                                            | `mut_retain_below_floor`, `mut_retain_over_cap`                                                                                                                                                                                                 |
-| LG10 a run stops being its name's last exactly when a later run has started                                                                                                                                                                           | `demoted_by`                                                                                                                              | `mut_last_demoted_unstarted`                                                                                                                                                                                                                    |
-| LG4 the index is sorted for every input; a read a millisecond on is taken (live)                                                                                                                                                                      | `index_push`                                                                                                                              | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`                                                                                                                                                                                   |
-| LG5 a restart's index is sorted and ends before the ring's end                                                                                                                                                                                        | `index_load`                                                                                                                              | `mut_index_load_keeps_past_end`                                                                                                                                                                                                                 |
-| LG6 trimming keeps the entry that covers the ring's base                                                                                                                                                                                              | `index_cover`                                                                                                                             | `mut_index_cover_overdrops`                                                                                                                                                                                                                     |
-| LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                                                                                                           | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`                                                                                                                                                               |
-| LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live)                                                       | `gap_cuts`                                                                                                                                | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`                                                                                                                                                                                         |
-| LG8 the merge order is a strict total order over (time, name, run, offset)                                                                                                                                                                            | `merge_lt`, `merge_pick`, `lemma_key_order`                                                                                               | `mut_merge_time_descending`, `mut_merge_ignores_run`, `mut_merge_pick_last`                                                                                                                                                                     |
-| LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                                                                                                         | (follows from LG4 and LG8)                                                                                                                                                                                                                      |
-| L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                                                                                                     | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`)                                                                                                                                                              |
+| property                                                                                                                                                                                                                                              | `execd_jobs::logs`                                      | red under                                                                          |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| LG1 a bad name is `400`, a held one `409`                                                                                                                                                                                                             | `name_start`                                            | `mut_name_bad_accepted`, `mut_name_held_admitted`                                  |
+| LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`          |
+| LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live)                                                                                                                                                              | `retain_admit`                                          | `mut_retain_below_floor`, `mut_retain_over_cap`                                    |
+| LG10 a run stops being its name's last exactly when a later run has started                                                                                                                                                                           | `demoted_by`                                            | `mut_last_demoted_unstarted`                                                       |
+| LG4 the index is sorted for every input; a read a millisecond on is taken (live)                                                                                                                                                                      | `index_push`                                            | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`                      |
+| LG5 a restart's index is sorted and ends before the ring's end                                                                                                                                                                                        | `index_load`                                            | `mut_index_load_keeps_past_end`                                                    |
+| LG6 trimming keeps the entry that covers the ring's base                                                                                                                                                                                              | `index_cover`                                           | `mut_index_cover_overdrops`                                                        |
+| LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                         | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`  |
+| LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live)                                                       | `gap_cuts`                                              | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`                            |
+| LG8 the merge order is a strict total order over (time, name, run, offset)                                                                                                                                                                            | `merge_lt`, `merge_pick`, `lemma_key_order`             | `mut_merge_time_descending`, `mut_merge_ignores_run`, `mut_merge_pick_last`        |
+| LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                         |
+| L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                   | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`) |
 
 ```sh
 cargo test -p beyond-execd-jobs --test logs
@@ -1031,8 +1006,18 @@ A quiet follower sends the `{}` heartbeat.
 
 **Scope (L4).** The request's `scope` (the spec's "an operation sees only its own scope" holds). The one exception is
 `all_scopes: true`, which only `Options::log_grant` (an `Arc<dyn Fn(&HeaderMap) -> bool>`, beside `authorizer`, called once
-per `logs` request with its headers) or an `Access::LogsOnly` authorizer verdict (always) can allow: granted, every scope's named jobs are read and each frame carries its `scope`;
+per `logs` request with its headers) can allow: granted, every scope's named jobs are read and each frame carries its `scope`;
 not granted (no hook, or the hook says no), `403`, never narrowed to the own scope. No other op consults it.
+
+**In process.** `Handle::logs(LogsQuery) -> Result<mpsc::Receiver<Bytes>, LogsError>` is the same op without HTTP, for a host embedding
+execd (Beyond's in-guest `sandbox-exec` reads a sandbox's logs this way and pushes them out itself; execd has no
+logs-only access level and knows nothing of who reads). `jobs::logs::open` is the one parser of the query and `Reader` the one
+reader: `serve` (the HTTP op) and `jobs::logs::read` (the library) both build a `Reader` there and drive it with the same `run`; they
+differ only in the sink (the response body, or the receiver) and in the grant (the library's `scope: None` is every scope; the caller is
+the host, so there is no `log_grant` to ask). The receiver yields the op's NDJSON frames in batches, each ending with a cursor frame; a
+refused query (`400` malformed `stream`/`where`/`cursor`, `409` cursor past a job's end) is a `LogsError { status, message }` before any
+frame. Dropping the receiver ends a follow. `tests/logs_lib.rs`: a cursor resumes with no gap and no duplicate, a gap says its bytes, a
+follow follows, a refused query is an error.
 
 **Activity (L5).** Every request is counted from its arrival to the end of its response body by one guard (`http::InFlight`),
 held in `http::Hold` that the response body owns. A `logs` request that follows gives it back (`Hold::release`) once it has
@@ -1958,14 +1943,9 @@ fn main() -> ExitCode {
         }
         let mut opts = execd::Options::new("/tmp");
         opts.authorizer = Some(Arc::new(move |headers: &execd::HeaderMap| {
-            if headers
+            headers
                 .get("x-host-key")
                 .is_some_and(|v| v.as_bytes() == key.as_bytes())
-            {
-                execd::Access::Full
-            } else {
-                execd::Access::Deny
-            }
         }));
         opts.idle_timeout = Some(Duration::from_secs(30));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
@@ -1986,31 +1966,17 @@ fn main() -> ExitCode {
 
 (`examples/embed.rs` is this program; clippy builds it.)
 
-**Authentication.** `Options::authorizer` is `Arc<dyn Fn(&HeaderMap) -> Access + Send + Sync>` (`pub use execd_wire::Access`). It
-returns what the request's credentials reach: `Deny` (`401`, as for a bad bearer), `Full` (everything execd serves; what a good bearer
-is) or `LogsOnly` (a reader token: the `logs` op, and only that). Every request except `/livez` and `/healthz` gets a level. It is
-called once per request, before the body is read, inline on the connection's task, so it must be quick. Setting it together with
-`bearer` makes `serve()` return `InvalidInput`. It counts as authentication for the fail-closed rule, so a non-loopback listener
-needs no bearer with it. The binary cannot supply a closure and is unchanged (a bearer is `Full` or `Deny`).
+**Authentication.** `Options::authorizer` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`. With it set, every request except
+`/livez` and `/healthz` runs if and only if it returns `true`, and gets `401` (as for a bad bearer) otherwise. It is called once
+per request, before the body is read, inline on the connection's task, so it must be quick. Setting it together with `bearer` makes
+`serve()` return `InvalidInput`. It counts as authentication for the fail-closed rule, so a non-loopback listener needs no bearer
+with it. The binary cannot supply a closure and is unchanged.
 
-**Access (W4).** What a level may run is one pure function, `wire_kernel::permits(access, target, logs)`, proven in Verus
-(`crates/execd-wire`): `Deny` runs nothing, `Full` everything, `LogsOnly` only `target == Rpc && logs`, where `logs` is "the body is
-a `job` object whose `op` is `logs`". `Target` is how `http.rs` classifies the request before it reads the body: `Rest` (every
-`/v1/` route and `/openapi.json`), `Hook` (entering the route hook) or `Rpc` (the rest). Refusal is the default: a new
-route is not `Rpc`, so a `LogsOnly` token is `403 forbidden` there until the kernel says otherwise. The `LogsOnly` request is
-refused (`403`, `{"error":"forbidden"}`, or the REST error shape under `/v1/`) at two points, each before anything runs: a REST
-route right after the authorizer (no body read); an RPC body right after it parses, before the retiring check, so no op but
-`logs` (not `exec`, `start`, `signal`, `write`, `commit`) is reached. A `LogsOnly` request never enters the route hook (`Hook`
-is not its target), so a claimed path is handled as an ordinary request: refused unless it is the `logs` op. Mutants
-`mut_access_deny_admits`, `mut_access_logs_only_runs_exec` and `mut_access_logs_only_reads_files` are red in Verus and in
-`execd-wire`'s test of the kernel; the last two are red in `tests/logs_only.rs` too (a `Deny` is answered `401` before the kernel is
-asked, so its mutant is not reachable over HTTP).
-
-**Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op, and only for a `Full` request: its `true` lets a request that sets `all_scopes` read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. A `LogsOnly` request reads every scope without it (`wire_kernel::scope_granted`): that is what the token is for, and the hook is not asked. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM, and holds a `LogsOnly` reader token on the node).
+**Log grant.** `Options::log_grant` is `Arc<dyn Fn(&HeaderMap) -> bool + Send + Sync>`, beside `authorizer` and called the same way (once, inline, from the request's headers), only for a `logs` job op that sets `all_scopes`: `true` lets that request read every scope's named jobs, `false` is `403`. `None` (the default and the binary's only choice) grants nothing. It is the one exception to "an operation sees only its own scope"; the embedder decides who may use it (Beyond grants it to a sandbox token, whose holder is already root in the VM).
 
 **Route hook.** `Options::route_hook` is `Arc<dyn Fn(HttpRequest) -> Route + Send + Sync>`, where `Route` is `Claimed(future of a
 Response<RouteBody>)` or `Declined(HttpRequest)` (the request handed back untouched). It sees every request except `/livez` and `/healthz`
-after the authorizer or bearer has accepted it, and before any of the body is read. A refused request gets `401` (`403` for a `LogsOnly` one) and the hook never sees
+after the authorizer or bearer has accepted it, and before any of the body is read. A refused request gets `401` and the hook never sees
 it (so with a hook set a refused non-`POST` is a `401` rather than the unchecked `405`; without one nothing changes). A declined request
 goes on exactly as without a hook, the authorizer not run a second time. A claimed request is **not counted**: `service_fn` in
 `http.rs` returns before `InFlight::enter`, so it adds to neither `Activity::in_flight` nor the connection's idle timer, and a stream

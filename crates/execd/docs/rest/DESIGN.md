@@ -12,7 +12,7 @@ feedback, constraints).
 - **The RPC.** `POST` to any path outside `/v1/` behaves byte-for-byte as today. REST handlers call the same
   internal functions and job kernel. No kernel decision is added, so no proof changes.
 - **Health.** `GET|HEAD /livez`, `/healthz` stay where they are. Probes are configured against them, and a `/v1` copy would be a second part doing the same job.
-- **Auth.** The same bearer (or embedder authorizer) on every route, failing closed. `401` before anything else. An authorizer's `LogsOnly` level (a reader token) gets `403 forbidden` on every `/v1/` route.
+- **Auth.** The same bearer (or embedder authorizer) on every route, failing closed. `401` before anything else.
 
 ## Cross-cutting
 
