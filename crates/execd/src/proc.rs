@@ -174,52 +174,39 @@ fn register(pid: u32, pgid: i32) -> (oneshot::Receiver<ExitStatus>, u64) {
     (exit, sp)
 }
 
-/// Spawn `cmd`'s program as a one-shot's child, born in the cgroup `cgroup` (a clone into it, with
-/// no write of its own pid: [`execd_cgroup::spawn_into`]), leading a new process group. The same
+/// Spawn `cmd`'s program as a one-shot's child, in the cgroup whose open `cgroup.procs` is `procs`
+/// before it runs anything ([`execd_cgroup::spawn_joined`]), leading a new process group. The same
 /// registration as [`spawn`].
-pub(crate) fn spawn_into(
+pub(crate) fn spawn_joined(
     cmd: &std::process::Command,
-    cgroup: std::os::fd::BorrowedFd<'_>,
+    procs: &std::fs::File,
     stdin_piped: bool,
-) -> Result<Proc, execd_cgroup::SpawnError> {
-    use execd_cgroup::SpawnError::Failed;
+) -> io::Result<Proc> {
     let _spawning = SPAWNING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = execd_cgroup::spawn_into(cmd, cgroup, stdin_piped)?;
+    let c = execd_cgroup::spawn_joined(cmd, procs, stdin_piped)?;
     // Pids are below 2^22: this holds. If it did not, the child is in a cgroup that is killed
     // when the lease is given back, and the caller is told.
     let Ok(pgid) = i32::try_from(c.pid) else {
-        return Err(Failed(io::Error::other(format!(
-            "pid {} is out of range",
-            c.pid
-        ))));
+        return Err(io::Error::other(format!("pid {} is out of range", c.pid)));
     };
     let (exit, sp) = register(c.pid, pgid);
-    let pipes = (|| -> io::Result<_> {
-        Ok((
-            c.stdin
-                .map(tokio::process::ChildStdin::from_std)
-                .transpose()?,
-            tokio::process::ChildStdout::from_std(c.stdout)?,
-            tokio::process::ChildStderr::from_std(c.stderr)?,
-        ))
-    })();
-    match pipes {
-        Ok((stdin, stdout, stderr)) => Ok(Proc {
-            stdin,
-            stdout: Some(stdout),
-            stderr: Some(stderr),
-            pgid,
-            sp,
-            exit,
-            done: None,
-        }),
-        Err(e) => {
-            // Registered, so the reaper collects it once it is dead; the lease's kill makes it so.
-            Err(Failed(e))
-        }
-    }
+    // A failure here leaves a registered child, which the reaper collects once the lease's kill
+    // has ended it.
+    let stdin = c
+        .stdin
+        .map(tokio::process::ChildStdin::from_std)
+        .transpose()?;
+    Ok(Proc {
+        stdin,
+        stdout: Some(tokio::process::ChildStdout::from_std(c.stdout)?),
+        stderr: Some(tokio::process::ChildStderr::from_std(c.stderr)?),
+        pgid,
+        sp,
+        exit,
+        done: None,
+    })
 }
 
 /// Spawn `cmd` as the leader of a new process group.

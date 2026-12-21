@@ -44,9 +44,6 @@ pub(crate) struct Fence {
     /// not a process of the job: a signal to the job's processes skips it (0: none). The keeper is what
     /// tells execd how the shell ended, so a `SIGINT` that killed it would end the job with no status.
     keeper: std::sync::atomic::AtomicI32,
-    /// The cgroup's directory, open: what `clone3` names to put a child in it. Opened at the first
-    /// one-shot that uses it; a pooled cgroup keeps it.
-    dirfd: OnceLock<fs::File>,
 }
 
 fn registry() -> &'static Mutex<HashMap<String, Arc<Fence>>> {
@@ -129,7 +126,6 @@ pub(crate) fn create(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
             dir,
             changed: Arc::new(Wake::default()),
             keeper: std::sync::atomic::AtomicI32::new(0),
-            dirfd: OnceLock::new(),
         }))
     })();
     match made {
@@ -208,7 +204,6 @@ pub(crate) fn adopt(mark: &str, path: &str) -> Option<Arc<Fence>> {
         dir,
         changed: Arc::new(Wake::default()),
         keeper: std::sync::atomic::AtomicI32::new(0),
-        dirfd: OnceLock::new(),
     });
     locked(registry()).insert(mark.to_string(), f.clone());
     Some(f)
@@ -232,7 +227,6 @@ pub(crate) fn sweep_orphans(owner: &str, adopted: &dyn Fn(&str) -> bool) -> usiz
                 dir: e.path(),
                 changed: Arc::new(Wake::default()),
                 keeper: std::sync::atomic::AtomicI32::new(0),
-                dirfd: OnceLock::new(),
             };
             f.kill_and_remove();
             killed += 1;
@@ -263,18 +257,6 @@ impl Fence {
         fs::OpenOptions::new()
             .write(true)
             .open(self.dir.join("cgroup.procs"))
-    }
-
-    /// The cgroup's directory, open, for `clone3` to name ([`execd_cgroup::spawn_into`]).
-    pub fn dir_fd(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
-        if self.dirfd.get().is_none() {
-            // A race opens it twice; one is kept, the other closed.
-            let _ = self.dirfd.set(fs::File::open(&self.dir)?);
-        }
-        self.dirfd
-            .get()
-            .map(std::os::fd::AsFd::as_fd)
-            .ok_or_else(|| io::Error::other("cgroup directory not open"))
     }
 
     /// The pids in the cgroup now: zombies are not (a process leaves at its exit).
