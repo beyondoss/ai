@@ -19,6 +19,8 @@ pub struct Page {
     pub cursor: Option<String>,
     /// The size of the committed lines' text.
     pub bytes: usize,
+    /// The committed line frames the endpoint sent, those the run filter dropped included: what its `limit` counts.
+    pub read: usize,
 }
 
 /// Frames in, a [`Page`] out.
@@ -28,6 +30,7 @@ pub struct Collector {
     pending_lines: Vec<Value>,
     pending_events: Vec<Value>,
     pending_bytes: usize,
+    pending_read: usize,
 }
 
 impl Collector {
@@ -44,6 +47,7 @@ impl Collector {
             pending_lines: Vec::new(),
             pending_events: Vec::new(),
             pending_bytes: 0,
+            pending_read: 0,
         }
     }
 
@@ -59,12 +63,14 @@ impl Collector {
             self.page.lines.append(&mut self.pending_lines);
             self.page.events.append(&mut self.pending_events);
             self.page.bytes += std::mem::take(&mut self.pending_bytes);
+            self.page.read += std::mem::take(&mut self.pending_read);
             self.page.cursor = Some(c.to_string());
         } else if obj.contains_key("event") {
             if self.wanted(obj) {
                 self.pending_events.push(frame);
             }
         } else if let Some(line) = obj.get("line") {
+            self.pending_read += 1;
             if self.wanted(obj) {
                 self.pending_bytes += line.as_str().map_or(0, str::len);
                 self.pending_lines.push(frame);
@@ -176,6 +182,8 @@ mod tests {
         let page = c.finish();
         assert_eq!(page.lines, vec![line(2, 0)]);
         assert_eq!(page.cursor.as_deref(), Some("c1"));
+        // The endpoint's `limit` counted both lines, so both decide whether there is more to read.
+        assert_eq!(page.read, 2);
     }
 
     #[test]
