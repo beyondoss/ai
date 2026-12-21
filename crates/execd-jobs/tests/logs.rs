@@ -5,8 +5,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover,
-    index_load, index_push, merge_lt, merge_pick, name_start, retain_admit,
+    Cursor, INDEX_GAP_NS, Key, NameStart, claim_needed, cursor_resume, demoted_by,
+    floor_unreadable, floored_start, gap_cuts, index_cover, index_load, index_push, ledger_lost,
+    mark_floor, mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start,
+    retain_admit,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -21,6 +23,79 @@ fn a_name_is_refused_while_held_and_runs_count_up() {
     // The liveness partner: a name nobody holds is never refused.
     assert_eq!(name_start(true, false, 7), NameStart::Run(8));
     assert_eq!(name_start(true, false, u64::MAX), NameStart::Taken);
+}
+
+/// `mut_mark_take_lowers`, `mut_mark_restart_forgets`, `mut_name_run_reused`: the mark of a name's runs only
+/// rises, so a run a name was given once is never given again, whatever was taken or restarted in between.
+#[test]
+fn the_mark_of_a_name_never_falls() {
+    let mut mark = 0;
+    let mut issued = Vec::new();
+    for _ in 0..3 {
+        let NameStart::Run(run) = name_start(true, false, mark) else {
+            panic!("a free name was refused");
+        };
+        issued.push(run);
+        mark = mark_raise(mark, run);
+        // Every run of the name leaves the table: the mark stays.
+        assert_eq!(mark_take(mark, 0), mark);
+        mark = mark_take(mark, 0);
+        // A restart finds no row of the name, only the mark the ledger kept.
+        assert_eq!(mark_restore(mark, 0), mark);
+        mark = mark_restore(mark, 0);
+    }
+    assert_eq!(issued, [1, 2, 3]);
+    // A take with runs still held, and a restart that sees a row ahead of the saved mark.
+    assert_eq!(mark_take(5, 2), 5);
+    assert_eq!(mark_restore(5, 7), 7);
+    assert_eq!(mark_restore(0, 0), 0);
+    assert_eq!(mark_raise(5, 3), 5);
+}
+
+/// `mut_claim_skips_named`: a start with a name, a key or both claims before it spawns; one with neither does not.
+#[test]
+fn a_named_or_keyed_start_claims_before_it_spawns() {
+    assert!(claim_needed(false, true));
+    assert!(claim_needed(true, false));
+    assert!(claim_needed(true, true));
+    assert!(!claim_needed(false, false));
+}
+
+/// `mut_ledger_bad_record_silent`, `mut_ledger_log_no_file_silent`: what counts as a loss.
+#[test]
+fn a_ledger_is_lost_by_any_of_its_four_ways_and_not_when_fresh() {
+    assert!(!ledger_lost(false, true, false, false, false));
+    assert!(!ledger_lost(false, false, true, false, false));
+    assert!(ledger_lost(true, false, false, false, false));
+    assert!(ledger_lost(false, true, true, false, false));
+    assert!(ledger_lost(false, false, true, true, false));
+    assert!(ledger_lost(false, false, true, false, true));
+}
+
+/// `mut_corrupt_ledger_lowers`, `mut_floor_ignored`: a ledger that cannot be read raises the floor to the wall clock
+/// and never lowers it, and a run is strictly above the name's mark and the floor.
+#[test]
+fn a_lost_ledger_raises_the_floor_and_a_run_stays_above_it() {
+    assert_eq!(floor_unreadable(0, 1_800_000_000), 1_800_000_000);
+    assert_eq!(
+        floor_unreadable(1_900_000_000, 1_800_000_000),
+        1_900_000_000
+    );
+    assert_eq!(mark_floor(3, 1_800_000_000), 1_800_000_000);
+    assert_eq!(mark_floor(2_000_000_000, 1_800_000_000), 2_000_000_000);
+    // The mark the loss forgot (0) counts from the floor; the run is above both, and strictly above anything issued
+    // before the loss (any run below the wall clock).
+    let NameStart::Run(run) = floored_start(true, false, 0, floor_unreadable(0, 1_800_000_000))
+    else {
+        panic!("a free name was refused");
+    };
+    assert_eq!(run, 1_800_000_001);
+    let NameStart::Run(next) = floored_start(true, false, mark_raise(0, run), 1_800_000_000) else {
+        panic!("a free name was refused");
+    };
+    assert_eq!(next, run + 1);
+    assert_eq!(floored_start(true, true, 0, 5), NameStart::Taken);
+    assert_eq!(floored_start(false, false, 0, 5), NameStart::Bad);
 }
 
 /// `mut_retain_below_floor`, `mut_retain_over_cap`.

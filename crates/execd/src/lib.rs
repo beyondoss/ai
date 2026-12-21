@@ -89,6 +89,7 @@ pub mod __walk {
 }
 
 pub use hyper::HeaderMap;
+pub use ledger::unreadable_total as ledger_unreadable_total;
 pub use proc::become_subreaper;
 pub use runas::{HELPER_FLAG, Resolved, RunAs, helper_main};
 pub use spool::remove_stale_jobs_dirs;
@@ -633,12 +634,23 @@ impl Ctx {
     /// [`Self::save_jobs`] for a keyed start's claim (K10): written, synced, renamed and its directory
     /// synced on a disk-writer thread, and how that came out returned, so the start still refuses when
     /// the claim is not on disk. A claim nobody wrote is a refusal, never a spawn.
-    pub(crate) async fn claim_jobs(self: &Arc<Self>) -> job_kernel::Persist {
+    pub(crate) async fn claim_jobs(
+        self: &Arc<Self>,
+        keyed: bool,
+        run: Option<(String, String, u64)>,
+    ) -> job_kernel::Persist {
+        if !self.jobs.ledger().enabled() {
+            // Nothing is kept across a restart, so there is nothing to claim.
+            return job_kernel::Persist::Durable;
+        }
         let turn = self.disk_turn().await;
         let me = self.clone();
-        let wrote = proc::off_runtime(move || Some(me.jobs.claim()))
-            .await
-            .unwrap_or(job_kernel::Persist::Failed);
+        let wrote = proc::off_runtime(move || {
+            let r = run.as_ref().map(|(s, n, r)| (s.as_str(), n.as_str(), *r));
+            Some(me.jobs.claim(keyed, r))
+        })
+        .await
+        .unwrap_or(job_kernel::Persist::Failed);
         drop(turn);
         wrote
     }

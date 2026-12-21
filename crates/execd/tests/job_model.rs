@@ -2413,7 +2413,7 @@ fn production_calls_the_kernel() {
     // The claim is written off the runtime and awaited (`Ctx::claim_jobs`, `Ledger::claim`), then given to the kernel's
     // `launch`: the three steps stay in this order, and a claim nobody wrote still refuses the start.
     let claim = prod
-        .find("Some(ctx.claim_jobs().await)")
+        .find("Some(ctx.claim_jobs(idem.is_some(), run).await)")
         .expect("a keyed start's claim is written");
     let intent = prod
         .find("kernel::launch(claim)")

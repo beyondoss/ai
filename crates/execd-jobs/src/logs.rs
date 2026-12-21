@@ -5,7 +5,9 @@
 //!
 //! | decision | what it fixes |
 //! |---|---|
-//! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else the next run |
+//! | [`name_start`] | a name is a job id's grammar; a running job already holds it (`409`); else one more than the name's high-water mark |
+//! | [`mark_raise`], [`mark_take`], [`mark_restore`] | the high-water mark of a name's runs only rises: an issued run raises it, a take never lowers it, a restart restores it |
+//! | [`claim_needed`], [`mark_floor`], [`ledger_lost`], [`floor_unreadable`], [`floored_start`] | a named start's run is durable before the spawn; a ledger that cannot be read raises a floor, and a run is strictly above the mark and the floor |
 //! | [`retain_admit`] | a job's own retention is between the floor and the budget, or the start is refused |
 //! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
@@ -33,28 +35,150 @@ pub enum NameStart {
 }
 
 /// LG1, LG2, LG2-live: a start's `name`, given whether it is a valid name, whether a running job of the same
-/// scope holds it, and the greatest run of that name the scope still holds (0: none).
+/// scope holds it, and the name's high-water mark in the scope: the greatest run ever issued for it, held or
+/// not (0: none), which only [`mark_raise`], [`mark_take`] and [`mark_restore`] move, and only upward.
 ///
 /// - LG1: an invalid name is `Bad`, a held name is `Taken`, and neither ever becomes a run.
-/// - LG2: the run is exactly one more than the last, so a name's runs are 1, 2, 3 and none is reused.
+/// - LG2: the run is exactly one more than the high-water mark, so a `(scope, name, run)` is never issued
+///   twice, whatever was removed, swept or restarted since (LG2-mark: the mark is monotonic).
 /// - LG2-live (the completeness half of LG1): a valid name no running job holds always gets its run, so a
 ///   refusal clears once the holder has ended.
-pub fn name_start(valid: bool, held: bool, last_run: u64) -> (r: NameStart)
+pub fn name_start(valid: bool, held: bool, mark: u64) -> (r: NameStart)
     ensures
         !valid ==> r == NameStart::Bad,
-        valid && (held || last_run == u64::MAX) ==> r == NameStart::Taken,
-        valid && !held && last_run < u64::MAX ==> r == NameStart::Run((last_run + 1) as u64),
+        valid && (held || mark == u64::MAX) ==> r == NameStart::Taken,
+        valid && !held && mark < u64::MAX ==> r == NameStart::Run((mark + 1) as u64),
 {
     if !valid && !cfg!(feature = "mut_name_bad_accepted") {
         return NameStart::Bad;
     }
-    if (held && !cfg!(feature = "mut_name_held_admitted")) || last_run == u64::MAX {
+    if (held && !cfg!(feature = "mut_name_held_admitted")) || mark == u64::MAX {
         return NameStart::Taken;
     }
     if cfg!(feature = "mut_name_run_reused") {
-        return NameStart::Run(if last_run == 0 { 1 } else { last_run });
+        return NameStart::Run(if mark == 0 { 1 } else { mark });
     }
-    NameStart::Run(last_run + 1)
+    NameStart::Run(mark + 1)
+}
+
+/// LG2-mark: a run of the name exists (it was issued, or a restart found it): the mark is the greater of the
+/// two, so it never falls and never trails a run that exists.
+pub fn mark_raise(mark: u64, run: u64) -> (r: u64)
+    ensures
+        r >= mark,
+        r >= run,
+        r == mark || r == run,
+{
+    if run > mark { run } else { mark }
+}
+
+/// LG2-mark: a run of the name leaves the table (a client's remove, the retention sweep), `held_last` being
+/// the greatest run the table still holds (0: none). The mark is what it was: a take never lowers it, so the
+/// name's next run is not one that was issued before.
+pub fn mark_take(mark: u64, held_last: u64) -> (r: u64)
+    ensures
+        r == mark,
+{
+    if cfg!(feature = "mut_mark_take_lowers") {
+        return held_last;
+    }
+    mark
+}
+
+/// LG2-mark: a restart reads the mark the ledger kept (`saved`, which outlives the rows of removed jobs) and the
+/// greatest run of the name among the rows it holds. The mark it continues from is at least both, so a restart
+/// never forgets a run that was removed before it.
+pub fn mark_restore(saved: u64, row_run: u64) -> (r: u64)
+    ensures
+        r >= saved,
+        r >= row_run,
+        r == saved || r == row_run,
+{
+    if cfg!(feature = "mut_mark_restart_forgets") {
+        return row_run;
+    }
+    if row_run > saved { row_run } else { saved }
+}
+
+/// LG2-claim: whether a start makes its claim durable before it spawns anything. A start with a key claims its
+/// intent (K10); a start with a name claims its run, so a crash from the spawn on can never let a restart issue the
+/// run again, and the claim is on disk before any client can see the run. Neither: nothing to claim.
+pub fn claim_needed(keyed: bool, named: bool) -> (r: bool)
+    ensures
+        r <==> (keyed || named),
+{
+    if cfg!(feature = "mut_claim_skips_named") {
+        return keyed;
+    }
+    keyed || named
+}
+
+/// LG2-floor: the mark a name's next run counts from, given the name's own mark and the ledger's floor (the
+/// least a name's mark may be, raised when the ledger could not be read). Never below either.
+pub fn mark_floor(mark: u64, floor: u64) -> (r: u64)
+    ensures
+        r >= mark,
+        r >= floor,
+        r == mark || r == floor,
+{
+    if cfg!(feature = "mut_floor_ignored") {
+        return mark;
+    }
+    if floor > mark { floor } else { mark }
+}
+
+/// LG2-floor: whether a ledger's marks may be gone, so the floor is raised and the loss counted and logged: its table
+/// file is unreadable or does not parse (`file_bad`), its log cannot be read (`log_unreadable`), a record of its log
+/// that was not a cut-off last one did not hold together (`bad_record`: the acked marks after it are dropped), or the
+/// log exists with no table file (`file_missing && log_present`: the state was lost). A fresh start, no file and no
+/// log, is not a loss.
+pub fn ledger_lost(
+    file_bad: bool,
+    file_missing: bool,
+    log_present: bool,
+    log_unreadable: bool,
+    bad_record: bool,
+) -> (r: bool)
+    ensures
+        r <==> (file_bad || (file_missing && log_present) || log_unreadable || bad_record),
+        (!file_bad && !log_unreadable && !bad_record && !(file_missing && log_present)) ==> !r,
+{
+    if cfg!(feature = "mut_ledger_bad_record_silent") {
+        return file_bad || (file_missing && log_present) || log_unreadable;
+    }
+    if cfg!(feature = "mut_ledger_log_no_file_silent") {
+        return file_bad || log_unreadable || bad_record;
+    }
+    file_bad || (file_missing && log_present) || log_unreadable || bad_record
+}
+
+/// LG2-floor: the floor a ledger that cannot be read leaves: at least the floor it had and at least the wall clock
+/// `now_ms` (milliseconds since the epoch). A name's runs are serialized (a running name is held) and each named
+/// start costs at least one fsync, so a name issues fewer than one run per millisecond, and its runs stay below a
+/// millisecond clock. This holds as long as the guest wall clock does not move backwards across the loss; that
+/// is the assumption uniqueness after a loss relies on, and the one this proof does not discharge. A name whose mark
+/// was lost counts on from above every run it ever had. Never lowered: a corrupt ledger raises the floor and never
+/// lowers a mark.
+pub fn floor_unreadable(prev: u64, now_ms: u64) -> (r: u64)
+    ensures
+        r >= prev,
+        r >= now_ms,
+        r == prev || r == now_ms,
+{
+    if cfg!(feature = "mut_corrupt_ledger_lowers") {
+        return prev;
+    }
+    if now_ms > prev { now_ms } else { prev }
+}
+
+/// LG2, LG2-floor: [`name_start`] over the floored mark. A run it issues is strictly above the name's mark and the
+/// floor, so a `(scope, name, run)` is not issued twice, whatever the ledger lost.
+pub fn floored_start(valid: bool, held: bool, mark: u64, floor: u64) -> (r: NameStart)
+    ensures
+        r is Run ==> r->Run_0 > mark && r->Run_0 > floor,
+        !valid ==> r == NameStart::Bad,
+{
+    name_start(valid, held, mark_floor(mark, floor))
 }
 
 /// LG3, LG3-live: whether a start's `retain_bytes` is taken: at least the floor (the server's own retention) and

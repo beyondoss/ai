@@ -332,6 +332,40 @@ async fn a_cursor_resumes_with_no_duplicate_and_no_line_missing() {
     assert_eq!(junk.status, 400);
 }
 
+/// LG2-mark (L7): a cursor taken during run 1 of a name, read after run 1 was removed and the name started again,
+/// never takes a line of the new run for an old one. The new run is run 2 (never 1 again), so its first line is
+/// `(web, 2, stdout, 0)`, not the `(web, 1, stdout, 0)` the cursor was past; the read says the run started and
+/// gives every line of it. Red under `mut_mark_take_lowers` and `mut_name_run_reused` (the new run is run 1, and
+/// a consumer that keeps `(scope, name, run, stream, offset)` drops its lines).
+#[tokio::test]
+async fn a_cursor_of_a_removed_run_never_continues_into_the_next() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "web", &counted("web", 50, false)).await;
+    ended(a, "s", &["web"]).await;
+    let old = logs(a, json!({ "scope": "s" })).await;
+    exactly("old", &numbers(&old.lines, "web"), 1, 50);
+    assert!(old.lines.iter().all(|l| l["run"] == 1));
+    let cursor = old.cursor.clone().unwrap();
+    let r = op(
+        a,
+        json!({ "op": "remove", "scope": "s", "ids": ["log-web"] }),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    start(a, "web", &counted("web", 60, false)).await;
+    ended(a, "s", &["web"]).await;
+    let new = logs(a, json!({ "scope": "s", "cursor": cursor })).await;
+    assert!(
+        new.lines.iter().all(|l| l["run"] == 2),
+        "a line of the new run carries an old run number: {:?}",
+        new.lines.first()
+    );
+    exactly("new", &numbers(&new.lines, "web"), 1, 60);
+    assert_eq!(new.lines[0]["offset"], 0);
+    assert_eq!(kinds(&new.events, "started").len(), 1, "{:?}", new.events);
+}
+
 /// LOG4 (follow): a follower cut at random points and resumed by the last cursor frame it saw sees every line
 /// once, new lines as they are written (no polling: the follow is woken by the write).
 #[tokio::test]

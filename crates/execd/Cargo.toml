@@ -35,6 +35,29 @@ mut_name_held_admitted = [
 mut_name_run_reused = [
   "beyond-execd-jobs/mut_name_run_reused",
 ] # a start's run repeats the last one's (LG2)
+mut_mark_take_lowers = [
+  "beyond-execd-jobs/mut_mark_take_lowers",
+] # a take (remove, sweep) lowers a name's high-water mark to the greatest run still held (LG2)
+mut_mark_restart_forgets = [
+  "beyond-execd-jobs/mut_mark_restart_forgets",
+] # a restart continues from the rows it holds, not the mark the ledger kept (LG2)
+mut_claim_skips_named = [
+  "beyond-execd-jobs/mut_claim_skips_named",
+] # a named start without a key does not claim its run before it spawns (LG2)
+mut_floor_ignored = [
+  "beyond-execd-jobs/mut_floor_ignored",
+] # a start counts from the name's mark, not the ledger's floor (LG2)
+mut_corrupt_ledger_lowers = [
+  "beyond-execd-jobs/mut_corrupt_ledger_lowers",
+] # a ledger that cannot be read leaves the floor as it was (LG2)
+mut_ledger_bad_record_silent = [
+  "beyond-execd-jobs/mut_ledger_bad_record_silent",
+] # a bad record in the middle of a log drops the marks after it without counting a loss (LG2)
+mut_ledger_log_no_file_silent = [
+  "beyond-execd-jobs/mut_ledger_log_no_file_silent",
+] # a log with no table file drops its marks without counting a loss (LG2)
+mut_floor_uses_seconds = [] # the floor a lost ledger leaves is the wall clock in seconds, not milliseconds (LG2)
+mut_ledger_replace_no_dir_fsync = [] # a replaced ledger file's rename is not followed by a sync of the directory (LG2)
 mut_retain_below_floor = [
   "beyond-execd-jobs/mut_retain_below_floor",
 ] # a retention under the floor is taken (LG3)
