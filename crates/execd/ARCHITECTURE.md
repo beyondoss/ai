@@ -761,7 +761,9 @@ file was written (spawn, the shell's exit, the end, `keep`, removal), never mark
 log is folded into a new `execd-jobs.json` when it outgrows the table ("the ledger", under retention, has the cost and the
 guarantees). A new execd reads both before it serves (`jobs::recover`) — the file, then the log's records over it, up to the
 first that does not hold together — and asks the pure `job_kernel::recover(state, alive, now)` what each job becomes, where
-`alive` is whether any process of the group or carrying the mark runs:
+`alive` is whether any process of the group or carrying the mark runs, and never true for a row another boot saved
+(`alive_in_boot`, R3b: each row names the boot that wrote it, `/proc/sys/kernel/random/boot_id`; a cold boot ends every
+process, and the group number may be an unrelated group's, so a different boot's row is `gone` whatever the OS says):
 
 | saved                    | group | becomes                                                                        |
 | ------------------------ | ----- | ------------------------------------------------------------------------------ |
@@ -776,7 +778,7 @@ before its log) is dropped, which costs nothing because the file it names alread
 
 R5: recovering what recovery returned changes nothing, so a restart during a restart is safe. Proven in Verus
 (`execd-jobs`, `recover` and `lemma_recover_idempotent`), run by production, and driven through the real binary by
-`tests/restart.rs`; four mutations (`mut_recover_drops_live`, `mut_recover_adopts_gone`, `mut_recover_reends_ended`,
+`tests/restart.rs`; five mutations (`mut_recover_drops_live`, `mut_recover_adopts_gone`, `mut_recover_trusts_other_boot`, `mut_recover_reends_ended`,
 `mut_recover_forgets_shell_status`) are red in both. A held start no one kept dies with its client, whose connection went
 with the old process: recovery sends it the same `Disconnect` any client leaving does.
 

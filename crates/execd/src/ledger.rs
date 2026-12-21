@@ -137,6 +137,30 @@ pub(crate) struct Entry {
     /// does not name a job cgroup kills what runs in it). Absent for an unfenced job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<String>,
+    /// The boot of the machine that saved this row ([`boot_id`]). A restart on another boot ends a row that was
+    /// running (R3b): its processes did not outlive the boot. Absent (a row of a writer that did not know it) or
+    /// unreadable is never the same boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+}
+
+/// The kernel's id of this boot (`/proc/sys/kernel/random/boot_id`), read once; `EXECD_BOOT_ID` stands in for
+/// it where a test needs another boot. `None` when it cannot be read (logged at ERROR): no row is then of this boot.
+pub(crate) fn boot_id() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        if let Ok(id) = std::env::var("EXECD_BOOT_ID") {
+            return Some(id);
+        }
+        match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            Ok(id) => Some(id.trim().to_string()),
+            Err(e) => {
+                tracing::error!(error = %e, "boot id unreadable: saved running jobs end at the next start");
+                None
+            }
+        }
+    })
+    .as_deref()
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -384,7 +408,13 @@ impl Entry {
                 }),
             },
             idem: idem.cloned(),
+            boot: boot_id().map(str::to_string),
         })
+    }
+
+    /// Whether this row was saved by this boot of the machine ([`boot_id`]).
+    pub fn same_boot(&self) -> bool {
+        self.boot.is_some() && self.boot.as_deref() == boot_id()
     }
 
     /// The kernel state this entry saved.

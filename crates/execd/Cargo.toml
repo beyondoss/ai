@@ -242,6 +242,9 @@ mut_recover_drops_live = [
 mut_recover_adopts_gone = [
   "beyond-execd-jobs/mut_recover_adopts_gone",
 ] # a restart adopts a job whose group is gone, so it never ends (R3)
+mut_recover_trusts_other_boot = [
+  "beyond-execd-jobs/mut_recover_trusts_other_boot",
+] # a restart adopts a job saved under another boot (R3b; `tests/restart.rs`)
 mut_recover_reends_ended = [
   "beyond-execd-jobs/mut_recover_reends_ended",
 ] # a restart drops an ended job whose group number is gone (R1)

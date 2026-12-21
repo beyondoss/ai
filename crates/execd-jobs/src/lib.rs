@@ -1238,6 +1238,22 @@ pub open spec fn keeper_status(k: Keeper) -> Option<(i32, Option<i32>)> {
     }
 }
 
+/// R3b: whether a saved job's processes can still be running: only if the machine is the boot that saved
+/// them (`same_boot`) and the OS finds them (`os_alive`). A different boot (a sandbox woken from a memory-loss
+/// sleep boots again) kills every process, and its group numbers are free to be anyone's, so the OS's answer
+/// about a group of another boot is never believed.
+pub fn alive_in_boot(same_boot: bool, os_alive: bool) -> (r: bool)
+    ensures
+        r == (same_boot && os_alive),
+        !same_boot ==> !r,
+{
+    if cfg!(feature = "mut_recover_trusts_other_boot") {
+        os_alive
+    } else {
+        same_boot && os_alive
+    }
+}
+
 /// R1-R5: what a saved job (`s`, as [`step`] left it and the ledger wrote it) becomes when execd
 /// starts again. `alive` is what the OS says: some process of the job's group, or carrying its
 /// mark, is still running. `keeper` is what its terminal's keeper said (`NotTerminal` for a job
@@ -1248,6 +1264,9 @@ pub open spec fn keeper_status(k: Keeper) -> Option<(i32, Option<i32>)> {
 /// - R2: a job whose group is alive is adopted as saved: its phase and its shell's saved status stay.
 /// - R3: a job whose group is gone ends at once, with its shell's saved status, else the status its
 ///   keeper wrote (a terminal's), else [`LOST_CODE`]: never a status no one saw.
+/// - R3b ([`alive_in_boot`]): a job saved under another boot of the machine is gone, whatever the OS says of its
+///   group number: the processes did not outlive the boot, and the number may be another job's now. The caller
+///   passes `alive_in_boot(..)` as `alive`; a group of another boot is never adopted nor signalled.
 /// - R4: a job that never had a group, or was removed, is not in the table.
 /// - R5 ([`lemma_recover_idempotent`]): recovering what recovery returned changes nothing (a
 ///   restart during a restart).
