@@ -3572,7 +3572,13 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
     for e in saved {
         // The job's cgroup, if the ledger names one that is still there: its members are the job's,
         // wherever they went. A job whose cgroup is gone is unfenced from here.
-        let held = e.fence.as_deref().and_then(|p| fence::adopt(&e.mark, p));
+        // R3b: a row of another boot has no processes: whatever the scan below finds under its group number is not the job's.
+        let same_boot = e.same_boot();
+        let held = e
+            .fence
+            .as_deref()
+            .filter(|_| same_boot)
+            .and_then(|p| fence::adopt(&e.mark, p));
         if let (Some(f), Some(t)) = (&held, &e.term) {
             f.set_keeper(t.keeper_pid);
         }
@@ -3581,7 +3587,10 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         } else {
             e.fence.clone()
         };
-        let alive = may_be_alive(e.phase) && !proc::job_members(saved_pgid(&e), &e.mark).is_empty();
+        let alive = kernel::alive_in_boot(
+            same_boot,
+            may_be_alive(e.phase) && !proc::job_members(saved_pgid(&e), &e.mark).is_empty(),
+        );
         // A terminal's keeper, asked while its group lives: it answers (and is the keeper this
         // execd must trust: its pid and uid are checked) or it is gone, and it may have left the
         // shell's status.

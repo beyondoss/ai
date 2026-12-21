@@ -586,3 +586,62 @@ async fn a_link_swapped_in_after_start_is_not_followed() {
     .await;
     until(a1, "w", "ended").await;
 }
+
+/// R3b: a job saved running by another boot of the machine is ended `-1` at the next start, whatever the OS says of
+/// its group number (after a boot the number may be an unrelated group's): not adopted, and the group never signalled.
+/// A restart on the same boot still adopts it (R2). Red under `mut_recover_trusts_other_boot`.
+#[tokio::test]
+async fn a_job_saved_running_by_another_boot_ends_lost_and_its_group_is_left_alone() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-a")]);
+    let a1 = SocketAddr::V4(first.addr);
+    let pgid = start(a1, "live", "exec sleep 300").await;
+    saved_running(&s, "live").await;
+    crash(&mut first);
+
+    // The same boot: adopted.
+    let mut same = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-a")]);
+    let a2 = SocketAddr::V4(same.addr);
+    assert_eq!(state_of(a2, "live").await.unwrap().0, "running");
+    crash(&mut same);
+
+    // Another boot: the group is still there (a stand-in for a number another job took), and it is ended
+    // `-1` without a signal.
+    let other = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
+    let a3 = SocketAddr::V4(other.addr);
+    assert_eq!(
+        state_of(a3, "live").await.unwrap(),
+        ("ended".to_string(), json!(-1))
+    );
+    let signalled = std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .status()
+        .unwrap();
+    assert!(signalled.success(), "group {pgid} was signalled or is gone");
+    std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .status()
+        .unwrap();
+}
+
+/// The ledger on disk holds job `id` as running.
+async fn saved_running(dir: &std::path::Path, id: &str) {
+    let id_at = format!("\"id\":\"{id}\"");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(f.path()).unwrap_or_default()).into_owned();
+            if text
+                .split("\"scope\"")
+                .any(|row| row.contains(&id_at) && row.contains("\"phase\":\"running\""))
+            {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "{id} never reached the ledger");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
