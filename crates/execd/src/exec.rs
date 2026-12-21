@@ -344,6 +344,49 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
     resp
 }
 
+/// Start the one-shot `cmd`. Fenced (`fence` is its cgroup), it is born in the cgroup: `clone3` into
+/// it, which costs no write of its own pid (that write is the bulk of what a fence cost a command).
+/// Where the kernel refuses that, the child writes itself in before it execs, as a job's does;
+/// where even that cannot be, or no cgroup could be made, it runs unfenced.
+fn spawn_oneshot(
+    cmd: &mut std::process::Command,
+    mark: &str,
+    cg: Option<&fence::Fence>,
+    stdin_piped: bool,
+) -> std::io::Result<proc::Proc> {
+    // Set once the kernel has refused `clone3`: it will again, so the next command goes straight to
+    // the write.
+    static CLONE3_REFUSED: AtomicBool = AtomicBool::new(false);
+    let Some(f) = cg else {
+        return proc::spawn(cmd);
+    };
+    if !CLONE3_REFUSED.load(Ordering::Relaxed) {
+        match f.dir_fd() {
+            Ok(fd) => match proc::spawn_into(cmd, fd, stdin_piped) {
+                Ok(p) => return Ok(p),
+                Err(execd_cgroup::SpawnError::Failed(e)) => return Err(e),
+                Err(execd_cgroup::SpawnError::Refused(e)) => {
+                    CLONE3_REFUSED.store(true, Ordering::Relaxed);
+                    crate::log_warn!(
+                        "commands are born in their cgroup by a write: clone3 is refused: {e}"
+                    );
+                }
+            },
+            Err(e) => {
+                crate::log_warn!("a command is not born in its cgroup: cannot open it: {e}");
+            }
+        }
+    }
+    match f.procs_for_child() {
+        Ok(p) => execd_cgroup::enter_on_spawn(cmd, p),
+        Err(e) => {
+            crate::log_warn!("a command is not fenced by a cgroup: cannot open cgroup.procs: {e}");
+            fence::give_back(mark);
+        }
+    }
+    proc::spawn(cmd)
+}
+
 /// A refusal the run itself makes: the RPC's `{"error":"sentence"}`, or REST's error object.
 fn refuse(req: &Request, status: u16, code: &'static str, msg: &str) -> Resp {
     if req.rest {
@@ -379,18 +422,9 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // reaches a command, so there is no mark to find the rest by.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
     let _fence = fence::Lease(&mark);
-    if let Ok(f) = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
-        match f.procs_for_child() {
-            Ok(p) => execd_cgroup::enter_on_spawn(&mut cmd, p),
-            Err(e) => {
-                crate::log_warn!(
-                    "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
-                );
-                fence::give_back(&mark);
-            }
-        }
-    }
-    let mut proc = match proc::spawn(&mut cmd) {
+    let leased = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark).ok();
+    let spawned = spawn_oneshot(&mut cmd, &mark, leased.as_deref(), stdin.is_some());
+    let mut proc = match spawned {
         Ok(p) => p,
         // `Argument list too long` lands here: an ordinary result, as a shell reports it.
         Err(e) => {

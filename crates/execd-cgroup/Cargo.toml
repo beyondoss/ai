@@ -4,7 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "The one unsafe step of execd's job fence: a child writes its own pid into its cgroup between fork and exec"
+description = "The unsafe steps of execd's fence: a child born in its cgroup (clone3 into it, or a write of its own pid between fork and exec)"
+
+[dependencies]
+libc = "0.2"
 
 [lib]
 name = "execd_cgroup"

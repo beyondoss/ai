@@ -162,6 +162,66 @@ impl Proc {
     }
 }
 
+/// The child `pid`, leading group `pgid`, is execd's: its status goes down the returned channel, and
+/// its group is held. Called with [`SPAWNING`] held shared.
+fn register(pid: u32, pgid: i32) -> (oneshot::Receiver<ExitStatus>, u64) {
+    let (tx, exit) = oneshot::channel();
+    children().as_mut().map(|m| m.insert(pid, tx));
+    let sp = SPAWNS.fetch_add(1, Ordering::Relaxed);
+    if let Some(h) = held_groups().as_mut() {
+        h.insert(pgid, sp);
+    }
+    (exit, sp)
+}
+
+/// Spawn `cmd`'s program as a one-shot's child, born in the cgroup `cgroup` (a clone into it, with
+/// no write of its own pid: [`execd_cgroup::spawn_into`]), leading a new process group. The same
+/// registration as [`spawn`].
+pub(crate) fn spawn_into(
+    cmd: &std::process::Command,
+    cgroup: std::os::fd::BorrowedFd<'_>,
+    stdin_piped: bool,
+) -> Result<Proc, execd_cgroup::SpawnError> {
+    use execd_cgroup::SpawnError::Failed;
+    let _spawning = SPAWNING
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = execd_cgroup::spawn_into(cmd, cgroup, stdin_piped)?;
+    // Pids are below 2^22: this holds. If it did not, the child is in a cgroup that is killed
+    // when the lease is given back, and the caller is told.
+    let Ok(pgid) = i32::try_from(c.pid) else {
+        return Err(Failed(io::Error::other(format!(
+            "pid {} is out of range",
+            c.pid
+        ))));
+    };
+    let (exit, sp) = register(c.pid, pgid);
+    let pipes = (|| -> io::Result<_> {
+        Ok((
+            c.stdin
+                .map(tokio::process::ChildStdin::from_std)
+                .transpose()?,
+            tokio::process::ChildStdout::from_std(c.stdout)?,
+            tokio::process::ChildStderr::from_std(c.stderr)?,
+        ))
+    })();
+    match pipes {
+        Ok((stdin, stdout, stderr)) => Ok(Proc {
+            stdin,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
+            pgid,
+            sp,
+            exit,
+            done: None,
+        }),
+        Err(e) => {
+            // Registered, so the reaper collects it once it is dead; the lease's kill makes it so.
+            Err(Failed(e))
+        }
+    }
+}
+
 /// Spawn `cmd` as the leader of a new process group.
 ///
 /// [`SPAWNING`] is held shared across the spawn, so the reaper cannot collect the child before it
@@ -182,12 +242,7 @@ pub(crate) fn spawn(cmd: &mut std::process::Command) -> io::Result<Proc> {
         let _ = child.wait();
         return Err(io::Error::other(format!("pid {pid} is out of range")));
     };
-    let (tx, exit) = oneshot::channel();
-    children().as_mut().map(|m| m.insert(pid, tx));
-    let sp = SPAWNS.fetch_add(1, Ordering::Relaxed);
-    if let Some(h) = held_groups().as_mut() {
-        h.insert(pgid, sp);
-    }
+    let (exit, sp) = register(pid, pgid);
     let pipes = (|| -> io::Result<_> {
         Ok((
             child
