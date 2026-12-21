@@ -107,7 +107,7 @@ impl super::Job {
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
         let mut o = self.output.try_lock().expect("unshared");
         o.ring.push(data, stderr);
-        (self.base, self.end) = (o.ring.base, o.ring.end());
+        (self.out_base, self.out_end) = (o.ring.base, o.ring.end());
     }
 
     pub(crate) fn window(&self, offset: u64, max: usize) -> Window {

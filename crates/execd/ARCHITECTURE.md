@@ -818,20 +818,20 @@ that holds the output open past its job's end costs nothing. A restarted execd o
 exact byte it stopped at (X1-X3, below), so what the job wrote while execd was down, on each stream and labelled, is read back.
 
 **A job's output has its own lock, and no I/O happens under a cell's** (`jobs/output.rs`). The ring, the time index, the journal and the spool
-are one `Output` behind an async mutex. The job's cell keeps only memory: the kernel state, the streams, and the output's `base` and `end` as
+are one `Output` behind an async mutex. The job's cell keeps only memory: the kernel state, the streams, and the output's `out_base` and `out_end` as
 last published. **Lock order: map, then cell; output, then cell; a cell's lock is a leaf** (nothing holding a cell or the map takes an output).
 The runtime thread only ever *awaits* an output lock; a thread blocks on it (`output::lock_blocking`). This matters because the one runtime
 thread takes every cell's lock (`Jobs::alive`, `list`): a write that never returned under a cell would stop the whole server.
 
-- The tail takes the output, asks the kernel's `Push` of the cell, lets the cell go, writes times, ring and journal, then publishes `base` and
-  `end` to the cell. Publishing comes after the journal, so no client learns of a byte a restart could put at another offset, and a published
-  `end` always has its bytes behind it.
+- The tail takes the output, asks the kernel's `Push` of the cell, lets the cell go, writes times, ring and journal, then publishes `out_base` and
+  `out_end` to the cell. Publishing comes after the journal, so no client learns of a byte a restart could put at another offset, and a published
+  `out_end` always has its bytes behind it.
 - `read`, a stream and `logs` answer from the cell alone when there are no bytes to send. Otherwise they await the output and look at the cell
   again (under the output's lock its numbers are the ring's). Bytes in the unfinished chunk are copied on the runtime; a window with bytes on
   disk is read on a thread of its own (`output::read`), and a stream reads up to 512 KiB a hop (`READ_AHEAD`) and cuts its frames from
   that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is stuck waits, and only it does; a stream keeps
   sending heartbeats while it waits.
-- A removal and the retention mark the cell (`removed`, `tombstoned` with `base = end`) and delete the files on a thread, under the output's
+- A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
 
 `tests/faults.rs` holds one job's journal write, chunk write and chunk read and is served `list`, another job's `read` and `/livez`

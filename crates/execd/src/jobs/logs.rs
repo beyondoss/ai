@@ -302,8 +302,11 @@ impl Src {
                 self.gone = true;
                 return false;
             }
-            let behind = !matches!(cursor_resume(self.at, j.base, j.end), Cursor::Next(_));
-            if !behind && self.at >= j.end && !(self.fin.is_none() && j.k.ended()) {
+            let behind = !matches!(
+                cursor_resume(self.at, j.out_base, j.out_end),
+                Cursor::Next(_)
+            );
+            if !behind && self.at >= j.out_end && !(self.fin.is_none() && j.k.ended()) {
                 drop(j);
                 self.caught_up();
                 return false;
@@ -317,7 +320,7 @@ impl Src {
                 self.gone = true;
                 return false;
             }
-            (j.base, j.end, j.k.started)
+            (j.out_base, j.out_end, j.k.started)
         };
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
@@ -351,7 +354,7 @@ impl Src {
             let done = {
                 let j = locked(&self.cell);
                 // The end as the output's holder left it: a job ends only after its last byte is published.
-                (j.k.ended() && self.at >= j.end).then(|| (j.k.named().1, j.k.signal()))
+                (j.k.ended() && self.at >= j.out_end).then(|| (j.k.named().1, j.k.signal()))
             };
             if let Some((code, signal)) = done {
                 self.finish((&out.times, started), w, code, signal);
@@ -707,7 +710,7 @@ impl Reader {
             let given = self.cin.get(&j.mark).copied();
             let below = given.map_or([0, 0], |(o, e, _, _)| [o, e]);
             let cut = given.map_or([false; 2], |g| g.3);
-            let end = j.end;
+            let end = j.out_end;
             for (s, &b) in below.iter().enumerate() {
                 if self.want.stream[s] && b > end {
                     return Err(format!(
@@ -1161,8 +1164,8 @@ mod tests {
             last: false,
             retain: 1024,
             argv: Argv::default(),
-            base: 0,
-            end: 0,
+            out_base: 0,
+            out_end: 0,
             output: Output::new(ring).shared(),
             spool_dir: None,
             k,

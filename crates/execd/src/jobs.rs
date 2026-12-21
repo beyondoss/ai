@@ -93,9 +93,9 @@ pub(crate) struct Job {
     /// What the job runs, as `list` reports it.
     argv: Argv,
     /// The offsets of the first byte its output holds and of the next one, as the holder of `output`'s lock
-    /// last published them: every byte in `base..end` is readable there.
-    base: u64,
-    end: u64,
+    /// last published them: every byte in `out_base..out_end` is readable there.
+    out_base: u64,
+    out_end: u64,
     /// The output itself ([`output`]): never locked with this cell's lock held.
     output: output::Shared,
     /// Its spool's directory, which the ledger records, while it has one.
@@ -333,7 +333,7 @@ impl Jobs {
                     j.fence.as_deref(),
                     &j.k,
                     j.spool_dir.as_deref(),
-                    j.tombstoned.then_some(j.end),
+                    j.tombstoned.then_some(j.out_end),
                     keeper,
                     j.idem.as_ref(),
                 )
@@ -700,7 +700,7 @@ fn decide(j: &Job, now: u64, ret: &Retention, p: Pressure) -> Step {
     let entry_due = !kept_last && ret.entry_ms > 0 && age_ms >= ret.entry_ms;
     // Output first, whatever the numbers say: an entry deadline never lets output outlive it.
     let output_due = entry_due || (!kept_last && ret.output_ms > 0 && age_ms >= ret.output_ms);
-    let holds = j.base < j.end || j.spool_dir.is_some();
+    let holds = j.out_base < j.out_end || j.spool_dir.is_some();
     let keyed = j.idem.is_some() && !cfg!(feature = "mut_retention_reaps_keyed");
     let reap = if entry_due {
         Some(Why::EntryTtl)
@@ -801,9 +801,9 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
         let j = locked(cell);
         if j.k.ended() {
             count += 1;
-            bytes += j.end - j.base;
+            bytes += j.out_end - j.out_base;
             if j.last && j.name.is_some() {
-                last_bytes += j.end - j.base;
+                last_bytes += j.out_end - j.out_base;
             }
         }
     }
@@ -830,7 +830,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                     over_last: ret.bytes == 0 && last_bytes > LAST_RUNS_BYTES_MAX,
                 },
             );
-            let freed = j.end - j.base;
+            let freed = j.out_end - j.out_base;
             let was_last = j.last && j.name.is_some();
             match step {
                 Step::Keep(why) => {
@@ -849,7 +849,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                 }
                 Step::Tombstone(why) => {
                     // A read is a gap from here; the bytes go with the files, below.
-                    j.base = j.end;
+                    j.out_base = j.out_end;
                     j.spool_dir = None;
                     j.tombstoned = true;
                     outputs.push(j.output.clone());
@@ -997,7 +997,7 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Inst
             // Kept until the next run of its name: no deadline of its own (`decide`).
             continue;
         }
-        let holds = j.base < j.end || j.spool_dir.is_some();
+        let holds = j.out_base < j.out_end || j.spool_dir.is_some();
         let mut deadlines = Vec::with_capacity(2);
         if holds && ret.output_ms > 0 {
             deadlines.push(ret.output_ms);
@@ -1081,8 +1081,8 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         mark: &j.mark,
         name: j.name.as_deref(),
         num: j.k.num(),
-        output_end: j.end,
-        output_start: j.base,
+        output_end: j.out_end,
+        output_start: j.out_base,
         pty: pty_of(j),
         run: j.run,
         seen: j.k.seen,
@@ -1105,7 +1105,7 @@ fn status_of(j: &Job) -> Status {
     let (state, code) = state_of(j);
     Status {
         code,
-        end: j.end,
+        end: j.out_end,
         pty: pty_of(j),
         signal: j.k.signal(),
         state,
@@ -1142,7 +1142,7 @@ async fn read_job(
 ) -> Option<Result<Bytes, serde_json::Error>> {
     let gone = || Some(Ok(Bytes::from_static(answer::GONE)));
     let empty = |j: &Job| {
-        let (from, want) = execd_ring::window(offset, j.base, j.end, max);
+        let (from, want) = execd_ring::window(offset, j.out_base, j.out_end, max);
         (want == 0).then(|| read_answer(status_of(j), (from, Vec::new(), Vec::new())))
     };
     let out = {
@@ -1831,7 +1831,7 @@ async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> 
                     return Refused::NoJob.resp();
                 }
                 let ok = kernel::mark_ok(&job.mark, &j.mark);
-                match kernel::attach_plan(ok, output, job.offset, j.end) {
+                match kernel::attach_plan(ok, output, job.offset, j.out_end) {
                     Attach::Refuse => None,
                     Attach::Stream { from } => Some((
                         from,
@@ -2689,8 +2689,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
                                 command: req.command.clone(),
                                 args: req.args.clone(),
                             },
-                            base: 0,
-                            end: 0,
+                            out_base: 0,
+                            out_end: 0,
                             output: Output::new(Ring::new(
                                 retain,
                                 ctx.spool.new_job(),
@@ -3439,8 +3439,8 @@ impl Tailing {
     fn publish(&self, out: &Output) {
         let mut j = locked(&self.cell);
         if !j.tombstoned {
-            j.base = out.ring.base;
-            j.end = out.ring.end();
+            j.out_base = out.ring.base;
+            j.out_end = out.ring.end();
         }
     }
 }
@@ -3824,8 +3824,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                 command: e.command.clone(),
                 args: e.args.clone(),
             },
-            base: out.base,
-            end: out.end(),
+            out_base: out.base,
+            out_end: out.end(),
             output: Output {
                 ring: out,
                 times,
@@ -4285,10 +4285,10 @@ async fn follow(
                 None => break Next::Missing,
                 Some(cell) => {
                     let j = locked(&cell);
-                    let total = j.end;
+                    let total = j.out_end;
                     // A status-only stream is never behind: it sends no bytes and no gap (M7).
                     let (at, frame) =
-                        kernel::stream_next(output, &j.k, sent, j.base, total, shell_told);
+                        kernel::stream_next(output, &j.k, sent, j.out_base, total, shell_told);
                     match (frame, &held) {
                         (Follow::Data, None) if !covers(&ahead, at) => j.output.clone(),
                         (Follow::Data, _) => {
@@ -4296,7 +4296,7 @@ async fn follow(
                             break Next::Data(total);
                         }
                         (Follow::Gap(n), _) => {
-                            sent = j.base;
+                            sent = j.out_base;
                             break Next::Frame(frame::json(&json!({ "gap": n })));
                         }
                         (Follow::ShellExit(c), _) => {
@@ -4476,8 +4476,8 @@ mod retention_policy_tests {
             last: false,
             retain: 1024,
             argv: Argv::default(),
-            base: 0,
-            end: 0,
+            out_base: 0,
+            out_end: 0,
             // A ring that touches no file until something is pushed into it.
             output: Output::new(Ring::new(
                 1024,
@@ -4828,8 +4828,8 @@ mod answer_tests {
             "fenced": j.fence.is_some(),
             "command": j.argv.command,
             "args": j.argv.args,
-            "outputStart": j.base,
-            "outputEnd": j.end,
+            "outputStart": j.out_base,
+            "outputEnd": j.out_end,
             "state": state,
             "code": code,
             "kept": j.k.kept(),
@@ -4852,7 +4852,7 @@ mod answer_tests {
             "state": state,
             "code": code,
             "offset": from,
-            "end": j.end,
+            "end": j.out_end,
             "data": base64::engine::general_purpose::STANDARD.encode(&data),
         });
         if !ranges.is_empty() {
@@ -4885,8 +4885,8 @@ mod answer_tests {
                 command: "bash".into(),
                 args: vec!["-lc".into(), "cargo test --workspace".into()],
             },
-            base: 0,
-            end: 0,
+            out_base: 0,
+            out_end: 0,
             // A ring that touches no file until a chunk is full.
             output: Output::new(Ring::new(
                 1024,
@@ -4961,7 +4961,7 @@ mod answer_tests {
         j.k.phase = ended(3, None, 1_700_000_200);
         j.push(b"dropped\n", false);
         j.output.try_lock().unwrap().ring.evict_all();
-        j.base = j.end;
+        j.out_base = j.out_end;
         j.tombstoned = true;
         out.push(("tombstoned output", j));
 
@@ -5084,7 +5084,7 @@ mod answer_tests {
                 (2, 5),
                 (3, 7),
                 (u64::MAX, 64),
-                (j.end, 16),
+                (j.out_end, 16),
             ];
             for (offset, max) in windows {
                 let new = read_answer(status_of(&j), j.window(offset, max)).unwrap();
