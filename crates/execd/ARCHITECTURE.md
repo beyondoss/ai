@@ -922,6 +922,7 @@ every line it emits and `cursor_resume` decides where every job's read starts, a
 | LG5 a restart's index is sorted and ends before the ring's end | `index_load` | `mut_index_load_keeps_past_end` |
 | LG6 trimming keeps the entry that covers the ring's base | `index_cover` | `mut_index_cover_overdrops` |
 | LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live) | `cursor_resume` | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one` |
+| LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live) | `gap_cuts` | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment` |
 | LG8 the merge order is a strict total order over (time, name, run, offset) | `merge_lt`, `merge_pick`, `lemma_key_order` | `mut_merge_time_descending`, `mut_merge_ignores_run`, `mut_merge_pick_last` |
 | LG9 a job's own lines keep their order in the merge | `lemma_job_order` | (follows from LG4 and LG8) |
 | L10 the last run of a name is kept until the next run has started (`demoted_by`) | `decide`, `Job::last` | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`) |
@@ -960,8 +961,9 @@ of the line with ANSI escapes (CSI, OSC, two-byte) removed for the comparison (t
 number or boolean equals its text; a line that is not a JSON object never matches). A filtered line is consumed: the cursor
 passes it. `limit` ends the answer after that many lines, with the cursor frame that names them.
 
-**The cursor** is URL-safe base64 of `{"v":1,"j":{mark: [stdout_offset, stderr_offset, exited]}}`: for each stream the offset of
-the first line not yet given, and whether `exited` was told. A cursor frame follows every batch (about 32 KiB) and the end of
+**The cursor** is URL-safe base64 of `{"v":2,"j":{mark: [stdout_offset, stderr_offset, exited, [stdout_cut, stderr_cut]]}}`: for each
+stream the offset of the first line not yet given, whether `exited` was told, and per stream whether the offset is the ring's
+first byte inside a fragment being skipped whose gap was told (a resume skips to the next newline and does not tell the gap again). A cursor frame follows every batch (about 32 KiB) and the end of
 a non-follow answer, and names exactly what the batch gave: a client counts a line once the frame after it arrived. Marks
 name incarnations (so a restarted run is a different entry, and a cursor of another scope's job moves nothing); a removed job
 is not in the next cursor. A cursor that is not this encoding is `400`; one past a job's end `409`.
@@ -970,8 +972,10 @@ is not in the next cursor. A cursor that is not this encoding is `400`; one past
 every line is given: `code` (128 + N for a signal) and `signal`. `gap`: `cursor_resume(at, base, end)` said `Gap` (the ring
 evicted bytes the reader had not read): one event per eviction, before the next line, whose `bytes` is the distance from where
 the reader was to the first line it is given (the evicted bytes and the fragment of the line cut at the ring's edge, which
-is dropped: the ring cannot say where a line began before its base). A ring edge that falls on a line start therefore costs
-that one line, said in the gap's count.
+is dropped). The ring says whether a stream's evicted bytes ended on a newline (`Ring::line_start`, kept per chunk and folded in
+as chunks leave; a ring recovered from disk cannot say and answers no): when they did, the line at the base is served and the gap is
+exactly the evicted bytes (`gap_cuts`, LG11). Each gap is told once however a read is cut and resumed: a cursor taken after
+the gap, while a stream still skips its fragment, carries `cut`. A follow whose discovery fails ends with an `{"error": ...}` frame.
 
 **Follow** waits on `Jobs::changed`, the signal the tail bumps after every write and every start (the wake-up `attach`
 waits on): `mark_unchanged` before the round, `changed()` after it, so a write between them is not lost; it polls nothing.

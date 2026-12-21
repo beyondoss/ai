@@ -23,6 +23,33 @@ pub(crate) use kernel::RANGES_MAX;
 // The kernel's chunk is execd's frame, and its bits are one per byte.
 const _: () = assert!(kernel::CHUNK == FRAME_MAX && kernel::CHUNK == 8 * kernel::CHUNK_BITS);
 
+/// How the bytes of a stream end, for [`Ring::before`]: no byte, a byte that is not a newline (or unknown), a newline.
+const NONE: u8 = 0;
+const MID: u8 = 1;
+const NL: u8 = 2;
+
+/// How the stdout bytes and the stderr bytes of `chunk` end (`bits`: bit `i` set for a stderr byte `i`).
+fn ends_of(chunk: &[u8], bits: Option<&[u8]>) -> [u8; 2] {
+    let mut r = [NONE; 2];
+    let kind = |b: u8| if b == b'\n' { NL } else { MID };
+    let Some(bits) = bits else {
+        if let Some(&b) = chunk.last() {
+            r[0] = kind(b);
+        }
+        return r;
+    };
+    for i in (0..chunk.len()).rev() {
+        let e = bits.get(i / 8).is_some_and(|&v| v >> (i % 8) & 1 == 1);
+        if r[usize::from(e)] == NONE {
+            r[usize::from(e)] = kind(chunk[i]);
+            if r[0] != NONE && r[1] != NONE {
+                break;
+            }
+        }
+    }
+    r
+}
+
 /// The pack's name in a job's ring directory.
 const PACK: &str = "chunks";
 
@@ -108,6 +135,12 @@ pub(crate) struct Ring {
     warned_punch: bool,
     /// The directory is not this ring's to delete: its owner (a job's spool) removes it.
     keep: bool,
+    /// Per stream (stdout, stderr), how the bytes evicted so far end: [`NONE`] (none were ever evicted),
+    /// [`MID`] (the last one is not a newline, or this ring cannot tell: it was recovered) or [`NL`]. So the
+    /// stream's first byte held is a line start unless this is `MID` ([`Self::line_start`]).
+    before: [u8; 2],
+    /// The same, for each full chunk held, in order from `base`: folded into `before` as the chunk leaves.
+    ends: std::collections::VecDeque<[u8; 2]>,
     /// Keeps open the descriptor `dir` names, when it is a path through one (a job's spool).
     _hold: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
@@ -128,7 +161,26 @@ impl Ring {
             bits: Vec::new(),
             warned_punch: false,
             keep: false,
+            before: [NONE; 2],
+            ends: std::collections::VecDeque::new(),
             _hold: None,
+        }
+    }
+
+    /// Whether the first byte of stream `stderr` that this ring holds starts a line: the bytes evicted before
+    /// it did not end mid-line (and a ring recovered from disk, which cannot say, answers no).
+    pub fn line_start(&self, stderr: bool) -> bool {
+        self.before[usize::from(stderr)] != MID
+    }
+
+    /// The chunks leave: `ends` of each, then `more`, are what the evicted bytes end with.
+    fn fold_ends(&mut self, n: usize, more: [u8; 2]) {
+        for e in self.ends.drain(..n).chain(std::iter::once(more)) {
+            for (b, &x) in self.before.iter_mut().zip(&e) {
+                if x != NONE {
+                    *b = x;
+                }
+            }
         }
     }
 
@@ -200,6 +252,7 @@ impl Ring {
             }
             ring.base = low * FRAME_MAX as u64;
             ring.files = (top - low + 1) as usize;
+            ring.recovered();
             ring.made = true;
             junk.extend(have.iter().filter(|&&i| i < low).flat_map(|&i| {
                 [
@@ -220,6 +273,7 @@ impl Ring {
             }));
             ring.base = floor;
             ring.files = 0;
+            ring.recovered();
         }
         for j in junk {
             let _ = std::fs::remove_file(j);
@@ -311,6 +365,7 @@ impl Ring {
         let files = end.saturating_sub(base) / frame;
         ring.base = base;
         ring.files = files as usize;
+        ring.recovered();
         // A recovered chunk's bits are read: a hole is no bits, which is the same answer a chunk
         // that never had one gives. Recovering which strides have any would cost a seek each.
         ring.bits = vec![1; files as usize];
@@ -325,7 +380,16 @@ impl Ring {
     pub fn evicted(retain: usize, dir: PathBuf, end: u64) -> Self {
         let mut ring = Self::new(retain, dir, Layout::PerChunk);
         ring.base = end;
+        ring.recovered();
         ring
+    }
+
+    /// The ring's front was not seen being evicted: how the bytes before `base` end is not known, so the
+    /// first byte held is not claimed to start a line (a reader skips to the next newline, as it must when it
+    /// cannot tell).
+    fn recovered(&mut self) {
+        self.ends = std::iter::repeat_n([MID; 2], self.files).collect();
+        self.before = if self.base > 0 { [MID; 2] } else { [NONE; 2] };
     }
 
     /// Drop every byte the ring holds, in memory and on disk, keeping only the offset: `base` moves
@@ -348,6 +412,8 @@ impl Ring {
             Layout::Pack if self.made => files.push(self.dir.join(PACK)),
             Layout::Pack => {}
         }
+        let last = ends_of(&self.tail, self.tail_e.as_deref());
+        self.fold_ends(self.ends.len(), last);
         self.base = self.end();
         self.files = 0;
         self.bits.clear();
@@ -457,6 +523,7 @@ impl Ring {
                 }
                 None => None,
             };
+            let ends = ends_of(&self.tail[..FRAME_MAX], bits.as_deref());
             let made = self.made || spool::make_job_dir(&self.dir).is_ok();
             self.made = made;
             let wrote = made && self.write_chunk(at, bits.as_deref());
@@ -464,6 +531,9 @@ impl Ring {
             if !wrote {
                 // The disk refused it: what was held and this chunk read back as a gap.
                 self.forget_files();
+                self.fold_ends(self.ends.len(), ends);
+            } else {
+                self.ends.push_back(ends);
             }
             if wrote {
                 self.flushed += 1;
@@ -472,6 +542,7 @@ impl Ring {
         }
         for _ in 0..kernel::evict(self.files, self.tail.len(), self.retain) {
             self.evict_front();
+            self.fold_ends(1, [NONE; 2]);
             self.base += FRAME_MAX as u64;
             self.files -= 1;
         }

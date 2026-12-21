@@ -19,14 +19,17 @@
 //! line began; a line still open when the other stream's later line is ready does not hold it back (the merge
 //! never waits on a job that may not write a newline), so such a pair can come in completion order.
 //!
-//! **The cursor** is opaque: URL-safe base64 of `{"v":1,"j":{mark:[stdout_offset, stderr_offset, exited]}}`. An
+//! **The cursor** is opaque: URL-safe base64 of `{"v":2,"j":{mark:[stdout_offset, stderr_offset, exited, [stdout_cut, stderr_cut]]}}`. An
 //! offset is the first byte of the first line of that stream the reader has not been given, so every line the
 //! cursor names is delivered by the next read once, and none before it again. A cursor frame follows each batch
 //! of lines and events and names exactly what the batch gave (a client counts a line once the frame after it
 //! arrived). A resume goes through [`execd_jobs::logs::cursor_resume`]: a byte in the ring is read; one the ring
 //! evicted is one `gap` event whose `bytes` is the distance from where the reader was to the first line it is
-//! given (the evicted bytes and the fragment of the line that was cut at the ring's edge); one past the job's end
-//! is `409`. A cursor names jobs by mark, so a job that has gone is not in the next one.
+//! given (the evicted bytes and the fragment of the line that was cut at the ring's edge, which is only there when
+//! the ring says the evicted bytes of the stream ended mid-line: a line that begins at the ring's first byte is
+//! served, [`execd_jobs::logs::gap_cuts`]); one past the job's end is `409`. A cursor taken once a gap was told, while
+//! a stream is still skipping its fragment, names the ring's first byte with `cut` set, so a resume skips to the next
+//! newline and tells the gap no second time. A cursor names jobs by mark, so a job that has gone is not in the next one.
 //!
 //! **Events.** `started`: the first time this reader sees a run (no cursor entry for its mark). `gap`: above.
 //! `exited`: once, after the run's last line, with `code` (and `signal` when a signal killed it); the cursor says
@@ -43,7 +46,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Weak;
 
-use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, merge_pick};
+use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick};
 use memchr::memmem;
 use serde::Serialize;
 use serde_json::Map;
@@ -181,6 +184,8 @@ struct Src {
     saw: [bool; 2],
     /// Where the reader was when the ring evicted bytes it had not read, until the next line says how far the gap went.
     gap_from: Option<u64>,
+    /// Where the ring began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
+    gap_next: u64,
     events: Vec<Ev2>,
     exited: bool,
     /// The job has ended and every byte of its output is read: its code and signal.
@@ -210,6 +215,28 @@ impl Src {
         self.at.max(self.below[s])
     }
 
+    /// Whether stream `s`'s offset is inside a fragment being skipped whose gap has been told: a cursor taken now
+    /// says so, so a resume neither serves the fragment nor tells the gap again.
+    fn cut(&self, w: &Want, s: usize) -> bool {
+        w.stream[s] && self.skip[s] && self.gap_from.is_none()
+    }
+
+    /// The gap, told once the first line after it is known (`upto`: where that line starts). From here a skipping
+    /// stream's cursor is where the ring began, with `cut` set, not the offset before the gap.
+    fn announce_gap(&mut self, upto: u64) {
+        let Some(from) = self.gap_from.take() else {
+            return;
+        };
+        self.events.push(Ev2::Gap(upto.saturating_sub(from)));
+        if !cfg!(feature = "mut_logs_gap_repeats") {
+            for s in 0..2 {
+                if self.skip[s] {
+                    self.frag[s] = self.frag[s].max(self.gap_next);
+                }
+            }
+        }
+    }
+
     fn idle(&self, w: &Want) -> bool {
         (0..2).all(|s| !w.stream[s] || self.ready[s].is_empty())
     }
@@ -220,7 +247,11 @@ impl Src {
     }
 
     /// The ring evicted what this reader had not read: say so once, and begin at `next`.
-    fn evict(&mut self, w: &Want, next: u64) {
+    ///
+    /// `starts`: for each stream, whether the ring knows `next` begins one of its lines (`next` is the ring's
+    /// base and the evicted bytes of the stream ended on a newline). The reader drops a fragment only when
+    /// bytes were lost and the first byte held is not a line start ([`gap_cuts`]).
+    fn evict(&mut self, w: &Want, next: u64, starts: [bool; 2]) {
         let from = (0..2)
             .filter(|&s| w.stream[s])
             .map(|s| self.pos(w, s))
@@ -232,14 +263,26 @@ impl Src {
             }
             let p = self.pos(w, s);
             self.open[s] = None;
-            if p < next && !self.skip[s] {
-                self.skip[s] = true;
-                self.saw[s] = false;
-                self.frag[s] = p;
+            if p < next {
+                if gap_cuts(p, next, starts[s]) {
+                    if !self.skip[s] {
+                        self.skip[s] = true;
+                        self.saw[s] = false;
+                        self.frag[s] = p;
+                    }
+                } else {
+                    self.skip[s] = false;
+                }
             }
         }
         self.gap_from.get_or_insert(from);
+        self.gap_next = next;
         self.at = next;
+    }
+
+    /// For each stream, whether the ring knows its bytes begin a line at `at`: only the ring's base is known.
+    fn line_starts(j: &Job, at: u64) -> [bool; 2] {
+        [OUT, ERR].map(|s| at == j.out.base && j.out.line_start(s == ERR))
     }
 
     /// One ring read, under the job's lock. `true`: something was read or decided; `false`: nothing more now.
@@ -253,17 +296,17 @@ impl Src {
         let (base, end) = (j.out.base, j.out.end());
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
-            Cursor::Gap { next, .. } => self.evict(w, next),
+            Cursor::Gap { next, .. } => self.evict(w, next, Self::line_starts(&j, next)),
             // A cursor past the end was refused at the open; the ring never shrinks, so this is a job that restarted
             // from nothing. Begin at what it has.
-            Cursor::Ahead => self.evict(w, base),
+            Cursor::Ahead => self.evict(w, base, Self::line_starts(&j, base)),
         }
         let mut progressed = false;
         if self.at < end {
             let (from, data, ranges) = j.out.read(self.at, CHUNK);
             if data.is_empty() {
                 // The chunk went away under the read: what is left of it is evicted.
-                self.evict(w, end);
+                self.evict(w, end, [false; 2]);
             } else {
                 self.feed(&j, w, from, data, &ranges);
             }
@@ -382,9 +425,7 @@ impl Src {
 
     /// One line (or part) is whole: time it, apply the filters, queue it.
     fn close(&mut self, j: &Job, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
-        if let Some(from) = self.gap_from.take() {
-            self.events.push(Ev2::Gap(start.saturating_sub(from)));
-        }
+        self.announce_gap(start);
         if !w.keep(&text) {
             return;
         }
@@ -408,9 +449,7 @@ impl Src {
                 self.split(j, w, s, o.start, Bytes::from(o.buf));
             }
         }
-        if let Some(from) = self.gap_from.take() {
-            self.events.push(Ev2::Gap(self.at.saturating_sub(from)));
-        }
+        self.announce_gap(self.at);
         let (_, code) = j.k.named();
         self.fin = Some((code.unwrap_or(-1), j.k.signal()));
     }
@@ -420,11 +459,16 @@ fn usize_of(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
+/// What a cursor says of one job: each stream's offset, whether the job's end was told, and for each stream
+/// whether its offset is inside a line the reader is skipping (the fragment of a line cut at the ring's edge,
+/// whose gap has been told): a resume skips to the next newline first and does not tell the gap again.
+type Given = (u64, u64, bool, [bool; 2]);
+
 /// The cursor on the wire.
 #[derive(Serialize, Deserialize)]
 struct CursorDoc {
     v: u8,
-    j: BTreeMap<String, (u64, u64, bool)>,
+    j: BTreeMap<String, Given>,
 }
 
 fn encode_cursor(srcs: &[Src], w: &Want) -> String {
@@ -432,20 +476,30 @@ fn encode_cursor(srcs: &[Src], w: &Want) -> String {
     let j = srcs
         .iter()
         .filter(|s| !s.gone)
-        .map(|s| (s.mark.clone(), (s.pos(w, OUT), s.pos(w, ERR), s.exited)))
+        .map(|s| {
+            (
+                s.mark.clone(),
+                (
+                    s.pos(w, OUT),
+                    s.pos(w, ERR),
+                    s.exited,
+                    [s.cut(w, OUT), s.cut(w, ERR)],
+                ),
+            )
+        })
         .collect();
-    let doc = CursorDoc { v: 1, j };
+    let doc = CursorDoc { v: 2, j };
     let raw = serde_json::to_vec(&doc).unwrap_or_default();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
 }
 
-fn decode_cursor(text: &str) -> Option<HashMap<String, (u64, u64, bool)>> {
+fn decode_cursor(text: &str) -> Option<HashMap<String, Given>> {
     use base64::Engine as _;
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(text)
         .ok()?;
     let doc: CursorDoc = serde_json::from_slice(&raw).ok()?;
-    (doc.v == 1).then(|| doc.j.into_iter().collect())
+    (doc.v == 2).then(|| doc.j.into_iter().collect())
 }
 
 #[derive(Serialize)]
@@ -486,7 +540,7 @@ struct Reader {
     limit: Option<u64>,
     sent: u64,
     srcs: Vec<Src>,
-    cin: HashMap<String, (u64, u64, bool)>,
+    cin: HashMap<String, Given>,
     /// Something was written since the last cursor frame.
     dirty: bool,
 }
@@ -523,7 +577,8 @@ impl Reader {
                 continue;
             }
             let given = self.cin.get(&j.mark).copied();
-            let below = given.map_or([0, 0], |(o, e, _)| [o, e]);
+            let below = given.map_or([0, 0], |(o, e, _, _)| [o, e]);
+            let cut = given.map_or([false; 2], |g| g.3);
             let end = j.out.end();
             for s in 0..2 {
                 if self.want.stream[s] && below[s] > end {
@@ -548,10 +603,11 @@ impl Reader {
                 below,
                 ready: [VecDeque::new(), VecDeque::new()],
                 open: [None, None],
-                skip: [false; 2],
-                frag: [0; 2],
+                skip: cut,
+                frag: below,
                 saw: [false; 2],
                 gap_from: None,
+                gap_next: 0,
                 events: Vec::new(),
                 exited: given.is_some_and(|g| g.2),
                 fin: None,
@@ -779,7 +835,11 @@ async fn run(
     loop {
         // Before anything is read: a change after this is seen by the wait below.
         changed.mark_unchanged();
-        if r.discover().is_err() {
+        if let Err(why) = r.discover() {
+            // A cursor past a job's end that a follow met on a job it found later: say so, never a quiet 200.
+            if !cfg!(feature = "mut_logs_follow_ends_silently") {
+                sink.put_final(frame::json(&json!({ "error": why }))).await?;
+            }
             return Ok(());
         }
         loop {
@@ -824,4 +884,98 @@ fn take(out: &mut Vec<u8>) -> Bytes {
     let b = Bytes::copy_from_slice(out);
     out.clear();
     b
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> Arc<Ctx> {
+        let activity = Arc::new(tokio::sync::watch::Sender::new(0));
+        Arc::new(Ctx {
+            opts: crate::Options::new("/"),
+            scrub: Vec::new(),
+            jobs: Jobs::new(activity.clone(), Ledger::disabled()),
+            spool: crate::spool::JobsDir::open(None, None).unwrap(),
+            tails: tail::Hub::new().unwrap(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+            restarting: std::sync::atomic::AtomicBool::new(false),
+            groups: proc::Groups::new(false),
+            client: tokio::sync::OnceCell::new(),
+            epoch: std::time::Instant::now(),
+            next_seq: std::sync::atomic::AtomicU64::new(0),
+            in_flight: crate::admit::InFlightCount::new(1),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            hot_lanes: AtomicUsize::new(0),
+            activity,
+        })
+    }
+
+    fn named_job(mark: &str) -> Job {
+        let mut k = kernel::State::new(0, false, None);
+        k.phase = kernel::Phase::Running { pgid: 7 };
+        let mut out = Ring::new(
+            1024,
+            std::path::PathBuf::from("/nonexistent/job"),
+            crate::ring::Layout::PerChunk,
+        );
+        out.push(b"abc\n", false);
+        Job {
+            mark: mark.into(),
+            fence: None,
+            sp: 1,
+            label: String::new(),
+            name: Some("svc".into()),
+            run: 1,
+            last: false,
+            retain: 1024,
+            times: Times::memory(),
+            argv: Argv::default(),
+            out,
+            spool: None,
+            k,
+            notify: None,
+            notifier: Notifier::default(),
+            stdin: None,
+            streams: 0,
+            idem: None,
+            tombstoned: false,
+        }
+    }
+
+    /// A follow that finds a job whose cursor entry is past the job's end ends with an `error` frame naming it,
+    /// never a quiet end of the answer.
+    #[tokio::test]
+    async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
+        let ctx = ctx();
+        let cell: JobCell = Arc::new(Mutex::new(named_job("m")));
+        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell);
+        let mut r = Reader {
+            ctx: ctx.clone(),
+            scope: Some("s".into()),
+            want: Want {
+                names: Vec::new(),
+                stream: [true, true],
+                needle: None,
+                wh: Vec::new(),
+            },
+            limit: None,
+            sent: 0,
+            srcs: Vec::new(),
+            cin: HashMap::from([("m".to_string(), (1000, 1000, false, [false; 2]))]),
+            dirty: false,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let _ = run(&mut r, true, None, &mut sink).await;
+        drop(sink);
+        let frame = rx.recv().await.expect("a frame: the follow ended silently");
+        let v: Value = serde_json::from_slice(&frame).unwrap();
+        assert!(
+            v["error"].as_str().is_some_and(|e| e.contains("past the end")),
+            "{v}"
+        );
+        assert!(rx.recv().await.is_none());
+    }
 }

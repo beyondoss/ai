@@ -10,6 +10,7 @@
 //! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
 //! | [`cursor_resume`] | where a read from a cursor starts: the next byte, a gap of exactly the evicted bytes, or a refusal |
+//! | [`gap_cuts`] | a read after a gap skips a cut fragment only when the first byte held begins no line |
 //! | [`merge_lt`], [`merge_pick`] | one total order over `(time, name, run, offset)` for lines of several jobs, each job's own order kept |
 
 use vstd::prelude::*;
@@ -241,6 +242,29 @@ pub fn cursor_resume(at: u64, base: u64, end: u64) -> (c: Cursor)
         return Cursor::Gap { lost: base - at + 1, next: base };
     }
     Cursor::Gap { lost: base - at, next: base }
+}
+
+/// LG11, LG11-live: a stream's reader was at `at` and the ring now begins at `next` (`at < next`: bytes of it
+/// were evicted). `starts_line`: the ring knows the first byte it holds of the stream begins a line (the
+/// evicted bytes of the stream ended on a newline, or it had none). The reader skips to the next newline
+/// exactly when bytes were evicted and the first byte held does not begin a line: the fragment of the line that
+/// was cut is dropped and nothing else is.
+///
+/// - LG11: a line that begins at the first byte held is served (never dropped), and a fragment is never served
+///   as a line.
+/// - LG11-live (the completeness half): a reader that lost no bytes, or whose first byte held begins a line,
+///   never skips.
+pub fn gap_cuts(at: u64, next: u64, starts_line: bool) -> (r: bool)
+    ensures
+        r <==> (at < next && !starts_line),
+{
+    if cfg!(feature = "mut_gap_drops_line_at_base") {
+        return at < next;
+    }
+    if cfg!(feature = "mut_gap_serves_fragment") {
+        return false;
+    }
+    at < next && !starts_line
 }
 
 // ---------------------------------------------------------------------------------------------

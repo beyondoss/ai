@@ -504,6 +504,61 @@ async fn an_evicted_range_is_one_gap_with_the_exact_byte_count() {
     assert!(again.lines.is_empty() && kinds(&again.events, "gap").is_empty());
 }
 
+/// A ring edge on a line start: every line is 64 bytes, so a chunk (64 KiB) ends on a newline and the line at
+/// the ring's first byte is whole. It is served, and the gap is exactly the evicted bytes, no more.
+#[tokio::test]
+async fn a_line_at_the_ring_edge_is_served_and_the_gap_counts_only_what_was_evicted() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    const TOTAL: u64 = 200_000; // 12.8 MB: past the 8 MiB floor
+    let script = format!(
+        "awk 'BEGIN{{p=sprintf(\"%50s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<={TOTAL};i++)printf \"flood#%07d%s\\n\",i,p}}'"
+    );
+    start(a, "flood", &script).await;
+    ended(a, "s", &["flood"]).await;
+    let g = logs(a, json!({ "scope": "s", "names": ["flood"] })).await;
+    let gaps = kinds(&g.events, "gap");
+    assert_eq!(gaps.len(), 1, "{:?}", g.events);
+    let first = g.lines[0]["offset"].as_u64().unwrap();
+    assert_eq!(first % 65_536, 0, "the first line served is at the ring's edge");
+    assert_eq!(gaps[0]["bytes"], first, "the gap is the evicted bytes");
+    exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
+}
+
+/// A gap is told once however the read is cut: stdout's lines are given (the gap told) while stderr is still
+/// skipping the fragment of a line cut at the ring's edge, and a cursor taken there resumes without the gap.
+#[tokio::test]
+async fn a_gap_is_told_once_across_resumes() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    const TOTAL: u64 = 150_000;
+    // An unfinished line on stderr that the ring then evicts, ended at the very end: its tail is the fragment.
+    let script = format!(
+        "head -c 100000 /dev/zero | tr '\\0' e >&2; awk 'BEGIN{{p=sprintf(\"%85s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<={TOTAL};i++)printf \"flood#%07d%s\\n\",i,p}}'; echo tail >&2"
+    );
+    start(a, "flood", &script).await;
+    ended(a, "s", &["flood"]).await;
+    let (mut cursor, mut gaps, mut got) = (None::<String>, 0, Vec::new());
+    for _ in 0..200 {
+        let mut q = json!({ "scope": "s", "names": ["flood"], "limit": 5000 });
+        if let Some(c) = &cursor {
+            q["cursor"] = json!(c);
+        }
+        let g = logs(a, q).await;
+        gaps += kinds(&g.events, "gap").len();
+        assert!(g.lines.iter().all(|l| l["stream"] == "stdout"), "the stderr fragment was served");
+        if g.lines.is_empty() {
+            break;
+        }
+        got.extend(numbers(&g.lines, "flood"));
+        cursor = g.cursor;
+    }
+    assert_eq!(gaps, 1, "the gap was told {gaps} times");
+    let first = got[0];
+    assert!(first > 1, "the ring evicted lines");
+    exactly("flood", &got, first, TOTAL);
+}
+
 /// LOG8: a job killed with `SIGKILL`: `exited` once, code 137 and signal 9, after its last line; a resume does not
 /// say it again.
 #[tokio::test]
@@ -640,11 +695,12 @@ async fn a_cursor_names_jobs_by_mark_and_streams_by_offset() {
         .decode(g.cursor.unwrap())
         .unwrap();
     let doc: BTreeMap<String, Value> = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["v"], 2);
     let jobs = doc["j"].as_object().unwrap();
     assert_eq!(jobs.len(), 1);
     let (out, err, exited) = {
         let e = jobs.values().next().unwrap().as_array().unwrap();
+        assert_eq!(e[3], json!([false, false]), "no stream is inside a skipped fragment");
         (
             e[0].as_u64().unwrap(),
             e[1].as_u64().unwrap(),

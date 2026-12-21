@@ -363,6 +363,10 @@ mut_attach_ignores_removed = [] # an attach of a job taken after its lookup stre
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
 mut_logs_ignores_scope = [] # the op reads every scope's jobs whatever the request names (L4)
+mut_gap_drops_line_at_base = ["beyond-execd-jobs/mut_gap_drops_line_at_base"] # a gap skips a line that begins at the ring's first byte (LG11)
+mut_gap_serves_fragment = ["beyond-execd-jobs/mut_gap_serves_fragment"] # a gap serves the fragment of a cut line as a line (LG11)
+mut_logs_follow_ends_silently = [] # a follow whose discovery fails ends with a 200 and no error frame
+mut_logs_gap_repeats = [] # a cursor taken while a fragment is skipped keeps the pre-gap offset (a resume announces the gap again)
 mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not the first one not given (a resume repeats it)
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
