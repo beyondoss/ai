@@ -3570,12 +3570,7 @@ async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
     let synced = proc::off_runtime(move || {
         let _hold = hold;
         crate::fault::park_blocking("output_sync");
-        // The spool, then its name in the directory of spools, then that directory's own name.
-        Some(
-            crate::durable::tree(&spool)
-                .and_then(|()| crate::durable::dir(&spool.join("..")))
-                .and_then(|()| crate::durable::dir(&spool.join("../.."))),
-        )
+        Some(crate::durable::output(&spool))
     })
     .await
     .unwrap_or_else(|| Err(std::io::Error::other("the sync did not run")));

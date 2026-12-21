@@ -124,6 +124,13 @@ def main():
                     first_byte(port, req(f"w{name}{i}", job, named))
                 xs = [first_byte(port, req(f"{name}{i}", job, named)) for i in range(a.n)]
                 out[name] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
+            if a.state:
+                # The same start with nothing else in flight: 350 ms for the job before it to end and be synced.
+                xs = []
+                for i in range(a.n):
+                    time.sleep(0.35)
+                    xs.append(first_byte(port, req(f"apart{i}", True, True)))
+                out["held_job_start_named_apart"] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
             # A held named job that prints and exits: the time to the stream's last frame, its end.
             def end_of(i):
                 r = req(i, True, a.state)
