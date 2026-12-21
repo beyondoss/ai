@@ -26,7 +26,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1690,6 +1690,9 @@ fn closed(written: u64) -> Resp {
 }
 
 /// Answer a request carrying a `job` object.
+///
+/// An operation that changes a job runs on a task of its own ([`owned_op`]): hyper drops a request's handler when
+/// its client leaves, and a change dropped between two of its steps is one nobody finishes.
 pub(crate) async fn serve(ctx: &Arc<Ctx>, mut req: Request) -> Resp {
     // A write's bytes are decoded once, here, and the request's base64 text is dropped at once: a
     // write that waits (for the pipe, or for earlier bytes) holds its decoded bytes and nothing of
@@ -1714,22 +1717,83 @@ pub(crate) async fn serve(ctx: &Arc<Ctx>, mut req: Request) -> Resp {
             return Refused::TooLarge.resp();
         }
     }
-    let req = &req;
     let job: JobReq = match req.job.as_ref().map(JobReq::deserialize) {
         Some(Ok(j)) => j,
         _ => return http::error_response(400, "bad job"),
     };
     let line = Line::new("job", &req.command);
-    let resp = serve_op(ctx, req, job, data).await;
+    let resp = if changes_a_job(&job.op) && !cfg!(feature = "mut_op_in_handler") {
+        owned_op(ctx, req, job).await
+    } else {
+        serve_op(ctx, &req, job, data, &AtomicBool::new(false)).await
+    };
     line.done(resp.status().as_u16(), "answered");
     resp
 }
 
-async fn serve_op(ctx: &Arc<Ctx>, req: &Request, job: JobReq, data: Vec<u8>) -> Resp {
+/// The operations that must not stop halfway. Not a `write`, which waits on the job's pipe for as long as its client
+/// does (its answer's offset says how much landed), nor a `resize`, which is one frame to a keeper that may not read it.
+fn changes_a_job(op: &str) -> bool {
+    matches!(
+        op,
+        "start" | "signal" | "keep" | "seen" | "kill" | "wipe" | "remove"
+    )
+}
+
+/// Dropped with a request's handler. Unless the operation has answered, its client left: the operation is told, and
+/// is handed a count of its own, taken here because the request's own ends with the handler (RT5) and a retire must
+/// see no gap between the two.
+struct Leaving(Arc<Ctx>, Option<tokio::sync::oneshot::Sender<crate::Held>>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(tell) = self.1.take() {
+            let _ = tell.send(self.0.hold());
+        }
+    }
+}
+
+/// Run `job`'s operation to its end whether or not its client stays for the answer. A `start` is the one that can
+/// still be called off, until the moment it spawns: nothing runs yet, and [`ClaimGuard`] takes its row out.
+async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
+    let (tell, left) = tokio::sync::oneshot::channel();
+    let mut leaving = Leaving(ctx.clone(), Some(tell));
+    let ctx = ctx.clone();
+    let task = tokio::spawn(async move {
+        let committed = AtomicBool::new(job.op != "start");
+        let mut op = std::pin::pin!(serve_op(&ctx, &req, job, Vec::new(), &committed));
+        let _held = tokio::select! {
+            biased;
+            resp = &mut op => return Some(resp),
+            held = left => held,
+        };
+        if committed.load(Ordering::Relaxed) {
+            Some(op.await)
+        } else {
+            None
+        }
+    });
+    let answered = task.await;
+    leaving.1 = None;
+    match answered {
+        Ok(Some(resp)) => resp,
+        // `None` only once this handler is gone, so this is a panic in the operation (tokio reports it).
+        Ok(None) | Err(_) => http::error_response(500, "the operation failed"),
+    }
+}
+
+/// `committed` is set the moment a start can no longer be called off ([`owned_op`]).
+async fn serve_op(
+    ctx: &Arc<Ctx>,
+    req: &Request,
+    job: JobReq,
+    data: Vec<u8>,
+    committed: &AtomicBool,
+) -> Resp {
     let jobs = &ctx.jobs;
     let key = |id: &str| (job.scope.clone(), id.to_string());
     match job.op.as_str() {
-        "start" => start_job(ctx, req, &job).await,
+        "start" => start_job(ctx, req, &job, committed).await,
         "attach" => {
             let k = key(&job.id);
             let Some(cell) = jobs.get(&k) else {
@@ -2535,7 +2599,7 @@ fn spawn_fenced(
 
 /// Start a job: its own process group, its output kept under the retention, its end recorded once
 /// the group is empty.
-async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
+async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &AtomicBool) -> Resp {
     if !kernel::id_ok(job.id.as_bytes()) {
         return Refused::BadId.resp();
     }
@@ -2757,6 +2821,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq) -> Resp {
     }
     // A test's hold between the claim and the spawn: the row exists, the process does not.
     crate::fault::park("start_before_spawn").await;
+    // From here the start runs to its end: a process nobody supervises would be "running" for ever.
+    committed.store(true, Ordering::Relaxed);
     let lead = match (pty, keeper_out, &spool_dir) {
         (Some(size), Some(out), Some(dir)) => {
             match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {
