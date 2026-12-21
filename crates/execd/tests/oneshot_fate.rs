@@ -54,7 +54,13 @@ async fn check(e: &Execd, tag: &str, bg: &str) {
         assert!(n["pid"].as_u64().unwrap() > 0, "{body}");
         assert!(!n["argv0"].as_str().unwrap().is_empty(), "{body}");
     }
-    assert!(named.iter().any(|n| n["argv0"] == "sh"), "{body}");
+    // `setsid` execs the server, and the answer may catch it either side of that.
+    assert!(
+        named
+            .iter()
+            .any(|n| n["argv0"] == "sh" || n["argv0"] == "setsid"),
+        "{body}"
+    );
     // It is gone when the answer arrives; allow the reaper a moment, not a second.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
