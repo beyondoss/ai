@@ -75,6 +75,7 @@ mut_held_forgets = [] # a spawn's group is not held, so a live group is never si
 mut_recover_drops_live = [] # a restart forgets a job whose group is alive (R2)
 mut_recover_adopts_gone = [] # a restart adopts a job whose group is gone, so it never ends (R3)
 mut_recover_trusts_other_boot = [] # a restart adopts a job saved under another boot because its group number is in use (R3b)
+mut_lost_job_drops_output = [] # a restart sweeps the spool of a job it restores ended, so a job lost at a wake loses its output (L-out)
 mut_recover_reends_ended = [] # a restart drops an ended job whose group number is gone (R1)
 mut_recover_forgets_shell_status = [] # a restart ends a job whose shell had exited with the lost-status code, not the saved one (R3)
 mut_job_output_pipe = [] # a job's output goes to a pipe execd reads, so a write after a restart is SIGPIPE (S1)
