@@ -534,6 +534,9 @@ dependencies = [
 [[package]]
 name = "beyond-execd-cgroup"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "beyond-execd-jobs"
