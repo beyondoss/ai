@@ -848,7 +848,7 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
     }
     let follow = job.follow;
     let query = crate::LogsQuery {
-        scope: (!job.all_scopes).then(|| job.scope),
+        scope: (!job.all_scopes).then_some(job.scope),
         names: job.names,
         stream: job.stream,
         match_: job.match_,
