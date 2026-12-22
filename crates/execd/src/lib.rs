@@ -724,6 +724,13 @@ pub struct LogsQuery {
     /// The newest this many lines (1 to 10000; fewer if their text passes 4 MiB), then a cursor that continues
     /// after them. Not with `cursor` or `limit`.
     pub tail: Option<u64>,
+    /// Only entries from this time, included: `30s`, `10m`, `2h`, `7d` ago, or RFC 3339.
+    pub since: Option<String>,
+    /// Only entries before this time.
+    pub until: Option<String>,
+    /// The page of `tail` (100) lines before an earlier answer: that answer's `before`. Not with `cursor`,
+    /// `limit` or `follow`.
+    pub before: Option<String>,
 }
 
 /// A `logs` query execd refused: `400` (a malformed `stream`, `where` or `cursor`) or `409` (a cursor past a

@@ -1,7 +1,7 @@
 //! The `logs` op (ADR 0005, T1b; LOG1 to LOG5, LOG7, LOG8, LOG9 as far as one execd shows them), through the real
 //! binary: a merge of named jobs by time, filters, a cursor that resumes exactly once, a gap when the ring evicted,
 //! the `exited` event, long lines in parts, and a scope's own jobs only. The decisions are `execd_jobs::logs`
-//! (`cursor_resume`, `merge_pick`; Verus), called by `src/jobs/logs.rs`. Without the op every test here fails at its
+//! (`cursor_resume`, `merge_lt`; Verus), called by `src/jobs/logs.rs`. Without the op every test here fails at its
 //! first request (`unknown job op "logs"`, 400):
 //!
 //! ```sh

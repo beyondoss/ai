@@ -17,6 +17,9 @@
 //! | [`given`], [`mark_advance`], [`may_omit`], [`cursor_lists`] | what a cursor says was given, which runs it must name, and how many it names |
 //! | [`by_mark`] | a run whose time index was refused is never resumed by time |
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
+//! | [`page_ceil`], [`older_page`] | a page back: the entries it holds, and whether there is an older one |
+//! | [`time_floor`], [`time_ceil`], [`in_span`], [`index_from`] | the edges of a time range, and the offset a read of one begins at |
+//! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
 
 use vstd::prelude::*;
@@ -619,17 +622,159 @@ pub fn tail_reads(full: bool, oldest: Key, bound: Key) -> (r: bool)
     !full || merge_lt(&oldest, &bound)
 }
 
-/// LG19: the mark a full tail reads on from: given exactly what sorts before its oldest line.
+/// LG19: the mark a full tail reads on from: given exactly what sorts before its oldest line's start, so the
+/// line and a gap just before it are still to give.
 pub fn tail_start(oldest: Key) -> (r: Key)
     requires
         oldest.rank == LINE,
     ensures
-        forall|k: Key| #[trigger] key_lt(k, oldest) <==> !key_lt(r, k),
+        r == (Key { rank: STARTED, ..oldest }),
 {
     if cfg!(feature = "mut_tail_start_past_oldest") {
         return oldest;
     }
+    Key { rank: STARTED, ..oldest }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scrolling back and time ranges: a read of the entries between two keys.
+// ---------------------------------------------------------------------------------------------
+
+/// LG22: where the page that begins at the line `oldest` ends for the page before it (`before`): an entry is in
+/// the older page exactly when the read from [`tail_start`] does not give it. So the two share no entry and miss
+/// none, and a gap lost just before the oldest line stays with the line.
+pub fn page_ceil(oldest: Key) -> (r: Key)
+    requires
+        oldest.rank == LINE,
+    ensures
+        forall|k: Key| #[trigger] key_lt(k, r) <==> !key_lt(Key { rank: STARTED, ..oldest }, k),
+{
+    if cfg!(feature = "mut_page_loses_the_gap") {
+        return Key { rank: STARTED, ..oldest };
+    }
     Key { rank: GAP, ..oldest }
+}
+
+/// LG23, LG23-live: whether there are lines older than a page of at most `n`: the search for `n + 1` of them
+/// found that many, or the byte bound cut it (`cut`). `false` says the page reaches the oldest line kept, and
+/// every entry down to there is in it (`before` is null).
+pub fn older_page(found: u64, n: u64, cut: bool) -> (r: bool)
+    ensures
+        r <==> (cut || found > n),
+{
+    if cfg!(feature = "mut_page_older_when_full") {
+        return cut || found >= n;
+    }
+    if cfg!(feature = "mut_page_never_older") {
+        return cut;
+    }
+    cut || found > n
+}
+
+/// LG24: the mark of a read `since` a time: it says every entry before that time was given, so the time itself
+/// is included.
+pub fn time_floor(since: u64) -> (r: Key)
+    requires
+        since > 0,
+    ensures
+        forall|k: Key| !(#[trigger] key_lt(r, k)) <==> k.time < since,
+{
+    if cfg!(feature = "mut_since_excludes_its_time") {
+        return Key { time: since, job: u64::MAX, pos: u64::MAX, rank: u8::MAX };
+    }
+    Key { time: (since - 1) as u64, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
+}
+
+/// LG24: the key a read `until` a time stops at: it gives what sorts before it, so the time itself is excluded.
+pub fn time_ceil(until: u64) -> (r: Key)
+    ensures
+        forall|k: Key| #[trigger] key_lt(k, r) <==> k.time < until,
+{
+    if cfg!(feature = "mut_until_includes_its_time") {
+        return Key { time: until, job: u64::MAX, pos: u64::MAX, rank: u8::MAX };
+    }
+    Key { time: until, job: 0, pos: 0, rank: STARTED }
+}
+
+/// LG24, LG22: whether a read gives an entry at `k`: it is past `floor` ([`time_floor`]; everything is past the
+/// zero key) and before `ceil` ([`time_ceil`], [`page_ceil`]), when there is one.
+pub fn in_span(k: &Key, floor: &Key, ceil: Option<Key>) -> (r: bool)
+    ensures
+        r <==> (key_lt(*floor, *k) && (ceil matches Some(c) ==> key_lt(*k, c))),
+{
+    if !merge_lt(floor, k) {
+        return false;
+    }
+    match ceil {
+        Some(c) => merge_lt(k, &c) || cfg!(feature = "mut_span_ignores_ceil"),
+        None => true,
+    }
+}
+
+/// LG25: where in a run's output a read `since` a time begins, from its time index: the offset of the first
+/// entry at or after `ns`. Every byte before it was read before `ns`, so none of it is scanned. 0 when the first
+/// entry is already at or after `ns` (nothing is skipped), `u64::MAX` when none is (only the run's end can be).
+pub fn index_from(entries: &[(u64, u64)], ns: u64) -> (r: u64)
+    requires
+        index_wf(entries@),
+    ensures
+        exists|i: int|
+            0 <= i <= entries@.len() && (forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).1 < ns) && (i
+                < entries@.len() ==> entries@[i].1 >= ns) && r == (if i == entries@.len() {
+                u64::MAX
+            } else if i == 0 {
+                0u64
+            } else {
+                entries@[i].0
+            }),
+{
+    let mut i: usize = 0;
+    while i < entries.len() && entries[i].1 < ns
+        invariant
+            i <= entries@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).1 < ns,
+        decreases entries@.len() - i,
+    {
+        i += 1;
+    }
+    if cfg!(feature = "mut_since_jumps_too_far") && i + 1 < entries.len() {
+        return entries[i + 1].0;
+    }
+    if i == entries.len() {
+        u64::MAX
+    } else if i == 0 {
+        0
+    } else {
+        entries[i].0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output a reader can no longer be given, its size unknown.
+// ---------------------------------------------------------------------------------------------
+
+/// LG26, LG26-live: whether a reader is owed a gap for a run that is gone (removed, or dropped by the
+/// retention): it was not done with it, having never given its end. One whose end was given had all of it.
+pub fn vanished_owes(exit_given: bool) -> (r: bool)
+    ensures
+        r <==> !exit_given,
+{
+    if cfg!(feature = "mut_vanished_run_silent") {
+        return false;
+    }
+    !exit_given
+}
+
+/// LG27: a reader past the end of a run's output begins again at the oldest byte held, `base`. It is owed a gap
+/// exactly when bytes were dropped before that; with `base` 0 it reads everything there is.
+pub fn rewind_owes(base: u64) -> (r: bool)
+    ensures
+        r <==> base > 0,
+{
+    if cfg!(feature = "mut_rewind_always_gaps") {
+        return true;
+    }
+    base > 0
 }
 
 /// The most runs a read holds a chunk of output of at once.

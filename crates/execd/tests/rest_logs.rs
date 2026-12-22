@@ -378,3 +378,130 @@ async fn a_tail_past_the_byte_cap_keeps_the_newest_lines_and_says_so() {
         .await;
     assert_error(&r, 400, "invalid_request");
 }
+
+/// With no parameters the answer is the newest 100 lines; `before` pages back to the start while the program
+/// prints, giving every line once and then `null`.
+#[tokio::test]
+async fn p5_paging_back_from_the_newest_while_a_program_prints() {
+    let (_execd, rest, a) = rig();
+    let script = "i=1; while [ $i -le 600 ]; do echo \"web#$i\"; i=$((i+1)); done; i=601; \
+                  while [ $i -le 900 ]; do echo \"web#$i\"; i=$((i+1)); sleep 0.01; done; exec sleep 60";
+    start_in(a, "s", "web", script).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        let doc = get(&rest, "scope=s").await;
+        let lines = numbers(&lines_of(&doc), "web#");
+        if lines.last().is_some_and(|&n| n >= 600) {
+            break doc;
+        }
+        assert!(Instant::now() < deadline, "{doc}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let mut got = numbers(&lines_of(&first), "web#");
+    assert_eq!(got.len(), 100);
+    let mut started = of(&first, "started").len();
+    let mut before = first["before"].clone();
+    while let Some(b) = before.as_str() {
+        let doc = get(&rest, &format!("scope=s&before={b}")).await;
+        assert!(doc["cursor"].is_null(), "{doc}");
+        started += of(&doc, "started").len();
+        got.splice(0..0, numbers(&lines_of(&doc), "web#"));
+        before = doc["before"].clone();
+    }
+    let newest = *got.last().unwrap();
+    assert_eq!(got, (1..=newest).collect::<Vec<_>>());
+    assert_eq!(started, 1);
+    // Another query's `before` is refused, and so are the parameters it does not take.
+    let b = first["before"].as_str().unwrap();
+    let r = rest
+        .call("GET", &format!("/v1/logs?scope=t&before={b}"), &[], b"")
+        .await;
+    assert_error(&r, 400, "cursor_query_mismatch");
+    let c = first["cursor"].as_str().unwrap();
+    for bad in [
+        format!("before={b}&cursor={c}"),
+        format!("before={b}&limit=5"),
+        format!("before={b}&follow=true"),
+        "follow=true&follow_ms=5".into(),
+        "follow=true&until=1m".into(),
+        "since=1m&until=2m".into(),
+        "since=yesterday".into(),
+    ] {
+        let r = rest
+            .call("GET", &format!("/v1/logs?scope=s&{bad}"), &[], b"")
+            .await;
+        assert_error(&r, 400, "invalid_request");
+    }
+}
+
+/// `since` and `until` over HTTP: the two sides of a line's own time share nothing and miss nothing, and a
+/// relative range is carried by the cursor.
+#[tokio::test]
+async fn p6_two_ranges_that_meet_share_no_line_and_miss_none() {
+    let (_execd, rest, a) = rig();
+    let script = "i=1; while [ $i -le 60 ]; do echo \"web#$i\"; i=$((i+1)); sleep 0.005; done";
+    start_in(a, "s", "web", script).await;
+    ended(a, "s", &["web"]).await;
+    let all = get(&rest, "scope=s&limit=1000").await;
+    let at = lines_of(&all)[30]["t"].as_str().unwrap().to_owned();
+    let early = numbers(
+        &lines_of(&get(&rest, &format!("scope=s&until={at}")).await),
+        "web#",
+    );
+    let late = numbers(
+        &lines_of(&get(&rest, &format!("scope=s&since={at}")).await),
+        "web#",
+    );
+    assert_eq!(late.first(), Some(&31), "`since` is included");
+    assert_eq!([early, late].concat(), (1..=60).collect::<Vec<_>>());
+    let page = get(&rest, "scope=s&since=1h&limit=7").await;
+    let next = get(
+        &rest,
+        &format!(
+            "scope=s&since=1h&limit=7&cursor={}",
+            page["cursor"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(
+        numbers(&lines_of(&next), "web#"),
+        (8..=14).collect::<Vec<_>>()
+    );
+}
+
+/// `follow=true` is NDJSON: a tail, its cursor frame, then what comes, with heartbeats, resumable from any cursor
+/// frame.
+#[tokio::test]
+async fn follow_streams_entries_cursors_and_heartbeats() {
+    let (_execd, rest, a) = rig();
+    let script = "echo web#1; sleep 1; echo web#2; sleep 2; echo web#3; exec sleep 60";
+    start_in(a, "s", "web", script).await;
+    let beat = [("keepalive-ping-interval", "1")];
+    let mut got = Vec::new();
+    let mut cursor = String::new();
+    let mut beats = 0;
+    for stop_at in [1, 3] {
+        let q = if cursor.is_empty() {
+            "/v1/logs?scope=s&follow=true".to_string()
+        } else {
+            format!("/v1/logs?scope=s&follow=true&cursor={cursor}")
+        };
+        let mut stream = rest.open("GET", &q, &beat, b"").await;
+        assert_eq!(stream.status, 200);
+        assert_eq!(stream.header("content-type"), Some("application/x-ndjson"));
+        let mut pending = Vec::new();
+        while got.len() < stop_at {
+            let frame = stream.next(Duration::from_secs(20)).await.expect("open");
+            if let Some(c) = frame["cursor"].as_str() {
+                cursor = c.to_string();
+                got.append(&mut pending);
+            } else if frame["type"] == "line" {
+                pending.push(frame);
+            } else if frame.as_object().is_some_and(serde_json::Map::is_empty) {
+                beats += 1;
+            }
+        }
+    }
+    assert_eq!(numbers(&got, "web#"), [1, 2, 3]);
+    assert!(beats > 0, "no heartbeat in two quiet seconds");
+}

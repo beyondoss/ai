@@ -6,10 +6,11 @@
 
 use execd_jobs::logs::{
     Cursor, EXITED, GAP, HINTS, INDEX_GAP_NS, Key, LINE, LOADED_MAX, NameStart, STARTED,
-    TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, index_cover,
-    index_load, index_push, item_time, log_stamp, mark_advance, mark_raise, mark_restore,
-    mark_take, may_omit, merge_lt, name_start, over_budget, retain_admit, tail_holds, tail_reads,
-    tail_start,
+    TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span,
+    index_cover, index_from, index_load, index_push, item_time, log_stamp, mark_advance,
+    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
+    page_ceil, retain_admit, rewind_owes, tail_holds, tail_reads, tail_start, time_ceil,
+    time_floor, vanished_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -281,7 +282,77 @@ fn p4_a_tail_reads_every_run_that_could_be_newer_and_starts_at_its_oldest_line()
     assert!(!tail_reads(true, oldest, key(9, 1, 0, LINE)));
     let mark = tail_start(oldest);
     assert!(!given(&oldest, &mark));
+    assert!(!given(&key(10, 2, 40, GAP), &mark));
     assert!(given(&key(10, 2, 39, LINE), &mark));
+}
+
+/// LG22, `mut_page_loses_the_gap`: every entry is either in the page back from a line or in the read from it.
+#[test]
+fn p5_a_page_back_and_the_read_from_it_partition_the_entries() {
+    let oldest = key(10, 2, 40, LINE);
+    let (mark, ceil) = (tail_start(oldest), page_ceil(oldest));
+    for k in [
+        key(10, 2, 39, LINE),
+        key(10, 2, 40, STARTED),
+        key(10, 2, 40, GAP),
+        oldest,
+        key(10, 2, 40, EXITED),
+        key(10, 3, 0, STARTED),
+    ] {
+        assert_eq!(
+            in_span(&k, &key(0, 0, 0, STARTED), Some(ceil)),
+            given(&k, &mark),
+            "{k:?}"
+        );
+    }
+}
+
+/// LG23, `mut_page_older_when_full`, `mut_page_never_older`.
+#[test]
+fn p5_a_page_says_there_is_an_older_one_only_when_there_is() {
+    assert!(!older_page(0, 5, false));
+    assert!(!older_page(5, 5, false));
+    assert!(older_page(6, 5, false));
+    assert!(older_page(2, 5, true));
+}
+
+/// LG24, `mut_since_excludes_its_time`, `mut_until_includes_its_time`, `mut_span_ignores_ceil`: the edges.
+#[test]
+fn p6_since_is_in_a_range_and_until_is_not() {
+    let (a, b, c) = (100, 200, 300);
+    let holds = |k: &Key, since, until| in_span(k, &time_floor(since), Some(time_ceil(until)));
+    for k in [
+        key(99, u64::MAX, u64::MAX, EXITED),
+        key(100, 0, 0, STARTED),
+        key(199, u64::MAX, u64::MAX, EXITED),
+        key(200, 0, 0, STARTED),
+        key(299, 1, 0, LINE),
+        key(300, 0, 0, STARTED),
+    ] {
+        assert_eq!(holds(&k, a, b), (a..b).contains(&k.time), "{k:?}");
+        assert_eq!(holds(&k, b, c), (b..c).contains(&k.time), "{k:?}");
+    }
+}
+
+/// LG25, `mut_since_jumps_too_far`: nothing read at or after the time is before the offset.
+#[test]
+fn p6_a_read_since_a_time_begins_at_or_before_it() {
+    let entries = [(0, 10), (50, 20), (90, 30), (120, 40)];
+    assert_eq!(index_from(&entries, 5), 0);
+    assert_eq!(index_from(&entries, 10), 0);
+    assert_eq!(index_from(&entries, 11), 50);
+    assert_eq!(index_from(&entries, 30), 90);
+    assert_eq!(index_from(&entries, 41), u64::MAX);
+    assert_eq!(index_from(&[], 1), u64::MAX);
+}
+
+/// LG26, LG27, `mut_vanished_run_silent`, `mut_rewind_always_gaps`.
+#[test]
+fn p3_a_gap_of_unknown_size_is_owed_only_when_something_was_lost() {
+    assert!(vanished_owes(false));
+    assert!(!vanished_owes(true));
+    assert!(rewind_owes(1));
+    assert!(!rewind_owes(0));
 }
 
 /// LG20, `mut_read_holds_every_run`.

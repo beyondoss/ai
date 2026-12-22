@@ -1516,6 +1516,12 @@ struct JobReq {
     limit: Option<u64>,
     /// `logs`: the newest this many lines, then a cursor. Not with `cursor` or `limit`.
     tail: Option<u64>,
+    /// `logs`: only entries from this time (`10m`, `2h`, RFC 3339), included.
+    since: Option<String>,
+    /// `logs`: only entries before this time.
+    until: Option<String>,
+    /// `logs`: the page before an earlier answer (its `before`).
+    before: Option<String>,
     /// `logs`: every scope's jobs, if the embedder's `log_grant` allows (else `403`).
     all_scopes: bool,
     /// `start`: keep the job's stdin open for `write` (default: `/dev/null`).

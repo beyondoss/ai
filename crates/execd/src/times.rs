@@ -31,7 +31,7 @@ use crate::fault::{self, At, Who};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use execd_jobs::logs::{index_cover, index_load, index_push};
+use execd_jobs::logs::{index_cover, index_from, index_load, index_push};
 use nix::fcntl::OFlag;
 
 const FILE: &str = "times";
@@ -197,6 +197,11 @@ impl Times {
     pub fn time_at(&self, off: u64) -> Option<u64> {
         let i = self.entries.partition_point(|e| e.0 <= off);
         self.entries.get(i.saturating_sub(1)).map(|e| e.1)
+    }
+
+    /// Where a read of the output since `ns` begins ([`index_from`]): every byte before it was read earlier.
+    pub fn since(&self, ns: u64) -> u64 {
+        index_from(&self.entries, ns)
     }
 
     /// The time of the last read recorded; 0 for none.

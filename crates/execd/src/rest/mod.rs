@@ -69,6 +69,8 @@ pub(crate) enum Op {
 /// (the raw path segment: the job lane decodes and validates it).
 pub(crate) struct Call {
     pub ctx: Arc<Ctx>,
+    /// The request's count in flight, which a follower of the logs gives back once it has caught up.
+    pub hold: Option<std::sync::Weak<crate::http::Hold>>,
     pub parts: Parts,
     pub body: Incoming,
     #[allow(dead_code, reason = "the job lane reads it")]
@@ -149,6 +151,7 @@ pub(crate) async fn route(
     body: Incoming,
     checked: bool,
     retiring: bool,
+    hold: Option<std::sync::Weak<crate::http::Hold>>,
 ) -> Resp {
     if !checked && !authorized(&ctx, &parts.headers) {
         crate::log_info!("request kind=auth status=401");
@@ -166,6 +169,7 @@ pub(crate) async fn route(
     };
     let call = Call {
         ctx,
+        hold,
         id: id.map(str::to_owned),
         parts,
         body,

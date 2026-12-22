@@ -1,4 +1,5 @@
-//! `GET /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document.
+//! `GET /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document, or with `follow=true`
+//! as the op's own NDJSON stream.
 //!
 //! There is one reader: [`crate::jobs`]'s `logs` op (`jobs/logs.rs`). This handler turns the query into the
 //! request the RPC would have read, runs it through [`crate::jobs::serve`], and gathers the frames it streams
@@ -12,8 +13,9 @@
 //! is true when the answer stopped at `limit` or at [`MAX_BYTES`]: read again from `cursor`.
 //!
 //! `tail=N` answers the newest N lines, the entries among them, and a cursor after them, in one document; it
-//! takes neither `cursor` nor `limit`, and `follow_ms` waits only if the tail is empty. A tail cut by its byte
-//! cap says `more: true` and `before`, where it begins. No parameter takes `before` yet.
+//! takes neither `cursor` nor `limit`, and `follow_ms` waits only if the tail is empty. With none of `cursor`,
+//! `limit`, `since`, `before` or `tail`, the read is `tail=100`. A read with no `cursor` says `before`, null when
+//! nothing older is kept; `before=` answers the page before it, with a null `cursor`.
 //!
 //! The request's scope is its own (`scope`, default `""`). `all_scopes=true` reads every scope's jobs, each
 //! entry carrying its `scope`: the one read of another scope there is, allowed only by the embedder's
@@ -27,6 +29,8 @@ use super::jobs::{Answer, answer, bare, json_ok, rpc};
 use super::{ApiError, Call, Op, Query};
 use crate::http::{Body, Resp};
 
+/// Lines of a read that names no place to read from.
+const DEFAULT_TAIL: u64 = 100;
 /// Lines in one answer when `limit` is absent, and the most `limit` may ask.
 const DEFAULT_LIMIT: u64 = 1000;
 const MAX_LIMIT: u64 = 10_000;
@@ -90,6 +94,10 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "cursor",
             "limit",
             "tail",
+            "since",
+            "until",
+            "before",
+            "follow",
             "follow_ms",
         ],
         "job",
@@ -106,7 +114,22 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "`follow_ms` is 0 to {MAX_FOLLOW_MS}"
         )));
     }
-    let tail = number(&q, "tail")?;
+    let follow = match q.get("follow") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(ApiError::invalid_request("`follow` is true or false")),
+    };
+    if follow && follow_ms > 0 {
+        return Err(ApiError::invalid_request(
+            "`follow` streams and `follow_ms` waits once: give one of them",
+        ));
+    }
+    let given = |k: &str| q.get(k).is_some_and(|v| !v.is_empty());
+    let page = given("before");
+    let tail = number(&q, "tail")?.or_else(|| {
+        let placed = ["cursor", "since", "limit", "before"];
+        (!placed.iter().any(|k| given(k))).then_some(DEFAULT_TAIL)
+    });
     let all_scopes = match q.get("all_scopes") {
         None | Some("false") => false,
         Some("true") => true,
@@ -133,11 +156,12 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     let mut job = json!({
         "op": "logs",
         "scope": q.get("scope").unwrap_or(""),
-        "follow": follow_ms > 0,
+        "follow": follow || follow_ms > 0,
         "all_scopes": all_scopes,
     });
-    // A tail has no default limit; one that is given goes to the op, which refuses the pair.
-    if tail.is_none() || q.get("limit").is_some() {
+    // A tail, a page back and a stream have no default limit; one that is given goes to the op, which refuses
+    // the pairs it does not take.
+    if (tail.is_none() && !page && !follow) || q.get("limit").is_some() {
         job["limit"] = json!(limit);
     }
     if let Some(n) = tail {
@@ -151,6 +175,9 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         ("stream", None),
         ("contains", Some("match")),
         ("cursor", None),
+        ("since", None),
+        ("until", None),
+        ("before", None),
     ] {
         let Some(v) = q.get(key) else { continue };
         job[member.unwrap_or(key)] = if key == "run" {
@@ -159,21 +186,27 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             json!(v)
         };
     }
+    if follow {
+        base.hold = call.hold.clone();
+    }
     let deadline = (follow_ms > 0).then(|| Instant::now() + Duration::from_millis(follow_ms));
     let resp = match answer(rpc(call, base, job).await) {
         Answer::Stream(resp) => resp,
         Answer::Refused(r) => return Err(super::jobs::api(r)),
         Answer::Doc(status, doc) => return Err(refusal(status, &doc)),
     };
+    if follow {
+        return Ok(resp);
+    }
     let Body::Stream(mut rx) = resp.into_body() else {
         return Err(ApiError::new(500, "internal_error", "unexpected body"));
     };
     let (mut done, mut pending) = (Frames::default(), Frames::default());
     let mut cursor = q.get("cursor").map(str::to_owned);
     let mut more = false;
-    let mut before = None;
-    // Until a tail's one cursor frame: the tail is whole in one document, and the wait does not cut its scan.
-    let mut tailing = tail.is_some();
+    let mut before = Value::Null;
+    // Until a tail's one frame: the tail is whole in one document, and the wait does not cut its scan.
+    let mut tailing = tail.is_some() || page;
     let mut buf: Vec<u8> = Vec::new();
     'read: loop {
         let chunk = match deadline {
@@ -198,12 +231,18 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             if let Some(why) = frame.get("error").and_then(Value::as_str) {
                 return Err(ApiError::new(409, "conflict", why));
             }
-            if let Some(c) = frame.get("cursor").and_then(Value::as_str) {
-                cursor = Some(c.to_owned());
-                if let Some(b) = frame.get("before").and_then(Value::as_str) {
-                    before = Some(b.to_owned());
-                    more = true;
+            // A frame that commits what came before it: a cursor, or a page back's `before`.
+            if frame.get("cursor").is_some() || frame.get("before").is_some() {
+                // A wait's frame after no entry keeps the cursor that was sent.
+                if let Some(c) = frame.get("cursor").and_then(Value::as_str)
+                    && (deadline.is_none() || !pending.entries.is_empty() || cursor.is_none())
+                {
+                    cursor = Some(c.to_owned());
                 }
+                if let Some(b) = frame.get("before") {
+                    before = b.clone();
+                }
+                more |= frame.get("more").is_some();
                 done.entries.append(&mut pending.entries);
                 done.bytes += pending.bytes;
                 pending.bytes = 0;
@@ -231,14 +270,15 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         ));
     }
     let lines = done.entries.iter().filter(|e| e["type"] == "line").count() as u64;
-    more |= tail.is_none() && lines >= limit;
-    let mut page = json!({
+    more |= tail.is_none() && !page && lines >= limit;
+    let mut doc = json!({
         "entries": done.entries,
         "cursor": cursor,
         "more": more,
     });
-    if let Some(b) = before {
-        page["before"] = json!(b);
+    // A read on from a cursor scrolls forward: it has no `before`.
+    if q.get("cursor").is_none_or(str::is_empty) {
+        doc["before"] = before;
     }
-    Ok(json_ok(200, &page))
+    Ok(json_ok(200, &doc))
 }
