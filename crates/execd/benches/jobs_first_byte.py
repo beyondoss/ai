@@ -139,6 +139,12 @@ def main():
 
             xs = [end_of(f"e{i}") for i in range(a.n)]
             out["held_job_end"] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
+            # The same with nothing else in flight: 100 ms for the job before it to be synced.
+            xs = []
+            for i in range(a.n):
+                time.sleep(0.1)
+                xs.append(end_of(f"ea{i}"))
+            out["held_job_end_apart"] = {"p50_ms": round(pct(xs, 0.5), 3), "p95_ms": round(pct(xs, 0.95), 3), "n": a.n}
             # A one-shot command while named jobs start (and end) at 20 a second.
             stop = threading.Event()
             load = threading.Thread(target=starts_at, args=(port, root, 20, stop))
