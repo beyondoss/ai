@@ -532,6 +532,66 @@ fn byte_range(header: Option<&str>, size: u64) -> Result<Option<(u64, u64)>, FsE
 }
 
 fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dyn Out) -> R {
+    let (head, mut download) = open_read(path, range, if_none_match, &|| out.alive())?;
+    out.head(&head).map_err(out_err)?;
+    while let Some(chunk) = download.next().map_err(out_err)? {
+        out.body(chunk).map_err(out_err)?;
+    }
+    Ok(())
+}
+
+/// What is left to send of a read, a piece at a time, for a caller that holds no thread between pieces.
+pub(crate) struct Download {
+    src: Box<dyn Read + Send>,
+    left: u64,
+}
+
+impl Download {
+    fn nothing() -> Self {
+        Self {
+            src: Box::new(io::empty()),
+            left: 0,
+        }
+    }
+
+    /// The next piece, `None` after the last.
+    pub(crate) fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let want = self.left.min(CHUNK as u64);
+        let mut chunk = Vec::with_capacity(want as usize);
+        let n = (&mut self.src).take(want).read_to_end(&mut chunk)?;
+        if n == 0 {
+            // The file shrank under us: the declared length cannot be met. Fail loud, the reader sees a short body.
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= n as u64;
+        Ok(Some(chunk))
+    }
+}
+
+/// The head of a read and what follows it. A refusal is its own head, with nothing to follow.
+pub(crate) fn begin_read(
+    path: &Path,
+    range: Option<&str>,
+    if_none_match: &[String],
+    out: &dyn Out,
+) -> (Head, Download) {
+    match open_read(path, range, if_none_match, &|| out.alive()) {
+        Ok(r) => r,
+        Err(Fail::Fs(e)) => (Head::Err(e), Download::nothing()),
+        // The client left while the file was hashed: there is nobody to tell.
+        Err(Fail::Out(e)) => (Head::Err(fs_err(&e)), Download::nothing()),
+    }
+}
+
+fn open_read(
+    path: &Path,
+    range: Option<&str>,
+    if_none_match: &[String],
+    alive: &dyn Fn() -> bool,
+) -> R<(Head, Download)> {
     let m = std::fs::metadata(path)?;
     if m.is_dir() {
         return Err(FsErr::IsDirectory.into());
@@ -541,13 +601,13 @@ fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dy
     }
     let (mut f, m) = open_regular(path)?;
     if m.len() > 0 {
-        let tag = etag_of_open(&mut f, &m, &|| out.alive())?;
-        return send(f, m.len(), &tag, range, if_none_match, out);
+        let tag = etag_of_open(&mut f, &m, alive)?;
+        return select(f, m.len(), &tag, range, if_none_match);
     }
     // No stated size is not no bytes (`/proc`): what there is, is read once, and it is what is counted,
     // tagged and sent.
     let mut data = Vec::new();
-    read_through(&mut f, UNSIZED_MAX, &|| out.alive(), &mut |b| {
+    read_through(&mut f, UNSIZED_MAX, alive, &mut |b| {
         data.extend_from_slice(b);
     })
     .map_err(|e| {
@@ -561,41 +621,37 @@ fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dy
     })?;
     let tag = make_etag(Some(&Sha256::digest(&data)), &m);
     let size = data.len() as u64;
-    send(io::Cursor::new(data), size, &tag, range, if_none_match, out)
+    select(io::Cursor::new(data), size, &tag, range, if_none_match)
 }
 
 fn not_regular() -> FsErr {
     FsErr::InvalidRequest("not a regular file".into())
 }
 
-/// Answer a read of the `size` bytes of `f`.
-fn send(
-    mut f: impl Read + Seek,
+/// What a read of the `size` bytes of `f` answers.
+fn select(
+    mut f: impl Read + Seek + Send + 'static,
     size: u64,
     tag: &str,
     range: Option<&str>,
     if_none_match: &[String],
-    out: &mut dyn Out,
-) -> R {
-    let ctype = (
-        "content-type".to_owned(),
-        "application/octet-stream".to_owned(),
-    );
+) -> R<(Head, Download)> {
     if not_modified(tag, if_none_match) {
-        let headers = vec![etag_header(tag)];
-        return out
-            .head(&Head::Ok {
-                status: 304,
-                headers,
-            })
-            .map_err(out_err);
+        let head = Head::Ok {
+            status: 304,
+            headers: vec![etag_header(tag)],
+        };
+        return Ok((head, Download::nothing()));
     }
     let (status, start, len, content_range) = match byte_range(range, size)? {
         Some((s, e)) => (206, s, e - s + 1, Some(format!("bytes {s}-{e}/{size}"))),
         None => (200, 0, size, None),
     };
     let mut headers = vec![
-        ctype,
+        (
+            "content-type".to_owned(),
+            "application/octet-stream".to_owned(),
+        ),
         ("accept-ranges".to_owned(), "bytes".to_owned()),
         etag_header(tag),
         ("content-length".to_owned(), len.to_string()),
@@ -604,21 +660,11 @@ fn send(
         headers.push(("content-range".to_owned(), cr));
     }
     f.seek(io::SeekFrom::Start(start))?;
-    out.head(&Head::Ok { status, headers }).map_err(out_err)?;
-    let mut left = len;
-    while left > 0 {
-        let mut chunk = Vec::with_capacity(CHUNK.min(left as usize));
-        let n = (&mut f)
-            .take(left.min(CHUNK as u64))
-            .read_to_end(&mut chunk)?;
-        if n == 0 {
-            // The file shrank under us: the declared length cannot be met. Fail loud, the reader sees a short body.
-            return Err(Fail::Out(io::ErrorKind::UnexpectedEof.into()));
-        }
-        left -= n as u64;
-        out.body(chunk).map_err(out_err)?;
-    }
-    Ok(())
+    let download = Download {
+        src: Box::new(f),
+        left: len,
+    };
+    Ok((Head::Ok { status, headers }, download))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -925,8 +971,11 @@ fn keep(new: &File, target: &Path, old: &Metadata) -> Result<(), FsErr> {
     let cannot = |what: &str, e: io::Error| match fs_err(&e) {
         FsErr::DiskFull => FsErr::DiskFull,
         _ => FsErr::CannotKeep(format!(
-            "the file's {what} cannot be kept, so it was not replaced: {}",
-            crate::exec::strip_os_code(&e)
+            "the file's {what} cannot be kept, so it was not replaced ({}); it is uid {} gid {}: write it in \
+             place with a command, or delete it and write it again to own it",
+            crate::exec::strip_os_code(&e),
+            old.uid(),
+            old.gid()
         )),
     };
     let made = new.metadata().map_err(|e| fs_err(&e))?;
@@ -1174,9 +1223,10 @@ impl Spent<'_> {
 /// order, symlinks not followed, at most `depth` levels) but with every entry read paid for in `spent`, ignored
 /// or not, because `ignore` drops ignored entries and errors before any hook sees them, and with its ignore files
 /// opened so that none can make it wait. `visit(path, n)` gets each non-ignored regular file, and with `all`
-/// every other entry too (`n` of them so far, ignored ones counted), and answers whether the walk ends. A
-/// directory the budget ends mid-listing is not visited at all: its ignore files may be among the entries not
-/// read. The walk keeps its place on the heap, so no depth of tree overflows a stack.
+/// every other entry too (`n` of them so far, ignored ones counted), and answers whether the walk ends. In a
+/// directory the budget ends mid-listing, the entries that were read are visited, in name order, under its
+/// ignore files (opened by name, read or not), and the walk ends with them: a sample of the directory, not its
+/// first names. The walk keeps its place on the heap, so no depth of tree overflows a stack.
 fn walk_paid(
     root: &Path,
     depth: Option<usize>,
@@ -1202,10 +1252,14 @@ fn walk_paid(
     if spent.take()? {
         open.extend(Listed::of(root.to_path_buf(), &mut rules, spent)?);
     }
-    while !spent.cut {
+    loop {
         let level = open.len();
         let Some(dir) = open.last_mut() else { break };
         let Some((name, is_dir, is_file)) = dir.names.next() else {
+            // The directory the budget ended in is finished: nothing above it goes on.
+            if spent.cut {
+                break;
+            }
             open.pop();
             rules.pop();
             continue;
@@ -1230,8 +1284,12 @@ fn walk_paid(
                 break;
             }
         }
-        if is_dir && depth.is_none_or(|d| level < d) {
-            open.extend(Listed::of(path, &mut rules, spent)?);
+        if is_dir && !spent.cut && depth.is_none_or(|d| level < d) {
+            match Listed::of(path, &mut rules, spent)? {
+                Some(below) => open.push(below),
+                None if spent.cut => break,
+                None => {}
+            }
         }
     }
     Ok(())
@@ -1244,8 +1302,8 @@ struct Listed {
 }
 
 impl Listed {
-    /// Read `path`, pushing its ignore files on `rules`. `None`: it cannot be listed, or the budget ended
-    /// inside it (`spent.cut`).
+    /// Read `path`, pushing its ignore files on `rules`; as much of it as the budget allows (`spent.cut` says
+    /// it was not all). `None`: it cannot be listed.
     fn of(
         path: PathBuf,
         rules: &mut Vec<Rules>,
@@ -1271,18 +1329,15 @@ impl Listed {
                 t.is_some_and(|t| t.is_file()),
             ));
         }
-        if spent.cut {
-            // Cut mid-listing: which entries were read is the directory's order, and an ignore file may be
-            // among those not read, so nothing of this directory is visited (the answer says `scan`).
-            return Ok(None);
-        }
         names.sort_by(|a, b| a.0.cmp(&b.0));
         let has = |n: &str| names.iter().any(|e| e.0 == n);
-        rules.push(Rules::of(
-            &path,
-            (has(".ignore"), has(".gitignore"), has(".git")),
-            false,
-        ));
+        // A listing that was cut does not show what the directory lacks: the ignore files are asked for.
+        let present = if spent.cut {
+            (true, true, true)
+        } else {
+            (has(".ignore"), has(".gitignore"), has(".git"))
+        };
+        rules.push(Rules::of(&path, present, false));
         Ok(Some(Self {
             path,
             names: names.into_iter(),
@@ -1363,7 +1418,12 @@ fn list(
         Ok(false)
     };
     walk_paid(path, depth, true, &mut spent, &mut visit)?;
-    let cause = cut_cause(over_limit, spent.cut);
+    // A budget cut wins over the limit here: a caller must not read a sample as the first names.
+    let cause = if spent.cut {
+        Some(Cut::Scan)
+    } else {
+        over_limit.then_some(Cut::Limit)
+    };
     let mut answer = json!({"entries": entries});
     mark_cut(&mut answer, cause);
     reply_json(out, 200, Vec::new(), &answer)
@@ -1453,7 +1513,7 @@ enum Cut {
     Scan,
 }
 
-// The limit stops the walk the moment it is reached, so when both are set the limit came first.
+// A search's: the limit stops the walk the moment it is reached, so when both are set the limit came first.
 fn cut_cause(over_limit: bool, over_budget: bool) -> Option<Cut> {
     match (over_limit, over_budget) {
         (true, _) => Some(Cut::Limit),

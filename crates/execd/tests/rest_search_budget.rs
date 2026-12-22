@@ -778,7 +778,7 @@ async fn a_list_the_budget_ends_says_scan_and_keeps_what_it_read() {
         .await;
     assert_eq!(a.status, 200);
     assert_eq!(cause(&a), (true, Some("scan".into())), "{}", a.json());
-    // `d0` whole; `d1` is listed, and the budget ends inside it, so none of what it holds is.
+    // `d0` whole; of `d1`, the six entries the budget still reached, in name order; `d2` is past it.
     let got: Vec<String> = a.json()["entries"]
         .as_array()
         .unwrap()
@@ -788,6 +788,79 @@ async fn a_list_the_budget_ends_says_scan_and_keeps_what_it_read() {
     let mut want = vec!["d0".to_string()];
     want.extend((0..10).map(|i| format!("d0/f{i:02}.txt")));
     want.push("d1".to_string());
+    let mut sample = first_read(&fx.work.join("d1"), 6);
+    sample.sort();
+    want.extend(sample.into_iter().map(|n| format!("d1/{n}")));
+    assert_eq!(got, want);
+}
+
+/// The first `n` names of `dir` in the order it is read, which execd's walk reads it in too.
+fn first_read(dir: &Path, n: usize) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .take(n)
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+/// A flat directory over the budget answers with what was read, under an ignore file the budget never
+/// reached: the ignore files are asked for by name.
+/// row: F5
+#[tokio::test]
+async fn a_directory_over_the_budget_is_sampled_under_its_ignore_files() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("flat");
+    std::fs::create_dir(&dir).unwrap();
+    for name in [".gitignore", ".ignore"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    for i in 0..300 {
+        std::fs::write(dir.join(format!("f{i:03}.txt")), "needle\n").unwrap();
+        std::fs::write(dir.join(format!("i{i:03}.log")), "needle\n").unwrap();
+    }
+    // The rule goes in whichever ignore file is read later, and the budget ends before it.
+    let order = first_read(&dir, usize::MAX);
+    let at = |n: &str| order.iter().position(|e| e == n).unwrap();
+    let late = [".gitignore", ".ignore"]
+        .into_iter()
+        .max_by_key(|n| at(n))
+        .unwrap();
+    let n = at(late);
+    assert!(
+        n >= 20,
+        "both ignore files are read in the first {n} entries"
+    );
+    std::fs::write(dir.join(late), "*.log\n").unwrap();
+    assert_eq!(
+        first_read(&dir, usize::MAX),
+        order,
+        "a rewrite moves nothing"
+    );
+
+    let fx = Fx::with(&format!("search_budget=1000000:{}\n", n + 1));
+    std::fs::rename(&dir, fx.work.join("flat")).unwrap();
+    let mut want: Vec<String> = order[..n].to_vec();
+    want.retain(|e| !e.ends_with(".log"));
+    want.sort();
+    for (limit, take) in [(10_000, want.len()), (3, 3)] {
+        let url = format!("/v1/files/list?path=work/flat&limit={limit}");
+        let a = fx.rest.call("GET", &url, &[], b"").await;
+        assert_eq!(a.status, 200);
+        assert_eq!(cause(&a), (true, Some("scan".into())), "limit {limit}");
+        let got: Vec<String> = a.json()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got, want[..take], "limit {limit}");
+    }
+    let url = "/v1/files/search?path=work/flat&q=needle&limit=10000";
+    let a = fx.rest.call("GET", url, &[], b"").await;
+    assert_eq!(cause(&a), (true, Some("scan".into())));
+    let got: Vec<String> = paths(&a).into_iter().map(|p| p.0).collect();
+    want.retain(|e| e.ends_with(".txt"));
+    assert!(!want.is_empty());
     assert_eq!(got, want);
 }
 

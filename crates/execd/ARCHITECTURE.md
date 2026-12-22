@@ -154,6 +154,13 @@ it. A body that makes no progress for 60 s is cut off (`408 request_timeout`), t
 up; any non-empty frame restarts the clock, so a slow upload that moves is never cut (and holds its path while it does). The
 run-as helper is fed by a task too, under the same clock.
 
+A read's thread reads and hands over 256 KiB pieces while the client keeps up (one visit, no handing between threads); when a
+piece is not taken within 10 ms the thread goes back to the pool and a task waits, then takes a thread again for the rest. A client that takes no piece for 60 s is cut off (`files kind=download_idle`): the
+body ends short of its `Content-Length`, and an HTTP/1.1 connection, which writes nothing until its client reads, is closed
+(`http::CutConnection`). An HTTP/2 connection is not, for the sake of its other streams: the stalled stream stays until its
+client reads or resets it. The measure is a whole piece plus what the kernel buffers, so a client must take some tens of KiB a
+second.
+
 **Waiting on the file system.** Search and list open everything, ignore files included, `O_NONBLOCK` and require a regular file,
 so a FIFO holds nothing; `list` walks with `walk_paid` for that reason (`ignore`'s walker opens ignore files itself) and is held to
 it by `tests/search_walk.rs`. A read of a file that states no size (`/proc`) reads it to its end first, to 16 MiB, so its length
@@ -162,11 +169,11 @@ and ETag are of the bytes sent. Stat, read, list and search stop when their clie
 A killed execd can leave a write's `.execd-<hex>.tmp` beside its target. Nothing sweeps them: execd keeps no record of where it
 wrote, another execd may own a live one, and a record per write would cost every write for the sake of a rare kill.
 
-**Bounds.** A stat, read, delete, list or search holds one blocking thread (or one helper process and one task) until its answer is
-delivered or its client is gone; a write holds a thread only while it has bytes to write. At most 256 KiB of answer, or of body
+**Bounds.** A stat, delete, list or search holds one blocking thread (or one helper process and one task) until its answer is
+made; a read and a write hold a thread only while they have bytes to move. At most 256 KiB of answer, or of body
 (plus one frame), is in flight per request; a write streams to disk, so no request size is buffered, and `max_request_bytes` does
-not apply to it. The number of requests is bounded by `max_in_flight`. A client that stalls a read holds its thread until the
-connection ends; one that stalls a write holds its path for at most 60 s. List and search read at most 200,000 entries
+not apply to it. The number of requests is bounded by `max_in_flight`. A client that stalls a read or a write holds no
+thread, and is cut off after 60 s without progress (a stalled write holds its path until then). List and search read at most 200,000 entries
 (`truncated_by: "scan"`); search at most 256 MiB.
 
 List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file), skip `.git`, and give
