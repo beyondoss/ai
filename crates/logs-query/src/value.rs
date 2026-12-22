@@ -3,14 +3,15 @@
 use std::cmp::Ordering;
 
 /// A number in JSON syntax. Whole ones compare exactly.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Num {
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Number {
     Int(i128),
     Float(f64),
 }
 
-impl Num {
-    pub(crate) fn parse(s: &str) -> Option<Num> {
+impl Number {
+    pub(crate) fn parse(s: &str) -> Option<Number> {
         let b = s.as_bytes();
         let mut i = usize::from(b.first() == Some(&b'-'));
         let digits = |i: &mut usize| {
@@ -47,34 +48,34 @@ impl Num {
             return None;
         }
         if whole && let Ok(v) = s.parse() {
-            return Some(Num::Int(v));
+            return Some(Number::Int(v));
         }
         s.parse()
             .ok()
             .filter(|f: &f64| f.is_finite())
-            .map(Num::Float)
+            .map(Number::Float)
     }
 
-    pub(crate) fn of(n: &serde_json::Number) -> Num {
+    pub(crate) fn of(n: &serde_json::Number) -> Number {
         if let Some(v) = n.as_i64() {
-            Num::Int(v.into())
+            Number::Int(v.into())
         } else if let Some(v) = n.as_u64() {
-            Num::Int(v.into())
+            Number::Int(v.into())
         } else {
-            Num::Float(n.as_f64().unwrap_or(f64::MAX))
+            Number::Float(n.as_f64().unwrap_or(f64::MAX))
         }
     }
 
     pub(crate) fn as_f64(self) -> f64 {
         match self {
-            Num::Int(v) => v as f64,
-            Num::Float(v) => v,
+            Number::Int(v) => v as f64,
+            Number::Float(v) => v,
         }
     }
 
-    pub(crate) fn cmp(self, other: Num) -> Ordering {
+    pub(crate) fn cmp(self, other: Number) -> Ordering {
         match (self, other) {
-            (Num::Int(a), Num::Int(b)) => a.cmp(&b),
+            (Number::Int(a), Number::Int(b)) => a.cmp(&b),
             (a, b) => a
                 .as_f64()
                 .partial_cmp(&b.as_f64())

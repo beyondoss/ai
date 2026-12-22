@@ -10,9 +10,10 @@ use std::fmt;
 use memchr::memmem;
 use regex::{Regex, RegexBuilder};
 
-use crate::eval::{Bound, Expr, Field, Need, Pred, Query, Term, Val};
+use crate::eval::{Bound, Expr, Field, Need, Pred, Query, Said, Term, Val};
 use crate::level::Level;
-use crate::value::{Num, parse_time};
+use crate::value::{Number, parse_time};
+use crate::view::Piece;
 
 /// The longest query taken, in bytes.
 pub const MAX_QUERY_BYTES: usize = 4096;
@@ -74,13 +75,38 @@ struct Parser<'a> {
     terms: usize,
 }
 
-/// A word as written: its text, the pattern its wildcards make, and its longest run of plain text.
+/// A word as written.
 struct Word {
     text: String,
-    pattern: String,
-    wild: bool,
-    literal: String,
+    pieces: Vec<Piece>,
     stars_only: bool,
+}
+
+impl Word {
+    fn wild(&self) -> bool {
+        self.pieces.iter().any(|p| !matches!(p, Piece::Literal(_)))
+    }
+
+    /// The pattern its pieces make.
+    fn pattern(&self) -> String {
+        self.pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Literal(s) => regex::escape(s),
+                Piece::AnyRun => ".*".to_owned(),
+                Piece::AnyOne => ".".to_owned(),
+            })
+            .collect()
+    }
+
+    /// Its longest run of plain text.
+    fn literal(&self) -> &str {
+        let runs = self.pieces.iter().filter_map(|p| match p {
+            Piece::Literal(s) => Some(s.as_str()),
+            _ => None,
+        });
+        runs.max_by_key(|s| s.len()).unwrap_or_default()
+    }
 }
 
 fn boundary(c: Option<char>) -> bool {
@@ -363,11 +389,14 @@ impl<'a> Parser<'a> {
         }
         if self.peek() == Some('"') {
             let text = self.quoted()?;
+            let pieces = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Piece::Literal(text.clone())]
+            };
             let word = Word {
-                pattern: regex::escape(&text),
-                literal: text.clone(),
                 text,
-                wild: false,
+                pieces,
                 stars_only: false,
             };
             return self.text_term(field, word, at);
@@ -378,7 +407,12 @@ impl<'a> Parser<'a> {
             }
             let re = self.compile(&source, at)?;
             self.pos += len;
-            return self.term(field.clone(), Pred::Regex(re), Vec::new(), at);
+            return self.term(
+                field.clone(),
+                Pred::Regex(re, Said::Pattern(source)),
+                Vec::new(),
+                at,
+            );
         }
         let word = self.word(&[])?;
         if word.text.is_empty() {
@@ -438,9 +472,9 @@ impl<'a> Parser<'a> {
 
     /// An unquoted word, up to a space, a bracket, a quote or one of `stop`.
     fn word(&mut self, stop: &[char]) -> Result<Word, ParseError> {
-        let (mut text, mut pattern) = (String::new(), String::new());
-        let (mut literal, mut run) = (String::new(), String::new());
-        let (mut wild, mut stars_only) = (false, true);
+        let (mut text, mut run) = (String::new(), String::new());
+        let mut pieces = Vec::new();
+        let mut stars_only = true;
         while let Some(c) = self.peek() {
             if c.is_whitespace() || "()\"".contains(c) || stop.contains(&c) {
                 break;
@@ -448,13 +482,15 @@ impl<'a> Parser<'a> {
             self.bump();
             stars_only &= c == '*';
             if c == '*' || c == '?' {
-                wild = true;
-                pattern.push_str(if c == '*' { ".*" } else { "." });
                 text.push(c);
-                if run.len() > literal.len() {
-                    std::mem::swap(&mut run, &mut literal);
+                if !run.is_empty() {
+                    pieces.push(Piece::Literal(std::mem::take(&mut run)));
                 }
-                run.clear();
+                pieces.push(if c == '*' {
+                    Piece::AnyRun
+                } else {
+                    Piece::AnyOne
+                });
                 continue;
             }
             let c = if c == '\\' {
@@ -465,17 +501,14 @@ impl<'a> Parser<'a> {
             };
             text.push(c);
             run.push(c);
-            pattern.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
         }
-        if run.len() > literal.len() {
-            literal = run;
+        if !run.is_empty() {
+            pieces.push(Piece::Literal(run));
         }
         Ok(Word {
             stars_only: stars_only && !text.is_empty(),
             text,
-            pattern,
-            wild,
-            literal,
+            pieces,
         })
     }
 
@@ -516,16 +549,22 @@ impl<'a> Parser<'a> {
     fn text_term(&mut self, field: &Field, word: Word, at: usize) -> Result<Expr, ParseError> {
         let mut needs = Vec::new();
         let pred = match field {
-            Field::Text => Pred::Regex(self.folded(&word.pattern, false, at)?),
+            Field::Text => Pred::Regex(
+                self.folded(&word.pattern(), false, at)?,
+                Said::Text(word.pieces),
+            ),
             Field::Message => {
-                if value_literal(&word.literal) {
+                if value_literal(word.literal()) {
                     needs.push(Need::Folded(self.folded(
-                        &regex::escape(&word.literal),
+                        &regex::escape(word.literal()),
                         false,
                         at,
                     )?));
                 }
-                Pred::Regex(self.folded(&word.pattern, false, at)?)
+                Pred::Regex(
+                    self.folded(&word.pattern(), false, at)?,
+                    Said::Text(word.pieces),
+                )
             }
             Field::Time => {
                 let span = parse_time(&word.text).ok_or_else(|| {
@@ -537,28 +576,29 @@ impl<'a> Parser<'a> {
                 )
             }
             Field::Level => {
-                let level = (!word.wild).then(|| Level::parse(&word.text)).flatten();
+                let level = (!word.wild()).then(|| Level::parse(&word.text)).flatten();
                 if let Some(level) = level {
                     needs.push(Need::Folded(
                         self.compile(&Level::raw_pattern(|l| l == level), at)?,
                     ));
                     let name = regex::escape(level.name());
-                    Pred::Equals(self.folded(&name, true, at)?, None)
+                    let pieces = vec![Piece::Literal(level.name().to_owned())];
+                    Pred::Equals(self.folded(&name, true, at)?, None, pieces)
                 } else {
-                    Pred::Equals(self.folded(&word.pattern, true, at)?, None)
+                    Pred::Equals(self.folded(&word.pattern(), true, at)?, None, word.pieces)
                 }
             }
             Field::Job | Field::Run | Field::Stream | Field::Path(_) => {
-                let number = (!word.wild).then(|| Num::parse(&word.text)).flatten();
+                let number = (!word.wild()).then(|| Number::parse(&word.text)).flatten();
                 let in_json = matches!(field, Field::Path(_));
-                if in_json && number.is_none() && value_literal(&word.literal) {
+                if in_json && number.is_none() && value_literal(word.literal()) {
                     needs.push(Need::Folded(self.folded(
-                        &regex::escape(&word.literal),
+                        &regex::escape(word.literal()),
                         false,
                         at,
                     )?));
                 }
-                Pred::Equals(self.folded(&word.pattern, true, at)?, number)
+                Pred::Equals(self.folded(&word.pattern(), true, at)?, number, word.pieces)
             }
         };
         self.term(field.clone(), pred, needs, at)
@@ -684,10 +724,10 @@ impl<'a> Parser<'a> {
                     self.error_at(at, "expected a time like 2026-12-22T03:02:00Z")
                 })?),
                 Field::Run => Val::Num(
-                    Num::parse(&text).ok_or_else(|| self.error_at(at, "expected a number"))?,
+                    Number::parse(&text).ok_or_else(|| self.error_at(at, "expected a number"))?,
                 ),
                 _ => {
-                    if let Some(n) = Num::parse(&text) {
+                    if let Some(n) = Number::parse(&text) {
                         Val::Num(n)
                     } else if let Some(span) = parse_time(&text) {
                         Val::Time(span)
