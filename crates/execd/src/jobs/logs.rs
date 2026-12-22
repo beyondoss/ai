@@ -1075,6 +1075,7 @@ mod tests {
             pipes: std::sync::Mutex::new(None),
             pipes_starting: tokio::sync::Mutex::new(()),
             activity,
+            sockets: Default::default(),
         })
     }
 
@@ -1185,6 +1186,8 @@ mod tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
+            unvouched: false,
+            intent: false,
         };
         job.push(b"abc\n", false);
         job

@@ -105,7 +105,7 @@ enum Hold {
     No,
     /// A held start, then `keep`, then the stream is dropped: the job survives.
     Keep,
-    /// A held start whose stream is dropped unkept: the endpoint kills the job.
+    /// A held start whose stream is dropped unvouched: the endpoint kills the job.
     Drop,
     /// A held start read to its final frame (the job is released first if it has a gate).
     ToEnd,

@@ -1661,7 +1661,7 @@ async fn held(f: &Fix, via: Via, id: &str, script: &str) -> (Stream, u64) {
 
 /// row: 12
 #[tokio::test]
-async fn a_kept_job_survives_its_held_stream_and_an_unkept_one_does_not() {
+async fn a_kept_job_survives_its_held_stream_and_an_unvouched_one_does_not() {
     let f = start().await;
     for (via, kept, plain) in [(Via::Rest, "k1", "k2"), (Via::Rpc, "k3", "k4")] {
         let (sk, pk) = held(&f, via, kept, "read l; printf alive; exit 0").await;
@@ -1698,9 +1698,9 @@ async fn a_kept_job_survives_its_held_stream_and_an_unkept_one_does_not() {
         }
         drop(sk);
         drop(sp);
-        // The unkept job is killed by its hang-up; the kept one is left alone.
+        // The unvouched job is killed by its hang-up; the kept one is left alone.
         until!(
-            "the unkept job to be killed",
+            "the unvouched job to be killed",
             row(&f, plain, "").await["state"] == "ended"
         );
         let r = row(&f, plain, "").await;

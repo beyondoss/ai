@@ -2,7 +2,7 @@
 //!
 //! The real binary runs a representative mix: one-shot commands (with stdin, failing, leaving a
 //! background process), streams that finish, streams the client drops mid-way, and jobs (one that
-//! writes past the 8 MiB the spool keeps, running ones killed, a held one dropped unkept, a kept one,
+//! writes past the 8 MiB the spool keeps, running ones killed, a held one dropped unvouched, a kept one,
 //! ended ones removed, a final `wipe`). Then every connection is closed and every job gone, and
 //! `/proc` must show what it showed before the first request: the same open descriptors, the same
 //! threads, no zombie child, and nothing in the jobs directory. A descriptor leaked per stream, a
@@ -195,7 +195,7 @@ async fn round(addr: SocketAddr, n: usize) {
     .await;
     assert_eq!(k["survivors"], json!([]));
 
-    // A held job whose stream is dropped unkept dies with it.
+    // A held job whose stream is dropped unvouched dies with it.
     let held = format!("held{n:x}");
     stream(
         addr,

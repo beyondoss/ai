@@ -3,7 +3,7 @@
 //! The verifier is the agent's, the endpoint's only client: it checks framing, the probe, exit,
 //! signal and timeout frames, heartbeats, the 64 KiB frame cap, kill on disconnect (measured
 //! against a grandchild's marker file), leftover processes, sandbox jobs (a held job's live output
-//! and end, a dropped hold killing an unkept job, a kept job surviving its hold, `kill` reaching a
+//! and end, a dropped hold killing an unvouched job, a kept job surviving its hold, `kill` reaching a
 //! job that ignores `SIGTERM`, scopes) and job-end notify (a callback receiver in this process, the
 //! retry and stop rules, no redirects, TLS verified, the token kept out of argv and answers). It
 //! runs with the spec's own numbers: the 5 s heartbeat and a 30 s idle window, so it takes a minute.
