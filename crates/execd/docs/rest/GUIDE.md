@@ -444,8 +444,8 @@ c "$H/v1/logs?scope=s&job=web&limit=100"
 ```
 
 `type` is `line`, `started`, `exited` (with `code`, and `signal` when one killed it) or `gap` (with `bytes`, how much
-was dropped before the next line; a run removed before you read all of it is a `gap` with no `bytes`, because that is
-not known). A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
+was dropped before the next line; output the retention dropped has its exact size. Only a run deleted, or removed from
+the job table, while you were partway through it is a `gap` with no `bytes`: how much it held is no longer known). A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
 identifies the line. A line over 64 KiB comes as parts, each with its own `offset`, all but the last with
 `"partial":true`. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
 not kept, so it is not here.
@@ -484,7 +484,8 @@ c "$H/v1/logs?scope=s&job=web&before=$BEFORE"
 
 `since` and `until` take how long ago (`30s`, `10m`, `2h`, `7d`) or an RFC 3339 time. `since` is included and `until`
 is not, so two ranges that meet share no entry and miss none. `since` reads oldest first; add `tail` for the newest
-inside the range. A relative time is fixed by the first request: send the same words with its `cursor` or `before`.
+inside the range. A relative time is fixed by the first request and carried by its `cursor` and `before`: you may send
+`since` and `until` again with them, and the carried times win.
 
 ```sh
 c "$H/v1/logs?scope=s&since=10m&until=5m"
@@ -494,7 +495,8 @@ c "$H/v1/logs?scope=s&since=10m&until=5m"
 
 `follow=true` keeps the connection open and answers NDJSON: one entry a line, `{"cursor":".."}` after each batch, which
 covers everything before it, and `{}` as the heartbeat (every `Keepalive-Ping-Interval` seconds). `{"error":".."}` ends
-it. It starts from `cursor`, `since` or `tail`. After a cut, connect again with the last `cursor`. A client that reads
+it. It starts from `cursor`, `since` or `tail`, and takes no `until`. After a cut, connect again with the last
+`cursor`, with or without the rest of the first request: the cursor wins over `since` and `tail`. A client that reads
 slowly is waited for; lines the job dropped meanwhile come as a `gap`. A follower that has caught up does not keep the
 sandbox awake.
 

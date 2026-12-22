@@ -1457,7 +1457,7 @@
             "name": "since",
             "in": "query",
             "required": false,
-            "description": "Only entries from this time on, the time included: how long ago (`30s`, `10m`, `2h`, `7d`) or an RFC 3339 time with its zone. A relative time is fixed when the first request arrives and carried in the `cursor` and `before`. Read oldest first; with `tail`, the newest inside the range.",
+            "description": "Only entries from this time on, the time included: how long ago (`30s`, `10m`, `2h`, `7d`) or an RFC 3339 time with its zone. A relative time is fixed when the first request arrives and carried in the `cursor` and `before`; sent again with them it is accepted and the carried time wins. Read oldest first; with `tail`, the newest inside the range.",
             "schema": {
               "type": "string"
             }
@@ -1484,7 +1484,7 @@
             "name": "follow",
             "in": "query",
             "required": false,
-            "description": "Answer `application/x-ndjson` and keep the connection open: entries as they come, a `{\"cursor\":..}` frame after each batch covering everything before it, `{}` heartbeats, and `{\"error\":..}` if it must stop. Starts from `cursor`, `since` or `tail` (default 100). Not with `follow_ms`, `before` or `until`.",
+            "description": "Answer `application/x-ndjson` and keep the connection open: entries as they come, a `{\"cursor\":..}` frame after each batch covering everything before it, `{}` heartbeats, and `{\"error\":..}` if it must stop. Starts from `cursor`, `since` or `tail` (default 100); with a `cursor`, `tail` and `since` are accepted and the cursor wins. Not with `follow_ms`, `before` or `until`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -1503,7 +1503,7 @@
             "name": "tail",
             "in": "query",
             "required": false,
-            "description": "The newest this many lines (1 to 10000) and the entries among them, then a `cursor` after them. With none of `cursor`, `limit`, `since`, `before` or `tail`, the read is `tail=100`. Not with `cursor` or `limit`. The whole tail is one document. A part of a long line counts as a line.",
+            "description": "The newest this many lines (1 to 10000) and the entries among them, then a `cursor` after them. With none of `cursor`, `limit`, `since`, `before` or `tail`, the read is `tail=100`. Not with `cursor` (but with `follow`, where the cursor wins) or `limit`. The whole tail is one document. A part of a long line counts as a line.",
             "schema": {
               "type": "integer",
               "minimum": 1,
@@ -4324,7 +4324,7 @@
           },
           "bytes": {
             "type": "integer",
-            "description": "`gap`: the bytes lost; absent when that is not known (the run is gone)."
+            "description": "`gap`: the bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
           },
           "code": {
             "type": "integer",
@@ -4387,7 +4387,7 @@
           },
           "bytes": {
             "type": "integer",
-            "description": "`gap`: the bytes lost; absent when that is not known (the run is gone)."
+            "description": "`gap`: the bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
           },
           "code": {
             "type": "integer",

@@ -377,6 +377,18 @@ async fn a_tail_past_the_byte_cap_keeps_the_newest_lines_and_says_so() {
         .call("GET", "/v1/logs?scope=s&before=x", &[], b"")
         .await;
     assert_error(&r, 400, "invalid_request");
+    // A follow of a tail cut by its bytes says so on its first cursor frame.
+    let mut stream = rest
+        .open("GET", "/v1/logs?scope=s&follow=true&tail=100", &[], b"")
+        .await;
+    loop {
+        let frame = stream.next(Duration::from_secs(20)).await.expect("open");
+        if frame["cursor"].is_string() {
+            assert_eq!(frame["more"], true, "{frame}");
+            assert!(frame["before"].is_string(), "{frame}");
+            break;
+        }
+    }
 }
 
 /// With no parameters the answer is the newest 100 lines; `before` pages back to the start while the program
@@ -504,4 +516,10 @@ async fn follow_streams_entries_cursors_and_heartbeats() {
     }
     assert_eq!(numbers(&got, "web#"), [1, 2, 3]);
     assert!(beats > 0, "no heartbeat in two quiet seconds");
+    // A reconnect may send its first request again with the cursor: the cursor wins.
+    let q = format!("/v1/logs?scope=s&follow=true&tail=5&since=1h&cursor={cursor}");
+    let mut stream = rest.open("GET", &q, &beat, b"").await;
+    assert_eq!(stream.status, 200);
+    let first = stream.next(Duration::from_secs(20)).await.expect("open");
+    assert!(first["cursor"].is_string(), "nothing given again: {first}");
 }

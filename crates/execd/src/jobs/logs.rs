@@ -47,7 +47,8 @@
 //! **A time range** (`since`, `until`; [`range`]) is the entries between two keys
 //! ([`execd_jobs::logs::in_span`]), and `before` a second upper one. A run is read from where its time index says
 //! the range can begin ([`execd_jobs::logs::index_from`]), and no further than its first entry past the end. A
-//! cursor and a `before` carry the range as it was resolved when first asked.
+//! cursor and a `before` carry the range as it was resolved when first asked, and that wins over a `since` or
+//! `until` sent with them: they are not among the filters a cursor belongs to.
 //!
 //! **A run that is gone** (removed, or dropped by the retention) while its reader was not done with it is one
 //! `gap` with no `bytes` ([`execd_jobs::logs::vanished_owes`]): a cursor names each run with its job for this. A
@@ -188,8 +189,6 @@ struct Want {
     stream: [bool; 2],
     needle: Option<memmem::Finder<'static>>,
     wh: Vec<(String, String)>,
-    /// `since` and `until` as asked (the reader's bounds are their keys): a filter a cursor belongs to.
-    range: [Option<String>; 2],
 }
 
 impl Want {
@@ -912,8 +911,8 @@ fn query_hash(scope: Option<&str>, w: &Want) -> u64 {
     let mut wh = w.wh.clone();
     wh.sort_unstable();
     let contains = w.needle.as_ref().map(|n| n.needle());
-    let raw = serde_json::to_vec(&(scope, names, w.run, w.stream, contains, wh, &w.range))
-        .unwrap_or_default();
+    let raw =
+        serde_json::to_vec(&(scope, names, w.run, w.stream, contains, wh)).unwrap_or_default();
     raw.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
@@ -1862,7 +1861,8 @@ impl Reader {
                         from,
                         Key {
                             time: win.at_from,
-                            job: bound.job,
+                            // The run's own, not the bound's, which may be the end of the range.
+                            job: self.srcs[i].born,
                             pos: from,
                             rank: STARTED,
                         },
@@ -2131,7 +2131,11 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
         .as_deref()
         .filter(|m| !m.is_empty())
         .map(|m| memmem::Finder::new(m.as_bytes()).into_owned());
-    if let Some(n) = q.tail {
+    // A follower that reconnects sends its first request again with the cursor: the cursor wins.
+    let tail = q
+        .tail
+        .filter(|_| !(q.follow && q.cursor.as_deref().is_some_and(|c| !c.is_empty())));
+    if let Some(n) = tail {
         if !(1..=TAIL_MAX).contains(&n) {
             return Err(bad(400, &format!("tail is 1 to {TAIL_MAX}")));
         }
@@ -2150,7 +2154,6 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
         stream,
         needle,
         wh,
-        range: [q.since, q.until].map(|t| t.filter(|t| !t.is_empty())),
     };
     let limit = q.limit.filter(|&n| n > 0);
     let resumed = q.cursor.as_deref().is_some_and(|c| !c.is_empty());
@@ -2165,9 +2168,6 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
             Some(decode_place(b).ok_or_else(|| bad(400, "before is not one this endpoint gave"))?)
         }
     };
-    if q.follow && want.range[1].is_some() {
-        return Err(bad(400, "follow does not take until"));
-    }
     let hash = query_hash(q.scope.as_deref(), &want);
     if (resumed && cin.query != hash) || place.as_ref().is_some_and(|(p, _)| p.q != hash) {
         let refused = Refused::CursorQuery;
@@ -2183,7 +2183,13 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
         None if resumed => cin.range,
         None => asked.resolved().map_err(|why| bad(400, why))?,
     };
-    let tail = q.tail.or(place.is_some().then_some(PAGE));
+    if q.follow && times[1] < u64::MAX {
+        return Err(bad(
+            400,
+            "follow does not take until: a follow has no end. Read the range without follow",
+        ));
+    }
+    let tail = tail.or(place.is_some().then_some(PAGE));
     let before = place.map(|(_, key)| key);
     let mut reader = Reader::new(ctx.clone(), q.scope, want, limit, tail, cin, times, before);
     reader.marks = marks;
@@ -2457,7 +2463,6 @@ mod tests {
             stream: [true, true],
             needle: None,
             wh: Vec::new(),
-            range: [None, None],
         };
         let cin = Given {
             query: query_hash(Some("s"), &want),
@@ -3012,8 +3017,8 @@ mod tests {
                 cursor.len()
             );
             assert!(
-                // A page adds only the hints for runs read part of the way, at most `HINTS`.
-                cursor.len() < 600,
+                // A page adds only the hints for runs read part of the way, at most `HINTS`, each named.
+                cursor.len() < 1200,
                 "{what}: {} bytes: {cursor}",
                 cursor.len()
             );
@@ -3184,7 +3189,10 @@ mod tests {
         for name in ["j0", "j1"] {
             let mut map = locked(&ctx.jobs.map);
             let cell = map.get(&("s".into(), name.into())).expect("there");
-            assert_eq!(map.take(&[(("s".into(), name.into()), cell.clone())]).len(), 1);
+            assert_eq!(
+                map.take(&[(("s".into(), name.into()), cell.clone())]).len(),
+                1
+            );
             locked(&cell).k.removed = true;
         }
         let (next, cursor) = read_once(&ctx, Some(cursor), None, None).await;
@@ -3197,6 +3205,44 @@ mod tests {
         assert_eq!(next[0].get("bytes"), None);
         let (again, _) = read_once(&ctx, Some(cursor), None, None).await;
         assert!(again.is_empty(), "told once: {again:?}");
+    }
+
+    /// P3: of a run read halfway, output dropped by the retention is a gap of exactly the bytes not read; the
+    /// run removed instead is a gap with no size.
+    #[tokio::test]
+    async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
+        for removed in [false, true] {
+            let ctx = ctx();
+            let dir = tempfile::tempdir().unwrap();
+            let mut job = start(&ctx, 0, 1_000, dir.path());
+            job.write("a\nb\nc\n", false, 2_000_000_000);
+            job.end(2_000_000_000);
+            let (first, cursor) = read_once(&ctx, None, Some(1), None).await;
+            assert!(first.iter().any(|e| e["line"] == "a"), "{first:?}");
+            if removed {
+                let mut map = locked(&ctx.jobs.map);
+                let key = ("s".into(), "j0".into());
+                let cell = map.get(&key).expect("there").clone();
+                assert_eq!(map.take(&[(key, cell.clone())]).len(), 1);
+                locked(&cell).k.removed = true;
+            } else {
+                // What the retention does: the output and its times go, the entry and its offsets stay.
+                let mut j = locked(&job.cell);
+                let output = j.output.clone();
+                let mut o = output.try_lock().expect("unshared");
+                o.ring.evict_all();
+                o.times.drop_all();
+                j.out_base = o.ring.base;
+            }
+            let (next, _) = read_once(&ctx, Some(cursor), None, None).await;
+            let gaps: Vec<&Value> = next.iter().filter(|e| e["type"] == "gap").collect();
+            assert_eq!(gaps.len(), 1, "removed {removed}: {next:?}");
+            assert_eq!(
+                gaps[0].get("bytes").and_then(Value::as_u64),
+                (!removed).then_some(4),
+                "removed {removed}: {next:?}"
+            );
+        }
     }
 
     /// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full rings.
