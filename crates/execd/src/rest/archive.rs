@@ -548,6 +548,10 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
     let text = stderr.await.unwrap_or_default();
     drop(kill);
     if status.success() {
+        // `tar` takes a stream cut between members as a whole one: what it was not handed is missing.
+        if tar_gone {
+            return Err(internal("tar did not take the whole archive"));
+        }
         return Ok(());
     }
     // A checked stream that tar still refuses: the disk, the rights, or a tar the check does not know.

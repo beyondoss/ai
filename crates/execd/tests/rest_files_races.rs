@@ -516,6 +516,32 @@ async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
     }
 }
 
+/// The hand-over of the archive to `tar` fails between two members, which `tar` reads as a whole archive: the
+/// upload is an error and nothing of it is applied.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_not_wholly_handed_to_tar_is_not_applied() {
+    let points = Points::new();
+    points.short_half("upload.stage.write");
+    let e = Execd::start(&[], &[points.env()]);
+    let mut tar = Vec::new();
+    entry(&mut tar, "f1", b'0', 0o644, b"one");
+    entry(&mut tar, "f2", b'0', 0o644, b"two");
+    tar.extend_from_slice(&[0u8; 1024]);
+    let d = e.dir.path().join("D");
+    std::fs::create_dir(&d).unwrap();
+    let a = rest(&e)
+        .call_big(
+            "PUT",
+            &archive_url(&d),
+            &[("Content-Type", "application/x-tar")],
+            &tar,
+        )
+        .await;
+    assert_error(&a, 500, "internal_error");
+    assert_eq!(names(&d), Vec::<String>::new());
+}
+
 /// Execd dies in the middle of applying an archive: after the apply is journaled in the state directory and its
 /// first step is done (`upload.step`, one step a run). The next execd on the same `EXECD_STATE_DIR`
 /// rolls the apply forward: the archive is fully applied (new and replaced files exact, the target's other files
