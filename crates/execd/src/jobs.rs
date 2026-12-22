@@ -4558,6 +4558,7 @@ async fn supervise_adopted(
     ctx.groups.remove(pg);
     ctx.jobs.bump();
     ctx.save_jobs().await;
+    settle(&ctx, &cell).await;
 }
 
 /// The job a stream attached to, while the table still holds that very job under `key`: a removed

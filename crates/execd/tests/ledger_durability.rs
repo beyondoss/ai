@@ -428,6 +428,47 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
     assert_eq!(listed(a, "done").await.unwrap().0, "ended");
 }
 
+/// A job that outlives an execd restart and ends under the next one is settled like any other: its output is
+/// synced and then its end is durable, so a machine crash after that keeps both.
+#[tokio::test]
+async fn an_adopted_jobs_end_becomes_durable() {
+    let m = Machine::new();
+    let go = m.ctl.path().join("go");
+    let mut first = m.boot("boot-a");
+    let a = SocketAddr::V4(first.addr);
+    let script = format!(
+        "echo before; while [ ! -e {} ]; do sleep 0.05; done; echo after",
+        go.display()
+    );
+    start(a, "done", &script).await;
+    while output(a, "done").await != b"before\n" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eventually("the running row is durable", || {
+        m.surviving_rows()
+            .get("done")
+            .is_some_and(|p| p == "running")
+    })
+    .await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+
+    let second = m.boot("boot-a");
+    let a = SocketAddr::V4(second.addr);
+    assert_eq!(listed(a, "done").await.unwrap().0, "running");
+    fs::write(&go, b"").unwrap();
+    until_ended(a, "done").await;
+    eventually("the end is durable", || {
+        m.surviving_rows()["done"] == "ended"
+    })
+    .await;
+    m.crash(second);
+    let third = m.boot("boot-b");
+    let a = SocketAddr::V4(third.addr);
+    assert_eq!(listed(a, "done").await.unwrap().0, "ended");
+    assert_eq!(output(a, "done").await, b"before\nafter\n");
+}
+
 /// A removal waits for the output's sync in flight: it deletes the files only once the sync is done with them.
 /// Red under `mut_output_sync_unlocked`.
 #[tokio::test]
