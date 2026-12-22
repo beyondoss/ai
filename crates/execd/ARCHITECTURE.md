@@ -853,6 +853,12 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
 (`a_stuck_journal_write_does_not_stall_list_or_another_jobs_read`, `..._chunk_write_...`, `..._chunk_read_...`, the last red under
 `mut_ring_read_inline`).
 
+Measured (release builds, one 8-CPU builder, both sides alternating, medians of 5 rounds of `benches/jobs_io.py` and
+`benches/jobs_first_byte.py`): write to an attached client p50/p95 0.49/0.68 ms before and 0.46/0.72 after; `read` of 8 MiB 232 and
+229 MB/s; `true` while 16 jobs write flat out p99 1.04 and 1.01 ms. `attach` from the oldest offset is slower, 1,240 to 1,090 MB/s
+(-12%): the bytes on disk are now read on another thread and cross to the runtime's core. The live path adds no copy and no
+allocation a piece; a stream catching up holds one read of up to 512 KiB.
+
 **Resuming at an offset (X1-X3).** Each ledger entry names its job's spool directory (`spool`), and in it, beside the two files,
 are the ring's chunks (`ring/chunks`, one file: see "One file a job's chunks" below) and `journal`: the cursors of `out` and `err` at its start, then every piece execd consumed
 and has not yet written to a chunk, in the order it ring-ed it, with its stream. It is appended before the bytes read are returned
