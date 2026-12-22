@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::Execd;
-use support::http::post;
+use support::http::{post, try_post};
 use support::points::Points;
 
 async fn job(addr: SocketAddr, op: Value) -> Value {
@@ -159,6 +159,89 @@ async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_t
         state_of(a2, "short").await.unwrap(),
         ("ended".to_string(), json!(-1))
     );
+}
+
+/// An end is told only with its final offset: a job that ended while no execd ran is not said to be over
+/// until the last read of its files is done. Red under `mut_end_told_before_output` (the first read after the
+/// restart answers `ended` with no bytes).
+#[tokio::test]
+async fn an_end_found_by_a_restart_is_told_only_with_all_its_output() {
+    let state = tempfile::tempdir().unwrap();
+    let ctl = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    let go = ctl.path().join("go");
+    let script = format!("{}; echo after; exit 4", wait_for(&go));
+    let pgid = start(a1, "j", &script).await;
+    crash(&mut first);
+    std::fs::write(&go, b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::process::Command::new("sh")
+        .args(["-c", &format!("kill -s 0 -- -{pgid} 2>/dev/null")])
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(Instant::now() < deadline, "the job never ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The last read is held: what a client sees meanwhile is a job that is not over.
+    let points = Points::new();
+    points.hold("tail.batch");
+    let second = Execd::start(&settings, &[points.env()]);
+    let a2 = SocketAddr::V4(second.addr);
+    points.reached("tail.batch", 1).await;
+    let read = job(a2, json!({"op":"read","scope":"s","id":"j","offset":0})).await;
+    assert_ne!(read["state"], json!("ended"), "{read}");
+    assert_ne!(state_of(a2, "j").await.unwrap().0, "ended");
+    points.release("tail.batch");
+    // The shell's status was never seen by an execd: lost.
+    assert_eq!(until(a2, "j", "ended").await, json!(-1));
+    let read = job(a2, json!({"op":"read","scope":"s","id":"j","offset":0})).await;
+    assert_eq!(
+        (read["offset"].clone(), read["end"].clone()),
+        (json!(0), json!(6))
+    );
+}
+
+/// An accepted stop is carried out by the next execd: the job got `SIGTERM`, ignores it, and execd dies
+/// before the `SIGKILL`. Red under `mut_stop_forgotten_on_restart` (the job runs on).
+#[tokio::test]
+async fn a_stop_cut_off_by_a_restart_is_carried_out() {
+    let state = tempfile::tempdir().unwrap();
+    let ctl = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let points = Points::new();
+    let mut first = Execd::start(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    let ready = ctl.path().join("ready");
+    let script = format!(
+        "trap '' TERM; : > {}; while :; do sleep 1; done",
+        ready.display()
+    );
+    start(a1, "j", &script).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "the job never started");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    points.die("stop.signalled");
+    let kill =
+        json!({ "command": "true", "job": {"op":"kill","scope":"s","ids":["j"],"grace_ms":60000} });
+    // The answer never comes: execd dies first.
+    assert!(
+        try_post(a1, &[], &kill).await.is_none(),
+        "the kill was answered"
+    );
+    support::points::assert_died(first.child.wait().unwrap());
+
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    assert_eq!(until(a2, "j", "ended").await, json!(-1));
 }
 
 async fn read_all(addr: SocketAddr, id: &str) -> (Vec<u8>, Vec<(u64, u64)>) {

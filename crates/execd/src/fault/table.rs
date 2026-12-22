@@ -66,6 +66,7 @@ points! {
     StartBeforeSpawn "start.before_spawn" STEP Async "jobs.rs: the row and spool exist, the process does not";
     StartSpawned "start.spawned" STEP Blocking "jobs.rs: spawned, the group not yet saved";
     StartSupervised "start.supervised" STEP Blocking "jobs.rs: the supervisor and the output's tail are started, the answer not made";
+    ReplayWait "start.replay_wait" STEP Async "jobs.rs: a replay waits for the start it replays to spawn";
     StartSaved "start.saved" STEP Blocking "jobs.rs: spawned and saved, no supervisor yet";
     StopAccepted "stop.accepted" STEP Async "jobs.rs: a stop is accepted, nothing signalled";
     StopSignalled "stop.signalled" STEP Async "jobs.rs: a stop's SIGTERM is sent";

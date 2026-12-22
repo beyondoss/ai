@@ -54,12 +54,13 @@ nor a torn one.
 
 Accepted: answered, or the job got the stop's signal. A stop execd died before either owes nothing.
 
-| Assumes                                   | Enforced by                                           | Shown false by                                                                                                                                                  |
-| ----------------------------------------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SIGKILL` follows `SIGTERM`, client or no | `jobs::owned`                                         | `job_model` O2; `tests/faults.rs` `a_kill_whose_client_leaves_during_the_grace_still_kills`, `a_rest_delete_whose_client_leaves_during_the_grace_still_deletes` |
-| A stop before the spawn is not lost       | `step`'s `stop_owed` (Verus), `await_owed`            | `job_model` S1 (`mut_stop_owed_dropped`)                                                                                                                        |
-| Every process of the job is found         | `cgroup.kill`; unfenced, the group and the job's mark | `tests/job_escape.rs`, `tests/job_fence.rs`; unfenced, a process that leaves the group and clears its environment: **nothing**                                  |
-| Survivors are named                       | `stop_jobs`, `proc::job_members`                      | `tests/rest_jobs_lifecycle.rs` `stop_reports_the_survivors_it_could_not_kill`                                                                                   |
+| Assumes                                   | Enforced by                                                        | Shown false by                                                                                                                                                  |
+| ----------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SIGKILL` follows `SIGTERM`, client or no | `jobs::owned`                                                      | `job_model` O2; `tests/faults.rs` `a_kill_whose_client_leaves_during_the_grace_still_kills`, `a_rest_delete_whose_client_leaves_during_the_grace_still_deletes` |
+| A stop before the spawn is not lost       | `step`'s `stop_owed` (Verus), `await_owed`                         | `job_model` S1 (`mut_stop_owed_dropped`)                                                                                                                        |
+| Every process of the job is found         | `cgroup.kill`; unfenced, the group and the job's mark              | `tests/job_escape.rs`, `tests/job_fence.rs`; unfenced, a process that leaves the group and clears its environment: **nothing**                                  |
+| A restart carries an accepted stop out    | the row saved before the signal; `step`'s `Ev::Resume` (Verus, S2) | `job_model` `CRASHES` O2 (`mut_stop_forgotten_on_restart`); `tests/restart.rs` `a_stop_cut_off_by_a_restart_is_carried_out`                                     |
+| Survivors are named                       | `stop_jobs`, `proc::job_members`                                   | `tests/rest_jobs_lifecycle.rs` `stop_reports_the_survivors_it_could_not_kill`                                                                                   |
 
 ## P3: served bytes are the job's bytes
 
@@ -71,6 +72,7 @@ About a job's output. A gap is an answer that starts past the offset asked.
 | **A job only appends to its output**                | **nothing**: it can reopen `/dev/stderr` and truncate                      | **nothing**                                                                                                                                                       |
 | Every byte written reaches the ring                 | the tail (`src/tail.rs`)                                                   | `tests/faults.rs` `output_past_one_batch_keeps_its_order_and_every_byte`, `tests/pipe_backlog.rs`                                                                 |
 | A read error is not the end of the output           | **nothing**: it counts as end of file                                      | **nothing**                                                                                                                                                       |
+| An end is told only with its final offset           | `withhold_end`, `Ev::Drained` (Verus, D1 to D3)                            | `tests/restart.rs` `an_end_found_by_a_restart_is_told_only_with_all_its_output`; `job_model` J4 (`mut_end_told_before_output`)                                    |
 | A restart keeps offsets                             | `execd_jobs::resume`, `replay_skip` (Verus, X1 to X3)                      | `tests/restart.rs` `a_client_resumes_at_its_offset_across_a_crash_with_no_gap`                                                                                    |
 | A failed journal append does not corrupt the replay | the journal is rewritten whole before anything is appended (`src/tail.rs`) | `tests/restart.rs` `a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_bytes`, `output_the_journal_could_not_take_is_still_there_after_a_crash` |
 | An ended job's output is on disk before its row     | `sync_output`                                                              | `tests/ledger_durability.rs` `an_ended_row_is_never_durable_before_its_output`                                                                                    |
@@ -78,13 +80,14 @@ About a job's output. A gap is an answer that starts past the offset asked.
 
 ## P4: a keyed start runs once
 
-| Assumes                                | Enforced by                                                      | Shown false by                                                                                                           |
-| -------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| A key in use replays its job           | `start_decision` under the table's lock (Verus)                  | `job_model` K1 to K4; `tests/startkey.rs`; `tests/rest_jobs_lifecycle.rs` `concurrent_starts_with_one_key_spawn_once`    |
-| The claim is on disk before the spawn  | `launch` (Verus, K10), `Ledger::claim`                           | `job_model` K10; `tests/startkey.rs` `a_claim_that_cannot_be_saved_refuses_the_start_and_its_retry_runs`                 |
-| A claim cut off is never spawned again | `recover` (Verus, K9)                                            | `job_model` `CRASHES` K1; `tests/startkey.rs` `a_keyed_start_claimed_and_never_saved_is_lost_and_its_retry_never_spawns` |
-| A keyed job is never reaped            | the retention's veto (`src/jobs.rs`)                             | `tests/retention.rs` `a_keyed_job_replays_after_every_deadline`                                                          |
-| **The ledger survives the restart**    | the embedder's choice of `EXECD_STATE_DIR`; without one, nothing | `tests/ledger_durability.rs` `a_power_loss_keeps_the_jobs_and_an_ended_jobs_output` (a ledger on a disk)                 |
+| Assumes                                    | Enforced by                                                      | Shown false by                                                                                                           |
+| ------------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| A retry is not failed by another's leaving | `replay_poll` (Verus, K17)                                       | `tests/startkey.rs` `a_retry_of_a_start_whose_client_left_before_the_spawn_starts_the_job`                               |
+| A key in use replays its job               | `start_decision` under the table's lock (Verus)                  | `job_model` K1 to K4; `tests/startkey.rs`; `tests/rest_jobs_lifecycle.rs` `concurrent_starts_with_one_key_spawn_once`    |
+| The claim is on disk before the spawn      | `launch` (Verus, K10), `Ledger::claim`                           | `job_model` K10; `tests/startkey.rs` `a_claim_that_cannot_be_saved_refuses_the_start_and_its_retry_runs`                 |
+| A claim cut off is never spawned again     | `recover` (Verus, K9)                                            | `job_model` `CRASHES` K1; `tests/startkey.rs` `a_keyed_start_claimed_and_never_saved_is_lost_and_its_retry_never_spawns` |
+| A keyed job is never reaped                | the retention's veto (`src/jobs.rs`)                             | `tests/retention.rs` `a_keyed_job_replays_after_every_deadline`                                                          |
+| **The ledger survives the restart**        | the embedder's choice of `EXECD_STATE_DIR`; without one, nothing | `tests/ledger_durability.rs` `a_power_loss_keeps_the_jobs_and_an_ended_jobs_output` (a ledger on a disk)                 |
 
 ## P5: an older value never returns
 

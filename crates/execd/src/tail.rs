@@ -314,6 +314,13 @@ impl Tail {
         })
     }
 
+    /// Whether a file holds bytes past what was read, or cannot say.
+    pub fn behind(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|s| s.file.metadata().map_or(true, |m| m.len() > s.off))
+    }
+
     /// The next byte of `out` and of `err` to read.
     pub fn offsets(&self) -> [u64; 2] {
         [self.streams[0].off, self.streams[1].off]

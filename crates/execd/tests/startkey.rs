@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::Execd;
-use support::http::post;
+use support::http::{post, request};
 use support::points::Points;
+use tokio::io::AsyncWriteExt as _;
 
 /// A job that appends a line to `mark` each time it runs, then sleeps.
 fn script(mark: &std::path::Path) -> String {
@@ -504,4 +505,43 @@ async fn an_orphan_of_a_crash_between_the_spawn_and_the_save_is_killed_and_the_r
     assert_eq!((s, &v["started"]), (200, &json!(0)), "{v}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(runs(&mark), 1, "the retry started nothing");
+}
+
+/// K17: the first send's client leaves before anything is spawned while a retry waits for it: the retry starts
+/// the job itself. Red under `mut_replay_refuses_abandoned` (the retry is `500`, "the job did not start").
+#[tokio::test]
+async fn a_retry_of_a_start_whose_client_left_before_the_spawn_starts_the_job() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("mark");
+    let sc = script(&mark);
+    points.hold("start.before_spawn");
+    points.hold("start.replay_wait");
+    let body = json!({ "command": "sh", "args": ["-c", sc],
+        "job": { "op": "start", "scope": "s", "id": "j1", "hold": false, "idempotency_key": "k" } });
+    let mut first = tokio::net::TcpStream::connect(a).await.unwrap();
+    first
+        .write_all(&request("POST", "/exec", &[], body.to_string().as_bytes()))
+        .await
+        .unwrap();
+    points.reached("start.before_spawn", 1).await;
+    let retry = tokio::spawn({
+        let sc = sc.clone();
+        async move { start(a, "j1", Some("k"), &sc, json!({})).await }
+    });
+    points.reached("start.replay_wait", 1).await;
+    drop(first);
+    until("the first start was called off", async || {
+        ids(a).await.is_empty()
+    })
+    .await;
+    points.release("start.replay_wait");
+    points.reached("start.before_spawn", 2).await;
+    points.release("start.before_spawn");
+    let (status, v) = retry.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    until("the job ran", async || runs(&mark) == 1).await;
+    kill(a, &["j1"]).await;
 }
