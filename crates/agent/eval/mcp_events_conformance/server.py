@@ -147,6 +147,40 @@ def decode_header(v: str):
     return v
 
 
+# ------------------------------------------------------------------- the extension's own JSON Schema
+
+SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema", "ext-events.beta.schema.json")
+# One request definition per events method, from the published schema's `$defs`.
+REQUEST_DEFS = {
+    "events/list": "ListEventsRequest",
+    "events/poll": "PollEventsRequest",
+    "events/stream": "StreamEventsRequest",
+    "events/subscribe": "SubscribeEventsRequest",
+    "events/unsubscribe": "UnsubscribeEventsRequest",
+}
+
+
+def request_validators(allow_http_callback):
+    """A validator per events method over the extension's published schema.
+
+    The schema is what the extension's own CI validates its examples against, so it is a second,
+    machine-readable reading of the prose this server was written from: a required `_meta` key, the
+    `delivery.mode`/`secret`/`url` shape, a `cursor` that may be null — a request that drifts from
+    the prose but not from this server's hand-written checks still shows up as a violation.
+
+    SEP-3415 "TLS requirement" wants an `https` callback URL. This kit is local, and
+    `--allow-http-callback` is the deviation the server itself makes, so the schema check makes the
+    same one and no other."""
+    doc = json.load(open(SCHEMA_PATH))
+    if allow_http_callback:
+        doc["$defs"]["WebhookDelivery"]["properties"]["url"]["pattern"] = "^https?://"
+    out = {}
+    for method, name in REQUEST_DEFS.items():
+        sub = {"$schema": doc["$schema"], "$defs": doc["$defs"], "$ref": f"#/$defs/{name}"}
+        out[method] = jsonschema.validators.validator_for(sub)(sub)
+    return out
+
+
 # ---------------------------------------------------------------------------------- the server
 
 class Server:
@@ -169,6 +203,7 @@ class Server:
                        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]
         self.resources = [{"uri": "file:///conformance/initial.txt", "name": "initial"}]
         self.stats = {"deliveries_ok": 0, "deliveries_failed": 0, "violations": 0}
+        self.schema = request_validators(a.allow_http_callback)
         self.req_log = open(os.path.join(self.state_dir, "requests.log"), "a", buffering=1)
         self.vio_log = open(os.path.join(self.state_dir, "violations.log"), "a", buffering=1)
         self.http = httpx.AsyncClient(follow_redirects=False, timeout=5.0)  # SEP-3415 "SSRF prevention": no redirects
@@ -268,6 +303,22 @@ class Server:
             raise RpcError(INVALID_PARAMS, "InvalidParams", {"reason": e.message})
         return args
 
+    def validate_request_schema(self, method, msg):
+        """The request envelope and its params, against the published schema's `$defs` for `method`.
+
+        Checked on what arrived, not on the `params or {}` the handlers work with: a request that
+        omits `_meta` entirely is a different finding from one that sends it empty."""
+        v = self.schema.get(method)
+        if v is None:
+            return
+        self.stats["schema_checked"] = self.stats.get("schema_checked", 0) + 1
+        envelope = {"jsonrpc": msg.get("jsonrpc"), "id": msg.get("id"), "method": method,
+                    "params": msg.get("params")}
+        bad = jsonschema.exceptions.best_match(v.iter_errors(envelope))
+        if bad is not None:
+            where = "/".join(str(p) for p in bad.absolute_path) or "(request)"
+            self.violate("request-valid-for-published-schema", f"{method}: {where}: {bad.message}", method=method)
+
     def validate_headers(self, method, params, headers):
         """2026-07-28 Streamable HTTP "Server Validation" + SEP-3415 "Streamable HTTP: Routing Headers"."""
         def bad(msg, rule):
@@ -357,6 +408,7 @@ class Server:
                    hdr={k: v for k, v in (headers or {}).items() if k.startswith("mcp-") or k == "origin"},
                    has_auth=bool(headers and headers.get("authorization")),
                    caps=(meta.get("io.modelcontextprotocol/clientCapabilities") or {}))
+        self.validate_request_schema(method, msg)
         if headers is not None:
             self.validate_headers(method, params, headers)
         if method == "ping":

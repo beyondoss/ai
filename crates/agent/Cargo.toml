@@ -224,7 +224,15 @@ http = "1"
 # provider unselected; `agent-core`'s `rustls` pin names it for the whole graph, and every
 # client-construction site installs it via `agent_core::ensure_provider()` (see `agent-core/src/tls.rs`
 # for why that has to be explicit rather than inferred from crate features).
-rmcp = { version = "3.9.0", default-features = false, features = ["client", "macros", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "auth", "elicitation"] }
+# Held below 3.16: it enforces SEP-2575 ("2026-07-28 removed every server-to-client request") in both
+# directions. A peer that negotiated `2026-07-28` — which we ask for first via `server/discover` — can
+# no longer answer a classic nested `elicitation/create`: a server that sends one is refused with
+# "server-to-client requests are not allowed on protocol 2026-07-28 or later; return
+# InputRequiredResult instead", and our client rejects an incoming one. That pattern is what
+# `tests/mcp_elicitation.rs`, `mcp_events_nested`, `mcp_skills_steer` and `mcp_tasks_daemon` drive
+# through fixtures, so they stall on 3.16 until those fixtures speak MRTR `input_required` (or an older
+# protocol) instead. Raising this is its own change, not a lockfile bump.
+rmcp = { version = "3.9.0, <3.16", default-features = false, features = ["client", "macros", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "auth", "elicitation"] }
 
 # Names the SSE event type in `tools::mcp_wire`'s `StreamableHttpClient` impl (rmcp re-exports its error
 # but not the event). Already resolved transitively at this exact version via rmcp.

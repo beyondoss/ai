@@ -11,6 +11,7 @@
 
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -399,20 +400,21 @@ fn launch(
         None => match req {
             // What waits on its client is a task, which takes a thread for each piece of work.
             req @ (Req::Write { .. } | Req::Read { .. }) => {
+                let job: Pin<Box<dyn Future<Output = ()> + Send>> = match req {
+                    Req::Write { path, shown, cond } => {
+                        Box::pin(write_job(Upload::new(path, shown, cond), rx, out))
+                    }
+                    Req::Read {
+                        path,
+                        range,
+                        if_none_match,
+                    } => Box::pin(read_job(path, range, if_none_match, out, cut)),
+                    _ => Box::pin(async {}),
+                };
                 tokio::spawn(async move {
                     let _guard = guard;
                     let _held = held;
-                    match req {
-                        Req::Write { path, shown, cond } => {
-                            write_job(Upload::new(path, shown, cond), rx, out).await;
-                        }
-                        Req::Read {
-                            path,
-                            range,
-                            if_none_match,
-                        } => read_job(path, range, if_none_match, out, cut).await,
-                        _ => {}
-                    }
+                    job.await;
                 });
             }
             req => {
@@ -542,59 +544,37 @@ impl Sink {
 }
 
 /// A read run in this process. A blocking thread reads and hands over while the client keeps up; a client that
-/// does not take a piece within [`PATIENCE`] is waited for by the task, with no thread.
-async fn read_job(
+/// does not take a piece within [`PATIENCE`] is waited for by the task, with no thread. The thread is asked for
+/// here, not when the task first runs.
+fn read_job(
     path: PathBuf,
     range: Option<String>,
     if_none_match: Vec<String>,
-    out: ChanOut,
+    mut out: ChanOut,
     cut: Option<CutConnection>,
-) {
-    let ChanOut {
-        head: Some(head_tx),
-        tx,
-    } = out
-    else {
-        return;
-    };
-    let sink = Sink::new(tx.clone(), cut);
-    let opened = tokio::task::spawn_blocking(move || {
-        let mut out = ChanOut {
-            head: Some(head_tx),
-            tx,
-        };
-        let (head, mut download) = fsops::begin_read(&path, range.as_deref(), &if_none_match, &out);
-        // The first piece is in the channel before the head is answered, so the two leave together.
-        let first = download.next().map(|chunk| {
-            // The channel is empty: this cannot find it full, only closed.
-            chunk.is_none_or(|c| out.tx.try_send(Bytes::from(c)).is_ok())
-        });
-        if out.head(&head).is_err() {
-            return None;
-        }
-        match first {
-            Ok(true) => pump(download, &out.tx),
-            Ok(false) => None,
-            Err(e) => {
-                crate::log_warn!("files kind=out error={e}");
-                None
-            }
-        }
+) -> impl Future<Output = ()> + Send {
+    let sink = Sink::new(out.tx.clone(), cut);
+    let mut left = tokio::task::spawn_blocking(move || {
+        let (head, download) = fsops::begin_read(&path, range.as_deref(), &if_none_match, &out);
+        // The head first, so it is on its way while the first piece is read.
+        out.head(&head).ok()?;
+        pump(download, &out.tx)
     });
-    let mut left = opened.await;
-    loop {
-        let (download, chunk) = match left {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err(e) => return crate::log_error!("files kind=read task failed: {e}"),
-        };
-        if !sink.send(chunk).await {
-            return;
+    async move {
+        loop {
+            let (download, chunk) = match left.await {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(e) => return crate::log_error!("files kind=read task failed: {e}"),
+            };
+            if !sink.send(chunk).await {
+                return;
+            }
+            let tx = sink.tx.clone();
+            left = tokio::task::spawn_blocking(move || pump(download, &tx));
         }
-        let tx = sink.tx.clone();
-        left = tokio::task::spawn_blocking(move || pump(download, &tx)).await;
+        sink.finish().await;
     }
-    sink.finish().await;
 }
 
 /// How long a read's blocking thread waits for its client to take a piece before it gives the thread back. A
