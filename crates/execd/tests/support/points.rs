@@ -23,6 +23,8 @@ pub struct Arrival {
     pub pid: u32,
     /// The job's mark, the path or the scope.
     pub who: String,
+    /// The mark of the job whose work is under way, where `who` does not say.
+    pub job: Option<String>,
     /// The bytes a write was asked to write.
     pub len: usize,
 }
@@ -77,6 +79,7 @@ fn arrival(from: &UnixStream) -> Option<Arrival> {
         point: v["point"].as_str()?.to_string(),
         pid: u32::try_from(v["pid"].as_u64()?).ok()?,
         who: v["who"].as_str()?.to_string(),
+        job: v["job"].as_str().map(str::to_string),
         len: usize::try_from(v["len"].as_u64().unwrap_or(0)).ok()?,
     })
 }

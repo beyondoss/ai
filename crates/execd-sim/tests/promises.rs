@@ -4,7 +4,8 @@
 mod support;
 
 use execd_sim::history::{
-    Answer, Chunk, Event, Fault, FileKind, Leftover, Line, Meta, Op, PointFault, Row, Witness,
+    Answer, Chunk, Event, Fault, FileKind, Leftover, Line, Meta, Op, PointFault, Row, SYNCED,
+    Witness,
 };
 use execd_sim::oracle::Promise::{P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12};
 use support::*;
@@ -629,6 +630,14 @@ fn p10_across_a_power_loss() {
     assert!(gone(None, false, true).passed());
     assert!(gone(None, true, false).passed());
     assert!(gone(Some("k"), false, false).passed());
+    // A pass under way when the change was made does not hold it, though it ends after.
+    let mut h = H::default();
+    h.syncing();
+    h.start("r1", None);
+    h.point(SYNCED, None);
+    h.power_loss();
+    h.settle(&[("r1", &[])], &[]);
+    h.holds();
     // On the disk: a change the sync covered, and a keyed start's claim.
     assert!(gone(None, true, true).broke(P10));
     assert!(gone(Some("k"), false, true).broke(P10));
@@ -881,4 +890,32 @@ fn p11_input_ends_only_when_closed_and_after_what_was_accepted() {
     input(true, "abc").holds();
     input(true, "ab").breaks(P11);
     input(false, "abc").breaks(P11);
+}
+
+#[test]
+fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
+    let ended = |fault: Option<PointFault>, code: i32| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 3);
+        if let Some(fault) = fault {
+            h.events.push(Event::Injected {
+                id: 1,
+                point: "term.output.write".into(),
+                fault,
+            });
+        }
+        h.output("r1", 0, 0, "1\n", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        execd_sim::oracle::judge(&h.history())
+    };
+    assert!(ended(Some(PointFault::Fail), 74).passed());
+    // A keeper that died there: the status is the lost one.
+    assert!(ended(Some(PointFault::Die), -1).passed());
+    // Neither the status alone nor the fault alone says anything was dropped.
+    assert!(ended(None, 74).broke(P3));
+    assert!(ended(None, -1).broke(P3));
+    assert!(ended(Some(PointFault::Fail), 3).broke(P3));
+    assert!(ended(Some(PointFault::Die), 74).broke(P3));
 }

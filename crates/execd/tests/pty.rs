@@ -936,3 +936,21 @@ async fn a_terminal_ended_by_sigint_says_code_130_and_signal_2() {
         );
     }
 }
+
+/// The simulator tells whose work a point is from this: a keeper's output is its job's.
+#[tokio::test]
+async fn a_terminals_keeper_names_its_job_at_its_points() {
+    let points = support::points::Points::new();
+    let jobs = tempfile::tempdir().unwrap();
+    let e = Execd::start(
+        &[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let a = SocketAddr::V4(e.addr);
+    term(a, "marked", r#"printf '%s;' "$EXECD_JOB_MARK""#, 80, 24).await;
+    let text = read_until(a, "marked", ";").await;
+    let mark = text.split(';').next().unwrap();
+    assert!(!mark.is_empty());
+    let at = points.arrivals("term.output.write");
+    assert_eq!(at[0].job.as_deref(), Some(mark), "{at:?}");
+}
