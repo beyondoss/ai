@@ -4,8 +4,16 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+
+use execd_sim::coverage::{Coverage, strikes};
+use execd_sim::generate::generate;
 use execd_sim::history::{Answer, Event, Fault, FileKind, Leftover, Meta, Op, PointFault, Witness};
+use execd_sim::ops::OpKind;
 use execd_sim::oracle::Promise::{self, P1, P2, P3, P4, P5, P6, P7, P8, P10, P11, P12};
+use execd_sim::plan::{Act, ClientFault, JobFault, Plan, Thing};
+use execd_sim::sweep::{Outside, Strike, combos, plan};
+use support::universe::universe;
 use support::*;
 
 enum Covered {
@@ -532,3 +540,322 @@ fn every_covered_bug_is_rejected_by_its_promise() {
     }
     println!("{covered} of {} covered", BUGS.len());
 }
+
+/// Where the sweep and the generator stand on each covered bug.
+enum Found {
+    /// One plan of the sweep has what it takes: this combination.
+    Sweep(&'static str),
+    /// Two things the sweep does not put together: only a generated plan can.
+    Pair(&'static str),
+    /// A value or a setup the sweep does not choose, so only a generated plan can.
+    Random(&'static str),
+}
+
+type Needs = fn(&Plan) -> bool;
+
+fn has(p: &Plan, pred: impl Fn(&Act) -> bool) -> bool {
+    p.steps.iter().any(|s| pred(&s.act))
+}
+fn calls(p: &Plan, pred: impl Fn(&Op) -> bool) -> Vec<u32> {
+    p.steps
+        .iter()
+        .filter(|s| matches!(&s.act, Act::Call { op, .. } if pred(op)))
+        .map(|s| s.id)
+        .collect()
+}
+fn asks(p: &Plan, pred: impl Fn(&Op) -> bool) -> bool {
+    !calls(p, pred).is_empty()
+}
+fn struck(p: &Plan, kind: OpKind, strike: impl Fn(&Strike) -> bool) -> bool {
+    strikes(p)
+        .iter()
+        .any(|(_, c)| c.op == kind && strike(&c.strike))
+}
+fn at(p: &Plan, kind: OpKind, point: &str, faults: &[PointFault]) -> bool {
+    struck(
+        p,
+        kind,
+        |s| matches!(s, Strike::At { point: q, fault } if q == point && faults.contains(fault)),
+    )
+}
+fn outside(p: &Plan, kind: OpKind, o: Outside) -> bool {
+    struck(p, kind, |s| *s == Strike::Outside(o))
+}
+fn does(p: &Plan, what: JobFault) -> bool {
+    has(p, |a| matches!(a, Act::Job { does, .. } if *does == what))
+}
+fn places(p: &Plan, pred: impl Fn(&Thing) -> bool) -> bool {
+    has(p, |a| matches!(a, Act::Place { what, .. } if pred(what)))
+}
+/// execd is started again after a fault at a point: killed for it, or restarted.
+fn restarts(p: &Plan) -> bool {
+    has(p, |a| *a == Act::Fault(Fault::RestartExecd))
+}
+fn writes(p: &Plan, of: &str) -> bool {
+    asks(p, |o| matches!(o, Op::Write { path, .. } if path == of))
+}
+
+const DISK: &[PointFault] = &[PointFault::Fail, PointFault::Full, PointFault::Partial];
+
+const EXPOSED: &[(&str, Found, Needs)] = &[
+    ("R1", Found::Sweep("start@start.spawned:leave"), |p| {
+        at(p, OpKind::Start, "start.spawned", &[PointFault::Leave])
+    }),
+    ("R1b", Found::Sweep("stop@stop.termed:leave"), |p| {
+        at(p, OpKind::Stop, "stop.termed", &[PointFault::Leave])
+            && does(p, JobFault::IgnoresSigterm)
+    }),
+    ("R2", Found::Sweep("start@journal.append:hold"), |p| {
+        at(p, OpKind::Start, "journal.append", &[PointFault::Hold]) && asks(p, |o| *o == Op::List)
+    }),
+    (
+        "R3",
+        Found::Random("a job that reopens its own stderr"),
+        |p| does(p, JobFault::RewritesOutput) && asks(p, |o| matches!(o, Op::Output { .. })),
+    ),
+    ("R4", Found::Sweep("output!restart_execd"), |p| {
+        outside(p, OpKind::Output, Outside::RestartExecd)
+    }),
+    ("R4b", Found::Sweep("keep!restart_execd"), |p| {
+        outside(p, OpKind::Keep, Outside::RestartExecd)
+            && has(p, |a| matches!(a, Act::Finish { .. }))
+    }),
+    ("R7", Found::Sweep("exec!client_leaves"), |p| {
+        outside(p, OpKind::Exec, Outside::ClientLeaves)
+    }),
+    ("R7b", Found::Sweep("stop_remove@remove.cgroup:fail"), |p| {
+        at(p, OpKind::StopRemove, "remove.cgroup", &[PointFault::Fail])
+    }),
+    (
+        "R8",
+        Found::Sweep("start@journal.append:fail+restart"),
+        |p| at(p, OpKind::Start, "journal.append", DISK) && restarts(p),
+    ),
+    ("R9a", Found::Sweep("output@spool.read:fail"), |p| {
+        at(p, OpKind::Output, "spool.read", &[PointFault::Fail])
+    }),
+    (
+        "R9b",
+        Found::Sweep("start@start.ledger_append:fail+restart"),
+        |p| at(p, OpKind::Start, "start.ledger_append", DISK) && restarts(p),
+    ),
+    (
+        "R9c",
+        Found::Sweep("remove@remove.unlink_spool:fail"),
+        |p| {
+            at(
+                p,
+                OpKind::Remove,
+                "remove.unlink_spool",
+                &[PointFault::Fail],
+            )
+        },
+    ),
+    ("R10b", Found::Sweep("retire!pause_execd"), |p| {
+        outside(p, OpKind::Retire, Outside::PauseExecd)
+    }),
+    (
+        "U1",
+        Found::Sweep("upload@archive.apply:fail+restart"),
+        |p| at(p, OpKind::Upload, "archive.apply", DISK) && restarts(p),
+    ),
+    ("U2", Found::Random("a deep tree"), |p| {
+        places(p, |t| matches!(t, Thing::Tree { .. }))
+            && asks(p, |o| matches!(o, Op::Delete { path } if path == "deep"))
+    }),
+    ("U3", Found::Random("a file of another user's"), |p| {
+        places(p, |t| matches!(t, Thing::Owned { .. })) && writes(p, "owned")
+    }),
+    (
+        "U4",
+        Found::Random("an upload of half a million components"),
+        |p| {
+            asks(
+                p,
+                |o| matches!(o, Op::Upload { files } if files.iter().any(|(f, _)| f.len() > 900_000)),
+            )
+        },
+    ),
+    (
+        "U5",
+        Found::Random("more stalled uploads than execd has threads"),
+        |p| {
+            has(p, |a| {
+                matches!(
+                    a,
+                    Act::Client {
+                        does: ClientFault::StallsBody,
+                        ..
+                    }
+                )
+            }) && calls(p, |o| matches!(o, Op::Upload { .. })).len() > 512
+        },
+    ),
+    (
+        "U6",
+        Found::Random("a FIFO under a directory searched"),
+        |p| {
+            places(p, |t| *t == Thing::Fifo)
+                && asks(
+                    p,
+                    |o| matches!(o, Op::Search { path, .. } | Op::ListDir { path } if path.is_empty()),
+                )
+        },
+    ),
+    ("U7", Found::Sweep("list_dir@list.walk:leave"), |p| {
+        at(p, OpKind::ListDir, "list.walk", &[PointFault::Leave])
+    }),
+    ("U8", Found::Random("a /proc path"), |p| {
+        asks(
+            p,
+            |o| matches!(o, Op::Read { path } if path == "/proc/version"),
+        )
+    }),
+    (
+        "U9",
+        Found::Random("input to a terminal, and its client leaving"),
+        |p| {
+            let terminals: Vec<&str> = p
+                .steps
+                .iter()
+                .filter_map(|s| match &s.act {
+                    Act::Call {
+                        op: Op::Start { run, pty: true, .. },
+                        ..
+                    } => Some(run.as_str()),
+                    _ => None,
+                })
+                .collect();
+            strikes(p).iter().any(|(call, c)| {
+                c.op == OpKind::Input
+                    && matches!(
+                        c.strike,
+                        Strike::Outside(Outside::ClientLeaves)
+                            | Strike::At {
+                                fault: PointFault::Leave,
+                                ..
+                            }
+                    )
+                    && p.call(*call)
+                        .is_some_and(|(_, o)| o.run().is_some_and(|r| terminals.contains(&r)))
+            })
+        },
+    ),
+    (
+        "U10",
+        Found::Random("two conditional writes of one file by two names"),
+        |p| {
+            let conditional = |name: &str| {
+                asks(
+                    p,
+                    |o| matches!(o, Op::Write { path, over: Some(_), .. } if path == name),
+                )
+            };
+            places(p, |t| matches!(t, Thing::Link { .. }))
+                && conditional("d/f")
+                && conditional("l/../d/f")
+        },
+    ),
+    (
+        "U11",
+        Found::Random("an upload held while writes under it come after"),
+        |p| {
+            asks(p, |o| matches!(o, Op::Upload { .. }))
+                && calls(
+                    p,
+                    |o| matches!(o, Op::Write { path, .. } if path.starts_with("d/")),
+                )
+                .len()
+                    > 2
+        },
+    ),
+    (
+        "U12",
+        Found::Random("a name as long as a name can be"),
+        |p| {
+            asks(
+                p,
+                |o| matches!(o, Op::Upload { files } if files.iter().any(|(f, _)| f.len() == 255)),
+            )
+        },
+    ),
+    ("U13", Found::Random("a write of a FIFO"), |p| {
+        places(p, |t| *t == Thing::Fifo) && writes(p, "pipe")
+    }),
+    ("K1", Found::Sweep("start_keyed@start.spawned:die"), |p| {
+        at(p, OpKind::StartKeyed, "start.spawned", &[PointFault::Die])
+            && calls(p, |o| matches!(o, Op::Start { key: Some(_), .. })).len() > 1
+    }),
+    (
+        "F1",
+        Found::Pair("two writes of one file under way at once"),
+        |p| calls(p, |o| matches!(o, Op::Write { path, .. } if path == "d/f")).len() > 2,
+    ),
+    // And a director that gives execd no cgroup.
+    ("K2", Found::Sweep("start@start.spawned:die"), |p| {
+        at(p, OpKind::Start, "start.spawned", &[PointFault::Die])
+    }),
+];
+
+#[test]
+fn every_covered_bug_has_its_place_in_the_sweep_or_among_the_random_plans() {
+    let covered: BTreeSet<&str> = BUGS
+        .iter()
+        .filter(|(_, _, how)| matches!(how, By(..)))
+        .map(|(id, _, _)| *id)
+        .collect();
+    assert_eq!(covered, EXPOSED.iter().map(|e| e.0).collect());
+    let (table, reach) = universe();
+    let all = combos(&table, &reach);
+    let (mut sweep, mut pair, mut random) = (0, 0, 0);
+    for (id, found, needs) in EXPOSED {
+        match found {
+            Found::Sweep(name) => {
+                let combo = all
+                    .iter()
+                    .find(|c| c.to_string() == *name)
+                    .unwrap_or_else(|| panic!("{id}: the sweep has no {name}"));
+                let p = plan(combo);
+                assert!(needs(&p), "{id}: {name} lacks what it takes: {p:#?}");
+                sweep += 1;
+            }
+            Found::Pair(why) => {
+                println!("{id}: a pair: {why}");
+                pair += 1;
+            }
+            Found::Random(why) => {
+                println!("{id}: random only: {why}");
+                random += 1;
+            }
+        }
+    }
+    println!("{sweep} in the sweep, {pair} need a pair, {random} only random plans");
+}
+
+/// The plan language can say what every covered bug takes, and the generator says it unaided.
+#[test]
+fn the_generator_reaches_what_every_covered_bug_takes() {
+    let (table, reach) = universe();
+    let mut tried = Coverage::default();
+    let mut wanted: Vec<(&str, Needs)> = EXPOSED.iter().map(|e| (e.0, e.2)).collect();
+    for seed in 0..SEEDS {
+        let p = generate(seed, &table, &reach, &tried);
+        wanted.retain(|(id, needs)| {
+            let met = needs(&p);
+            if met {
+                println!("{id}: seed {seed}");
+            }
+            !met
+        });
+        if wanted.is_empty() {
+            return;
+        }
+        for (_, c) in strikes(&p) {
+            tried.add(&c.to_string(), "~list");
+        }
+    }
+    let left: Vec<&str> = wanted.iter().map(|w| w.0).collect();
+    panic!("never generated in {SEEDS} seeds: {left:?}");
+}
+
+const SEEDS: u64 = 60_000;
