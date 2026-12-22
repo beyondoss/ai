@@ -659,9 +659,9 @@ Each of the three costs that scales with the table is answered here:
     (`a_write_that_overlaps_a_sweep_loses_nothing`). The lock is still what a fold needs exclusively.
   - **The write that must leave the table whole still does.** A retention sweep's one pass is `save_whole` (a fold): the file
     is the table and the log is empty, so the ledger-then-unlink order of the retention and its crash test
-    (`a_crash_after_the_ledger_write_leaves_no_spool_behind`) are unchanged. A restart's write is an ordinary change — one
-    record for what recovery changed, or nothing — except into a log a crash left torn, which is folded instead of appended
-    to, so the torn tail is repaired (`a_record_cut_short_is_dropped_and_the_log_folded`).
+    (`a_crash_after_the_ledger_write_leaves_no_spool_behind`) are unchanged. A restart's write is a fold too: it never
+    appends to the log it read ("What a machine crash keeps"), which also repairs a torn tail
+    (`a_record_cut_short_is_dropped_and_the_log_folded`).
   - **No version to serve.** A sandbox gets the binary it was built for, so the ledger owes no older execd anything and
     there is no compatibility flag to keep. `execd-jobs.json` keeps the version-1 shape and the log names it by length and
     checksum because those are the cheap whole-table form and the fold's identity check, not because a rollback reads them; the
@@ -959,20 +959,33 @@ Waiting for the sync before the announcement cost every job's end that much (p50
 and the agent runs each foreground command as a held job. The sync holds the output's files (`Output::files`), not its
 lock: reads go on, and a removal or the retention unlinks only after it. The retention leaves a job being synced.
 
-**A job a restart finds over** (its processes died while no execd watched them) has output no one synced. The server
-answers that it ended at once and takes the same two steps.
+**A job a restart finds over** (its processes died while no execd watched them, or the one that did died before its row
+said ended) has output nothing vouches for. The server answers that it ended at once and syncs the output, but **no row
+says it ended** (`persist::found_over_unkept`): the dead execd may have seen a sync of it fail, and after a failed
+`fsync` another one succeeds and writes nothing. So a machine crash later brings it back as lost (`-1`), whatever status
+its row carried, with the output the sync could put down.
 
 **A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`). The ledger's is retried
 by the one retry that retries a failed write ("A ledger write that fails is retried"): the next attempt rewrites the whole table,
 never syncs the same pages again (Linux may drop what a failed `fsync` could not write), and the ledger is unsaved until
 a pass over the rewrite succeeds. A pass that panics is a pass that failed, and a sync thread that is gone is said at
-every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends.
+every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends, and its
+row never says ended (`persist::says_ended`), so a machine crash says it lost the job instead of answering its status
+over output that is gone.
+
+**A restart writes the table whole before it appends** (`persist::load_repair`): the log it read may have lost pages to a
+sync that failed, which the execd that died had not yet answered with a rewrite, and what is appended behind them never
+reaches the disk.
+
+The order of save, retry, fold, sync and "ended only after its output is synced" is `execd_jobs::persist` (Verus, PS1 to
+PS8). `tests/persist_model.rs` drives those functions through failed writes and syncs and deaths of execd and of the
+machine, and checks that whatever a caller was told reaches the disk or is said lost.
 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
 execd starts (`sync.shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
 `mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
-`mut_recover_trusts_unsynced_status`, `mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and
-`mut_ledger_no_retry`.
+`mut_recover_trusts_unsynced_status`, `mut_recover_vouches_found_over`, `mut_unkept_output_ended`,
+`mut_ledger_appends_after_restart`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
 
 ### A job's output is kept in files; a shutdown leaves its groups (S1-S5)
 

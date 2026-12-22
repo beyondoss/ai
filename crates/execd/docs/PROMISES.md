@@ -33,7 +33,7 @@ nor a torn one.
 | Kept                                                                                                | Not kept                                                             |
 | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
 | with the ledger on a disk: a keyed start's claim; other table changes once synced (`ledger.synced`) | with the ledger in memory (`/run`): the whole table                  |
-| an ended job's output, once anyone was told it ended (#832)                                         | a running job's output past what the kernel wrote back               |
+| an ended job's output and status, once its row is saved as ended                                    | a running job's output past what the kernel wrote back               |
 |                                                                                                     | a file write, delete or upload: none is synced (`src/rest/fsops.rs`) |
 
 `tests/ledger_durability.rs` rebuilds the disk from what was synced and is what would show the first column false.
@@ -65,16 +65,16 @@ Accepted: answered, or the job got the stop's signal. A stop execd died before e
 
 About a job's output. A gap is an answer that starts past the offset asked.
 
-| Assumes                                             | Enforced by                                                                | Shown false by                                                                                                                                                    |
-| --------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Offsets and eviction are right                      | `execd_ring` (Verus, R1 to R6)                                             | Verus; the differential test in `src/ring.rs`                                                                                                                     |
-| **A job only appends to its output**                | **nothing**: it can reopen `/dev/stderr` and truncate                      | **nothing**                                                                                                                                                       |
-| Every byte written reaches the ring                 | the tail (`src/tail.rs`)                                                   | `tests/faults.rs` `output_past_one_batch_keeps_its_order_and_every_byte`, `tests/pipe_backlog.rs`                                                                 |
-| A read error is not the end of the output           | **nothing**: it counts as end of file                                      | **nothing**                                                                                                                                                       |
-| A restart keeps offsets                             | `execd_jobs::resume`, `replay_skip` (Verus, X1 to X3)                      | `tests/restart.rs` `a_client_resumes_at_its_offset_across_a_crash_with_no_gap`                                                                                    |
-| A failed journal append does not corrupt the replay | the journal is rewritten whole before anything is appended (`src/tail.rs`) | `tests/restart.rs` `a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_bytes`, `output_the_journal_could_not_take_is_still_there_after_a_crash` |
-| An ended job's output is on disk before its row     | `sync_output`                                                              | `tests/ledger_durability.rs` `an_ended_row_is_never_durable_before_its_output`                                                                                    |
-| A terminal's keeper loses nothing                   | `keeper::step` (Verus)                                                     | `tests/keeper_model.rs`, `tests/pty.rs`                                                                                                                           |
+| Assumes                                             | Enforced by                                                                | Shown false by                                                                                                                                                          |
+| --------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Offsets and eviction are right                      | `execd_ring` (Verus, R1 to R6)                                             | Verus; the differential test in `src/ring.rs`                                                                                                                           |
+| **A job only appends to its output**                | **nothing**: it can reopen `/dev/stderr` and truncate                      | **nothing**                                                                                                                                                             |
+| Every byte written reaches the ring                 | the tail (`src/tail.rs`)                                                   | `tests/faults.rs` `output_past_one_batch_keeps_its_order_and_every_byte`, `tests/pipe_backlog.rs`                                                                       |
+| A read error is not the end of the output           | **nothing**: it counts as end of file                                      | **nothing**                                                                                                                                                             |
+| A restart keeps offsets                             | `execd_jobs::resume`, `replay_skip` (Verus, X1 to X3)                      | `tests/restart.rs` `a_client_resumes_at_its_offset_across_a_crash_with_no_gap`                                                                                          |
+| A failed journal append does not corrupt the replay | the journal is rewritten whole before anything is appended (`src/tail.rs`) | `tests/restart.rs` `a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_bytes`, `output_the_journal_could_not_take_is_still_there_after_a_crash`       |
+| An ended job's output is on disk before its row     | `jobs::settle`, `persist::says_ended` (Verus, PS6)                         | `tests/ledger_durability.rs` `an_ended_row_is_never_durable_before_its_output`, `an_output_whose_sync_failed_is_said_lost_after_a_power_loss`; `tests/persist_model.rs` |
+| A terminal's keeper loses nothing                   | `keeper::step` (Verus)                                                     | `tests/keeper_model.rs`, `tests/pty.rs`                                                                                                                                 |
 
 ## P4: a keyed start runs once
 
@@ -153,12 +153,13 @@ Jobs only: files are one filesystem. The embedder's grant is the one way to read
 A status of `-1` says it was lost. A job ended and neither kept nor keyed is reaped by the retention:
 that is expiry, not loss.
 
-| Assumes                              | Enforced by                                                            | Shown false by                                                                                          |
-| ------------------------------------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| A lost status is `-1`, never another | `recover` (Verus, R1 to R3)                                            | `tests/restart.rs` `a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_the_lost_one` |
-| Dropped output answers as a gap      | the ring's offsets, the tombstone                                      | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                  |
-| An accepted start's row is saved     | **nothing**: a failed save is logged, and the start answers 200        | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only)   |
-| A callback survives a restart        | **nothing**: the target is not saved (documented in `ARCHITECTURE.md`) | **nothing**                                                                                             |
+| Assumes                                              | Enforced by                                                                    | Shown false by                                                                                          |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| A lost status is `-1`, never another                 | `recover` (Verus, R1 to R3)                                                    | `tests/restart.rs` `a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_the_lost_one` |
+| A saved change reaches the disk once it takes writes | `persist::{write_way, load_repair, sync_verdict, retries}` (Verus, PS1 to PS5) | `tests/persist_model.rs` (a failed write or sync, a death of execd or of the machine)                   |
+| Dropped output answers as a gap                      | the ring's offsets, the tombstone                                              | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                  |
+| An accepted start's row is saved                     | **nothing**: a failed save is logged, and the start answers 200                | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only)   |
+| A callback survives a restart                        | **nothing**: the target is not saved (documented in `ARCHITECTURE.md`)         | **nothing**                                                                                             |
 
 ## P11: a success did what was asked
 

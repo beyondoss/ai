@@ -39,17 +39,21 @@ pub fn write_way(repair: bool, framed: bool, forced: bool, full: bool, empty: bo
     }
 }
 
-/// PS2: whether a ledger just read is to be written whole before anything is appended to it. `torn`: a record,
-/// or the header, did not hold together. `unreadable`: there is no table the log can sit on.
+/// PS2: whether a ledger just read is to be written whole before anything is appended to it: always. The
+/// execd that wrote it may have seen a sync of its log fail and died before rewriting it, and what is appended
+/// behind the pages that sync dropped never reaches the disk. That covers a record cut short (`torn`) and a
+/// table that is not there to sit on (`unreadable`).
 pub fn load_repair(torn: bool, unreadable: bool) -> (r: bool)
     ensures
-        r == (torn || unreadable),
+        r,
 {
     if cfg!(feature = "mut_ledger_appends_past_tail") {
-        unreadable
-    } else {
-        torn || unreadable
+        return unreadable;
     }
+    if cfg!(feature = "mut_ledger_appends_after_restart") {
+        return torn || unreadable;
+    }
+    true
 }
 
 /// PS3: whether a change written to the ledger is then synced.
@@ -99,16 +103,18 @@ pub fn retries(unwritten: bool, unsynced: bool) -> (r: bool)
     unwritten || unsynced
 }
 
-/// PS6: whether the row of a job that has ended may say so. `owed`: its output has not been synced yet. A
-/// tombstone holds no output to protect.
-pub fn says_ended(owed: bool, tombstoned: bool) -> (r: bool)
+/// PS6: whether the row of a job that has ended may say so. `owed`: its output's sync has not run yet.
+/// `unkept`: a sync of it failed, after which no later one proves anything. A tombstone holds no output to
+/// protect.
+pub fn says_ended(owed: bool, unkept: bool, tombstoned: bool) -> (r: bool)
     ensures
-        r == (tombstoned || !owed),
+        r == (tombstoned || (!owed && !unkept)),
 {
     if cfg!(feature = "mut_end_before_output_synced") {
         return true;
     }
-    tombstoned || !owed
+    let unkept = unkept && !cfg!(feature = "mut_unkept_output_ended");
+    tombstoned || (!owed && !unkept)
 }
 
 /// PS6: the status a row that may not yet say ended carries: the one announced, none for a lost one (`lost`
@@ -140,12 +146,14 @@ pub fn status_stands(saved_running: bool, same_boot: bool, has_code: bool) -> (r
     saved_running && same_boot && has_code
 }
 
-/// PS8: whether a job a restart found over still owes the sync of its output before its row may say ended.
-pub fn restored_owes_sync(saved_ended: bool, ended: bool, has_output: bool) -> (r: bool)
+/// PS8: whether a job a restart found over is never vouched for. Its row did not say ended, so nothing says
+/// whether a sync of its output had already failed, and after a failed `fsync` another one succeeds and writes
+/// nothing. Its row never says ended: a machine crash then loses the job and says so.
+pub fn found_over_unkept(saved_ended: bool, ended: bool, has_output: bool) -> (r: bool)
     ensures
         r == (!saved_ended && ended && has_output),
 {
-    if cfg!(feature = "mut_recover_saves_before_output_synced") {
+    if cfg!(feature = "mut_recover_vouches_found_over") {
         return false;
     }
     !saved_ended && ended && has_output
