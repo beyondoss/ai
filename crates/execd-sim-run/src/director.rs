@@ -32,6 +32,10 @@ pub const PROBE_BOUND_MS: u64 = 2_000;
 pub const SETTLE: Duration = Duration::from_millis(1_500);
 /// A loaded host is slow: past the bound, execd is waited for while it still reaches points, this long.
 const SETTLE_MOST: Duration = Duration::from_secs(6);
+/// A broken point is not lifted while execd still comes back to it: a retry's longest wait, and the
+/// most that is waited.
+const RETRY_GAP: Duration = Duration::from_millis(1_500);
+const RETRY_MOST: Duration = Duration::from_secs(5);
 /// With nothing heard for this long, a point a step waits for is not going to be reached.
 const QUIET: Duration = Duration::from_millis(300);
 /// With nothing heard for this long, a run that has steps left can no longer move.
@@ -156,6 +160,8 @@ struct Director<'p> {
     clock: Arc<AtomicI64>,
     /// The points that stay broken, and the word each arrival at them gets.
     broken: BTreeMap<String, String>,
+    /// When a broken point was last reached.
+    broke_at: Instant,
     /// When a stop of each run was lost with its client or with execd.
     lost_stops: BTreeMap<String, Instant>,
     next_id: u32,
@@ -202,7 +208,7 @@ fn writes(op: &Op) -> Vec<&str> {
 
 /// Run `plan`. An error is the director's own: nothing is judged.
 pub async fn run(plan: &Plan, cfg: &Config, sim: &str) -> std::io::Result<Outcome> {
-    let machine = Arc::new(Machine::new(&cfg.work, sim)?);
+    let machine = Arc::new(Machine::new(&cfg.work, sim, cfg.target.fences())?);
     let out = drive(plan, cfg, machine.clone()).await.map(|mut o| {
         o.log = std::fs::read_to_string(machine.log()).unwrap_or_default();
         o
@@ -319,6 +325,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         closed: false,
         clock,
         broken: BTreeMap::new(),
+        broke_at: Instant::now(),
         lost_stops: BTreeMap::new(),
         next_id,
         tasks,
@@ -741,14 +748,26 @@ impl Director<'_> {
         }
         let hit = (!self.calm)
             .then(|| {
+                // The request at the point, or the command it names: its end comes after its answer.
+                let about = |of: &u32| {
+                    candidates.contains(of)
+                        || (a.kind == "mark"
+                            && self.sent.contains(of)
+                            && self.marks.get(&a.who).is_some_and(|run| {
+                                self.calls.get(of).and_then(|c| c.op.run()) == Some(run.as_str())
+                            }))
+                };
                 self.armed
                     .iter()
-                    .find(|(_, (of, point, _))| *point == a.point && candidates.contains(of))
+                    .find(|(_, (of, point, _))| *point == a.point && about(of))
                     .map(|(k, v)| (*k, v.clone()))
             })
             .flatten();
         let Some((inject, (of, point, fault))) = hit else {
             let word = self.broken.get(&a.point).filter(|_| !self.calm);
+            if word.is_some() {
+                self.broke_at = Instant::now();
+            }
             let _ = a.word.send(word.cloned().unwrap_or_else(|| "go".into()));
             return;
         };
@@ -782,6 +801,7 @@ impl Director<'_> {
                 };
                 let word = format!("fail {errno}");
                 self.broken.insert(point, word.clone());
+                self.broke_at = Instant::now();
                 let _ = a.word.send(word);
                 // Is execd still answering while this stays broken?
                 self.probe();
@@ -1209,6 +1229,17 @@ impl Director<'_> {
         }
     }
 
+    /// Whether every start of `run` is over with no answer. The director does not end such a command:
+    /// whether execd still holds it is what P1 asks.
+    fn unanswered(&self, run: &str) -> bool {
+        let mut starts = self
+            .calls
+            .values()
+            .filter(|c| matches!(&c.op, Op::Start { run: r, .. } if r == run))
+            .peekable();
+        starts.peek().is_some() && starts.all(|c| !c.open && c.answer.is_none())
+    }
+
     /// Tell the command `start` started to end. True if there is nothing to wait for.
     fn finish(&mut self, id: u32, start: u32) -> bool {
         let Some(run) = self
@@ -1219,7 +1250,7 @@ impl Director<'_> {
             return true;
         };
         // What a stop, a kill or a left client should have ended is not ended for it.
-        if self.doomed.contains(&run) {
+        if self.doomed.contains(&run) || self.unanswered(&run) {
             return true;
         }
         let call_over = self.calls.get(&start).is_some_and(|c| !c.open);
@@ -1311,6 +1342,14 @@ impl Director<'_> {
                     break;
                 }
             }
+        }
+        // What a broken point provoked runs its course: retries given up, losses declared.
+        let until = Instant::now() + RETRY_MOST;
+        while !self.broken.is_empty()
+            && self.broke_at.elapsed() < RETRY_GAP
+            && Instant::now() < until
+        {
+            self.turn(Duration::from_millis(20)).await?;
         }
         // Everything that can happen has: is execd still answering?
         self.probe();
@@ -1414,7 +1453,7 @@ impl Director<'_> {
         }
         let runs: Vec<String> = self.jobs.keys().cloned().collect();
         for run in runs {
-            if self.doomed.contains(&run) {
+            if self.doomed.contains(&run) || self.unanswered(&run) {
                 continue;
             }
             if let Some(job) = self.jobs.get_mut(&run) {
@@ -1429,10 +1468,9 @@ impl Director<'_> {
             let waiting = self.calls.values().any(|c| {
                 c.open && !(c.op.lasts() && c.op.run().is_some_and(|r| self.doomed.contains(r)))
             });
-            let running = self
-                .jobs
-                .iter()
-                .any(|(r, j)| !self.doomed.contains(r) && !j.conns.is_empty());
+            let running = self.jobs.iter().any(|(r, j)| {
+                !self.doomed.contains(r) && !self.unanswered(r) && !j.conns.is_empty()
+            });
             if !waiting && !running {
                 break;
             }
@@ -1499,6 +1537,17 @@ impl Director<'_> {
         let scopes: BTreeSet<String> = self.calls.values().map(|c| c.scope.clone()).collect();
         for scope in &scopes {
             self.ask(scope, Op::List).await?;
+        }
+        // What a fault made execd give up on stays given up: read each command's output again.
+        let started: Vec<(String, String)> = self
+            .calls
+            .values()
+            .filter(|c| matches!(c.op, Op::Start { .. }))
+            .filter(|c| matches!(c.answer, Some(Answer::Started { .. })))
+            .filter_map(|c| Some((c.scope.clone(), c.op.run()?.to_string())))
+            .collect();
+        for (scope, run) in started {
+            self.ask(&scope, Op::Output { run, from: 0 }).await?;
         }
         for path in self.written.clone() {
             // A name too long for one call is a tree no plain read reaches.

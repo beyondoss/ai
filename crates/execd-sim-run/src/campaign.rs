@@ -342,52 +342,53 @@ impl Tally {
     }
 }
 
-/// A plan of one operation with nothing going wrong: a clock step is not applied.
-fn quiet(op: OpKind) -> Plan {
-    plan(&Combo {
-        op,
-        strike: Strike::Outside(Outside::StepClock),
-        then: None,
-    })
-}
+/// What a first run does to an operation: nothing that matters, and what opens code a quiet run never
+/// enters (a client that goes, execd restarted under it).
+const FIRST: [Outside; 3] = [
+    Outside::SlowReader,
+    Outside::ClientLeaves,
+    Outside::RestartExecd,
+];
 
 /// Which points each operation reaches, from a first run of each. The call under test is client 1's.
 pub async fn reach(c: &Campaign, tally: &mut Tally) -> Reach {
     let mut reach = Reach::new();
     let known = table();
-    let mut ops = OpKind::ALL.iter();
-    let mut names = BTreeMap::new();
-    c.each(
-        |_| {
-            ops.next().map(|op| {
-                let name = format!("reach-{}", op.name());
-                names.insert(name.clone(), *op);
-                (name, quiet(*op))
+    let mut plans: Vec<(String, OpKind, Plan)> = OpKind::ALL
+        .iter()
+        .flat_map(|&op| {
+            FIRST.map(|outside| {
+                let first = plan(&Combo {
+                    op,
+                    strike: Strike::Outside(outside),
+                    then: None,
+                });
+                (format!("reach-{}-{}", op.name(), outside.name()), op, first)
             })
-        },
+        })
+        .collect();
+    let ops: BTreeMap<String, OpKind> = plans.iter().map(|(n, op, _)| (n.clone(), *op)).collect();
+    plans.reverse();
+    c.each(
+        |_| plans.pop().map(|(name, _, plan)| (name, plan)),
         |ran| {
-            if let (Ok((outcome, _)), Some(name)) = (&ran.result, Some(ran.name.clone())) {
-                let op = OpKind::ALL
-                    .iter()
-                    .find(|o| name == format!("reach-{}", o.name()));
+            if let (Ok((outcome, _)), Some(op)) = (&ran.result, ops.get(&ran.name)) {
                 let tested = ran
                     .plan
                     .steps
                     .iter()
                     .find(|s| matches!(s.act, Act::Call { client: 1, .. }))
                     .map(|s| s.id);
-                if let Some(op) = op {
-                    reach.entry(*op).or_default().extend(
-                        outcome
-                            .notes
-                            .reach
-                            .iter()
-                            .filter(|(id, p)| Some(*id) == tested && known.contains_key(p))
-                            .map(|(_, p)| p.clone()),
-                    );
-                }
+                reach.entry(*op).or_default().extend(
+                    outcome
+                        .notes
+                        .reach
+                        .iter()
+                        .filter(|(id, p)| Some(*id) == tested && known.contains_key(p))
+                        .map(|(_, p)| p.clone()),
+                );
             }
-            // A quiet plan has nothing wrong in it: what it breaks is a finding like any other.
+            // Nothing in these is a fault of execd's: what one breaks is a finding like any other.
             tally.take(c, &ran);
             false
         },

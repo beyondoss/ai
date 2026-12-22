@@ -50,6 +50,9 @@ struct Where {
     /// Where failures are written.
     #[arg(long, default_value = "sim-failures")]
     out: PathBuf,
+    /// Run execd where it can make no cgroup.
+    #[arg(long)]
+    unfenced: bool,
     /// Plans at once. Default: four for each CPU.
     #[arg(long)]
     jobs: Option<usize>,
@@ -124,6 +127,14 @@ enum Command {
     },
 }
 
+fn target_of(bin: PathBuf, unfenced: bool) -> Arc<dyn target::Target> {
+    if unfenced {
+        Arc::new(target::Unfenced { bin })
+    } else {
+        Arc::new(target::Plain { bin })
+    }
+}
+
 fn campaign(at: Where) -> std::io::Result<Campaign> {
     let me = std::env::current_exe()?;
     let execd = at.execd.unwrap_or_else(|| me.with_file_name("execd"));
@@ -135,7 +146,7 @@ fn campaign(at: Where) -> std::io::Result<Campaign> {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     Ok(Campaign {
         cfg: Arc::new(Config {
-            target: Arc::new(target::Plain { bin: execd }),
+            target: target_of(execd, at.unfenced),
             job_bin: me.display().to_string(),
             work: std::fs::canonicalize(work)?,
         }),
@@ -262,11 +273,12 @@ async fn go(command: Command) -> std::io::Result<i32> {
             seconds,
             times,
         } => {
+            let unfenced = at.unfenced;
             let c = campaign(at)?;
             let control = std::fs::canonicalize(control)?;
             let h = Hunt {
                 control: Arc::new(Config {
-                    target: Arc::new(target::Plain { bin: control }),
+                    target: target_of(control, unfenced),
                     job_bin: c.cfg.job_bin.clone(),
                     work: c.cfg.work.clone(),
                 }),

@@ -34,7 +34,7 @@ pub fn on(root: &Path, path: &str) -> PathBuf {
 }
 
 impl Machine {
-    pub fn new(base: &Path, sim: &str) -> io::Result<Self> {
+    pub fn new(base: &Path, sim: &str, fenced: bool) -> io::Result<Self> {
         let dir = base.join(sim);
         let m = Self {
             dir,
@@ -51,7 +51,7 @@ impl Machine {
         }
         let parent = Path::new(CGROUPS).join(sim);
         // Only root can make one here; without it, jobs are unfenced and the report says so.
-        let cgroup = fs::create_dir_all(&parent).is_ok().then_some(parent);
+        let cgroup = (fenced && fs::create_dir_all(&parent).is_ok()).then_some(parent);
         Ok(Self { cgroup, ..m })
     }
 
