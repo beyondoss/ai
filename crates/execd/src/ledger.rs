@@ -40,9 +40,10 @@
 //! `fsync` could not write, so syncing the same file again proves nothing). A keyed start's claim ([`Ledger::claim`]) is
 //! synced before it answers. A job's output is synced before its end is recorded (`jobs::settle`).
 //!
-//! The files are `0600` in a `0700` directory. A file that does not parse, or names a version this
-//! execd does not know, is read as empty and never trusted; so is a log whose records stop making
-//! sense, from there on.
+//! The files are `0600` in a `0700` directory. A file that does not parse is read as empty and never
+//! trusted; so is a log whose records stop making sense, from there on. A file or a log that names a
+//! version this execd does not know stops the start: another execd wrote it, and read as empty every
+//! job it names would be lost and its output deleted. A change of either format changes its version.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -241,6 +242,27 @@ struct File {
     /// Serde-default: a file written before the marks existed has none, and its rows' runs are the marks.
     #[serde(default)]
     marks: Vec<MarkRowOwned>,
+}
+
+/// The one member every version of [`FILE`] and of [`LOG`]'s header has.
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
+}
+
+/// An error where `bytes` name a version that is not `known` ([`Ledger::load`]).
+fn known_version(path: &Path, bytes: &[u8], known: u32) -> std::io::Result<()> {
+    match serde_json::from_slice::<Versioned>(bytes) {
+        Ok(v) if v.version != known => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the jobs ledger {} is version {}, and this execd reads version {known}",
+                path.display(),
+                v.version
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// One name's high-water mark in [`FILE`].
@@ -876,8 +898,9 @@ impl Ledger {
     /// The saved jobs: none if there is no file, or it is not one of ours. The rows of [`FILE`] with the
     /// records of [`LOG`] applied over them, in the order the table had them — which is the order `list`
     /// answers in, so a restart never reorders a client's answer.
-    /// A file that is there and cannot be read is an error, not an empty ledger: read as empty, every
-    /// job it names would be ended as nobody's and its output deleted.
+    /// A file that is there and cannot be read, or that another version of execd wrote, is an error, not
+    /// an empty ledger: read as empty, every job it names would be ended as nobody's and its output
+    /// deleted.
     pub fn load(&self) -> std::io::Result<Vec<Entry>> {
         let Some(dir) = &self.dir else {
             return Ok(Vec::new());
@@ -894,6 +917,11 @@ impl Ledger {
             )),
         };
         let bytes = read(FILE)?.unwrap_or_default();
+        known_version(&dir.join(FILE), &bytes, VERSION)?;
+        let log = read(LOG)?;
+        if let Some(head) = log.as_deref().and_then(|l| l.split(|&b| b == b'\n').next()) {
+            known_version(&dir.join(LOG), head, LOG_VERSION)?;
+        }
         // A file that is absent or unreadable is not a table a log can sit on: the next write folds
         // instead. (A directory nothing has written yet takes its first change as a fold of a one-row
         // table, so from then on a log always sits on a file.)
@@ -924,7 +952,7 @@ impl Ledger {
         let mut rows = Rows::of(rows, saved);
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
-        if let Some(raw) = read(LOG)? {
+        if let Some(raw) = log {
             st.bytes = replay(&raw, (st.len, st.crc), &mut rows);
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
