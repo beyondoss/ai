@@ -855,6 +855,25 @@ fn reaped() -> &'static watch::Sender<u64> {
     TX.get_or_init(|| watch::channel(0).0)
 }
 
+/// An orphan was collected by a process that is not this one (the output keeper, for a job it
+/// started): wake who waits for a group to empty.
+pub(crate) fn orphan_reaped() {
+    reaped().send_modify(|v| *v += 1);
+}
+
+/// Stop holding `pg` if it is gone: its last member was collected by another process than this one,
+/// so no pass of the reaper may come to free it (J11).
+pub(crate) fn free_if_gone(pg: Pg) {
+    let _exclusive = SPAWNING
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !group_exists(pg.id)
+        && let Some(h) = held_groups().as_mut()
+    {
+        h.freed(pg.id);
+    }
+}
+
 /// One pass of the reaper: collect what has exited and hand each status to its waiter. How many
 /// children it collected.
 fn sweep() -> usize {

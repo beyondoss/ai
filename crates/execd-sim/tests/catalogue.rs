@@ -189,6 +189,12 @@ const BUGS: &[(&str, &str, Covered)] = &[
         "without a cgroup, an unkeyed start cut off by a crash runs on, unlisted",
         By(P1, unlisted_after_crash),
     ),
+    // `mut_adopted_status_lost` puts it back.
+    (
+        "K3",
+        "a job that lives through a restart ends -1, not with its own status",
+        By(P10, adopted_status_lost),
+    ),
 ];
 
 fn unsupervised() -> H {
@@ -262,6 +268,15 @@ fn callback_forgotten() -> H {
     h.events.push(Event::Fault(Fault::RestartExecd));
     h.exited("r1", 0);
     h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h
+}
+
+fn adopted_status_lost() -> H {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.events.push(Event::Fault(Fault::RestartExecd));
+    h.exited("r1", 7);
+    h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
     h
 }
 
@@ -795,6 +810,15 @@ const EXPOSED: &[(&str, Found, Needs)] = &[
     ("K2", Found::Sweep("start@start.spawned:die"), |p| {
         at(p, OpKind::Start, "start.spawned", &[PointFault::Die])
     }),
+    (
+        "K3",
+        Found::Random("execd restarted or killed while a job runs that exits by itself"),
+        |p| {
+            has(p, |a| {
+                matches!(a, Act::Fault(Fault::KillExecd | Fault::RestartExecd))
+            }) && !calls(p, |o| matches!(o, Op::Start { .. })).is_empty()
+        },
+    ),
 ];
 
 #[test]

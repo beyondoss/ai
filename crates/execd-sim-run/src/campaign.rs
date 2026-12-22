@@ -676,14 +676,17 @@ const LATE: &[&str] = &[
 ];
 
 /// Whether the combination named (`op@point:fault`) is at a point of [`LATE`], or turns on when a client
-/// goes: who is where by then is the scheduler's too.
+/// goes: who is where by then is the scheduler's too. So is a point of [`UNREACHED`]: a run that came by one
+/// (a cgroup still busy) need not come by it again with the fault.
 pub fn late(name: &str) -> bool {
     if name.ends_with("+crowd") || name.ends_with(":leave") {
         return true;
     }
     name.split_once('@')
         .and_then(|(_, rest)| rest.split_once(':'))
-        .is_some_and(|(point, _)| LATE.contains(&point))
+        .is_some_and(|(point, _)| {
+            LATE.contains(&point) || UNREACHED.iter().any(|(_, points)| points.contains(&point))
+        })
 }
 
 /// The points no operation reached and no list explains.
