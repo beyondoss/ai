@@ -458,6 +458,7 @@ mut_ring_read_inline = [] # a read of a chunk on disk runs on the runtime's thre
 mut_tail_write_inline = [] # a job's output batch is written on the runtime, one round at a time (the path #744 removed)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
+mut_job_holds_spool = [] # a job's output goes straight to its spool files, which it can truncate (`crates/execd-sim-run`, catalogue R3)
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)

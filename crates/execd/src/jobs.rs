@@ -1947,7 +1947,7 @@ async fn owned<T: Send + 'static>(
     }
     let (tell, left) = tokio::sync::oneshot::channel();
     let mut leaving = Leaving(ctx.clone(), Some(tell));
-    let task = tokio::spawn(async move {
+    let task = tokio::spawn(crate::fault::context::carried(async move {
         let mut op = std::pin::pin!(op);
         let _held = tokio::select! {
             biased;
@@ -1959,7 +1959,7 @@ async fn owned<T: Send + 'static>(
         } else {
             None
         }
-    });
+    }));
     let done = task.await;
     leaving.1 = None;
     match done {
@@ -3056,6 +3056,11 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     committed.store(true, Ordering::Relaxed);
     // The job holds pipes, never its spool files, which a `>` through `/proc` would truncate.
     let mut piped = false;
+    if cfg!(feature = "mut_job_holds_spool")
+        && let Some((out, err)) = spool_writers.take()
+    {
+        cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+    }
     if let Some((out, err)) = spool_writers.take() {
         match pipe_output(ctx, &cell, &mark, &out, &err).await {
             Ok((w_out, w_err)) => {
@@ -3904,6 +3909,10 @@ impl Tailing {
 
     /// A batch on a thread that may block: it takes the output's lock a piece at a time.
     fn drain_batch(&self, rounds: usize) -> Drained {
+        fault::context::of_job(|| point_mark(&self.cell), || self.drain_batch_here(rounds))
+    }
+
+    fn drain_batch_here(&self, rounds: usize) -> Drained {
         let mut tail = locked(&self.tail);
         let mut gated = false;
         tail.drain_batch(rounds, |data, stderr| {

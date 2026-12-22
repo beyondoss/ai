@@ -481,7 +481,7 @@ pub(crate) async fn group_gone(pgid: i32, precise: bool) -> bool {
 pub(crate) async fn off_runtime<T: Default + Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> T {
-    let slot = std::sync::Arc::new(Mutex::new(Some(f)));
+    let slot = std::sync::Arc::new(Mutex::new(Some(crate::fault::context::carried_fn(f))));
     let (tx, rx) = oneshot::channel();
     let theirs = slot.clone();
     let spawned = fault::io(At::ProcThread, Who::Execd, || {

@@ -326,7 +326,7 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
         return run.await;
     }
     let (resp, out) = http::json_stream_response();
-    tokio::spawn(async move {
+    tokio::spawn(crate::fault::context::carried(async move {
         let finished = loop {
             tokio::select! {
                 resp = &mut run => break resp,
@@ -341,7 +341,7 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
         if let http::Body::Full(Some(body)) = finished.into_body() {
             let _ = out.send(body).await;
         }
-    });
+    }));
     resp
 }
 
@@ -423,13 +423,13 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // SHOULD once it has answered; a MUST that nothing is left behind an abandoned request).
     let _slot = GroupSlot::new(ctx, proc.pg());
     let feed = proc.stdin.take().zip(stdin);
-    let feeder = tokio::spawn(async move {
+    let feeder = tokio::spawn(crate::fault::context::carried(async move {
         if let Some((mut pipe, bytes)) = feed {
             let _ =
                 fault::write_all_async(At::ExecStdin, Who::Execd, &bytes, |b| pipe.write_all(b))
                     .await;
         }
-    });
+    }));
     let budget = Arc::new(AtomicUsize::new(ctx.opts.max_response_bytes));
     let dropped = Arc::new(AtomicBool::new(false));
     let out = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -683,14 +683,14 @@ fn pump<R: tokio::io::AsyncRead + AsFd + Unpin + Send + 'static>(
     tx: mpsc::Sender<Bytes>,
     mut after: AfterExit,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    tokio::spawn(crate::fault::context::carried(async move {
         let mut buf = vec![0u8; READ_BUF];
         while let Some(n) = after.read(&mut pipe, &mut buf).await {
             if tx.send(frame::output(key, &buf[..n])).await.is_err() {
                 return;
             }
         }
-    })
+    }))
 }
 
 /// Forward what the pipes have produced until they close, go quiet for [`PIPE_GRACE`], or

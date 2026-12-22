@@ -137,6 +137,76 @@ mod live {
     }
 }
 
+/// Whose work is under way, for points whose `who` cannot say: the request (the director's header) and
+/// the job. Carried to the tasks and threads that do a request's work. Nothing in a release build.
+#[cfg(debug_assertions)]
+pub(crate) mod context {
+    use std::cell::RefCell;
+    use std::future::Future;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Context {
+        pub call: Option<String>,
+        pub job: Option<String>,
+    }
+
+    tokio::task_local!(static TASK: Context);
+    thread_local!(static THREAD: RefCell<Context> = RefCell::default());
+
+    pub(crate) fn current() -> Context {
+        TASK.try_with(Clone::clone)
+            .unwrap_or_else(|_| THREAD.with(|c| c.borrow().clone()))
+    }
+
+    /// `f`, as the work of the request that names itself `call`.
+    pub(crate) fn of_call<F: Future>(
+        call: Option<String>,
+        f: F,
+    ) -> impl Future<Output = F::Output> {
+        TASK.scope(Context { call, job: None }, f)
+    }
+
+    /// `f`, for a task of its own, doing the work of whoever spawns it.
+    pub(crate) fn carried<F: Future>(f: F) -> impl Future<Output = F::Output> {
+        TASK.scope(current(), f)
+    }
+
+    fn within<T>(to: Context, f: impl FnOnce() -> T) -> T {
+        let was = THREAD.with(|c| c.replace(to));
+        let out = f();
+        THREAD.with(|c| c.replace(was));
+        out
+    }
+
+    /// `f`, for a thread of its own, doing the work of whoever spawns it.
+    pub(crate) fn carried_fn<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let at = current();
+        move || within(at, f)
+    }
+
+    /// `f`, on this thread, for the job `mark` names.
+    pub(crate) fn of_job<T>(mark: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
+        let mut to = current();
+        to.job = Some(mark());
+        within(to, f)
+    }
+}
+#[cfg(not(debug_assertions))]
+pub(crate) mod context {
+    #[inline(always)]
+    pub(crate) fn carried<F>(f: F) -> F {
+        f
+    }
+    #[inline(always)]
+    pub(crate) fn carried_fn<F>(f: F) -> F {
+        f
+    }
+    #[inline(always)]
+    pub(crate) fn of_job<T>(_: impl FnOnce() -> String, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+}
+
 /// Between two steps of a task: held, the thread serves others, and the request can be dropped here.
 #[cfg(debug_assertions)]
 pub(crate) async fn point(at: At, who: Who<'_>) {

@@ -66,7 +66,10 @@ pub(super) fn arrival(point: &str, who: super::Who<'_>, len: Option<usize>) -> V
         super::Who::Path(p) => ("path", seen_from_outside(p)),
         super::Who::Scope(s) => ("scope", s.to_string()),
     };
+    let context = crate::fault::context::current();
     let mut line = serde_json::json!({
+        "call": context.call,
+        "job": context.job,
         "point": point,
         "pid": std::process::id(),
         "kind": kind,

@@ -836,9 +836,13 @@ impl Handle {
 
 /// The wall clock, in ms since the epoch.
 pub(crate) fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    // A director steps this execd's wall clock without the machine's.
+    fault::knob(fault::At::WallClock, fault::Who::Execd)
+        .and_then(|ms| ms.parse::<i64>().ok())
+        .map_or(now, |ms| now.saturating_add_signed(ms))
 }
 
 /// Serve on `listener`, which the server holds until [`Handle::shutdown`]. Must be called inside a
