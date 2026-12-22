@@ -117,18 +117,18 @@ async fn a_killed_execds_jobs_are_in_the_next_ones_table_with_their_status() {
         ("ended".to_string(), json!(7))
     );
     // The adopted group is ours to signal: it ends when killed, the shell's status is kept (R3),
-    // and a group whose shell status no one saw ends with the lost one.
+    // and a shell the next execd never waited for ends with the status its keeper left (R6).
     job(
         a2,
         json!({"op":"kill","scope":"s","ids":["live","orphan"],"grace_ms":200}),
     )
     .await;
     assert_eq!(until(a2, "orphan", "ended").await, json!(3));
-    assert_eq!(until(a2, "live", "ended").await, json!(-1));
+    assert_eq!(until(a2, "live", "ended").await, json!(143));
 }
 
 #[tokio::test]
-async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_the_lost_one() {
+async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_left() {
     let state = tempfile::tempdir().unwrap();
     let s = state.path().join("ledger");
     let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
@@ -150,14 +150,15 @@ async fn a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_t
     std::thread::sleep(Duration::from_millis(300));
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    // R3: a gone group is ended at once: the shell's saved status, else the lost one. Never running.
+    // R3, R6: a gone group is ended at once: the shell's saved status, else the one its keeper left.
+    // Never running.
     assert_eq!(
         state_of(a2, "shell-gone").await.unwrap(),
         ("ended".to_string(), json!(5))
     );
     assert_eq!(
         state_of(a2, "short").await.unwrap(),
-        ("ended".to_string(), json!(-1))
+        ("ended".to_string(), json!(137))
     );
 }
 
@@ -198,8 +199,8 @@ async fn an_end_found_by_a_restart_is_told_only_with_all_its_output() {
     assert_ne!(read["state"], json!("ended"), "{read}");
     assert_ne!(state_of(a2, "j").await.unwrap().0, "ended");
     points.release("tail.batch");
-    // The shell's status was never seen by an execd: lost.
-    assert_eq!(until(a2, "j", "ended").await, json!(-1));
+    // No execd saw the shell end: its status is the one its keeper left.
+    assert_eq!(until(a2, "j", "ended").await, json!(4));
     let read = job(a2, json!({"op":"read","scope":"s","id":"j","offset":0})).await;
     assert_eq!(
         (read["offset"].clone(), read["end"].clone()),
@@ -241,7 +242,7 @@ async fn a_stop_cut_off_by_a_restart_is_carried_out() {
 
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    assert_eq!(until(a2, "j", "ended").await, json!(-1));
+    assert_eq!(until(a2, "j", "ended").await, json!(128 + 9));
 }
 
 async fn read_all(addr: SocketAddr, id: &str) -> (Vec<u8>, Vec<(u64, u64)>) {
@@ -882,5 +883,115 @@ async fn saved_running(dir: &std::path::Path, id: &str) {
         }
         assert!(Instant::now() < deadline, "{id} never reached the ledger");
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// R6: a job that lives through a restart ends with its own status, whether its shell ends while no
+/// execd watches or after the next one adopted it, and by a signal as by a code. The adopted job says
+/// `exited` while its group lives on.
+#[tokio::test]
+async fn a_job_that_lived_through_a_restart_ends_with_its_own_status() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let gates = tempfile::tempdir().unwrap();
+    let go = |g: &str| gates.path().join(g);
+    let wait = |g: &str| format!("while [ ! -e {} ]; do sleep 0.02; done", go(g).display());
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    start(a1, "down", &format!("{}; exit 7", wait("down"))).await;
+    start(a1, "up", &format!("{}; exit 8", wait("up"))).await;
+    let killed = start(a1, "killed", "exec sleep 300").await;
+    // Its shell ends after the restart and leaves a child: `exited`, then `ended`.
+    start(a1, "left", &format!("{}; sleep 300 & exit 9", wait("up"))).await;
+    saved_running(&s, "left").await;
+    crash(&mut first);
+
+    std::fs::write(go("down"), "").unwrap();
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    assert_eq!(until(a2, "down", "ended").await, json!(7));
+    std::fs::write(go("up"), "").unwrap();
+    assert_eq!(until(a2, "up", "ended").await, json!(8));
+    assert_eq!(until(a2, "left", "exited").await, json!(9));
+    job(
+        a2,
+        json!({"op":"kill","scope":"s","ids":["left"],"grace_ms":200}),
+    )
+    .await;
+    assert_eq!(until(a2, "left", "ended").await, json!(9));
+    let group = rustix::process::Pid::from_raw(i32::try_from(killed).unwrap()).unwrap();
+    rustix::process::kill_process_group(group, rustix::process::Signal::USR1).unwrap();
+    assert_eq!(until(a2, "killed", "ended").await, json!(128 + 10));
+}
+
+/// R6's one exception: a keeper that ended took its jobs' parent with it, and a status nobody can
+/// know is the lost one, said at once and not waited for.
+#[tokio::test]
+async fn a_job_whose_keeper_ended_ends_with_the_lost_status() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "exec sleep 300").await;
+    // The job's parent is the keeper.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let parent: i32 = stat
+        .rsplit(") ")
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        parent,
+        i32::try_from(execd.child.id()).unwrap(),
+        "execd is the job's parent"
+    );
+    let kill = |p: i32| {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    };
+    kill(parent);
+    assert_eq!(state_of(a, "j").await.unwrap().0, "running");
+    kill(i32::try_from(pid).unwrap());
+    assert_eq!(until(a, "j", "ended").await, json!(-1));
+}
+
+/// A job the keeper starts (with a ledger) is started as one execd starts (without): the same
+/// environment, a `PATH` of the request's own included, the same umask and directory.
+#[tokio::test]
+async fn a_job_the_keeper_starts_gets_what_one_execd_starts_gets() {
+    let state = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let script = "umask; pwd; env | grep -v -e ^EXECD_JOB_MARK= -e ^_= | sort";
+    let said = async |addr: SocketAddr, id: &str, env: Value| -> String {
+        let body = json!({
+            "command": "sh", "args": ["-c", script], "cwd": cwd.path(), "env": env,
+            "job": { "op": "start", "scope": "s", "id": id, "hold": false },
+        });
+        let a = post(addr, &[], &body).await;
+        assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+        until(addr, id, "ended").await;
+        let (bytes, _) = read_all(addr, id).await;
+        String::from_utf8(bytes).unwrap()
+    };
+    let kept = Execd::start(&[("EXECD_STATE_DIR", s.to_str().unwrap())], &[]);
+    let own = Execd::start(&[], &[]);
+    let (kept, own) = (SocketAddr::V4(kept.addr), SocketAddr::V4(own.addr));
+    for (id, env) in [
+        ("plain", json!({})),
+        (
+            "path",
+            json!({ "PATH": "/nowhere:/usr/bin:/bin", "X": "1 2" }),
+        ),
+    ] {
+        let theirs = said(own, id, env.clone()).await;
+        assert_eq!(said(kept, id, env).await, theirs, "{id}");
+        assert!(theirs.contains("PATH="), "{theirs}");
     }
 }

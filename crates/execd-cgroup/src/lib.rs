@@ -64,6 +64,51 @@ pub fn enter_on_spawn(cmd: &mut Command, procs: Option<File>, reset_oom: bool) {
     }
 }
 
+/// Where [`sigchld_pipe`]'s handler writes.
+static SIGCHLD_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_sigchld(_: libc::c_int) {
+    // SAFETY: `write` is async-signal-safe, the byte is a static, and `errno` is put back. A full
+    // pipe already says what one more byte would.
+    unsafe {
+        let errno = *libc::__errno_location();
+        libc::write(
+            SIGCHLD_PIPE.load(Ordering::Relaxed),
+            b"c".as_ptr().cast(),
+            1,
+        );
+        *libc::__errno_location() = errno;
+    }
+}
+
+/// A descriptor that is readable after a child of this process has exited: a `SIGCHLD` handler
+/// writing to a pipe, so a single-threaded loop can wait for children beside its descriptors. A
+/// handler, not a blocked signal: `exec` resets it, so a child inherits nothing and its spawn needs
+/// no `pre_exec` for it. Once per process.
+pub fn sigchld_pipe() -> io::Result<OwnedFd> {
+    let mut fds = [0; 2];
+    // SAFETY: `pipe2` fills the two descriptors it is given room for.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both are open and owned by no one else. The write end lives as long as the process,
+    // for the handler.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    SIGCHLD_PIPE.store(fds[1], Ordering::Relaxed);
+    // SAFETY: a zeroed `sigaction` is a valid one; the handler is async-signal-safe.
+    let set = unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = on_sigchld as extern "C" fn(libc::c_int) as usize;
+        action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut())
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(read)
+}
+
 /// This process's `oom_score_adj` back to 0, by system calls alone. Allowed without privilege: it
 /// only raises the score. With privilege it also raises the floor a later write may lower it to.
 ///

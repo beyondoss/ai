@@ -50,6 +50,8 @@ const KNOWN: &[(&str, &str, usize)] = &[
     // parent starts. execd's own infrastructure, born in execd's cgroup so a limit on the callers' work
     // never throttles or kills it.
     ("execd/src/pipes.rs", ".spawn()", 2),
+    // With a ledger the keeper starts the jobs, in the cgroup of the `Join` execd passes it.
+    ("execd/src/kept.rs", ".spawn()", 1),
     // The start-up check that execd can switch identity: execd's own binary, before it serves.
     ("execd/src/runas.rs", ".spawn()", 1),
 ];

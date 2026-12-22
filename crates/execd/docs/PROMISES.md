@@ -167,7 +167,8 @@ that is expiry, not loss.
 
 | Assumes                                              | Enforced by                                                                    | Shown false by                                                                                          |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| A lost status is `-1`, never another                 | `recover` (Verus, R1 to R3)                                                    | `tests/restart.rs` `a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_the_lost_one` |
+| A job's status survives a restart of execd           | the output keeper is its parent; `adopted_status` (Verus, R6)                  | `tests/restart.rs` `a_job_that_lived_through_a_restart_ends_with_its_own_status`                        |
+| A lost status is `-1`, never another                 | `recover` (Verus, R1 to R3)                                                    | `tests/restart.rs` `a_job_whose_keeper_ended_ends_with_the_lost_status` |
 | A saved change reaches the disk once it takes writes | `persist::{write_way, load_repair, sync_verdict, retries}` (Verus, PS1 to PS5) | `tests/persist_model.rs` (a failed write or sync, a death of execd or of the machine)                   |
 | Dropped output answers as a gap                      | the ring's offsets, the tombstone                                              | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                  |
 | An accepted start's row is saved                     | **nothing**: a failed save is logged, and the start answers 200                | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only)   |
