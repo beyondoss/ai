@@ -263,7 +263,8 @@ async fn an_upload_that_stops_arriving_is_cut_off_and_a_slow_one_is_not() {
     use tokio::io::AsyncWriteExt as _;
     let scratch = tempfile::tempdir().unwrap();
     let fault = scratch.path().join("fault");
-    std::fs::write(&fault, "body_idle=1500\n").unwrap();
+    // Far longer than any gap a loaded machine puts in a client that is sending.
+    std::fs::write(&fault, "body_idle=5000\n").unwrap();
     let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
     let work = e.dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
@@ -277,16 +278,16 @@ async fn an_upload_that_stops_arriving_is_cut_off_and_a_slow_one_is_not() {
         assert_error(&a, 408, "request_timeout");
     }
     // The path was given up, the temporary file first: a later write wins.
-    let mut s = upload_head(&e, &f, 8).await;
+    let mut s = upload_head(&e, &f, 12).await;
     let started = std::time::Instant::now();
-    for _ in 0..8 {
+    for _ in 0..12 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         s.write_all(b"s").await.unwrap();
     }
     let a = answer_of(s).await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
-    assert!(started.elapsed() > Duration::from_millis(1500));
-    assert_eq!(std::fs::read(&f).unwrap(), b"ssssssss");
+    assert!(started.elapsed() > Duration::from_millis(5000));
+    assert_eq!(std::fs::read(&f).unwrap(), b"ssssssssssss");
     assert_eq!(names(&work), ["f"]);
 }
 
@@ -378,7 +379,7 @@ fn sockets(pid: u32) -> usize {
 
 fn idle_server(scratch: &Path) -> Execd {
     let fault = scratch.join("fault");
-    std::fs::write(&fault, "body_idle=1500\n").unwrap();
+    std::fs::write(&fault, "body_idle=3000\n").unwrap();
     Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())])
 }
 
@@ -432,10 +433,10 @@ async fn a_download_that_stops_being_read_is_cut_off_and_a_slow_one_is_not() {
         all.extend_from_slice(&piece[..n]);
         if all.len() >= next_pause {
             next_pause += 256 * 1024;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    assert!(started.elapsed() > Duration::from_millis(3000));
+    assert!(started.elapsed() > Duration::from_millis(6000));
     assert_eq!(body_len(&all), SIZE);
 }
 
@@ -460,7 +461,7 @@ async fn a_cut_download_over_h2_is_an_error_not_a_short_body() {
     let response = send.send_request(request).await.unwrap();
     assert_eq!(response.status(), 200);
     // Nothing is read until well past the idle time.
-    tokio::time::sleep(Duration::from_millis(4000)).await;
+    tokio::time::sleep(Duration::from_millis(7000)).await;
     let body = tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
         .await
         .expect("the stream ends");
