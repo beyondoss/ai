@@ -119,9 +119,16 @@ async fn a_ledger_write_that_failed_is_made_again_without_another_change() {
     // cannot be written aside (a directory that is not empty stands where the new file goes).
     let log = s.join("execd-jobs.log");
     let tmp = s.join("execd-jobs.json.tmp");
-    let _ = std::fs::remove_file(&log);
-    std::fs::create_dir(&log).unwrap();
-    std::fs::create_dir_all(tmp.join("in-the-way")).unwrap();
+    // The server's own first save may still be writing both, so each is tried until it is in place.
+    until("a directory where the log goes", || {
+        let _ = std::fs::remove_file(&log);
+        std::fs::create_dir(&log).is_ok()
+    })
+    .await;
+    until("a directory where the new table goes", || {
+        std::fs::create_dir_all(tmp.join("in-the-way")).is_ok()
+    })
+    .await;
 
     start(addr, "unsaved", "exec sleep 300").await;
     assert!(
