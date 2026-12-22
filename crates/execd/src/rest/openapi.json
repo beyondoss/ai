@@ -1572,7 +1572,7 @@
           "files"
         ],
         "summary": "Read a file",
-        "description": "The file's exact bytes, streamed, with an `ETag`. `Range: bytes=a-b` reads part of it (`206`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read.",
+        "description": "The file's exact bytes, streamed, with an `ETag`. `Range: bytes=a-b` reads part of it (`206`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read. A client that takes none of the body for 60 seconds is cut off: the body ends short of its `Content-Length` (an HTTP/1.1 connection is closed); a slow one that keeps taking is not.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2187,7 +2187,7 @@
           "files"
         ],
         "summary": "List a directory",
-        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, with the entries gathered so far; a directory with more entries than are left is not listed at all. A client that disconnects stops the list.",
+        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, with the entries gathered so far. A directory the budget ends inside gives the entries that were read, in name order: a sample of it, not its first names (they are read in the file system's order), still under its `.gitignore` and `.ignore`. A client that disconnects stops the list.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2324,7 +2324,7 @@
           "files"
         ],
         "summary": "Search file contents",
-        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. A client that disconnects stops the search.",
+        "description": "Regex (default) or literal search under `path`, honouring `.gitignore`, skipping binary files and `.git`. Matches carry optional context lines. A search reads at most 256 MiB of file content and at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or searched (the search root, each entry of each directory it lists, and each directory it cannot list) (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, and keeps the matches found so far. Of a directory the budget ends inside, the entries that were read are searched, in name order (a sample: they are read in the file system's order), still under its ignore files. A client that disconnects stops the search.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -3924,7 +3924,7 @@
               "limit",
               "scan"
             ],
-            "description": "Present only when `truncated` is true. `limit`: `limit` entries were listed and more exist. `scan`: the scan budget (see the operation) ended the walk first; narrow `path` or `depth`. `limit` wins when both would apply."
+            "description": "Present only when `truncated` is true. `limit`: `limit` entries were listed and more exist. `scan`: the scan budget (see the operation) ended the walk first, and the entries are what was read, not the first names; narrow `path` or `depth`. `scan` wins when both would apply."
           }
         },
         "required": [

@@ -36,11 +36,11 @@ use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::files::{upload_idle, upload_stalled};
+use super::files::{Sink, body_idle, upload_stalled};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
-use crate::http::{Body, Resp};
+use crate::http::{Body, CutConnection, Resp};
 use crate::proc;
 use journal::{ApplyError, Failed, Journal, Kill, Step, apply_command, command, run_cmd};
 
@@ -192,6 +192,7 @@ const HOLD: usize = 2048;
 
 async fn get(call: Call) -> Result<Resp, ApiError> {
     let abs = query_path(&call)?;
+    let cut = call.parts.extensions.get::<CutConnection>().cloned();
     let probe = abs.clone();
     let meta = blocking(move || std::fs::metadata(probe))
         .await?
@@ -232,8 +233,9 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
     }
     first.truncate(n);
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    // A client that takes nothing is cut off as a file download's is, and `tar` with it.
+    let sink = Sink::new(tx, cut);
     tokio::spawn(async move {
-        let _kill = kill; // the client leaving ends this task, and tar with it
         let mut held = first;
         // Where the bytes already sent leave the stream, so a failure can end it as no tar reads as whole.
         let mut sent = tarcheck::Tracker::default();
@@ -243,33 +245,42 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
                 let cut = held.len() - HOLD;
                 let head = Bytes::copy_from_slice(&held[..cut]);
                 held.drain(..cut);
-                sent.feed(&head);
-                if tx.send(head).await.is_err() {
-                    return; // the client left: `child` drops and tar is killed
+                if !sink.send(head.clone()).await {
+                    break; // the client left, or takes nothing
                 }
+                sent.feed(&head);
             }
             match out.read(&mut buf).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    let status = child.wait().await;
+                    let text = stderr.await.unwrap_or_default();
+                    // 0: whole. 1: tar's "a file changed as it was read" warning: the archive is complete and said so.
+                    match status.map(|s| s.code()) {
+                        Ok(Some(0 | 1)) => {
+                            if sink.send(held).await {
+                                return sink.finish().await;
+                            }
+                        }
+                        other => {
+                            crate::log_error!(
+                                "archive get failed status={other:?}: {}",
+                                text.trim()
+                            );
+                        }
+                    }
+                    break;
+                }
                 Ok(n) => held.extend_from_slice(&buf[..n]),
                 Err(e) => {
                     crate::log_error!("archive read failed: {e}");
-                    spoil(&tx, &sent).await;
-                    return;
+                    break;
                 }
             }
         }
-        let status = child.wait().await;
-        let text = stderr.await.unwrap_or_default();
-        // 0: whole. 1: tar's "a file changed as it was read" warning: the archive is complete and said so.
-        match status.map(|s| s.code()) {
-            Ok(Some(0 | 1)) => {
-                let _ = tx.send(Bytes::from(held)).await;
-            }
-            other => {
-                crate::log_error!("archive get failed status={other:?}: {}", text.trim());
-                spoil(&tx, &sent).await;
-            }
-        }
+        // The stream did not arrive whole. `tar` goes now, and the body is ended so that no tar reads it as whole.
+        drop(child);
+        drop(kill);
+        spoil(sink, &sent).await;
     });
     let mut resp = Response::new(Body::Stream(rx));
     let h = resp.headers_mut();
@@ -279,10 +290,12 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
 }
 
 /// End a stream that failed after its `200`: at a header boundary with a block no tar reads as a header, anywhere
-/// else by stopping, which a tar reads as a member cut short. Either way the client's `tar -x` fails.
-async fn spoil(tx: &tokio::sync::mpsc::Sender<Bytes>, sent: &tarcheck::Tracker) {
+/// else by stopping, which a tar reads as a member cut short. Either way the client's `tar -x` fails. A client that
+/// takes nothing has had its HTTP/1.1 connection closed by now; an HTTP/2 one still gets the block if it reads
+/// again, and until then this holds that block and nothing else.
+async fn spoil(sink: Sink, sent: &tarcheck::Tracker) {
     if sent.at_header() {
-        let _ = tx.send(Bytes::from_static(&POISON)).await;
+        let _ = sink.tx.send(Bytes::from_static(&POISON)).await;
     }
 }
 
@@ -466,7 +479,7 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
     let mut tar_gone = false;
     let mut done = false;
     // A client that stalls holds the path's lock, and every later write under it waits: cut as a file write is.
-    let idle = upload_idle();
+    let idle = body_idle();
     let mut deadline = tokio::time::Instant::now() + idle;
     loop {
         let next = tokio::time::timeout_at(deadline, call.body.frame()).await;

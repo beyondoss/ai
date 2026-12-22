@@ -397,6 +397,11 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// client that is not reading (see [`crate::frame::READ_BUF`]); 16 KiB is no slower than 400 KiB.
 const HTTP_BUF: usize = 16 * 1024;
 
+/// On an HTTP/1.1 request: closes its connection. For a response whose client takes none of it, which the
+/// connection would otherwise hold until the kernel gave up on the peer.
+#[derive(Clone)]
+pub(crate) struct CutConnection(pub(crate) CancellationToken);
+
 async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: CancellationToken) {
     let _ = sock.set_nodelay(true);
     // A peer that vanished without a FIN is dropped by the kernel once data it was sent has gone
@@ -412,9 +417,16 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let activity = Arc::new(ConnActivity::new());
     let tracked = activity.clone();
     let ctx_for_svc = ctx.clone();
+    let cut = CancellationToken::new();
+    let cut_by_a_request = cut.clone();
     let svc = hyper::service::service_fn(move |mut req: HttpRequest<Incoming>| {
         let ctx = ctx_for_svc.clone();
         let tracked = tracked.clone();
+        // Not HTTP/2: closing it would end every other stream on it.
+        if req.version() < hyper::Version::HTTP_2 {
+            req.extensions_mut()
+                .insert(CutConnection(cut_by_a_request.clone()));
+        }
         async move {
             // The embedder's route hook sees a request after the authorizer and before anything
             // reads it. A claimed request is not execd's work and is never counted, so a stream
@@ -507,6 +519,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             }
             // Dropping the connection drops its in-flight handlers, whose guards kill their groups.
             () = stop.cancelled() => return,
+            () = cut.cancelled() => return,
             // Idle: HTTP/1.1 closes once nothing is in flight, h2 sends GOAWAY and closes when its
             // last stream ends. The connection then completes on its own.
             () = &mut idle, if !closing => {

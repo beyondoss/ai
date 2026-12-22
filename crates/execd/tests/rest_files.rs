@@ -2634,7 +2634,12 @@ async fn put_that_cannot_keep_the_owner_replaces_nothing() {
     let fx = Fx::root();
     std::fs::write(fx.p("theirs"), b"keep me").unwrap();
     sudo(&fx.work, "chown 1:1 theirs && chmod 666 theirs");
-    is_err(&fx.write("theirs", b"nope").await, 403, "permission_denied");
+    let a = fx.write("theirs", b"nope").await;
+    is_err(&a, 403, "permission_denied");
+    assert!(
+        String::from_utf8_lossy(&a.body).contains("write it in place with a command"),
+        "the refusal says what to do"
+    );
     assert_eq!(std::fs::read(fx.p("theirs")).unwrap(), b"keep me");
     assert_eq!(std::fs::metadata(fx.p("theirs")).unwrap().uid(), 1);
     assert_eq!(names(&fx.work), ["theirs"]);

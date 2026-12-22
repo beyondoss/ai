@@ -338,6 +338,37 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
     assert_eq!(listed(a, "done").await.unwrap().0, "ended");
 }
 
+/// A removal waits for the output's sync in flight: it deletes the files only once the sync is done with them.
+/// Red under `mut_output_sync_unlocked`.
+#[tokio::test]
+async fn a_removal_waits_for_an_output_sync_in_flight() {
+    let m = Machine::new();
+    let hold: PathBuf = m.ctl.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    m.faults(&format!("output_sync={}\n", hold.display()));
+    let execd = m.boot("boot-a");
+    let a = SocketAddr::V4(execd.addr);
+    start(a, "done", "printf hello").await;
+    let parked = m.ctl.path().join("hold.parked");
+    eventually("the output sync is held", || parked.exists()).await;
+    // The job's group is empty and its end waits on the sync, so the removal can take it.
+    let removal = tokio::spawn(job(a, json!({"op":"remove","scope":"s","ids":["done"]})));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !removal.is_finished(),
+        "the removal deleted the files under a sync"
+    );
+    // The held job's lock is its own: the server answers meanwhile.
+    assert!(listed(a, "done").await.is_none());
+    fs::remove_file(&hold).unwrap();
+    removal.await.unwrap();
+    let text = fs::read_to_string(execd.dir.path().join("execd.log")).unwrap();
+    assert!(
+        !text.contains("cannot sync an ended job's output"),
+        "{text}"
+    );
+}
+
 /// Output syncs that hang, as many as run at once, do not hold up a start. Red under
 /// `mut_output_sync_holds_disk_turn`.
 #[tokio::test]

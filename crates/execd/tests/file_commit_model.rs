@@ -25,7 +25,11 @@
 //!   and nothing about writers outside it.
 //!
 //! `the_mutation_turns_its_property_red` runs the kernel with `mut_file_commit_ignores_if_match` (it skips the
-//! `If-Match` test) and expects K4a and K4b red.
+//! `If-Match` test) and expects K4b red, alone. K4a cannot be: it speaks of writers that read the same file, and
+//! under the lock the second reads only after the first has committed, so it reads another version. What the
+//! mutation loses is that the second is then refused, which is K4b. (For K4a to go red two writers would have to
+//! be between their read and their commit at once: the model's lock, as execd's, lets one; that execd's does is
+//! K5a's subject.)
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -286,11 +290,7 @@ fn the_mutation_turns_its_property_red() {
     };
     let hit = red(&check(cfg));
     if cfg!(feature = "mut_file_commit_ignores_if_match") {
-        assert!(hit.contains(&"K4a one winner per held tag"), "{hit:?}");
-        assert!(
-            hit.contains(&"K4b an If-Match write commits only on a listed tag"),
-            "{hit:?}"
-        );
+        assert_eq!(hit, ["K4b an If-Match write commits only on a listed tag"]);
     } else {
         assert!(hit.is_empty(), "{hit:?}");
     }

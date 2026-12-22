@@ -1342,7 +1342,7 @@ async fn an_upload_is_not_overtaken_by_later_writes_under_it() {
 async fn a_stalled_archive_upload_is_cut_off_and_a_slow_one_is_not() {
     let scratch = tempfile::tempdir().unwrap();
     let fault = scratch.path().join("fault");
-    std::fs::write(&fault, "upload_idle=1500\n").unwrap();
+    std::fs::write(&fault, "body_idle=1500\n").unwrap();
     let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
     let parent = scratch.path().join("work");
     let d = parent.join("D");
