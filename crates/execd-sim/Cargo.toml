@@ -1,0 +1,23 @@
+[package]
+name = "beyond-execd-sim"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+readme = "README.md"
+rust-version.workspace = true
+description = "The pure half of execd's simulator: plans, histories and the oracle that judges a history by execd's promises"
+
+[lib]
+name = "execd_sim"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+hegel = { package = "hegeltest", version = "0.50.3", features = ["static-engine"] }

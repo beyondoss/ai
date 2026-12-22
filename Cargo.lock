@@ -552,6 +552,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "beyond-execd-sim"
+version = "0.1.0"
+dependencies = [
+ "hegeltest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "beyond-execd-wire"
 version = "0.1.0"
 dependencies = [
