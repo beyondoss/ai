@@ -410,6 +410,9 @@ mut_op_in_handler = [] # a job operation runs in its request's handler and is dr
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
 mut_journal_after_let_go = [] # the tail batch lets go of the job before it writes the journal (the order #810 removed; `tests/retention.rs` `a_removal_waits_for_the_journal_write_of_a_batch_in_flight`)
+mut_journal_appends_behind_fragment = [] # after a failed journal write the next record is appended behind the fragment (`tests/restart.rs`)
+mut_journal_punches_while_broken = [] # the spool's bytes are returned although the journal does not hold them (`tests/restart.rs`)
+mut_ring_read_inline = [] # a read of a chunk on disk runs on the runtime's thread (`tests/faults.rs`)
 mut_tail_write_inline = [] # a job's output batch is written on the runtime, one round at a time (the path #744 removed)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
@@ -422,6 +425,7 @@ mut_ledger_append_skipped = [] # a life change's record never reaches the log
 mut_ledger_sync_skipped = [] # a change of the ledger is never synced: a machine crash loses it
 mut_end_before_output_synced = [] # a job is ended, and saved so, before its output is synced
 mut_recover_saves_before_output_synced = [] # a restart saves a job it found over before its output is synced
+mut_output_sync_unlocked = [] # an ended job's output sync lets go of the output, so a removal deletes the files under it (`tests/ledger_durability.rs`)
 mut_output_sync_holds_disk_turn = [] # an ended job's output sync holds a disk writer's turn, which a start waits for
 # A job whose group is gone reads as ended without the scan, whatever still carries its mark
 # (`tests/job_escape.rs`: the end of a job is its group *and* every process carrying its mark).
