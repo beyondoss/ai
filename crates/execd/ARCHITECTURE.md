@@ -405,7 +405,11 @@ _The restart (K9, K11)._ A restart that finds an intent with no group (a crash b
 returns the action `Sweep::KillMarked`, whatever the OS saw: the shell kills every process carrying the intent's mark (`proc::job_members`
 then `SIGKILL`, looking again until a pass finds none), because the spawn may have happened and nobody can find those processes by a group.
 A process between its fork and its exec carries execd's environment and not the mark yet; the repeated look catches it once it execs.
-The retry replays the lost job (`started` is `0`: there is no group), and no restart sequence runs the command twice. An unkeyed start with no group is still not saved (R4).
+The retry replays the lost job (`started` is `0`: there is no group), and no restart sequence runs the command twice. An unkeyed start with no group is not saved (R4), except where no cgroup could be made for it
+(`job_kernel::fence::unnamed_intent`, F6): there nothing else would name the process, so its row is written (not synced: a
+machine crash kills the process too) before the spawn. A restart kills what carries its mark and drops the row: the start was
+never answered. A host with cgroups writes nothing extra; its sweep finds the process (F5). A disk that refuses that row does not
+refuse the start.
 
 _The replay's wait (K14, K15)._ A replay that arrives while the original is still spawning polls for its group; what each poll answers
 (`replay_poll`: answer, wait, or refuse with `500` "the job did not start") is the kernel's, over the group, whether the job ended, whether it was removed

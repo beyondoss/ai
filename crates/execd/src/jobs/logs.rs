@@ -1186,6 +1186,7 @@ mod tests {
             pipes_lost: false,
             unsynced: false,
             unkept: false,
+            intent: false,
         };
         job.push(b"abc\n", false);
         job

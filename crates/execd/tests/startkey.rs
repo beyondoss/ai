@@ -505,3 +505,52 @@ async fn an_orphan_of_a_crash_between_the_spawn_and_the_save_is_killed_and_the_r
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(runs(&mark), 1, "the retry started nothing");
 }
+
+/// K11 for a start with no key, on a host where no cgroup can be made: execd dies between the spawn and the
+/// group's save. Nothing but the intent row names the process, and the restart kills it by its mark. Red under
+/// `mut_unfenced_start_unnamed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfenced_unkeyed_start_cut_off_after_the_spawn_is_killed_at_the_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let points = Points::new();
+    let pidfile = dir.path().join("pid");
+    let sc = format!("echo $$ > {}; exec sleep 30", pidfile.display());
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap()), points.env()];
+    {
+        let e = Execd::start(&settings, &[]);
+        let a = SocketAddr::V4(e.addr);
+        let (s, v) = start(a, "probe", None, "true", json!({})).await;
+        assert_eq!(
+            (s, &v["fenced"]),
+            (200, &json!(false)),
+            "this host fences its jobs, so this tests nothing: {v}"
+        );
+        points.die("start.spawned");
+        let job = json!({ "op": "start", "scope": "s", "id": "j", "hold": false });
+        let body = json!({ "command": "sh", "args": ["-c", sc], "job": job });
+        let _ = tokio::spawn(async move { post(a, &[], &body).await }).await;
+    }
+    let pid = || {
+        std::fs::read_to_string(&pidfile)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    };
+    until("the job ran", async || pid().is_some()).await;
+    let pid = pid().unwrap();
+    let alive = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
+    };
+    assert!(alive(pid), "the process outlived execd");
+    points.clear();
+    let e = Execd::start(&settings, &[]);
+    until("the restart killed it", async || !alive(pid)).await;
+    // It was never answered: the id is free.
+    let (s, v) = start(SocketAddr::V4(e.addr), "j", None, "true", json!({})).await;
+    assert_eq!(s, 200, "{v}");
+}

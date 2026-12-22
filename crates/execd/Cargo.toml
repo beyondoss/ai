@@ -109,6 +109,9 @@ mut_lock_ignores_descendants = []
 # `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
 mut_archive_retire_trusts_unsynced = [] # an upload is over once its stage or record is gone, synced or not (`tests/file_commit_model.rs`)
 mut_archive_replay_ignores_stage = []
+mut_unfenced_start_unnamed = [
+  "beyond-execd-jobs/mut_unfenced_start_unnamed",
+] # an unkeyed start with no cgroup writes nothing before its spawn
 # A later request passes an earlier waiter it conflicts with (K5c; `tests/file_commit_model.rs`).
 mut_lock_overtakes = []
 # The job ops `read`, `keep`/`seen`, `kill` and the REST routes over them skip the mark guard (a stale mark acts on the replacement).

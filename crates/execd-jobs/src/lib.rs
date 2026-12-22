@@ -1313,8 +1313,9 @@ pub fn alive_in_boot(same_boot: bool, os_alive: bool) -> (r: bool)
 ///   restart during a restart).
 /// - T6: an adopted terminal is open exactly when its keeper answered, at the size the keeper says;
 ///   one whose keeper did not answer is hung up, and a recovered job that ended has no open terminal.
-/// - K11: a keyed intent with no group answers `KillMarked`, whatever the OS saw, and nothing else does: nothing
-///   that carries the intent's mark outlives the restart, so no process runs that no job names.
+/// - K11: a saved intent with no group, a keyed start's claim or an unfenced start's row (F6), answers
+///   `KillMarked`, whatever the OS saw, and nothing else does: nothing that carries the intent's mark outlives the
+///   restart, so no process runs that no job names.
 pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> (r: (State, Recovery, Sweep))
     ensures
         s.phase is Ended ==> (r.1 is Restore && r.0 == State { term: term_closed(s.term), ..s }),
@@ -1353,7 +1354,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
             term: term_closed(s.term),
             ..s
         }),
-        (s.phase is Spawning && keyed && !s.removed) <==> r.2 is KillMarked,
+        (s.phase is Spawning && !s.removed) <==> r.2 is KillMarked,
         r.1 is Drop || r.0.claim == s.claim,
         r.1 is Drop || r.0.seen == s.seen,
         r.1 is Drop || r.0.started == s.started,
@@ -1368,7 +1369,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
 {
     let State { phase, claim, seen, removed, started, term, notify, stop_owed } = s;
     // K11: the intent's process, if its spawn happened and its group's save did not, is found by its mark.
-    let sweep = if keyed && !removed && matches!(phase, Phase::Spawning) && !cfg!(feature = "mut_orphan_survives") {
+    let sweep = if !removed && matches!(phase, Phase::Spawning) && !cfg!(feature = "mut_orphan_survives") {
         Sweep::KillMarked
     } else {
         Sweep::Nothing

@@ -135,6 +135,8 @@ pub(crate) struct Job {
     /// The ledger never vouches for its output: a sync of it failed, or a restart found it over
     /// (`persist::found_over_unkept`).
     unkept: bool,
+    /// An unkeyed start with no cgroup, whose row is saved before its spawn (`kernel::fence::unnamed_intent`).
+    intent: bool,
 }
 
 /// A job's command and arguments (never its environment), kept with it and in the ledger.
@@ -355,6 +357,7 @@ impl Jobs {
                     j.tombstoned.then_some(j.out_end),
                     keeper,
                     j.idem.as_ref(),
+                    j.intent,
                     j.keeper.as_deref(),
                     j.notify_lost,
                     j.lost,
@@ -2905,6 +2908,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             pipes_lost: false,
                             unsynced: false,
                             unkept: false,
+                            intent: false,
                         }));
                         map.insert(key.clone(), cell.clone());
                         // The key's record goes in with the entry, under the same lock: no other start sees the id
@@ -2988,7 +2992,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         }
     }
     // F1: the job is fenced exactly when a cgroup was made and its first process will be born in it.
-    if kernel::fence::is_fenced(fenced.is_some()) {
+    let is_fenced = kernel::fence::is_fenced(fenced.is_some());
+    if is_fenced {
         locked(&cell).fence = fence_path;
     }
     // Unfenced, it is still born under the named parent if there is one, or it does not start.
@@ -3054,6 +3059,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 return spool_failure(&e).resp();
             }
         }
+    }
+    // With no cgroup and no key, nothing would name the process if execd died between the spawn and the group's
+    // save: the row that does is written first (K11). Not synced: a machine crash kills the process too.
+    if kernel::fence::unnamed_intent(idem.is_some(), is_fenced) {
+        locked(&cell).intent = true;
+        ctx.save_jobs().await;
     }
     // The row exists, the process does not.
     fault::point(At::StartBeforeSpawn, Who::Mark(&mark)).await;
@@ -4357,10 +4368,6 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         }
         let (mut state, how, sweep) =
             kernel::recover(was, alive, keeper, epoch(), e.idem.is_some());
-        if how == Recovery::Drop {
-            fence::release(&e.mark);
-            continue;
-        }
         // The shell's status a keeper left, for a group that outlived the shell.
         if let (
             Recovery::Adopt,
@@ -4392,6 +4399,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     }
                 }
             }
+        }
+        // An unfenced start's intent is dropped here: it was never answered.
+        if how == Recovery::Drop {
+            fence::release(&e.mark);
+            continue;
         }
         let key = (e.scope.clone(), e.id.clone());
         let pgid = state.pgid();
@@ -4460,7 +4472,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // A job this restart found over, whose output no one has synced ([`Job::unsynced`]).
         // Its output is synced all the same (the task below), and it is vetoed from retention until then.
         let unkept = kernel::persist::found_over_unkept(
-            e.phase == Saved::Ended,
+            matches!(e.phase, Saved::Ended),
             state.ended(),
             spool.is_some(),
         );
@@ -4539,6 +4551,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             pipes_lost,
             unsynced: unkept,
             unkept,
+            intent: false,
         }));
         {
             let mut map = locked(&ctx.jobs.map);
@@ -5230,6 +5243,7 @@ mod retention_policy_tests {
             pipes_lost: false,
             unsynced: false,
             unkept: false,
+            intent: false,
         }
     }
 
@@ -5645,6 +5659,7 @@ mod answer_tests {
             pipes_lost: false,
             unsynced: false,
             unkept: false,
+            intent: false,
         }
     }
 

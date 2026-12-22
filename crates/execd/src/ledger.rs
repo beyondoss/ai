@@ -216,7 +216,8 @@ pub(crate) struct Kept {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Saved {
-    /// A keyed start's claim, written before its spawn (`idem` is set, `pgid` is 0).
+    /// A start's intent, written before its spawn (`pgid` is 0): a keyed one's claim (`idem` is set), or an
+    /// unfenced start's (F6).
     Spawning,
     Running,
     Exited,
@@ -339,6 +340,8 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        // An unfenced, unkeyed start wrote its intent (F6): saved while it has no group, as a keyed claim is.
+        intent: bool,
         pipes: Option<&str>,
         // A restart already dropped the job's notify target, and no `keep` has given another.
         notify_lost: bool,
@@ -349,8 +352,11 @@ impl Entry {
         }
         let (phase, pgid, code, signal, at, told) = match k.phase {
             // A keyed start's intent is saved before the spawn, so a crash before the group's save leaves a claim a
-            // restart can answer (K9). An unkeyed start with no group is not saved (R4).
-            Phase::Spawning if idem.is_some() => (Saved::Spawning, 0, None, None, None, None),
+            // restart can answer (K9); an unfenced one's too, so its process can be found (K11). Any other start
+            // with no group is not saved (R4).
+            Phase::Spawning if idem.is_some() || intent => {
+                (Saved::Spawning, 0, None, None, None, None)
+            }
             Phase::Spawning => return None,
             Phase::Running { pgid } => (Saved::Running, pgid, None, None, None, None),
             Phase::Exited { pgid, code, signal } => {
