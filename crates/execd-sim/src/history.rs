@@ -237,14 +237,6 @@ pub struct Line {
     pub text: String,
 }
 
-/// A line of a job's output, without its newline.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Line {
-    pub run: String,
-    pub stderr: bool,
-    pub text: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
     pub stderr: bool,

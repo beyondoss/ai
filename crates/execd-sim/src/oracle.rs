@@ -468,10 +468,10 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
                         _ => None,
                     })
                     .collect();
-                if !later.is_empty() {
-                    continue;
-                }
-                if alive.iter().any(|p| !named.contains(p)) {
+                if alive
+                    .iter()
+                    .any(|p| !named.contains(p) && !later.contains(p))
+                {
                     v.accuse(
                         Promise::P2,
                         vec![c.sent, accepted, seen],
