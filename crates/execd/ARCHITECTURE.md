@@ -826,9 +826,9 @@ answers after it, and no lock is held across it.
 **An ended job's output** is synced by its supervisor after the last read of the spool and before the kernel's
 `GroupEmpty` step, off the runtime, on a sync turn of its own (`OUTPUT_SYNCS`, 8: never a disk writer's, so an `fsync`
 a disk hangs stops no start) and under no lock: every file with bytes, the spool's directories, then
-the directories that name the spool, up to eight `fsync`s at once so they share journal commits. So no row, `list` or stream says ended before the output is on disk, and the log,
+the directories that name the spool, the files and then the directories, up to eight `fsync`s at once so they share journal commits. So no row, `list` or stream says ended before the output is on disk, and the log,
 which the kernel may write back at any moment, never holds an ended row ahead of its output. The cost is on the job's end
-alone (about 6 ms for a small job on the bench's NVMe), and `kill` and whatever else answers on the end waits with it.
+alone (about 4.5 ms for a small job on the bench's NVMe), and `kill` and whatever else answers on the end waits with it.
 
 **A job a restart finds over** (its processes died while no execd watched them) has output no one synced. The server
 answers that it ended at once, and the ledger keeps the row it had (`Job::unsynced`) until the output is synced, so the
