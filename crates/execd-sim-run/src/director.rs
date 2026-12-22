@@ -30,6 +30,7 @@ use crate::wire::{Book, LEASE_MS, LONG_LEASE_MS, Partial, Wire};
 pub const PROBE_BOUND_MS: u64 = 2_000;
 /// The settle bound: longer than the retire lease and a stop's grace.
 pub const SETTLE: Duration = Duration::from_millis(1_500);
+const SETTLE_UNFENCED: Duration = Duration::from_secs(6);
 /// A loaded host is slow: past the bound, execd is waited for while it still reaches points, this long.
 const SETTLE_MOST: Duration = Duration::from_secs(6);
 /// A broken point is not lifted while execd still comes back to it: a retry's longest wait, and the
@@ -552,9 +553,11 @@ impl Director<'_> {
             }
             Msg::Exited(life) => {
                 if life == self.life.number && self.life.pid != 0 {
+                    let was_up = self.life.up;
                     self.life.pid = 0;
                     self.life.up = false;
-                    if !self.life.expected {
+                    // Refusing to start on a disk that is broken is no death of its own.
+                    if !self.life.expected && (self.broken.is_empty() || was_up) {
                         self.saw(Witness::ExecdDied);
                     }
                 }
@@ -1540,7 +1543,13 @@ impl Director<'_> {
 
     /// Settle, then look: what the promises that hold after calm are judged by.
     async fn judged(&mut self) -> std::io::Result<()> {
-        self.pump(SETTLE).await?;
+        // Without a cgroup, an adopted job's end is noticed by execd's backstop, every 5 s.
+        let settle = if self.machine.cgroup().is_some() {
+            SETTLE
+        } else {
+            SETTLE_UNFENCED
+        };
+        self.pump(settle).await?;
         let until = Instant::now() + (SETTLE_MOST - SETTLE);
         while Instant::now() < until && self.turn(QUIET).await? {}
         self.events.push(Event::Settled);

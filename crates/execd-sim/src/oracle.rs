@@ -6,6 +6,7 @@
 //! judge and no such sight of it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::history::{
     Answer, Event, Fault, GRANTED, History, Leftover, Meta, Op, QUEUED, Row, SYNCED, Witness,
@@ -258,8 +259,13 @@ impl<'h> Index<'h> {
 
     /// What `run`'s command recorded writing to one stream.
     fn wrote(&self, run: &str, stderr: bool) -> Vec<u8> {
+        self.wrote_in(run, stderr, 0..usize::MAX)
+    }
+
+    /// [`Index::wrote`], between two events.
+    fn wrote_in(&self, run: &str, stderr: bool, span: Range<usize>) -> Vec<u8> {
         let mut out = Vec::new();
-        for (_, w) in &self.seen {
+        for (_, w) in self.seen.iter().filter(|s| span.contains(&s.0)) {
             if let Witness::Wrote {
                 run: r,
                 stderr: s,
@@ -272,6 +278,25 @@ impl<'h> Index<'h> {
             }
         }
         out
+    }
+
+    /// The events each run of the command owns: a removal frees a key, and the retry that follows is
+    /// another run, with output of its own from offset 0.
+    fn incarnations(&self, run: &str) -> Vec<Range<usize>> {
+        let mut pids = BTreeSet::new();
+        let mut from = vec![0];
+        for (at, w) in &self.seen {
+            if let Witness::Ran { run: r, pid } = w
+                && r == run
+                && pids.insert(*pid)
+                && pids.len() > 1
+                && self.removal_asked(run)
+            {
+                from.push(*at);
+            }
+        }
+        let to = from.iter().skip(1).copied().chain([usize::MAX]);
+        from.iter().copied().zip(to).map(|(a, b)| a..b).collect()
     }
 
     /// The scope that started `run`, and where.
@@ -510,16 +535,25 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
 
 /// P3: every byte served is the byte the job wrote at that offset; what is missing is a declared gap.
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
-    for run in ix.runs() {
+    let spans: Vec<(&str, Range<usize>)> = ix
+        .runs()
+        .into_iter()
+        .flat_map(|run| ix.incarnations(run).into_iter().map(move |s| (run, s)))
+        .collect();
+    for (run, span) in spans {
         // The record, per stream; the command's own, never execd's.
-        let wrote = [ix.wrote(run, false), ix.wrote(run, true)];
+        let wrote = [
+            ix.wrote_in(run, false, span.clone()),
+            ix.wrote_in(run, true, span.clone()),
+        ];
         let total = (wrote[0].len() + wrote[1].len()) as u64;
         let finished = ix.seen.iter().find_map(|(at, w)| {
-            matches!(w, Witness::Exited { run: r, .. } if r == run).then_some(*at)
+            (span.contains(at) && matches!(w, Witness::Exited { run: r, .. } if r == run))
+                .then_some(*at)
         });
         // Every byte served, by offset, with the answer that first served it.
         let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
-        for c in &ix.calls {
+        for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
             let (
                 Op::Output {
                     run: r,
