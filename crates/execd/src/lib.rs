@@ -55,6 +55,7 @@ mod proc;
 mod refused;
 mod rest;
 mod ring;
+mod rmtree;
 mod runas;
 mod spool;
 mod tail;
@@ -85,7 +86,15 @@ pub mod __fuzz {
 pub mod __walk {
     /// `(files walk_paid visits, files ignore::Walk yields)` under `root`, each in order.
     pub fn files(root: &std::path::Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
-        crate::rest::fsops::walk_files(root)
+        crate::rest::fsops::walk_both(root, None, false)
+    }
+
+    /// The same for a list: every entry, to `depth`.
+    pub fn entries(
+        root: &std::path::Path,
+        depth: Option<usize>,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        crate::rest::fsops::walk_both(root, depth, true)
     }
 }
 

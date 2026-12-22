@@ -1152,8 +1152,10 @@ fn entries(a: &Answer) -> Vec<Value> {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(top.len(), 2, "members {top:?}");
-    assert!(v["truncated"].is_boolean(), "{v}");
+    // `truncated_by` is there exactly when the answer is cut.
+    let cut = v["truncated"].as_bool().expect("truncated");
+    assert_eq!(top.len(), 2 + usize::from(cut), "members {top:?}");
+    assert_eq!(v.get("truncated_by").is_some(), cut, "{v}");
     let list = v["entries"].as_array().expect("entries array").clone();
     for e in &list {
         let mut keys: Vec<&str> = e
@@ -2554,4 +2556,232 @@ async fn under_run_as_what_only_root_can_read_is_403() {
     assert_eq!(s.status, 200, "{}", String::from_utf8_lossy(&s.body));
     assert_eq!(s.json()["writable"], false);
     assert_eq!(std::fs::read(fx.p("mine")).unwrap(), b"private");
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a replacement keeps
+// ---------------------------------------------------------------------------------------------
+
+fn sudo(dir: &Path, script: &str) {
+    let ok = Command::new("sudo")
+        .args(["-n", "sh", "-c", script])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(ok.success(), "setup failed: {script}");
+}
+
+fn xattr(p: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 1024];
+    match rustix::fs::getxattr(p, name, &mut buf[..]) {
+        Ok(n) => {
+            buf.truncate(n);
+            Some(buf)
+        }
+        Err(rustix::io::Errno::NODATA) => None,
+        Err(e) => panic!("getxattr {name}: {e}"),
+    }
+}
+
+fn set_xattr(p: &Path, name: &str, value: &[u8]) {
+    rustix::fs::setxattr(p, name, value, rustix::fs::XattrFlags::empty())
+        .unwrap_or_else(|e| panic!("setxattr {name}: {e}"));
+}
+
+/// A POSIX ACL as the kernel stores it: the owner `rw`, user 65534 `rw`, the owning group nothing, the mask
+/// `rw`, others nothing. The mode's group bits are then the mask's, so losing the ACL would give the group `rw`.
+fn acl() -> Vec<u8> {
+    let mut v = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 6, 65534),
+        (0x04, 0, u32::MAX),
+        (0x10, 6, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    v
+}
+
+/// row: 19
+#[tokio::test]
+async fn put_by_root_keeps_the_files_owner_and_group() {
+    let e = Execd::start_as_root(&[], &[]);
+    let rest = Rest::new(e.addr.into(), None);
+    let f = e.dir.path().join("owned");
+    std::fs::write(&f, "old").unwrap();
+    sudo(e.dir.path(), "chown 65534:65533 owned && chmod 640 owned");
+    let a = rest
+        .call(
+            "PUT",
+            &format!("/v1/files?path={}", f.display()),
+            &[],
+            b"new",
+        )
+        .await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let m = std::fs::metadata(&f).unwrap();
+    assert_eq!((m.uid(), m.gid(), m.mode() & 0o7777), (65534, 65533, 0o640));
+}
+
+/// The run-as user may write the file but cannot give a replacement to its owner: nothing is replaced.
+/// row: 19
+#[tokio::test]
+async fn put_that_cannot_keep_the_owner_replaces_nothing() {
+    let fx = Fx::root();
+    std::fs::write(fx.p("theirs"), b"keep me").unwrap();
+    sudo(&fx.work, "chown 1:1 theirs && chmod 666 theirs");
+    let a = fx.write("theirs", b"nope").await;
+    is_err(&a, 403, "permission_denied");
+    assert!(
+        String::from_utf8_lossy(&a.body).contains("write it in place with a command"),
+        "the refusal says what to do"
+    );
+    assert_eq!(std::fs::read(fx.p("theirs")).unwrap(), b"keep me");
+    assert_eq!(std::fs::metadata(fx.p("theirs")).unwrap().uid(), 1);
+    assert_eq!(names(&fx.work), ["theirs"]);
+}
+
+/// row: 19
+#[tokio::test]
+async fn put_keeps_attributes_and_the_acl_and_drops_setuid_and_setgid() {
+    let fx = Fx::new();
+    std::fs::write(fx.p("f"), b"old").unwrap();
+    set_xattr(&fx.p("f"), "user.note", b"mine");
+    set_xattr(&fx.p("f"), "system.posix_acl_access", &acl());
+    let a = fx.write("f", b"new").await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert_eq!(xattr(&fx.p("f"), "user.note").unwrap(), b"mine");
+    assert_eq!(xattr(&fx.p("f"), "system.posix_acl_access").unwrap(), acl());
+
+    std::fs::write(fx.p("s"), b"old").unwrap();
+    std::fs::set_permissions(fx.p("s"), std::fs::Permissions::from_mode(0o6755)).unwrap();
+    assert_eq!(fx.write("s", b"new").await.status, 200);
+    assert_eq!(std::fs::metadata(fx.p("s")).unwrap().mode() & 0o7777, 0o755);
+}
+
+/// A directory's default ACL gives the temporary file an ACL the replaced file never had.
+/// row: 19
+#[tokio::test]
+async fn put_adds_no_acl_from_the_directorys_default() {
+    let fx = Fx::new();
+    std::fs::create_dir(fx.p("d")).unwrap();
+    std::fs::write(fx.p("d/f"), b"old").unwrap();
+    set_xattr(&fx.p("d"), "system.posix_acl_default", &acl());
+    assert_eq!(fx.write("d/f", b"new").await.status, 200);
+    assert_eq!(xattr(&fx.p("d/f"), "system.posix_acl_access"), None);
+}
+
+/// row: 19
+#[tokio::test]
+async fn put_replaces_only_a_regular_file() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let fx = Fx::new();
+    let fifo = fx.p("pipe");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::os::unix::fs::symlink("pipe", fx.p("to-pipe")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", fx.p("to-null")).unwrap();
+    for name in ["pipe", "to-pipe", "to-null"] {
+        is_err(&fx.write(name, b"new").await, 400, "invalid_request");
+    }
+    assert!(
+        std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+    assert_eq!(names(&fx.work), ["pipe", "to-null", "to-pipe"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files with no stated size, FIFOs, deep trees
+// ---------------------------------------------------------------------------------------------
+
+/// row: 18
+#[tokio::test]
+async fn get_reads_a_file_that_states_no_size_to_its_end() {
+    let fx = Fx::new();
+    let want = std::fs::read("/proc/version").unwrap();
+    assert_eq!(std::fs::metadata("/proc/version").unwrap().len(), 0);
+    let at = [("path", "/proc/version")];
+    let a = fx.get("/v1/files", &at, &[]).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.body, want);
+    let part = fx.get("/v1/files", &at, &[("Range", "bytes=0-4")]).await;
+    assert_eq!((part.status, &part.body[..]), (206, &want[..5]));
+    let tag = etag(&a);
+    let again = fx.get("/v1/files", &at, &[("If-None-Match", &tag)]).await;
+    assert_eq!(again.status, 304);
+    // One with no end in reach is refused, not served short.
+    let a = fx
+        .get("/v1/files", &[("path", "/proc/self/pagemap")], &[])
+        .await;
+    is_err(&a, 400, "invalid_request");
+}
+
+/// An ignore file that is a FIFO, or a link to one, would hold a thread until somebody wrote to it.
+/// row: 22
+#[tokio::test]
+async fn list_and_search_never_wait_on_a_fifo() {
+    let fx = Fx::new();
+    for d in ["a", "b"] {
+        std::fs::create_dir(fx.p(d)).unwrap();
+        std::fs::write(fx.p(&format!("{d}/plain")), b"needle\n").unwrap();
+    }
+    nix::unistd::mkfifo(&fx.p("a/.gitignore"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    std::os::unix::fs::symlink("../a/.gitignore", fx.p("b/.ignore")).unwrap();
+    let within = Duration::from_secs(20);
+    for (route, q) in [
+        ("/v1/files/list", None),
+        ("/v1/files/search", Some(("q", "needle"))),
+    ] {
+        for d in ["a", "b"] {
+            let dir = fx.rel(d);
+            let mut params = vec![("path", dir.as_str())];
+            params.extend(q);
+            let a = tokio::time::timeout(within, fx.get(route, &params, &[]))
+                .await
+                .unwrap_or_else(|_| panic!("{route} of {d} waited on a FIFO"));
+            assert_eq!(a.status, 200, "{route} {d}");
+            assert!(String::from_utf8_lossy(&a.body).contains("plain"));
+        }
+    }
+    let pipe = fx.rel("a/.gitignore");
+    let a = tokio::time::timeout(
+        within,
+        fx.get("/v1/files/search", &[("path", &pipe), ("q", "x")], &[]),
+    )
+    .await
+    .expect("a search of a FIFO answers");
+    is_err(&a, 400, "invalid_request");
+}
+
+/// Deeper than any stack that recursed over it would hold.
+/// row: 20
+#[tokio::test]
+async fn delete_of_a_very_deep_tree_leaves_the_server_running() {
+    let fx = Fx::new();
+    let ok = Command::new("sh")
+        .args([
+            "-c",
+            r#"mkdir t && cd t && p=$(printf 'a/%.0s' $(seq 1000)); i=0
+while [ $i -lt 40 ]; do mkdir -p "$p" && cd -P "$p" || exit 1; i=$((i+1)); done"#,
+        ])
+        .current_dir(&fx.work)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let a = fx
+        .delete(&[("path", &fx.rel("t")), ("recursive", "true")])
+        .await;
+    let left = fx.p("t").exists();
+    if left {
+        // The fixture's own removal recurses.
+        let _ = Command::new("rm").arg("-rf").arg(fx.p("t")).status();
+    }
+    assert_eq!(a.status, 204, "{}", String::from_utf8_lossy(&a.body));
+    assert!(!left);
 }

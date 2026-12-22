@@ -462,7 +462,9 @@ etag: "b8f7fca62bff222b81939eb73fed6294"
 {"etag":"\"b8f7fca62bff222b81939eb73fed6294\"","kind":"file","mode":"0664","mtime":"2026-12-18T21:57:47.137669257Z","path":"src/hello.txt","size":12,"writable":true}
 ```
 
-An existing file keeps its mode. The body is the file's stat.
+An existing file keeps its owner, group, mode, extended attributes and ACL; `setuid` and `setgid` are cleared. If they
+cannot be kept the write is `403` and the file is left as it was. The body is the file's stat. An upload that sends nothing
+for 60 seconds is cut off with `408`.
 
 ### Write only if unchanged, or only if new
 

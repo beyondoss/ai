@@ -291,7 +291,7 @@ fn forget(file: &Path) {
 /// removal passes it).
 pub(super) fn remove_stage(stage: &Path) {
     for _ in 0..200 {
-        match std::fs::remove_dir_all(stage) {
+        match crate::rmtree::remove_dir_all(stage) {
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
