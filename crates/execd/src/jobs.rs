@@ -2831,14 +2831,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 Gate::Replay(replayed, cell)
             }
             Begin::Start => {
-                // A name's decision (LG1, LG2), made with the id's: under the table's lock, so two starts of one
-                // name cannot both be admitted.
+                // LG1, LG2: under the table's lock, so two starts of one name are not both admitted.
                 let run = admit_name(&map, &key.0, job.name.as_deref());
                 match run {
                     Err(refused) => Gate::Answer(refused.resp()),
                     Ok(run) => {
-                        // Placeholder until the spawn gives the group: the entry is the claim on the id, so two
-                        // starts of one id cannot both run.
+                        // Until the spawn gives the group, the entry is the claim on the id.
                         let cell = Arc::new(Mutex::new(Job {
                             mark: proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed)),
                             fence: None,
