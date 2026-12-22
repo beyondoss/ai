@@ -155,7 +155,7 @@ The tests' director is `tests/support/points.rs`.
 | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | **One thing goes wrong**                        | The sweep's first tier: every operation, every point it reaches, every fault there, and from outside | Yes, and the build fails if a combination was not run |
 | **A disk fault, then execd goes**               | The sweep's second tier: each disk fault again, then a kill and restart, and again a power loss      | Yes, the same way                                     |
-| **Two things go wrong, or two operations meet** | Pairs, the least tried first; the nightly report says what share has been run                        | No, measured                                          |
+| **Two things go wrong, or two operations meet** | Pairs, the least tried first; a run reports what share has been run                                  | No, measured                                          |
 | **Three, and longer histories**                 | Random plans                                                                                         | No                                                    |
 | **Every order of a small protocol**             | The models, not the simulation                                                                       | Yes, within the model's bounds                        |
 
@@ -226,7 +226,7 @@ A test tool decays silently: it stays green because it stopped looking. Each def
    this month. The simulation must find each one from random plans, with no hint, inside a fixed budget. A bug it cannot
    find is a gap in the tool, listed with a reason or fixed. A bug found any other way, by a user, a review or a model, is
    added, and the tool is extended until it finds it. The catalogue only grows. That is what makes this an asset.
-2. **Coverage by point.** Nightly reports which points were reached, with which faults and which other operations under way.
+2. **Coverage by point.** The sweep reports which points were reached, with which faults and which other operations under way.
    A point never reached fails the build, so new code cannot arrive unexercised.
 3. **The corpus.** Every failing plan is committed, shrunk, and runs on every pull request.
 4. **Numbers that show decay:** the plans needed to find each catalogue bug, the replay rate, and plans per minute, kept over time.
@@ -235,11 +235,10 @@ A test tool decays silently: it stays green because it stopped looking. Each def
    through the model's transitions, and a real order the model calls impossible is a wrong model. `job_model` had exactly
    that defect: it could not express a spawned job without a supervisor. `job_model` first; the rest only if it pays.
 
-| When                        | What                                                                                                          |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Pull request touching execd | The corpus, the oracle's tests, and a short fixed set of seeds                                                |
-| Nightly                     | Fresh seeds for hours, the catalogue, the coverage report; new failures are filed with their plan and history |
-| Before a release            | The catalogue found in full, a stated number of fresh plans clean, layer 4                                    |
+| When                                            | What                                                                                                                                                                                                                   |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Merge queue, a change to execd or the simulator | The committed plans, the sweep, fixed seeds, then new seeds for the time left; under 20 minutes. A new seed's failure blocks only where main's execd does not have it. It reports without blocking until main is clean |
+| Before a release                                | The bug catalogue, by command (`execd-sim hunt`), and layer 4                                                                                                                                                          |
 
 ## Build order
 
@@ -252,7 +251,7 @@ Each stage is useful alone, and the next starts only when the last meets its con
 | 3 | Plan, history, oracle                                                       | The oracle rejects every bad history. No execd involved yet                                         |
 | 4 | Director, sweep, generator, shrinker; jobs and output (P1 to P4, P7 to P12) | The sweep is complete, and it finds the catalogue's job bugs unaided                                |
 | 5 | Files and uploads (P5, P6)                                                  | It finds the catalogue's file bugs unaided; `jobtable.rs` is deleted, its checks all covered here   |
-| 6 | Nightly, corpus, coverage gate, Beyond's `sandbox-exec`                     | It has run clean for the release's stated number of plans                                           |
+| 6 | Merge-queue job, corpus, coverage gate, Beyond's `sandbox-exec`             | It has run clean for the release's stated number of plans                                           |
 
 **Stop rule.** If stage 4 cannot find most of the catalogue's job bugs, the approach is wrong for execd. Say so and
 rethink it, rather than building stages 5 and 6 on it.

@@ -174,7 +174,8 @@ impl Campaign {
 
     /// Write a failing run's plan, history and verdict, and say where.
     pub fn keep(&self, ran: &Ran) -> std::io::Result<PathBuf> {
-        let dir = self.out.join(ran.name.replace(['/', ' '], "_"));
+        // Not `:`, which an uploaded artifact refuses.
+        let dir = self.out.join(ran.name.replace(['/', ' ', ':'], "_"));
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
             dir.join("plan.json"),

@@ -610,14 +610,16 @@ jobs:
           echo "sim=$sim" >>"$GITHUB_OUTPUT"
   # The simulation (crates/execd/docs/SIMULATION.md): the committed plans, the sweep and fixed seeds,
   # then new seeds for the time left. A new seed's failure blocks only where an execd built from main's
-  # head does not have it. Under 20 minutes, build included, in two shards. Not in `Check`'s `needs`
-  # yet: the sweep and the fixed seeds are not clean on main.
+  # head does not have it. Under 20 minutes, build included, in two shards. It reports and does not
+  # block: the sweep and the fixed seeds are not clean on main.
   execd-simulation:
     name: execd simulation (${{ matrix.shard }})
     needs: changes
     if: github.event_name == 'merge_group' && needs.changes.outputs.sim == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # Delete this line to make it block, once the sweep and the fixed seeds are clean on main.
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -647,8 +649,8 @@ jobs:
         run: |
           sudo target/debug/execd-sim ci --shard '${{ matrix.shard }}' \
             --corpus crates/execd-sim-run/corpus --baseline "$RUNNER_TEMP/execd-main" \
-            --run-id '${{ github.run_id }}' --seconds 480 --summary "$GITHUB_STEP_SUMMARY" --out sim-failures
-        timeout-minutes: 14
+            --run-id '${{ github.run_id }}' --seconds 660 --summary "$GITHUB_STEP_SUMMARY" --out sim-failures
+        timeout-minutes: 15
       - name: upload failing plans
         if: always()
         uses: actions/upload-artifact@v4
@@ -875,7 +877,7 @@ jobs:
   Check:
     name: Check
     runs-on: ubuntu-24.04
-    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, clients, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance]
+    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, clients, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
     if: always()
     steps:
       - name: Gate on all checks
@@ -883,7 +885,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }}"
+          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
           # The heavy jobs (archive, test, verus, sdk-ts, sdk-python, gateway-stress, build) are skipped on a
           # pull_request and nowhere else: they run once, in the merge queue, on the commit that lands. A skip
           # on the merge queue or a dispatch is a job that never ran, which must not read as green.
@@ -907,4 +909,5 @@ jobs:
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
             && { [ "${{ needs.mcp-apps-interop.result }}" = "success" ] || [ "${{ needs.mcp-apps-interop.result }}" = "skipped" ]; } \
-            && { [ "${{ needs.mcp-events-conformance.result }}" = "success" ] || [ "${{ needs.mcp-events-conformance.result }}" = "skipped" ]; }
+            && { [ "${{ needs.mcp-events-conformance.result }}" = "success" ] || [ "${{ needs.mcp-events-conformance.result }}" = "skipped" ]; } \
+            && { [ "${{ needs.execd-simulation.result }}" = "success" ] || [ "${{ needs.execd-simulation.result }}" = "skipped" ]; }
