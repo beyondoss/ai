@@ -282,7 +282,7 @@ fn production_places_the_counts_where_the_model_does() {
     );
     let archive = strip(include_str!("../src/rest/archive.rs"));
     assert!(
-        archive.contains("held: Some(ctx.hold())"),
+        archive.contains("let held = Some(ctx.hold());"),
         "the upload holds its apply"
     );
     let http = strip(include_str!("../src/http.rs"));

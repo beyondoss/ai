@@ -102,6 +102,17 @@ pub fn lock_conflict(held: &std::path::Path, want: &std::path::Path) -> bool {
     held.starts_with(want)
 }
 
+/// Whether a restart runs an archive upload's journaled apply (K5). `has_steps`: the upload reached its commit.
+/// `stage_present`: its staging directory is still there. An apply that is over, however it ended, has had its
+/// stage renamed away before its answer is sent and before the path's lock is released, so a record that could
+/// not be removed replays nothing over a later write; only an apply that was interrupted still has both.
+#[must_use]
+pub fn archive_replays(has_steps: bool, stage_present: bool) -> bool {
+    #[cfg(feature = "mut_archive_replay_ignores_stage")]
+    let stage_present = stage_present || has_steps;
+    has_steps && stage_present
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

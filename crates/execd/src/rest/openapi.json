@@ -630,7 +630,7 @@
             ]
           },
           "409": {
-            "description": "The job has ended (a resize), it has no terminal, or `mark` names another incarnation. Error codes: `job_ended`, `no_terminal`, `mark_mismatch`.",
+            "description": "The job has ended (a resize), it has no terminal, or `mark` names another incarnation. Error codes: `job_ended`, `no_terminal`, `mark_mismatch`, `terminal_hung_up`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -641,7 +641,8 @@
             "x-error-codes": [
               "job_ended",
               "no_terminal",
-              "mark_mismatch"
+              "mark_mismatch",
+              "terminal_hung_up"
             ]
           },
           "413": {
@@ -658,7 +659,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or the terminal's keeper is not reading (a resize). Error codes: `overloaded`, `retiring`, `terminal_stalled`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -678,7 +679,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "terminal_stalled"
             ]
           }
         }
@@ -1085,7 +1087,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or the terminal's keeper is not reading (the bytes may still land; retry at the same `at`). Error codes: `overloaded`, `retiring`, `terminal_stalled`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1105,7 +1107,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "terminal_stalled"
             ]
           }
         }
@@ -2586,7 +2589,7 @@
           "files"
         ],
         "summary": "Upload a tar into a directory",
-        "description": "All or nothing: the tar is staged, checked against the target, then applied; a dropped connection or a failure leaves the target untouched. It merges into an existing directory, keeping other files, and keeps modes and mtimes. There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).",
+        "description": "The tar is staged, checked against the target, then applied by renames. A dropped connection or a failure before the apply leaves the target untouched. An apply that fails part-way answers with `applied` and `not_applied` and is over: nothing applies the rest later. Only an execd that dies during an apply finishes it when it next starts. A member name longer than `PATH_MAX`, or with a component longer than `NAME_MAX`, is `400 invalid_archive`. It merges into an existing directory, keeping other files, and keeps modes and mtimes. There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2676,6 +2679,19 @@
               "archive_conflict"
             ]
           },
+          "500": {
+            "description": "The upload could not be journaled (nothing changed), or the apply failed part-way (`applied`, `not_applied`). Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
           "503": {
             "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
             "content": {
@@ -2701,7 +2717,7 @@
             ]
           },
           "507": {
-            "description": "The sandbox's disk (or the user's quota) is full: no room for the bytes or the directory entries. Before the archive is applied the target is unchanged and no stage is left. If the disk fills while the archive is being applied, part of it is already in place: the answer says so, and the journal is kept so the next start of execd applies the rest (without a state directory the rest is not applied). Error codes: `disk_full`.",
+            "description": "The sandbox's disk (or the user's quota) is full: no room for the bytes or the directory entries. Before the apply the target is unchanged and no stage is left. A disk that fills during the apply ends the upload: `applied` lists what is in place and `not_applied` the rest, which will not be applied; upload it again. Error codes: `disk_full`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3080,7 +3096,7 @@
               },
               "written": {
                 "type": "integer",
-                "description": "`gap`, `stdin_closed`, `terminal_hung_up`: bytes of stdin accepted so far."
+                "description": "`gap`, `stdin_closed`, `terminal_hung_up`, `terminal_stalled`: bytes of stdin accepted so far."
               },
               "survivors": {
                 "type": "array",
@@ -3088,6 +3104,20 @@
                   "$ref": "#/components/schemas/Survivor"
                 },
                 "description": "`survivors`: the processes that outlived the stop."
+              },
+              "applied": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "`PUT /v1/files/archive`, a failed apply: the paths already written, in the order they were applied."
+              },
+              "not_applied": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "`PUT /v1/files/archive`, a failed apply: the paths not written and never to be; the first is the one that failed (if it is on another filesystem it may be partly written). A directory here stands for everything under it."
               }
             }
           }
@@ -3226,10 +3256,17 @@
             "items": {
               "type": "object",
               "properties": {
-                "pid": { "type": "integer" },
-                "argv0": { "type": "string" }
+                "pid": {
+                  "type": "integer"
+                },
+                "argv0": {
+                  "type": "string"
+                }
               },
-              "required": ["pid", "argv0"],
+              "required": [
+                "pid",
+                "argv0"
+              ],
               "additionalProperties": false
             }
           }

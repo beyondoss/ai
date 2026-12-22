@@ -82,6 +82,8 @@ mut_fence_kill_group_only = []
 # `file_kernel::decide` skips the `If-Match` test (K4; `tests/file_commit_model.rs` and `tests/rest_files_races.rs` go red).
 mut_file_commit_ignores_if_match = []
 mut_lock_ignores_descendants = []
+# `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
+mut_archive_replay_ignores_stage = []
 # The job ops `read`, `keep`/`seen`, `kill` and the REST routes over them skip the mark guard (a stale mark acts on the replacement).
 mut_mark_guard_skipped = []
 mut_start_overwrites = [

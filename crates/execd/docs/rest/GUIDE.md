@@ -607,7 +607,7 @@ drwxrwxr-x jared/jared       0 2026-12-18 14:39 ./sub/
 HTTP/1.1 204 No Content
 ```
 
-Upload is all-or-nothing. A tar that is unreadable or unsafe (a `..` or absolute name, a path through a symlink, a hard link, a
+An upload changes nothing until the whole tar has passed. A tar that is unreadable or unsafe (a `..` or absolute name, a path through a symlink, a hard link, a
 device) is `400 invalid_archive`, and a file over a directory (or the reverse) is `409 archive_conflict`. Both leave the target
 untouched:
 
@@ -627,6 +627,9 @@ HTTP/1.1 400 Bad Request
 HTTP/1.1 409 Conflict
 {"error":{"code":"archive_conflict","message":"the archive and the target disagree on whether /work/src/hello.txt is a directory"}}
 ```
+
+If the apply itself fails part-way (a full disk, say), the answer carries `applied` and `not_applied`, the paths written and not;
+the upload is over, so fix the cause and send it again.
 
 ## Errors
 
@@ -663,6 +666,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 409    | `mark_mismatch`                    | `mark` is not this run (`DELETE ?mark=`; `mark` in a `PATCH` or `stop` body)                                                     | list the jobs; the id was reused                                |
 | 409    | `survivors`                        | the kill left processes behind (carries `survivors`); the job is kept                                                            | stop them, or retry the delete                                  |
 | 409    | `directory_not_empty`              | delete of a non-empty directory                                                                                                  | add `recursive=true`                                            |
+| 503    | `terminal_stalled`                 | the terminal's keeper is not reading (a write or a resize)                                                                       | retry at the same `at`                                          |
 | 409    | `archive_conflict`                 | the tar puts a file over a directory or the reverse                                                                              | fix the tar or the target                                       |
 | 412    | `precondition_failed`              | `If-Match` or `If-None-Match` does not hold                                                                                      | read the file again, merge, retry                               |
 | 413    | `too_large`                        | a JSON request body over the limit, or a stdin write over 128 KiB (file and archive writes have no limit: the disk is it, `507`) | send less                                                       |

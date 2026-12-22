@@ -773,7 +773,49 @@ pub(crate) struct Link {
     pub pts_rdev: u64,
     /// The `st_dev` of the devpts the slave lives on.
     pub pts_fs: u64,
-    writer: tokio::sync::Mutex<Option<tokio::net::unix::OwnedWriteHalf>>,
+    /// Frames for the writer task, which owns the socket.
+    frames: tokio::sync::mpsc::Sender<Vec<u8>>,
+    closed: tokio_util::sync::CancellationToken,
+}
+
+/// Frames waiting for the writer: with the one it is writing, the most a keeper that stops reading can pin.
+const FRAMES_QUEUED: usize = 4;
+
+/// How long a keeper may leave a frame unread (the queue full) or unanswered (a write) before the request says so.
+pub(crate) const KEEPER_STALL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What became of a frame handed to the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// It is queued: the writer sends it whole, whether or not the caller stays.
+    Queued,
+    /// The keeper is gone.
+    Gone,
+    /// The keeper is not reading: the queue stayed full for [`KEEPER_STALL`].
+    Stalled,
+}
+
+/// Write each frame whole. A frame is never abandoned part-way while the connection lives: the next one would
+/// complete it, and the keeper would type this side's framing into the terminal. A failed write, or `closed`,
+/// ends the connection with it.
+async fn write_frames(
+    mut half: tokio::net::unix::OwnedWriteHalf,
+    mut frames: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    closed: tokio_util::sync::CancellationToken,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    let write = async {
+        while let Some(frame) = frames.recv().await {
+            if let Err(e) = half.write_all(&frame).await {
+                crate::log_warn!("cannot write to a terminal's keeper: {e}");
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = write => {}
+        () = closed.cancelled() => {}
+    }
 }
 
 impl Link {
@@ -782,30 +824,40 @@ impl Link {
         w: tokio::net::unix::OwnedWriteHalf,
         (pts_rdev, pts_fs): (u64, u64),
     ) -> Self {
+        let (frames, rx) = tokio::sync::mpsc::channel(FRAMES_QUEUED);
+        let closed = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(write_frames(w, rx, closed.clone()));
         Self {
             keeper_pid,
             pts_rdev,
             pts_fs,
-            writer: tokio::sync::Mutex::new(Some(w)),
+            frames,
+            closed,
         }
     }
 
-    /// Send a frame. `false`: the keeper is gone.
-    pub async fn send(&self, bytes: &[u8]) -> bool {
-        use tokio::io::AsyncWriteExt as _;
-        let mut w = self.writer.lock().await;
-        let Some(half) = w.as_mut() else { return false };
-        if half.write_all(bytes).await.is_ok() {
-            true
-        } else {
-            *w = None;
-            false
+    /// Hand a frame to the writer. Dropping the returned future leaves the frame either whole in the queue or
+    /// not sent at all.
+    pub async fn send(&self, frame: Vec<u8>) -> Sent {
+        if self.closed.is_cancelled() {
+            return Sent::Gone;
+        }
+        match tokio::time::timeout(KEEPER_STALL, self.frames.send(frame)).await {
+            Ok(Ok(())) => Sent::Queued,
+            Ok(Err(_)) => Sent::Gone,
+            Err(_) => Sent::Stalled,
         }
     }
 
     /// Close the connection: the terminal's job is over (or execd lets go of it).
-    pub async fn close(&self) {
-        self.writer.lock().await.take();
+    pub fn close(&self) {
+        self.closed.cancel();
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.closed.cancel();
     }
 }
 

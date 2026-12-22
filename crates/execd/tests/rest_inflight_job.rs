@@ -7,7 +7,6 @@
 //! `Activity::in_flight` is the same count.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -155,9 +154,11 @@ fn a_file_delete_whose_client_leaves_counts_until_it_is_done() {
     });
 }
 
+/// The upload is claimed and staging when the pool is taken, so what the client leaves behind is its removal.
 #[test]
 fn an_archive_upload_whose_client_leaves_counts_until_its_stage_is_gone() {
     with_held_pool(|service, port, dir, release| async move {
+        release.send(()).unwrap();
         let src = dir.join("src");
         std::fs::create_dir(&src).unwrap();
         std::fs::write(src.join("a"), b"a").unwrap();
@@ -169,20 +170,39 @@ fn an_archive_upload_whose_client_leaves_counts_until_its_stage_is_gone() {
             .unwrap()
             .stdout;
         let target = dir.join("untarred");
-        let mut put = format!(
+        let head = format!(
             "PUT /v1/files/archive?path={} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nContent-Type: application/x-tar\r\nContent-Length: {}\r\n\r\n",
             target.display(),
             tar.len()
-        )
-        .into_bytes();
-        put.extend_from_slice(&tar);
-        send_and_leave(&service, port, &put).await;
+        );
+        let staged = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".upload-"))
+        };
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&tar[..512]).await.unwrap();
+        while !staged() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (free, taken) = std::sync::mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _ = taken.recv_timeout(Duration::from_secs(15));
+        });
+        socket.write_all(&tar[512..]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(socket);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(staged());
         assert_busy(port, "an archive upload").await;
 
-        release.send(()).unwrap();
+        free.send(()).unwrap();
+        holder.await.unwrap();
         drain_pool().await;
         assert_idle_soon(&service, port).await;
+        assert!(!staged() && !target.exists());
         service.shutdown().await;
-        let _: &Path = &target;
     });
 }

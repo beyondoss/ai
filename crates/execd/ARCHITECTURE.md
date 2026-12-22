@@ -156,29 +156,49 @@ as it was read"); on any other exit the held tail is dropped and the stream ends
 
 `PUT /v1/files/archive?path=` runs, under `pathlock::lock(canonical target)`:
 
-1. the stage: a `.name.upload-<pid>-<n>` directory beside the target (or in its deepest existing ancestor when the target is absent), made by
-   the run-as identity, so the identity's right to write there is checked by the kernel; with `EXECD_STATE_DIR` a journal record
-   (`<state>/archive/*.json`, `steps: null`) says "remove this stage" for a crash mid-upload;
+1. the stage: a `.upload-<pid>-<nanos>-<n>` directory (the name does not hold the target's, which may be as long as a name can be)
+   beside the target, or in its deepest existing ancestor when the target is absent, made by the run-as identity, so the identity's
+   right to write there is checked by the kernel. With `EXECD_STATE_DIR` a journal record (`<state>/archive/*.json`, `steps: null`)
+   is written first and says "remove this stage" for a crash mid-upload; a record that cannot be written refuses the upload
+   (`507`, else `500`);
 2. the body streams through `tarcheck::Checker` into `tar --no-same-owner -xpf -` in the stage. The checker verifies each header's checksum,
    resolves the member's effective name (ustar prefix, GNU `L`/`K`, pax `path`/`linkpath`/`size`) and refuses a name that is absolute,
-   has `..` or is not UTF-8, a member whose path goes through a symlink the archive made, hard links out of the root, devices, fifos,
-   sparse files and unknown types; `tar` is only fed checked bytes and our own end marker. `400 invalid_archive`; the body is read to its
-   real end, so a connection cut after the end marker is still a cut upload;
+   has `..`, is not UTF-8 or is longer than the kernel takes (`PATH_MAX`, `NAME_MAX`), a member whose path goes through a symlink the
+   archive made, hard links out of the root, devices, fifos, sparse files and unknown types; `tar` is only fed checked bytes and our
+   own end marker. `400 invalid_archive`; the body is read to its real end, so a connection cut after the end marker is still a cut
+   upload. The check is linear (the symlinks are a tree of components) and each call does no more than one frame of the body and one
+   metadata member, so it stays on the runtime thread;
 3. the plan: the stage against the target. A directory on both sides merges; a file or symlink replaces its counterpart; a directory
    against a non-directory (or the target itself a file, or a dangling link in the way) is `409 archive_conflict`. A preflight, as the
    run-as identity, proves every directory the plan writes into is writable (`403`);
-4. the commit: the steps (`Mkdir`, `Move`) are written to the journal, durably (file and directory fsync). From here the apply rolls forward.
-   `archive_before_commit` parks here under test;
-5. the apply: `sh` over chunks of 500 steps, as the run-as identity (`mkdir -p`; `mv -T` of a source that still exists, so a step run twice
-   is the same as once). Then the stage and the journal are removed and the lock released: the next write to the path sees the end state.
+4. the commit, from here on a task of its own, so a client that leaves does not cut it short: the steps (`Mkdir`, one per missing
+   directory, and `Move`) are written to the journal, durably (file and directory fsync). `archive_before_commit` parks before it,
+   `archive_before_apply` after it;
+5. the apply: `sh` over chunks of 500 steps, as the run-as identity (`mkdir -p`; `mv -T` of a source that still exists, so a step run
+   twice is the same as once), stopping at the first that fails.
 
-Before the commit any failure, or the client leaving (the future dropping), removes the stage and the journal, then releases the lock, so
-the target is as it was. After it, the same drop runs the apply to its end on a task. At start, `archive::recover` (before the first
-request) takes each unfinished journal's lock, applies its steps (`archive_apply=exit` is the test that execd dies after the first step) or
-removes its stage, and releases the lock, so a request for that path waits for the end state. Without `EXECD_STATE_DIR` there is no
-journal, and a crash mid-apply leaves the apply as far as it got. An apply step that meets a full disk (`ENOSPC`, `EDQUOT`) is the same: `507 disk_full`
-whose message says part of the archive is in place; the journal stays and the next start applies the rest (no rollback: a `mv -T` replace cannot be undone). Every child runs through `proc::spawn` (execd's reaper collects every
-child, so nothing here may use `tokio::process` or `std::process::Child::wait`); `Kill` ends a command's group when its request goes.
+**An upload ends once** (`journal::finish`), applied or failed: the stage is renamed to `<stage>.done` (its parent fsynced), removed,
+and then the record removed; only then is the client answered and the lock released. A failed apply (`507 disk_full`, `500`, `403`)
+is over: there is no rollback (a `mv -T` replace cannot be undone) and nothing applies the rest later. Its error carries `applied` and
+`not_applied`, the target paths in step order, read from the disk before the stage goes (a directory stands for everything under it;
+the first of `not_applied` failed, and on another filesystem it may be partly written).
+
+**Only a crash leaves an apply for the next start.** `archive::recover` (before the first request) takes each record's lock and runs
+its steps only if it has them **and its stage is still there** (`file_kernel::archive_replays`; `tests/file_commit_model.rs` models
+the end of an upload against crashes and a record that cannot be removed). So:
+
+| execd dies or a step fails                                                                                                   | a restart                                                                                  |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| before the commit                                                                                                            | removes the stage; the target is untouched                                                 |
+| during the apply, or after a step failed and before the stage was renamed (no answer was given, the lock was never released) | rolls the apply forward (a failure there ends it, logged with `applied` and `not_applied`) |
+| after the stage was renamed, or with a record that could not be removed                                                      | runs nothing; cleans up                                                                    |
+| neither the rename nor the record's removal works                                                                            | the path stays locked until the restart, and the answer says so                            |
+
+Before the commit any failure, or the client leaving (the future dropping), retires the stage and the journal, then releases the lock,
+so the target is as it was. Without `EXECD_STATE_DIR` there is no journal, and a crash mid-apply leaves the apply as far as it got.
+Every child runs through `proc::spawn` (execd's reaper collects every child, so nothing here may use `tokio::process` or
+`std::process::Child::wait`); `Kill` ends a command's group when its request goes. Path resolution, `stat`, the journal's writes and
+the removals run on the blocking pool, so a hung mount holds a pool thread and not the server.
 
 ## Request flow
 
@@ -387,6 +407,13 @@ A hung-up terminal is still a job: it ends when its processes do. A held termina
 process of its session included (`Kill{marked}`).
 
 **Behaviour change for every held job.** A held start nobody kept that loses its client dies with the group and every process that carries its mark (`Kill{marked}`), on a dropped stream and when a restarted execd finds one in the ledger. Before, a restart's recovery killed the group alone. One guarantee for every job; for a terminal it is what makes a shell's job-control groups die with it.
+
+**execd's end of the socket** (`term::Link`). One writer task per terminal owns the socket and writes each frame whole: a request
+that is dropped half-way leaves its frame in the queue or nowhere, never half on the wire (the keeper would type the next frame's
+header into the terminal). The queue holds 4 frames, so a keeper that stops reading pins at most 5 (about 640 KiB). The keeper
+answers every write frame at once, so a write that hears nothing for 10 s, and a frame that finds the queue full that long, answer
+`503 terminal_stalled` (with `written` for a write; `Retry-After: 1`) and are logged; the queued frames are still delivered if the
+keeper reads again, and a write retried at the same `at` lands once. The connection closes only with the job or a failed write.
 
 **For an embedding host.** `Handle::activity().terminals` lists each kept terminal that has not ended: `{scope, id, pgid, pts_rdev, pts_fs, attached, members}` (the slave's `st_rdev` and the `st_dev` of its devpts, whether a stream is open on it, and the job's processes: its group plus the marked ones that left it, the set `kill` signals). `Options::helper_exe` names the binary a keeper is started from when the host is not execd's own binary (a test binary); `EXECD_TERMINALS_MAX` caps open terminals (503 beyond it) and exists so a test can reach that refusal without filling the machine's ptys. A write refused because the terminal hung up is `409 {"error": "the terminal hung up", "written": N}`; the SDKs type it `StdinClosed` with reason `hung_up`.
 

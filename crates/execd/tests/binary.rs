@@ -87,3 +87,18 @@ async fn sigterm_kills_every_running_group_and_exits_cleanly() {
     }
     assert!(log(&execd).contains("killed_groups=1"), "{}", log(&execd));
 }
+
+/// A value that does not parse refuses the start, whichever variable holds it.
+#[test]
+fn a_bad_terminals_max_refuses_the_start() {
+    let (status, log) = Execd::run_to_exit(
+        &[
+            ("EXECD_LISTEN", "127.0.0.1:0"),
+            ("EXECD_TERMINALS_MAX", "lots"),
+        ],
+        &[],
+        false,
+    );
+    assert_eq!(status.code(), Some(2), "{log}");
+    assert!(log.contains("EXECD_TERMINALS_MAX=\"lots\""), "{log}");
+}

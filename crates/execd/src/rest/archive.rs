@@ -10,13 +10,17 @@
 //! checked as it streams ([`tarcheck`]: unsafe or damaged tar is `400 invalid_archive`) and extracted by `tar -x`,
 //! as the run-as identity, into a stage directory beside the target. The stage is then compared with the target (a
 //! directory against a non-directory either way is `409 archive_conflict`) and applied by renames, the list of
-//! which is committed to the journal ([`journal`]) first: from that record the apply is rolled forward by
-//! this request, or by the next start. Any failure before the commit removes the stage and leaves the target as it
-//! was, and the lock is held until that is done, so the next write to the path sees the end state.
+//! which is committed to the journal ([`journal`]) first. The apply runs on a task of its own, so a client that
+//! leaves does not cut it short, and only an execd that dies part-way leaves it to the next start. An apply that
+//! ends in an error is over: the answer lists what is in place (`applied`) and what is not (`not_applied`), and
+//! nothing applies the rest later. Any failure before the commit removes the stage and leaves the target as it
+//! was. The lock is held until the upload is over, so the next write to the path sees the end state.
 //!
 //! Fault points (debug builds, `EXECD_TEST_FAULT`): `archive_before_commit=<file>` parks the upload after its
 //! checks, before the commit, while `<file>` exists; `archive_apply=exit` exits execd (86) once the apply is
-//! journaled and its first step has run.
+//! journaled and its first step has run; `archive_failed=exit`, once a step has failed and before anything is
+//! retired; `archive_retire=exit`, once the stage is renamed away and before the record is removed;
+//! `archive_stage_retire=fail` and `archive_record_remove=fail` make those two fail.
 
 mod journal;
 mod tarcheck;
@@ -37,7 +41,7 @@ use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
 use crate::http::{Body, Resp};
 use crate::proc;
-use journal::{CHUNK, Journal, Kill, Step, apply_command, command, remove_stage, run_cmd};
+use journal::{ApplyError, Failed, Journal, Kill, Step, apply_command, command, run_cmd};
 
 pub(crate) use journal::recover;
 
@@ -118,6 +122,19 @@ fn query_path(call: &Call) -> Result<PathBuf, ApiError> {
     })
 }
 
+/// Run filesystem work off the runtime thread: a hung mount holds a pool thread, not the server.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(internal)
+}
+
+/// [`split_existing`], off the runtime thread.
+async fn split(abs: &Path) -> Result<(PathBuf, Vec<OsString>), ApiError> {
+    let abs = abs.to_path_buf();
+    blocking(move || split_existing(&abs)).await?
+}
+
 /// `abs` as its deepest existing ancestor (canonical, links followed) and the names below it that do not exist.
 fn split_existing(abs: &Path) -> Result<(PathBuf, Vec<OsString>), ApiError> {
     let mut cur = abs.to_path_buf();
@@ -174,7 +191,10 @@ const HOLD: usize = 2048;
 
 async fn get(call: Call) -> Result<Resp, ApiError> {
     let abs = query_path(&call)?;
-    let meta = std::fs::metadata(&abs).map_err(|e| io_error(&e))?;
+    let probe = abs.clone();
+    let meta = blocking(move || std::fs::metadata(probe))
+        .await?
+        .map_err(|e| io_error(&e))?;
     let (cwd, what) = if meta.is_dir() {
         (abs, ".".to_string())
     } else {
@@ -275,29 +295,40 @@ async fn read_capped(mut r: impl tokio::io::AsyncRead + Unpin) -> String {
 
 // ---- PUT ----
 
-/// One upload's claim on disk: the path's lock, the stage beside the target and the journal. Dropped without
-/// [`Upload::finish`] (the request was cancelled), it cleans up, or rolls the apply forward if it was committed,
-/// on a thread, and releases the lock last.
+/// One upload's claim on disk before its commit: the path's lock, the stage beside the target and the journal.
+/// Dropped without [`Upload::disarm`] (the request was cancelled or refused), it retires the stage and the record
+/// on a thread and releases the lock last.
 struct Upload {
-    ctx: std::sync::Arc<Ctx>,
     stage: PathBuf,
     journal: Option<Journal>,
-    committed: Option<Vec<Step>>,
     lock: Option<PathGuard>,
     /// In flight until the stage is gone and the apply is done, whoever ends it (RT5).
     held: Option<crate::Held>,
 }
 
+fn abandon(
+    stage: &Path,
+    journal: Option<Journal>,
+    lock: Option<PathGuard>,
+    held: Option<crate::Held>,
+) {
+    let retired = journal::retire(stage, journal.as_ref().map(Journal::file));
+    if let Some(lock) = lock {
+        journal::release(lock, &retired);
+    }
+    drop(held);
+}
+
 impl Upload {
-    /// Remove the stage and the journal; the lock goes with `self`.
-    async fn discard(&mut self) {
-        let stage = self.stage.clone();
-        let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
-        if let Some(j) = self.journal.take() {
-            j.remove();
-        }
-        self.committed = None;
-        self.stage = PathBuf::new();
+    /// Remove the stage and the journal, then release the lock.
+    async fn discard(mut self) {
+        let (stage, journal, lock, held) = (
+            std::mem::take(&mut self.stage),
+            self.journal.take(),
+            self.lock.take(),
+            self.held.take(),
+        );
+        let _ = blocking(move || abandon(&stage, journal, lock, held)).await;
     }
 }
 
@@ -306,50 +337,24 @@ impl Drop for Upload {
         if self.stage.as_os_str().is_empty() {
             return;
         }
-        let (ctx, stage, journal, steps, lock, held) = (
-            self.ctx.clone(),
+        let (stage, journal, lock, held) = (
             std::mem::take(&mut self.stage),
             self.journal.take(),
-            self.committed.take(),
             self.lock.take(),
             self.held.take(),
         );
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return; // the runtime is gone: the journal (if any) is for the next start
         };
-        rt.spawn(async move {
-            if let Some(steps) = steps
-                && let Err(why) = journal::apply(&ctx, &steps).await
-            {
-                // Journal and stage stay: the next start rolls it forward.
-                crate::log_error!("archive apply failed after the client left: {why}");
-                drop(lock);
-                drop(held);
-                return;
-            }
-            let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
-            if let Some(j) = journal {
-                j.remove();
-            }
-            drop(lock);
-            drop(held);
-        });
+        rt.spawn_blocking(move || abandon(&stage, journal, lock, held));
     }
 }
 
 async fn run(cmd: std::process::Command) -> Result<(), ApiError> {
-    run_steps(cmd).await.map_err(|(e, _)| e)
-}
-
-/// [`run`], and on failure whether a step of this command had taken effect before it failed.
-async fn run_steps(cmd: std::process::Command) -> Result<(), (ApiError, bool)> {
     match run_cmd(cmd).await {
         Ok((st, _)) if st.success() => Ok(()),
-        Ok((st, stderr)) => Err((
-            stderr_error(&stderr),
-            st.code() == Some(journal::EXIT_PARTIAL),
-        )),
-        Err(e) => Err((io_error(&e), false)),
+        Ok((_, stderr)) => Err(stderr_error(&stderr)),
+        Err(e) => Err(io_error(&e)),
     }
 }
 
@@ -358,46 +363,49 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     // The lock is keyed by the canonical target. What the lock waited behind may have made the path exist, so
     // look again once it is held, and again until the key stands still.
     let (anchor, rest, lock) = loop {
-        let (anchor, rest) = split_existing(&abs)?;
+        let (anchor, rest) = split(&abs).await?;
         let key = join(&anchor, &rest);
         let lock = pathlock::lock(&key).await;
-        let (a2, r2) = split_existing(&abs)?;
+        let (a2, r2) = split(&abs).await?;
         if join(&a2, &r2) == key {
             break (a2, r2, lock);
         }
     };
     let target = join(&anchor, &rest);
     // The stage lives beside the target (or, for a target that does not exist yet, in its deepest directory
-    // that does), so the final step is a rename on one filesystem.
-    let (stage_parent, base) = if rest.is_empty() {
+    // that does), so the final step is a rename on one filesystem. Its name does not hold the target's, which may
+    // be as long as a name can be.
+    let stage_parent = if rest.is_empty() {
         let Some(parent) = anchor.parent() else {
             return Err(ApiError::invalid_request(
                 "the root cannot be an archive target",
             ));
         };
-        (parent.to_path_buf(), anchor.file_name().map(OsString::from))
+        parent.to_path_buf()
     } else {
-        (anchor.clone(), rest.first().cloned())
+        anchor.clone()
     };
     static N: AtomicU64 = AtomicU64::new(0);
     let stage = stage_parent.join(format!(
-        ".{}.upload-{}-{}",
-        base.as_deref()
-            .and_then(|b| b.to_str())
-            .unwrap_or("archive"),
+        ".upload-{}-{}-{}",
         std::process::id(),
+        journal::nanos(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
     let ctx = call.ctx.clone();
-    let journal = Journal::begin(&ctx, &target, &stage);
-    let mut up = Upload {
-        ctx: ctx.clone(),
-        stage: stage.clone(),
-        journal,
-        committed: None,
-        lock: Some(lock),
-        held: Some(ctx.hold()),
-    };
+    let (state, key, at) = (ctx.opts.state_dir.clone(), target.clone(), stage.clone());
+    let held = Some(ctx.hold());
+    // The claim is made with the record it writes: a client that leaves meanwhile drops it, record and all.
+    let up = blocking(move || {
+        Journal::begin(state.as_deref(), &key, &at).map(|journal| Upload {
+            stage: at,
+            journal,
+            lock: Some(lock),
+            held,
+        })
+    })
+    .await?
+    .map_err(unjournaled)?;
     // The stage is made by the run-as identity: that is also the check that it may write here.
     if let Err(e) = run(command(
         &ctx,
@@ -420,7 +428,10 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     match decide(&ctx, &stage, &anchor, &rest, &target).await {
         Ok(steps) => {
             crate::fault::park("archive_before_commit").await;
-            commit(&ctx, &mut up, steps).await?;
+            // From the commit on, the upload is its own task: a client that leaves does not cut the apply short.
+            tokio::spawn(commit(ctx, up, steps))
+                .await
+                .map_err(internal)??;
             Ok(no_content())
         }
         Err(e) => {
@@ -535,12 +546,13 @@ async fn decide(
                         return Ok((Planned::Conflict(utf8(&at)?), dirs));
                     }
                 }
-                let (from, to) = (utf8(&stage_p)?, utf8(&target_p)?);
-                if let Some(parent) = target_p.parent() {
-                    steps.push(Step::Mkdir {
-                        path: utf8(parent)?,
-                    });
+                // One step per directory that is missing, so a failed apply can say which of them it made.
+                let mut dir = anchor_p.clone();
+                for n in &rest_p[..rest_p.len() - 1] {
+                    dir.push(n);
+                    steps.push(Step::Mkdir { path: utf8(&dir)? });
                 }
+                let (from, to) = (utf8(&stage_p)?, utf8(&target_p)?);
                 steps.push(Step::Move { from, to });
             } else {
                 match std::fs::symlink_metadata(&target_p) {
@@ -626,100 +638,70 @@ fn plan_dir(
     Ok(None)
 }
 
-/// A full disk while the apply runs. When a step took effect (`ran`) the target is NOT unchanged; with a journal
-/// the next start finishes the apply (roll-forward), without one what ran stays. When no step ran the target is
-/// as it was, and a journal still applies the whole archive at the next start.
-fn apply_disk_full(journaled: bool, ran: bool) -> ApiError {
-    let state = if ran {
-        "part of it is in place and"
-    } else {
-        "none of it is in place and"
-    };
-    let rest = match (journaled, ran) {
-        (true, true) => "the rest is applied when execd next starts",
-        (true, false) => "it is applied when execd next starts",
-        (false, true) => "the rest is not applied",
-        (false, false) => "it is not applied",
-    };
-    ApiError::new(
-        507,
-        "disk_full",
-        format!("no space left on the device while applying the archive: {state} {rest}"),
-    )
+/// With a state directory, nothing is committed that the journal does not hold.
+fn unjournaled(e: std::io::Error) -> ApiError {
+    match io_error(&e) {
+        full if full.status == 507 => full,
+        _ => internal(format!("the apply cannot be journaled: {e}")),
+    }
 }
 
-/// Journal the steps, run them, and remove the stage and the journal.
-async fn commit(ctx: &Ctx, up: &mut Upload, steps: Vec<Step>) -> Result<(), ApiError> {
-    if let Some(j) = &up.journal
-        && let Err(e) = j.commit(&steps)
-    {
-        let e = match io_error(&e) {
-            full if full.status == 507 => full,
-            _ => internal(format!("the apply cannot be journaled: {e}")),
-        };
-        up.discard().await;
-        return Err(e);
+/// The answer to an apply that ended in an error: the cause, and exactly what is in place. The upload is over.
+fn apply_failed(f: Failed) -> ApiError {
+    let e = match f.error {
+        ApplyError::Step(stderr) => stderr_error(&stderr),
+        ApplyError::Spawn(e) => io_error(&e),
+    };
+    let state = if f.report.applied.is_empty() {
+        "none of it is in place"
+    } else {
+        "part of it is in place"
+    };
+    let kept = if f.kept {
+        "; execd could not retire the record of this upload, so writes under the path wait until execd \
+         restarts and applies it"
+    } else {
+        " and the rest will not be applied: upload it again"
+    };
+    let message = format!(
+        "{} while applying the archive: {state} (see `applied` and `not_applied`){kept}",
+        e.message
+    );
+    crate::log_error!("{message}");
+    ApiError::new(e.status, e.code, message)
+        .with("applied", f.report.applied.into())
+        .with("not_applied", f.report.not_applied.into())
+}
+
+/// Journal the steps, run them, and retire the stage and the journal.
+async fn commit(
+    ctx: std::sync::Arc<Ctx>,
+    mut up: Upload,
+    steps: Vec<Step>,
+) -> Result<(), ApiError> {
+    let steps = std::sync::Arc::new(steps);
+    if let Some(j) = up.journal.clone() {
+        let s = steps.clone();
+        if let Err(e) = blocking(move || j.commit(&s)).await? {
+            up.discard().await;
+            return Err(unjournaled(e));
+        }
     }
-    up.committed = Some(steps.clone());
+    // The decision is durable. From here only execd's death leaves the apply for the next start.
+    let stage = std::mem::take(&mut up.stage);
+    let record = up.journal.take().map(|j| j.file().to_path_buf());
+    let Some(lock) = up.lock.take() else {
+        return Err(internal("the upload lost its lock"));
+    };
+    crate::fault::park("archive_before_apply").await;
     if crate::fault::at("archive_apply").is_some_and(|v| v == "exit")
         && let Some(first) = steps.first()
     {
-        run(apply_command(ctx, std::slice::from_ref(first))).await?;
+        run(apply_command(&ctx, std::slice::from_ref(first))).await?;
         crate::log_error!("fault archive_apply=exit: exiting after the first step");
         std::process::exit(86);
     }
-    let mut ran = false;
-    for chunk in steps.chunks(CHUNK) {
-        if let Err((e, ran_here)) = run_steps(apply_command(ctx, chunk)).await {
-            ran |= ran_here;
-            // Part of the apply may have run. The journal stays, so the next start finishes it, and this says so.
-            crate::log_error!("archive apply failed, left for roll-forward: {}", e.message);
-            let finished_at_restart = up.journal.is_some();
-            up.stage = PathBuf::new();
-            up.journal = None;
-            up.committed = None;
-            return Err(if e.status == 507 {
-                apply_disk_full(finished_at_restart, ran)
-            } else {
-                e
-            });
-        }
-        ran = true;
-    }
-    let stage = up.stage.clone();
-    let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
-    if let Some(j) = up.journal.take() {
-        j.remove();
-    }
-    up.committed = None;
-    up.stage = PathBuf::new();
-    Ok(())
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    /// "Part of it is in place" is said only when a step took effect; a full disk at the first step leaves the
-    /// target as it was.
-    #[test]
-    fn a_full_disk_says_partial_only_when_a_step_ran() {
-        for journaled in [true, false] {
-            let ran = apply_disk_full(journaled, true);
-            let none = apply_disk_full(journaled, false);
-            assert_eq!((ran.status, none.status), (507, 507));
-            assert!(
-                ran.message.contains("part of it is in place"),
-                "{}",
-                ran.message
-            );
-            assert!(!none.message.contains("part of it"), "{}", none.message);
-            assert!(
-                none.message.contains("none of it is in place"),
-                "{}",
-                none.message
-            );
-        }
-    }
+    journal::finish(&ctx, stage, record, steps, lock)
+        .await
+        .map_err(apply_failed)
 }

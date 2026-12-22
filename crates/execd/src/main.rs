@@ -162,7 +162,7 @@ fn main() -> ExitCode {
         eprint!("{}", config::USAGE);
         return ExitCode::from(2);
     }
-    let cli = match config::parse(|k| std::env::var(k).ok()) {
+    let cli = match config::parse(|k| std::env::var_os(k)) {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!("execd: {e}");
