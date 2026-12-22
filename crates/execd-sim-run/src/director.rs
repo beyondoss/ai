@@ -147,6 +147,7 @@ struct Director<'p> {
     idle_cgroups: BTreeSet<String>,
     power_losses: u32,
     probes: u32,
+    paused: bool,
     calm: bool,
     /// The history is closed: what the commands say from here on is of the director's own teardown.
     closed: bool,
@@ -298,6 +299,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         idle_cgroups: BTreeSet::new(),
         power_losses: 0,
         probes: 0,
+        paused: false,
         calm: false,
         closed: false,
         lost_stops: BTreeMap::new(),
@@ -525,6 +527,7 @@ impl Director<'_> {
                 }
             }
             Msg::Applied(step) => {
+                self.paused = false;
                 self.states.insert(step, State::Over);
             }
         }
@@ -756,7 +759,7 @@ impl Director<'_> {
     /// `/livez` and a stat of nothing, each timed.
     fn probe(&mut self) {
         // Holds may be on every thread there is: that stall would be the director's own.
-        if !self.life.up || self.held.len() >= threads(self.plan) {
+        if !self.life.up || self.paused || self.held.len() >= threads(self.plan) {
             return;
         }
         for (what, target) in [
@@ -1106,6 +1109,7 @@ impl Director<'_> {
                     Fault::PauseExecd { ms } => {
                         self.events.push(Event::Fault(fault.clone()));
                         self.signal(Signal::SIGSTOP);
+                        self.paused = true;
                         let (tx, pid, ms) = (self.tx.clone(), self.life.pid, *ms);
                         self.tasks.spawn(async move {
                             tokio::time::sleep(Duration::from_millis(ms)).await;
