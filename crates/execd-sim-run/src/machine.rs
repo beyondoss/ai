@@ -1,7 +1,7 @@
 //! The machine one run has to itself: a disk, a cgroup, and what can be seen of execd and of the runs'
 //! commands without asking execd.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -408,18 +408,56 @@ pub fn meta(path: &Path) -> Option<Meta> {
     })
 }
 
-/// The file `path` names under `root`, where that is not the path as spelled.
+/// The file `path` names under `root`, where that is not the path as spelled: each link followed where
+/// it stands, whether or not what it names is there yet, and `..` applied after it.
 pub fn resolve(root: &Path, path: &str) -> Option<String> {
-    let at = on(root, path);
-    let real = fs::canonicalize(&at).ok().or_else(|| {
-        let parent = fs::canonicalize(at.parent()?).ok()?;
-        Some(parent.join(at.file_name()?))
-    })?;
+    let mut left: VecDeque<_> = on(root, path)
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut real = PathBuf::new();
+    let mut hops = 0;
+    while let Some(name) = left.pop_front() {
+        if name == ".." {
+            real.pop();
+            continue;
+        }
+        real.push(&name);
+        if hops < 40
+            && let Ok(to) = fs::read_link(&real)
+        {
+            hops += 1;
+            real.pop();
+            let mut next: VecDeque<_> = to
+                .components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect();
+            next.append(&mut left);
+            left = next;
+        }
+    }
     let root = fs::canonicalize(root).ok()?;
     let named = real
         .strip_prefix(&root)
         .map_or_else(|_| real.display().to_string(), |p| p.display().to_string());
     (named != path).then_some(named)
+}
+
+/// Temporary files and upload stages under `dir`, which no write leaves behind.
+pub fn strays(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".upload-") || name.starts_with(".execd-") {
+                out.push(e.path().display().to_string());
+            } else if e.file_type().is_ok_and(|t| t.is_dir()) && e.path().as_os_str().len() < 1000 {
+                todo.push(e.path());
+            }
+        }
+    }
+    out
 }
 
 /// What an idle execd holds, to compare a later one with.

@@ -1138,7 +1138,10 @@ impl Director<'_> {
                     let file = machine::resolve(&root, path).unwrap_or_else(|| path.clone());
                     self.saw(Witness::Meta { file, meta });
                 }
+                // A file outside the root, which nothing writes (`/proc`): under it, a path has
+                // other spellings, and a sight taken as the power goes is of a disk about to be lost.
                 if let Op::Read { path } = &op
+                    && path.starts_with('/')
                     && !self.written.contains(path)
                 {
                     self.sight(path);
@@ -1868,6 +1871,24 @@ impl Director<'_> {
                 .filter(|f| !(f.contains("/keeper-") && f.ends_with(".sock")))
                 .map(Leftover::File),
         );
+        // A death of execd leaves the temporary file of a write under way: that is a known limit.
+        let died = self.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Fault(Fault::KillExecd | Fault::PowerLoss | Fault::RestartExecd)
+                    | Event::Injected {
+                        fault: PointFault::Die,
+                        ..
+                    }
+            )
+        });
+        if !died {
+            found.extend(
+                machine::strays(&self.machine.disk())
+                    .into_iter()
+                    .map(Leftover::File),
+            );
+        }
         found
     }
 }

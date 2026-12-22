@@ -273,6 +273,16 @@ pub(super) async fn finish(
         fault::point(At::UploadFailed, Who::Path(&stage)).await;
     }
     let broke = failed.is_some();
+    // The bug the simulator must find: a failed apply stays on record, and a restart runs it over
+    // whatever was written since.
+    if cfg!(feature = "mut_upload_failed_kept") && broke {
+        drop(lock);
+        return Err(Failed {
+            error: failed.unwrap_or(ApplyError::Step(String::new())),
+            report: report(&steps),
+            kept: false,
+        });
+    }
     let ended = tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
         // Read while the stage is there: it is the evidence.
         let report = broke.then(|| report(&steps));
@@ -427,6 +437,8 @@ pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), ApplyError> {
         .unwrap_or(CHUNK);
     for chunk in steps.chunks(run) {
         fault::point(At::UploadStep, Who::Execd).await;
+        fault::io(At::UploadApply, Who::Execd, || Ok::<_, std::io::Error>(()))
+            .map_err(ApplyError::Spawn)?;
         match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}
             Ok((_, why)) => return Err(ApplyError::Step(why)),
@@ -484,6 +496,8 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
                 .await
                 .unwrap_or(true);
             let steps = record.steps.unwrap_or_default();
+            // The bug the simulator must find: a restart does not finish an apply that was cut short.
+            let present = present && !cfg!(feature = "mut_upload_crash_forgotten");
             let steps = if crate::file_kernel::archive_replays(!steps.is_empty(), present) {
                 crate::log_warn!(
                     "archive apply rolled forward steps={} stage={}",

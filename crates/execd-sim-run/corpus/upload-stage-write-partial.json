@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "seed": 0,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "write": {
+              "path": "d/f",
+              "value": "v1;",
+              "over": null
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "after": [
+        {
+          "done": 1
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 1,
+          "scope": "a",
+          "op": {
+            "upload": {
+              "files": [
+                [
+                  "d/f",
+                  "v2;"
+                ],
+                [
+                  "d/g",
+                  "v3;"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "after": [],
+      "act": {
+        "inject": {
+          "step": 2,
+          "point": "upload.stage.write",
+          "fault": "partial"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "after": [
+        {
+          "done": 1
+        },
+        {
+          "done": 2
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "read": {
+              "path": "d/f"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "after": [
+        {
+          "done": 1
+        },
+        {
+          "done": 2
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "read": {
+              "path": "d/g"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "after": [
+        {
+          "done": 1
+        },
+        {
+          "done": 2
+        }
+      ],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": "list"
+        }
+      }
+    }
+  ]
+}

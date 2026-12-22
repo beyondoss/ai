@@ -10,6 +10,7 @@ history; the oracle judges it.
 | `ops`      | The operations, and execd's `operationId`s and job ops mapped to them or excluded                                                                            |
 | `sweep`    | One plan per operation x point x fault and per operation x outside fault; then each disk fault before a restart and a power loss                             |
 | `generate` | A seed and what has been tried, to a plan; its own random source                                                                                             |
+| `files`    | The same, of file operations only: a few paths that share parents, spelled through a link and `..`                                                           |
 | `shrink`   | A failing plan and a "does it still fail?" call, to a small plan                                                                                             |
 | `coverage` | Which pairs (two faults, or a fault and an overlapping operation) have run; merges across runs                                                               |
 | `history`  | One append-only sequence: sent, answered, client left, point reached, fault applied, witness seen                                                            |
@@ -39,6 +40,7 @@ path), `not_judged` (the history lacks what would decide an after-calm promise o
 - The points `path.queued` and `path.granted` of every change to a file, and `ledger.synced`.
 - Whether the ledger is on a disk (`ledger_durable`).
 - A path that P5 judges is written only through execd, or by a `Write` the history holds.
+- The point `upload.journaled` of an upload: with no answer, it is then owed once the run has settled.
 
 ## What a director owes a plan
 

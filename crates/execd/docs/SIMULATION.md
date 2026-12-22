@@ -1,6 +1,6 @@
 # Simulating execd
 
-Status: points, the pure half (`crates/execd-sim`) and the director (`crates/execd-sim-run`, for jobs and output) are built. This is the reference for how execd is tested against orderings and failures nobody
+Status: points, the pure half (`crates/execd-sim`) and the director (`crates/execd-sim-run`, for jobs, output and files) are built. This is the reference for how execd is tested against orderings and failures nobody
 wrote a test for: what each layer owns, how they fit, and what keeps them honest as execd changes.
 
 ## The problem

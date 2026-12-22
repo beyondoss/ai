@@ -106,6 +106,10 @@ mut_fence_kill_group_only = []
 # `file_kernel::decide` skips the `If-Match` test (K4; `tests/file_commit_model.rs` and `tests/rest_files_races.rs` go red).
 mut_file_commit_ignores_if_match = []
 mut_lock_ignores_descendants = []
+# The simulator's catalogue (`crates/execd-sim-run`), each a bug it must find.
+mut_lock_key_textual = [] # a write lock's key is the path as spelled
+mut_upload_failed_kept = [] # a failed archive apply stays on record and a restart runs it
+mut_upload_crash_forgotten = [] # a restart does not finish an interrupted archive apply
 # `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
 mut_archive_retire_trusts_unsynced = [] # an upload is over once its stage or record is gone, synced or not (`tests/file_commit_model.rs`)
 mut_archive_replay_ignores_stage = []

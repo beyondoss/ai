@@ -162,6 +162,10 @@ pub(crate) async fn lock(path: &Path) -> Result<PathGuard, Stuck> {
 /// The lock key of `path`: what the kernel would resolve it to, links followed (at most 40) as they
 /// are met and `..` applied after them; a name that does not exist stays. Idempotent: the key of a key is itself.
 pub(crate) fn key_of(path: &Path) -> PathBuf {
+    // The bug the simulator must find: two spellings of one file have two locks.
+    if cfg!(feature = "mut_lock_key_textual") {
+        return std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    }
     let parts = |p: &Path| -> VecDeque<OsString> {
         p.components()
             .filter(|c| !matches!(c, Component::RootDir | Component::CurDir))

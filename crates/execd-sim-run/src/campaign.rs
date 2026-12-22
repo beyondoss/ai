@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use execd::__points::{DIE, FAIL, SHORT, TABLE};
 use execd_sim::coverage::Coverage;
+use execd_sim::files;
 use execd_sim::generate::{Rng, generate};
 use execd_sim::history::{Event, History, Op, PointFault};
 use execd_sim::ops::OpKind;
@@ -52,6 +53,8 @@ pub struct Campaign {
     /// Where failures are written.
     pub out: PathBuf,
     pub runs: Arc<AtomicU64>,
+    /// Plans of file operations only.
+    pub files: bool,
 }
 
 pub struct Ran {
@@ -121,6 +124,25 @@ impl Campaign {
             std::process::id(),
             self.runs.fetch_add(1, Ordering::Relaxed)
         )
+    }
+
+    pub fn sweep_plans(&self, reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> {
+        let mut plans = sweep_plans(reach, shard);
+        if self.files {
+            plans.retain(|(name, _)| {
+                let op = name.split(['@', '!']).next().unwrap_or_default();
+                files::OPS.iter().any(|o| o.name() == op)
+            });
+        }
+        plans
+    }
+
+    pub fn generate(&self, seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) -> Plan {
+        if self.files {
+            files::generate_files(seed, table, reach, tried)
+        } else {
+            generate(seed, table, reach, tried)
+        }
     }
 
     pub async fn one(cfg: Arc<Config>, sim: String, name: String, plan: Plan) -> Ran {
@@ -510,7 +532,7 @@ pub async fn reach(c: &Campaign, tally: &mut Tally) -> Reach {
     reach
 }
 
-pub fn sweep_plans(reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> {
+fn sweep_plans(reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> {
     combos(&table(), reach)
         .iter()
         .enumerate()
@@ -703,6 +725,7 @@ pub async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, want
         jobs: c.jobs,
         out: c.out.clone(),
         runs: c.runs.clone(),
+        files: c.files,
     };
     let (mut i, mut hits) = (0, 0);
     other
@@ -731,7 +754,7 @@ pub async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, want
 pub async fn hunt(c: &Campaign, h: &Hunt, tally: &mut Tally) -> Vec<Found> {
     let started = Instant::now();
     let reach = reach(c, tally).await;
-    let mut sweep = sweep_plans(&reach, (0, 1));
+    let mut sweep = c.sweep_plans(&reach, (0, 1));
     println!("sweep: {} plans", sweep.len());
     let mut rng = Rng::new(h.seed);
     for i in (1..sweep.len()).rev() {
@@ -758,7 +781,7 @@ pub async fn hunt(c: &Campaign, h: &Hunt, tally: &mut Tally) -> Vec<Found> {
                 seed += 1;
                 (
                     format!("seed-{seed}"),
-                    generate(seed, &points, &reach, &tried),
+                    c.generate(seed, &points, &reach, &tried),
                 )
             }));
         }

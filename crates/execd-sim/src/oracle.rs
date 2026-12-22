@@ -862,6 +862,8 @@ struct FileOp<'h> {
     /// The path as sent, which an error names.
     path: &'h str,
     does: Does<'h>,
+    /// The run had settled here: an upload committed and never answered is there by then.
+    owed: Option<usize>,
 }
 
 impl<'h> FileOp<'h> {
@@ -894,7 +896,11 @@ impl<'h> FileOp<'h> {
             }
             Some((at, Answer::Error { .. })) if at <= now => (None, false),
             Some((at, _)) if at <= now => (Some(at), true),
-            _ => (None, false),
+            // An upload execd committed to, and lost its answer, is there once the run has settled.
+            _ => match self.owed {
+                Some(settled) if settled <= now => (Some(settled), true),
+                _ => (None, false),
+            },
         };
         Some(Act {
             sent: self.sent,
@@ -903,6 +909,28 @@ impl<'h> FileOp<'h> {
             does: self.does,
         })
     }
+}
+
+/// Where an upload with no answer must be in place by: it was journaled, so a death of execd leaves
+/// it to the next start, and a client that left does not cut it short. A power loss, a disk fault or
+/// a step that failed may each lose it.
+fn owed(ix: &Index<'_>, c: &Call<'_>) -> Option<usize> {
+    let journaled = || {
+        ix.points
+            .iter()
+            .any(|(_, n, id)| *n == "upload.journaled" && *id == Some(c.id))
+    };
+    let lost = || {
+        ix.losses.iter().any(|l| *l > c.sent)
+            || ix.points.iter().any(|p| p.1 == "upload.failed")
+            || ix.h.events.iter().any(|e| {
+                matches!(e, Event::Injected { fault, .. }
+                    if !matches!(fault, PointFault::Hold | PointFault::Die | PointFault::Leave))
+            })
+    };
+    (matches!(c.op, Op::Upload { .. }) && c.answer.is_none() && journaled() && !lost())
+        .then_some(ix.settled)
+        .flatten()
 }
 
 /// Every operation and sight, by the file it is about.
@@ -915,6 +943,7 @@ fn by_file<'h>(ix: &'h Index<'h>) -> BTreeMap<&'h str, Vec<FileOp<'h>>> {
                 call: Some(c),
                 path,
                 does,
+                owed: owed(ix, c),
             });
         };
         let write = |value| Does::Write { value, over: None };
@@ -937,6 +966,27 @@ fn by_file<'h>(ix: &'h Index<'h>) -> BTreeMap<&'h str, Vec<FileOp<'h>>> {
             }
             (Op::Stat { path }, Some((_, Answer::Size(size)))) => on(path, Does::Size(*size)),
             _ => {}
+        }
+    }
+    // A delete of a directory takes every file under it.
+    for c in &ix.calls {
+        let Op::Delete { path } = c.op else {
+            continue;
+        };
+        let dir = ix.file(c.id, path);
+        for (&file, ops) in &mut files {
+            if file != dir && overlaps(file, dir) && file.starts_with(dir) {
+                ops.push(FileOp {
+                    sent: c.sent,
+                    call: Some(c),
+                    path: file,
+                    does: Does::Write {
+                        value: None,
+                        over: None,
+                    },
+                    owed: None,
+                });
+            }
         }
     }
     // A list, a search and an archive read every file under their path: each is a read of every file
@@ -971,6 +1021,7 @@ fn by_file<'h>(ix: &'h Index<'h>) -> BTreeMap<&'h str, Vec<FileOp<'h>>> {
                 call: Some(c),
                 path: file,
                 does,
+                owed: None,
             });
         }
     }
@@ -981,6 +1032,7 @@ fn by_file<'h>(ix: &'h Index<'h>) -> BTreeMap<&'h str, Vec<FileOp<'h>>> {
                 call: None,
                 path,
                 does: Does::Read(value.as_deref()),
+                owed: None,
             });
         }
     }
@@ -1007,6 +1059,7 @@ fn p5_p6_files(ix: &Index<'_>, v: &mut Verdict) {
             call: None,
             path: file,
             does: Does::PowerLoss,
+            owed: None,
         }));
         // Each read in the order it was answered: the first that cannot be explained is the evidence.
         let mut reads: Vec<usize> = ops
@@ -1347,7 +1400,10 @@ fn p11_writes(ix: &Index<'_>, v: &mut Verdict) {
         // A delete or an upload between the two sights may have made another file.
         let remade = ix.calls.iter().any(|d| {
             let touches = match d.op {
-                Op::Delete { path } => ix.file(d.id, path) == file,
+                Op::Delete { path } => {
+                    let dir = ix.file(d.id, path);
+                    overlaps(dir, file) && file.starts_with(dir)
+                }
                 Op::Upload { files } => files.iter().any(|(p, _)| ix.file(d.id, p) == file),
                 _ => false,
             };

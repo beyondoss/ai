@@ -32,7 +32,7 @@ pub fn shard(text: &str) -> std::io::Result<(usize, usize)> {
 pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32, Tally)> {
     let mut tally = Tally::default();
     let reach = campaign::reach(c, &mut tally).await;
-    let plans = campaign::sweep_plans(&reach, shard);
+    let plans = c.sweep_plans(&reach, shard);
     let total = plans.len();
     println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
     let swept = Instant::now();
