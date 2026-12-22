@@ -1911,7 +1911,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or a failed archive upload over this path cannot yet be retired (execd keeps trying). Error codes: `overloaded`, `retiring`, `path_stuck`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1931,7 +1931,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "path_stuck"
             ]
           },
           "507": {
@@ -2041,7 +2042,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or a failed archive upload over this path cannot yet be retired (execd keeps trying). Error codes: `overloaded`, `retiring`, `path_stuck`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2061,7 +2062,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "path_stuck"
             ]
           }
         }
@@ -2720,7 +2722,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or a failed archive upload over this path cannot yet be retired (execd keeps trying). Error codes: `overloaded`, `retiring`, `path_stuck`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2740,7 +2742,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "path_stuck"
             ]
           },
           "507": {
@@ -3326,10 +3329,17 @@
             "items": {
               "type": "object",
               "properties": {
-                "pid": { "type": "integer" },
-                "argv0": { "type": "string" }
+                "pid": {
+                  "type": "integer"
+                },
+                "argv0": {
+                  "type": "string"
+                }
               },
-              "required": ["pid", "argv0"],
+              "required": [
+                "pid",
+                "argv0"
+              ],
               "additionalProperties": false
             }
           },

@@ -1106,22 +1106,58 @@ async fn a_left_record_does_not_remake_a_deleted_directory() {
     drop(e);
 }
 
-/// Neither the record nor the stage can be retired: the answer says so and the path stays locked, so nothing is
-/// written that the restart would undo.
+/// Neither the record nor the stage can be retired: the answer says so, a write that would wait on the path, or
+/// already does, is refused with the reason, and once the retirement works the path is writable again.
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upload_that_cannot_be_retired_keeps_its_path_locked() {
+async fn an_upload_that_cannot_be_retired_refuses_writes_until_it_is() {
     let up = Parked::new("archive_record_remove=fail\narchive_stage_retire=fail\n");
+    let waited = up.scratch.path().join("waited");
+    up.add_fault(&format!("lock_wait={}\n", waited.display()));
     let e = up.start(true);
     let mut sock = up.send_and_break(&e).await;
+    let (r, f2) = (rest(&e), up.target.join("b/f2"));
+    // One write is already waiting on the upload's lock when it gets stuck.
+    let queued = {
+        let (r, f2) = (r.clone(), f2.clone());
+        tokio::spawn(async move { put(&r, &f2, &[], b"NEWER").await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !waited.exists() {
+        assert!(Instant::now() < deadline, "the write never waited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     up.release();
     let (status, body) = answer_on(&mut sock).await;
     assert_eq!(status, 500, "{body}");
     let message = body["error"]["message"].as_str().unwrap();
-    assert!(message.contains("until execd restarts"), "{message}");
-    let (r, f2) = (rest(&e), up.target.join("b/f2"));
-    let held = tokio::time::timeout(Duration::from_secs(2), put(&r, &f2, &[], b"NEWER")).await;
-    assert!(held.is_err(), "a write got past the upload's lock");
+    assert!(message.contains("path_stuck"), "{message}");
+    let within = |w| tokio::time::timeout(Duration::from_secs(5), w);
+    let a = within(queued)
+        .await
+        .expect("the queued write was left hanging");
+    assert_error(&a.unwrap(), 503, "path_stuck");
+    let a = tokio::time::timeout(Duration::from_secs(5), put(&r, &f2, &[], b"NEWER"))
+        .await
+        .expect("a later write was left hanging");
+    assert_error(&a, 503, "path_stuck");
+    assert_eq!(up.records(), 1);
+
+    // The cause goes: the background retry retires the upload and lets the path go.
+    std::fs::remove_file(up.scratch.path().join("fault")).unwrap();
+    std::fs::remove_dir(&f2).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let a = put(&r, &f2, &[], b"NEWER").await;
+        if a.status == 201 {
+            break;
+        }
+        assert_error(&a, 503, "path_stuck");
+        assert!(Instant::now() < deadline, "the path was never unlocked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(up.records(), 0);
+    assert_eq!(stages(up.scratch.path()), Vec::<PathBuf>::new());
 }
 
 /// Execd dies after a step has failed and before the upload is retired: no answer was given, so the next start
@@ -1493,4 +1529,68 @@ async fn a_cut_archive_download_over_h2_never_reads_as_whole() {
         assert!(!status.success(), "a cut archive read as whole");
     }
     conn.abort();
+}
+
+/// A client taking 1 KiB a second is moving, and is not cut however many idle times pass; then it takes the rest.
+/// The socket accepts nothing more from execd in all that time: only what the peer acknowledges shows progress.
+/// Its segment size is small so that its window reopens many times in each idle time.
+async fn read_slowly_then_all(e: &Execd, path_and_query: &str) -> Vec<u8> {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    nix::sys::socket::setsockopt(&sock, nix::sys::socket::sockopt::TcpMaxSeg, &536).unwrap();
+    let mut s = sock.connect(e.addr.into()).await.unwrap();
+    let head = format!("GET {path_and_query} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    let mut piece = [0u8; 1024];
+    // Three and a half idle times of 8 s. The window reopens every few seconds here (a whole segment buffer at
+    // a time must be read before its space is given back), well inside each.
+    for _ in 0..28 {
+        s.read_exact(&mut piece).await.expect("cut while moving");
+        all.extend_from_slice(&piece);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(
+        !e.log().contains("kind=download_idle"),
+        "a moving download was cut: {}",
+        e.log()
+    );
+    tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut all))
+        .await
+        .expect("the rest of the body")
+        .unwrap();
+    all
+}
+
+fn slow_server(scratch: &Path) -> Execd {
+    let fault = scratch.join("fault");
+    std::fs::write(&fault, "body_idle=8000\n").unwrap();
+    Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_download_at_a_kibibyte_a_second_is_not_cut() {
+    const SIZE: usize = 16 << 20;
+    let scratch = tempfile::tempdir().unwrap();
+    let e = slow_server(scratch.path());
+    let big = e.dir.path().join("big");
+    std::fs::write(&big, vec![b'd'; SIZE]).unwrap();
+    let all = read_slowly_then_all(&e, &files_url(&big)).await;
+    let body = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert_eq!(all.len() - body, SIZE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_download_at_a_kibibyte_a_second_is_not_cut() {
+    let scratch = tempfile::tempdir().unwrap();
+    let e = slow_server(scratch.path());
+    let tree = e.dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("big"), vec![b'd'; 16 << 20]).unwrap();
+    let all = read_slowly_then_all(&e, &archive_url(&tree)).await;
+    assert!(all.len() > 16 << 20);
+    assert!(
+        all.ends_with(b"\r\n0\r\n\r\n"),
+        "the body did not end whole"
+    );
 }

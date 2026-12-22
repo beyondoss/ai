@@ -40,7 +40,7 @@ use super::files::{Sink, body_idle, upload_stalled};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
-use crate::http::{Body, CutConnection, Resp};
+use crate::http::{Body, Resp, Transport};
 use crate::proc;
 use journal::{ApplyError, Failed, Journal, Kill, Step, apply_command, command, run_cmd};
 
@@ -192,7 +192,7 @@ const HOLD: usize = 2048;
 
 async fn get(call: Call) -> Result<Resp, ApiError> {
     let abs = query_path(&call)?;
-    let cut = call.parts.extensions.get::<CutConnection>().cloned();
+    let conn = call.parts.extensions.get::<Transport>().cloned();
     let probe = abs.clone();
     let meta = blocking(move || std::fs::metadata(probe))
         .await?
@@ -239,7 +239,7 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
     first.truncate(n);
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
     // A client that takes nothing is cut off as a file download's is, and `tar` with it.
-    let sink = Sink::new(tx, cut);
+    let sink = Sink::new(tx, conn);
     tokio::spawn(async move {
         let mut held = first;
         // Where the bytes already sent leave the stream, so a failure can end it as no tar reads as whole.
@@ -326,14 +326,15 @@ struct Upload {
 }
 
 fn abandon(
-    stage: &Path,
+    stage: PathBuf,
     journal: Option<Journal>,
     lock: Option<PathGuard>,
     held: Option<crate::Held>,
 ) {
-    let retired = journal::retire(stage, journal.as_ref().map(Journal::file));
+    let record = journal.as_ref().map(|j| j.file().to_path_buf());
+    let retired = journal::retire(&stage, record.as_deref());
     if let Some(lock) = lock {
-        journal::release(lock, &retired);
+        journal::release(lock, &retired, stage, record);
     }
     drop(held);
 }
@@ -347,7 +348,7 @@ impl Upload {
             self.lock.take(),
             self.held.take(),
         );
-        let _ = blocking(move || abandon(&stage, journal, lock, held)).await;
+        let _ = blocking(move || abandon(stage, journal, lock, held)).await;
     }
 }
 
@@ -365,7 +366,7 @@ impl Drop for Upload {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return; // the runtime is gone: the journal (if any) is for the next start
         };
-        rt.spawn_blocking(move || abandon(&stage, journal, lock, held));
+        rt.spawn_blocking(move || abandon(stage, journal, lock, held));
     }
 }
 
@@ -384,7 +385,7 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     let (anchor, rest, lock) = loop {
         let (anchor, rest) = split(&abs).await?;
         let key = join(&anchor, &rest);
-        let lock = pathlock::lock(&key).await;
+        let lock = pathlock::lock(&key).await?;
         let (a2, r2) = split(&abs).await?;
         if join(&a2, &r2) == key {
             break (a2, r2, lock);
@@ -690,8 +691,8 @@ fn apply_failed(f: Failed) -> ApiError {
         "part of it is in place"
     };
     let kept = if f.kept {
-        "; execd could not retire the record of this upload, so writes under the path wait until execd \
-         restarts and applies it"
+        "; execd cannot yet retire the record of this upload, so writes under the path are refused \
+         (`path_stuck`) until it can; a restart before then applies the rest"
     } else {
         " and the rest will not be applied: upload it again"
     };

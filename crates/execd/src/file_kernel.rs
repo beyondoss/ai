@@ -126,6 +126,8 @@ pub struct LockTable {
     /// `(ticket, path)`, in arrival order.
     waiting: Vec<(u64, std::path::PathBuf)>,
     next: u64,
+    /// Held paths whose release waits on execd's own repair ([`stick`](Self::stick)).
+    stuck: Vec<std::path::PathBuf>,
 }
 
 impl LockTable {
@@ -135,6 +137,7 @@ impl LockTable {
             held: Vec::new(),
             waiting: Vec::new(),
             next: 0,
+            stuck: Vec::new(),
         }
     }
 
@@ -173,8 +176,23 @@ impl LockTable {
         self.held.push(path.to_path_buf());
     }
 
+    /// Mark a held `path` as one that may stay held for long: who would wait for it is told instead
+    /// ([`is_stuck`](Self::is_stuck)). Its release clears the mark.
+    pub fn stick(&mut self, path: &std::path::Path) {
+        self.stuck.push(path.to_path_buf());
+    }
+
+    /// Whether asking for `want` would wait on a stuck path.
+    #[must_use]
+    pub fn is_stuck(&self, want: &std::path::Path) -> bool {
+        self.stuck.iter().any(|s| lock_conflict(s, want))
+    }
+
     /// Release one hold of `path`.
     pub fn release(&mut self, path: &std::path::Path) {
+        if let Some(i) = self.stuck.iter().position(|p| p == path) {
+            self.stuck.swap_remove(i);
+        }
         if let Some(i) = self.held.iter().position(|p| p == path) {
             self.held.swap_remove(i);
         }

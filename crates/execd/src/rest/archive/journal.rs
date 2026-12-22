@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -239,7 +240,7 @@ pub(super) enum ApplyError {
 pub(super) struct Failed {
     pub error: ApplyError,
     pub report: Report,
-    /// The upload could not be retired: the path is still locked, and a restart runs it.
+    /// The upload could not be retired yet: its path is still locked, and until it is a restart runs it.
     pub kept: bool,
 }
 
@@ -262,14 +263,15 @@ pub(super) async fn finish(
         // Read while the stage is there: it is the evidence.
         let report = broke.then(|| report(&steps));
         let r = retire(&stage, record.as_deref());
+        release(lock, &r, stage, record);
         (report.unwrap_or_default(), r)
     })
     .await;
+    // A cleanup that panicked: nothing is known to be retired.
     let (report, retired) = ended.unwrap_or_else(|e| {
         crate::log_error!("archive cleanup did not run: {e}");
         (Report::default(), Retired { replayable: true })
     });
-    release(lock, &retired);
     match failed {
         None => Ok(()),
         Some(error) => Err(Failed {
@@ -280,16 +282,36 @@ pub(super) async fn finish(
     }
 }
 
-/// Release the path's lock, unless a restart would still run this upload: then it is held for the life of this
-/// execd, so nothing is written that the replay would undo.
-pub(super) fn release(lock: PathGuard, r: &Retired) {
-    if r.replayable {
-        crate::log_error!(
-            "archive upload cannot be retired: its path stays locked until execd restarts and finishes it"
-        );
-        std::mem::forget(lock);
+/// Release the path's lock, unless a restart would still run this upload: then the path stays locked, refusing
+/// whoever would wait for it, while a task goes on retiring the upload. Called in the runtime or on its pool.
+pub(super) fn release(lock: PathGuard, r: &Retired, stage: PathBuf, record: Option<PathBuf>) {
+    if !r.replayable {
+        return;
     }
+    crate::log_error!(
+        "archive upload cannot be retired: its path refuses writes until it can be stage={}",
+        stage.display()
+    );
+    lock.stick();
+    tokio::spawn(async move {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(wait).await;
+            let (stage, record) = (stage.clone(), record.clone());
+            let retired =
+                tokio::task::spawn_blocking(move || retire(&stage, record.as_deref())).await;
+            if retired.is_ok_and(|r| !r.replayable) {
+                break;
+            }
+            wait = (wait * 2).min(RETIRE_WAIT_MAX);
+        }
+        crate::log_warn!("archive upload retired at last: its path is unlocked");
+        drop(lock);
+    });
 }
+
+/// The longest wait between tries to retire an upload.
+const RETIRE_WAIT_MAX: Duration = Duration::from_secs(60);
 
 /// The arguments of the `sh` that applies `steps`: one `sh` over a chunk, its arguments the steps. It stops at
 /// the first step that fails.

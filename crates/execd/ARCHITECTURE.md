@@ -158,7 +158,7 @@ up; any non-empty frame restarts the clock, so a slow upload that moves is never
 run-as helper is fed by a task too, under the same clock.
 
 A read's thread reads and hands over 256 KiB pieces while the client keeps up (one visit, no handing between threads); when a
-piece is not taken within 10 ms the thread goes back to the pool and a task waits, then takes a thread again for the rest. A client that takes no piece for 60 s is cut off (`files kind=download_idle`): the
+piece is not taken within 10 ms the thread goes back to the pool and a task waits, then takes a thread again for the rest. A client whose connection takes nothing for 60 s is cut off (`files kind=download_idle`): the
 body ends short of its `Content-Length`, and an HTTP/1.1 connection, which writes nothing until its client reads, is closed
 (`http::CutConnection`). An HTTP/2 connection is not, for the sake of its other streams: the stalled stream stays until its
 client reads or resets it. The measure is a whole piece plus what the kernel buffers, so a client must take some tens of KiB a
@@ -184,12 +184,21 @@ entries in depth-first order sorted by name, as `ignore` does; search matches wi
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
 
+**Download progress** (`files::Sink`, file and archive reads). The idle time is not per piece handed to hyper, which a slow client
+takes minutes over: it expires only when the connection's peer has taken nothing for all of it. `http::Transport` measures that as
+the bytes the socket accepted (a counting wrapper on it) less the bytes it holds unacknowledged (`tx_queue` in `/proc/net/tcp{,6}`,
+read only while a piece has waited a quarter of the idle time); accepted bytes alone move only when a third of the send buffer has
+drained. A peer's kernel gives room back a buffered packet at a time (up to 64 KiB), so a client is safe if it takes that much each
+idle time: at 60 s, about 1 KiB a second in the worst case. The measure
+is the connection's: on HTTP/2 another stream's progress keeps a stalled one waiting. Uploads need none of this: their idle time
+restarts on every read of the body (on HTTP/2, every `DATA` frame).
+
 ### Archive (`rest/archive.rs`, K5)
 
 `GET /v1/files/archive?path=` runs `tar -cf -` as the run-as identity (`command` in `archive/journal.rs` wraps through `RunAs::wrap`, as
 every command is) and streams its stdout, chunked. The `200` waits for the first block, so a path `tar` cannot enter answers `403`/`404`.
 A failure after that cannot change the sent status, so the last 2 KiB of the stream are held until `tar` exits 0 (or 1, "a file changed
-as it was read"). A client that takes nothing for 60 s is cut off (`files::Sink`, as a file download is): `tar` is
+as it was read"). A client whose connection takes nothing for 60 s is cut off (`files::Sink`, as a file download is): `tar` is
 killed and an HTTP/1.1 connection closed. On any other exit the held tail is dropped and the stream ends in a `0xFF` block when it stands at a header
 (`tarcheck::Tracker`), or simply stops inside a member's data: both fail a client's `tar -x`.
 
@@ -232,7 +241,11 @@ the end of an upload against crashes and a record that cannot be removed). So:
 | before the commit                                                                                                            | removes the stage; the target is untouched                                                 |
 | during the apply, or after a step failed and before the stage was renamed (no answer was given, the lock was never released) | rolls the apply forward (a failure there ends it, logged with `applied` and `not_applied`) |
 | after the stage was renamed, or with a record that could not be removed                                                      | runs nothing; cleans up                                                                    |
-| neither the rename nor the record's removal works                                                                            | the path stays locked until the restart, and the answer says so                            |
+| neither the rename nor the record's removal works                                                                            | if execd dies meanwhile, rolls it forward                                                  |
+
+An upload that neither step can retire keeps its path's lock, **stuck**: a write, delete or upload that would wait on it, or already
+does, is `503 path_stuck` (`pathlock::PathGuard::stick`), and a task retries the retirement (1 s, doubling to 60 s) until it works and
+the lock is released.
 
 Before the commit any failure, or the client leaving (the future dropping), retires the stage and the journal, then releases the lock,
 so the target is as it was. Without `EXECD_STATE_DIR` there is no journal, and a crash mid-apply leaves the apply as far as it got.

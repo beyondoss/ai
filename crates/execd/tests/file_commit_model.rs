@@ -498,6 +498,8 @@ mod replay {
         /// the record is gone) removed in place.
         Retire,
         RenameFails,
+        /// The background task tries to retire a stuck upload again (`journal::release`).
+        Retry,
         /// The record is removed, or cannot be.
         Remove(bool),
         /// The answer goes out and the lock is released.
@@ -541,8 +543,10 @@ mod replay {
                     } else if s.stage {
                         out.push(A::Retire);
                     }
-                    // With its record and its stage both left, the lock is never released.
-                    if !(s.record && s.stage) {
+                    // With its record and its stage both left, the lock is held and the retirement tried again.
+                    if s.record && s.stage {
+                        out.push(A::Retry);
+                    } else {
                         out.push(A::Release);
                     }
                 }
@@ -556,6 +560,7 @@ mod replay {
             match a {
                 A::Retire => n.stage = false,
                 A::RenameFails => n.rename_failed = true,
+                A::Retry => n.rename_failed = false,
                 A::Remove(ok) => n.record = !ok,
                 A::Release => n.locked = false,
                 A::Write => n.newer = true,
