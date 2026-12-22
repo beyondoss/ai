@@ -1180,7 +1180,7 @@ mod tests {
             streams: 0,
             idem: None,
             tombstoned: false,
-            unsynced: None,
+            unsynced: false,
         };
         job.push(b"abc\n", false);
         job
