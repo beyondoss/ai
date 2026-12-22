@@ -34,7 +34,7 @@ pub fn keep_due(age_ms: u64, kept: bool, ended: bool) -> (due: bool)
         // Never twice, never for an ended command.
         kept ==> !due,
         ended ==> !due,
-        // Liveness: a live, unkept command that has reached KEEP_AFTER_MS is kept.
+        // Liveness: a live, unvouched command that has reached KEEP_AFTER_MS is kept.
         (!kept && !ended && age_ms >= KEEP_AFTER_MS) ==> due,
 {
     if cfg!(feature = "mut_keep_early") {

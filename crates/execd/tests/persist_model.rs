@@ -58,7 +58,7 @@ struct Job {
     /// Its end's output sync is still to run.
     owed: bool,
     /// A sync of its output failed.
-    unkept: bool,
+    unvouched: bool,
     /// A previous execd spawned it: its status does not arrive here.
     adopted: bool,
 }
@@ -152,7 +152,7 @@ fn row(j: &Job, boot: u8) -> Row {
         _ => None,
     };
     let notify = kernel::notify_record(j.k.notify, j.notify_lost);
-    let says = persist::says_ended(j.owed, j.unkept, false);
+    let says = persist::says_ended(j.owed, j.unvouched, false);
     let code = match (&j.k.phase, ended) {
         (_, Some(code)) if says => Some(code),
         (_, Some(code)) => persist::unended_status(code),
@@ -251,13 +251,13 @@ fn restart(s: &mut St) {
         let alive = kernel::alive_in_boot(same_boot, !r.ended && s.running);
         let (k, how, _) = kernel::recover(was, alive, Keeper::NotTerminal, 1, false);
         if how != Recovery::Drop {
-            let unkept = persist::found_over_unkept(r.ended, k.ended(), true);
+            let unvouched = persist::found_over_unvouched(r.ended, k.ended(), true);
             e.job = Some(Job {
                 k,
                 notify_lost: r.notify,
                 // `recover` syncs it all the same.
-                owed: unkept,
-                unkept,
+                owed: unvouched,
+                unvouched,
                 adopted: true,
             });
         }
@@ -367,7 +367,7 @@ impl Model for Persists {
                     k,
                     notify_lost: false,
                     owed: false,
-                    unkept: false,
+                    unvouched: false,
                     adopted: false,
                 });
                 e.save_due = true;
@@ -415,7 +415,7 @@ impl Model for Persists {
                 let e = s.execd.as_mut()?;
                 let j = e.job.as_mut()?;
                 j.owed = false;
-                j.unkept |= !ok;
+                j.unvouched |= !ok;
                 e.save_due = true;
             }
             A::PassBegin => {
@@ -506,7 +506,7 @@ impl Model for Persists {
                     // Said ended only over output that is on the disk, and said so wherever this execd saw it
                     // end and every sync of it succeeded.
                     && (!r.ended || (ended.is_some() && s.out_disk))
-                    && (r.ended || ended.is_none() || j.unkept)
+                    && (r.ended || ended.is_none() || j.unvouched)
                     && ended.is_none_or(|c| r.code.unwrap_or(kernel::LOST_CODE) == c)
             }),
             Property::sometimes("a log is cut short", |_, s: &St| s.cache.torn),
@@ -561,7 +561,7 @@ fn the_mutation_turns_a_property_red() {
             "a status vouches",
         ),
         (
-            cfg!(feature = "mut_unkept_output_ended"),
+            cfg!(feature = "mut_unvouched_output_ended"),
             "a status vouches",
         ),
         (
@@ -612,7 +612,7 @@ fn production_calls_the_kernel() {
     for needle in [
         "persist::says_ended(",
         "persist::status_stands(",
-        "persist::found_over_unkept(",
+        "persist::found_over_unvouched(",
     ] {
         assert!(jobs.contains(needle), "jobs.rs no longer calls {needle}");
     }

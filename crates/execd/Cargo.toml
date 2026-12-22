@@ -481,8 +481,8 @@ mut_ledger_appends_after_failure = [
 mut_ledger_sync_clears_debt = [
   "beyond-execd-jobs/mut_ledger_sync_clears_debt",
 ] # a later sync pass clears a failure nothing has rewritten
-mut_unkept_output_ended = [
-  "beyond-execd-jobs/mut_unkept_output_ended",
+mut_unvouched_output_ended = [
+  "beyond-execd-jobs/mut_unvouched_output_ended",
 ] # an output whose sync failed is vouched for again
 mut_ledger_sync_skipped = [
   "beyond-execd-jobs/mut_ledger_sync_skipped",

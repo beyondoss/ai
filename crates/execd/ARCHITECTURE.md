@@ -967,7 +967,7 @@ lock: reads go on, and a removal or the retention unlinks only after it. The ret
 
 **A job a restart finds over** (its processes died while no execd watched them, or the one that did died before its row
 said ended) has output nothing vouches for. The server answers that it ended at once and syncs the output, but **no row
-says it ended** (`persist::found_over_unkept`): the dead execd may have seen a sync of it fail, and after a failed
+says it ended** (`persist::found_over_unvouched`): the dead execd may have seen a sync of it fail, and after a failed
 `fsync` another one succeeds and writes nothing. So a machine crash later brings it back as lost (`-1`), whatever status
 its row carried, with the output the sync could put down.
 
@@ -990,7 +990,7 @@ machine, and checks that whatever a caller was told reaches the disk or is said 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
 execd starts (`sync.shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
 `mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
-`mut_recover_trusts_unsynced_status`, `mut_recover_vouches_found_over`, `mut_unkept_output_ended`,
+`mut_recover_trusts_unsynced_status`, `mut_recover_vouches_found_over`, `mut_unvouched_output_ended`,
 `mut_ledger_appends_after_restart`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
 
 ### A job's output is kept in files; a shutdown leaves its groups (S1-S5)

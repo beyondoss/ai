@@ -133,8 +133,8 @@ pub(crate) struct Job {
     /// ([`Entry::unended`]), so no durable row says ended ahead of the output, and the retention leaves it.
     unsynced: bool,
     /// The ledger never vouches for its output: a sync of it failed, or a restart found it over
-    /// (`persist::found_over_unkept`).
-    unkept: bool,
+    /// (`persist::found_over_unvouched`).
+    unvouched: bool,
     /// An unkeyed start with no cgroup, whose row is saved before its spawn (`kernel::fence::unnamed_intent`).
     intent: bool,
 }
@@ -363,7 +363,7 @@ impl Jobs {
                     j.lost,
                 )?;
                 Some(
-                    if kernel::persist::says_ended(j.unsynced, j.unkept, j.tombstoned) {
+                    if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
                         row
                     } else {
                         row.unended()
@@ -2907,7 +2907,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             keeper: None,
                             pipes_lost: false,
                             unsynced: false,
-                            unkept: false,
+                            unvouched: false,
                             intent: false,
                         }));
                         map.insert(key.clone(), cell.clone());
@@ -4221,7 +4221,7 @@ async fn settle(ctx: &Arc<Ctx>, cell: &JobCell) {
     fault::point_blocking(At::EndOutputSynced, Who::Mark(&point_mark(cell)));
     let held = {
         let mut j = locked(cell);
-        j.unkept |= !kept;
+        j.unvouched |= !kept;
         std::mem::take(&mut j.unsynced)
     };
     if held {
@@ -4471,7 +4471,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         let tombstoned = e.out.is_some();
         // A job this restart found over, whose output no one has synced ([`Job::unsynced`]).
         // Its output is synced all the same (the task below), and it is vetoed from retention until then.
-        let unkept = kernel::persist::found_over_unkept(
+        let unvouched = kernel::persist::found_over_unvouched(
             matches!(e.phase, Saved::Ended),
             state.ended(),
             spool.is_some(),
@@ -4549,8 +4549,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             tombstoned,
             keeper,
             pipes_lost,
-            unsynced: unkept,
-            unkept,
+            unsynced: unvouched,
+            unvouched,
             intent: false,
         }));
         {
@@ -4915,7 +4915,7 @@ async fn stream_job(
     }
     // The connection is gone before the job's end: a held job nobody kept dies with it. Not when it
     // went because execd is stopping and the kernel leaves this job's group alone (S3): the next
-    // execd finds the unkept held start in the ledger and ends it as any disconnect does.
+    // execd finds the unvouched held start in the ledger and ends it as any disconnect does.
     let stopping = ctx.restarting.load(Ordering::Acquire)
         && !ctx.groups.at_shutdown(Kind::Job, kernel::Stop::Hup).signal;
     if hold
@@ -5242,7 +5242,7 @@ mod retention_policy_tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
-            unkept: false,
+            unvouched: false,
             intent: false,
         }
     }
@@ -5658,7 +5658,7 @@ mod answer_tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
-            unkept: false,
+            unvouched: false,
             intent: false,
         }
     }

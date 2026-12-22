@@ -186,6 +186,6 @@ mut_recover_trusts_unsynced_status = [] # another boot's restart trusts an unsyn
 mut_recover_vouches_found_over = [] # a restart vouches for a job it found over (PS8)
 mut_ledger_appends_after_failure = [] # a log a write or sync failed on is appended to (PS1)
 mut_ledger_sync_clears_debt = [] # a later pass clears a failed sync nothing rewrote (PS4)
-mut_unkept_output_ended = [] # a row says ended over output whose sync failed (PS6)
+mut_unvouched_output_ended = [] # a row says ended over output whose sync failed (PS6)
 mut_ledger_appends_after_restart = [] # a restart appends to the log it read (PS2)
 mut_unfenced_start_unnamed = [] # an unkeyed start with no cgroup writes nothing before its spawn (F6)

@@ -104,17 +104,17 @@ pub fn retries(unwritten: bool, unsynced: bool) -> (r: bool)
 }
 
 /// PS6: whether the row of a job that has ended may say so. `owed`: its output's sync has not run yet.
-/// `unkept`: a sync of it failed, after which no later one proves anything. A tombstone holds no output to
+/// `unvouched`: a sync of it failed, after which no later one proves anything. A tombstone holds no output to
 /// protect.
-pub fn says_ended(owed: bool, unkept: bool, tombstoned: bool) -> (r: bool)
+pub fn says_ended(owed: bool, unvouched: bool, tombstoned: bool) -> (r: bool)
     ensures
-        r == (tombstoned || (!owed && !unkept)),
+        r == (tombstoned || (!owed && !unvouched)),
 {
     if cfg!(feature = "mut_end_before_output_synced") {
         return true;
     }
-    let unkept = unkept && !cfg!(feature = "mut_unkept_output_ended");
-    tombstoned || (!owed && !unkept)
+    let unvouched = unvouched && !cfg!(feature = "mut_unvouched_output_ended");
+    tombstoned || (!owed && !unvouched)
 }
 
 /// PS6: the status a row that may not yet say ended carries: the one announced, none for a lost one (`lost`
@@ -149,7 +149,7 @@ pub fn status_stands(saved_running: bool, same_boot: bool, has_code: bool) -> (r
 /// PS8: whether a job a restart found over is never vouched for. Its row did not say ended, so nothing says
 /// whether a sync of its output had already failed, and after a failed `fsync` another one succeeds and writes
 /// nothing. Its row never says ended: a machine crash then loses the job and says so.
-pub fn found_over_unkept(saved_ended: bool, ended: bool, has_output: bool) -> (r: bool)
+pub fn found_over_unvouched(saved_ended: bool, ended: bool, has_output: bool) -> (r: bool)
     ensures
         r == (!saved_ended && ended && has_output),
 {
