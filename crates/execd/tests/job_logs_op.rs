@@ -807,7 +807,7 @@ async fn p11_a_cursor_names_only_the_runs_still_open() {
     let g = logs(a, json!({ "scope": "s" })).await;
     assert_eq!(g.lines.len(), 20);
     let doc = cursor_doc(g.cursor.as_deref().unwrap());
-    assert_eq!(doc["v"], 3);
+    assert_eq!(doc["v"], 4);
     assert_eq!(doc["o"], json!([]), "{doc}");
     start(a, "live", "echo y; exec sleep 60").await;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -936,7 +936,7 @@ fn entries(body: &str) -> Vec<Value> {
 }
 
 /// P4, P9: `tail: n` is every entry of the read from the oldest of the newest `n` lines on, and everything when
-/// there are fewer than `n` lines; the cursor continues after it.
+/// there are no more than `n` lines; the cursor continues after it.
 #[tokio::test]
 async fn p4_tail_is_the_newest_n_of_the_list() {
     let execd = Execd::start(&[], &[]);
@@ -953,7 +953,7 @@ async fn p4_tail_is_the_newest_n_of_the_list() {
     for n in [1usize, 7, 500, 803, 10_000] {
         let t = logs(a, json!({ "scope": "s", "tail": n })).await;
         newest(&full.lines, &t.lines, n);
-        let from = if n > full.lines.len() {
+        let from = if n >= full.lines.len() {
             0
         } else {
             let oldest = &full.lines[full.lines.len() - n];
@@ -1097,7 +1097,8 @@ async fn tail_of_a_job_that_never_stops_writing_ends() {
 }
 
 /// An evicted range inside the tail is one `gap`, as in a read from the start; one older than every line of the
-/// tail is not said. The tail reaches it exactly when it asks for more lines than are held after it.
+/// tail is not said. The tail reaches it exactly when no older line is left for a page before it to carry it: it
+/// asks for at least the lines held after it.
 #[tokio::test]
 async fn tail_says_a_gap_only_when_it_reaches_it() {
     let execd = Execd::start(&[], &[]);
@@ -1116,7 +1117,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     for (n, told) in [
         (1, false),
         (held - 1, false),
-        (held, false),
+        (held, true),
         (held + 1, true),
     ] {
         let mut t = q.clone();
