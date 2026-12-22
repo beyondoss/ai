@@ -28,6 +28,15 @@ something was not run or not judged. 4: the director failed.
 | `campaign` | Many plans at once: reach, sweep, seeds, hunt, replay                |
 | `main`     | The commands                                                         |
 
+`--files`, on `sweep`, `run` and `hunt`, keeps to file operations. The file bugs of the catalogue
+that are cargo features of execd, each found by `hunt --files`:
+
+| Feature                      | Bug                                                   | Judged by |
+| ---------------------------- | ----------------------------------------------------- | --------- |
+| `mut_upload_failed_kept`     | A failed archive apply is run again at the next start | P6        |
+| `mut_lock_key_textual`       | Two spellings of one file have two locks              | P5        |
+| `mut_upload_crash_forgotten` | A restart does not finish an interrupted apply        | P5        |
+
 ## What it cannot do
 
 - **Step the clock.** One process's wall clock cannot be moved without the machine's, so `StepClock` is
