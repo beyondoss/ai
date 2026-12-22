@@ -308,15 +308,16 @@ impl Tail {
     }
 
     /// Read both files, a buffer from each in turn so neither starves the other, and hand each
-    /// piece to `sink` (`stderr` for the `err` file). `sink` returns `false` to stop (the job is
-    /// gone); then so does this. At most `rounds` rounds per call, so a job writing flat out gives
+    /// piece to `sink` (`stderr` for the `err` file). `sink` answers [`Took::Gone`] to stop (the job
+    /// is gone); then so does this. A piece is returned to the filesystem only when `sink` says
+    /// the ring and journal hold it ([`Took::Held`]). At most `rounds` rounds per call, so a job writing flat out gives
     /// the caller a turn between batches.
     /// Blocking: the sink writes the ring's chunks and journal,
     /// and this punches the files.
     pub fn drain_batch(
         &mut self,
         rounds: usize,
-        mut sink: impl FnMut(&[u8], bool) -> bool,
+        mut sink: impl FnMut(&[u8], bool) -> Took,
     ) -> Drained {
         for _ in 0..rounds {
             // A read that filled its buffer may have left bytes behind; one that did not reached the
@@ -338,10 +339,13 @@ impl Tail {
                 }
                 full |= n == self.buf.len();
                 s.off += n as u64;
-                if !sink(&self.buf[..n], i == 1) {
-                    return Drained::Stopped;
+                match sink(&self.buf[..n], i == 1) {
+                    Took::Held => s.punch(&mut self.warned),
+                    // The journal does not hold it: the spool file stays the byte's home until a
+                    // rewrite does, and the next piece it takes punches up to here.
+                    Took::Unheld => {}
+                    Took::Gone => return Drained::Stopped,
                 }
-                s.punch(&mut self.warned);
             }
             if !full {
                 return Drained::Idle;
@@ -349,6 +353,17 @@ impl Tail {
         }
         Drained::More
     }
+}
+
+/// What [`Tail::drain_batch`]'s sink did with a piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Took {
+    /// The ring and the journal hold it: the spool may give its bytes back.
+    Held,
+    /// The ring holds it and the journal does not: the spool keeps its bytes.
+    Unheld,
+    /// The job is gone: stop.
+    Gone,
 }
 
 /// How [`Tail::drain_batch`] ended. `Stopped` is also what a panicking batch counts as.
@@ -396,6 +411,9 @@ pub(crate) struct Journal {
     pieces: std::collections::VecDeque<(bool, Vec<u8>)>,
     held: usize,
     warned: bool,
+    /// A write failed: the file may end in a fragment, or lack pieces, so it is rewritten whole
+    /// before anything is appended to it.
+    broken: bool,
     buf: Vec<u8>,
 }
 
@@ -419,6 +437,7 @@ impl Journal {
             pieces: pieces.into(),
             held,
             warned: false,
+            broken: false,
             buf: Vec::new(),
         };
         j.trim_to(ring_tail);
@@ -446,32 +465,51 @@ impl Journal {
     }
 
     /// `data` was ring-ed (from stderr when `stderr`) and the ring's unfinished chunk is now
-    /// `ring_tail` bytes: append it, or, when the ring flushed a chunk, replace the journal with
-    /// the unfinished chunk's last `ring_tail` bytes.
-    pub fn record(&mut self, stderr: bool, data: &[u8], ring_tail: usize) {
+    /// `ring_tail` bytes: append it, or, when the ring flushed a chunk or the last write failed,
+    /// replace the journal with the unfinished chunk's last `ring_tail` bytes. `false`: the file
+    /// does not hold what was recorded (logged once), so the spool must keep the bytes.
+    pub fn record(&mut self, stderr: bool, data: &[u8], ring_tail: usize) -> bool {
         self.pieces.push_back((stderr, data.to_vec()));
         self.held += data.len();
-        let r = if ring_tail == self.held {
+        let append = ring_tail == self.held
+            && (!self.broken || cfg!(feature = "mut_journal_appends_behind_fragment"));
+        let r = if append {
             self.buf.clear();
             self.buf.push(u8::from(stderr));
             self.buf
                 .extend_from_slice(&(data.len() as u32).to_le_bytes());
             self.buf.extend_from_slice(data);
-            self.file.write_all(&self.buf)
+            self.append()
         } else {
             self.trim_to(ring_tail);
             self.rewrite()
         };
+        self.broken = r.is_err();
         if let Err(e) = r
             && !self.warned
         {
             self.warned = true;
             crate::log_warn!("cannot journal a job's output; a crash may lose its offsets: {e}");
         }
+        !self.broken || cfg!(feature = "mut_journal_punches_while_broken")
+    }
+
+    /// Append the record in `buf`.
+    fn append(&mut self) -> io::Result<()> {
+        // A test's short write (`EXECD_TEST_FAULT`): half the record lands, then the disk refuses.
+        if crate::fault::at("journal_write").is_some() {
+            self.file.write_all(&self.buf[..self.buf.len() / 2])?;
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        self.file.write_all(&self.buf)
     }
 
     /// Replace the file with the header and the pieces, atomically.
     fn rewrite(&mut self) -> io::Result<()> {
+        // A test's full disk: no file can be written whole either.
+        if crate::fault::at("journal_write").as_deref() == Some("full") {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
         let tmp = self.dir.join("journal.new");
         let _ = fs::remove_file(&tmp);
         let mut f = OpenOptions::new()

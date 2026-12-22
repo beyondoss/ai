@@ -38,6 +38,7 @@ variables alone ([Configuration](#configuration)).
 | `src/exec.rs`                  | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                                                                                                                   |
 | `src/jobs.rs`                  | jobs: the table, the supervisor, job streams                                                                                                                                                                                                                                                |
 | `src/jobs/logs.rs`             | the `logs` op (ADR 0005, T1b): the named jobs' output as lines, merged by `execd_jobs::logs::merge_pick`, filtered, resumed through `cursor_resume`, followed on the table's change signal; a follower gives its request's count back (`http::Hold`)                                        |
+| `src/jobs/output.rs`           | a job's output and its lock: ring, time index, journal and spool under one owner, never locked with a cell's lock held                                                                                                                                                                      |
 | `src/ring.rs`                  | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                                                                                                                  |
 | `src/times.rs`                 | a job's time index: for each read its tail made, the ring offset of its first byte and the unix time; a line's time is that of the read that delivered its first byte (ADR 0005, L3)                                                                                                        |
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
@@ -877,14 +878,56 @@ exits or the group empties, everything written is already in the files, so execd
 that holds the output open past its job's end costs nothing. A restarted execd opens a recovered job's files and reads from the
 exact byte it stopped at (X1-X3, below), so what the job wrote while execd was down, on each stream and labelled, is read back.
 
+**A job's output has its own lock, and no I/O happens under a cell's** (`jobs/output.rs`). The ring, the time index, the journal and the spool
+are one `Output` behind an async mutex. The job's cell keeps only memory: the kernel state, the streams, and the output's `out_base` and `out_end` as
+last published. **Lock order: map, then cell; output, then cell; a cell's lock is a leaf** (nothing holding a cell or the map takes an output).
+The runtime thread only ever _awaits_ an output lock; only a thread of its own blocks on it (`output::try_thread`). Where no
+thread can be made (a process at its limit) the runtime does the work itself so that a job can still end, with the lock awaited
+first and the tail's only tried: it never blocks on a lock a waiting reader needs the runtime to release. This matters because the one runtime
+thread takes every cell's lock (`Jobs::alive`, `list`): a write that never returned under a cell would stop the whole server.
+
+- The tail takes the output, asks the kernel's `Push` of the cell, lets the cell go, writes times, ring and journal, then publishes `out_base` and
+  `out_end` to the cell. Publishing comes after the journal, so no client learns of a byte a restart could put at another offset, and a published
+  `out_end` always has its bytes behind it.
+- `read`, a stream and `logs` answer from the cell alone when there are no bytes to send. Otherwise they await the output and look at the cell
+  again (under the output's lock its numbers are the ring's). Bytes in the unfinished chunk are copied on the runtime; a window with bytes on
+  disk is read on a thread of its own (`output::read`), and a stream reads up to 512 KiB a hop (`READ_AHEAD`) and cuts its frames from
+  that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is stuck waits, and only it does; a stream keeps
+  sending heartbeats while it waits.
+- A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
+  lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
+
+**The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that job's output lock and no cell's, on a
+thread of its own, after its sync turn is taken. A removal and the retention delete under the same lock, so neither takes the
+files from under it (`a_removal_waits_for_an_output_sync_in_flight`, red under `mut_output_sync_unlocked`); a read of that job's
+bytes waits for it. With no thread to sync on it is a failed sync (logged, counted), never an `fsync` on the runtime.
+
+`tests/faults.rs` holds one job's journal write, chunk write and chunk read and is served `list`, another job's `read` and `/livez`
+(`a_stuck_journal_write_does_not_stall_list_or_another_jobs_read`, `..._chunk_write_...`, `..._chunk_read_...`, the last red under
+`mut_ring_read_inline`).
+
+Measured (release builds, one 8-CPU builder, both sides alternating, medians of 5 rounds of `benches/jobs_io.py` and
+`benches/jobs_first_byte.py`): write to an attached client p50/p95 0.49/0.68 ms before and 0.46/0.72 after; `read` of 8 MiB 232 and
+229 MB/s; `true` while 16 jobs write flat out p99 1.04 and 1.01 ms. `attach` from the oldest offset is slower, 1,240 to 1,090 MB/s
+(-12%): the bytes on disk are now read on another thread and cross to the runtime's core. The live path adds no copy and no
+allocation a piece; a stream catching up holds one read of up to 512 KiB.
+
 **Resuming at an offset (X1-X3).** Each ledger entry names its job's spool directory (`spool`), and in it, beside the two files,
 are the ring's chunks (`ring/chunks`, one file: see "One file a job's chunks" below) and `journal`: the cursors of `out` and `err` at its start, then every piece execd consumed
 and has not yet written to a chunk, in the order it ring-ed it, with its stream. It is appended before the bytes read are returned
 to the filesystem and replaced (written aside, renamed) whenever the ring flushes a chunk, so it never holds more than the
-unfinished chunk and a byte is always in a spool file or the journal. A batch holds the job's cell lock from the kernel's `Push` through the
-journal write, and a removal (`let_go`) takes that lock before the job's directory is deleted, so no journal write runs against a directory being
-removed: a write that did could re-create `journal` after `remove_dir_all` had listed it and leave the directory behind
-(`a_removal_waits_for_the_journal_write_of_a_batch_in_flight`). A restarted execd takes the chunks, then replays the
+unfinished chunk and a byte is always in a spool file or the journal. A batch holds the job's **output** lock from before the kernel's `Push`
+through the journal write, and a removal marks the job (`let_go`) and then deletes its directory under that lock (`output::delete`), so no journal
+write runs against a directory being removed: a write that did could re-create `journal` after `remove_dir_all` had listed it and leave the
+directory behind (`a_removal_waits_for_the_journal_write_of_a_batch_in_flight`).
+
+**A journal write that fails** (a full disk, a short write) leaves the file with a fragment or without pieces. The next record rewrites it whole
+(written aside, renamed) before anything is appended to it again, and until a write succeeds the tail returns none of the spool's bytes to the
+filesystem, so what the journal does not hold is still in `out` and `err`: a crash then recovers the exact bytes, or, where chunks outran the
+journal, restarts from the files with the logged gap below (`tests/restart.rs`; red under `mut_journal_appends_behind_fragment` and
+`mut_journal_punches_while_broken`). Logged once a job.
+
+A restarted execd takes the chunks, then replays the
 journal, then reads each file from `execd_jobs::resume`: each stream resumes at its cursor plus its journalled bytes (X1), and the
 ring ends at the bytes consumed, `out + err` (X2), so a client's offset names the same byte before and after the restart, with
 the same stderr labels, and `read` at that offset answers the next byte with no gap. A journalled byte a chunk already holds is
@@ -965,7 +1008,7 @@ critical section, and a named start reads the name's runs, not the table.
 **The time index (LG4-LG6).** For every read the tail makes into a job's ring, `times.rs` records (ring offset of the
 first byte, unix ns): a line's time is the entry with the greatest offset at or below its first byte, so it is the time of
 the read that delivered that byte. The record is a 16-byte append to `times` in the job's spool, in the same batch,
-under the same cell lock, as the journal's piece, and before it: the order is index, ring, journal, so every byte
+under the same output lock, as the journal's piece, and before it: the order is index, ring, journal, so every byte
 on disk anywhere has its entry on disk or is covered by the one before it. There is no fsync and no second write path:
 at most one `write` per millisecond of output (`INDEX_GAP_NS`; a read within a millisecond of the last indexed one shares
 its entry, so a line is out by less than that, and a burst of tiny writes costs one record, not one each). In memory it
@@ -1046,7 +1089,7 @@ first byte. `line` is the raw bytes as text (a byte that is not UTF-8 is U+FFFD)
 line of a running job is not delivered (the cursor stays before it) until it ends or the job does.
 
 **The merge.** Per round the reader refills every job whose wanted streams have no line ready (one 64 KiB ring read under
-the job's lock) and emits `merge_pick` of the ready heads, again and again: memory is a chunk of lines a job, whatever the
+the job's output lock) and emits `merge_pick` of the ready heads, again and again: memory is a chunk of lines a job, whatever the
 output, and a 4 x 8 MiB query is one pass. The order is `(time, name, run, offset)` (LG8); a job's own lines keep theirs (LG9).
 One limit of the order: a line still open on one stream does not hold back the other stream's later line (a job that prints
 a prompt with no newline must not stop the merge), so two streams of one job interleaved inside a line can come in
