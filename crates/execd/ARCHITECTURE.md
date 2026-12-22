@@ -193,6 +193,14 @@ idle time: at 60 s, about 1 KiB a second in the worst case. The measure
 is the connection's: on HTTP/2 another stream's progress keeps a stalled one waiting. Uploads need none of this: their idle time
 restarts on every read of the body (on HTTP/2, every `DATA` frame).
 
+A download on HTTP/1.1 also lifts the connection's `TCP_USER_TIMEOUT` until the next request. Linux counts that timeout while
+the peer's window is closed, not only while bytes are unacknowledged, so at the default 10 s it reset live clients: 10 kB/s
+with default buffers, after about 13 s. The idle time above is the download's bound on a client that takes nothing. Bytes
+still in the socket once the last piece is handed over are bounded by the kernel's retransmission limit alone. Every other
+answer, and HTTP/2, keeps `TCP_USER_TIMEOUT`, so a stream's reader that stops for 10 s is still dropped.
+
+The ETag hashes the whole file before the first byte, so a read's first byte waits for it: `sha2`'s `asm` feature on arm64.
+
 ### Archive (`rest/archive.rs`, K5)
 
 `GET /v1/files/archive?path=` runs `tar -cf -` as the run-as identity (`command` in `archive/journal.rs` wraps through `RunAs::wrap`, as
@@ -299,7 +307,7 @@ over 240) is `Options::heartbeat`. It rides on `Request::beat` to the one-shot e
 gateway's 295 s, the edge's 300 s and the load balancer's 350 s; the front lengthens its own stall limit for the request. A longer
 interval means a vanished client is noticed later by the heartbeat write, so the 10 s bound below holds only at the default
 (`TCP_USER_TIMEOUT` stays twice `Options::heartbeat`: it counts unacknowledged data, so a frame sent after a long interval is still
-dropped within 10 s of going unacknowledged).
+dropped within 10 s of going unacknowledged; a download lifts it, see "Download progress").
 
 **A long command's answer starts early.** A command that answers within one heartbeat (`Options::heartbeat`, 5 s) gets
 its answer as ever, status included. One still running then gets `200` headers at that first silence and one space per

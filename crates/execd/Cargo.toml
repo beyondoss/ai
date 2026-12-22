@@ -562,6 +562,12 @@ sha2 = "0.10"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 
+# The hardware SHA-256 compression on arm64, where `sha2` 0.10 hashes in software without it (x86 detects
+# SHA-NI by itself). A read hashes the whole file for its ETag before the first byte: at 16 MiB, 44 ms
+# without and 12 ms with.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 # Permutation models of the admission counter (`src/admit.rs`); only under `--cfg beyond_loom`
 # (`mise run test:loom`).
 [target.'cfg(beyond_loom)'.dependencies]

@@ -13,7 +13,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -408,12 +408,24 @@ pub(crate) struct Transport {
     /// Bytes the socket has accepted from us.
     accepted: Arc<AtomicU64>,
     ends: Option<(SocketAddr, SocketAddr)>,
+    /// Set for a download, cleared by the connection's next request: see [`Transport::patient`].
+    patient: Arc<AtomicBool>,
 }
 
 impl Transport {
     pub(crate) fn cut(&self) {
         if let Some(cut) = &self.cut {
             cut.cancel();
+        }
+    }
+
+    /// Lift the socket's `TCP_USER_TIMEOUT` for this answer: a download, which has its own bound on a client
+    /// that takes nothing. Linux also counts that timeout while the peer's window is closed, so it resets a live
+    /// client that reads slower than the window reopens (10 kB/s with default buffers). HTTP/1.1 only: an HTTP/2
+    /// connection carries other streams, which keep the bound.
+    pub(crate) fn patient(&self) {
+        if self.cut.is_some() {
+            self.patient.store(true, Ordering::Release);
         }
     }
 
@@ -465,13 +477,26 @@ fn send_queue(local: SocketAddr, peer: SocketAddr) -> Option<u64> {
         })
 }
 
-/// A socket that counts what it accepts ([`Transport`]).
+/// A socket that counts what it accepts, and holds the user timeout its answer wants ([`Transport`]).
 struct Counted {
     sock: tokio::net::TcpStream,
     accepted: Arc<AtomicU64>,
+    patient: Arc<AtomicBool>,
+    /// What the socket has now.
+    lifted: bool,
+    user_timeout: u32,
 }
 
 impl Counted {
+    /// Before a write, so the option is in place before the bytes it covers can wait on the peer.
+    fn set_user_timeout(&mut self) {
+        let patient = self.patient.load(Ordering::Acquire);
+        if patient != self.lifted {
+            self.lifted = patient;
+            user_timeout(&self.sock, if patient { 0 } else { self.user_timeout });
+        }
+    }
+
     fn count(&self, r: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
         if let Poll::Ready(Ok(n)) = &r {
             self.accepted.fetch_add(*n as u64, Ordering::Release);
@@ -496,6 +521,7 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.set_user_timeout();
         let r = Pin::new(&mut self.sock).poll_write(cx, buf);
         self.count(r)
     }
@@ -505,6 +531,7 @@ impl AsyncWrite for Counted {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        self.set_user_timeout();
         let r = Pin::new(&mut self.sock).poll_write_vectored(cx, bufs);
         self.count(r)
     }
@@ -522,17 +549,18 @@ impl AsyncWrite for Counted {
     }
 }
 
+/// How long sent bytes may go unacknowledged before the kernel drops the peer; `0` is the kernel's own bound.
+fn user_timeout(sock: &tokio::net::TcpStream, millis: u32) {
+    let _ = nix::sys::socket::setsockopt(sock, nix::sys::socket::sockopt::TcpUserTimeout, &millis);
+}
+
 async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: CancellationToken) {
     let _ = sock.set_nodelay(true);
     // A peer that vanished without a FIN is dropped by the kernel once data it was sent has gone
     // unacknowledged this long: the spec's bound on a vanished client, two heartbeat intervals
     // (streaming "Disconnect kills"). The heartbeat keeps data in flight on an idle stream.
-    let user_timeout = u32::try_from((ctx.opts.heartbeat * 2).as_millis()).unwrap_or(u32::MAX);
-    let _ = nix::sys::socket::setsockopt(
-        &sock,
-        nix::sys::socket::sockopt::TcpUserTimeout,
-        &user_timeout,
-    );
+    let vanished = u32::try_from((ctx.opts.heartbeat * 2).as_millis()).unwrap_or(u32::MAX);
+    user_timeout(&sock, vanished);
     let idle_timeout = ctx.opts.idle_timeout;
     let activity = Arc::new(ConnActivity::new());
     let tracked = activity.clone();
@@ -541,15 +569,21 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let cut_by_a_request = cut.clone();
     let accepted = Arc::new(AtomicU64::new(0));
     let counted = accepted.clone();
+    let patient = Arc::new(AtomicBool::new(false));
+    let patient_for_requests = patient.clone();
     let ends = sock.local_addr().ok().zip(sock.peer_addr().ok());
     let svc = hyper::service::service_fn(move |mut req: HttpRequest<Incoming>| {
         let ctx = ctx_for_svc.clone();
         let tracked = tracked.clone();
         let http1 = req.version() < hyper::Version::HTTP_2;
+        // A new request: the last answer has been taken, and the bound on a vanished peer is back.
+        patient_for_requests.store(false, Ordering::Release);
+        let patient = patient_for_requests.clone();
         req.extensions_mut().insert(Transport {
             cut: http1.then(|| cut_by_a_request.clone()),
             accepted: counted.clone(),
             ends,
+            patient,
         });
         async move {
             // The embedder's route hook sees a request after the authorizer and before anything
@@ -622,7 +656,16 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
         .timer(TokioTimer::new())
         .max_buf_size(HTTP_BUF)
         .header_read_timeout(HEAD_TIMEOUT);
-    let conn = builder.serve_connection(TokioIo::new(Counted { sock, accepted }), svc);
+    let conn = builder.serve_connection(
+        TokioIo::new(Counted {
+            sock,
+            accepted,
+            patient,
+            lifted: false,
+            user_timeout: vanished,
+        }),
+        svc,
+    );
     tokio::pin!(conn);
     // With no idle timeout this future never completes and never arms a timer.
     let idle = async {
@@ -650,6 +693,40 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                 closing = true;
                 conn.as_mut().graceful_shutdown();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod counted_tests {
+    use super::*;
+
+    /// A download lifts the user timeout at its first write; the next request's first write puts it back.
+    #[tokio::test]
+    async fn the_user_timeout_follows_the_answer_being_written() {
+        let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (_peer, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(l.local_addr().unwrap()),
+            l.accept()
+        );
+        let patient = Arc::new(AtomicBool::new(false));
+        let mut sock = Counted {
+            sock: accepted.unwrap().0,
+            accepted: Arc::new(AtomicU64::new(0)),
+            patient: patient.clone(),
+            lifted: false,
+            user_timeout: 7000,
+        };
+        user_timeout(&sock.sock, 7000);
+        for (want, now) in [(false, 7000), (true, 0), (false, 7000)] {
+            patient.store(want, Ordering::Release);
+            sock.write_all(b"x").await.unwrap();
+            let got =
+                nix::sys::socket::getsockopt(&sock.sock, nix::sys::socket::sockopt::TcpUserTimeout);
+            assert_eq!(got.unwrap(), now);
         }
     }
 }

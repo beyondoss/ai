@@ -1,5 +1,11 @@
 # nextest configuration. The `ci` profile is what CI runs (`--profile ci`); `default` covers local runs.
 
+# 520 downloads at once, each hashing its 8 MiB file: beside it, a test with a deadline gets too little CPU
+# to meet it. It runs alone.
+[[profile.default.overrides]]
+filter = 'package(beyond-execd) & test(=downloads_nobody_reads_hold_no_blocking_thread)'
+threads-required = "num-test-threads"
+
 [profile.default]
 # Print a "SLOW" line once a test crosses 60s so slow tests are visible without failing anyone.
 slow-timeout = { period = "60s" }

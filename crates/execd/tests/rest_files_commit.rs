@@ -440,6 +440,29 @@ async fn a_download_that_stops_being_read_is_cut_off_and_a_slow_one_is_not() {
     assert_eq!(body_len(&all), SIZE);
 }
 
+/// A client that pauses is not a vanished one. Linux counts `TCP_USER_TIMEOUT` (two heartbeats, here 2 s) while
+/// the peer's window is closed, so left on a download it resets a live client that reads slowly or pauses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_paused_past_the_vanished_peer_bound_arrives_whole() {
+    const SIZE: usize = 16 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = execd::Options::new(dir.path());
+    o.heartbeat = Duration::from_secs(1);
+    let server = execd::serve(beyond_test_support::ports::tokio_listener().await, o).unwrap();
+    let big = dir.path().join("big");
+    std::fs::write(&big, vec![b'd'; SIZE]).unwrap();
+    let mut s = download(server.local_addr(), &big).await;
+    let mut all = vec![0u8; 4096];
+    s.read_exact(&mut all).await.unwrap();
+    // The pause is what is tested: far past the bound, far inside the download's own idle time.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut all))
+        .await
+        .expect("the rest of the body")
+        .expect("reset while paused");
+    assert_eq!(body_len(&all), SIZE);
+}
+
 /// Over HTTP/2 the stalled stream ends as an error for its client, never as a shorter body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_download_over_h2_is_an_error_not_a_short_body() {
