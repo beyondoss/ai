@@ -582,8 +582,6 @@ tokio-util.workspace = true
 loom = "=0.7.2"
 
 [dev-dependencies]
-# `tests/points.rs` reads the source as tokens.
-proc-macro2 = "1"
 # The conformance verifier lives in the agent, the only client of the protocol; the test runs it
 # against the real binary. A dev-dependency only: execd itself links neither.
 beyond-agent = { path = "../agent" }
@@ -595,6 +593,8 @@ hyper = { version = "1", features = ["client", "http2"] }
 jsonschema.workspace = true
 # Validates `src/rest/openapi.json` (OpenAPI 3.0) in a unit test; never linked into execd.
 openapiv3 = "2"
+# `tests/points.rs` reads the source as tokens.
+proc-macro2 = "1"
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.
 stateright = "0.31.0"
 tempfile = "3"

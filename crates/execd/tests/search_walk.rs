@@ -171,12 +171,13 @@ mod gen_tree {
 /// `walk_paid` visits the files `ignore::Walk` yields, in the same order, over generated trees: ignore
 /// files of each class at the root's grandparent, parent, root and every level below, with negations,
 /// directory-only, anchored and `**` patterns. A counterexample is a bug in `walk_paid`, not a case to filter.
+/// 2,500 trees take about 40 s in CI, whose limit is 180 s; `EXECD_WALK_CASES` asks for more.
 #[test]
 fn walk_paid_decides_exactly_as_ignore_walk_does() {
     let cases = std::env::var("EXECD_WALK_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(10_000);
+        .unwrap_or(2_500);
     hegel::Hegel::new(|tc: hegel::TestCase| {
         let base = tempfile::tempdir().unwrap();
         let mut log = String::new();

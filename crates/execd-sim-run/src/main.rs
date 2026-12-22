@@ -289,6 +289,9 @@ async fn go(command: Command) -> std::io::Result<i32> {
                     "RESULT {} by={} plans={} s={} replay={}/{times} control={}/{times} :: {}",
                     f.promise, f.name, f.plans, f.seconds, f.hits, f.control_hits, f.signature
                 );
+                if let Some((_, _, verdict)) = tally.broken.get(&f.signature) {
+                    println!("RESULT-SAW {}", verdict.lines().next().unwrap_or_default());
+                }
             }
             if found.is_empty() {
                 println!(

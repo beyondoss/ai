@@ -541,6 +541,11 @@ pub async fn hunt(c: &Campaign, h: &Hunt, tally: &mut Tally) -> Vec<Found> {
                 continue;
             }
             let mine = hits(c, &c.cfg, &plan, h.times, wanted).await;
+            // Too rare to tell from a race of execd's own that the control happened not to lose.
+            if mine * 4 < h.times {
+                *theirs.entry(signature).or_default() += 1;
+                continue;
+            }
             println!(
                 "FOUND {} by {name} after {plans} plans, {} s: replays {mine}/{}, control 0/{}",
                 signature,

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use execd::__points::{FAIL, SHORT, TABLE};
+use execd::__points::{SHORT, TABLE};
 use execd_sim::history::{Answer, Event, Fault, History, Leftover, Op, PointFault, Witness};
 use execd_sim::plan::{Act, After, ClientFault, JobFault, Plan, Thing};
 use tokio::sync::{mpsc, oneshot};
@@ -158,23 +158,19 @@ struct Director<'p> {
     written: BTreeSet<String>,
 }
 
-/// Whether holding `point` is a disk that stalls, which execd must answer through.
-fn disk_effect(point: &str) -> bool {
-    let effect = TABLE.iter().any(|r| r.name == point && r.words & FAIL != 0);
-    // cgroups, processes and threads are not on a disk.
-    effect
-        && ![
-            "cgroup.",
-            "proc.",
-            "runas.",
-            "term.spawn",
-            "term.exec",
-            "keeper.spawn",
-            "keeper.thread",
-        ]
-        .iter()
-        .any(|p| point.starts_with(p))
-        && !point.ends_with(".thread")
+/// The runtime threads execd gets. A held `Blocking` point occupies one by design, so a plan that holds
+/// gives it a second, and only then is execd asked to answer meanwhile (P7).
+fn threads(plan: &Plan) -> usize {
+    let holds = plan.steps.iter().any(|s| {
+        matches!(
+            s.act,
+            Act::Inject {
+                fault: PointFault::Hold,
+                ..
+            }
+        )
+    });
+    if holds { 2 } else { 1 }
 }
 
 pub(crate) fn op_paths(op: &Op) -> Vec<&str> {
@@ -334,12 +330,20 @@ impl Director<'_> {
 
     /// Start execd and wait, serving its points, until it listens.
     async fn boot(&mut self) -> std::io::Result<()> {
-        let number = self.spawn()?;
+        let mut number = self.spawn()?;
+        let mut died = false;
         while !(self.life.up && self.life.number == number) {
             if !self.turn(STALL).await? {
                 return Err(failed("execd never listened"));
             }
             if self.life.number == number && !self.life.up && self.life.pid == 0 {
+                // A fault that struck as it started, or a death of its own, which the history holds:
+                // it is started again.
+                if self.life.expected || !died {
+                    died |= !self.life.expected;
+                    number = self.spawn()?;
+                    continue;
+                }
                 let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
                 let last = log.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
                 return Err(failed(&format!("execd exited as it started: {last}")));
@@ -356,6 +360,7 @@ impl Director<'_> {
             .append(true)
             .open(self.machine.log())?;
         command
+            .env("EXECD_WORKER_THREADS", threads(self.plan).to_string())
             .env("EXECD_POINTS", self.machine.dir.join("points"))
             .env("EXECD_BOOT_ID", format!("boot-{}", self.power_losses))
             .env(RUN, &self.machine.sim)
@@ -696,17 +701,13 @@ impl Director<'_> {
         let row = TABLE.iter().find(|r| r.name == point);
         let word = match fault {
             PointFault::Hold => {
-                // A stalled effect is a stalled disk: execd must still answer (P7). A held step is the
-                // director's own, and may be on the only thread there is.
-                let disk = row.is_some_and(|r| r.words & FAIL != 0) && disk_effect(&point);
                 self.held.push(Hold {
                     step: of,
                     point,
                     word: a.word,
                 });
-                if disk {
-                    self.probe();
-                }
+                // Is execd still answering with this stalled?
+                self.probe();
                 return;
             }
             PointFault::Fail => format!("fail {}", nix::libc::EIO),
@@ -754,8 +755,8 @@ impl Director<'_> {
 
     /// `/livez` and a stat of nothing, each timed.
     fn probe(&mut self) {
-        // A held step may be on the only thread there is: that stall is the director's own.
-        if !self.life.up || self.held.iter().any(|h| !disk_effect(&h.point)) {
+        // Holds may be on every thread there is: that stall would be the director's own.
+        if !self.life.up || self.held.len() >= threads(self.plan) {
             return;
         }
         for (what, target) in [
