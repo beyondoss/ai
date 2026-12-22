@@ -644,7 +644,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
-| `mut_op_in_handler`                   | O1, O2 (`job_model` `LEAVES`; `tests/faults.rs`)                                     |
+| `mut_op_in_handler`                   | O1, O2 (`job_model` `LEAVES`; `tests/faults.rs`)                                      |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |
