@@ -356,11 +356,10 @@ impl Jobs {
                     j.notify_lost,
                     j.lost,
                 )?;
-                // A tombstone holds no output to protect.
-                Some(if j.unsynced && !j.tombstoned {
-                    row.unended()
-                } else {
+                Some(if kernel::persist::says_ended(j.unsynced, j.tombstoned) {
                     row
+                } else {
+                    row.unended()
                 })
             })
             .collect()
@@ -1053,7 +1052,7 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now_ms: u64) -> Option<u64> {
 /// and a restart in that time kills it as unknown. Asleep until a write fails, then saves again,
 /// from [`LEDGER_RETRY_FIRST`] doubling to [`LEDGER_RETRY_MAX`] apart, until one succeeds.
 pub(crate) fn start_ledger_retry(ctx: &Arc<Ctx>, stop: CancellationToken) {
-    if !ctx.jobs.ledger.enabled() || cfg!(feature = "mut_ledger_no_retry") {
+    if !ctx.jobs.ledger.enabled() {
         return;
     }
     let ctx = ctx.clone();
@@ -4170,7 +4169,7 @@ async fn supervise_after(
             },
         );
         if let Act::Ended { notify, .. } = act {
-            j.unsynced = unsynced_at_end(ctx);
+            j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
             }
@@ -4195,11 +4194,6 @@ fn point_mark(cell: &JobCell) -> String {
     } else {
         String::new()
     }
-}
-
-/// Whether a job that just ended is saved as running until [`settle`] has synced its output.
-fn unsynced_at_end(ctx: &Ctx) -> bool {
-    ctx.jobs.ledger.enabled() && !cfg!(feature = "mut_end_before_output_synced")
 }
 
 /// What is owed after a job's end is announced, in this order: its output is synced, and only then does
@@ -4339,11 +4333,12 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // A row saved as running with a status is an end announced before its output was synced
         // ([`Entry::unended`]). This boot's page cache still holds that output, so the status is the job's;
         // after a machine crash it is not, and the job is lost.
-        if matches!(e.phase, Saved::Running)
-            && (same_boot || cfg!(feature = "mut_recover_trusts_unsynced_status"))
-            && !cfg!(feature = "mut_recover_drops_announced_status")
-            && let Some(code) = e.code
-        {
+        let stands = kernel::persist::status_stands(
+            matches!(e.phase, Saved::Running),
+            same_boot,
+            e.code.is_some(),
+        );
+        if stands && let Some(code) = e.code {
             let signal = e.signal;
             kernel::step(&mut was, Ev::ShellExit { code, signal });
         }
@@ -4450,10 +4445,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // starts empty (S2).
         let tombstoned = e.out.is_some();
         // A job this restart found over, whose output no one has synced ([`Job::unsynced`]).
-        let unsynced = e.phase != Saved::Ended
-            && state.ended()
-            && spool.is_some()
-            && !cfg!(feature = "mut_recover_saves_before_output_synced");
+        let unsynced = kernel::persist::restored_owes_sync(
+            e.phase == Saved::Ended,
+            state.ended(),
+            spool.is_some(),
+        );
         let (out, tail, times) = match (rebuilt, e.out) {
             (Some((ring, tail, journal, times)), None) => (ring, Some((tail, journal)), times),
             (_, Some(end)) => (
@@ -4798,7 +4794,7 @@ async fn supervise_adopted(
             },
         );
         if let Act::Ended { notify, .. } = act {
-            j.unsynced = unsynced_at_end(&ctx);
+            j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
             }
