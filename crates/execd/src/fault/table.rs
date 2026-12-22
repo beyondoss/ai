@@ -10,8 +10,11 @@ pub const DIE: u8 = 4;
 pub const SET: u8 = 8;
 pub const PANIC: u8 = 16;
 
+#[cfg(debug_assertions)]
 const STEP: u8 = DIE;
+#[cfg(debug_assertions)]
 const EFFECT: u8 = FAIL | DIE;
+#[cfg(debug_assertions)]
 const WRITE: u8 = FAIL | SHORT | DIE;
 
 /// Whether the code at the point can give up its thread while held.
@@ -37,6 +40,8 @@ macro_rules! points {
     ($($variant:ident $name:literal $words:ident $form:ident $place:literal;)*) => {
         /// A point, by the row of the table that names it.
         #[derive(Clone, Copy)]
+        // Only a debug build reads which point it is.
+        #[cfg_attr(not(debug_assertions), allow(dead_code))]
         pub(crate) enum At {
             $($variant,)*
         }
@@ -51,7 +56,9 @@ macro_rules! points {
     };
 }
 
+#[cfg(debug_assertions)]
 const KNOB: u8 = SET;
+#[cfg(debug_assertions)]
 const PASS: u8 = FAIL | DIE | PANIC;
 
 points! {

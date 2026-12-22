@@ -50,12 +50,20 @@ impl Reply {
     }
 }
 
+/// A path through execd's own descriptors, as another process names it.
+fn seen_from_outside(p: &Path) -> String {
+    match p.strip_prefix("/proc/self") {
+        Ok(rest) => format!("/proc/{}/{}", std::process::id(), rest.display()),
+        Err(_) => p.to_string_lossy().into_owned(),
+    }
+}
+
 /// The line that says a point was reached.
 pub(super) fn arrival(point: &str, who: super::Who<'_>, len: Option<usize>) -> Vec<u8> {
     let (kind, who) = match who {
         super::Who::Execd => ("execd", String::new()),
         super::Who::Mark(m) => ("mark", m.to_string()),
-        super::Who::Path(p) => ("path", p.to_string_lossy().into_owned()),
+        super::Who::Path(p) => ("path", seen_from_outside(p)),
         super::Who::Scope(s) => ("scope", s.to_string()),
     };
     let mut line = serde_json::json!({
@@ -92,12 +100,18 @@ fn read(line: &str) -> Reply {
     Reply::parse(line).unwrap_or_else(|| panic!("the director said {line:?}"))
 }
 
+/// Connect and say the line: neither waits for the director, so no task yields with its line unsent, where a
+/// held thread could keep it from ever being sent while the director waits to read it.
+fn tell(socket: &Path, arrival: &[u8]) -> std::io::Result<UnixStream> {
+    let mut s = UnixStream::connect(socket)?;
+    s.write_all(arrival)?;
+    Ok(s)
+}
+
 pub(super) fn ask(socket: &Path, arrival: &[u8]) -> Reply {
     let said = || -> std::io::Result<String> {
-        let mut s = UnixStream::connect(socket)?;
-        s.write_all(arrival)?;
         let mut line = String::new();
-        std::io::BufReader::new(s).read_line(&mut line)?;
+        std::io::BufReader::new(tell(socket, arrival)?).read_line(&mut line)?;
         Ok(line)
     };
     said().map_or_else(
@@ -110,12 +124,14 @@ pub(super) fn ask(socket: &Path, arrival: &[u8]) -> Reply {
 }
 
 pub(super) async fn ask_async(socket: &Path, arrival: &[u8]) -> Reply {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncBufReadExt as _;
     let said = async {
-        let mut s = tokio::net::UnixStream::connect(socket).await?;
-        s.write_all(arrival).await?;
+        let s = tell(socket, arrival)?;
+        s.set_nonblocking(true)?;
         let mut line = String::new();
-        tokio::io::BufReader::new(s).read_line(&mut line).await?;
+        tokio::io::BufReader::new(tokio::net::UnixStream::from_std(s)?)
+            .read_line(&mut line)
+            .await?;
         std::io::Result::Ok(line)
     };
     match said.await {
