@@ -41,6 +41,7 @@ use nix::unistd::{Whence, lseek};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 
+use crate::fault::{self, At, Who};
 use crate::proc::locked;
 
 /// Bytes read at once, and the step in which read bytes are returned to the filesystem.
@@ -79,17 +80,19 @@ impl Spool {
             mark: mark.to_string(),
         };
         let open = |name: &str| {
-            openat(
-                &fd,
-                name,
-                OFlag::O_WRONLY
-                    | OFlag::O_APPEND
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o600),
-            )
+            fault::io(At::SpoolCreate, Who::Mark(mark), || {
+                openat(
+                    &fd,
+                    name,
+                    OFlag::O_WRONLY
+                        | OFlag::O_APPEND
+                        | OFlag::O_CREAT
+                        | OFlag::O_EXCL
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+            })
             .map(File::from)
             .map_err(io::Error::from)
         };
@@ -218,12 +221,14 @@ impl Stream {
         if upto < self.punched + STEP as u64 {
             return;
         }
-        let r = fallocate(
-            self.file.as_fd(),
-            FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE,
-            self.punched as i64,
-            (upto - self.punched) as i64,
-        );
+        let r = fault::io(At::TailPunch, Who::Execd, || {
+            fallocate(
+                self.file.as_fd(),
+                FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE,
+                self.punched as i64,
+                (upto - self.punched) as i64,
+            )
+        });
         match r {
             Ok(()) => self.punched = upto,
             Err(e) => {
@@ -390,14 +395,9 @@ impl Tail {
     }
 }
 
-/// One read of a spool file, and where a test makes it fail (`fault.rs`).
-#[allow(clippy::panic)] // a test's injected panic; a release build has no fault file
+/// One read of a spool file, a point a test can fail: what it cannot read is a declared gap.
 fn read_spool(file: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
-    match crate::fault::at("spool_read").as_deref() {
-        Some("panic") => panic!("injected spool read panic"),
-        Some(_) => Err(io::Error::from_raw_os_error(nix::libc::EIO)),
-        None => file.read_at(buf, off),
-    }
+    fault::io(At::SpoolRead, Who::Execd, || file.read_at(buf, off))
 }
 
 /// What [`Tail::drain_batch`]'s sink did with a piece.
@@ -581,28 +581,26 @@ impl Journal {
 
     /// Append the record in `buf`.
     fn append(&mut self) -> io::Result<()> {
-        // A test's short write (`EXECD_TEST_FAULT`): half the record lands, then the disk refuses.
-        if crate::fault::at("journal_write").is_some() {
-            self.file.write_all(&self.buf[..self.buf.len() / 2])?;
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
-        }
-        self.file.write_all(&self.buf)
+        fault::write_all(At::JournalAppend, Who::Path(&self.dir), &self.buf, |b| {
+            self.file.write_all(b)
+        })
     }
 
     /// Replace the file with the header and the pieces, atomically.
     fn rewrite(&mut self) -> io::Result<()> {
-        // A test's full disk: no file can be written whole either.
-        if crate::fault::at("journal_write").as_deref() == Some("full") {
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
-        }
+        fault::io(At::JournalRewrite, Who::Path(&self.dir), || {
+            Ok::<_, io::Error>(())
+        })?;
         let tmp = self.dir.join("journal.new");
-        let _ = fs::remove_file(&tmp);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(open_flags())
-            .open(&tmp)?;
+        let _ = fault::io(At::JournalUnlink, Who::Path(&tmp), || fs::remove_file(&tmp));
+        let mut f = fault::io(At::JournalCreate, Who::Path(&tmp), || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(open_flags())
+                .open(&tmp)
+        })?;
         let mut out = Vec::with_capacity(HEADER + self.held + 5 * self.pieces.len());
         out.extend_from_slice(&self.start[0].to_le_bytes());
         out.extend_from_slice(&self.start[1].to_le_bytes());
@@ -611,9 +609,11 @@ impl Journal {
             out.extend_from_slice(&(p.len() as u32).to_le_bytes());
             out.extend_from_slice(p);
         }
-        f.write_all(&out)?;
+        fault::write_all(At::JournalWrite, Who::Path(&tmp), &out, |b| f.write_all(b))?;
         drop(f);
-        fs::rename(&tmp, self.dir.join(JOURNAL))?;
+        fault::io(At::JournalRename, Who::Path(&tmp), || {
+            fs::rename(&tmp, self.dir.join(JOURNAL))
+        })?;
         self.file = OpenOptions::new()
             .append(true)
             .custom_flags(open_flags())

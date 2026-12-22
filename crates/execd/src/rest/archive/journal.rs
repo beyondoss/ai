@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::PathGuard;
 use crate::Ctx;
+use crate::fault::{self, At, Who};
 use crate::proc::{self, Pg};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +72,10 @@ impl Journal {
             lock: lock.to_path_buf(),
             stage: stage.to_path_buf(),
         };
-        std::fs::create_dir_all(&dir).and_then(|()| j.write(None, false))?;
+        fault::io(At::UploadMkdir, Who::Path(&dir), || {
+            std::fs::create_dir_all(&dir)
+        })
+        .and_then(|()| j.write(None, false))?;
         Ok(Some(j))
     }
 
@@ -93,14 +97,19 @@ impl Journal {
         })
         .map_err(std::io::Error::other)?;
         let tmp = self.file.with_extension("tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&body)?;
+        let mut f = fault::io(At::UploadCreate, Who::Path(&tmp), || {
+            std::fs::File::create(&tmp)
+        })?;
+        fault::write_all(At::UploadWrite, Who::Path(&tmp), &body, |b| f.write_all(b))?;
         if durable {
-            f.sync_all()?;
+            fault::sync(At::Fsync, Who::Path(&tmp), &f, || f.sync_all())?;
         }
-        std::fs::rename(&tmp, &self.file)?;
+        fault::io(At::UploadRename, Who::Path(&tmp), || {
+            std::fs::rename(&tmp, &self.file)
+        })?;
         if durable && let Some(parent) = self.file.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+            let d = std::fs::File::open(parent)?;
+            fault::sync(At::Fsync, Who::Path(parent), &d, || d.sync_all())?;
         }
         Ok(())
     }
@@ -137,11 +146,9 @@ pub(super) struct Retired {
 pub(super) fn retire(stage: &Path, record: Option<&Path>) -> Retired {
     use std::io::ErrorKind::NotFound;
     let done = retired(stage);
-    let renamed = match if crate::fault::at("archive_stage_retire").is_some() {
-        Err(std::io::Error::other("fault archive_stage_retire"))
-    } else {
+    let renamed = match fault::io(At::UploadStageRename, Who::Path(stage), || {
         std::fs::rename(stage, &done)
-    } {
+    }) {
         Ok(()) => true,
         Err(e) if e.kind() == NotFound => true,
         Err(e) => {
@@ -155,22 +162,18 @@ pub(super) fn retire(stage: &Path, record: Option<&Path>) -> Retired {
     if renamed {
         // Durable before the answer goes out: the record must not outlive a stage that comes back.
         if let Some(parent) = stage.parent()
-            && let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all())
+            && let Err(e) = std::fs::File::open(parent)
+                .and_then(|d| fault::sync(At::Fsync, Who::Path(parent), &d, || d.sync_all()))
         {
             crate::log_error!("archive stage parent cannot be synced: {e}");
         }
-        if crate::fault::at("archive_retire").is_some_and(|v| v == "exit") {
-            crate::log_error!("fault archive_retire=exit: exiting with the stage renamed");
-            std::process::exit(86);
-        }
+        fault::point_blocking(At::UploadStageRetired, Who::Path(stage));
         remove_stage(&done);
     }
     let record_left = record.is_some_and(|file| {
-        let removed = if crate::fault::at("archive_record_remove").is_some() {
-            Err(std::io::Error::other("fault archive_record_remove"))
-        } else {
+        let removed = fault::io(At::UploadRecordRemove, Who::Path(file), || {
             std::fs::remove_file(file)
-        };
+        });
         match removed {
             Ok(()) => false,
             Err(e) if e.kind() == NotFound => false,
@@ -186,6 +189,7 @@ pub(super) fn retire(stage: &Path, record: Option<&Path>) -> Retired {
     if !renamed && !record_left {
         remove_stage(stage);
     }
+    fault::point_blocking(At::UploadRetired, Who::Path(stage));
     Retired {
         replayable: record_left && !renamed,
     }
@@ -253,10 +257,10 @@ pub(super) async fn finish(
     steps: std::sync::Arc<Vec<Step>>,
     lock: PathGuard,
 ) -> Result<(), Failed> {
+    fault::point(At::UploadApplyBegun, Who::Path(&stage)).await;
     let failed = apply(ctx, &steps).await.err();
-    if failed.is_some() && crate::fault::at("archive_failed").is_some_and(|v| v == "exit") {
-        crate::log_error!("fault archive_failed=exit: exiting with the failure undecided");
-        std::process::exit(86);
+    if failed.is_some() {
+        fault::point(At::UploadFailed, Who::Path(&stage)).await;
     }
     let broke = failed.is_some();
     let ended = tokio::task::spawn_blocking(move || {
@@ -404,7 +408,12 @@ pub(super) async fn run_cmd(
 
 /// Run `steps` to completion, or to the first that fails.
 pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), ApplyError> {
-    for chunk in steps.chunks(CHUNK) {
+    let run = fault::knob(At::UploadChunk, Who::Execd)
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(CHUNK);
+    for chunk in steps.chunks(run) {
+        fault::point(At::UploadStep, Who::Execd).await;
         match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}
             Ok((_, why)) => return Err(ApplyError::Step(why)),
@@ -486,7 +495,9 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
 
 /// Remove a journal's file. One that stays is read again at every start, so it is said.
 fn forget(file: &Path) {
-    match std::fs::remove_file(file) {
+    match fault::io(At::UploadRecordRemove, Who::Path(file), || {
+        std::fs::remove_file(file)
+    }) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => crate::log_error!(
@@ -500,7 +511,9 @@ fn forget(file: &Path) {
 /// removal passes it).
 pub(super) fn remove_stage(stage: &Path) {
     for _ in 0..200 {
-        match crate::rmtree::remove_dir_all(stage) {
+        match fault::io(At::UploadStageRemove, Who::Path(stage), || {
+            crate::rmtree::remove_dir_all(stage)
+        }) {
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),

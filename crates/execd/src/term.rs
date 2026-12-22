@@ -23,6 +23,7 @@
 //! pgid, written, cols, rows), `Written` (the count that landed), `Exit` (code, signal). To it:
 //! `Write` (position, bytes), `Resize` (cols, rows).
 
+use crate::fault::{self, At, Who};
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -174,9 +175,14 @@ pub(crate) fn read_status(dir: &Path) -> Option<(i32, Option<i32>)> {
 
 fn write_status(code: i32, signal: Option<i32>) {
     let body = format!("{code} {}\n", signal.unwrap_or(0));
-    if let Err(e) =
-        std::fs::write("status.tmp", body).and_then(|()| std::fs::rename("status.tmp", STATUS))
-    {
+    if let Err(e) = fault::io(At::TermStatus, Who::Execd, || {
+        std::fs::write("status.tmp", body)
+    })
+    .and_then(|()| {
+        fault::io(At::TermStatus, Who::Execd, || {
+            std::fs::rename("status.tmp", STATUS)
+        })
+    }) {
         // The job's end is then recorded with the lost status (-1) if execd does not hear it.
         eprintln!("execd keeper: cannot record the shell's status {code}: {e}");
     }
@@ -244,8 +250,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     rustix::fs::fcntl_setfl(&master, rustix::fs::OFlags::NONBLOCK)?;
 
     // Bind before anything else is slow: a connect from execd waits in the backlog until `Ready`.
-    let _ = std::fs::remove_file(SOCK);
-    let listener = UnixListener::bind(SOCK)?;
+    let _ = fault::io(At::TermSocket, Who::Execd, || std::fs::remove_file(SOCK));
+    let listener = fault::io(At::TermSocket, Who::Execd, || UnixListener::bind(SOCK))?;
     listener.set_nonblocking(true)?;
 
     let mut cmd = Command::new("/proc/self/exe");
@@ -263,7 +269,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     if let Some(blob) = std::env::var_os(TERM_ENV) {
         cmd.env(TERM_ENV, blob);
     }
-    let mut child = cmd.spawn()?;
+    fault::forward(&mut cmd);
+    let mut child = fault::io(At::TermSpawn, Who::Execd, || cmd.spawn())?;
     let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
     let mut ready_pipe: Option<OwnedFd> = child.stdout.take().map(OwnedFd::from);
     let pidfd = rustix::process::pidfd_open(
@@ -334,7 +341,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
         let ok = {
             let _ = c.set_nonblocking(false);
             let _ = c.set_write_timeout(Some(std::time::Duration::from_secs(1)));
-            c.write_all(bytes).is_ok()
+            fault::write_all(At::TermFrame, Who::Execd, bytes, |b| c.write_all(b)).is_ok()
         };
         let _ = c.set_nonblocking(true);
         if !ok {
@@ -349,7 +356,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     macro_rules! land {
         () => {{
             if let Some((data, at)) = pending.as_mut() {
-                match rustix::io::write(&master, &data[*at..]) {
+                match fault::write(At::TermInput, Who::Execd, &data[*at..], |b| {
+                    rustix::io::write(&master, b)
+                }) {
                     Ok(n) if n > 0 => {
                         *at += n;
                         let done = *at >= data.len();
@@ -473,7 +482,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                     Ok(n) => {
                         let mut off = 0;
                         while off < n && !k.failed {
-                            match rustix::io::write(out, &buf[off..n]) {
+                            match fault::write(At::TermOutput, Who::Execd, &buf[off..n], |b| {
+                                rustix::io::write(out, b)
+                            }) {
                                 Ok(w) => off += w,
                                 Err(Errno::INTR) => {}
                                 Err(_) => {
@@ -602,7 +613,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
 
 /// The keeper ends: its socket goes, the status stays.
 fn finish() -> io::Result<()> {
-    let _ = std::fs::remove_file(SOCK);
+    let _ = fault::io(At::TermSocket, Who::Execd, || std::fs::remove_file(SOCK));
     Ok(())
 }
 
@@ -661,12 +672,16 @@ pub(crate) fn session_main(args: &[OsString]) -> ExitCode {
     }
     // What login does: the user owns the terminal they run on.
     if let (Ok(u), Ok(g)) = (uid.parse::<u32>(), gid.parse::<u32>()) {
-        let _ = rustix::fs::fchown(
-            &tty,
-            Some(rustix::fs::Uid::from_raw(u)),
-            Some(rustix::fs::Gid::from_raw(g)),
-        );
-        let _ = rustix::fs::fchmod(&tty, rustix::fs::Mode::from_raw_mode(0o620));
+        let _ = fault::io(At::TermTty, Who::Execd, || {
+            rustix::fs::fchown(
+                &tty,
+                Some(rustix::fs::Uid::from_raw(u)),
+                Some(rustix::fs::Gid::from_raw(g)),
+            )
+        });
+        let _ = fault::io(At::TermTty, Who::Execd, || {
+            rustix::fs::fchmod(&tty, rustix::fs::Mode::from_raw_mode(0o620))
+        });
     }
     // Errors from here on are printed on the terminal; stdout goes last (the keeper reads EOF on its pipe there).
     if rustix::stdio::dup2_stderr(&tty).is_err() || rustix::stdio::dup2_stdin(&tty).is_err() {
@@ -683,11 +698,12 @@ pub(crate) fn session_main(args: &[OsString]) -> ExitCode {
         return ExitCode::from(127);
     }
     use std::os::unix::process::CommandExt as _;
-    let err = Command::new(program)
-        .args(argv)
-        .env_clear()
-        .envs(env)
-        .exec();
+    let mut cmd = Command::new(program);
+    cmd.args(argv).env_clear().envs(env);
+    // `exec` comes back only as an error.
+    let Err(err) = fault::io(At::TermExec, Who::Execd, || {
+        Err::<std::convert::Infallible, _>(cmd.exec())
+    });
     if err.kind() == io::ErrorKind::NotFound {
         eprint!("{}", crate::exec::not_found(&program.to_string_lossy()));
         ExitCode::from(127)
@@ -741,6 +757,7 @@ pub(crate) fn keeper_command(
     };
     k.arg(cmd.get_program()).args(cmd.get_args());
     k.env_clear().env(TERM_ENV, crate::runas::encode_env(env));
+    fault::forward(&mut k);
     k
 }
 
@@ -810,7 +827,10 @@ async fn write_frames(
     use tokio::io::AsyncWriteExt as _;
     let write = async {
         while let Some(frame) = frames.recv().await {
-            if let Err(e) = half.write_all(&frame).await {
+            if let Err(e) =
+                fault::write_all_async(At::TermFrame, Who::Execd, &frame, |b| half.write_all(b))
+                    .await
+            {
                 crate::log_warn!("cannot write to a terminal's keeper: {e}");
                 break;
             }
