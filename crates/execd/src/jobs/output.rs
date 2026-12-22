@@ -30,6 +30,9 @@ pub(crate) struct Output {
     pub journal: Option<Journal>,
     /// Where the output goes while the job runs ([`Spool`]), until it is removed or dropped.
     pub spool: Option<Spool>,
+    /// Bytes past the ring's end that could not be read from the spool: the output ends that much
+    /// later, and a read of them is a gap.
+    pub lost: u64,
 }
 
 pub(crate) type Shared = Arc<Mutex<Output>>;
@@ -45,7 +48,21 @@ impl Output {
             times: Times::memory(),
             journal: None,
             spool: None,
+            lost: 0,
         }
+    }
+
+    /// Where the job's output ends: the ring's end, and past it what was lost.
+    pub fn end(&self) -> u64 {
+        self.ring.end().saturating_add(self.lost)
+    }
+
+    /// [`Ring::read`], with what was lost past the ring's end answered as a gap: no bytes, at the end.
+    pub fn window(&self, offset: u64, max: usize) -> Window {
+        if self.lost > 0 && offset >= self.ring.end() {
+            return (self.end(), Vec::new(), Vec::new());
+        }
+        self.ring.read(offset, max)
     }
 
     pub fn shared(self) -> Shared {
@@ -115,11 +132,11 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
 /// own, which holds the lock while it reads. `None`: the read panicked.
 pub(crate) async fn read(out: Guard, offset: u64, max: usize) -> Option<(Guard, Window)> {
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        let w = out.ring.read(offset, max);
+        let w = out.window(offset, max);
         return Some((out, w));
     }
     proc::off_runtime(move || {
-        let w = out.ring.read(offset, max);
+        let w = out.window(offset, max);
         Some((out, w))
     })
     .await
@@ -129,9 +146,9 @@ pub(crate) async fn read(out: Guard, offset: u64, max: usize) -> Option<(Guard, 
 /// whoever read, never handed back.
 pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<Window> {
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        return Some(out.ring.read(offset, max));
+        return Some(out.window(offset, max));
     }
-    proc::off_runtime(move || Some(out.ring.read(offset, max))).await
+    proc::off_runtime(move || Some(out.window(offset, max))).await
 }
 
 #[cfg(test)]
@@ -141,7 +158,7 @@ impl super::Job {
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
         let mut o = self.output.try_lock().expect("unshared");
         o.ring.push(data, stderr);
-        (self.out_base, self.out_end) = (o.ring.base, o.ring.end());
+        (self.out_base, self.out_end) = (o.ring.base, o.end());
     }
 
     pub(crate) fn window(&self, offset: u64, max: usize) -> Window {

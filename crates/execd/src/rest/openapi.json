@@ -3296,6 +3296,10 @@
           "key": {
             "type": "string"
           },
+          "saved": {
+            "type": "boolean",
+            "description": "First frame of a held start: false when the jobs ledger does not yet hold the job (see `JobStarted.saved`)."
+          },
           "attached": {
             "type": "object",
             "properties": {
@@ -3457,6 +3461,10 @@
           "key": {
             "type": "string",
             "description": "The `Idempotency-Key`, echoed."
+          },
+          "saved": {
+            "type": "boolean",
+            "description": "Present and false when the server keeps a jobs ledger and it does not yet hold this job: the write is retried, and a restart before it succeeds ends the job as lost. Absent otherwise."
           }
         },
         "required": [
@@ -3535,6 +3543,10 @@
           "outputEnd": {
             "type": "integer",
             "description": "Next output byte."
+          },
+          "notify_lost": {
+            "type": "boolean",
+            "description": "Present and true when a restart of the server dropped the job's callback target: no call-back will be made until a `notify` is set again. The target is never saved."
           },
           "seen": {
             "type": "integer",

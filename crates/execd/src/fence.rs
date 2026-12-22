@@ -279,7 +279,15 @@ impl Fence {
 
     /// `SIGKILL` every process in the cgroup at once, and any that forks while it does.
     pub fn kill(&self) {
-        let _ = fs::write(self.dir.join("cgroup.kill"), b"1");
+        match fs::write(self.dir.join("cgroup.kill"), b"1") {
+            Ok(()) => {}
+            // A cgroup that is gone holds nothing.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => crate::log_error!(
+                "cannot kill what runs in a job's cgroup dir={} error={e}",
+                self.dir.display()
+            ),
+        }
     }
 
     /// Kill what is in the cgroup and remove it. Never waits on the caller's thread: a one-shot's

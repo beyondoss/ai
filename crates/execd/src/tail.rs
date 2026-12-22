@@ -178,6 +178,8 @@ struct Stream {
     off: u64,
     /// Everything before this is returned to the filesystem.
     punched: u64,
+    /// The last read was refused: what the file holds from `off` is not in the ring.
+    failed: Option<io::ErrorKind>,
 }
 
 impl Stream {
@@ -195,7 +197,9 @@ impl Stream {
             Start::Data => match lseek(file.as_fd(), 0, Whence::SeekData) {
                 Ok(o) => u64::try_from(o).unwrap_or(0),
                 // Nothing but a hole: everything was read.
-                Err(_) => file.metadata()?.len(),
+                Err(nix::errno::Errno::ENXIO) => file.metadata()?.len(),
+                // Anything else says nothing about what was read: not an end.
+                Err(e) => return Err(e.into()),
             },
             // The kernel's `resume`: exactly after the last byte consumed.
             Start::At(c) => c[which],
@@ -204,6 +208,7 @@ impl Stream {
             file,
             off,
             punched: off,
+            failed: None,
         })
     }
 
@@ -274,6 +279,7 @@ pub(crate) struct Tail {
     streams: [Stream; 2],
     buf: Vec<u8>,
     warned: bool,
+    error: Option<io::Error>,
     /// Woken when a file of this job is written.
     pub wake: Arc<Wake>,
     hub: Arc<Hub>,
@@ -296,6 +302,7 @@ impl Tail {
             streams,
             buf: vec![0u8; STEP],
             warned: false,
+            error: None,
             wake,
             hub: hub.clone(),
             wds,
@@ -332,8 +339,14 @@ impl Tail {
                         full = true;
                         continue;
                     }
-                    Err(_) => 0,
+                    Err(e) => {
+                        // Never the end of the file: the offset stays, and the caller tries again.
+                        s.failed = Some(e.kind());
+                        self.error = Some(e);
+                        continue;
+                    }
                 };
+                s.failed = None;
                 if n == 0 {
                     continue;
                 }
@@ -348,10 +361,31 @@ impl Tail {
                 }
             }
             if !full {
-                return Drained::Idle;
+                return if self.streams.iter().any(|s| s.failed.is_some()) {
+                    Drained::Unread
+                } else {
+                    Drained::Idle
+                };
             }
         }
         Drained::More
+    }
+
+    /// Why a read was last refused, once: for the log.
+    pub fn take_error(&mut self) -> Option<io::Error> {
+        self.error.take()
+    }
+
+    /// The bytes of the streams whose last read was refused (`execd_jobs::tail::lost_bytes`).
+    pub fn unread(&self) -> u64 {
+        self.streams
+            .iter()
+            .filter(|s| s.failed.is_some())
+            .map(|s| {
+                let len = s.file.metadata().ok().map(|m| m.len());
+                crate::job_kernel::tail::lost_bytes(len, s.off)
+            })
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -385,6 +419,8 @@ pub enum Drained {
     Idle,
     /// The batch used its rounds up; there may be more.
     More,
+    /// A read was refused: the files are not read to their ends.
+    Unread,
 }
 
 /// Rounds of reading per [`Tail::drain_batch`] call off the runtime: at most 2 x 16 x 64 KiB.

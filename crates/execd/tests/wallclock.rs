@@ -63,7 +63,9 @@ async fn a_wall_clock_that_jumped_ages_output_and_the_retirement_lease() {
     assert!(dropped, "output outlived its time");
 
     // The lease: a retire never committed, then a sleep, does not leave the server shut.
-    let idle = op(&e, json!({"op":"retire","lease_ms":600_000})).await.json();
+    let idle = op(&e, json!({"op":"retire","lease_ms":600_000}))
+        .await
+        .json();
     assert_eq!(idle["idle"], true, "{idle}");
     assert_eq!(op(&e, read.clone()).await.status, 503);
     step(3600);

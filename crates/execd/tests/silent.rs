@@ -68,7 +68,10 @@ async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
 }
 
 async fn ended(e: &Execd, id: &str) {
-    until("the job's end", async || row(e, id).await["state"] == "ended").await;
+    until("the job's end", async || {
+        row(e, id).await["state"] == "ended"
+    })
+    .await;
 }
 
 /// A server whose faults a test sets, and the gate its job waits at before it writes.
@@ -124,7 +127,11 @@ async fn lost_output_is_a_gap(fault: &str) {
     f.fail(fault);
     f.open();
     ended(e, "j").await;
-    assert_eq!(read(e, "j", 0).await, (6, 6, Vec::new()), "a complete answer");
+    assert_eq!(
+        read(e, "j", 0).await,
+        (6, 6, Vec::new()),
+        "a complete answer"
+    );
     assert_eq!(row(e, "j").await["outputEnd"], 6);
     let a = post(
         addr(e),
@@ -155,14 +162,22 @@ async fn a_spool_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
     let mark = f.gated("j", "exec sleep 300").await;
     f.fail("spool_read=eio");
     f.open();
-    until("the failure in the log", async || e.log().contains(&mark)).await;
+    until("the failure in the log", async || {
+        e.log()
+            .contains(&format!("cannot read a job's output mark={mark}"))
+    })
+    .await;
     assert_eq!(read(e, "j", 0).await.1, 0);
     f.fail("");
     until("the retried read", async || {
         read(e, "j", 0).await.2 == b"hello\n"
     })
     .await;
-    job(e, json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200})).await;
+    job(
+        e,
+        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
+    )
+    .await;
 }
 
 /// Red under `mut_start_hides_unsaved`.
@@ -204,7 +219,11 @@ async fn a_restart_says_which_jobs_lost_their_notify_target() {
     start(&first, "told", "exec sleep 300").await;
     start(&first, "quiet", "exec sleep 300").await;
     let notify = json!({"url":"https://127.0.0.1:9/secret-path","token":"secret-token-value"});
-    job(&first, json!({"op":"keep","scope":"s","id":"told","notify":notify})).await;
+    job(
+        &first,
+        json!({"op":"keep","scope":"s","id":"told","notify":notify}),
+    )
+    .await;
     job(&first, json!({"op":"keep","scope":"s","id":"quiet"})).await;
     for f in ["execd-jobs.json", "execd-jobs.log"] {
         let text = std::fs::read(s.join(f)).unwrap_or_default();
@@ -218,7 +237,11 @@ async fn a_restart_says_which_jobs_lost_their_notify_target() {
         assert_eq!(row(&first, "told").await["notify_lost"], true);
         assert_eq!(row(&first, "quiet").await.get("notify_lost"), None);
     }
-    job(&first, json!({"op":"keep","scope":"s","id":"told","notify":notify})).await;
+    job(
+        &first,
+        json!({"op":"keep","scope":"s","id":"told","notify":notify}),
+    )
+    .await;
     assert_eq!(row(&first, "told").await.get("notify_lost"), None);
     job(&first, json!({"op":"wipe","scope":"s","grace_ms":100})).await;
 }
@@ -238,7 +261,7 @@ async fn a_ledger_that_cannot_be_read_stops_the_start() {
             false,
         );
         assert!(!status.success(), "{file}: {log}");
-        assert!(log.contains("jobs ledger"), "{file}: {log}");
+        assert!(log.contains("cannot read the jobs ledger"), "{file}: {log}");
     }
 }
 
@@ -275,6 +298,9 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
     std::fs::create_dir(&out).unwrap();
     let second = Execd::start(&settings, &[]);
     let (offset, end, data) = read(&second, "j", 0).await;
-    assert!(end > 0 && offset == end && data.is_empty(), "{offset} {end}");
+    assert!(
+        end > 0 && offset == end && data.is_empty(),
+        "{offset} {end}"
+    );
     assert!(second.log().contains(&mark), "{}", second.log());
 }

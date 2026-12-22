@@ -1170,6 +1170,8 @@ mod tests {
             spool_dir: None,
             k,
             notify: None,
+            notify_lost: false,
+            lost: 0,
             notifier: Notifier::default(),
             stdin: None,
             streams: 0,

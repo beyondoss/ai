@@ -91,6 +91,57 @@ pub open spec fn expired(g: Gate, now: u64) -> bool {
     }
 }
 
+/// The retirement lease's clock. A lease is time a host has to come back, and a sleeping machine's
+/// monotonic clock can stand still for all of it, so this one runs as fast as the faster of the
+/// monotonic and the wall clock between two looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    /// Milliseconds this clock has run.
+    pub now: u64,
+    /// The monotonic and wall readings at the last look.
+    pub mono: u64,
+    pub wall: u64,
+}
+
+/// `b - a`, or 0 for a clock that went back.
+pub open spec fn gained(a: u64, b: u64) -> u64 {
+    if b >= a { (b - a) as u64 } else { 0 }
+}
+
+impl Clock {
+    /// RT6: the clock never goes back, and runs by at least what each of the two clocks gained: a
+    /// lease runs out by whichever says so first. A wall clock set back gains nothing.
+    pub fn tick(self, mono: u64, wall: u64) -> (r: Clock)
+        ensures
+            r.mono == mono,
+            r.wall == wall,
+            r.now >= self.now,
+            r.now == if self.now + gained(self.mono, mono) <= u64::MAX && self.now + gained(self.wall, wall) <= u64::MAX {
+                if gained(self.mono, mono) >= gained(self.wall, wall) {
+                    (self.now + gained(self.mono, mono)) as u64
+                } else {
+                    (self.now + gained(self.wall, wall)) as u64
+                }
+            } else {
+                u64::MAX
+            },
+    {
+        let m = if mono >= self.mono { mono - self.mono } else { 0 };
+        let w = if wall >= self.wall { wall - self.wall } else { 0 };
+        let ran = if cfg!(feature = "mut_lease_ignores_wall") {
+            m
+        } else if cfg!(feature = "mut_lease_ignores_mono") {
+            w
+        } else if m >= w {
+            m
+        } else {
+            w
+        };
+        let now = if self.now <= u64::MAX - ran { self.now + ran } else { u64::MAX };
+        Clock { now, mono, wall }
+    }
+}
+
 impl Intake {
     /// An open intake with nothing in flight; `seed` is the first token (a restart starts from a fresh one).
     pub fn new(seed: u64) -> (r: Intake)
