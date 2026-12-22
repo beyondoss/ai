@@ -400,7 +400,22 @@ fn crowd(mut plan: Plan) -> Plan {
     let list = fresh();
     add.push(Step {
         id: list,
-        after: calls.iter().map(|c| After::Sent(*c)).collect(),
+        // A command is being spawned before its client goes: a client that leaves earlier leaves nothing
+        // behind.
+        after: calls
+            .iter()
+            .map(|c| match op {
+                Op::Exec { .. } => After::Reached {
+                    point: "proc.spawn_oneshot".into(),
+                    step: *c,
+                },
+                Op::Start { .. } => After::Reached {
+                    point: "proc.spawn".into(),
+                    step: *c,
+                },
+                _ => After::Sent(*c),
+            })
+            .collect(),
         act: Act::Call {
             client: 0,
             scope: scope.clone(),
