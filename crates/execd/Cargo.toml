@@ -132,6 +132,9 @@ mut_remove_keeps_entry = [
 mut_lost_job_not_removable = [
   "beyond-execd-jobs/mut_lost_job_not_removable",
 ] # K9
+mut_keep_hides_unsaved = [] # a change to a job the ledger does not hold is answered as saved (`tests/faults.rs`)
+mut_end_told_before_loss = [] # a restart tells a job ended before its keeper's loss is a gap (`tests/job_pipes.rs`)
+mut_probe_left_behind = [] # a cgroup probe that could not be removed stays for good (`tests/job_fence.rs`)
 mut_stop_waits_for_ledger = [] # a stop signals only once its row is saved, however long the disk takes (`tests/faults.rs`)
 mut_stop_forgotten_on_restart = [
   "beyond-execd-jobs/mut_stop_forgotten_on_restart",

@@ -43,10 +43,44 @@ const RETRY_MOST: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(300);
 /// With nothing heard for this long, a run that has steps left can no longer move.
 const STALL: Duration = Duration::from_secs(8);
+/// A request past [`STALL`] that still reaches points is not hung; this is the most it is given.
+const HUNG_MOST: Duration = Duration::from_secs(40);
 /// How long a client that left is given to be noticed, where the point's task cannot say.
 const NOTICE: Duration = Duration::from_millis(100);
 /// How long what a stopped or wiped server still holds is given to go.
 const DRAIN: Duration = Duration::from_secs(3);
+/// What a request a plan sent may add to a wait: requests queued on one another take turns.
+const PER_CALL: Duration = Duration::from_millis(20);
+/// The points that are the disk's: what is held there, a stop's signals and a signal do not wait for.
+const DISK: [&str; 11] = [
+    "ledger.",
+    "journal.",
+    "times.",
+    "spool.",
+    "ring.",
+    "files.",
+    "upload.journal.",
+    "upload.stage.",
+    "upload.record.",
+    "fsync",
+    "tail.punch",
+];
+
+fn disk(point: &str) -> bool {
+    DISK.iter().any(|p| point.starts_with(p))
+}
+
+/// What a stop or a signal sent while the disk is held must still do, within [`PROBE_BOUND_MS`] (P2,
+/// P7).
+struct Due {
+    call: u32,
+    run: String,
+    /// `None`: the command is gone (`SIGKILL`); else the command got the signal named.
+    signal: Option<String>,
+    since: Instant,
+    /// The history's length when it became due: the effect is looked for from there.
+    from: usize,
+}
 
 pub struct Config {
     pub target: Arc<dyn Target>,
@@ -150,6 +184,10 @@ struct Director<'p> {
     doomed: BTreeSet<String>,
     placed: Vec<(String, Thing)>,
     life: Life,
+    /// execd was told to die at a point and has not yet exited.
+    dying: bool,
+    /// What the calls under way must do while a disk point is held.
+    due: Vec<Due>,
     addr: SocketAddrV4,
     idle: Held,
     idle_cgroups: BTreeSet<String>,
@@ -165,6 +203,8 @@ struct Director<'p> {
     broken: BTreeMap<String, String>,
     /// When a broken point was last reached.
     broke_at: Instant,
+    /// When execd was last at a point.
+    heard: Instant,
     /// When a stop of each run was lost with its client or with execd.
     lost_stops: BTreeMap<String, Instant>,
     next_id: u32,
@@ -318,6 +358,8 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
             up: false,
             expected: false,
         },
+        dying: false,
+        due: Vec::new(),
         addr: SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
         idle: Held::default(),
         idle_cgroups: BTreeSet::new(),
@@ -329,6 +371,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         clock,
         broken: BTreeMap::new(),
         broke_at: Instant::now(),
+        heard: Instant::now(),
         lost_stops: BTreeMap::new(),
         next_id,
         tasks,
@@ -409,6 +452,7 @@ impl Director<'_> {
         let mut child = command.spawn()?;
         let pid = child.id().ok_or_else(|| failed("execd has no pid"))?;
         let number = self.life.number + 1;
+        self.dying = false;
         self.life = Life {
             number,
             pid,
@@ -714,6 +758,7 @@ impl Director<'_> {
     }
 
     fn arrived(&mut self, a: Arrival) {
+        self.heard = Instant::now();
         let marked = self.job_of(&a).and_then(|m| self.marks.get(&m).cloned());
         let mut candidates = match (a.call.filter(|c| self.calls.contains_key(c)), marked) {
             // The request execd says it is, and the start of the job it names.
@@ -817,6 +862,15 @@ impl Director<'_> {
                 });
                 // Is execd still answering with this stalled?
                 self.probe();
+                let open: Vec<u32> = self
+                    .calls
+                    .iter()
+                    .filter(|(_, c)| c.open)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in open {
+                    self.expect_effect(id);
+                }
                 return;
             }
             PointFault::Fail => format!("fail {}", nix::libc::EIO),
@@ -843,7 +897,12 @@ impl Director<'_> {
                 }
             }
             PointFault::Die => {
-                self.life.expected = true;
+                // A helper's death is not execd's.
+                if a.pid == self.life.pid {
+                    self.life.expected = true;
+                    self.dying = true;
+                    self.due.clear();
+                }
                 "die".into()
             }
             PointFault::Leave => {
@@ -876,7 +935,7 @@ impl Director<'_> {
             .count()
     }
 
-    /// `/livez` and a stat of nothing, each timed.
+    /// `/livez`, a list and a stat of nothing, each timed.
     fn probe(&mut self) {
         // Holds may be on every thread there is: that stall would be the director's own.
         if !self.life.up || self.paused || self.held.len() >= threads(self.plan) {
@@ -884,6 +943,7 @@ impl Director<'_> {
         }
         for (what, target) in [
             ("livez", "/livez"),
+            ("list", "/v1/jobs?scope=probe-none"),
             ("stat", "/v1/files/stat?path=probe-none"),
         ] {
             self.probes += 1;
@@ -972,6 +1032,74 @@ impl Director<'_> {
                 answer: None,
             },
         );
+        self.expect_effect(id);
+    }
+
+    /// If a disk point is held and call `id` stops or signals a command that runs, note what it must
+    /// still do.
+    fn expect_effect(&mut self, id: u32) {
+        if !self.held.iter().any(|h| disk(&h.point)) || self.due.iter().any(|d| d.call == id) {
+            return;
+        }
+        let Some(call) = self.calls.get(&id) else {
+            return;
+        };
+        let (run, signal) = match &call.op {
+            Op::Stop { run, .. } => (run, Some("SIGTERM")),
+            Op::Signal { run, signal } => (run, (signal != "SIGKILL").then_some(signal.as_str())),
+            _ => return,
+        };
+        // A command told to end may go before anything reaches it.
+        let there = self.jobs.get(run).is_some_and(|j| j.ran && !j.told);
+        if !there || self.machine.of_run(run).is_empty() {
+            return;
+        }
+        let due = Due {
+            call: id,
+            run: run.clone(),
+            signal: signal.map(str::to_string),
+            since: Instant::now(),
+            from: self
+                .events
+                .iter()
+                .position(|e| matches!(e, Event::Sent { id: sent, .. } if *sent == id))
+                .unwrap_or(self.events.len()),
+        };
+        self.due.push(due);
+    }
+
+    /// Record what became of each effect that was due: it happened, or the bound passed.
+    fn settle_due(&mut self) {
+        let mut waiting = Vec::new();
+        for due in std::mem::take(&mut self.due) {
+            let happened = match due.signal.as_deref() {
+                None => self.machine.of_run(&due.run).is_empty(),
+                Some(name) => self.events[due.from..].iter().any(|e| match e {
+                    Event::Witness(Witness::Signalled { run }) => {
+                        name == "SIGTERM" && *run == due.run
+                    }
+                    Event::Witness(Witness::Caught { run, signal }) => {
+                        signal == name && *run == due.run
+                    }
+                    _ => false,
+                }),
+            };
+            let took = due.since.elapsed();
+            if !happened && took < Duration::from_millis(PROBE_BOUND_MS) {
+                waiting.push(due);
+                continue;
+            }
+            let stops = self
+                .calls
+                .get(&due.call)
+                .is_some_and(|c| matches!(c.op, Op::Stop { .. }));
+            let what = if stops { "stop" } else { "signal" };
+            self.saw(Witness::Probe {
+                what: format!("{what} {}", due.run),
+                took_ms: happened.then(|| u64::try_from(took.as_millis()).unwrap_or(u64::MAX)),
+            });
+        }
+        self.due = waiting;
     }
 
     fn done(&mut self, id: u32, answer: Option<Answer>) {
@@ -985,6 +1113,10 @@ impl Director<'_> {
         call.open = false;
         call.answer.clone_from(&answer);
         let op = call.op.clone();
+        // A request refused owes no effect.
+        if matches!(answer, Some(Answer::Error { .. })) {
+            self.due.retain(|d| d.call != id);
+        }
         self.sent.insert(id);
         self.states.insert(id, State::Over);
         match answer {
@@ -1115,6 +1247,13 @@ impl Director<'_> {
         if !waited {
             return false;
         }
+        // What is held on the disk is let go once what must not wait for it has been seen.
+        if matches!(act, Act::Release { .. })
+            && self.held.iter().any(|h| disk(&h.point))
+            && (self.probes > 0 || !self.due.is_empty())
+        {
+            return false;
+        }
         // An operation on a command whose start was answered waits for the command to be there.
         if let Act::Call { op, .. } = act
             && !op.starts()
@@ -1199,6 +1338,8 @@ impl Director<'_> {
                 Ok(true)
             }
             Act::Fault(fault) => {
+                // An execd that is killed, stopped or restarted owes nothing meanwhile.
+                self.due.clear();
                 match fault {
                     Fault::KillExecd => {
                         self.events.push(Event::Fault(fault.clone()));
@@ -1307,6 +1448,12 @@ impl Director<'_> {
         false
     }
 
+    /// The longest wait for what the plan itself made: its requests may be queued on one another.
+    fn patience(&self, wait: Duration) -> Duration {
+        let calls = u32::try_from(self.calls.len()).unwrap_or(u32::MAX);
+        wait + PER_CALL.saturating_mul(calls)
+    }
+
     fn fresh(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
@@ -1352,7 +1499,8 @@ impl Director<'_> {
         let (began, mut quiet) = (Instant::now(), Instant::now());
         loop {
             while self.advance().await? {}
-            if self.over() || self.only_silent_clients_left() {
+            self.settle_due();
+            if (self.over() || self.only_silent_clients_left()) && self.due.is_empty() {
                 break;
             }
             if began.elapsed() > STORM_MOST {
@@ -1485,6 +1633,12 @@ impl Director<'_> {
         for client in faulty {
             self.leave(client);
         }
+        // A death asked for late is waited out, so that what is judged is an execd started again.
+        while self.dying && self.life.pid != 0 {
+            if !self.turn(STALL).await? {
+                break;
+            }
+        }
         if self.life.pid == 0 {
             self.boot().await?;
         }
@@ -1511,7 +1665,9 @@ impl Director<'_> {
             if !waiting && !running {
                 break;
             }
-            if started.elapsed() > STALL {
+            if started.elapsed() > self.patience(STALL)
+                && (self.heard.elapsed() > QUIET || started.elapsed() > HUNG_MOST)
+            {
                 // A request that waits on nothing left to happen.
                 let hung: Vec<String> = self
                     .calls
@@ -1538,7 +1694,8 @@ impl Director<'_> {
         self.send_call(id, 0, scope, &op);
         let began = Instant::now();
         while self.calls.get(&id).is_some_and(|c| c.open) {
-            if !self.turn(STALL).await? || began.elapsed() > STALL {
+            let most = self.patience(STALL);
+            if !self.turn(most).await? || began.elapsed() > most {
                 self.leave(0);
                 self.saw(Witness::Probe {
                     what: format!("{:?}", op.kind()),
@@ -1560,13 +1717,19 @@ impl Director<'_> {
     /// Settle, then look: what the promises that hold after calm are judged by.
     async fn judged(&mut self) -> std::io::Result<()> {
         // Without a cgroup, an adopted job's end is noticed by execd's backstop, every 5 s.
-        let settle = if self.machine.cgroup().is_some() {
+        // So is a job whose cgroup a fault would not let execd make.
+        let unfenced = self
+            .plan
+            .steps
+            .iter()
+            .any(|s| matches!(&s.act, Act::Inject { point, .. } if point == "cgroup.mkdir"));
+        let settle = if self.machine.cgroup().is_some() && !unfenced {
             SETTLE
         } else {
             SETTLE_UNFENCED
         };
         self.pump(settle).await?;
-        let until = Instant::now() + (SETTLE_MOST - SETTLE);
+        let until = Instant::now() + self.patience(SETTLE_MOST - SETTLE);
         while Instant::now() < until && self.turn(QUIET).await? {}
         self.events.push(Event::Settled);
         let mut runs: BTreeSet<String> = self.starts.keys().cloned().collect();
@@ -1632,7 +1795,7 @@ impl Director<'_> {
         let started = Instant::now();
         let found = loop {
             let found = self.held_over();
-            if found.is_empty() || started.elapsed() > DRAIN {
+            if found.is_empty() || started.elapsed() > self.patience(DRAIN) {
                 break found;
             }
             self.turn(Duration::from_millis(20)).await?;

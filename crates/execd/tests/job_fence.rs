@@ -7,6 +7,7 @@
 mod support;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -364,4 +365,26 @@ async fn a_finished_stream_stops_what_left_its_group_and_waits_for_what_did_not(
         "{text}"
     );
     assert!(running("/bin/sleep 783").is_empty(), "{text}");
+}
+
+/// An execd that cannot remove its cgroup probe stops and says so; the next one removes it. Red under
+/// `mut_probe_left_behind`.
+#[tokio::test]
+async fn a_probe_an_execd_could_not_remove_goes_at_the_next_start() {
+    let parent = PathBuf::from(format!(
+        "/sys/fs/cgroup/execd-probe-test-{}",
+        std::process::id()
+    ));
+    sudo(&["mkdir", parent.to_str().unwrap()]);
+    // A probe whose execd is gone: no process has this pid.
+    let stale = parent.join("execd-probe-4294967295");
+    sudo(&["mkdir", stale.to_str().unwrap()]);
+    let e = root(&[("EXECD_CGROUP_PARENT", parent.to_str().unwrap())]);
+    let left = stale.exists();
+    drop(e);
+    if left {
+        sudo(&["rmdir", stale.to_str().unwrap()]);
+    }
+    sudo(&["rmdir", parent.to_str().unwrap()]);
+    assert!(!left, "the stale probe is still there");
 }

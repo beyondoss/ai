@@ -102,6 +102,10 @@ struct Index<'h> {
     losses: Vec<usize>,
     /// The first fault of any kind.
     faulted: Option<usize>,
+    /// Where execd died after a journal append had failed: offsets before and after need not agree.
+    relived: Vec<usize>,
+    /// Where execd was ended, or ended: nothing it was doing goes on past one.
+    deaths: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
     files: BTreeMap<(u32, &'h str), &'h str>,
 }
@@ -114,6 +118,7 @@ impl<'h> Index<'h> {
         let (mut seen, mut settled) = (Vec::new(), None);
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
+        let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
         for (at, event) in h.events.iter().enumerate() {
             match event {
                 Event::Sent { id, scope, op } => {
@@ -150,17 +155,34 @@ impl<'h> Index<'h> {
                     if let Witness::Resolved { id, path, file } = w {
                         files.insert((*id, path.as_str()), file.as_str());
                     }
+                    if *w == Witness::ExecdDied {
+                        deaths.push(at);
+                    }
                     seen.push((at, w));
                 }
                 Event::Settled => settled = Some(at),
                 Event::Point { name, id } => points.push((at, name.as_str(), *id)),
-                Event::Injected { .. } => {
+                Event::Injected { point, fault, .. } => {
                     faulted.get_or_insert(at);
+                    if *fault == PointFault::Die {
+                        relived.extend(unjournaled.then_some(at));
+                        deaths.push(at);
+                    } else {
+                        unjournaled |= point.starts_with("journal.")
+                            && !matches!(fault, PointFault::Hold | PointFault::Leave);
+                    }
                 }
                 Event::Fault(fault) => {
                     faulted.get_or_insert(at);
                     if *fault == Fault::PowerLoss {
                         losses.push(at);
+                    }
+                    if matches!(
+                        fault,
+                        Fault::KillExecd | Fault::RestartExecd | Fault::PowerLoss
+                    ) {
+                        relived.extend(unjournaled.then_some(at));
+                        deaths.push(at);
                     }
                 }
                 Event::Calm => {}
@@ -175,6 +197,8 @@ impl<'h> Index<'h> {
             left,
             losses,
             faulted,
+            relived,
+            deaths,
             files,
         }
     }
@@ -255,6 +279,15 @@ impl<'h> Index<'h> {
                 self.settled.is_some_and(|s| c.sent >= s)
             };
             shut && !reopened && (committed || !expired)
+        })
+    }
+
+    /// Whether `run`'s start said its job was not on disk, and execd ended before the answer at `now`:
+    /// what it said would be lost with the job was.
+    fn lost_unsaved(&self, run: &str, now: usize) -> bool {
+        self.calls.iter().any(|c| {
+            matches!(c.answer, Some((at, Answer::Started { run: r, unsaved: true }))
+                if r == run && self.deaths.iter().any(|d| at < *d && *d < now))
         })
     }
 
@@ -379,6 +412,7 @@ fn answers(op: &Op, answer: &Answer) -> bool {
         (_, Answer::Error { .. })
             | (Op::Start { .. }, Answer::Started { .. })
             | (Op::Stop { .. }, Answer::Stopped { .. })
+            | (Op::Keep { .. } | Op::Seen { .. }, Answer::Unsaved)
             | (Op::List, Answer::Rows(_))
             | (Op::Output { .. } | Op::Attach { .. }, Answer::Output { .. })
             | (Op::Read { .. }, Answer::Value(_))
@@ -552,109 +586,131 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
             (span.contains(at) && matches!(w, Witness::Exited { run: r, .. } if r == run))
                 .then_some(*at)
         });
-        // Every byte served, by offset, with the answer that first served it.
-        let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
-        for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
-            let (
-                Op::Output {
-                    run: r,
-                    from: asked,
-                }
-                | Op::Attach {
-                    run: r,
-                    from: asked,
-                },
-                Some((at, Answer::Output { from, chunks, done })),
-            ) = (c.op, c.answer)
-            else {
-                continue;
-            };
-            if r != run {
-                continue;
+        // Each stream keeps its own order in every life; which offset holds which may differ between lives.
+        for life in 0..=ix.relived.len() {
+            if !served_right(ix, v, run, &span, life, &wrote, total, finished) {
+                return;
             }
-            if from < asked {
-                v.accuse(
-                    Promise::P3,
-                    vec![c.sent, at],
-                    format!("{run}: asked from {asked}, served from {from}"),
-                );
-            }
-            let mut offset = *from;
-            for chunk in chunks {
-                for &byte in chunk.data.as_bytes() {
-                    let first = *served.entry(offset).or_insert((byte, chunk.stderr, at));
-                    if (first.0, first.1) != (byte, chunk.stderr) {
-                        v.accuse(
-                            Promise::P3,
-                            vec![first.2, at],
-                            format!("{run}: offset {offset} served as two different bytes"),
-                        );
-                        return;
-                    }
-                    offset += 1;
-                }
-            }
-            // A finished command's output ends where its record does: short is a loss no gap names.
-            // An answer that starts past what was asked and holds nothing is a gap, declared.
-            if *done
-                && !(from > asked && chunks.is_empty())
-                && let Some(exit) = finished
-                && offset != total
-                && !(offset < total && ix.tail_may_be_lost(run, at))
-            {
-                v.accuse(
-                    Promise::P3,
-                    vec![at, exit],
-                    format!("{run}: output ends at {offset}, the job wrote {total} bytes"),
-                );
-            }
-        }
-        // Each run of consecutive offsets is, per stream, a piece of the record: at its start if
-        // nothing is missing before it, and after the last piece otherwise.
-        let mut cursor = [0usize; 2];
-        let mut next = 0u64;
-        let mut segment = [Vec::new(), Vec::new()];
-        let mut answers = Vec::new();
-        let mut bytes = served.iter().peekable();
-        let mut whole = true;
-        while let Some((&offset, &(byte, stderr, at))) = bytes.next() {
-            if offset != next {
-                whole = false;
-            }
-            segment[usize::from(stderr)].push(byte);
-            if !answers.contains(&at) {
-                answers.push(at);
-            }
-            next = offset + 1;
-            if bytes.peek().is_some_and(|(o, _)| **o == next) {
-                continue;
-            }
-            for stream in 0..2 {
-                let piece = std::mem::take(&mut segment[stream]);
-                if piece.is_empty() {
-                    continue;
-                }
-                let rest = &wrote[stream][cursor[stream]..];
-                let found = if whole {
-                    rest.starts_with(&piece).then_some(0)
-                } else {
-                    rest.windows(piece.len()).position(|w| w == piece)
-                };
-                let Some(found) = found else {
-                    v.accuse(
-                        Promise::P3,
-                        answers.clone(),
-                        format!(
-                            "{run}: bytes ending at offset {next} are not what the job wrote there"
-                        ),
-                    );
-                    return;
-                };
-                cursor[stream] += found + piece.len();
-            }
-            answers.clear();
         }
     }
+}
+
+/// [`p3_output`], for what one life of execd served of one run of a command. False: stop looking.
+#[allow(clippy::too_many_arguments)] // one caller, each from a different step
+fn served_right(
+    ix: &Index<'_>,
+    v: &mut Verdict,
+    run: &str,
+    span: &Range<usize>,
+    life: usize,
+    wrote: &[Vec<u8>; 2],
+    total: u64,
+    finished: Option<usize>,
+) -> bool {
+    // Every byte served, by offset, with the answer that first served it.
+    let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
+    let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
+    for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
+        let (
+            Op::Output {
+                run: r,
+                from: asked,
+            }
+            | Op::Attach {
+                run: r,
+                from: asked,
+            },
+            Some((at, Answer::Output { from, chunks, done })),
+        ) = (c.op, c.answer)
+        else {
+            continue;
+        };
+        if r != run || !in_life(at) {
+            continue;
+        }
+        if from < asked {
+            v.accuse(
+                Promise::P3,
+                vec![c.sent, at],
+                format!("{run}: asked from {asked}, served from {from}"),
+            );
+        }
+        let mut offset = *from;
+        for chunk in chunks {
+            for &byte in chunk.data.as_bytes() {
+                let first = *served.entry(offset).or_insert((byte, chunk.stderr, at));
+                if (first.0, first.1) != (byte, chunk.stderr) {
+                    v.accuse(
+                        Promise::P3,
+                        vec![first.2, at],
+                        format!("{run}: offset {offset} served as two different bytes"),
+                    );
+                    return false;
+                }
+                offset += 1;
+            }
+        }
+        // A finished command's output ends where its record does: short is a loss no gap names.
+        // An answer that starts past what was asked and holds nothing is a gap, declared.
+        if *done
+            && !(from > asked && chunks.is_empty())
+            && let Some(exit) = finished
+            && offset != total
+            && !(offset < total && (ix.tail_may_be_lost(run, at) || ix.lost_unsaved(run, at)))
+        {
+            v.accuse(
+                Promise::P3,
+                vec![at, exit],
+                format!("{run}: output ends at {offset}, the job wrote {total} bytes"),
+            );
+        }
+    }
+    // Each run of consecutive offsets is, per stream, a piece of the record: at its start if
+    // nothing is missing before it, and after the last piece otherwise.
+    let mut cursor = [0usize; 2];
+    let mut next = 0u64;
+    let mut segment = [Vec::new(), Vec::new()];
+    let mut answers = Vec::new();
+    let mut bytes = served.iter().peekable();
+    let mut whole = true;
+    while let Some((&offset, &(byte, stderr, at))) = bytes.next() {
+        if offset != next {
+            whole = false;
+        }
+        segment[usize::from(stderr)].push(byte);
+        if !answers.contains(&at) {
+            answers.push(at);
+        }
+        next = offset + 1;
+        if bytes.peek().is_some_and(|(o, _)| **o == next) {
+            continue;
+        }
+        for stream in 0..2 {
+            let piece = std::mem::take(&mut segment[stream]);
+            if piece.is_empty() {
+                continue;
+            }
+            let rest = &wrote[stream][cursor[stream]..];
+            let found = if whole {
+                rest.starts_with(&piece).then_some(0)
+            } else {
+                rest.windows(piece.len()).position(|w| w == piece)
+            };
+            let Some(found) = found else {
+                v.accuse(
+                    Promise::P3,
+                    answers.clone(),
+                    format!(
+                        "{run}: bytes ending at offset {next} are not what the job wrote there"
+                    ),
+                );
+                return false;
+            };
+            cursor[stream] += found + piece.len();
+        }
+        answers.clear();
+    }
+    true
 }
 
 /// P3 and P11, for a command that lives with its request: it answers its own output, whole and with
@@ -672,10 +728,18 @@ fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
                 .map(|c| c.data.as_str())
                 .collect();
             let wrote = ix.wrote(run, stderr);
-            let right = match code {
-                Some(_) => got.as_bytes() == wrote,
-                None => wrote.starts_with(got.as_bytes()),
-            };
+            // A command that never ran has no output: what execd says in its place is its own.
+            let refused = code.is_none()
+                && got.starts_with("execd: ")
+                && !ix
+                    .seen
+                    .iter()
+                    .any(|(_, w)| matches!(w, Witness::Ran { run: r, .. } if r == run));
+            let right = refused
+                || match code {
+                    Some(_) => got.as_bytes() == wrote,
+                    None => wrote.starts_with(got.as_bytes()),
+                };
             if !right {
                 v.accuse(
                     Promise::P3,
@@ -1090,17 +1154,33 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
         }
     }
     let bound = ix.h.probe_bound_ms;
+    // With no thread to be had, execd does its scans on the runtime: slow, not stopped.
+    let no_threads = ix.h.events.iter().position(|e| {
+        matches!(e, Event::Injected { point, fault: PointFault::FailStays | PointFault::FullStays, .. }
+            if point == "proc.thread")
+    });
+    let calm = ix.h.events.iter().position(|e| *e == Event::Calm);
+    let slowed = |at: usize| no_threads.is_some_and(|n| n < at && calm.is_none_or(|c| at < c));
     let probed = |w: &Witness| matches!(w, Witness::Probe { .. });
     if !ix.calls.is_empty() && !ix.seen.iter().any(|(_, w)| probed(w)) {
         v.not_judged.insert(Promise::P7);
     }
     for (at, w) in &ix.seen {
         match w {
-            Witness::Probe { what, took_ms } if took_ms.is_none_or(|t| t > bound) => v.accuse(
-                Promise::P7,
-                vec![*at],
-                format!("{what} took {took_ms:?} ms, bound {bound}"),
-            ),
+            Witness::Probe { what, took_ms }
+                if took_ms.is_none_or(|t| t > bound && !slowed(*at)) =>
+            {
+                v.accuse(
+                    // A stop that does not reach its command is P2's.
+                    if what.starts_with("stop ") {
+                        Promise::P2
+                    } else {
+                        Promise::P7
+                    },
+                    vec![*at],
+                    format!("{what} took {took_ms:?} ms, bound {bound}"),
+                )
+            }
             Witness::ExecdDied => v.accuse(Promise::P7, vec![*at], "execd died"),
             _ => {}
         }
@@ -1195,14 +1275,15 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
             Witness::Exited { run: r, code } if r == run => Some((*at, *code)),
             _ => None,
         });
+        // A start that said its job is not on disk yet allows its loss to a restart, and what was asked of
+        // the job since with it.
+        let unsaved = ix.calls.iter().any(|c| {
+            matches!(c.answer, Some((_, Answer::Started { run: r, unsaved: true })) if r == run)
+        }) && ix.faulted.is_some();
         // An accepted job stays listed until a removal, with its own status or the one that says it is lost.
         if let Some((at, claim)) = accepted
             && !ix.removal_asked(run)
         {
-            // A start that said its job is not on disk yet allows its loss to a restart.
-            let unsaved = ix.calls.iter().any(|c| {
-                matches!(c.answer, Some((_, Answer::Started { run: r, unsaved: true })) if r == run)
-            }) && ix.faulted.is_some();
             let kept = ix.kept_through_loss(at, claim) && !unsaved;
             match ix.list(scope) {
                 None => {
@@ -1216,9 +1297,13 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
                         format!("{run} is gone and nothing said so"),
                     ),
                     Some(row) => {
+                        // A command records that it exits before it has: a SIGKILL sent to it may
+                        // still land.
+                        let killed = |code| code == 128 + 9 && ix.signal_sent(run, "SIGKILL");
                         if let (Some(code), Some((seen, own))) = (row.ended, exit)
                             && code != own
                             && code != -1
+                            && !killed(code)
                         {
                             v.accuse(
                                 Promise::P10,
@@ -1233,12 +1318,15 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         // A callback accepted is made once the job has ended.
         for c in &ix.calls {
             let asked = matches!(c.op, Op::Keep { run: r, notify: true } if r == run) && c.ok();
-            let lost = c.answer.is_some_and(|a| !ix.kept_through_loss(a.0, false));
+            let lost = c.answer.is_some_and(|a| {
+                !ix.kept_through_loss(a.0, false)
+                    || (*a.1 == Answer::Unsaved && ix.faulted.is_some())
+            });
             // A loss that is said is not a silent one: the caller asks again.
             let said = ix.calls.iter().any(|l| {
                 matches!(l.answer, Some((_, Answer::Rows(rows))) if rows.iter().any(|r| r.run == run && r.notify_lost))
             });
-            let lost = lost || said;
+            let lost = lost || said || unsaved;
             if !asked || lost || ix.removal_asked(run) {
                 continue;
             }
@@ -1615,17 +1703,23 @@ fn p12_order(ix: &Index<'_>, v: &mut Verdict) {
                 }
                 continue;
             };
-            let (first, second, after) = if asked_a < asked_b {
-                (a, b, asked_b)
-            } else {
-                (b, a, asked_a)
-            };
+            // Reports of two requests under way at once arrive in either order: who asked first is known
+            // only where one had asked before the other was sent.
+            if asked_a > b.sent {
+                continue;
+            }
+            let (first, second, after) = (a, b, asked_b);
             let Some(given) = point(second.id, GRANTED) else {
                 if second.ok() {
                     v.not_judged.insert(Promise::P12);
                 }
                 continue;
             };
+            // An execd that ended between the two took its queue with it.
+            let asked = asked_a.min(asked_b);
+            if ix.deaths.iter().any(|d| asked < *d && *d < given) {
+                continue;
+            }
             let before = |at: Option<usize>| at.is_some_and(|at| at < given);
             if !before(point(first.id, GRANTED))
                 && !before(ix.left.get(&first.id).copied())

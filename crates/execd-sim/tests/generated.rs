@@ -218,10 +218,9 @@ fn corrupt(tc: &TestCase, h: &mut H) -> Promise {
         // A later writer is given the lock first.
         11 => {
             let first = h.send(write("f9", "a"));
+            h.queued(first);
             let second = h.send(write("f9", "b"));
-            for id in [first, second] {
-                h.queued(id);
-            }
+            h.queued(second);
             h.granted(second);
             P12
         }
