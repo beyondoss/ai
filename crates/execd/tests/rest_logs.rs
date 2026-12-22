@@ -294,3 +294,62 @@ async fn a_bad_query_is_a_400_and_a_bad_cursor_is_refused() {
     assert_eq!(r.status, 405);
     assert_eq!(r.header("allow"), Some("GET"));
 }
+
+/// `tail=N`: the newest N lines in one document with `more` false, and a cursor after them; a long poll on an
+/// empty tail waits for the first line; `cursor` and `limit` are refused.
+#[tokio::test]
+async fn tail_is_the_newest_lines_and_a_cursor_after_them() {
+    let (_execd, rest, a) = rig();
+    start_in(a, "s", "web", &counted("web", 2000, false)).await;
+    ended(a, "s", &["web"]).await;
+    let doc = get(&rest, "scope=s&tail=5").await;
+    let lines = doc["lines"].as_array().unwrap();
+    assert_eq!(numbers(lines, "web"), [1996, 1997, 1998, 1999, 2000]);
+    assert_eq!(doc["more"], false);
+    let cursor = doc["cursor"].as_str().unwrap();
+    let next = get(&rest, &format!("scope=s&cursor={cursor}")).await;
+    assert!(next["lines"].as_array().unwrap().is_empty());
+    assert!(next["events"].as_array().unwrap().is_empty());
+    // More than the default `limit`, whole.
+    let many = get(&rest, "scope=s&tail=1500").await;
+    assert_eq!(many["lines"].as_array().unwrap().len(), 1500);
+    assert_eq!(many["more"], false);
+    // Nothing to tail yet: the long poll waits, and answers the first line.
+    let script = "sleep 0.5; echo late#1; exec sleep 30";
+    let (got, ()) = tokio::join!(get(&rest, "scope=later&tail=5&follow_ms=20000"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        start_in(a, "later", "late", script).await;
+    });
+    assert!(got["cursor"].is_string(), "{got}");
+    assert!(
+        !got["lines"].as_array().unwrap().is_empty()
+            || !got["events"].as_array().unwrap().is_empty(),
+        "{got}"
+    );
+    for bad in [
+        format!("scope=s&tail=5&cursor={cursor}"),
+        "scope=s&tail=5&limit=5".into(),
+        "scope=s&tail=0".into(),
+        "scope=s&tail=10001".into(),
+    ] {
+        let r = rest.call("GET", &format!("/v1/logs?{bad}"), &[], b"").await;
+        assert_error(&r, 400, "invalid_request");
+    }
+}
+
+/// A tail's byte bound drops its oldest lines, never its newest, and the document's own cap never cuts a tail:
+/// the newest line is there and `more` is false.
+#[tokio::test]
+async fn a_tail_past_the_documents_cap_keeps_the_newest_lines() {
+    let (_execd, rest, a) = rig();
+    let script = "y=$(head -c 60000 /dev/zero | tr '\\0' y); i=1; while [ $i -le 100 ]; do echo \"web#$i $y\"; i=$((i+1)); done";
+    start_in(a, "s", "web", script).await;
+    ended(a, "s", &["web"]).await;
+    let doc = get(&rest, "scope=s&tail=100").await;
+    let lines = doc["lines"].as_array().unwrap();
+    // 60 000 bytes and a few of number: 69 fit in 4 MiB, and their JSON is past the cap of a page.
+    assert_eq!(lines.len(), 69);
+    assert!(lines[0]["line"].as_str().unwrap().starts_with("web#32 "));
+    assert!(lines[68]["line"].as_str().unwrap().starts_with("web#100 "));
+    assert_eq!(doc["more"], false);
+}

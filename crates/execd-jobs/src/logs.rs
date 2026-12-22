@@ -13,6 +13,7 @@
 //! | [`cursor_resume`] | where a read from a cursor starts: the next byte, a gap of exactly the evicted bytes, or a refusal |
 //! | [`gap_cuts`] | a read after a gap skips a cut fragment only when the first byte held begins no line |
 //! | [`merge_lt`], [`merge_pick`] | one total order over `(time, name, run, offset)` for lines of several jobs, each job's own order kept |
+//! | [`tail_holds`], [`tail_gap`] | what a read of the newest `n` lines keeps (at most [`TAIL_BYTES`] of text), and which gaps it tells |
 
 use vstd::prelude::*;
 
@@ -607,6 +608,46 @@ pub fn merge_pick(heads: &[Key]) -> (i: usize)
         j += 1;
     }
     best
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tail: the newest lines of a merge.
+// ---------------------------------------------------------------------------------------------
+
+/// The most line text a tail keeps, in bytes: what one REST document holds. Far above a part of a long line,
+/// so the newest line is always kept.
+pub const TAIL_BYTES: u64 = 4194304;
+
+/// LG12, LG12-live: whether a tail of `n` keeps a line that `after` newer lines of the merge follow, `bytes`
+/// being its text and theirs. It does exactly when fewer than `n` lines are newer and the text is within
+/// [`TAIL_BYTES`]: the read keeps the newest `n`, or as many of the newest as fit, and of fewer every one.
+pub fn tail_holds(after: u64, bytes: u64, n: u64) -> (r: bool)
+    ensures
+        r <==> (after < n && bytes <= TAIL_BYTES),
+{
+    if cfg!(feature = "mut_tail_keeps_one_more") {
+        return after <= n && bytes <= TAIL_BYTES;
+    }
+    if cfg!(feature = "mut_tail_keeps_one_less") {
+        return n > 0 && after < n - 1 && bytes <= TAIL_BYTES;
+    }
+    if cfg!(feature = "mut_tail_ignores_bytes") {
+        return after < n;
+    }
+    after < n && bytes <= TAIL_BYTES
+}
+
+/// LG12: whether a tail of `n` tells a gap. `at` is the merge's number of the first line after it, `oldest` the
+/// number of the oldest line kept (how many were dropped), `len` how many are kept. The read reaches the gap
+/// when a line it keeps is older than it, or when it kept every line and asked for more.
+pub fn tail_gap(at: u64, oldest: u64, len: u64, n: u64) -> (r: bool)
+    ensures
+        r <==> (at > oldest || (oldest == 0 && len < n)),
+{
+    if cfg!(feature = "mut_tail_gap_always") {
+        return true;
+    }
+    at > oldest || (oldest == 0 && len < n)
 }
 
 } // verus!

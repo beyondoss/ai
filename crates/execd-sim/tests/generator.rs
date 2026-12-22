@@ -82,7 +82,7 @@ fn a_seed_gives_the_same_plan_everywhere() {
 }
 
 /// Changes when the generator does, and only then.
-const PINNED: u64 = 0xc7f5_8aae_e0f1_2c0f;
+const PINNED: u64 = 0xd380_fa2a_cad7_ed76;
 
 /// The seeds needed until each of `want` has been in a plan.
 fn seeds_until(want: usize, mut seen_in: impl FnMut(&Plan) -> Vec<String>) -> u64 {
@@ -207,7 +207,7 @@ fn coverage_counts_only_what_the_history_shows() {
         0,
         vec![
             call(1, 1, Op::List),
-            call(2, 2, Op::Logs),
+            call(2, 2, Op::Logs { tail: None }),
             step(
                 3,
                 Vec::new(),
@@ -241,7 +241,7 @@ fn coverage_counts_only_what_the_history_shows() {
             vec![
                 sent(1, Op::List),
                 injected.clone(),
-                sent(2, Op::Logs),
+                sent(2, Op::Logs { tail: None }),
                 done(2),
                 done(1),
             ],
@@ -255,10 +255,15 @@ fn coverage_counts_only_what_the_history_shows() {
             sent(1, Op::List),
             injected,
             done(1),
-            sent(2, Op::Logs),
+            sent(2, Op::Logs { tail: None }),
             done(2),
         ],
-        vec![sent(1, Op::List), sent(2, Op::Logs), done(2), done(1)],
+        vec![
+            sent(1, Op::List),
+            sent(2, Op::Logs { tail: None }),
+            done(2),
+            done(1),
+        ],
     ] {
         let mut apart = Coverage::default();
         apart.record(&plan, &History::new(1, events));

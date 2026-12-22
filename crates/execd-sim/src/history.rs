@@ -131,8 +131,10 @@ pub enum Op {
         run: String,
         from: u64,
     },
-    /// The output of the scope's jobs as lines.
-    Logs,
+    /// The output of the scope's jobs as lines; `tail`: only the newest this many.
+    Logs {
+        tail: Option<u32>,
+    },
     /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {
         path: String,

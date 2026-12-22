@@ -721,6 +721,9 @@ pub struct LogsQuery {
     pub cursor: Option<String>,
     /// At most this many lines.
     pub limit: Option<u64>,
+    /// The newest this many lines (1 to 10000; fewer if their text passes 4 MiB), then a cursor that continues
+    /// after them. Not with `cursor` or `limit`.
+    pub tail: Option<u64>,
 }
 
 /// A `logs` query execd refused: `400` (a malformed `stream`, `where` or `cursor`) or `409` (a cursor past a

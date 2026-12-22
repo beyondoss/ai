@@ -697,7 +697,7 @@ fn p4_a_command_runs_once() {
     h.breaks(P4);
 }
 
-fn logged(lines: &[&str]) -> H {
+fn logged(tail: Option<u32>, lines: &[&str]) -> H {
     let mut h = H::default();
     h.start("r1", None);
     h.wrote("r1", "one\ntwo\nthree\n");
@@ -709,17 +709,19 @@ fn logged(lines: &[&str]) -> H {
             text: (*text).into(),
         })
         .collect();
-    h.call(Op::Logs, Answer::Lines(lines));
+    h.call(Op::Logs { tail }, Answer::Lines(lines));
     h.settle(&[("r1", &[])], &[("r1", Some(0))]);
     h
 }
 
 #[test]
 fn p3_logs_are_lines_the_job_wrote_in_order() {
-    logged(&["ne", "three"]).holds();
-    logged(&["two", "one"]).breaks(P3);
-    logged(&["one", "one"]).breaks(P3);
-    logged(&["onetwo"]).breaks(P3);
+    logged(None, &["ne", "three"]).holds();
+    logged(None, &["two", "one"]).breaks(P3);
+    logged(None, &["one", "one"]).breaks(P3);
+    logged(None, &["onetwo"]).breaks(P3);
+    logged(Some(2), &["two", "three"]).holds();
+    logged(Some(1), &["two", "three"]).breaks(P3);
 }
 
 fn after_two_writes(op: Op, answer: Answer) -> H {

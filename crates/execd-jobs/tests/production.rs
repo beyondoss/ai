@@ -163,6 +163,8 @@ fn production_calls_the_log_kernels() {
         "pub fn cursor_resume(",
         "pub fn merge_lt(",
         "pub fn merge_pick(",
+        "pub fn tail_holds(",
+        "pub fn tail_gap(",
     ] {
         assert!(verified.contains(decision), "{decision} is outside verus!");
     }
