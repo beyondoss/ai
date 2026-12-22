@@ -665,6 +665,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "beyond-logs-query"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "beyond-providers"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,930 @@
+{
+  "cases": [
+    {
+      "rule": "a word, inside a longer word",
+      "query": "time",
+      "line": "request timeout",
+      "matches": true
+    },
+    {
+      "rule": "any case",
+      "query": "error",
+      "line": "ERROR boom",
+      "matches": true
+    },
+    {
+      "rule": "any case beyond ASCII",
+      "query": "été",
+      "line": "ÉTÉ chaud",
+      "matches": true
+    },
+    {
+      "rule": "space is and",
+      "query": "timeout checkout",
+      "line": "checkout: timeout",
+      "matches": true
+    },
+    {
+      "rule": "space is and",
+      "query": "timeout checkout",
+      "line": "checkout ok",
+      "matches": false
+    },
+    {
+      "rule": "phrase",
+      "query": "\"connection refused\"",
+      "line": "dial: Connection Refused",
+      "matches": true
+    },
+    {
+      "rule": "phrase is one run",
+      "query": "\"connection refused\"",
+      "line": "refused connection",
+      "matches": false
+    },
+    {
+      "rule": "colour codes",
+      "query": "failed",
+      "line": "\u001b[31mfai\u001b[0mled\u001b[0m",
+      "matches": true
+    },
+    {
+      "rule": "colour codes, title sequence",
+      "query": "ok",
+      "line": "\u001b]0;title\u0007ok",
+      "matches": true
+    },
+    {
+      "rule": "colour codes in a JSON string",
+      "query": "status:failed",
+      "line": "{\"status\":\"\\u001b[31mfailed\\u001b[0m\"}",
+      "matches": true
+    },
+    {
+      "rule": "trailing carriage return",
+      "query": "status:ok",
+      "line": "{\"status\":\"ok\"}\r",
+      "matches": true
+    },
+    {
+      "rule": "a word sees the raw JSON",
+      "query": "\"\\\"a\\\":1,\\\"b\\\"\"",
+      "line": "{\"a\":1,\"b\":2}",
+      "matches": true
+    },
+    {
+      "rule": "a word sees keys",
+      "query": "retry",
+      "line": "{\"retry\":0}",
+      "matches": true
+    },
+    {
+      "rule": "a word sees the raw text, not decoded",
+      "query": "\"say \\\"hi\\\"\"",
+      "line": "{\"msg\":\"say \\\"hi\\\"\"}",
+      "matches": false
+    },
+    {
+      "rule": "message sees the decoded value",
+      "query": "message:\"say \\\"hi\\\"\"",
+      "line": "{\"msg\":\"say \\\"hi\\\"\"}",
+      "matches": true
+    },
+    {
+      "rule": "phrase keeps other backslashes",
+      "query": "\"C:\\new\"",
+      "line": "open C:\\new",
+      "matches": true
+    },
+    {
+      "rule": "an apostrophe is a character",
+      "query": "can't",
+      "line": "can't stop",
+      "matches": true
+    },
+    {
+      "rule": "square brackets are characters",
+      "query": "[error]",
+      "line": "[ERROR] boom",
+      "matches": true
+    },
+    {
+      "rule": "wildcard run",
+      "query": "time*out",
+      "line": "time ran out",
+      "matches": true
+    },
+    {
+      "rule": "wildcard one",
+      "query": "v?",
+      "line": "v2 ready",
+      "matches": true
+    },
+    {
+      "rule": "escaped star",
+      "query": "a\\*b",
+      "line": "axxb",
+      "matches": false
+    },
+    {
+      "rule": "escaped star",
+      "query": "a\\*b",
+      "line": "a*b",
+      "matches": true
+    },
+    { "rule": "star alone", "query": "*", "line": "anything", "matches": true },
+    {
+      "rule": "empty query",
+      "query": "  ",
+      "line": "anything",
+      "matches": true
+    },
+    {
+      "rule": "pattern",
+      "query": "/ERR-[0-9]+/",
+      "line": "got ERR-42",
+      "matches": true
+    },
+    {
+      "rule": "pattern case matters",
+      "query": "/err-[0-9]+/",
+      "line": "got ERR-42",
+      "matches": false
+    },
+    {
+      "rule": "pattern with flag",
+      "query": "/(?i)err-[0-9]+/",
+      "line": "got ERR-42",
+      "matches": true
+    },
+    {
+      "rule": "pattern with a space",
+      "query": "/got [A-Z]+/",
+      "line": "got ERR",
+      "matches": true
+    },
+    {
+      "rule": "slash in a pattern",
+      "query": "/a\\/b/",
+      "line": "x a/b",
+      "matches": true
+    },
+    {
+      "rule": "a path is a word",
+      "query": "/health",
+      "line": "GET /health 200",
+      "matches": true
+    },
+    {
+      "rule": "a path with a star is a wildcard",
+      "query": "path:/api/*",
+      "line": "{\"path\":\"/api/users\"}",
+      "matches": true
+    },
+    {
+      "rule": "a path with a star is a wildcard",
+      "query": "path:/api/*",
+      "line": "{\"path\":\"/v2/api/users\"}",
+      "matches": false
+    },
+    {
+      "rule": "whole value",
+      "query": "path:/health",
+      "line": "{\"path\":\"/health\"}",
+      "matches": true
+    },
+    {
+      "rule": "whole value",
+      "query": "path:/health",
+      "line": "{\"path\":\"/healthz\"}",
+      "matches": false
+    },
+    {
+      "rule": "value in any case",
+      "query": "user.plan:pro",
+      "line": "{\"user\":{\"plan\":\"Pro\"}}",
+      "matches": true
+    },
+    {
+      "rule": "field names keep case",
+      "query": "Status:1",
+      "line": "{\"status\":1}",
+      "matches": false
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:500",
+      "line": "{\"status\":500}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:>=500",
+      "line": "{\"status\":500}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:500",
+      "line": "{\"status\":\"500\"}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:>=500",
+      "line": "{\"status\":\"500\"}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:500",
+      "line": "{\"status\":500.0}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:>=500",
+      "line": "{\"status\":500.0}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:500",
+      "line": "{\"status\":5e2}",
+      "matches": true
+    },
+    {
+      "rule": "numbers compare as numbers",
+      "query": "status:>=500",
+      "line": "{\"status\":5e2}",
+      "matches": true
+    },
+    {
+      "rule": "not a prefix",
+      "query": "status:500",
+      "line": "{\"status\":5000}",
+      "matches": false
+    },
+    {
+      "rule": "leading zeros are text",
+      "query": "id:7",
+      "line": "{\"id\":\"007\"}",
+      "matches": false
+    },
+    {
+      "rule": "big integers are exact",
+      "query": "id:9007199254740993",
+      "line": "{\"id\":9007199254740993}",
+      "matches": true
+    },
+    {
+      "rule": "big integers are exact",
+      "query": "id:9007199254740993",
+      "line": "{\"id\":9007199254740992}",
+      "matches": false
+    },
+    {
+      "rule": "booleans",
+      "query": "ok:false",
+      "line": "{\"ok\":false}",
+      "matches": true
+    },
+    {
+      "rule": "booleans printed as strings",
+      "query": "ok:false",
+      "line": "{\"ok\":\"false\"}",
+      "matches": true
+    },
+    {
+      "rule": "null",
+      "query": "x:null",
+      "line": "{\"x\":null}",
+      "matches": true
+    },
+    {
+      "rule": "array element",
+      "query": "tags:db",
+      "line": "{\"tags\":[\"web\",\"db\"]}",
+      "matches": true
+    },
+    {
+      "rule": "array of objects",
+      "query": "items.id:5",
+      "line": "{\"items\":[{\"id\":4},{\"id\":5}]}",
+      "matches": true
+    },
+    {
+      "rule": "a dot is nesting",
+      "query": "user.plan:pro",
+      "line": "{\"user\":{\"plan\":\"pro\"}}",
+      "matches": true
+    },
+    {
+      "rule": "a dot is a dot",
+      "query": "user.plan:pro",
+      "line": "{\"user.plan\":\"pro\"}",
+      "matches": true
+    },
+    {
+      "rule": "a repeated key, the last wins",
+      "query": "a:2",
+      "line": "{\"a\":1,\"a\":2}",
+      "matches": true
+    },
+    {
+      "rule": "a repeated key, the last wins",
+      "query": "a:1",
+      "line": "{\"a\":1,\"a\":2}",
+      "matches": false
+    },
+    {
+      "rule": "escapes spell the value",
+      "query": "user:pro",
+      "line": "{\"user\":\"\\u0070ro\"}",
+      "matches": true
+    },
+    {
+      "rule": "escapes spell the key",
+      "query": "user:pro",
+      "line": "{\"us\\u0065r\":\"pro\"}",
+      "matches": true
+    },
+    {
+      "rule": "escaped slash",
+      "query": "path:/a/b",
+      "line": "{\"path\":\"\\/a\\/b\"}",
+      "matches": true
+    },
+    {
+      "rule": "objects exist",
+      "query": "error:*",
+      "line": "{\"error\":{\"stack\":\"x\"}}",
+      "matches": true
+    },
+    {
+      "rule": "objects have no value",
+      "query": "error:boom",
+      "line": "{\"error\":{\"stack\":\"boom\"}}",
+      "matches": false
+    },
+    {
+      "rule": "exists",
+      "query": "error.stack:*",
+      "line": "{\"error\":{\"stack\":\"x\"}}",
+      "matches": true
+    },
+    {
+      "rule": "null does not exist",
+      "query": "a:*",
+      "line": "{\"a\":null}",
+      "matches": false
+    },
+    {
+      "rule": "an empty array does not exist",
+      "query": "a:*",
+      "line": "{\"a\":[]}",
+      "matches": false
+    },
+    {
+      "rule": "negated missing field",
+      "query": "-path:/health",
+      "line": "{\"a\":1}",
+      "matches": true
+    },
+    {
+      "rule": "negated missing field on text",
+      "query": "-path:/health",
+      "line": "plain",
+      "matches": true
+    },
+    {
+      "rule": "negation",
+      "query": "-path:/health",
+      "line": "{\"path\":\"/health\"}",
+      "matches": false
+    },
+    {
+      "rule": "negation word",
+      "query": "NOT path:/health",
+      "line": "{\"path\":\"/health\"}",
+      "matches": false
+    },
+    {
+      "rule": "field group",
+      "query": "status:(502 OR 503)",
+      "line": "{\"status\":503}",
+      "matches": true
+    },
+    {
+      "rule": "field group",
+      "query": "status:(502 OR 503)",
+      "line": "{\"status\":500}",
+      "matches": false
+    },
+    {
+      "rule": "field group not",
+      "query": "status:(>=500 -503)",
+      "line": "{\"status\":502}",
+      "matches": true
+    },
+    {
+      "rule": "a negative number",
+      "query": "delta:-5",
+      "line": "{\"delta\":-5}",
+      "matches": true
+    },
+    {
+      "rule": "a negative number in a group",
+      "query": "delta:(\\-5 OR 2)",
+      "line": "{\"delta\":-5}",
+      "matches": true
+    },
+    {
+      "rule": "minus negates in a group",
+      "query": "delta:(-5)",
+      "line": "{\"delta\":5}",
+      "matches": false
+    },
+    {
+      "rule": "field phrase",
+      "query": "msg:\"a b\"",
+      "line": "{\"msg\":\"A B\"}",
+      "matches": true
+    },
+    {
+      "rule": "field phrase is whole",
+      "query": "msg:\"a b\"",
+      "line": "{\"msg\":\"a b c\"}",
+      "matches": false
+    },
+    {
+      "rule": "field pattern",
+      "query": "path:/^\\/api/",
+      "line": "{\"path\":\"/api/x\"}",
+      "matches": true
+    },
+    {
+      "rule": "field wildcard on a number",
+      "query": "status:5*",
+      "line": "{\"status\":503}",
+      "matches": true
+    },
+    {
+      "rule": "an array line is text",
+      "query": "status:500",
+      "line": "[{\"status\":500}]",
+      "matches": false
+    },
+    {
+      "rule": "a prefix makes it text",
+      "query": "status:500",
+      "line": "INFO {\"status\":500}",
+      "matches": false
+    },
+    {
+      "rule": "spaces around the object",
+      "query": "status:500",
+      "line": "  {\"status\":500}  ",
+      "matches": true
+    },
+    {
+      "rule": "job",
+      "query": "job:web",
+      "line": "x",
+      "matches": true,
+      "meta": { "job": "web" }
+    },
+    {
+      "rule": "job is never a JSON key",
+      "query": "job:web",
+      "line": "{\"job\":\"web\"}",
+      "matches": false,
+      "meta": { "job": "api" }
+    },
+    {
+      "rule": "stream",
+      "query": "job:web stream:stderr",
+      "line": "x",
+      "matches": true,
+      "meta": { "job": "web", "stream": "stderr" }
+    },
+    {
+      "rule": "run",
+      "query": "run:>2",
+      "line": "x",
+      "matches": true,
+      "meta": { "run": 3 }
+    },
+    {
+      "rule": "a time range",
+      "query": "timestamp:[2026-12-22T03:00Z TO 2026-12-22T03:05Z]",
+      "line": "x",
+      "matches": true,
+      "meta": { "t": "2026-12-22T03:05:59.999Z" }
+    },
+    {
+      "rule": "a time range",
+      "query": "timestamp:[2026-12-22T03:00Z TO 2026-12-22T03:05Z]",
+      "line": "x",
+      "matches": false,
+      "meta": { "t": "2026-12-22T03:06:00Z" }
+    },
+    {
+      "rule": "a time range, open end",
+      "query": "timestamp:{2026-12-22T03:00Z TO *]",
+      "line": "x",
+      "matches": false,
+      "meta": { "t": "2026-12-22T03:00:30Z" }
+    },
+    {
+      "rule": "a day",
+      "query": "timestamp:2026-12-22",
+      "line": "x",
+      "matches": true,
+      "meta": { "t": "2026-12-22T23:59:59Z" }
+    },
+    {
+      "rule": "an offset",
+      "query": "timestamp:>=2026-12-22T03:00:00+01:00",
+      "line": "x",
+      "matches": true,
+      "meta": { "t": "2026-12-22T02:00:00Z" }
+    },
+    {
+      "rule": "a time in a field",
+      "query": "created:>=2026-01-01",
+      "line": "{\"created\":\"2026-06-01T00:00:00Z\"}",
+      "matches": true
+    },
+    {
+      "rule": "level names",
+      "query": "level:warn",
+      "line": "{\"level\":\"warn\"}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"level\":\"warn\"}",
+      "matches": true
+    },
+    {
+      "rule": "level names",
+      "query": "level:warn",
+      "line": "{\"level\":\"WARNING\"}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"level\":\"WARNING\"}",
+      "matches": true
+    },
+    {
+      "rule": "level names",
+      "query": "level:warn",
+      "line": "{\"level\":40}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"level\":40}",
+      "matches": true
+    },
+    {
+      "rule": "level names",
+      "query": "level:warn",
+      "line": "{\"level\":\"40\"}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"level\":\"40\"}",
+      "matches": true
+    },
+    {
+      "rule": "level names",
+      "query": "level:warn",
+      "line": "{\"level\":\"wrn\"}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"level\":\"wrn\"}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"severity\":\"CRITICAL\"}",
+      "matches": true
+    },
+    {
+      "rule": "level order",
+      "query": "level:>=warn",
+      "line": "{\"level\":\"info\"}",
+      "matches": false
+    },
+    {
+      "rule": "level suffix",
+      "query": "level:error",
+      "line": "{\"level\":\"ERROR+4\"}",
+      "matches": true
+    },
+    {
+      "rule": "level number is two digits",
+      "query": "level:trace",
+      "line": "{\"level\":3}",
+      "matches": false
+    },
+    {
+      "rule": "level range",
+      "query": "level:[info TO warn]",
+      "line": "{\"level\":30}",
+      "matches": true
+    },
+    {
+      "rule": "level key",
+      "query": "level:info",
+      "line": "{\"log\":{\"level\":\"info\"}}",
+      "matches": true
+    },
+    {
+      "rule": "level key",
+      "query": "level:info",
+      "line": "{\"log.level\":\"info\"}",
+      "matches": true
+    },
+    {
+      "rule": "level key",
+      "query": "level:error",
+      "line": "{\"@level\":\"error\"}",
+      "matches": true
+    },
+    {
+      "rule": "first level key wins",
+      "query": "level:info",
+      "line": "{\"severity\":\"error\",\"level\":\"info\"}",
+      "matches": true
+    },
+    {
+      "rule": "a word of its own",
+      "query": "level:audit",
+      "line": "{\"level\":\"Audit\"}",
+      "matches": true
+    },
+    {
+      "rule": "a word of its own has no order",
+      "query": "level:>=trace",
+      "line": "{\"level\":\"audit\"}",
+      "matches": false
+    },
+    {
+      "rule": "level wildcard sees names",
+      "query": "level:err*",
+      "line": "{\"level\":50}",
+      "matches": true
+    },
+    {
+      "rule": "plain text has no level",
+      "query": "level:error",
+      "line": "ERROR boom",
+      "matches": false
+    },
+    {
+      "rule": "plain text has no level",
+      "query": "-level:error",
+      "line": "ERROR boom",
+      "matches": true
+    },
+    {
+      "rule": "message key",
+      "query": "message:refused",
+      "line": "{\"msg\":\"connection refused\"}",
+      "matches": true
+    },
+    {
+      "rule": "message is found inside",
+      "query": "message:refus",
+      "line": "{\"message\":\"connection refused\"}",
+      "matches": true
+    },
+    {
+      "rule": "message of tracing",
+      "query": "message:hi",
+      "line": "{\"fields\":{\"message\":\"hi\"}}",
+      "matches": true
+    },
+    {
+      "rule": "message of plain text",
+      "query": "message:boom",
+      "line": "ERROR boom",
+      "matches": true
+    },
+    {
+      "rule": "message is not the raw JSON",
+      "query": "message:retry",
+      "line": "{\"retry\":1,\"msg\":\"x\"}",
+      "matches": false
+    },
+    {
+      "rule": "range",
+      "query": "duration_ms:[500 TO *]",
+      "line": "{\"duration_ms\":500}",
+      "matches": true
+    },
+    {
+      "rule": "range exclusive",
+      "query": "duration_ms:{500 TO *]",
+      "line": "{\"duration_ms\":500}",
+      "matches": false
+    },
+    {
+      "rule": "range",
+      "query": "d:<=1.5",
+      "line": "{\"d\":1.5}",
+      "matches": true
+    },
+    {
+      "rule": "a range needs the field",
+      "query": "status:>=500",
+      "line": "{\"a\":1}",
+      "matches": false
+    },
+    {
+      "rule": "a range needs the field",
+      "query": "status:<500",
+      "line": "plain",
+      "matches": false
+    },
+    {
+      "rule": "a range needs a number",
+      "query": "status:<500",
+      "line": "{\"status\":\"abc\"}",
+      "matches": false
+    },
+    {
+      "rule": "text range",
+      "query": "name:[a TO c]",
+      "line": "{\"name\":\"Bob\"}",
+      "matches": true
+    },
+    {
+      "rule": "and binds tighter than or",
+      "query": "a b OR c",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "and binds tighter than or",
+      "query": "a b OR c",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "and binds tighter than or",
+      "query": "c OR a b",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "brackets",
+      "query": "a (b OR c)",
+      "line": "a c",
+      "matches": true
+    },
+    {
+      "rule": "brackets",
+      "query": "a (b OR c)",
+      "line": "c",
+      "matches": false
+    },
+    {
+      "rule": "lowercase and is a word",
+      "query": "salt and",
+      "line": "salt and pepper",
+      "matches": true
+    },
+    {
+      "rule": "not binds tightest",
+      "query": "-a OR b",
+      "line": "b a",
+      "matches": true
+    },
+    { "rule": "negated group", "query": "-(a b)", "line": "a", "matches": true }
+  ],
+  "errors": [
+    {
+      "query": "status:>=",
+      "error": "expected a value after \"status:>=\" at character 10"
+    },
+    {
+      "query": "status:",
+      "error": "expected a value after \"status:\" at character 8"
+    },
+    {
+      "query": "status: 500",
+      "error": "expected a value after \"status:\" at character 8"
+    },
+    { "query": "a AND", "error": "expected a term after AND at character 6" },
+    { "query": "a OR", "error": "expected a term after OR at character 5" },
+    {
+      "query": "OR a",
+      "error": "expected a term before the operator (quote it to search for the word) at character 1"
+    },
+    {
+      "query": "a AND OR b",
+      "error": "expected a term after AND at character 7"
+    },
+    { "query": "NOT", "error": "expected a term after NOT at character 4" },
+    {
+      "query": "- a",
+      "error": "expected a term after `-` (quote it to search for the text) at character 2"
+    },
+    {
+      "query": "--verbose",
+      "error": "expected a term after `-` (quote it to search for the text) at character 2"
+    },
+    {
+      "query": "x \"abc",
+      "error": "expected `\"` to close the quote at character 3 at character 7"
+    },
+    {
+      "query": "(a OR b",
+      "error": "expected `)` to close the `(` at character 1 at character 8"
+    },
+    {
+      "query": "a)",
+      "error": "found `)` with no `(` before it at character 2"
+    },
+    { "query": "()", "error": "expected a term after `(` at character 2" },
+    {
+      "query": "foo(bar)",
+      "error": "expected a space before `(` (quote the text to search for it) at character 4"
+    },
+    {
+      "query": "a\"b\"",
+      "error": "expected a space before `\"` (quote the text to search for it) at character 2"
+    },
+    {
+      "query": "a\\",
+      "error": "expected a character after `\\` at character 3"
+    },
+    {
+      "query": "//",
+      "error": "expected a pattern between the slashes at character 1"
+    },
+    {
+      "query": "x /(/",
+      "error": "expected a valid pattern (unclosed group) at character 3"
+    },
+    {
+      "query": "status:[1 5]",
+      "error": "expected TO between the ends of the range at character 11"
+    },
+    {
+      "query": "status:[1 TO 5",
+      "error": "expected `]` or `}` to end the range at character 15"
+    },
+    {
+      "query": "status:[1 TO ]",
+      "error": "expected a value or `*` as an end of the range at character 14"
+    },
+    {
+      "query": "status:[1 TO z]",
+      "error": "expected both ends of the range to be of one kind at character 8"
+    },
+    {
+      "query": "duration:>1s",
+      "error": "expected a number or a time, found `1s` at character 11"
+    },
+    {
+      "query": "level:>=loud",
+      "error": "expected a level: trace, debug, info, warn, error or fatal at character 9"
+    },
+    {
+      "query": "timestamp:10m",
+      "error": "expected a time like 2026-12-22T03:02:00Z at character 11"
+    },
+    { "query": "run:>x", "error": "expected a number at character 6" },
+    {
+      "query": "a:(b:c)",
+      "error": "expected a value inside `field:(...)`, found another field at character 4"
+    },
+    {
+      "query": "é status:>=",
+      "error": "expected a value after \"status:>=\" at character 12"
+    },
+    {
+      "query": "(((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))",
+      "error": "expected at most 32 nested brackets and negations, found more at character 34"
+    },
+    {
+      "query": "a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+      "error": "expected at most 64 terms, found more at character 129"
+    }
+  ]
+}
