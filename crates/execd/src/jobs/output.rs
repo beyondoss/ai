@@ -107,6 +107,7 @@ pub(crate) async fn read(out: Guard, offset: u64, max: usize) -> Option<(Guard, 
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 impl super::Job {
     /// What the tail does to an output, for a test's job: push, and publish.
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
