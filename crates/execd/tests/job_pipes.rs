@@ -50,17 +50,10 @@ async fn ended(addr: SocketAddr, id: &str) -> Value {
     }
 }
 
-/// Whether the job says more output existed than it holds: main's gap at the end (`lost`).
+/// Whether the job says more output existed than can be read: main's gap at the end (`lost`).
 async fn lost(addr: SocketAddr, id: &str) -> bool {
-    let v = job(
-        addr,
-        json!({"op":"read","scope":"s","id":id,"offset":0,"max":1 << 20}),
-    )
-    .await;
-    let held = base64::engine::general_purpose::STANDARD
-        .decode(v["data"].as_str().unwrap())
-        .unwrap();
-    v["end"].as_u64().unwrap() > v["offset"].as_u64().unwrap() + held.len() as u64
+    let held = output(addr, id).await.len() as u64;
+    row(addr, id).await["outputEnd"].as_u64().unwrap() > held
 }
 
 /// The whole output, from the start.
