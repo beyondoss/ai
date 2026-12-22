@@ -2,6 +2,8 @@
 //! connection into a [`Msg`] for the one loop that orders everything.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use execd_sim::history::{Answer, Witness};
 use serde_json::Value;
@@ -19,6 +21,10 @@ pub struct Arrival {
     pub kind: String,
     pub who: String,
     pub len: usize,
+    pub pid: u32,
+    /// The step of the request whose work reached it, and the job whose work it is, where execd says.
+    pub call: Option<u32>,
+    pub job: Option<String>,
     pub word: oneshot::Sender<String>,
     /// Over when execd stops waiting: the task at the point was dropped, or the process died.
     pub gone: oneshot::Receiver<()>,
@@ -78,12 +84,13 @@ pub fn points(
     at: &Path,
     tx: Tx,
     shadow: Option<String>,
+    clock: Arc<AtomicI64>,
 ) -> std::io::Result<()> {
     let listener = UnixListener::bind(at)?;
     set.spawn(async move {
         let mut connections = JoinSet::new();
         while let Ok((sock, _)) = listener.accept().await {
-            let (tx, shadow) = (tx.clone(), shadow.clone());
+            let (tx, shadow, clock) = (tx.clone(), shadow.clone(), clock.clone());
             connections.spawn(async move {
                 let (read, mut write) = sock.into_split();
                 let mut read = BufReader::new(read);
@@ -97,6 +104,14 @@ pub fn points(
                 let point = said["point"].as_str().unwrap_or_default().to_string();
                 if point == "sync.shadow" {
                     let word = shadow.map_or_else(|| "go".to_string(), |s| format!("set {s}"));
+                    let _ = write.write_all(format!("{word}\n").as_bytes()).await;
+                    return;
+                }
+                if point == "wall.offset" {
+                    let word = match clock.load(Ordering::Relaxed) {
+                        0 => "go".to_string(),
+                        ms => format!("set {ms}"),
+                    };
                     let _ = write.write_all(format!("{word}\n").as_bytes()).await;
                     return;
                 }
@@ -114,6 +129,12 @@ pub fn points(
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok())
                         .unwrap_or(0),
+                    pid: said["pid"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    call: said["call"].as_str().and_then(|c| c.parse().ok()),
+                    job: said["job"].as_str().map(str::to_string),
                     word,
                     gone,
                 }));

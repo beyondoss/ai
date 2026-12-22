@@ -27,7 +27,12 @@ pub fn table() -> PointTable {
         .map(|r| {
             let mut faults = BTreeSet::from([PointFault::Hold, PointFault::Die, PointFault::Leave]);
             if r.words & FAIL != 0 {
-                faults.extend([PointFault::Fail, PointFault::Full]);
+                faults.extend([
+                    PointFault::Fail,
+                    PointFault::Full,
+                    PointFault::FailStays,
+                    PointFault::FullStays,
+                ]);
             }
             if r.words & SHORT != 0 {
                 faults.insert(PointFault::Partial);

@@ -28,6 +28,9 @@ pub enum Promise {
     P12,
 }
 
+/// A lease longer than any settle bound.
+const LONG_LEASE_MS: u64 = 60_000;
+
 /// A broken promise, with the places in the history that show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
@@ -216,7 +219,7 @@ impl<'h> Index<'h> {
         self.calls.iter().any(|r| {
             let shut = matches!(r.op, Op::Retire)
                 && r.sent < at
-                && !matches!(r.answer, Some((a, Answer::Retired { idle: false })) if a < c.sent);
+                && !matches!(r.answer, Some((a, Answer::Retired { idle: false, .. })) if a < c.sent);
             let committed = self
                 .calls
                 .iter()
@@ -227,7 +230,24 @@ impl<'h> Index<'h> {
                     && o.ok()
                     && o.answer.is_some_and(|a| a.0 < c.sent)
             });
-            shut && !reopened && (committed || self.settled.is_none_or(|s| c.sent < s))
+            // A lease longer than the settle bound runs out only when the wall clock is stepped past it.
+            let lease = match r.answer {
+                Some((_, Answer::Retired { lease_ms, .. })) => *lease_ms,
+                _ => 0,
+            };
+            let expired = if lease > LONG_LEASE_MS {
+                let stepped: i64 = self.h.events[r.sent..c.sent]
+                    .iter()
+                    .map(|e| match e {
+                        Event::Fault(Fault::StepClock { secs }) => *secs,
+                        _ => 0,
+                    })
+                    .sum();
+                u64::try_from(stepped).is_ok_and(|s| s.saturating_mul(1000) >= lease)
+            } else {
+                self.settled.is_some_and(|s| c.sent >= s)
+            };
+            shut && !reopened && (committed || !expired)
         })
     }
 
@@ -1045,7 +1065,7 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
         }
         match c.answer {
             Some((_, Answer::Rows(rows))) => about.extend(rows.iter().map(|r| r.run.as_str())),
-            Some((_, Answer::Started { run })) => about.push(run),
+            Some((_, Answer::Started { run, .. })) => about.push(run),
             Some((_, Answer::Lines(lines))) => about.extend(lines.iter().map(|l| l.run.as_str())),
             _ => {}
         }
@@ -1071,7 +1091,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         };
         // Where it was first accepted, and whether by a claim.
         let accepted = ix.calls.iter().find_map(|c| match c.answer {
-            Some((at, Answer::Started { run: r })) if r == run && c.scope == scope => {
+            Some((at, Answer::Started { run: r, .. })) if r == run && c.scope == scope => {
                 Some((at, matches!(c.op, Op::Start { key: Some(_), .. })))
             }
             _ => None,
@@ -1084,7 +1104,11 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         if let Some((at, claim)) = accepted
             && !ix.removal_asked(run)
         {
-            let kept = ix.kept_through_loss(at, claim);
+            // A start that said its job is not on disk yet allows its loss to a restart.
+            let unsaved = ix.calls.iter().any(|c| {
+                matches!(c.answer, Some((_, Answer::Started { run: r, unsaved: true })) if r == run)
+            }) && ix.faulted.is_some();
+            let kept = ix.kept_through_loss(at, claim) && !unsaved;
             match ix.list(scope) {
                 None => {
                     v.not_judged.insert(Promise::P10);
@@ -1351,7 +1375,8 @@ fn input_ended(ix: &Index<'_>, v: &mut Verdict, run: &str, at: usize, calm: bool
 /// P11, retire: idle means no command is running, and intake then stays shut until it is reopened.
 fn p11_retire(ix: &Index<'_>, v: &mut Verdict) {
     for r in &ix.calls {
-        let (Op::Retire, Some((idle, Answer::Retired { idle: true }))) = (r.op, r.answer) else {
+        let (Op::Retire, Some((idle, Answer::Retired { idle: true, .. }))) = (r.op, r.answer)
+        else {
             continue;
         };
         for run in ix.runs() {

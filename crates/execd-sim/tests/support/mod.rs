@@ -180,7 +180,10 @@ pub fn start(run: &str, key: Option<&str>) -> Op {
     }
 }
 pub fn started(run: &str) -> Answer {
-    Answer::Started { run: run.into() }
+    Answer::Started {
+        run: run.into(),
+        unsaved: false,
+    }
 }
 pub fn write(path: &str, value: &str) -> Op {
     Op::Write {

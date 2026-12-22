@@ -10,6 +10,7 @@ use std::fs::File;
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use execd::__points::{SHORT, TABLE};
@@ -23,7 +24,7 @@ use crate::job::{Go, RUN};
 use crate::machine::{self, Held, Machine};
 use crate::serve::{self, Arrival, Msg, Tx};
 use crate::target::Target;
-use crate::wire::{Book, Partial, Wire};
+use crate::wire::{Book, LEASE_MS, LONG_LEASE_MS, Partial, Wire};
 
 /// How long a request that waits on nothing may take (P7).
 pub const PROBE_BOUND_MS: u64 = 2_000;
@@ -151,6 +152,10 @@ struct Director<'p> {
     calm: bool,
     /// The history is closed: what the commands say from here on is of the director's own teardown.
     closed: bool,
+    /// What execd's wall clock is from the machine's, in ms.
+    clock: Arc<AtomicI64>,
+    /// The points that stay broken, and the word each arrival at them gets.
+    broken: BTreeMap<String, String>,
     /// When a stop of each run was lost with its client or with execd.
     lost_stops: BTreeMap<String, Instant>,
     next_id: u32,
@@ -217,7 +222,8 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         .iter()
         .any(|s| matches!(s.act, Act::Fault(Fault::PowerLoss)));
     let shadow = loses_power.then(|| machine.shadow().display().to_string());
-    serve::points(&mut tasks, &points, tx.clone(), shadow)?;
+    let clock = Arc::new(AtomicI64::new(0));
+    serve::points(&mut tasks, &points, tx.clone(), shadow, clock.clone())?;
     serve::jobs(&mut tasks, &jobs, tx.clone())?;
     let callback = tokio::net::TcpListener::bind(beyond_test_support::ports::CHILD_LISTEN).await?;
     let callback_at = format!("http://{}", callback.local_addr()?);
@@ -240,7 +246,11 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
                     }
                 }
                 if let Op::Start { job, run, .. } = op {
-                    book.ids.insert((scope.clone(), run.clone()), job.clone());
+                    // A retry may name another id; a key replays the first try's job.
+                    book.ids
+                        .entry((scope.clone(), run.clone()))
+                        .or_insert_with(|| job.clone());
+                    book.runs.insert((scope.clone(), job.clone()), run.clone());
                 }
                 written.extend(writes(op).into_iter().map(str::to_string));
             }
@@ -254,7 +264,12 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
             _ => {}
         }
     }
+    let steps_clock = plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.act, Act::Fault(Fault::StepClock { .. })));
     let wire = Arc::new(Wire {
+        lease_ms: if steps_clock { LONG_LEASE_MS } else { LEASE_MS },
         book: std::sync::Mutex::new(book),
         sim: machine.sim.clone(),
         job_bin: cfg.job_bin.clone(),
@@ -302,6 +317,8 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         paused: false,
         calm: false,
         closed: false,
+        clock,
+        broken: BTreeMap::new(),
         lost_stops: BTreeMap::new(),
         next_id,
         tasks,
@@ -651,8 +668,48 @@ impl Director<'_> {
         }
     }
 
+    /// The job whose work is at a point, where execd or the process there says.
+    fn job_of(&self, a: &Arrival) -> Option<String> {
+        a.job.clone().or_else(|| {
+            // A keeper's own process: its environment names its job.
+            (a.pid != self.life.pid && a.kind == "execd")
+                .then(|| machine::environ(a.pid, "EXECD_JOB_MARK"))
+                .flatten()
+        })
+    }
+
     fn arrived(&mut self, a: Arrival) {
-        let mut candidates = self.candidates(&a);
+        let marked = self.job_of(&a).and_then(|m| self.marks.get(&m).cloned());
+        let mut candidates = match (a.call.filter(|c| self.calls.contains_key(c)), marked) {
+            // The request execd says it is, and the start of the job it names.
+            (Some(call), _) => {
+                let mut all = BTreeSet::from([call]);
+                if a.kind == "mark"
+                    && let Some(start) = self.marks.get(&a.who).and_then(|r| self.starts.get(r))
+                {
+                    all.insert(*start);
+                }
+                if a.kind == "mark"
+                    && !self.marks.contains_key(&a.who)
+                    && let Some(run) = self.calls.get(&call).and_then(|c| c.op.run())
+                {
+                    let run = run.to_string();
+                    self.marks.insert(a.who.clone(), run);
+                }
+                all
+            }
+            (None, Some(run)) if a.kind != "mark" => {
+                let mut all: BTreeSet<u32> = self
+                    .calls
+                    .iter()
+                    .filter(|(_, c)| c.open && c.op.run() == Some(run.as_str()))
+                    .map(|(id, _)| *id)
+                    .collect();
+                all.extend(self.starts.get(&run));
+                all
+            }
+            _ => self.candidates(&a),
+        };
         // A change asks for its lock once and is given it once, after it asked: that rules some out.
         if a.point == "path.queued" || a.point == "path.granted" {
             let at = |p: &str, id: u32| self.reached.contains(&(p.to_string(), id));
@@ -666,9 +723,11 @@ impl Director<'_> {
                 !exact.contains(id) && (a.point != "path.granted" || at("path.queued", *id))
             });
         }
-        let exact = (candidates.len() == 1)
-            .then(|| candidates.first().copied())
-            .flatten();
+        let exact = a.call.filter(|c| candidates.contains(c)).or_else(|| {
+            (candidates.len() == 1)
+                .then(|| candidates.first().copied())
+                .flatten()
+        });
         self.events.push(Event::Point {
             name: a.point.clone(),
             id: exact,
@@ -689,7 +748,8 @@ impl Director<'_> {
             })
             .flatten();
         let Some((inject, (of, point, fault))) = hit else {
-            let _ = a.word.send("go".into());
+            let word = self.broken.get(&a.point).filter(|_| !self.calm);
+            let _ = a.word.send(word.cloned().unwrap_or_else(|| "go".into()));
             return;
         };
         self.armed.remove(&inject);
@@ -714,6 +774,19 @@ impl Director<'_> {
                 return;
             }
             PointFault::Fail => format!("fail {}", nix::libc::EIO),
+            PointFault::FailStays | PointFault::FullStays => {
+                let errno = if fault == PointFault::FailStays {
+                    nix::libc::EIO
+                } else {
+                    nix::libc::ENOSPC
+                };
+                let word = format!("fail {errno}");
+                self.broken.insert(point, word.clone());
+                let _ = a.word.send(word);
+                // Is execd still answering while this stays broken?
+                self.probe();
+                return;
+            }
             PointFault::Full => format!("fail {}", nix::libc::ENOSPC),
             PointFault::Partial => {
                 if row.is_some_and(|r| r.words & SHORT != 0) {
@@ -833,7 +906,7 @@ impl Director<'_> {
         let abort = self.tasks.spawn(async move {
             let sent = tx.clone();
             let answer = wire
-                .call(addr, &scope_, &op_, manner, &partial_, move || {
+                .call(addr, &scope_, &op_, manner, &partial_, id, move || {
                     let _ = sent.send(Msg::Sent(id));
                 })
                 .await;
@@ -1125,8 +1198,11 @@ impl Director<'_> {
                         });
                         return Ok(false);
                     }
-                    // One execd's wall clock cannot be moved without moving the machine's.
-                    Fault::StepClock { .. } => self.notes.not_applied.push("step_clock".into()),
+                    Fault::StepClock { secs } => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.clock
+                            .fetch_add(secs.saturating_mul(1000), Ordering::Relaxed);
+                    }
                 }
                 Ok(true)
             }
@@ -1317,6 +1393,7 @@ impl Director<'_> {
     async fn calm(&mut self) -> std::io::Result<()> {
         self.events.push(Event::Calm);
         self.calm = true;
+        self.broken.clear();
         self.notes
             .unreached
             .extend(self.armed.values().map(|(s, p, _)| (*s, p.clone())));

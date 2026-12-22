@@ -180,6 +180,9 @@ pub enum Answer {
     /// A start: the run of the job it names (the first one's, on a replay).
     Started {
         run: String,
+        /// The answer said the job is not on disk yet: a restart may lose it.
+        #[serde(default)]
+        unsaved: bool,
     },
     Stopped {
         survivors: Vec<u32>,
@@ -209,6 +212,9 @@ pub enum Answer {
     Files(Vec<(String, String)>),
     Retired {
         idle: bool,
+        /// The lease asked for.
+        #[serde(default)]
+        lease_ms: u64,
     },
     /// Refused or failed, saying which paths it changed all the same, and which it still will. An
     /// error that says nothing claims both are empty.
@@ -271,6 +277,10 @@ pub enum PointFault {
     Full,
     /// The effect lands partly.
     Partial,
+    /// The effect fails at that point from then on, whoever does it, until calm: a disk that stays broken.
+    FailStays,
+    /// The disk stays full.
+    FullStays,
     /// execd dies there.
     Die,
     /// The operation's client goes away.

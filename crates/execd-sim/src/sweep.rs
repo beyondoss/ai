@@ -83,7 +83,11 @@ impl Then {
 fn disk(fault: PointFault) -> bool {
     matches!(
         fault,
-        PointFault::Fail | PointFault::Full | PointFault::Partial
+        PointFault::Fail
+            | PointFault::Full
+            | PointFault::Partial
+            | PointFault::FailStays
+            | PointFault::FullStays
     )
 }
 
@@ -104,6 +108,8 @@ pub(crate) fn word(fault: PointFault) -> &'static str {
         PointFault::Partial => "partial",
         PointFault::Die => "die",
         PointFault::Leave => "leave",
+        PointFault::FailStays => "fail_stays",
+        PointFault::FullStays => "full_stays",
     }
 }
 

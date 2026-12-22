@@ -15,6 +15,8 @@ use crate::job::{LABEL, RUN};
 
 /// The retire lease: shorter than a plan's pause and than the settle bound.
 pub const LEASE_MS: u64 = 1_000;
+/// The lease where the plan steps the clock: longer than any run, shorter than the step.
+pub const LONG_LEASE_MS: u64 = 600_000;
 /// How long a write of input waits for the job to take it.
 const INPUT_WAIT_MS: u64 = 1_000;
 /// The most output one read asks for.
@@ -38,6 +40,7 @@ pub struct Book {
 }
 
 pub struct Wire {
+    pub lease_ms: u64,
     pub book: Mutex<Book>,
     /// The simulation's run, for [`RUN`].
     pub sim: String,
@@ -379,7 +382,7 @@ impl Wire {
                 ),
             ),
             Op::ReadArchive { path: p } => Request::new("GET", path("/archive", p)),
-            Op::Retire => rpc(json!({ "op": "retire", "lease_ms": LEASE_MS })),
+            Op::Retire => rpc(json!({ "op": "retire", "lease_ms": self.lease_ms })),
             Op::Commit => {
                 rpc(json!({ "op": "commit", "token": lock(&self.book).token.unwrap_or(0) }))
             }
@@ -391,6 +394,7 @@ impl Wire {
 
     /// Send `op` and read what execd says. An error is a request with no answer: the operation may or
     /// may not have happened.
+    #[allow(clippy::too_many_arguments)] // one request, and what its client is like
     pub async fn call(
         &self,
         addr: SocketAddrV4,
@@ -398,9 +402,12 @@ impl Wire {
         op: &Op,
         manner: Manner,
         partial: &Partial,
+        step: u32,
         sent: impl FnOnce(),
     ) -> std::io::Result<Answer> {
-        let request = self.request(scope, op);
+        let mut request = self.request(scope, op);
+        // Which request the work at a point is for.
+        request.headers.push(("x-execd-sim-call", step.to_string()));
         let mut r = send(addr, &request, manner, sent).await?;
         if r.status >= 300 {
             let status = r.status;
@@ -434,7 +441,10 @@ impl Wire {
                     .entry(mark.to_string())
                     .or_insert_with(|| run.clone())
                     .clone();
-                Answer::Started { run }
+                Answer::Started {
+                    run,
+                    unsaved: doc["saved"] == json!(false),
+                }
             }
             Op::Exec { .. } => {
                 if unstarted(doc["exit_code"].as_i64(), &text(&doc["stderr"])) {
@@ -552,6 +562,7 @@ impl Wire {
                 }
                 Answer::Retired {
                     idle: doc["idle"] == json!(true),
+                    lease_ms: self.lease_ms,
                 }
             }
             _ => Answer::Ok,

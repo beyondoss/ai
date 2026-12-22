@@ -496,7 +496,17 @@ impl Build {
             }
         }
         // A client whose answer was lost asks again.
-        for (scope, op) in retries {
+        for (scope, mut op) in retries {
+            // A job's id is the caller's to choose again: a key names the command, not the id. Every
+            // other retry takes a new one.
+            if let Op::Start { job, run, .. } = &mut op
+                && run
+                    .trim_start_matches('r')
+                    .parse::<u32>()
+                    .is_ok_and(|n| n % 4 >= 2)
+            {
+                job.push_str("-again");
+            }
             observe(&mut self, &settled, &scope, op);
         }
         let mut finished = settled.clone();

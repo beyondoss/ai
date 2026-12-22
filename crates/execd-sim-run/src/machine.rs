@@ -292,6 +292,15 @@ fn tree(at: &Path, depth: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// The value of `name` in `pid`'s environment.
+pub fn environ(pid: u32, name: &str) -> Option<String> {
+    let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    environ.split(|b| *b == 0).find_map(|v| {
+        let (k, v) = std::str::from_utf8(v).ok()?.split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
 /// Not a zombie.
 pub fn alive(pid: u32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
