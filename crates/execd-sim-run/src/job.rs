@@ -5,6 +5,7 @@ use std::io::{BufReader, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use execd_sim::history::Witness;
@@ -67,6 +68,7 @@ struct Job {
     tty: bool,
     /// Held over a record and its write, so that the two agree on order.
     out: Mutex<u32>,
+    ending: AtomicBool,
 }
 
 impl Job {
@@ -159,7 +161,7 @@ fn signals(job: &Arc<Job>, ignores_term: bool) -> std::io::Result<()> {
             let run = job.run.clone();
             if signal == Signal::SIGTERM {
                 job.record(Witness::Signalled { run });
-                if !ignores_term {
+                if !ignores_term && !job.ending.load(Ordering::SeqCst) {
                     std::process::exit(128 + Signal::SIGTERM as i32);
                 }
             } else {
@@ -215,6 +217,7 @@ pub fn main(sock: &Path, daemon: bool, spawn: bool) -> std::io::Result<i32> {
         run: run.clone(),
         tty,
         out: Mutex::new(0),
+        ending: AtomicBool::new(false),
     });
     signals(&job, go.ignores_term)?;
     job.record(Witness::Ran {
@@ -258,6 +261,8 @@ pub fn main(sock: &Path, daemon: bool, spawn: bool) -> std::io::Result<i32> {
     }
     job.say(false, 0);
     job.say(true, 0);
+    // From here it exits with its own status, whatever arrives: that is what the record says.
+    job.ending.store(true, Ordering::SeqCst);
     job.record(Witness::Exited { run, code: CODE });
     std::process::exit(CODE);
 }

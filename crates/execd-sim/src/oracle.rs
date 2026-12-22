@@ -594,7 +594,9 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
                 }
             }
             // A finished command's output ends where its record does: short is a loss no gap names.
+            // An answer that starts past what was asked and holds nothing is a gap, declared.
             if *done
+                && !(from > asked && chunks.is_empty())
                 && let Some(exit) = finished
                 && offset != total
                 && !(offset < total && ix.tail_may_be_lost(run, at))
