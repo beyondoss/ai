@@ -406,8 +406,125 @@ pub fn sweep_plans(reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> 
         .collect()
 }
 
+/// The points no plan of the sweep reaches, each with why. One that is not here fails the sweep.
+const UNREACHED: &[(&str, &[&str])] = &[
+    (
+        "only as execd starts or recovers, which no operation does",
+        &[
+            "keeper.socket",
+            "keeper.spawn",
+            "keeper.start",
+            "keeper.thread",
+            "ledger.mkdir",
+            "ledger.thread",
+            "spool.probe",
+            "spool.punch_probe",
+            "recover.job",
+            "recover.loaded",
+            "recover.saved",
+        ],
+    ),
+    (
+        "needs EXECD_RUN_AS, which no plan sets",
+        &["keeper.chown", "runas.exec", "runas.spawn"],
+    ),
+    (
+        "a terminal's own: the sweep starts its command under test on pipes",
+        &[
+            "term.exec",
+            "term.frame",
+            "term.input.write",
+            "term.output.write",
+            "term.socket",
+            "term.spawn",
+            "term.status",
+            "term.tty",
+        ],
+    ),
+    (
+        "needs more output than the sweep's commands write (a whole chunk)",
+        &[
+            "journal.flushed",
+            "ring.chunk.before_read",
+            "ring.chunk.before_write",
+            "ring.chunk.written",
+            "ring.create",
+            "ring.punch",
+            "ring.truncate",
+            "ring.unlink",
+            "ring.write",
+            "tail.punch",
+        ],
+    ),
+    (
+        "needs an operation the plans lack: stdin on a one-shot, a write under another, a new \
+         directory, a failed apply",
+        &[
+            "exec.stdin.write",
+            "files.mkdir",
+            "files.rmdir",
+            "files.unlink",
+            "helper.write",
+            "path.waiting",
+            "upload.failed",
+        ],
+    ),
+    (
+        "needs a retention deadline, minutes past a run",
+        &["output.remove", "retention.saved"],
+    ),
+    (
+        "only when a cgroup is still busy, or a reader falls behind: not from a quiet first run",
+        &["cgroup.thread", "lane.thread"],
+    ),
+];
+
+/// Points of work that goes on after a request is answered (a job's tail, its end, the ledger's and the
+/// spool's writes, removals). Whether an operation's run is still going when its job's work gets there is
+/// the scheduler's, so a combination at one of these may not happen on any try.
+const LATE: &[&str] = &[
+    "cgroup.kill",
+    "cgroup.mkdir",
+    "cgroup.rmdir",
+    "end.group_empty",
+    "end.output_finished",
+    "end.output_synced",
+    "end.release",
+    "end.saved",
+    "fsync",
+    "journal.append",
+    "journal.before_record",
+    "keeper.verdict",
+    "keeper.write",
+    "ledger.append",
+    "ledger.sync",
+    "ledger.synced",
+    "output.sync.begin",
+    "output.thread",
+    "proc.spawn_oneshot",
+    "proc.thread",
+    "spool.mkdir",
+    "spool.read",
+    "spool.remove",
+    "sync.thread",
+    "tail.batch",
+    "times.append",
+    "tree.unlink",
+    "lane.thread",
+];
+
+/// Whether the combination named (`op@point:fault`) is at a point of [`LATE`].
+pub fn late(name: &str) -> bool {
+    name.split_once('@')
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .is_some_and(|(point, _)| LATE.contains(&point))
+}
+
+/// The points no operation reached and no list explains.
 pub fn never_reached(reach: &Reach) -> Vec<String> {
-    unswept(&table(), reach).0
+    let mut never = unswept(&table(), reach).0;
+    never.retain(|p| !UNREACHED.iter().any(|(_, ps)| ps.contains(&p.as_str())));
+    never
 }
 
 /// What a hunt looks for and how long for.

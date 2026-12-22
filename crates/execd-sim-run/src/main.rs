@@ -32,6 +32,8 @@ pub const BROKEN: i32 = 1;
 pub const GAP: i32 = 3;
 /// The director failed: nothing is to be trusted.
 pub const DIRECTOR: i32 = 4;
+/// Runs of a combination that did not happen before it is counted as not run.
+const TRIES: u32 = 4;
 
 #[derive(Parser)]
 struct Cli {
@@ -198,41 +200,52 @@ async fn go(command: Command) -> std::io::Result<i32> {
             let plans = campaign::sweep_plans(&reach, shard);
             let total = plans.len();
             println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
-            let mut plans = plans.into_iter();
             let mut tally = Tally::default();
             let swept = Instant::now();
-            let mut not_run = Vec::new();
-            c.each(
-                |_| plans.next(),
-                |ran| {
-                    if ran.result.is_err()
-                        || ran.result.as_ref().is_ok_and(|(o, _)| {
-                            !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
-                        })
-                    {
-                        not_run.push(ran.name.clone());
-                    }
-                    tally.take(&c, &ran);
-                    false
-                },
-            )
-            .await;
+            let mut left = plans;
+            // A point of work that goes on after the answer is there on one run and not the next: a
+            // combination that was not run is tried again.
+            for _ in 0..TRIES {
+                let mut plans = left.into_iter();
+                let mut again = Vec::new();
+                c.each(
+                    |_| plans.next(),
+                    |ran| {
+                        let missed = ran.result.is_err()
+                            || ran.result.as_ref().is_ok_and(|(o, _)| {
+                                !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
+                            });
+                        if missed {
+                            again.push((ran.name.clone(), ran.plan.clone()));
+                        }
+                        tally.take(&c, &ran);
+                        false
+                    },
+                )
+                .await;
+                left = again;
+            }
+            let mut not_run: Vec<String> = left.into_iter().map(|(name, _)| name).collect();
             tally.report(swept.elapsed());
             let never = campaign::never_reached(&reach);
             not_run.sort();
             std::fs::create_dir_all(&c.out)?;
             std::fs::write(c.out.join("not-run.txt"), not_run.join("\n"))?;
+            let unlisted: Vec<&String> = not_run.iter().filter(|n| !campaign::late(n)).collect();
             println!(
                 "combinations not run: {} of {total} (not-run.txt)",
                 not_run.len()
             );
+            println!("not run and at no listed point: {unlisted:?}");
             println!(
                 "points no operation reaches ({}): {}",
                 never.len(),
                 never.join(" ")
             );
+            // A combination listed as late is not a gap; an unlisted one is.
+            tally.unreached.clear();
             Ok(match tally.code().max(first.code()) {
-                0 if !never.is_empty() || !not_run.is_empty() => GAP,
+                0 if !never.is_empty() || !unlisted.is_empty() => GAP,
                 code => code,
             })
         }

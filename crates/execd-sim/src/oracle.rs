@@ -220,10 +220,13 @@ impl<'h> Index<'h> {
             let shut = matches!(r.op, Op::Retire)
                 && r.sent < at
                 && !matches!(r.answer, Some((a, Answer::Retired { idle: false, .. })) if a < c.sent);
-            let committed = self
-                .calls
-                .iter()
-                .any(|k| matches!(k.op, Op::Commit) && k.sent > r.sent && k.sent < at && k.ok());
+            // A commit with no answer may have landed.
+            let committed = self.calls.iter().any(|k| {
+                matches!(k.op, Op::Commit)
+                    && k.sent > r.sent
+                    && k.sent < at
+                    && !matches!(k.answer, Some((_, Answer::Error { .. })))
+            });
             let reopened = self.calls.iter().any(|o| {
                 matches!(o.op, Op::Reopen)
                     && o.sent > r.sent
@@ -236,7 +239,9 @@ impl<'h> Index<'h> {
                 _ => 0,
             };
             let expired = if lease > LONG_LEASE_MS {
-                let stepped: i64 = self.h.events[r.sent..c.sent]
+                // Only a step after the retire was answered is surely after the lease began.
+                let from = r.answer.map_or(c.sent, |a| a.0.min(c.sent));
+                let stepped: i64 = self.h.events[from..c.sent]
                     .iter()
                     .map(|e| match e {
                         Event::Fault(Fault::StepClock { secs }) => *secs,

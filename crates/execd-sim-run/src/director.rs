@@ -363,6 +363,15 @@ impl Director<'_> {
                 return Err(failed("execd never listened"));
             }
             if self.life.number == number && !self.life.up && self.life.pid == 0 {
+                // It refused to start on a broken disk, which is right: the disk is mended.
+                if !self.broken.is_empty() {
+                    self.broken.clear();
+                    self.armed.retain(|_, (_, _, f)| {
+                        !matches!(f, PointFault::FailStays | PointFault::FullStays)
+                    });
+                    number = self.spawn()?;
+                    continue;
+                }
                 // A fault that struck as it started, or a death of its own, which the history holds:
                 // it is started again.
                 if self.life.expected || !died {
@@ -685,6 +694,17 @@ impl Director<'_> {
         })
     }
 
+    /// The command whose job the point names, by its mark: as the point's `who`, in its path, or as the
+    /// job execd says is at work.
+    fn run_at(&self, a: &Arrival) -> Option<String> {
+        let by_who = self
+            .marks
+            .iter()
+            .find(|(mark, _)| a.who.contains(mark.as_str()))
+            .map(|(_, run)| run.clone());
+        by_who.or_else(|| self.job_of(a).and_then(|m| self.marks.get(&m).cloned()))
+    }
+
     fn arrived(&mut self, a: Arrival) {
         let marked = self.job_of(&a).and_then(|m| self.marks.get(&m).cloned());
         let mut candidates = match (a.call.filter(|c| self.calls.contains_key(c)), marked) {
@@ -749,13 +769,12 @@ impl Director<'_> {
         let hit = (!self.calm)
             .then(|| {
                 // The request at the point, or the command it names: its end comes after its answer.
+                let whose = self.run_at(&a);
                 let about = |of: &u32| {
                     candidates.contains(of)
-                        || (a.kind == "mark"
-                            && self.sent.contains(of)
-                            && self.marks.get(&a.who).is_some_and(|run| {
-                                self.calls.get(of).and_then(|c| c.op.run()) == Some(run.as_str())
-                            }))
+                        || (self.sent.contains(of)
+                            && whose.is_some()
+                            && self.calls.get(of).and_then(|c| c.op.run()) == whose.as_deref())
                 };
                 self.armed
                     .iter()
