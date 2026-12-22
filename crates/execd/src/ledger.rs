@@ -123,6 +123,10 @@ pub(crate) struct Entry {
     /// so a row without one costs no bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<u64>,
+    /// The keeper of the job's pipes: its socket's name in the spool base. Absent for a job whose stdout
+    /// is its spool file (a terminal, or one an execd without pipes started).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipes: Option<String>,
     /// Bytes the job wrote are not in its output: the keeper of its pipes ended holding them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lost: bool,
@@ -325,6 +329,7 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        pipes: Option<&str>,
         lost: bool,
     ) -> Option<Self> {
         if k.removed {
@@ -371,6 +376,7 @@ impl Entry {
             command: argv.command.clone(),
             args: argv.args.clone(),
             mark: mark.to_string(),
+            pipes: pipes.map(str::to_string),
             lost,
             fence: fence.map(str::to_string),
             phase,

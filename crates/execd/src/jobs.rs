@@ -350,6 +350,7 @@ impl Jobs {
                     j.tombstoned.then_some(j.out_end),
                     keeper,
                     j.idem.as_ref(),
+                    j.keeper.as_deref(),
                     j.output_lost,
                 )
             })
@@ -4193,10 +4194,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         };
         // A job with a keeper: one that ended while no execd ran has its output finished before it is
         // read; a running one whose keeper is gone says so now.
-        let keeper = spool
-            .as_ref()
-            .filter(|_| may_be_alive(e.phase))
-            .and_then(|sp| pipes::keeper_of_spool(&sp.access()));
+        let keeper: Option<Arc<str>> = e
+            .pipes
+            .as_deref()
+            .filter(|n| may_be_alive(e.phase) && !n.contains('/'))
+            .map(Arc::from);
         let mut output_lost = e.lost;
         if let (Some(name), Some(sp)) = (&keeper, &spool) {
             let (fd, dir) = (base.guard(), sp.access());

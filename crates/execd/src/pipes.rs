@@ -13,8 +13,9 @@
 //! after the first died, is a child.)
 //!
 //! **With a ledger** the jobs outlive execd, so the keeper must be reachable and remembered: it
-//! listens on a socket in the spool base, each job's spool names it (`keeper`), and a verdict is left
-//! there (`eof`). Without one there is none of the three.
+//! listens on a socket in the spool base, each job's ledger row names it, and a verdict is left in the
+//! job's spool, as the name of an empty file (`whole` or `lost`: no data for the end's `fsync` of the
+//! output to wait for). Without one there is none of the three.
 //!
 //! **Protocol** (`SOCK_SEQPACKET`, one message a datagram). execd → keeper: `A<mark>` with five
 //! descriptors (the spool directory, `out`, `err`, the two read ends), `S<mark>` (put what the pipes
@@ -22,7 +23,7 @@
 //! the verdict). Keeper → execd: `H<version><socket name>` once, `S.<mark>`, `C<v><mark>` with `v`
 //! `0` (nothing lost), `1` (lost) or `?` (no such job). The first connection is a socketpair made at
 //! the start; a restarted execd connects to the socket in the spool base (its peer must be execd's
-//! uid) that the job's `keeper` file names.
+//! uid) that the job's row names.
 //!
 //! The keeper ends when no execd is connected and every job it holds has its verdict. Every decision
 //! about a job is [`execd_jobs::keeper::pstep`]'s.
@@ -30,7 +31,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut, Read as _, Write as _};
+use std::io::{self, IoSlice, IoSliceMut, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::Path;
@@ -56,11 +57,9 @@ use crate::proc::locked;
 
 /// The helper mode.
 pub(crate) const KEEP_PIPES: &str = "keep-pipes";
-/// In a job's spool: the name of the keeper's socket. A spool without it is a job whose stdout is
-/// the file itself (a terminal, or a job an execd before the pipes started).
-const NAME: &str = "keeper";
-/// In a job's spool: the keeper's verdict, `0` or `1` (lost).
-const EOF: &str = "eof";
+/// In a job's spool: the keeper's verdict, one of two empty files.
+const WHOLE: &str = "whole";
+const LOST: &str = "lost";
 /// Descriptors of an `A` message.
 const FDS: usize = 5;
 /// Bytes read from a pipe at once.
@@ -182,20 +181,17 @@ impl Job {
     }
 
     fn verdict(&mut self, lost: bool) {
-        let body: &[u8] = if lost { b"1" } else { b"0" };
         // A verdict that cannot be left is heard by the execd that asks, and by no later one, which
-        // then says lost: never the other way round (one byte: whole or absent).
+        // then says lost: never the other way round.
         if self.leaves {
             let left = rustix::fs::openat(
                 &self.dir,
-                EOF,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                if lost { LOST } else { WHOLE },
+                OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
-            )
-            .map_err(io::Error::from)
-            .and_then(|fd| File::from(fd).write_all(body));
+            );
             if let Err(e) = left
-                && e.kind() != io::ErrorKind::NotFound
+                && e != Errno::NOENT
             {
                 eprintln!(
                     "execd keeper: cannot record a job's verdict mark={}: {e}",
@@ -677,7 +673,6 @@ fn spawn_keeper(
 pub(crate) struct Keeper {
     /// The name of its socket in the spool base.
     pub name: Arc<str>,
-    durable: bool,
     link: Arc<Link>,
     stop: CancellationToken,
 }
@@ -746,7 +741,6 @@ impl Keeper {
         let name: Arc<str> = String::from_utf8_lossy(&hello[2..n]).into();
         let k = Arc::new(Self {
             name,
-            durable,
             link: Arc::new(Link {
                 sock,
                 waiters: Mutex::default(),
@@ -835,17 +829,6 @@ impl Keeper {
                 )?;
             }
         }
-        // A later execd finds the keeper by this; with no ledger there is none.
-        if self.durable {
-            rustix::fs::openat(
-                dir,
-                NAME,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            )
-            .map_err(io::Error::from)
-            .and_then(|fd| File::from(fd).write_all(self.name.as_bytes()))?;
-        }
         let mut msg = vec![b'A'];
         msg.extend_from_slice(mark.as_bytes());
         self.send(
@@ -874,17 +857,13 @@ async fn recv_async(sock: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<Optio
     }
 }
 
-/// The name of the keeper the job whose spool is at `dir` was given, if it was given one.
-pub(crate) fn keeper_of_spool(dir: &Path) -> Option<Arc<str>> {
-    let name = std::fs::read_to_string(dir.join(NAME)).ok()?;
-    (!name.is_empty() && !name.contains('/')).then(|| name.into())
-}
-
 /// The verdict a keeper left in the spool.
 fn left(dir: &Path) -> Option<bool> {
-    let mut b = [0u8; 1];
-    File::open(dir.join(EOF)).ok()?.read_exact(&mut b).ok()?;
-    Some(b[0] != b'0')
+    if dir.join(LOST).exists() {
+        Some(true)
+    } else {
+        dir.join(WHOLE).exists().then_some(false)
+    }
 }
 
 /// Ask a keeper this execd did not start, over its socket in `base`: `None` if it does not answer.

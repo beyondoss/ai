@@ -871,9 +871,10 @@ user can reopen them. It is single-threaded over `epoll`, holds 64 KiB of buffer
   writes later is read and dropped, not `SIGPIPE`. `shell_exit` with a live group is preceded by the same read without the
   verdict (`S`).
 - **When it ends.** No execd connected (it stopped or restarted: the connection is closed) and every job it holds has its
-  verdict. A job that outlives execd keeps its keeper; the next execd reaches it through the socket named in the job's
-  `keeper` file (in the spool base, peer uid checked), and starts its own keeper for new jobs. A job that ended meanwhile left
-  its verdict in the spool (`eof`).
+  verdict. A job that outlives execd keeps its keeper; the next execd reaches it through the socket the job's ledger row
+  names (`pipes`; in the spool base, peer uid checked), and starts its own keeper for new jobs. A job that ended meanwhile has
+  its verdict in its spool: an empty file, `whole` or `lost` (no data, so the `fsync` of an ended job's output waits for
+  nothing more).
 - **Loss is said, never silent.** If the keeper dies, each job it held gets `SIGPIPE` at its next write, and the job says
   `outputLost: true` (`list`, `read`, `output_lost` on the stream's final frame, the ledger) at once, or at the restart that
   finds it gone (`output_lost`, K9: no answer and no verdict is a loss).
@@ -885,7 +886,7 @@ user can reopen them. It is single-threaded over `epoll`, holds 64 KiB of buffer
 - **What a job sees.** `isatty` is false, as before. `/dev/stdout`, `/dev/stderr` and `/proc/self/fd/N` open with `>`, `>>` or
   read-write and erase nothing. `lseek` and `pwrite` on fd 1 fail with `ESPIPE`, as for a one-shot.
 - **Order.** Each stream is in order and labelled; how the two interleave is approximate, as it was with two files.
-- **Upgrade in place.** A job started by an execd without pipes has no `keeper` file: its stdout is the spool file, the tail
+- **Upgrade in place.** A job started by an execd without pipes has no keeper in its row: its stdout is the spool file, the tail
   reads it as before and no keeper is asked. No separate read path exists; the case lasts until the last such job is removed.
 - **Embedding.** The keeper is a process when the binary can be re-exec'd (the host called `helper_main`, or set
   `Options::helper_exe`). A host with neither and no `state_dir` runs the same loop on a thread: its jobs could not be adopted
