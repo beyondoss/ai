@@ -566,6 +566,8 @@ pub(crate) struct Ctx {
     pub cgroups: fence::Base,
     /// Wakes a job's tail when its spool file is written (`tail.rs`).
     pub tails: Arc<tail::Hub>,
+    /// The kernel's socket tables, for every connection that watches its peer (`http::peer_gone`).
+    pub sockets: http::Sockets,
     /// Set when a shutdown begins: a held job's client leaving with it is not a client leaving.
     pub stopping: std::sync::atomic::AtomicBool,
     /// Set with `stopping` when the shutdown is a restart (`SIGHUP`): a held job nobody kept is left
@@ -896,6 +898,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         sync_slots: tokio::sync::Semaphore::new(OUTPUT_SYNCS),
         hot_lanes: AtomicUsize::new(0),
         activity,
+        sockets: http::Sockets::default(),
     });
     // The reaper collects every command's exit (see `proc`); it runs before the first can start.
     let reaper = CancellationToken::new();

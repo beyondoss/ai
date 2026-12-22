@@ -13,8 +13,8 @@
 //!   writer, a channel of depth 1 to hyper, and hyper's own write buffer (400 KiB by default). The
 //!   channels are bounded, so a client that stops reading stalls the readers, the pipes fill and the
 //!   command blocks on its own write: memory does not grow. That stall ends with the command's
-//!   `timeout_ms`, with the client's disconnect, or with the kernel dropping a peer that stopped
-//!   acknowledging (see `http`). N concurrent streams hold N times a few hundred KiB.
+//!   `timeout_ms` or with the client's disconnect, which includes a peer that is gone without saying so
+//!   (`http::peer_gone`). A client that is alive and does not read is neither. N concurrent streams hold N times a few hundred KiB.
 //! - The process group: killed when the exchange ends any way but a clean finish, by [`GroupSlot`].
 
 use std::os::fd::AsFd;

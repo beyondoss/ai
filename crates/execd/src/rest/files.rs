@@ -510,9 +510,6 @@ pub(super) struct Sink {
 
 impl Sink {
     pub(super) fn new(tx: mpsc::Sender<Bytes>, conn: Option<Transport>) -> Self {
-        if let Some(conn) = &conn {
-            conn.patient();
-        }
         Self {
             tx,
             idle: body_idle(),

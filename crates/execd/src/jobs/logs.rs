@@ -1073,6 +1073,7 @@ mod tests {
             sync_slots: tokio::sync::Semaphore::new(1),
             hot_lanes: AtomicUsize::new(0),
             activity,
+            sockets: Default::default(),
         })
     }
 
