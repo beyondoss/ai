@@ -157,7 +157,8 @@ points! {
     TermOutput "term.output.write" WRITE Blocking "term.rs: the terminal's output written";
     TermInput "term.input.write" WRITE Blocking "term.rs: bytes typed into the terminal";
     TermTty "term.tty" EFFECT Blocking "term.rs: the terminal given to its user";
-    TermFrame "term.frame" EFFECT Blocking "term.rs: a frame between execd and the keeper";
+    TermFrame "term.frame" WRITE Blocking "term.rs: a frame from the keeper to execd";
+    TermRequest "term.request.write" WRITE Async "term.rs: a frame from execd to the keeper";
     LaneThread "lane.thread" EFFECT Blocking "jobs.rs: a tail's own thread";
     OutputThread "output.thread" EFFECT Blocking "jobs/output.rs: a thread for a job's output";
     OutputRemove "output.remove" EFFECT Blocking "jobs/output.rs: a job's file removed";

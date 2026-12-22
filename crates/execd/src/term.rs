@@ -828,7 +828,7 @@ async fn write_frames(
     let write = async {
         while let Some(frame) = frames.recv().await {
             if let Err(e) =
-                fault::write_all_async(At::TermFrame, Who::Execd, &frame, |b| half.write_all(b))
+                fault::write_all_async(At::TermRequest, Who::Execd, &frame, |b| half.write_all(b))
                     .await
             {
                 crate::log_warn!("cannot write to a terminal's keeper: {e}");

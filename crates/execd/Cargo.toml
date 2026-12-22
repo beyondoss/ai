@@ -580,6 +580,8 @@ tokio-util.workspace = true
 loom = "=0.7.2"
 
 [dev-dependencies]
+# `tests/points.rs` reads the source as tokens.
+proc-macro2 = "1"
 # The conformance verifier lives in the agent, the only client of the protocol; the test runs it
 # against the real binary. A dev-dependency only: execd itself links neither.
 beyond-agent = { path = "../agent" }
