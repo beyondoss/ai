@@ -1,6 +1,6 @@
 # Simulating execd
 
-Status: the pure half is built (`crates/execd-sim`); the director is not. This is the reference for how execd is tested against orderings and failures nobody
+Status: points, the pure half (`crates/execd-sim`) and the director (`crates/execd-sim-run`, for jobs and output) are built. This is the reference for how execd is tested against orderings and failures nobody
 wrote a test for: what each layer owns, how they fit, and what keeps them honest as execd changes.
 
 ## The problem
@@ -121,18 +121,20 @@ without rerunning, attached to an issue, and kept as a regression.
 
 ### Points: how order is caused
 
-A **point** is a named place in execd where the director may act. Today there are about 25, each with its own
-convention in a shared file, polled, with a hold that ends after five seconds. They become one mechanism:
+A **point** is a named place in execd where the director may act. `src/fault/table.rs` lists every one, with the
+words it obeys. There is one mechanism:
 
 ```rust
-fault::point("start.spawned", job_mark).await?;      // between two steps
-fault::io("journal.append", mark, || file.write_all(buf))?;   // around an effect
+fault::point(At::EndRelease, Who::Mark(&mark)).await;                       // between two steps
+fault::write_all(At::JournalAppend, who, &buf, |b| file.write_all(b))?;     // around an effect
 ```
 
-A point reports that it was reached and by whom, then waits for one word: go, hold, fail with this error, write only
-this much, or die here. So a plan can say:
+A point reports that it was reached and by whom, over the director's Unix socket (`EXECD_POINTS`), then waits for one
+word: go, fail with this error, write only this much, or die here. Not answering is a hold, and a director that goes
+away releases what it held. A point in a task that waits (`Async` in the table) is one a request can be dropped at;
+the others hold their thread, as the code between them does. So a plan can say:
 
-> when client A's start reaches `start.spawned`, drop client A; when its journal append is reached, hold it; start
+> when client A's start reaches `start.before_spawn`, drop client A; when its journal append is reached, hold it; start
 > client B's `list`; B must be answered while the append is held.
 
 - **Effects are covered by construction.** Every write, sync, rename, unlink and spawn goes through `fault::io` or a
@@ -143,7 +145,7 @@ this much, or die here. So a plan can say:
   on a deep delete depends on the build.
 - A step whose point is never reached is recorded as unreached and the plan goes on. It is not a failure; it is coverage lost.
 
-This replaces the hooks in `fault.rs`, and the tests that use them move to it. There are not two mechanisms.
+The tests' director is `tests/support/points.rs`.
 
 ### How much it covers
 
@@ -187,7 +189,7 @@ exactly what to fix: some order that matters has no point in it. Add one there, 
 | Client  | leaves at a point; reads slowly or never; stalls its body; retries after a lost answer                                       |
 | Disk    | an effect stalls, fails, is full, or lands partly                                                                            |
 | execd   | killed at a point; restarted for a restore; stopped and continued (a sleeping VM); wall clock stepped                        |
-| Machine | power lost: the disk holds only what was synced (`crash_shadow`, built for `ledger_durability.rs`)                           |
+| Machine | power lost: the disk holds only what was synced (`sync.shadow`, built for `ledger_durability.rs`)                            |
 | Job     | rewrites its own stdout and stderr; ignores `SIGTERM`; double-forks; writes faster than it is read; ends while execd is down |
 
 A plan has at most three faults. Bugs so far needed one or two, and a small failure can be understood.
