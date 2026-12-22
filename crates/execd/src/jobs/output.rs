@@ -125,6 +125,15 @@ pub(crate) async fn read(out: Guard, offset: u64, max: usize) -> Option<(Guard, 
     .await
 }
 
+/// [`read`] for a caller that may wait on its client before it looks at the answer: the lock is let go of by
+/// whoever read, never handed back.
+pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<Window> {
+    if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
+        return Some(out.ring.read(offset, max));
+    }
+    proc::off_runtime(move || Some(out.ring.read(offset, max))).await
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 impl super::Job {

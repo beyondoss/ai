@@ -4411,8 +4411,10 @@ async fn follow(
     loop {
         changed.mark_unchanged();
         enum Next {
-            /// Bytes to read, up to this end.
-            Data(u64),
+            /// Bytes to read, up to this end, and the output's lock when `ahead` does not hold them. The lock
+            /// is nowhere else, so no other step can wait for the client with it: a client that does not read
+            /// would hold up the job's writer, and with it one of the few turns at the disk.
+            Data(u64, Option<output::Guard>),
             Frame(Bytes),
             End(i32, Option<i32>, u64),
             Wait,
@@ -4420,54 +4422,68 @@ async fn follow(
         }
         // The output's lock, taken only when the kernel says there are bytes to send, and then the decision is
         // made again under it, where the cell's numbers are the ring's.
-        let mut held: Option<output::Guard> = None;
-        let next = loop {
-            let want = match bound(ctx, key, attached) {
-                None => break Next::Missing,
-                Some(cell) => {
-                    let j = locked(&cell);
-                    let total = j.out_end;
-                    // A status-only stream is never behind: it sends no bytes and no gap (M7).
-                    let (at, frame) =
-                        kernel::stream_next(output, &j.k, sent, j.out_base, total, shell_told);
-                    match (frame, &held) {
-                        (Follow::Data, None) if !covers(&ahead, at) => j.output.clone(),
-                        (Follow::Data, _) => {
-                            sent = at;
-                            break Next::Data(total);
-                        }
-                        (Follow::Gap(n), _) => {
-                            sent = j.out_base;
-                            break Next::Frame(frame::json(&json!({ "gap": n })));
-                        }
-                        (Follow::ShellExit(c), _) => {
-                            sent = at;
-                            shell_told = true;
-                            break Next::Frame(frame::json(&json!({ "shell_exit": c })));
-                        }
-                        // The end time is the one `info` and `list` report: one read of the kernel's phase.
-                        (Follow::End(c, signal), _) => break Next::End(c, signal, j.k.ended_at()),
-                        (Follow::Wait, _) => {
-                            sent = at;
-                            break Next::Wait;
+        let next = {
+            let mut held: Option<output::Guard> = None;
+            loop {
+                let want = match bound(ctx, key, attached) {
+                    None => break Next::Missing,
+                    Some(cell) => {
+                        let j = locked(&cell);
+                        let total = j.out_end;
+                        // A status-only stream is never behind: it sends no bytes and no gap (M7).
+                        let (at, frame) =
+                            kernel::stream_next(output, &j.k, sent, j.out_base, total, shell_told);
+                        match (frame, &held) {
+                            (Follow::Data, None) if !covers(&ahead, at) => j.output.clone(),
+                            (Follow::Data, _) => {
+                                sent = at;
+                                break Next::Data(total, held);
+                            }
+                            (Follow::Gap(n), _) => {
+                                sent = j.out_base;
+                                break Next::Frame(frame::json(&json!({ "gap": n })));
+                            }
+                            (Follow::ShellExit(c), _) => {
+                                sent = at;
+                                shell_told = true;
+                                break Next::Frame(frame::json(&json!({ "shell_exit": c })));
+                            }
+                            // The end time is the one `info` and `list` report: one read of the kernel's phase.
+                            (Follow::End(c, signal), _) => {
+                                break Next::End(c, signal, j.k.ended_at());
+                            }
+                            (Follow::Wait, _) => {
+                                sent = at;
+                                break Next::Wait;
+                            }
                         }
                     }
-                }
-            };
-            // A batch stuck on the disk holds it: the client still hears from the stream.
-            tokio::select! {
-                g = want.lock_owned() => held = Some(g),
-                r = sink.quiet() => {
-                    r?;
-                    sink.put(frame::heartbeat()).await?;
+                };
+                // A batch stuck on the disk holds it: the client still hears from the stream.
+                tokio::select! {
+                    g = want.lock_owned() => held = Some(g),
+                    r = sink.quiet() => {
+                        r?;
+                        sink.put(frame::heartbeat()).await?;
+                    }
                 }
             }
         };
         let next = match next {
-            Next::Data(total) => {
-                // The lock is held exactly when what was read before does not reach `sent`.
+            Next::Data(total, held) => {
                 if let Some(out) = held {
-                    let Some((_out, window)) = output::read(out, sent, READ_AHEAD).await else {
+                    let mut read = std::pin::pin!(output::window(out, sent, READ_AHEAD));
+                    // A read stuck on the disk: the client still hears from the stream.
+                    let read = loop {
+                        tokio::select! {
+                            r = &mut read => break r,
+                            r = sink.quiet() => {
+                                r?;
+                                sink.put(frame::heartbeat()).await?;
+                            }
+                        }
+                    };
+                    let Some(window) = read else {
                         let _ = sink
                             .put_final(frame::json(&json!({ "error": "cannot read the output" })))
                             .await;
@@ -4492,7 +4508,7 @@ async fn follow(
         };
         match next {
             // Made a frame above.
-            Next::Data(_) => {}
+            Next::Data(..) => {}
             Next::Frame(f) => sink.put(f).await?,
             Next::End(c, signal, ended) => {
                 // As a stream reports it: `signal` in place of `exit_code` for a death by signal, and
