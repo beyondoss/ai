@@ -444,4 +444,14 @@ export interface Transport {
 
   /** The sandbox's jobs. */
   readonly jobs: JobOps;
+
+  /**
+   * One `GET /v1/logs` with this query, answered with the status the endpoint gave and never retried. With `follow`,
+   * a success's `lines` are the stream's; otherwise, and for a refusal, `lines` yields the body. It throws only when
+   * no answer came. A transport without it reads no logs.
+   */
+  openLogs?(
+    query: URLSearchParams,
+    options: { follow: boolean; signal?: AbortSignal },
+  ): Promise<JobOpened>;
 }

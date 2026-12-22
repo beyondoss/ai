@@ -84,6 +84,14 @@ class Open:
 
 
 @dataclass(frozen=True, slots=True)
+class OpenLogs:
+    """One ``GET /v1/logs``, answered as an :class:`Open` is. It replaces the open connection likewise."""
+
+    params: list[tuple[str, str]]
+    follow: bool
+
+
+@dataclass(frozen=True, slots=True)
 class NextLine:
     """The next line of the open stream, answered as bytes; ``None`` when the stream ended."""
 
@@ -145,7 +153,7 @@ class _PipeAcc:
         return ExecResult(self.code if self.code is not None else -1, b"", bytes(self.stderr))
 
 
-Effect = Union[Run, Emit, Call, Open, NextLine, Release, Sleep, Pipe]
+Effect = Union[Run, Emit, Call, Open, OpenLogs, NextLine, Release, Sleep, Pipe]
 Op = Generator[Effect, Any, T]
 
 #: Marks the end of a driven op's items; carries its result.
@@ -219,6 +227,13 @@ def drive_iter(op: Op[T], transport: Any) -> Generator[Any, None, None]:
                         conn.close()
                         conn = None
                     conn = transport.job_open(effect.job, effect.silence_ms, **_open_extras(effect))
+                    lines = iter(conn.lines)
+                    answer = conn
+                elif isinstance(effect, OpenLogs):
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    conn = transport.logs_open(effect.params, effect.follow)
                     lines = iter(conn.lines)
                     answer = conn
                 elif isinstance(effect, NextLine):
@@ -306,6 +321,13 @@ async def adrive_emit(
                     conn = await transport.job_open(
                         effect.job, effect.silence_ms, **_open_extras(effect)
                     )
+                    lines = conn.lines.__aiter__()
+                    answer = conn
+                elif isinstance(effect, OpenLogs):
+                    if conn is not None:
+                        await conn.close()
+                        conn = None
+                    conn = await transport.logs_open(effect.params, effect.follow)
                     lines = conn.lines.__aiter__()
                     answer = conn
                 elif isinstance(effect, NextLine):

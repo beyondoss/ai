@@ -68,6 +68,15 @@ export type {
 } from "./job.js";
 export { Jobs } from "./jobs.js";
 export type { JobStartOptions, PtyStartOptions } from "./jobs.js";
+export { Logs } from "./logs.js";
+export type {
+  LogEntry,
+  LogExited,
+  LogGap,
+  LogLine,
+  LogsOptions,
+  LogStarted,
+} from "./logs.js";
 
 export type {
   SearchEngine,

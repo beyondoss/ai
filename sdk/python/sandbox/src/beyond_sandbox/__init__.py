@@ -8,6 +8,7 @@ Three layers, each usable alone:
 3. **Surface**: :class:`Sandbox` / :class:`AsyncSandbox`, which gather both and keep raw exec in reach.
 """
 
+from ._logs import AsyncLogStream, LogStream
 from .atransport import (
     AsyncFrameStream,
     AsyncHttpTransport,
@@ -69,6 +70,12 @@ from .models import (
     JobShellExit,
     JobStart,
     JobStarted,
+    LogEntry,
+    LogExited,
+    LogGap,
+    LogLine,
+    LogReconnecting,
+    LogStarted,
     Notify,
     Pty,
     PtyInfo,
@@ -97,6 +104,7 @@ __all__ = [
     "AsyncJobOpened",
     "AsyncJobTransport",
     "AsyncJobs",
+    "AsyncLogStream",
     "AsyncPtyJob",
     "AsyncSandbox",
     "AsyncTransport",
@@ -145,6 +153,13 @@ __all__ = [
     "JobTransport",
     "Jobs",
     "KeyConflictError",
+    "LogEntry",
+    "LogExited",
+    "LogGap",
+    "LogLine",
+    "LogReconnecting",
+    "LogStarted",
+    "LogStream",
     "NotADirectoryError",
     "NotFoundError",
     "NotOfferedError",

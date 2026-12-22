@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import ssl
-from typing import Sequence
+from typing import Callable, Sequence
 
 from . import _bulk
 from ._drive import adrive, drive
+from ._logs import AsyncLogStream, LogStream, Query
 from .atransport import AsyncFrameStream, AsyncHttpTransport, AsyncJobTransport, AsyncToken
 from .files import AsyncFiles, CapsOverride, Files
 from .jobs import AsyncJobs, Jobs
-from .models import Capabilities, ExecResult, Frame, Transfer
+from .models import Capabilities, ExecResult, Frame, LogReconnecting, Transfer
 from .transport import DEFAULT_TIMEOUT_MS, FrameStream, HttpTransport, JobTransport, Token
 
 
@@ -125,6 +127,47 @@ class Sandbox:
         """Run a command and iterate its frames as they arrive. ``close()`` kills it."""
         return Frames(self.transport.stream(command, args, cwd=cwd, timeout_ms=timeout_ms))
 
+    def logs(
+        self,
+        *,
+        query: str | None = None,
+        job: str | Sequence[str] | None = None,
+        since: str | dt.datetime | None = None,
+        until: str | dt.datetime | None = None,
+        tail: int | None = None,
+        limit: int | None = None,
+        context: int | None = None,
+        follow: bool = False,
+        all_scopes: bool = False,
+        cursor: str | None = None,
+        before: str | None = None,
+        on_reconnecting: Callable[[LogReconnecting], None] | None = None,
+    ) -> LogStream:
+        """The output of the sandbox's jobs (those of ``jobs``' scope) as typed entries, in time order.
+
+        ``query`` is what to match, such as ``level:>=warn``. ``job`` names one program or several.
+        ``since`` (included) and ``until`` (not) are ``"10m"``, ``"2h"``, an RFC 3339 time or an aware
+        ``datetime``. ``tail`` is the newest N lines; ``limit`` stops after N lines. ``context`` adds N
+        lines around each match. Without ``follow`` it reads to the end; with it, it stays open and
+        reopens a lost connection where it stopped. ``cursor`` and ``before`` are an earlier read's, with
+        the same filters."""
+        q = Query(
+            self.jobs.name,
+            query,
+            job,
+            since,
+            until,
+            tail,
+            limit,
+            context,
+            follow,
+            all_scopes,
+            cursor,
+            before,
+            on_reconnecting,
+        )
+        return LogStream(q, self.transport)
+
     def upload(
         self,
         sources: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
@@ -222,6 +265,47 @@ class AsyncSandbox:
         return AsyncFrames(
             await self.transport.stream(command, args, cwd=cwd, timeout_ms=timeout_ms)
         )
+
+    def logs(
+        self,
+        *,
+        query: str | None = None,
+        job: str | Sequence[str] | None = None,
+        since: str | dt.datetime | None = None,
+        until: str | dt.datetime | None = None,
+        tail: int | None = None,
+        limit: int | None = None,
+        context: int | None = None,
+        follow: bool = False,
+        all_scopes: bool = False,
+        cursor: str | None = None,
+        before: str | None = None,
+        on_reconnecting: Callable[[LogReconnecting], None] | None = None,
+    ) -> AsyncLogStream:
+        """The output of the sandbox's jobs (those of ``jobs``' scope) as typed entries, in time order.
+
+        ``query`` is what to match, such as ``level:>=warn``. ``job`` names one program or several.
+        ``since`` (included) and ``until`` (not) are ``"10m"``, ``"2h"``, an RFC 3339 time or an aware
+        ``datetime``. ``tail`` is the newest N lines; ``limit`` stops after N lines. ``context`` adds N
+        lines around each match. Without ``follow`` it reads to the end; with it, it stays open and
+        reopens a lost connection where it stopped. ``cursor`` and ``before`` are an earlier read's, with
+        the same filters."""
+        q = Query(
+            self.jobs.name,
+            query,
+            job,
+            since,
+            until,
+            tail,
+            limit,
+            context,
+            follow,
+            all_scopes,
+            cursor,
+            before,
+            on_reconnecting,
+        )
+        return AsyncLogStream(q, self.transport)
 
     async def upload(
         self,
