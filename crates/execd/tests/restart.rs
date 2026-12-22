@@ -196,6 +196,122 @@ async fn read_until(addr: SocketAddr, id: &str, want: &str) -> (Vec<u8>, Vec<(u6
     }
 }
 
+async fn output_of(addr: SocketAddr, id: &str, len: usize) -> (Vec<u8>, u64) {
+    use base64::Engine as _;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = job(
+            addr,
+            json!({"op":"read","scope":"s","id":id,"offset":0,"max":1 << 20}),
+        )
+        .await;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(v["data"].as_str().unwrap_or(""))
+            .unwrap();
+        if data.len() >= len {
+            return (data, v["offset"].as_u64().unwrap());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{id} never held {len} bytes: {}",
+            data.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A shell's wait for the test to say go.
+fn wait_for(flag: &std::path::Path) -> String {
+    format!(
+        "while [ ! -e {} ]; do sleep 0.02; done",
+        flag.to_str().unwrap()
+    )
+}
+
+/// A journal append that fails half way leaves a fragment; the appends after it must not go behind it. A crash
+/// then recovers the exact bytes. Red under `mut_journal_appends_behind_fragment` (the recovery reads across the
+/// fragment and serves wrong bytes at valid offsets).
+#[tokio::test]
+async fn a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_bytes() {
+    let state = tempfile::tempdir().unwrap();
+    let ctl = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let fault = ctl.path().join("fault");
+    std::fs::write(&fault, "").unwrap();
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let a1 = SocketAddr::V4(first.addr);
+    let (two, three) = (ctl.path().join("two"), ctl.path().join("three"));
+    let script = format!(
+        "echo one; {}; echo two; {}; echo three; exec sleep 300",
+        wait_for(&two),
+        wait_for(&three)
+    );
+    start(a1, "j", &script).await;
+    assert_eq!(output_of(a1, "j", 4).await.0, b"one\n");
+    std::fs::write(&fault, "journal_write=short\n").unwrap();
+    std::fs::write(&two, b"").unwrap();
+    assert_eq!(output_of(a1, "j", 8).await.0, b"one\ntwo\n");
+    std::fs::write(&fault, "").unwrap();
+    std::fs::write(&three, b"").unwrap();
+    assert_eq!(output_of(a1, "j", 14).await.0, b"one\ntwo\nthree\n");
+    crash(&mut first);
+
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let (data, from) = output_of(a2, "j", 14).await;
+    assert_eq!(
+        (from, String::from_utf8_lossy(&data).as_ref()),
+        (0, "one\ntwo\nthree\n")
+    );
+    job(
+        a2,
+        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
+    )
+    .await;
+}
+
+/// While the journal cannot be written at all, the bytes read stay in the job's spool files: a crash then
+/// recovers them. Red under `mut_journal_punches_while_broken` (they were returned to the filesystem, and the
+/// recovery serves later bytes at the first offsets).
+#[tokio::test]
+async fn output_the_journal_could_not_take_is_still_there_after_a_crash() {
+    let state = tempfile::tempdir().unwrap();
+    let ctl = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let fault = ctl.path().join("fault");
+    std::fs::write(&fault, "").unwrap();
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let a1 = SocketAddr::V4(first.addr);
+    let go = ctl.path().join("go");
+    let script = format!(
+        "{}; awk 'BEGIN{{for(i=0;i<20000;i++) printf \"%09d\\n\", i}}'; exec sleep 300",
+        wait_for(&go)
+    );
+    start(a1, "j", &script).await;
+    std::fs::write(&fault, "journal_write=full\n").unwrap();
+    std::fs::write(&go, b"").unwrap();
+    let want: String = (0..20_000).map(|i| format!("{i:09}\n")).collect();
+    assert!(output_of(a1, "j", want.len()).await.0 == want.as_bytes());
+    crash(&mut first);
+
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let (data, from) = output_of(a2, "j", want.len()).await;
+    assert_eq!(from, 0);
+    assert!(
+        data == want.as_bytes(),
+        "wrong bytes after the crash: {:?}",
+        String::from_utf8_lossy(&data[..40])
+    );
+    job(
+        a2,
+        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
+    )
+    .await;
+}
+
 /// S1: a job's output is a file it inherits, not a pipe execd reads. Red under `mut_job_output_pipe`
 /// (the job's writes after the restart are `SIGPIPE`: it ends, and nothing is read).
 #[tokio::test]

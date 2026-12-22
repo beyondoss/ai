@@ -23,7 +23,10 @@
 //! the two files), `patch_after_apply=<file>` and `kill_before_answer=<file>` ([`park`]: a `PATCH`'s change is applied, or a
 //! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile) and
 //! `journal_before_record=<file>` ([`park_blocking`]: a tail's batch that has pushed a chunk's bytes into the ring waits before it
-//! writes the job's journal), `output_sync=<file>` ([`park_blocking`]: an ended job's output sync waits before it starts),
+//! writes the job's journal), `chunk_before_write=<file>` and `chunk_before_read=<file>` ([`park_blocking`]: a chunk's write, or a
+//! read of one, waits), `journal_write=short|full` (an append lands half its record and fails; with `full` no whole rewrite
+//! succeeds either), `output_thread=fail` (no thread can be made to write or sync a job's output),
+//! `output_sync=<file>` ([`park_blocking`]: an ended job's output sync waits before it starts),
 //! `sync=eio` (every `fsync` of the ledger and of a job's output fails), `ledger_sync=eio` or `ledger_sync=panic` (only the
 //! ledger's sync thread's pass does) and `crash_shadow=<dir>` ([`synced`]: what each `fsync`
 //! made durable is copied to `<dir>`, so a test can rebuild what a power loss would leave; a process kill keeps the page cache,
