@@ -16,6 +16,7 @@ variables alone ([Configuration](#configuration)).
 | `src/main.rs`                  | the binary: bearer sources and the environment scrub, fail-closed start, subreaper, signals                                                                                                                                                                                                 |
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
+| `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
 | `src/fault.rs`                 | the test knob `EXECD_TEST_FAULT` (debug builds only): where a keyed start's claim write fails, where execd exits after the spawn, where the ledger's append is cut short or its fold is split                                                                                               |
 | `src/runas.rs`                 | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                                                                                                                             |
 | `src/admit.rs`                 | the count of requests in flight, its admission against `max_in_flight`, and the retirement gate: one `execd_jobs::retire::Intake` under one lock (RT1-RT4; loom models)                                                                                                                     |
@@ -314,7 +315,7 @@ that ended, even one whose group the restart found gone, is still answered by it
 
 _The claim comes first (K9, K10)._ A keyed start's ledger entry is written as an intent (phase `spawning`, the key, digest and id) before
 anything is spawned, then rewritten with the group. The write of the claim is durable: the file is written aside, synced, renamed, and
-its directory synced (`Ledger::claim`; the best-effort `save` of every other change is not). How it came out goes to the kernel
+its directory synced (`Ledger::claim`; every other change is synced after its answer, "What a machine crash keeps"). How it came out goes to the kernel
 (`launch(Option<Persist>)`, K10 and its liveness partner K16): a claim that is not durable is a start that does not run, `507` when the disk is full and
 `500` otherwise, with nothing spawned and the entry taken out of the table (its key's record with it, K8), so the retry, once the disk takes the
 claim, starts. A server with no state directory keeps nothing across a restart, so there is no claim to lose.
@@ -431,11 +432,10 @@ removal reset the notifier to its default and such a `keep` began a callback for
 (`crates/agent/tests/notify_model.rs`, properties X1 to X4) runs this table's kernel next to the notifier to hold that seam.
 
 **A client that leaves.** hyper drops a request's handler when its client goes, so an operation that changes a job (`start`, `signal`,
-`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike) runs on a task of its own (`jobs::owned_op`), which the handler
+`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike, `DELETE` and `PATCH` included) runs on a task of its own (`jobs::owned`), which the handler
 only waits on. It ends whether or not anyone reads its answer: a spawned job always gets its supervisor and its tail, and an accepted
 `kill` sends the `SIGKILL` its grace promised. A `start` can still be called off until the moment it spawns, and then its row goes
-(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. Not covered: a REST `PATCH` applies all its changes in one step under
-the job's lock, but runs in its handler, so a client that leaves then can leave them out of the ledger until its next write. Red under `mut_op_in_handler`
+(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. REST's `signal` stays in its handler: it is one step, on a thread that runs whether or not it is awaited. Red under `mut_op_in_handler`
 (`tests/faults.rs`).
 
 ### The job kernel: `job_kernel`
@@ -560,7 +560,8 @@ Each of the three costs that scales with the table is answered here:
     (`a_crash_between_the_fold_and_its_log_leaves_the_new_table`). The log in force therefore always names its table.
   - **The answer still implies the change is written.** The change's own record is written (and, for a keyed start's claim, the
     whole file is written, synced, renamed and its directory synced) before the answer goes out: a `keep` answers with the ledger
-    already holding it, and a kill the instant the answer arrives recovers it
+    already holding it, and a kill of execd the instant the answer arrives recovers it (a machine crash: "What a machine
+    crash keeps")
     (`a_life_change_is_on_disk_when_its_answer_arrives`; `tests/startkey.rs` for the claim, K10).
   - **Ordering against a sweep is the writer lock, and the log no longer needs it for ordering.** `Ledger::save` reads the table
     under the file's writer lock and appends what differs from what the log says, so each record is a row as of the moment of the
@@ -635,7 +636,10 @@ operation resolves another scope's job, J3 a removed job never answers again (an
 J4 an ended job never changes, J5 output offsets only move forward over what is held, J6 a kept job never dies with a held client,
 J7 a job leaves only with its group empty, J8 no signal reaches an ended job, PT1 a patch's `keep`, `seen` and `notify` land together as sent (a `seen` never drops a `notify`; `Ev::Patch`, one event for the RPC's `keep` and `seen` and REST's `PATCH`), PT2 a `DELETE ?mark=` stops and takes only the incarnation named (`Ev::Stop { mark_ok }`, decided with the job's mark under its lock, taken by the cell), PT3 a refused `signal` or `stop` says why (`Act::Refused { why: Ended | Absent }`, `Act::Mismatch`) as the world was, J9 a stream follows the job it attached to, never a later job of its id, J10 a take removes only the job that was checked, never its key's successor, J11 (OS boundary, below), K1 a keyed start never runs a second job for its key and spec, K2 a replay names the job started under its key and spec and a key used for another spec never starts, K3 (liveness, `k = 1`) a retry of a keyed start whose job is in the table is answered with it and a fresh key on a free id starts, K4 a start with no key never replays, L1 an ended job can always be removed, L2 an ended
 job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs.rs` stops calling the kernel or writes job state
-outside it. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
+outside it. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
+spawn and the supervisor are two steps, and a `kill` is `SIGTERM`, `SIGKILL` and answer. O1 every spawned job gets a
+supervisor, and O2 an accepted kill ends its job or reports a survivor, both liveness under weak fairness on execd's own
+tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
 
 The kernel is a crate of its own because Verus verifies a crate whole, and execd's async stack is not Verus's to build. `mise run verify:kernels` proves it (CI's `verus` job); `mise run verify:kernels -- --features mut_x` must go red for each mutation below (the table's storage is a `Vec` inside `verus!`, so `mut_remove_keeps_entry` and `mut_scope_ignored` are proven too; the crate README names what stays outside).
 
@@ -658,6 +662,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
+| `mut_op_in_handler`                   | O1, O2 (`job_model` `LEAVES`; `tests/faults.rs`)                                      |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |
@@ -818,6 +823,48 @@ with the old process: recovery sends it the same `Disconnect` any client leaving
 What does not survive: a `notify` target (the row says it was lost, above) and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
 (below): its ledger entry names its spool directory.
 
+### What a machine crash keeps
+
+A crash of execd loses nothing the kernel holds. A crash of the machine (power loss, a killed VM, a panic) keeps what was
+`fsync`ed. This needs `EXECD_STATE_DIR` and the jobs directory on a disk: a ledger on tmpfs is gone with the memory.
+
+| what                                             | kept after a machine crash                                                             |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| a keyed start's claim (K10)                      | always: synced before the start answers                                                |
+| any other change of the table (start, end, keep, | within two syncs of its append (milliseconds on a healthy disk; as long as the disk    |
+| removal, a name's mark)                          | takes on a slow one)                                                                   |
+| an ended job's output (`out`, `err`, ring,       | all of it: synced, with its directory entries, before the job is ended for anyone      |
+| `journal`, `times`)                              |                                                                                        |
+| a running job's output                           | best effort: no periodic `fsync`, so what the kernel had not written back (seconds) is |
+|                                                  | lost                                                                                   |
+
+**The ledger's sync** is a thread of its own (`ledger.rs`): every append and fold asks for a pass, the request channel
+holds one, so one pass runs and at most one is pending and any number of changes during a pass cost one more. A pass
+`fdatasync`s the log, then `fsync`s the directory if a name in it changed (and, once, the directory's parent). No start
+answers after it, and no lock is held across it.
+
+**An ended job's output** is synced by its supervisor after the last read of the spool and before the kernel's
+`GroupEmpty` step, off the runtime, on a sync turn of its own (`OUTPUT_SYNCS`, 8: never a disk writer's, so an `fsync`
+a disk hangs stops no start) and under no lock: every file with bytes, the spool's directories, then
+the directories that name the spool, the files and then the directories, up to eight `fsync`s at once so they share journal commits. So no row, `list` or stream says ended before the output is on disk, and the log,
+which the kernel may write back at any moment, never holds an ended row ahead of its output. The cost is on the job's end
+alone (about 4.5 ms for a small job on the bench's NVMe), and `kill` and whatever else answers on the end waits with it.
+
+**A job a restart finds over** (its processes died while no execd watched them) has output no one synced. The server
+answers that it ended at once, and the ledger keeps the row it had (`Job::unsynced`) until the output is synced, so the
+order is the same as above.
+
+**A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`). The ledger's is retried
+by the one retry that retries a failed write ("A ledger write that fails is retried"): the next attempt rewrites the whole table,
+never syncs the same pages again (Linux may drop what a failed `fsync` could not write), and the ledger is unsaved until
+a pass over the rewrite succeeds. A pass that panics is a pass that failed, and a sync thread that is gone is said at
+every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends.
+
+`tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
+execd starts (`crash_shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
+`mut_end_before_output_synced`,
+`mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
+
 ### A job's output is a file; a shutdown leaves its groups (S1-S5)
 
 **Output.** A job's stdout and stderr are two files, `out` and `err`, that execd opens with `O_APPEND` and the job inherits
@@ -873,6 +920,11 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
   sending heartbeats while it waits.
 - A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
+
+**The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that job's output lock and no cell's, on a
+thread of its own, after its sync turn is taken. A removal and the retention delete under the same lock, so neither takes the
+files from under it (`a_removal_waits_for_an_output_sync_in_flight`, red under `mut_output_sync_unlocked`); a read of that job's
+bytes waits for it. With no thread to sync on it is a failed sync (logged, counted), never an `fsync` on the runtime.
 
 `tests/faults.rs` holds one job's journal write, chunk write and chunk read and is served `list`, another job's `read` and `/livez`
 (`a_stuck_journal_write_does_not_stall_list_or_another_jobs_read`, `..._chunk_write_...`, `..._chunk_read_...`, the last red under
@@ -956,7 +1008,7 @@ fold writes it whole (an atomic write and rename, no per-start fsync). A named s
 a run whose row was never saved (execd or the host dying between the spawn and the group's save) can be issued again by
 the restart, as can the runs of a ledger that cannot be read. The only visible effect is that a "run N" label repeats
 after such a crash: a cursor is keyed by the job's spool mark and never continues into another run, and the rows differ
-by id. Where the ledger lives on tmpfs, a loss of memory loses the marks with the rows; on disk they survive.
+by id. A saved row is durable only once synced ("What a machine crash keeps"). Where the ledger lives on tmpfs, a loss of memory loses the marks with the rows; on disk they survive.
 
 **Retention (LG3, L10).** `start` takes `retain_bytes`, the bytes of output this job's ring keeps, from the server's
 retention (`job_output_retention`, 8 MiB: the floor) to the ended-jobs byte budget (`EXECD_JOBS_ENDED_BYTES`, 256 MiB;
@@ -988,12 +1040,12 @@ is a sorted `Vec` bounded by the ring's window: when the ring evicts, `trim` dro
 base (`index_cover`), and the file is folded (written aside, renamed) when it holds more than twice the index and 256
 records.
 
-The index has no fsync, so after a machine crash (power loss or a kernel panic, not a crash of execd, which loses
+The index is synced only with an ended job's output ("What a machine crash keeps"), so after a machine crash mid-job (power loss or a kernel panic, not a crash of execd, which loses
 nothing the kernel holds) the file may be missing its newest records, or hold records for bytes the ring's or journal's
 files did not keep. `index_load` takes the file through the sorted rule and cuts it at the ring's end, so what survives
 is always sorted and never past the bytes; the cost is that a line whose own record was lost takes the time of the
 nearest earlier surviving entry (its time is early, never later than the true one, and its order among the job's lines
-is unchanged). That is acceptable: the output itself has no fsync either, so a machine crash already loses a tail of
+is unchanged). That is acceptable: a running job's output has no fsync either, so a machine crash already loses a tail of
 the log, and the time is a display and merge key accurate to the read, not a record of truth; an fsync per record would
 add a disk flush to every millisecond of output, the hottest path, for a value the lost bytes make moot.
 

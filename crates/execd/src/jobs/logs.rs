@@ -1069,6 +1069,7 @@ mod tests {
             next_seq: std::sync::atomic::AtomicU64::new(0),
             in_flight: crate::admit::InFlightCount::new(1),
             disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            sync_slots: tokio::sync::Semaphore::new(1),
             hot_lanes: AtomicUsize::new(0),
             activity,
         })
@@ -1178,6 +1179,7 @@ mod tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            unsynced: None,
         };
         job.push(b"abc\n", false);
         job

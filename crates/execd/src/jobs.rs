@@ -120,6 +120,9 @@ pub(crate) struct Job {
     /// ring holds nothing at the end offset, the spool is gone, and the ledger says so
     /// ([`crate::ledger::Entry::out`]), so a restart answers from the same offset. Never unset.
     tombstoned: bool,
+    /// The row the ledger keeps instead of this job's while the output of a job a restart found over is not
+    /// yet synced ([`recover`]).
+    unsynced: Option<Box<Entry>>,
 }
 
 /// A job's command and arguments (never its environment), kept with it and in the ledger.
@@ -322,6 +325,10 @@ impl Jobs {
             .into_iter()
             .filter_map(|((scope, id), cell)| {
                 let j = locked(&cell);
+                // A tombstone holds no output to protect.
+                if let Some(row) = j.unsynced.as_ref().filter(|_| !j.tombstoned) {
+                    return Some(Entry::clone(row));
+                }
                 let keeper = j
                     .stdin
                     .as_ref()
@@ -1848,7 +1855,7 @@ pub(crate) async fn serve(ctx: &Arc<Ctx>, mut req: Request) -> Resp {
         _ => return http::error_response(400, "bad job"),
     };
     let line = Line::new("job", &req.command);
-    let resp = if changes_a_job(&job.op) && !cfg!(feature = "mut_op_in_handler") {
+    let resp = if changes_a_job(&job.op) {
         owned_op(ctx, req, job).await
     } else {
         serve_op(ctx, &req, job, data, &AtomicBool::new(false)).await
@@ -1879,18 +1886,23 @@ impl Drop for Leaving {
     }
 }
 
-/// Run `job`'s operation to its end whether or not its client stays for the answer. A `start` is the one that can
-/// still be called off, until the moment it spawns: nothing runs yet, and [`ClaimGuard`] takes its row out.
-async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
+/// Run `op` to its end on a task of its own, whether or not its client stays for the answer. Until `committed` is set
+/// a client that leaves calls it off instead.
+async fn owned<T: Send + 'static>(
+    ctx: &Arc<Ctx>,
+    committed: Arc<AtomicBool>,
+    op: impl Future<Output = T> + Send + 'static,
+) -> T {
+    if cfg!(feature = "mut_op_in_handler") {
+        return op.await;
+    }
     let (tell, left) = tokio::sync::oneshot::channel();
     let mut leaving = Leaving(ctx.clone(), Some(tell));
-    let ctx = ctx.clone();
     let task = tokio::spawn(async move {
-        let committed = AtomicBool::new(job.op != "start");
-        let mut op = std::pin::pin!(serve_op(&ctx, &req, job, Vec::new(), &committed));
+        let mut op = std::pin::pin!(op);
         let _held = tokio::select! {
             biased;
-            resp = &mut op => return Some(resp),
+            done = &mut op => return Some(done),
             held = left => held,
         };
         if committed.load(Ordering::Relaxed) {
@@ -1899,13 +1911,26 @@ async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
             None
         }
     });
-    let answered = task.await;
+    let done = task.await;
     leaving.1 = None;
-    match answered {
-        Ok(Some(resp)) => resp,
-        // `None` only once this handler is gone, so this is a panic in the operation (tokio reports it).
-        Ok(None) | Err(_) => http::error_response(500, "the operation failed"),
+    match done {
+        Ok(Some(done)) => done,
+        // Called off, which happens only once this handler is gone.
+        Ok(None) => std::future::pending().await,
+        // A panic in the operation is one in its handler, as it was before it had a task.
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
     }
+}
+
+/// An RPC operation that changes a job. A `start` is the one that can be called off, until the moment it spawns:
+/// nothing runs yet, and [`ClaimGuard`] takes its row out.
+async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
+    let committed = Arc::new(AtomicBool::new(job.op != "start"));
+    let (theirs, set) = (ctx.clone(), committed.clone());
+    owned(ctx, committed, async move {
+        serve_op(&theirs, &req, job, Vec::new(), &set).await
+    })
+    .await
 }
 
 /// `committed` is set the moment a start can no longer be called off ([`owned_op`]).
@@ -2390,6 +2415,20 @@ pub(crate) async fn patch_job(
     Patched::Done(row)
 }
 
+/// REST's `PATCH`: [`patch_job`] on a task of its own ([`owned`]), so the ledger has it whoever stays to hear.
+pub(crate) async fn rest_patch(
+    ctx: &Arc<Ctx>,
+    key: Key,
+    mark: Option<String>,
+    patch: Patch,
+) -> Patched {
+    let theirs = ctx.clone();
+    owned(ctx, Arc::new(AtomicBool::new(true)), async move {
+        patch_job(&theirs, key, mark.as_deref(), patch, true).await
+    })
+    .await
+}
+
 /// What a `keep`, `seen` or `PATCH` of one job came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Patched {
@@ -2507,19 +2546,27 @@ pub(crate) enum Deleted {
 /// Stop and remove the incarnation of `key` that `mark` names (any, with none), as one decision (K2):
 /// the mark is checked against the very job whose group is stopped and whose entry is taken, under the
 /// job's lock and by the cell, never by the id again, so a job started under the same id between the
-/// steps is neither stopped nor taken.
+/// steps is neither stopped nor taken. On a task of its own ([`owned`]), as every operation that changes a job.
 pub(crate) async fn delete_job(
     ctx: &Arc<Ctx>,
-    key: &Key,
-    mark: Option<&str>,
+    key: Key,
+    mark: Option<String>,
     grace: Duration,
 ) -> Deleted {
+    let theirs = ctx.clone();
+    owned(ctx, Arc::new(AtomicBool::new(true)), async move {
+        delete_one(&theirs, &key, mark, grace).await
+    })
+    .await
+}
+
+async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Duration) -> Deleted {
     let Some(cell) = ctx.jobs.get(key) else {
         return Deleted::NoJob;
     };
     let (act, pg, jmark) = {
         let mut j = locked(&cell);
-        let mark_ok = kernel::mark_ok(&mark.map(str::to_string), &j.mark);
+        let mark_ok = kernel::mark_ok(&mark, &j.mark);
         let act = kernel::step(&mut j.k, Ev::Stop { mark_ok });
         (act, j.pg(), j.mark.clone())
     };
@@ -2818,6 +2865,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             streams: 0,
                             idem: idem.clone(),
                             tombstoned: false,
+                            unsynced: None,
                         }));
                         map.insert(key.clone(), cell.clone());
                         // The key's record goes in with the entry, under the same lock: no other start sees the id
@@ -3893,6 +3941,10 @@ async fn supervise_after(
     drop(exits);
     // Nothing is left in the job's cgroup: it goes.
     fence::release(&mark);
+    // The output is on disk before anything can call the job ended, the ledger included.
+    if !cfg!(feature = "mut_end_before_output_synced") {
+        sync_output(ctx, cell).await;
+    }
     // The end is observable from here on: notify calls back.
     let mut ended = false;
     {
@@ -3923,8 +3975,56 @@ async fn supervise_after(
     }
     ctx.jobs.bump();
     ctx.save_jobs().await;
+    if cfg!(feature = "mut_end_before_output_synced") {
+        sync_output(ctx, cell).await;
+    }
     if ended {
         ctx.jobs.wake_retention();
+    }
+}
+
+/// `fsync` a job's spool, for a job nothing writes any more: on a thread of its own, on a sync turn of its own
+/// ([`Ctx::sync_slots`]), holding the job's output lock and no cell's. A removal and the retention delete under
+/// that lock ([`output::delete_all`]), so neither takes the files from under the sync; a read of this job's bytes
+/// waits for it, and no other job does.
+/// A job's output is not synced while it runs, so this is what an ended job's history survives a machine
+/// crash by. A failure is logged and counted, and the job still ends; so is finding no thread to sync on (the
+/// runtime never runs an `fsync`). A no-op without a ledger, which no restart reads a spool without.
+async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
+    if !ctx.jobs.ledger.enabled() {
+        return;
+    }
+    // Closed only with the server: the sync then goes on without a turn rather than not at all. Taken before the
+    // output's lock, so a job waiting for a turn holds nothing its readers want.
+    let turn = if cfg!(feature = "mut_output_sync_holds_disk_turn") {
+        ctx.disk_turn().await
+    } else {
+        ctx.sync_slots.acquire().await.ok()
+    };
+    let out = locked(cell).output.clone();
+    let out = out.lock_owned().await;
+    // Removed, or its output dropped: nothing left to keep.
+    let Some((spool, hold)) = out.spool.as_ref().map(|s| (s.access(), s.guard())) else {
+        return;
+    };
+    let held = (!cfg!(feature = "mut_output_sync_unlocked")).then_some(out);
+    let synced = output::try_thread(move || {
+        let _held = (held, hold);
+        crate::fault::park_blocking("output_sync");
+        crate::durable::output(&spool)
+    })
+    .await;
+    drop(turn);
+    let failed = match synced {
+        Some(Some(r)) => r.err(),
+        Some(None) => Some(std::io::Error::other("the sync panicked")),
+        None => Some(std::io::Error::other("no thread to sync on")),
+    };
+    // A removed job's spool goes with it: nothing was lost.
+    if let Some(e) = failed
+        && !locked(cell).removed
+    {
+        ctx.jobs.ledger.output_unsynced(&e);
     }
 }
 
@@ -4072,6 +4172,13 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // go backwards; one whose spool the ledger still names is rebuilt from it; anything else
         // starts empty (S2).
         let tombstoned = e.out.is_some();
+        // A job this restart found over, whose output no one has synced: its row stays as the ledger had it
+        // until the output is on disk, so no row is durable ahead of its output.
+        let held_row = (e.phase != Saved::Ended
+            && state.ended()
+            && spool.is_some()
+            && !cfg!(feature = "mut_recover_saves_before_output_synced"))
+        .then(|| Box::new(e.clone()));
         let (out, tail, times) = match (rebuilt, e.out) {
             (Some((ring, tail, journal, times)), None) => (ring, Some((tail, journal)), times),
             (_, Some(end)) => (
@@ -4142,6 +4249,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             streams: 0,
             idem: e.idem.clone(),
             tombstoned,
+            unsynced: held_row,
         }));
         {
             let mut map = locked(&ctx.jobs.map);
@@ -4221,14 +4329,23 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     tokio::spawn(supervise_adopted(ctx.clone(), cell, key, pg, tail));
                 }
             }
-        } else if let Some(t) = tail {
+        } else if tail.is_some() || locked(&cell).spool_dir.is_some() {
             // Restored ended: nothing writes the files now. One last read puts what the old execd had not yet
-            // consumed into the ring, then the chunks' handle closes, as an ended job's does.
-            let (t, task) = Tailing::start(ctx, &cell, t);
+            // consumed into the ring, then the chunks' handle closes, as an ended job's does. Then the output is
+            // synced, and only then is a row this restart ended saved so. The server answers meanwhile.
+            let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
+            let ctx = ctx.clone();
             tokio::spawn(async move {
-                finish_tail((t, task)).await;
-                let out = locked(&cell).output.clone();
-                out.lock().await.close();
+                if let Some((t, task)) = tail {
+                    finish_tail((t, task)).await;
+                    let out = locked(&cell).output.clone();
+                    out.lock().await.close();
+                }
+                sync_output(&ctx, &cell).await;
+                let held = locked(&cell).unsynced.take().is_some();
+                if held {
+                    ctx.save_jobs().await;
+                }
             });
         }
     }
@@ -4382,6 +4499,7 @@ async fn supervise_adopted(
         let out = locked(&cell).output.clone();
         out.lock().await.close();
     }
+    sync_output(&ctx, &cell).await;
     {
         let mut j = locked(&cell);
         let (code, signal) = match j.k.phase {
@@ -4812,6 +4930,7 @@ mod retention_policy_tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            unsynced: None,
         }
     }
 
@@ -5223,6 +5342,7 @@ mod answer_tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            unsynced: None,
         }
     }
 

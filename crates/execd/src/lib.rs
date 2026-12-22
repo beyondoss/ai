@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admit;
 mod answer;
+mod durable;
 mod exec;
 mod fault;
 mod fence;
@@ -134,6 +135,9 @@ pub const DISK_WRITERS: usize = 8;
 
 // Hot lanes hold at most half the writers (`execd_jobs::tail::HOT_LANES`).
 const _: () = assert!(job_kernel::tail::HOT_LANES * 2 <= DISK_WRITERS);
+/// Ended jobs whose output is synced at once. A bound of its own, never a [`DISK_WRITERS`] turn: a disk that
+/// hangs an `fsync` must not stop a start, whose claim and save take those turns.
+const OUTPUT_SYNCS: usize = 8;
 
 /// Descriptors one request in flight holds at most (measured on the binary: a stream or a one-shot
 /// 3, a job start 4: the connection's socket and two pipes or spool files).
@@ -559,6 +563,8 @@ pub(crate) struct Ctx {
     pub in_flight: admit::InFlightCount,
     /// Permits for the [`DISK_WRITERS`] blocking disk jobs at once (see [`Ctx::disk_turn`]).
     pub disk_slots: Arc<tokio::sync::Semaphore>,
+    /// Permits for the [`OUTPUT_SYNCS`] ended jobs whose output is being synced (`jobs::sync_output`).
+    pub sync_slots: tokio::sync::Semaphore,
     /// Hot lanes held now (`execd_jobs::tail::lane_take`).
     pub hot_lanes: AtomicUsize,
     /// Bumped whenever [`Handle::activity`] may have changed (shared with `jobs`).
@@ -744,6 +750,12 @@ impl Handle {
         self.ctx.activity.subscribe()
     }
 
+    /// Saves and `fsync`s of the jobs ledger and of ended jobs' output that failed: each was logged at
+    /// error, and what it covered is lost by a machine crash.
+    pub fn save_failures(&self) -> u64 {
+        self.ctx.jobs.ledger().failures()
+    }
+
     /// A stop (`SIGTERM`, `SIGINT`): stop accepting, drop every open connection and end every process
     /// group, a job's included, with or without a ledger (S6): jobs get `SIGTERM`, then `SIGKILL`
     /// after `JOB_STOP_GRACE`; a command's group is killed. The ledger is emptied. Returns how many
@@ -857,6 +869,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
                 .map_or(1, |d| d.as_nanos() as u64),
         ),
         disk_slots,
+        sync_slots: tokio::sync::Semaphore::new(OUTPUT_SYNCS),
         hot_lanes: AtomicUsize::new(0),
         activity,
     });

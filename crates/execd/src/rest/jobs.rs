@@ -485,15 +485,7 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
         seen: b.seen,
         notify,
     };
-    match jobs::patch_job(
-        &call.ctx,
-        (t.scope.clone(), t.id.clone()),
-        b.mark.as_deref(),
-        patch,
-        true,
-    )
-    .await
-    {
+    match jobs::rest_patch(&call.ctx, (t.scope.clone(), t.id.clone()), b.mark, patch).await {
         // The row is the patched job's own, made under the lock that patched it.
         jobs::Patched::Done(Some(row)) => Ok(json_ok(200, &row)),
         jobs::Patched::Done(None) | jobs::Patched::NoJob => Err(not_found()),
@@ -577,7 +569,14 @@ async fn delete(call: &Call) -> Result<Resp, ApiError> {
     let grace = Duration::from_millis(t.number("grace_ms")?.unwrap_or(300));
     // Stop what runs and take the entry, as one decision on the incarnation `mark` names (K2).
     let key = (t.scope.clone(), t.id.clone());
-    match jobs::delete_job(&call.ctx, &key, t.query.get("mark"), grace).await {
+    match jobs::delete_job(
+        &call.ctx,
+        key,
+        t.query.get("mark").map(str::to_string),
+        grace,
+    )
+    .await
+    {
         Deleted::Gone => Ok(no_content()),
         Deleted::NoJob => Err(not_found()),
         Deleted::Mismatch => Err(mark_mismatch()),
