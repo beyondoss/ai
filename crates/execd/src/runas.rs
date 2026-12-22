@@ -224,9 +224,18 @@ pub(crate) fn decode_env(hex: &str) -> Option<Vec<(String, String)>> {
     serde_json::from_slice(&bytes?).ok()
 }
 
+static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process called [`helper_main`], so `/proc/self/exe` can be a helper.
+pub(crate) fn hosted() -> bool {
+    HOSTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// If this process was started as the switch helper, do its job and say how to exit; `None` for a
 /// normal start. A successful `run` never returns: the process becomes the command.
 pub fn helper_main() -> Option<ExitCode> {
+    // This binary answers as a helper when it is re-exec'd: the keepers may be it.
+    HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
     if args.next()? != HELPER_FLAG {
         return None;

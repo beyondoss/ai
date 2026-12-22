@@ -1,11 +1,11 @@
-//! A job's output spool: where its standard output and error go, and how execd reads them.
+//! A job's output spool: the files its standard output and error are kept in, and how execd reads them.
 //!
-//! A job's stdout and stderr are two files, `out` and `err`, opened by execd with `O_APPEND` and
-//! inherited by the job's processes ([`execd_jobs::output_sink`], S1). There is no pipe, so there
-//! is no reader whose death turns the job's next write into `SIGPIPE`: execd can be stopped,
-//! restarted or replaced and the job writes on. execd reads each file from its own offset
-//! ([`Tail`]) into the job's ring, which is where the offsets, the stderr labels and the retention
-//! still live (`ring.rs`); a restarted execd opens the same files again and reads what they hold.
+//! Two files, `out` and `err`, opened by execd with `O_APPEND` ([`execd_jobs::output_sink`], S1). The
+//! job never holds them: it writes to two pipes, which the keeper (`pipes.rs`) copies into them, so
+//! nothing it does to fd 1 or 2 can erase a byte, and execd can be stopped, restarted or replaced
+//! while the job writes on. (A terminal's keeper writes `out` itself.) execd reads each file from its
+//! own offset ([`Tail`]) into the job's ring, which is where the offsets, the stderr labels and the
+//! retention live (`ring.rs`); a restarted execd opens the same files again and reads what they hold.
 //!
 //! **Wakeups.** A file gives no readiness, so one `inotify` instance ([`Hub`]) watches every job's
 //! files for `IN_MODIFY` and wakes the job's tail: a write reaches the ring as fast as it reached
@@ -474,6 +474,45 @@ impl Journal {
         pieces: Vec<(bool, Vec<u8>)>,
         ring_tail: usize,
     ) -> io::Result<Self> {
+        let mut j = Self::held(dir, hold, start, pieces, ring_tail)?;
+        j.rewrite()?;
+        Ok(j)
+    }
+
+    /// [`Self::create`] for a journal a restart continues. A disk with no room for the rewrite is not a
+    /// journal that cannot be continued: the old file stays as it is (a rewrite is aside and renamed),
+    /// this one is broken until a write succeeds, and meanwhile the spool gives no byte back.
+    pub fn resume(
+        dir: &Path,
+        hold: Arc<std::os::fd::OwnedFd>,
+        start: [u64; 2],
+        pieces: Vec<(bool, Vec<u8>)>,
+        ring_tail: usize,
+    ) -> io::Result<Self> {
+        let mut j = Self::held(dir, hold, start, pieces, ring_tail)?;
+        match j.rewrite() {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) && !cfg!(feature = "mut_resume_needs_room") =>
+            {
+                j.broken = true;
+                crate::log_warn!("no room to rewrite a job's journal; the old one is kept: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(j)
+    }
+
+    fn held(
+        dir: &Path,
+        hold: Arc<std::os::fd::OwnedFd>,
+        start: [u64; 2],
+        pieces: Vec<(bool, Vec<u8>)>,
+        ring_tail: usize,
+    ) -> io::Result<Self> {
         let held = pieces.iter().map(|p| p.1.len()).sum();
         let mut j = Self {
             dir: dir.to_path_buf(),
@@ -488,7 +527,6 @@ impl Journal {
             buf: Vec::new(),
         };
         j.trim_to(ring_tail);
-        j.rewrite()?;
         Ok(j)
     }
 

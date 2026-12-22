@@ -290,4 +290,154 @@ pub fn step(k: &mut K, ev: KEv) -> (act: KAct)
     KAct { apply, set_size, write_status, send_exit, send_ready, kill_shell, exit }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The pipe keeper: a job that is not a terminal writes its stdout and stderr to two pipes, and a
+// keeper copies them into the job's spool files (`execd::pipes`). One `P` a job.
+// ---------------------------------------------------------------------------------------------
+
+/// What a pipe keeper knows of one job.
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct P {
+    /// The stdout pipe read end of file: no process holds its write end.
+    pub eof_out: bool,
+    /// The same for stderr.
+    pub eof_err: bool,
+    /// execd saw the job's processes gone and asked for what is left.
+    pub cut: bool,
+    /// What the pipes held when execd asked has been read.
+    pub copied: bool,
+    /// Bytes read from a pipe are not in the spool yet: the write failed (a full disk).
+    pub blocked: bool,
+    /// The verdict, once: `Some(false)`, every byte the job wrote is in the spool; `Some(true)`, some are lost.
+    pub marked: Option<bool>,
+}
+
+/// What a pipe keeper learns of one job.
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PEv {
+    /// A pipe read end of file (`err`: the stderr one).
+    Eof { err: bool },
+    /// execd: the job's processes are gone.
+    Cut,
+    /// Everything the pipes held at the `Cut` has been read.
+    Copied,
+    /// A write to the spool failed: the bytes are held, the pipe is not read.
+    Blocked,
+    /// What was held is in the spool.
+    Unblocked,
+    /// The job is over and the spool still takes nothing.
+    GiveUp,
+}
+
+/// Whether what the keeper reads now is kept. After the verdict it is read and dropped: the job is
+/// over, and a process that left it and still holds a pipe must not fill the disk or die of it.
+pub fn keeps(p: &P) -> (r: bool)
+    ensures
+        r == (p.marked is None),
+{
+    p.marked.is_none()
+}
+
+/// No more of the job's output can arrive: both pipes read end of file, or the job's processes are
+/// gone and what was in the pipes then has been read.
+pub open spec fn complete(p: P) -> bool {
+    (p.eof_out && p.eof_err) || (p.cut && p.copied)
+}
+
+/// What a keeper does after an event.
+#[verifier::allow(autoderive_clone_without_spec)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PAct {
+    /// Record the verdict (`true`: lost) and tell execd.
+    pub mark: Option<bool>,
+}
+
+/// K6 to K8: what one event does to a job's pipes.
+///
+/// - K6: "nothing lost" is said only when no more can arrive and nothing read is still waiting for
+///   the spool.
+/// - K7: "lost" is said only when held bytes are given up on, and then it is said; the verdict is
+///   given once and never changes.
+/// - K8 (K6's liveness partner): once no more can arrive and nothing is held, the verdict is given in
+///   that step.
+pub fn pstep(p: &mut P, ev: PEv) -> (act: PAct)
+    ensures
+        final(p).eof_out == (old(p).eof_out || (ev is Eof && !ev->Eof_err)),
+        final(p).eof_err == (old(p).eof_err || (ev is Eof && ev->Eof_err)),
+        final(p).cut == (old(p).cut || ev is Cut),
+        final(p).copied == (old(p).copied || (ev is Copied && old(p).cut)),
+        final(p).blocked == (if ev is Blocked { true } else if ev is Unblocked { false } else { old(p).blocked }),
+        // K7: once.
+        old(p).marked is Some ==> final(p).marked == old(p).marked && act.mark is None,
+        act.mark is Some ==> final(p).marked == act.mark,
+        act.mark is None ==> final(p).marked == old(p).marked,
+        // K6.
+        act.mark == Some(false) ==> complete(*final(p)) && !final(p).blocked,
+        // K7: a loss is a held chunk given up, and giving up on one is always said.
+        act.mark == Some(true) ==> ev is GiveUp && old(p).blocked,
+        ev is GiveUp && old(p).blocked && old(p).marked is None ==> act.mark == Some(true),
+        // K8.
+        complete(*final(p)) && !final(p).blocked ==> final(p).marked is Some,
+{
+    match ev {
+        PEv::Eof { err } => {
+            if err {
+                p.eof_err = true;
+            } else {
+                p.eof_out = true;
+            }
+        },
+        PEv::Cut => {
+            p.cut = true;
+        },
+        PEv::Copied => {
+            if p.cut {
+                p.copied = true;
+            }
+        },
+        PEv::Blocked => {
+            p.blocked = true;
+        },
+        PEv::Unblocked => {
+            p.blocked = false;
+        },
+        PEv::GiveUp => {},
+    }
+    if p.marked.is_some() {
+        return PAct { mark: None };
+    }
+    let done = (p.eof_out && p.eof_err) || (p.cut && (p.copied || cfg!(feature = "mut_pipe_done_before_copied")));
+    let mut mark: Option<bool> = None;
+    if p.blocked {
+        if let PEv::GiveUp = ev {
+            mark = Some(!cfg!(feature = "mut_pipe_loss_silent"));
+        }
+    }
+    if mark.is_none() && done && (!p.blocked || cfg!(feature = "mut_pipe_done_while_blocked"))
+        && !cfg!(feature = "mut_pipe_never_done") {
+        mark = Some(false);
+    }
+    p.marked = mark;
+    PAct { mark }
+}
+
+/// K9: whether a job's output lost bytes, from what execd can learn once the job is over: the keeper's
+/// answer, else the verdict it left in the spool. Neither means the keeper died holding the job: lost.
+pub fn output_lost(answer: Option<bool>, left: Option<bool>) -> (lost: bool)
+    ensures
+        answer is Some ==> lost == answer->0,
+        answer is None && left is Some ==> lost == left->0,
+        answer is None && left is None ==> lost,
+{
+    match answer {
+        Some(l) => l,
+        None => match left {
+            Some(l) => l,
+            None => !cfg!(feature = "mut_pipe_keeper_death_silent"),
+        },
+    }
+}
+
 } // verus!

@@ -32,6 +32,7 @@
 //! read of one, waits), `journal_write=short|full` (an append lands half its record and fails; with `full` no whole rewrite
 //! succeeds either), `output_thread=fail` (no thread can be made to write or sync a job's output),
 //! `output_sync=<file>` ([`park_blocking`]: an ended job's output sync waits before it starts),
+//! `keeper_start=<file>` ([`park_blocking`]: the start of a jobs' output keeper waits),
 //! `sync=eio` (every `fsync` of the ledger and of a job's output fails), `ledger_sync=eio` or `ledger_sync=panic` (only the
 //! ledger's sync thread's pass does) and `crash_shadow=<dir>` ([`synced`]: what each `fsync`
 //! made durable is copied to `<dir>`, so a test can rebuild what a power loss would leave; a process kill keeps the page cache,

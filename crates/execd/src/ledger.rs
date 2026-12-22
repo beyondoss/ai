@@ -123,6 +123,10 @@ pub(crate) struct Entry {
     /// so a row without one costs no bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<u64>,
+    /// The keeper of the job's pipes: its socket's name in the spool base. Absent for a job whose stdout
+    /// is its spool file (a terminal, or one an execd without pipes started).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipes: Option<String>,
     /// A terminal's: its size, its keeper's pid and whether it was open. The keeper's socket is in the spool.
     #[serde(default)]
     pub term: Option<SavedTerm>,
@@ -333,6 +337,7 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        pipes: Option<&str>,
         // A restart already dropped the job's notify target, and no `keep` has given another.
         notify_lost: bool,
         lost: u64,
@@ -381,6 +386,7 @@ impl Entry {
             command: argv.command.clone(),
             args: argv.args.clone(),
             mark: mark.to_string(),
+            pipes: pipes.map(str::to_string),
             fence: fence.map(str::to_string),
             phase,
             pgid,

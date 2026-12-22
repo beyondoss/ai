@@ -46,6 +46,10 @@ const KNOWN: &[(&str, &str, usize)] = &[
     // The terminal keeper starts its session: the keeper is already in the job's cgroup, and the
     // session inherits it.
     ("execd/src/term.rs", ".spawn()", 1),
+    // The jobs' output keeper: its parent, which `spawn_keeper` starts and waits for, and the keeper that
+    // parent starts. execd's own infrastructure, born in execd's cgroup so a limit on the callers' work
+    // never throttles or kills it.
+    ("execd/src/pipes.rs", ".spawn()", 2),
     // The start-up check that execd can switch identity: execd's own binary, before it serves.
     ("execd/src/runas.rs", ".spawn()", 1),
 ];
