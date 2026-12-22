@@ -483,25 +483,40 @@ mod runtime {
         .await
         .map_err(js_err)?;
 
-        ctx.async_with(async move |ctx| -> Result<String, ToolError> {
-            install_bridge(&ctx, tools, calls, max_calls, progress, bridge)?;
-            ctx.globals()
-                .set("__catalogJson", catalog_json)
+        let ran = ctx
+            .async_with(async move |ctx| -> Result<String, ToolError> {
+                install_bridge(&ctx, tools, calls, max_calls, progress, bridge)?;
+                ctx.globals()
+                    .set("__catalogJson", catalog_json)
+                    .map_err(js_err)?;
+                // `tools.search` ranks in Rust, with `tool_search`'s matcher: catalog indices, best first.
+                let search = Function::new(ctx.clone(), move |query: String| -> String {
+                    serde_json::to_string(&index.rank(&query)).unwrap_or_else(|_| "[]".into())
+                })
                 .map_err(js_err)?;
-            // `tools.search` ranks in Rust, with `tool_search`'s matcher: catalog indices, best first.
-            let search = Function::new(ctx.clone(), move |query: String| -> String {
-                serde_json::to_string(&index.rank(&query)).unwrap_or_else(|_| "[]".into())
+                ctx.globals().set("__searchTools", search).map_err(js_err)?;
+                let promise: Promise<'_> = ctx.eval(script).map_err(js_err)?;
+                promise
+                    .into_future::<String>()
+                    .await
+                    .catch(&ctx)
+                    .map_err(|e| ToolError::Execution(format!("code mode: {e}")))
             })
-            .map_err(js_err)?;
-            ctx.globals().set("__searchTools", search).map_err(js_err)?;
-            let promise: Promise<'_> = ctx.eval(script).map_err(js_err)?;
-            promise
-                .into_future::<String>()
-                .await
-                .catch(&ctx)
-                .map_err(|e| ToolError::Execution(format!("code mode: {e}")))
-        })
-        .await
+            .await;
+        match ran {
+            Ok(result) => result,
+            // A queued job threw, or was interrupted: the engine ends the program and keeps the exception.
+            Err(job) => Err(ctx
+                .with(|ctx| {
+                    let thrown = job
+                        .into_value(&ctx)
+                        .map(|v| ctx.throw(v))
+                        .unwrap_or_else(|e| e);
+                    let caught = rquickjs::CaughtError::from_error(&ctx, thrown);
+                    ToolError::Execution(format!("code mode: {caught}"))
+                })
+                .await),
+        }
     }
 
     fn install_bridge<'js>(
