@@ -788,16 +788,16 @@ impl Src {
                     after_newline[s] = Some(a + i as u64 + 1);
                 }
             });
-            for s in 0..2 {
-                if done[s] {
+            for (s, (from, done)) in from.iter_mut().zip(&mut done).enumerate() {
+                if *done {
                     continue;
                 }
                 if let Some(at) = after_newline[s] {
-                    (from[s], done[s]) = (at, true);
+                    (*from, *done) = (at, true);
                     continue;
                 }
-                from[s] = first_byte[s].unwrap_or(from[s]);
-                done[s] = !out.ring.mid_line_at(lo, s == ERR);
+                *from = first_byte[s].unwrap_or(*from);
+                *done = !out.ring.mid_line_at(lo, s == ERR);
             }
             hi = lo;
             drop(out);
@@ -1491,10 +1491,7 @@ impl Reader {
         limit: Option<u64>,
         tail: Option<u64>,
         cin: Given,
-        times: [u64; 2],
-        before: Option<Key>,
     ) -> Self {
-        let span = Span::new(times, before);
         Self {
             query: query_hash(scope.as_deref(), &want),
             ctx,
@@ -1505,22 +1502,31 @@ impl Reader {
             sent: 0,
             tail,
             tailing: false,
-            times,
-            span,
-            page: before.is_some(),
+            times: [0, u64::MAX],
+            span: Span::default(),
+            page: false,
             // An answer that began without a cursor says where it can be scrolled back from.
             before: cin.mark.is_none().then_some(None),
             cut: false,
             vanished: Vec::new(),
             srcs: Vec::new(),
             heap: BinaryHeap::new(),
-            mark: cin.mark.unwrap_or(span.floor),
+            mark: cin.mark.unwrap_or(ZERO),
             seen: cin.seen,
             cin,
             known: HashSet::new(),
             dirty: false,
             tbuf: (0, String::new()),
         }
+    }
+
+    /// Read only the range `times` and, for a page back, what is before `before`.
+    fn bounded(mut self, times: [u64; 2], before: Option<Key>) -> Self {
+        self.times = times;
+        self.span = Span::new(times, before);
+        self.page = before.is_some();
+        self.mark = self.cin.mark.unwrap_or(self.span.floor);
+        self
     }
 
     /// Look for jobs of the query that the reader does not have yet, and queue every job's next entry. `Err`: a
@@ -1882,7 +1888,7 @@ impl Reader {
             };
             at[i] = (next, depth.saturating_mul(2), tops);
             // What is left of a run below a line before the range is all before it.
-            if !(win.bottom && resolved) && !given(&bound, &self.span.floor) {
+            if !(win.bottom && resolved || given(&bound, &self.span.floor)) {
                 unread.push(Ranked(bound, i));
             }
         }
@@ -2022,10 +2028,11 @@ impl Reader {
             n,
             s.job.clone(),
             s.mark.clone().unwrap_or_default(),
-            self.scope
-                .is_none()
-                .then(|| s.scope.clone())
-                .unwrap_or_default(),
+            if self.scope.is_none() {
+                s.scope.clone()
+            } else {
+                String::new()
+            },
         )
     }
 
@@ -2201,7 +2208,8 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
     }
     let tail = tail.or(place.is_some().then_some(PAGE));
     let before = place.map(|(_, key)| key);
-    let mut reader = Reader::new(ctx.clone(), q.scope, want, limit, tail, cin, times, before);
+    let mut reader =
+        Reader::new(ctx.clone(), q.scope, want, limit, tail, cin).bounded(times, before);
     reader.marks = marks;
     reader.discover().map_err(|why| bad(409, &why))?;
     Ok(reader)
@@ -2489,16 +2497,7 @@ mod tests {
                 ),
             )]),
         };
-        let mut r = Reader::new(
-            ctx.clone(),
-            Some("s".into()),
-            want,
-            None,
-            None,
-            cin,
-            [0, u64::MAX],
-            None,
-        );
+        let mut r = Reader::new(ctx.clone(), Some("s".into()), want, None, None, cin);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
         let mut sink = Sink::new(tx, Duration::from_secs(60), None);
         let _ = run(&mut r, true, None, &mut sink).await;
