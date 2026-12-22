@@ -32,6 +32,14 @@
 //! restart and the server's stop (`forget` empties the rows, never the marks), so a name's next run is never
 //! one that was issued.
 //!
+//! **What a machine crash can lose.** A change is in the page cache when [`Ledger::save`] returns, and a thread of the
+//! ledger's own `fsync`s it at once: the log's bytes, and the directory when a name in it is new. No answer waits for it
+//! and it holds no lock. One sync runs and at most one more is asked for, however many changes land meanwhile, so a
+//! change is durable within two syncs of its append. A sync that fails is logged at error, counted
+//! ([`Ledger::failures`]) and answered by rewriting the whole table at the next change (Linux may drop the pages a failed
+//! `fsync` could not write, so syncing the same file again proves nothing). A keyed start's claim ([`Ledger::claim`]) is
+//! synced before it answers. A job's output is synced before its end is recorded (`jobs.rs`).
+//!
 //! The files are `0600` in a `0700` directory. A file that does not parse, or names a version this
 //! execd does not know, is read as empty and never trusted; so is a log whose records stop making
 //! sense, from there on.
@@ -41,10 +49,13 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::durable;
 use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 
 /// The table, whole: the write every life change made before this crate appended, and still the form a
@@ -457,10 +468,81 @@ pub(crate) struct Ledger {
     /// one job are appended in the order their states were read, and a fold replaces the file and the
     /// log as one step no append can land inside.
     state: std::sync::Mutex<Log>,
+    /// Asks the sync thread for a pass. It holds one request, so a pass in flight and one pending are all there are.
+    sync: Option<mpsc::SyncSender<()>>,
+    syncs: Arc<Syncs>,
+}
+
+/// What the ledger, its sync thread and the retry (`jobs::start_ledger_retry`) tell each other.
+#[derive(Default)]
+struct Syncs {
+    /// Saves and syncs that failed ([`Ledger::failures`]).
+    failures: AtomicU64,
+    /// A sync failed: the next write rewrites the table.
+    repair: AtomicBool,
+    /// A name in the directory changed since it was last synced.
+    renamed: AtomicBool,
     /// The last write failed and none has succeeded since: the files lack something the table has.
-    unsaved: AtomicBool,
-    /// Signalled by a failed write ([`Ledger::failed`]).
+    unwritten: AtomicBool,
+    /// A sync failed and no pass has succeeded since the rewrite it asked for.
+    unsynced: AtomicBool,
+    /// Signalled by a failed write or sync ([`Ledger::failed`]).
     failed: tokio::sync::Notify,
+}
+
+impl Syncs {
+    fn count(&self, what: &str, e: &std::io::Error) {
+        let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::log_error!(
+            "{what}: it is not on disk and a machine crash loses it error={e} failures={n}"
+        );
+    }
+
+    /// The ledger's sync failed: rewrite the table (the same pages are not synced again) and retry until a
+    /// pass succeeds.
+    fn sync_lost(&self, what: &str, e: &std::io::Error) {
+        self.repair.store(true, Ordering::Release);
+        self.unsynced.store(true, Ordering::Release);
+        self.count(what, e);
+        self.failed.notify_one();
+    }
+}
+
+/// The sync thread: a pass for every request, until the ledger is dropped. A pass that panics is a pass that
+/// failed.
+fn sync_loop(dir: &Path, syncs: &Syncs, asked: &mpsc::Receiver<()>) {
+    // The directory's own name, once: a ledger whose directory vanished is no ledger.
+    let mut own_name = false;
+    while asked.recv().is_ok() {
+        if cfg!(feature = "mut_ledger_sync_skipped") {
+            continue;
+        }
+        let pass = std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
+            crate::fault::ledger_sync_fails()?;
+            durable::file(&fs::File::open(dir.join(LOG))?)?;
+            if syncs.renamed.swap(false, Ordering::AcqRel)
+                && let Err(e) = durable::dir(dir)
+            {
+                syncs.renamed.store(true, Ordering::Release);
+                return Err(e);
+            }
+            if !own_name {
+                dir.parent().map_or(Ok(()), durable::dir)?;
+                own_name = true;
+            }
+            Ok(())
+        });
+        let r = std::panic::catch_unwind(pass)
+            .unwrap_or_else(|_| Err(std::io::Error::other("the sync panicked")));
+        match r {
+            // A failure whose rewrite has not been taken up yet is not made good by this pass.
+            Ok(()) if !syncs.repair.load(Ordering::Acquire) => {
+                syncs.unsynced.store(false, Ordering::Release);
+            }
+            Ok(()) => {}
+            Err(e) => syncs.sync_lost("cannot sync the jobs ledger", &e),
+        }
+    }
 }
 
 /// What the ledger knows of its two files.
@@ -507,27 +589,23 @@ impl Log {
 
 impl Ledger {
     pub fn disabled() -> Self {
-        Self::over(None)
-    }
-
-    fn over(dir: Option<PathBuf>) -> Self {
         Self {
-            dir,
+            dir: None,
             state: std::sync::Mutex::new(Log::none()),
-            unsaved: AtomicBool::new(false),
-            failed: tokio::sync::Notify::new(),
+            sync: None,
+            syncs: Arc::default(),
         }
     }
 
-    /// Whether the files lack what the last failed write held.
+    /// Whether the disk lacks what a failed write or sync held.
     pub fn unsaved(&self) -> bool {
-        self.unsaved.load(Ordering::Acquire)
+        self.syncs.unwritten.load(Ordering::Acquire) || self.syncs.unsynced.load(Ordering::Acquire)
     }
 
-    /// Until a write fails: the retry's wake (`jobs::start_ledger_retry`). A failure before this
+    /// Until a write or a sync fails: the retry's wake (`jobs::start_ledger_retry`). A failure before this
     /// call keeps its permit.
     pub async fn failed(&self) {
-        self.failed.notified().await;
+        self.syncs.failed.notified().await;
     }
 
     /// A write did not reach the files: the log is not appended to until a fold rewrites it (a fold
@@ -535,8 +613,8 @@ impl Ledger {
     fn lost(&self, st: &mut Log) {
         st.file = None;
         st.repair = true;
-        self.unsaved.store(true, Ordering::Release);
-        self.failed.notify_one();
+        self.syncs.unwritten.store(true, Ordering::Release);
+        self.syncs.failed.notify_one();
     }
 
     /// The ledger in `dir`, made (`0700`) if need be. A directory that cannot be made disables it,
@@ -547,7 +625,28 @@ impl Ledger {
             .mode(0o700)
             .create(dir)
         {
-            Ok(()) => Self::over(Some(dir.to_path_buf())),
+            Ok(()) => {
+                let syncs = Arc::new(Syncs {
+                    renamed: AtomicBool::new(true),
+                    ..Syncs::default()
+                });
+                let (tx, rx) = mpsc::sync_channel(1);
+                let (theirs, at) = (syncs.clone(), dir.to_path_buf());
+                // A thread that does not start drops the receiver: every request then says so.
+                if let Err(e) = std::thread::Builder::new()
+                    .name("execd-ledger-sync".into())
+                    .stack_size(256 << 10)
+                    .spawn(move || sync_loop(&at, &theirs, &rx))
+                {
+                    syncs.count("cannot start the jobs ledger's sync thread", &e);
+                }
+                Self {
+                    dir: Some(dir.to_path_buf()),
+                    state: std::sync::Mutex::new(Log::none()),
+                    sync: Some(tx),
+                    syncs,
+                }
+            }
             Err(e) => {
                 crate::log_warn!(
                     "no state directory: jobs are not remembered across a restart dir={} error={e}",
@@ -560,6 +659,27 @@ impl Ledger {
 
     pub fn enabled(&self) -> bool {
         self.dir.is_some()
+    }
+
+    /// Saves and syncs of the ledger and of jobs' output that failed since the server started.
+    pub fn failures(&self) -> u64 {
+        self.syncs.failures.load(Ordering::Relaxed)
+    }
+
+    /// An ended job's output could not be synced.
+    pub(crate) fn output_unsynced(&self, e: &std::io::Error) {
+        self.syncs.count("cannot sync an ended job's output", e);
+    }
+
+    /// Ask for the change just written to be synced, off this thread.
+    fn request_sync(&self) {
+        // Full: a pass is pending that has not begun, and it covers this change.
+        if let Some(tx) = &self.sync
+            && let Err(mpsc::TrySendError::Disconnected(())) = tx.try_send(())
+        {
+            let gone = std::io::Error::other("the sync thread is gone");
+            self.syncs.sync_lost("cannot sync the jobs ledger", &gone);
+        }
     }
 
     /// A change of a job's life: append the rows that differ from what the log says, and fold the log
@@ -604,6 +724,7 @@ impl Ledger {
         let forced = crate::fault::at("ledger_fold").is_some();
         let full = !cfg!(feature = "mut_ledger_never_folds")
             && st.bytes + buf.len() as u64 > LOG_MIN.max(st.table);
+        st.repair |= self.syncs.repair.swap(false, Ordering::AcqRel);
         if !framed || forced || st.repair || full {
             self.whole(dir, &mut st, false, &rows);
             return;
@@ -611,14 +732,16 @@ impl Ledger {
         if buf.is_empty() || cfg!(feature = "mut_ledger_append_skipped") {
             return;
         }
-        if let Err(e) = append(dir, &mut st, &buf) {
-            crate::log_error!(
-                "cannot append to the jobs ledger; retrying, and a restart before it succeeds loses the change dir={} error={e}",
-                dir.display()
-            );
-            self.lost(&mut st);
-            return;
+        match append(dir, &mut st, &buf) {
+            Ok(false) => {}
+            Ok(true) => self.syncs.renamed.store(true, Ordering::Release),
+            Err(e) => {
+                self.syncs.count("cannot append to the jobs ledger", &e);
+                self.lost(&mut st);
+                return;
+            }
         }
+        self.request_sync();
         st.bytes += buf.len() as u64;
         st.base = rows
             .into_iter()
@@ -649,7 +772,8 @@ impl Ledger {
         st.forgotten = true;
         self.whole(dir, &mut st, false, &[]);
         // Nothing writes the ledger again, so there is nothing to retry.
-        self.unsaved.store(false, Ordering::Release);
+        self.syncs.unwritten.store(false, Ordering::Release);
+        self.syncs.unsynced.store(false, Ordering::Release);
     }
 
     /// [`Self::save`] for a keyed start's claim (K10): the file is written, synced, renamed and its directory synced,
@@ -769,12 +893,12 @@ impl Ledger {
 
     /// [`Self::fold`], best effort: a failure is logged and the previous state stands.
     fn whole(&self, dir: &Path, st: &mut Log, durable: bool, rows: &[Entry]) {
-        if let Err(e) = self.fold(dir, st, durable, rows) {
-            crate::log_error!(
-                "cannot save the jobs ledger; retrying, and a restart before it succeeds loses the change dir={} error={e}",
-                dir.display()
-            );
-            self.lost(st);
+        match self.fold(dir, st, durable, rows) {
+            Ok(()) => self.request_sync(),
+            Err(e) => {
+                self.syncs.count("cannot save the jobs ledger", &e);
+                self.lost(st);
+            }
         }
     }
 
@@ -822,7 +946,8 @@ impl Ledger {
             .map(|e| ((e.scope.clone(), e.id.clone()), e.clone()))
             .collect();
         replace(dir, LOG, &header(st.len, crc)?, durable, durable)?;
-        self.unsaved.store(false, Ordering::Release);
+        self.syncs.renamed.store(true, Ordering::Release);
+        self.syncs.unwritten.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -971,7 +1096,9 @@ fn header(len: u64, crc: u32) -> std::io::Result<Vec<u8>> {
 
 /// Open the log for appending (once) and append `buf`. A log file that is not there is not recreated: a
 /// log with no header is one nothing can read, so the caller folds instead (`st.repair`).
-fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<()> {
+/// `true`: the log was made, so its name is new.
+fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<bool> {
+    let mut made = false;
     if let Some(ms) = slow() {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
@@ -980,6 +1107,7 @@ fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<()> {
         // (a first job, or one that ran with `append` off) gets its log at its first change.
         if !dir.join(LOG).exists() {
             replace(dir, LOG, &header(st.len, st.crc)?, false, false)?;
+            made = true;
         }
         let opened = fs::OpenOptions::new()
             .append(true)
@@ -997,7 +1125,8 @@ fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<()> {
         let _ = f.sync_all();
         std::process::exit(87);
     }
-    f.write_all(buf)
+    f.write_all(buf)?;
+    Ok(made)
 }
 
 /// A test's slow disk (`fault.rs`): every ledger write costs this long, on the thread that wrote it.
@@ -1030,12 +1159,12 @@ fn replace(
         // The bytes before the name: a crash leaves the old file or a whole new one, never a new name
         // over half a file.
         if sync_file {
-            f.sync_all()?;
+            durable::file(&f)?;
         }
         drop(f);
         fs::rename(&tmp, dir.join(name))?;
         if sync_dir {
-            fs::File::open(dir)?.sync_all()?;
+            durable::dir(dir)?;
         }
         Ok(())
     };
@@ -1140,5 +1269,43 @@ mod tests {
         let l = Ledger::at(dir.path());
         assert!(l.load().is_empty());
         assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
+    }
+
+    fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A sync that fails is counted and leaves the ledger unsaved until the table is rewritten and that
+    /// rewrite synced: the same file is not just synced again.
+    #[test]
+    fn a_failed_sync_is_counted_and_answered_by_a_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.save(|| vec![row("a")]);
+        // The log is gone from under the sync thread: its next pass fails.
+        fs::remove_file(dir.path().join(LOG)).unwrap();
+        ledger.request_sync();
+        eventually("a failure", || ledger.failures() > 0 && ledger.unsaved());
+        ledger.save(|| vec![row("a")]);
+        assert!(
+            dir.path().join(LOG).is_file(),
+            "the table was not rewritten"
+        );
+        eventually("saved again", || !ledger.unsaved());
+    }
+
+    /// A sync thread that is gone is said at every change, never silence.
+    #[test]
+    fn a_sync_thread_that_is_gone_is_loud() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::at(dir.path());
+        ledger.sync = Some(mpsc::sync_channel(1).0);
+        ledger.save(|| vec![row("a")]);
+        assert_eq!(ledger.failures(), 1);
+        assert!(ledger.unsaved());
     }
 }

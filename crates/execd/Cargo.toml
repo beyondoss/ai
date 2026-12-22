@@ -431,6 +431,11 @@ mut_ledger_trusts_checksum = [] # a record is applied whether or not its checksu
 mut_ledger_ignores_base = [] # a log is applied to whatever table is there, not the one it names
 mut_ledger_appends_past_tail = [] # a log whose last record was cut short is appended to, not folded
 mut_ledger_append_skipped = [] # a life change's record never reaches the log
+mut_ledger_sync_skipped = [] # a change of the ledger is never synced: a machine crash loses it
+mut_end_before_output_synced = [] # a job is ended, and saved so, before its output is synced
+mut_recover_saves_before_output_synced = [] # a restart saves a job it found over before its output is synced
+mut_output_sync_unlocked = [] # an ended job's output sync lets go of the output, so a removal deletes the files under it (`tests/ledger_durability.rs`)
+mut_output_sync_holds_disk_turn = [] # an ended job's output sync holds a disk writer's turn, which a start waits for
 # A job whose group is gone reads as ended without the scan, whatever still carries its mark
 # (`tests/job_escape.rs`: the end of a job is its group *and* every process carrying its mark).
 mut_end_group_only = []

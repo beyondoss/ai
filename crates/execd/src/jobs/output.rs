@@ -11,7 +11,8 @@
 //!
 //! **A removal and a batch in flight** (ai#810). A batch takes this lock before the kernel's `Push` and holds it
 //! through the journal's write. A removal marks the cell under the cell's lock and then deletes the files under
-//! this one ([`delete`]), so it either waits for the batch or the batch is refused (`Discard`).
+//! this one ([`delete`]), so it either waits for the batch or the batch is refused (`Discard`). An ended job's
+//! `fsync` (`jobs::sync_output`) holds it the same way.
 
 use std::sync::Arc;
 
