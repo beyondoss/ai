@@ -3183,7 +3183,7 @@ mod tests {
         assert!(first.iter().any(|e| e["line"] == "a"), "{first:?}");
         for name in ["j0", "j1"] {
             let mut map = locked(&ctx.jobs.map);
-            let cell = map.get(&("s".into(), name.into())).cloned().expect("there");
+            let cell = map.get(&("s".into(), name.into())).expect("there");
             assert_eq!(map.take(&[(("s".into(), name.into()), cell.clone())]).len(), 1);
             locked(&cell).removed = true;
         }
