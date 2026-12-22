@@ -1934,6 +1934,11 @@ impl Reader {
                 (src.below, src.at, src.after, src.gone) = ([0; 2], 0, Some(mark), false);
             }
         }
+        for src in &self.srcs {
+            if std::env::var_os("DBG").is_some() && src.job == "j0" {
+                eprintln!("  j0 below {:?} at {} failed/bottom {:?} mark {:?}", src.below, src.at, bottomed, self.mark);
+            }
+        }
         self.queue();
     }
 
@@ -2696,6 +2701,16 @@ mod tests {
             assert!(lines <= n, "a page of {n} holds {lines}");
             // A page back has no cursor: what comes next is the first answer's.
             assert_eq!(a.cursor.is_none(), query.before.is_some());
+            if n == 9 && range.since.is_none() {
+                eprintln!(
+                    "PAGE place={:?} -> {:?}",
+                    query.before.as_deref().and_then(decode_place).map(|p| p.1),
+                    a.entries
+                        .iter()
+                        .map(|e| format!("{}@{}/{}", e["job"], e["offset"], e["stream"]))
+                        .collect::<Vec<_>>()
+                );
+            }
             got.splice(0..0, a.entries);
             match a.before.as_str() {
                 Some(b) => query.before = Some(b.to_string()),
