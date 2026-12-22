@@ -312,8 +312,7 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
 #[test]
 fn a_bearer_that_cannot_be_read_stops_the_start() {
     let listen = ("EXECD_LISTEN", "127.0.0.1:0");
-    let (status, log) =
-        Execd::run_to_exit(&[listen, ("EXECD_BEARER_FD", "999")], &[], false);
+    let (status, log) = Execd::run_to_exit(&[listen, ("EXECD_BEARER_FD", "999")], &[], false);
     assert!(!status.success(), "{log}");
     assert!(log.contains("cannot read the bearer"), "{log}");
 

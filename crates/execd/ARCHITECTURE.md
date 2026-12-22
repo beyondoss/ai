@@ -1259,7 +1259,7 @@ TLS or a private network); and a holder of the bearer doing what the bearer allo
 change it. So a bearer delivered in `EXECD_BEARER` would sit in execd's `environ` for any command that runs as execd's uid to
 read, however carefully execd keeps it from the commands' own environment. execd therefore starts by writing the token to a
 memfd and re-executing itself without the variable (`EXECD_BEARER_FD` names the descriptor, which the new image reads and closes
-before it spawns anything). The new image's `environ` never held the token. If the memfd cannot be created or the re-exec fails, execd exits before it listens, because serving would leave the token in `/proc/<pid>/environ`. Delivery by environment is still
+before it spawns anything). The new image's `environ` never held the token. A descriptor that is named and gives no token, and an `EXECD_*` variable that is not UTF-8, stop the start too: either would read as "no bearer". If the memfd cannot be created or the re-exec fails, execd exits before it listens, because serving would leave the token in `/proc/<pid>/environ`. Delivery by environment is still
 the weaker choice: the launcher's own environment, `docker inspect`, a process supervisor's unit file and the first instants
 before the re-execution all hold it. **Prefer `EXECD_BEARER_FILE`** (mode 0600; execd warns when others can read it), and **use
 `EXECD_RUN_AS`** when the commands are not trusted: without it a command is the same uid as execd and can read the token from execd's
