@@ -931,7 +931,6 @@ impl Ledger {
                 false
             }
         }
-        folded.is_ok()
     }
 
     /// Write the table whole, and fold the log into a new one that names it: [`FILE`] aside, synced,
