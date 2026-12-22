@@ -17,10 +17,13 @@
 //! `supervise_before_release=<file>` ([`park`]: a job's supervisor that has recorded the end waits before it leaves the
 //! group set), `archive_before_commit=<file>` ([`park`]: an archive upload that is staged and checked waits, holding its
 //! path's lock, until the file goes), `archive_apply=exit` (execd exits, status 86, once an archive's apply is journaled
-//! and its first step has run), `archive_before_apply=<file>` ([`park`]: a committed upload waits), `archive_failed=exit` (exits once an archive's apply step has failed, before anything is
-//! retired), `archive_retire=exit` (exits once a finished upload's stage is renamed away, before its record is removed),
-//! `archive_stage_retire=fail` and `archive_record_remove=fail` (that rename, that removal fails), `lock_wait=<file>` (a request that has to wait for a path lock appends the path to the
-//! file once it is waiting) and `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its
+//! and its first step has run), `archive_before_apply=<file>` ([`park`]: a committed upload waits),
+//! `archive_failed=exit` (exits once an archive's apply step has failed, before anything is retired),
+//! `archive_retire=exit` (exits once a finished upload's stage is renamed away, before its record is removed),
+//! `archive_stage_retire=fail` and `archive_record_remove=fail` (that rename, that removal fails), `lock_wait=<file>`
+//! (a request that has to wait for a path lock appends the path to the file once it is waiting), `upload_idle=<ms>` (a
+//! write or upload whose body makes no progress for this long, not the minute it really is, is cut off) and
+//! `ledger_fold_crash=exit` (the fold's table is renamed and the process exits before its
 //! log is: the crash between
 //! the two files), `patch_after_apply=<file>` and `kill_before_answer=<file>` ([`park`]: a `PATCH`'s change is applied, or a
 //! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile) and

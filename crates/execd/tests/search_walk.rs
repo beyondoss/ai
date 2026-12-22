@@ -201,6 +201,11 @@ fn walk_paid_decides_exactly_as_ignore_walk_does() {
         gen_tree::fill(&tc, &root, 3, &mut log);
         let (got, want) = execd::__walk::files(&root);
         assert_eq!(got, want, "tree:\n{log}");
+        // A list sees every entry, to its depth.
+        for depth in [None, Some(1), Some(2)] {
+            let (got, want) = execd::__walk::entries(&root, depth);
+            assert_eq!(got, want, "depth {depth:?}, tree:\n{log}");
+        }
     })
     .settings(
         hegel::Settings::new()

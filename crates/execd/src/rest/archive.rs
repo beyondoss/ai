@@ -36,6 +36,7 @@ use hyper::Response;
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use super::files::{upload_idle, upload_stalled};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
@@ -464,8 +465,12 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
     let mut fwd = Vec::new();
     let mut tar_gone = false;
     let mut done = false;
+    // A client that stalls holds the path's lock, and every later write under it waits: cut as a file write is.
+    let idle = upload_idle();
+    let mut deadline = tokio::time::Instant::now() + idle;
     loop {
-        let frame = match call.body.frame().await {
+        let next = tokio::time::timeout_at(deadline, call.body.frame()).await;
+        let frame = match next.map_err(|_| upload_stalled(idle))? {
             None => break,
             Some(Ok(f)) => f,
             Some(Err(_)) => {
@@ -476,8 +481,13 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
         let Ok(data) = frame.into_data() else {
             continue;
         };
+        if data.is_empty() {
+            continue;
+        }
         if done {
-            continue; // padding after the end marker: read to the body's real end, forward nothing
+            // padding after the end marker: read to the body's real end, forward nothing
+            deadline = tokio::time::Instant::now() + idle;
+            continue;
         }
         fwd.clear();
         let ended = match check.feed(&data, &mut fwd) {
@@ -492,6 +502,8 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
             break;
         }
         done = ended;
+        // After the write: the time `tar` took is not the client's.
+        deadline = tokio::time::Instant::now() + idle;
     }
     if !tar_gone {
         if !check.complete() {

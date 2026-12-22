@@ -113,6 +113,79 @@ pub fn archive_replays(has_steps: bool, stage_present: bool) -> bool {
     has_steps && stage_present
 }
 
+/// The path lock's table: who holds a path, and who waits for one, in the order they asked. `rest/pathlock.rs`
+/// keeps one and only adds the waking; `tests/file_commit_model.rs` drives the same one.
+///
+/// Conflicting requests are granted first come, first served: a request waits for every held path that
+/// conflicts with it ([`lock_conflict`]) **and** for every earlier waiter that does, so a request for a
+/// directory is not overtaken for ever by later requests under it. Requests that conflict with neither go
+/// ahead.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LockTable {
+    held: Vec<std::path::PathBuf>,
+    /// `(ticket, path)`, in arrival order.
+    waiting: Vec<(u64, std::path::PathBuf)>,
+    next: u64,
+}
+
+impl LockTable {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            held: Vec::new(),
+            waiting: Vec::new(),
+            next: 0,
+        }
+    }
+
+    /// Ask for `want`, with the ticket of an earlier refusal or `None` the first time. `Ok`: `want` is now
+    /// held. `Err`: wait, and ask again with this ticket after the next [`release`](Self::release) or
+    /// [`leave`](Self::leave).
+    pub fn ask(&mut self, ticket: Option<u64>, want: &std::path::Path) -> Result<(), u64> {
+        let at = ticket.and_then(|t| self.waiting.iter().position(|w| w.0 == t));
+        #[cfg(not(feature = "mut_lock_overtakes"))]
+        let ahead = &self.waiting[..at.unwrap_or(self.waiting.len())];
+        #[cfg(feature = "mut_lock_overtakes")]
+        let ahead: &[(u64, std::path::PathBuf)] = &[];
+        let free = !self.held.iter().any(|h| lock_conflict(h, want))
+            && !ahead.iter().any(|w| lock_conflict(&w.1, want));
+        if free {
+            if let Some(i) = at {
+                self.waiting.remove(i);
+            }
+            self.held.push(want.to_path_buf());
+            return Ok(());
+        }
+        Err(ticket.unwrap_or_else(|| {
+            self.next += 1;
+            self.waiting.push((self.next, want.to_path_buf()));
+            self.next
+        }))
+    }
+
+    /// A waiter gave up.
+    pub fn leave(&mut self, ticket: u64) {
+        self.waiting.retain(|w| w.0 != ticket);
+    }
+
+    /// Hold `path` whatever else is held or waiting: the start-up recovery, before any request.
+    pub fn hold(&mut self, path: &std::path::Path) {
+        self.held.push(path.to_path_buf());
+    }
+
+    /// Release one hold of `path`.
+    pub fn release(&mut self, path: &std::path::Path) {
+        if let Some(i) = self.held.iter().position(|p| p == path) {
+            self.held.swap_remove(i);
+        }
+    }
+
+    #[must_use]
+    pub fn held(&self) -> &[std::path::PathBuf] {
+        &self.held
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

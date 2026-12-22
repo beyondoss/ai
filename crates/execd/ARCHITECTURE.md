@@ -31,7 +31,8 @@ variables alone ([Configuration](#configuration)).
 | `src/rest/logs.rs`             | `GET /v1/logs`: the `logs` op, run through `jobs::serve`, its NDJSON frames gathered into `{lines, events, cursor, more}`; no second reader                                                                                                                                                 |
 | `src/rest/files.rs`            | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                                                                                                              |
 | `src/rest/fsops.rs`            | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode)                                                                                            |
-| `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: a path waits for held ancestors and descendants (`file_kernel::lock_conflict`)                                                                                                                                         |
+| `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: first come, first served among conflicting paths (`file_kernel::LockTable`)                                                                                                                                            |
+| `src/rmtree.rs`                | recursive removal, the only one: iterative, three descriptors at any depth, follows no link (file deletes, job spools and rings, archive stages)                                                                                                                                            |
 | `src/file_kernel.rs`           | K4's decision: (the file's ETag now, `If-Match`/`If-None-Match`) to commit or refuse; pure, called by `fsops.rs` and by `tests/file_commit_model.rs`                                                                                                                                        |
 | `src/rest/archive.rs`          | `GET`/`PUT /v1/files/archive` (K5): a streamed `tar`, and an all-or-nothing merge of an uploaded tar into a path; `archive/tarcheck.rs` is the streaming check of the upload (checksums, names, links), `archive/journal.rs` the apply journal and its recovery                             |
 | `src/term.rs`                  | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                                                                                                               |
@@ -119,30 +120,57 @@ before the end frame aborts the write, which removes its temporary file. Its std
 choice and its numbers are in `docs/rest/DESIGN.md` ("Open implementation questions").
 
 The operation runs as an owned job (a blocking thread or a task) that holds the path's lock, so a client that hangs up mid-body
-releases the path only after its temporary file is gone. `pathlock.rs` is the lock: a list of held keys in a process-wide table, waiters woken on every release,
-the key the absolute path with `.` and `..` folded and the last component's symlinks followed (so a write through a link and a
-write to its target are one key). A write and a delete take it; reads do not (a replace is
-a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock: a path waits for every held ancestor and descendant (`file_kernel::lock_conflict`; `tests/file_commit_model.rs` models it), so an upload holding `D` until it commits keeps out a write to `D/sub/f`, and the key's deepest existing ancestor is canonical, so a spelling through a symlinked directory is the same key. Archive extraction stays a `tar` spawn through the run-as helper's `run` mode, the same switch as the `fs` mode (DESIGN.md, lane AF).
+releases the path only after its temporary file is gone. `pathlock.rs` is the lock: a process-wide `file_kernel::LockTable` (held paths, and waiters in arrival order), waiters woken on every release
+and on a waiter giving up. Among conflicting paths it is first come, first served, so an upload to `D` is not passed for ever by writes under `D`.
+The key is the path the kernel would reach: every link followed where it stands, the last component's included (so a write through a link and a
+write to its target are one key), and `..` applied after that (`w/link/../f` is beside the link's target). A write and a delete take it; reads do not (a replace is
+a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock: a path waits for every held ancestor and descendant (`file_kernel::lock_conflict`; `tests/file_commit_model.rs` drives the table production holds), so an upload holding `D` until it commits keeps out a write to `D/sub/f`. Archive extraction stays a `tar` spawn through the run-as helper's `run` mode, the same switch as the `fs` mode (DESIGN.md, lane AF).
 
-A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`); read the file's ETag if a condition
+A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`) and anything else that is not a
+regular file (`400 invalid_request`, the read's answer); read the file's ETag if a condition
 names one and ask `file_kernel::decide`, so a refused write leaves nothing behind; refuse a replace the identity may not make
 (`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file);
 copy the body into it, hashing as it goes; read the ETag again and `decide` again, now that the body has ended (a writer outside
 execd that changed the file during the upload is seen, though K4 promises nothing against one: the window left is the few
-microseconds between that read and the rename); copy the old file's mode onto the temporary; rename over the target. Both
+microseconds between that read and the rename); give the temporary what the old file has (below); rename over the target. Both
 decisions are the kernel's, which sees only the ETag it is given and never a remembered one. The ETag is the SHA-256 (128 bits) of
 the bytes joined to device, inode, size, mtime and ctime (`fsops::make_etag`): it follows the bytes and it follows the commit (a
 rename puts a new inode in place, so a write of identical bytes is a new ETag too). `tests/file_commit_model.rs` runs
 `decide` under concurrent writers and an outside writer, with the world (the disk) separate from each writer's belief (the ETag it read);
 the outside writer's overwrite is a trace the model finds, the documented non-guarantee. A write is not `fsync`ed.
 
-**Bounds.** A file request holds one blocking thread (or one helper process and one task) until its answer is delivered or its client is
-gone, and at most 256 KiB of body or answer in flight per request (bounded channels); a write streams to disk, so no request size is
-buffered, and `max_request_bytes` does not apply to it. The number of requests is bounded by `max_in_flight`. A client that
-stalls a read holds its thread until the connection ends; a client that stalls a write holds the path's lock.
+What a replacement keeps (`fsops::keep`), in this order: owner and group (first, because a change of owner clears mode bits), the
+extended attributes, the mode, the POSIX ACL (after the mode, whose group bits are its mask; an ACL the directory's default gave
+the temporary file, and the old file lacked, is removed). `setuid`, `setgid` and `security.*` (file capabilities, labels) are not
+carried to new content. If any of the rest cannot be given, the write is `403 permission_denied` and nothing is replaced: a root
+execd does not take a user's file, and an unprivileged one does not take another's that it may only write.
 
-List uses `ignore` (the walk, `.gitignore`/`.ignore` files with or without a repository, no global ignore file, `.git`
-skipped, entries in depth-first order sorted by name) and `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Search walks with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them and the scan budget must count them. A
+A recursive delete, like every recursive removal in the crate, is `rmtree::remove_dir_all`: `std`'s recurses a level of the tree on
+the stack, and a command can make a tree deep enough to abort execd.
+
+**Waiting on the client.** An in-process write is a task, not a blocking thread: it gathers up to 256 KiB of body (or all of it)
+and only then takes a thread to stage it, so a small write is one visit to the pool and a client that sends nothing holds none of
+it. A body that makes no progress for 60 s is cut off (`408 request_timeout`), the temporary file removed before the path is given
+up; any non-empty frame restarts the clock, so a slow upload that moves is never cut (and holds its path while it does). The
+run-as helper is fed by a task too, under the same clock.
+
+**Waiting on the file system.** Search and list open everything, ignore files included, `O_NONBLOCK` and require a regular file,
+so a FIFO holds nothing; `list` walks with `walk_paid` for that reason (`ignore`'s walker opens ignore files itself) and is held to
+it by `tests/search_walk.rs`. A read of a file that states no size (`/proc`) reads it to its end first, to 16 MiB, so its length
+and ETag are of the bytes sent. Stat, read, list and search stop when their client leaves.
+
+A killed execd can leave a write's `.execd-<hex>.tmp` beside its target. Nothing sweeps them: execd keeps no record of where it
+wrote, another execd may own a live one, and a record per write would cost every write for the sake of a rare kill.
+
+**Bounds.** A stat, read, delete, list or search holds one blocking thread (or one helper process and one task) until its answer is
+delivered or its client is gone; a write holds a thread only while it has bytes to write. At most 256 KiB of answer, or of body
+(plus one frame), is in flight per request; a write streams to disk, so no request size is buffered, and `max_request_bytes` does
+not apply to it. The number of requests is bounded by `max_in_flight`. A client that stalls a read holds its thread until the
+connection ends; one that stalls a write holds its path for at most 60 s. List and search read at most 200,000 entries
+(`truncated_by: "scan"`); search at most 256 MiB.
+
+List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file), skip `.git`, and give
+entries in depth-first order sorted by name, as `ignore` does; search matches with `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Both walk with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them (the scan budget must count them) and opens ignore files in a way a FIFO blocks. A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
 
@@ -166,7 +194,8 @@ as it was read"); on any other exit the held tail is dropped and the stream ends
    has `..`, is not UTF-8 or is longer than the kernel takes (`PATH_MAX`, `NAME_MAX`), a member whose path goes through a symlink the
    archive made, hard links out of the root, devices, fifos, sparse files and unknown types; `tar` is only fed checked bytes and our
    own end marker. `400 invalid_archive`; the body is read to its real end, so a connection cut after the end marker is still a cut
-   upload. The check is linear (the symlinks are a tree of components) and each call does no more than one frame of the body and one
+   upload. A body that makes no progress for 60 s is `408 request_timeout`, the same cutoff as a file write's
+   (`files::upload_idle`): a stalled client does not keep the lock. The check is linear (the symlinks are a tree of components) and each call does no more than one frame of the body and one
    metadata member, so it stays on the runtime thread;
 3. the plan: the stage against the target. A directory on both sides merges; a file or symlink replaces its counterpart; a directory
    against a non-directory (or the target itself a file, or a dangling link in the way) is `409 archive_conflict`. A preflight, as the

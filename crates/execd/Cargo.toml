@@ -84,6 +84,8 @@ mut_file_commit_ignores_if_match = []
 mut_lock_ignores_descendants = []
 # `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
 mut_archive_replay_ignores_stage = []
+# A later request passes an earlier waiter it conflicts with (K5c; `tests/file_commit_model.rs`).
+mut_lock_overtakes = []
 # The job ops `read`, `keep`/`seen`, `kill` and the REST routes over them skip the mark guard (a stale mark acts on the replacement).
 mut_mark_guard_skipped = []
 mut_start_overwrites = [

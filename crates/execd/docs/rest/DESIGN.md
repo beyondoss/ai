@@ -123,12 +123,13 @@ Response shapes (exact; tests assert these and nothing looser):
   follow symlinks); a dangling symlink is `404`. `mtime` is RFC 3339 UTC with nanoseconds (the timestamp format Beyond's APIs
   use; precision so an agent can compare). `mode` is a 4-digit octal string, `"0755"` (what `chmod` and `ls` users read;
   `493` signifies nothing). `size` is bytes. `etag` is a quoted strong ETag, also sent as the `ETag` header. It is the SHA-256 (128 bits) of the file's bytes joined to its device, inode, size, mtime and ctime: it follows the bytes (a same-size rewrite in the same clock tick with the mtime put back is a new ETag) and it follows the commit (a REST write puts a new inode in place, so a write of identical bytes is also a new ETag and compare-and-set has no ABA case). A path that is not a readable regular file is tagged by its metadata alone.
-- **List** (`GET /v1/files/list`): `{"entries":[{"path","kind","size","symlink"?}],"truncated"}`. `path` relative to the
+- **List** (`GET /v1/files/list`): `{"entries":[{"path","kind","size","symlink"?}],"truncated","truncated_by"?}`. `path` relative to the
   requested directory (`a/b.rs` under `depth`/`glob`), sorted component by component in byte order (the order a depth-first walk
   visits names sorted within each directory); a `glob` lists files only. Without `glob`, depth 1; with `glob`, unlimited
   unless `depth` is given. `limit` default 1000 (sandbox-mcp `list_dir`), max 10000 (`fs.rs` `HARD_CAP`). Hidden entries
   included; `.git` skipped; `.gitignore` honoured with or without a repo (ShellFs `--no-require-git`). A glob without `/`
-  matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs).
+  matches the base name at any depth (ShellFs `basename_only`). Dangling symlinks skipped (ShellFs). The walk reads at most
+  200,000 entries, as search's: then `truncated_by: "scan"`.
 - **Search** (`GET /v1/files/search`): `{"matches":[{"path","line","text","is_match"}],"truncated"}`, one flat list sorted
   by (path, line), context lines `is_match:false`, `line` 1-based, `text` clipped at 500 characters (fs.rs `MAX_LINE`).
   `limit` default 100 (agent `grep`), max 10000. Binary files skipped. `glob=!x` excludes.

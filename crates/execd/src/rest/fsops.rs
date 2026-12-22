@@ -14,8 +14,9 @@
 //! (`files.rs`) only translates.
 
 use std::cell::Cell;
+use std::ffi::CString;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, BufRead as _, Read, Write as _};
+use std::io::{self, BufRead as _, Read, Seek, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,6 +35,9 @@ const CHUNK: usize = 256 * 1024;
 /// `fs.rs` `MAX_LINE`: the characters of a search hit's text.
 const MAX_LINE: usize = 500;
 const TRUNCATED: &str = "… [truncated]";
+/// What is read of a file that states no size (`/proc`): its bytes are held to be counted and hashed, so a
+/// file holding more is refused.
+const UNSIZED_MAX: u64 = 16 * 1024 * 1024;
 
 /// One operation. Paths are absolute; `shown` is the path as the request wrote it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +95,8 @@ pub(crate) enum FsErr {
     InvalidRequest(String),
     /// `ENOSPC` or `EDQUOT`: no room for the bytes or the directory entry.
     DiskFull,
+    /// A replacement could not be given what the file it replaces has, so nothing was replaced.
+    CannotKeep(String),
     Io(String),
 }
 
@@ -199,6 +205,11 @@ pub(crate) fn run(req: Req, body: &mut dyn Read, out: &mut dyn Out) -> io::Resul
             out,
         ),
     };
+    answer(r, out)
+}
+
+/// Say why an operation failed; `Err` when there is nobody to say it to.
+fn answer(r: R, out: &mut dyn Out) -> io::Result<()> {
     match r {
         Ok(()) => Ok(()),
         Err(Fail::Fs(e)) => out.head(&Head::Err(e)),
@@ -367,37 +378,79 @@ fn make_etag(content: Option<&[u8]>, m: &Metadata) -> String {
     format!("\"{}\"", hex(&h.finalize()[..16]))
 }
 
-/// The SHA-256 of a regular file's bytes, from the start of `f`.
-fn digest_of(f: &mut File) -> io::Result<[u8; 32]> {
-    let mut h = Sha256::new();
+/// Open `path` for reading, waiting on nothing: a FIFO, or a link to one, opens at once (`O_NONBLOCK`) and a
+/// read of it ends or fails instead of blocking.
+fn open_nowait(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
+        .open(path)
+}
+
+/// [`open_nowait`], refusing anything that is not a regular file.
+fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
+    let f = open_nowait(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok((f, m))
+}
+
+/// Read `f` to its end, a chunk at a time into `each`, for as long as `alive` says somebody wants it. More
+/// than `max` bytes is `FileTooLarge`.
+fn read_through(
+    f: &mut File,
+    max: u64,
+    alive: &dyn Fn() -> bool,
+    each: &mut dyn FnMut(&[u8]),
+) -> io::Result<()> {
     let mut buf = vec![0u8; CHUNK];
+    let mut total = 0u64;
     loop {
+        if !alive() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        h.update(&buf[..n]);
+        total += n as u64;
+        if total > max {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        each(&buf[..n]);
     }
-    Ok(h.finalize().into())
+}
+
+/// The most that is read of a file of the size `m` states.
+fn read_bound(m: &Metadata) -> u64 {
+    if m.len() == 0 { UNSIZED_MAX } else { u64::MAX }
 }
 
 /// The ETag of an open regular file: its bytes (from the start) and its metadata.
-fn etag_of_open(f: &mut File) -> io::Result<String> {
-    let before = f.metadata()?;
-    let d = digest_of(f)?;
-    Ok(make_etag(Some(&d), &before))
+fn etag_of_open(f: &mut File, m: &Metadata, alive: &dyn Fn() -> bool) -> io::Result<String> {
+    let mut h = Sha256::new();
+    read_through(f, read_bound(m), alive, &mut |b| h.update(b))?;
+    Ok(make_etag(Some(&h.finalize()), m))
 }
 
 /// The current ETag of what `path` resolves to. Stat needs no read right, so a file that cannot be read has
-/// a tag from its metadata alone (a read of it is `403` anyway).
-fn etag_of_path(path: &Path, m: &Metadata) -> String {
+/// a tag from its metadata alone (a read of it is `403` anyway). `BrokenPipe`: nobody wants it any more.
+fn etag_of_path(path: &Path, m: &Metadata, alive: &dyn Fn() -> bool) -> io::Result<String> {
     if m.is_file()
-        && let Ok(mut f) = File::open(path)
-        && let Ok(t) = etag_of_open(&mut f)
+        && let Ok((mut f, open)) = open_regular(path)
     {
-        return t;
+        match etag_of_open(&mut f, &open, alive) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe && !alive() => return Err(e),
+            Err(_) => {}
+            tag => return tag,
+        }
     }
-    make_etag(None, m)
+    Ok(make_etag(None, m))
 }
 
 fn writable(path: &Path) -> bool {
@@ -433,7 +486,7 @@ fn etag_header(tag: &str) -> (String, String) {
 
 fn stat(path: &Path, shown: &str, out: &mut dyn Out) -> R {
     let m = std::fs::metadata(path)?;
-    let tag = etag_of_path(path, &m);
+    let tag = etag_of_path(path, &m, &|| out.alive()).map_err(out_err)?;
     let v = stat_object(shown, path, &m, &tag, writable(path));
     reply_json(out, 200, vec![etag_header(&tag)], &v)
 }
@@ -484,17 +537,52 @@ fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dy
         return Err(FsErr::IsDirectory.into());
     }
     if !m.is_file() {
-        return Err(FsErr::InvalidRequest("not a regular file".into()).into());
+        return Err(not_regular().into());
     }
-    let mut f = File::open(path)?;
-    let size = f.metadata()?.len();
-    let tag = etag_of_open(&mut f)?;
+    let (mut f, m) = open_regular(path)?;
+    if m.len() > 0 {
+        let tag = etag_of_open(&mut f, &m, &|| out.alive())?;
+        return send(f, m.len(), &tag, range, if_none_match, out);
+    }
+    // No stated size is not no bytes (`/proc`): what there is, is read once, and it is what is counted,
+    // tagged and sent.
+    let mut data = Vec::new();
+    read_through(&mut f, UNSIZED_MAX, &|| out.alive(), &mut |b| {
+        data.extend_from_slice(b);
+    })
+    .map_err(|e| {
+        if e.kind() == io::ErrorKind::FileTooLarge {
+            Fail::Fs(FsErr::InvalidRequest(format!(
+                "the file states no size and holds more than {UNSIZED_MAX} bytes"
+            )))
+        } else {
+            e.into()
+        }
+    })?;
+    let tag = make_etag(Some(&Sha256::digest(&data)), &m);
+    let size = data.len() as u64;
+    send(io::Cursor::new(data), size, &tag, range, if_none_match, out)
+}
+
+fn not_regular() -> FsErr {
+    FsErr::InvalidRequest("not a regular file".into())
+}
+
+/// Answer a read of the `size` bytes of `f`.
+fn send(
+    mut f: impl Read + Seek,
+    size: u64,
+    tag: &str,
+    range: Option<&str>,
+    if_none_match: &[String],
+    out: &mut dyn Out,
+) -> R {
     let ctype = (
         "content-type".to_owned(),
         "application/octet-stream".to_owned(),
     );
-    if not_modified(&tag, if_none_match) {
-        let headers = vec![etag_header(&tag)];
+    if not_modified(tag, if_none_match) {
+        let headers = vec![etag_header(tag)];
         return out
             .head(&Head::Ok {
                 status: 304,
@@ -509,13 +597,12 @@ fn read(path: &Path, range: Option<&str>, if_none_match: &[String], out: &mut dy
     let mut headers = vec![
         ctype,
         ("accept-ranges".to_owned(), "bytes".to_owned()),
-        etag_header(&tag),
+        etag_header(tag),
         ("content-length".to_owned(), len.to_string()),
     ];
     if let Some(cr) = content_range {
         headers.push(("content-range".to_owned(), cr));
     }
-    use std::io::Seek as _;
     f.seek(io::SeekFrom::Start(start))?;
     out.head(&Head::Ok { status, headers }).map_err(out_err)?;
     let mut left = len;
@@ -667,69 +754,251 @@ fn unique_suffix() -> u64 {
 /// device: like the route this replaces (Beyond's `PUT /files`), a power loss on the host may lose a write that
 /// was answered. An `fsync` per write costs milliseconds (p50 8 ms, p95 0.7 s on the homelab disk, DESIGN.md).
 fn write(path: &Path, shown: &str, cond: &Conditions, body: &mut dyn Read, out: &mut dyn Out) -> R {
-    let (target, existing) = resolve_leaf(path)?;
-    if existing.as_ref().is_some_and(Metadata::is_dir) {
-        return Err(FsErr::IsDirectory.into());
-    }
-    let tag_of = |m: &Option<Metadata>| -> Option<String> {
-        m.as_ref().map(|m| {
-            if cond.needs_etag() {
-                etag_of_path(&target, m)
-            } else {
-                // Only existence can matter: every condition is `*` or absent.
-                String::new()
-            }
-        })
-    };
-    // Refuse before making anything, so a refused write leaves no parent directory behind.
-    if decide(tag_of(&existing).as_deref(), cond) == Verdict::Refuse {
-        return Err(FsErr::PreconditionFailed.into());
-    }
-    if existing.is_some() && !writable(&target) {
-        return Err(FsErr::PermissionDenied.into());
-    }
-    let parent = target.parent().unwrap_or(Path::new("/"));
-    // A valid target can already use every byte of NAME_MAX. Keep the
-    // temporary sibling independent of its name and distinct even on a collision.
-    let mut tmp_path = parent.join(format!(".execd-{:016x}.tmp", unique_suffix()));
-    if tmp_path == target {
-        tmp_path.set_extension("temp");
-    }
-    let mut file = open_tmp(&tmp_path, || make_parents(parent))?;
-    let mut temp = Temp {
-        path: tmp_path,
-        armed: true,
-    };
-    let mut hash = Sha256::new();
+    let mut staged = Staged::begin(path, cond)?;
     let mut buf = vec![0u8; CHUNK];
     loop {
         let n = body.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hash.update(&buf[..n]);
-        file.write_all(&buf[..n])?;
+        staged.push(&buf[..n])?;
     }
-    // The authoritative decision, at the last moment before the file becomes visible.
-    let now = match std::fs::metadata(&target) {
-        Ok(m) => Some(m),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Fail::Fs(fs_err(&e))),
+    staged.commit(path, shown, cond, out)
+}
+
+/// A write in progress: the temporary file beside its target, removed unless [`commit`](Self::commit)ted.
+struct Staged {
+    target: PathBuf,
+    file: File,
+    temp: Temp,
+    hash: Sha256,
+}
+
+/// The file's ETag for a condition, `None` for no file.
+fn tag_for(target: &Path, m: Option<&Metadata>, cond: &Conditions) -> io::Result<Option<String>> {
+    m.map(|m| {
+        if cond.needs_etag() {
+            // Never abandoned: a write whose body arrived whole is finished though its client has gone.
+            etag_of_path(target, m, &|| true)
+        } else {
+            // Only existence can matter: every condition is `*` or absent.
+            Ok(String::new())
+        }
+    })
+    .transpose()
+}
+
+/// Only a regular file is replaced.
+fn replaceable(m: Option<&Metadata>) -> Result<(), FsErr> {
+    match m {
+        Some(m) if m.is_dir() => Err(FsErr::IsDirectory),
+        Some(m) if !m.is_file() => Err(not_regular()),
+        _ => Ok(()),
+    }
+}
+
+impl Staged {
+    fn begin(path: &Path, cond: &Conditions) -> R<Self> {
+        let (target, existing) = resolve_leaf(path)?;
+        replaceable(existing.as_ref())?;
+        // Refuse before making anything, so a refused write leaves no parent directory behind.
+        if decide(tag_for(&target, existing.as_ref(), cond)?.as_deref(), cond) == Verdict::Refuse {
+            return Err(FsErr::PreconditionFailed.into());
+        }
+        if existing.is_some() && !writable(&target) {
+            return Err(FsErr::PermissionDenied.into());
+        }
+        let parent = target.parent().unwrap_or(Path::new("/"));
+        // A valid target can already use every byte of NAME_MAX. Keep the
+        // temporary sibling independent of its name and distinct even on a collision.
+        let mut tmp_path = parent.join(format!(".execd-{:016x}.tmp", unique_suffix()));
+        if tmp_path == target {
+            tmp_path.set_extension("temp");
+        }
+        let file = open_tmp(&tmp_path, || make_parents(parent))?;
+        Ok(Self {
+            target,
+            file,
+            temp: Temp {
+                path: tmp_path,
+                armed: true,
+            },
+            hash: Sha256::new(),
+        })
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.hash.update(bytes);
+        self.file.write_all(bytes)
+    }
+
+    fn commit(mut self, path: &Path, shown: &str, cond: &Conditions, out: &mut dyn Out) -> R {
+        // The authoritative decision, at the last moment before the file becomes visible.
+        let now = match std::fs::metadata(&self.target) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Fail::Fs(fs_err(&e))),
+        };
+        replaceable(now.as_ref())?;
+        if decide(tag_for(&self.target, now.as_ref(), cond)?.as_deref(), cond) == Verdict::Refuse {
+            return Err(FsErr::PreconditionFailed.into());
+        }
+        if let Some(old) = &now {
+            keep(&self.file, &self.target, old)?;
+        }
+        std::fs::rename(&self.temp.path, &self.target)?;
+        self.temp.armed = false;
+        // After the rename: its ctime is the one a later read will see.
+        let m = self.file.metadata()?;
+        let tag = make_etag(Some(&self.hash.finalize()), &m);
+        let v = stat_object(shown, path, &m, &tag, true);
+        let status = if now.is_some() { 200 } else { 201 };
+        reply_json(out, status, vec![etag_header(&tag)], &v)
+    }
+}
+
+/// A write fed in pieces, for a caller that must hold no thread while it waits for the next one.
+pub(crate) struct Upload {
+    path: PathBuf,
+    shown: String,
+    cond: Conditions,
+    staged: Option<Staged>,
+}
+
+impl Upload {
+    pub(crate) fn new(path: PathBuf, shown: String, cond: Conditions) -> Self {
+        Self {
+            path,
+            shown,
+            cond,
+            staged: None,
+        }
+    }
+
+    /// Write `chunks`, and with `last` commit. `Some`: it wants more. `None`: it has answered, and nothing
+    /// of a refused or failed write is left. `Err` as [`run`]'s.
+    pub(crate) fn step<B: AsRef<[u8]>>(
+        mut self,
+        chunks: &[B],
+        last: bool,
+        out: &mut dyn Out,
+    ) -> io::Result<Option<Self>> {
+        let done = (|| -> R<Option<Staged>> {
+            let mut staged = match self.staged.take() {
+                Some(s) => s,
+                None => Staged::begin(&self.path, &self.cond)?,
+            };
+            for c in chunks {
+                staged.push(c.as_ref())?;
+            }
+            if !last {
+                return Ok(Some(staged));
+            }
+            staged.commit(&self.path, &self.shown, &self.cond, out)?;
+            Ok(None)
+        })();
+        match done {
+            Ok(staged) => {
+                self.staged = staged;
+                Ok(self.staged.is_some().then_some(self))
+            }
+            Err(e) => answer(Err(e), out).map(|()| None),
+        }
+    }
+
+    /// The body ended short of its end: remove what was staged and say so.
+    pub(crate) fn abort(self, out: &mut dyn Out) -> io::Result<()> {
+        drop(self);
+        out.head(&Head::Err(fs_err(&io::ErrorKind::UnexpectedEof.into())))
+    }
+}
+
+/// Give the replacement `new` what the file it replaces, `old` at `target`, has: its owner and group, then its
+/// mode, then its extended attributes and POSIX ACL.
+///
+/// - `setuid` and `setgid` are not carried to new content, as the kernel clears them when a process without
+///   the privilege writes a file. Nor is any `security.*` attribute (file capabilities, the same; a label is
+///   the system's to set).
+/// - A replacement that cannot be given the rest is not made (`CannotKeep`): an ACL lost would widen or
+///   narrow who may use the file.
+fn keep(new: &File, target: &Path, old: &Metadata) -> Result<(), FsErr> {
+    let cannot = |what: &str, e: io::Error| match fs_err(&e) {
+        FsErr::DiskFull => FsErr::DiskFull,
+        _ => FsErr::CannotKeep(format!(
+            "the file's {what} cannot be kept, so it was not replaced: {}",
+            crate::exec::strip_os_code(&e)
+        )),
     };
-    if decide(tag_of(&now).as_deref(), cond) == Verdict::Refuse {
-        return Err(FsErr::PreconditionFailed.into());
+    let made = new.metadata().map_err(|e| fs_err(&e))?;
+    // Owner before mode: a change of owner clears mode bits.
+    if (made.uid(), made.gid()) != (old.uid(), old.gid()) {
+        std::os::unix::fs::fchown(new, Some(old.uid()), Some(old.gid()))
+            .map_err(|e| cannot("owner and group", e))?;
     }
-    if let Some(m) = &now {
-        file.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o7777))?;
+    let had = xattr_names(|buf| rustix::fs::llistxattr(target, buf))
+        .map_err(|e| cannot("extended attributes", e))?;
+    let mut acl = None;
+    for name in &had {
+        if name.to_bytes().starts_with(b"security.") {
+            continue;
+        }
+        let value = xattr(|buf| rustix::fs::lgetxattr(target, name, buf))
+            .map_err(|e| cannot("extended attributes", e))?;
+        if name.as_c_str() == ACL {
+            acl = Some(value);
+            continue;
+        }
+        rustix::fs::fsetxattr(new, name, &value, rustix::fs::XattrFlags::empty())
+            .map_err(|e| cannot("extended attributes", e.into()))?;
     }
-    std::fs::rename(&temp.path, &target)?;
-    temp.armed = false;
-    // After the rename: its ctime is the one a later read will see.
-    let m = file.metadata()?;
-    let tag = make_etag(Some(&hash.finalize()), &m);
-    let v = stat_object(shown, path, &m, &tag, true);
-    let status = if now.is_some() { 200 } else { 201 };
-    reply_json(out, status, vec![etag_header(&tag)], &v)
+    new.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o1777))
+        .map_err(|e| cannot("mode", e))?;
+    match acl {
+        // After the mode: the ACL's mask is the mode's group bits.
+        Some(acl) => rustix::fs::fsetxattr(new, ACL, &acl, rustix::fs::XattrFlags::empty())
+            .map_err(|e| cannot("ACL", e.into()))?,
+        // The directory's default ACL gave the temporary one the old file did not have.
+        None => {
+            let has = xattr_names(|buf| rustix::fs::flistxattr(new, buf))
+                .map_err(|e| cannot("ACL", e))?;
+            if has.iter().any(|n| n.as_c_str() == ACL) {
+                rustix::fs::fremovexattr(new, ACL).map_err(|e| cannot("ACL", e.into()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+const ACL: &std::ffi::CStr = c"system.posix_acl_access";
+
+/// Read an attribute or a list of them into a buffer grown until it fits (the kernel's cap is 64 KiB).
+fn xattr(mut get: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 256];
+    loop {
+        match get(&mut buf) {
+            Ok(n) => {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            Err(rustix::io::Errno::RANGE) if buf.len() < 1 << 20 => buf.resize(buf.len() * 4, 0),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The names of a file's attributes; none on a file system that has none.
+fn xattr_names(
+    list: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>,
+) -> io::Result<Vec<CString>> {
+    let names = match xattr(list) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Vec::new(),
+        r => r?,
+    };
+    Ok(names
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| CString::new(n).ok())
+        .collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -740,7 +1009,7 @@ fn delete(path: &Path, recursive: bool, out: &mut dyn Out) -> R {
     let m = std::fs::symlink_metadata(path)?;
     if m.is_dir() {
         if recursive {
-            std::fs::remove_dir_all(path)?;
+            crate::rmtree::remove_dir_all(path)?;
         } else {
             std::fs::remove_dir(path)?;
         }
@@ -794,7 +1063,7 @@ impl Pattern {
     }
 }
 
-/// The tree under `root` as `rg --files --hidden --no-require-git --glob '!.git'` sees it: hidden files in,
+/// The reference `walk_paid` is held to: the tree under `root` as `rg --files --hidden --no-require-git --glob '!.git'` sees it: hidden files in,
 /// `.git` out, ignore files honoured with or without a repository, and no global ignore file (the answer
 /// must not depend on whose home directory execd runs in). Entries come in path order, component by
 /// component, byte order within a directory. An unreadable subdirectory is skipped, as `rg` skips it.
@@ -824,8 +1093,21 @@ impl Rules {
             if !here {
                 return None;
             }
+            // As `GitignoreBuilder::add`, which would wait on a FIFO.
+            let (f, m) = open_regular(&file).ok()?;
             let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
-            let _ = b.add(file);
+            for (i, line) in io::BufReader::new(f.take(read_bound(&m)))
+                .lines()
+                .enumerate()
+            {
+                let Ok(line) = line else { break };
+                let line = if i == 0 {
+                    line.trim_start_matches('\u{feff}')
+                } else {
+                    &line
+                };
+                let _ = b.add_line(Some(file.clone()), line);
+            }
             b.build().ok()
         };
         Self {
@@ -887,14 +1169,18 @@ impl Spent<'_> {
     }
 }
 
-/// The walk of `search`: what `ignore::Walk` yields (hidden files included, `.git` skipped, `.ignore`,
-/// `.gitignore` and `.git/info/exclude` of the root, its parents and each directory honoured, names in order,
-/// symlinks not followed) but with every entry read paid for in `spent`, ignored or not, because `ignore`
-/// drops ignored entries and errors before any hook sees them. `visit(path, n)` gets each non-ignored
-/// non-directory entry (`n` entries paid for so far) and answers whether the walk ends. A directory the
-/// budget ends mid-listing is not searched at all: its ignore files may be among the entries not read.
+/// The walk of `search` and `list`: what `ignore::Walk` yields (hidden files included, `.git` skipped,
+/// `.ignore`, `.gitignore` and `.git/info/exclude` of the root, its parents and each directory honoured, names in
+/// order, symlinks not followed, at most `depth` levels) but with every entry read paid for in `spent`, ignored
+/// or not, because `ignore` drops ignored entries and errors before any hook sees them, and with its ignore files
+/// opened so that none can make it wait. `visit(path, n)` gets each non-ignored regular file, and with `all`
+/// every other entry too (`n` of them so far, ignored ones counted), and answers whether the walk ends. A
+/// directory the budget ends mid-listing is not visited at all: its ignore files may be among the entries not
+/// read. The walk keeps its place on the heap, so no depth of tree overflows a stack.
 fn walk_paid(
     root: &Path,
+    depth: Option<usize>,
+    all: bool,
     spent: &mut Spent<'_>,
     visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
 ) -> Result<(), Fail> {
@@ -911,10 +1197,97 @@ fn walk_paid(
         root,
         canon: canon.as_deref().unwrap_or(root),
     };
+    // The directories being visited, the deepest last; its rules are the last of `rules`.
+    let mut open: Vec<Listed> = Vec::new();
     if spent.take()? {
-        dir_paid(root, &base, &mut rules, spent, visit)?;
+        open.extend(Listed::of(root.to_path_buf(), &mut rules, spent)?);
+    }
+    while !spent.cut {
+        let level = open.len();
+        let Some(dir) = open.last_mut() else { break };
+        let Some((name, is_dir, is_file)) = dir.names.next() else {
+            open.pop();
+            rules.pop();
+            continue;
+        };
+        if name == ".git" {
+            continue;
+        }
+        let path = dir.path.join(&name);
+        if !spent.out.alive() {
+            return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
+        }
+        if ignored(&rules, &path, &base.abs(&path), is_dir) {
+            // Ignored: not searched, and a directory is not entered. It was paid for when read; the pause
+            // here is where a test (and an operator) can see the walk move.
+            spent.visited += 1;
+            visit_fault(spent.visited);
+            continue;
+        }
+        if is_file || all {
+            spent.visited += 1;
+            if visit(&path, spent.visited)? {
+                break;
+            }
+        }
+        if is_dir && depth.is_none_or(|d| level < d) {
+            open.extend(Listed::of(path, &mut rules, spent)?);
+        }
     }
     Ok(())
+}
+
+/// A directory whose entries have been read: `(name, is_dir, is_file)`, in name order.
+struct Listed {
+    path: PathBuf,
+    names: std::vec::IntoIter<(std::ffi::OsString, bool, bool)>,
+}
+
+impl Listed {
+    /// Read `path`, pushing its ignore files on `rules`. `None`: it cannot be listed, or the budget ended
+    /// inside it (`spent.cut`).
+    fn of(
+        path: PathBuf,
+        rules: &mut Vec<Rules>,
+        spent: &mut Spent<'_>,
+    ) -> Result<Option<Self>, Fail> {
+        let Ok(listing) = std::fs::read_dir(&path) else {
+            spent.take()?;
+            return Ok(None);
+        };
+        let mut names: Vec<(std::ffi::OsString, bool, bool)> = Vec::new();
+        for e in listing {
+            if !spent.take()? {
+                break;
+            }
+            let Ok(e) = e else { continue };
+            let t = e.file_type().ok();
+            if t.is_none() && !spent.take()? {
+                break;
+            }
+            names.push((
+                e.file_name(),
+                t.is_some_and(|t| t.is_dir()),
+                t.is_some_and(|t| t.is_file()),
+            ));
+        }
+        if spent.cut {
+            // Cut mid-listing: which entries were read is the directory's order, and an ignore file may be
+            // among those not read, so nothing of this directory is visited (the answer says `scan`).
+            return Ok(None);
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let has = |n: &str| names.iter().any(|e| e.0 == n);
+        rules.push(Rules::of(
+            &path,
+            (has(".ignore"), has(".gitignore"), has(".git")),
+            false,
+        ));
+        Ok(Some(Self {
+            path,
+            names: names.into_iter(),
+        }))
+    }
 }
 
 /// The root as the client named it, and as the file system names it.
@@ -929,83 +1302,6 @@ impl Base<'_> {
         self.canon
             .join(path.strip_prefix(self.root).unwrap_or(path))
     }
-}
-
-/// Whether the walk ends.
-fn dir_paid(
-    dir: &Path,
-    base: &Base<'_>,
-    rules: &mut Vec<Rules>,
-    spent: &mut Spent<'_>,
-    visit: &mut dyn FnMut(&Path, u64) -> Result<bool, Fail>,
-) -> Result<bool, Fail> {
-    let Ok(listing) = std::fs::read_dir(dir) else {
-        spent.take()?;
-        return Ok(spent.cut);
-    };
-    // (name, is_dir, is_file)
-    let mut names: Vec<(std::ffi::OsString, bool, bool)> = Vec::new();
-    for e in listing {
-        if !spent.take()? {
-            break;
-        }
-        let Ok(e) = e else { continue };
-        let t = e.file_type().ok();
-        if t.is_none() && !spent.take()? {
-            break;
-        }
-        names.push((
-            e.file_name(),
-            t.is_some_and(|t| t.is_dir()),
-            t.is_some_and(|t| t.is_file()),
-        ));
-    }
-    if spent.cut {
-        // Cut mid-listing: which entries were read is the directory's order, and an ignore file may be among
-        // those not read, so nothing of this directory is searched (the answer says `scan`).
-        return Ok(true);
-    }
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    let has = |n: &str| names.iter().any(|e| e.0 == n);
-    rules.push(Rules::of(
-        dir,
-        (has(".ignore"), has(".gitignore"), has(".git")),
-        false,
-    ));
-    let mut ended = false;
-    for (name, is_dir, is_file) in names {
-        if name == ".git" {
-            continue;
-        }
-        let path = dir.join(&name);
-        if ignored(rules, &path, &base.abs(&path), is_dir) {
-            // Ignored: not searched, and a directory is not entered. It was paid for when read; the pause
-            // here is where a test (and an operator) can see the walk move.
-            if !spent.out.alive() {
-                return Err(Fail::Out(io::ErrorKind::BrokenPipe.into()));
-            }
-            spent.visited += 1;
-            visit_fault(spent.visited);
-            continue;
-        }
-        if is_file {
-            spent.visited += 1;
-            if visit(&path, spent.visited)? {
-                ended = true;
-                break;
-            }
-        }
-        if is_dir && dir_paid(&path, base, rules, spent, visit)? {
-            ended = true;
-            break;
-        }
-        if spent.cut {
-            ended = true;
-            break;
-        }
-    }
-    rules.pop();
-    Ok(ended)
 }
 
 /// `path` must be a directory the caller may read.
@@ -1036,36 +1332,41 @@ fn list(
     let pat = Pattern::new(path, glob)?;
     let depth = depth.or(if glob.is_none() { Some(1) } else { None });
     let mut entries = Vec::new();
-    let mut truncated = false;
-    for e in walk(path, depth).filter_map(Result::ok) {
-        if e.depth() == 0 {
-            continue;
-        }
+    let mut over_limit = false;
+    let mut spent = Spent {
+        left: scan_budget().1,
+        taken: 0,
+        visited: 0,
+        cut: false,
+        out: &*out,
+    };
+    let mut visit = |p: &Path, n: u64| -> Result<bool, Fail> {
+        visit_fault(n);
         // Kind and size are the target's; a link to nothing is not listed.
-        let Ok(m) = std::fs::metadata(e.path()) else {
-            continue;
+        let Ok(m) = std::fs::metadata(p) else {
+            return Ok(false);
         };
-        if glob.is_some() && (m.is_dir() || !pat.admits(e.path(), false)) {
-            continue;
+        if glob.is_some() && (m.is_dir() || !pat.admits(p, false)) {
+            return Ok(false);
         }
         if entries.len() == limit {
-            truncated = true;
-            break;
+            over_limit = true;
+            return Ok(true);
         }
-        let mut v = json!({"path": rel_text(path, e.path()), "kind": kind_of(&m), "size": m.len()});
-        if let Ok(link) = std::fs::read_link(e.path())
+        let mut v = json!({"path": rel_text(path, p), "kind": kind_of(&m), "size": m.len()});
+        if let Ok(link) = std::fs::read_link(p)
             && let Some(text) = link.to_str()
         {
             v["symlink"] = json!(text);
         }
         entries.push(v);
-    }
-    reply_json(
-        out,
-        200,
-        Vec::new(),
-        &json!({"entries": entries, "truncated": truncated}),
-    )
+        Ok(false)
+    };
+    walk_paid(path, depth, true, &mut spent, &mut visit)?;
+    let cause = cut_cause(over_limit, spent.cut);
+    let mut answer = json!({"entries": entries});
+    mark_cut(&mut answer, cause);
+    reply_json(out, 200, Vec::new(), &answer)
 }
 
 struct Search {
@@ -1092,9 +1393,9 @@ fn clip(line: &str) -> String {
 pub(crate) const SEARCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const SEARCH_MAX_ENTRIES: u64 = 200_000;
 
-/// The budget of this search: the constants, or what the debug-only fault `search_budget=<bytes>:<entries>`
+/// The budget of this scan (a list pays entries only): the constants, or what the debug-only fault `search_budget=<bytes>:<entries>`
 /// says (`off` lifts both), so a test reaches the end of a budget without a quarter gigabyte of files.
-fn search_budget() -> (u64, u64) {
+fn scan_budget() -> (u64, u64) {
     match crate::fault::at("search_budget").as_deref() {
         Some("off") => (u64::MAX, u64::MAX),
         Some(v) => v
@@ -1145,11 +1446,30 @@ impl<R: Read> Read for Capped<'_, R> {
     }
 }
 
-/// Why a search's answer is not the whole answer.
+/// Why a list's or a search's answer is not the whole answer.
 #[derive(Clone, Copy, PartialEq)]
 enum Cut {
     Limit,
     Scan,
+}
+
+// The limit stops the walk the moment it is reached, so when both are set the limit came first.
+fn cut_cause(over_limit: bool, over_budget: bool) -> Option<Cut> {
+    match (over_limit, over_budget) {
+        (true, _) => Some(Cut::Limit),
+        (false, true) => Some(Cut::Scan),
+        _ => None,
+    }
+}
+
+/// `truncated`, and `truncated_by` when it is.
+fn mark_cut(answer: &mut Value, cause: Option<Cut>) {
+    answer["truncated"] = json!(cause.is_some());
+    match cause {
+        Some(Cut::Limit) => answer["truncated_by"] = json!("limit"),
+        Some(Cut::Scan) => answer["truncated_by"] = json!("scan"),
+        None => {}
+    }
 }
 
 /// What a search has gathered so far.
@@ -1232,6 +1552,8 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
     let meta = std::fs::metadata(root)?;
     if meta.is_dir() {
         check_dir(root)?;
+    } else if !meta.is_file() {
+        return Err(not_regular().into());
     }
     if s.q.is_empty() {
         return Err(FsErr::InvalidQuery("q is empty".into()).into());
@@ -1249,7 +1571,7 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
         .binary_detection(BinaryDetection::quit(0))
         .build();
     let mut found = Found::default();
-    let (mut bytes_left, entries_left) = search_budget();
+    let (mut bytes_left, entries_left) = scan_budget();
     let mut scan_cut = false;
     let mut one =
         |file: &Path, rel: &str, found: &mut Found, out: &dyn Out| -> Result<bool, Fail> {
@@ -1261,7 +1583,8 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
                 before_at: None,
                 cut: &cut,
             };
-            let res = File::open(file).and_then(|f| {
+            // The walk saw a regular file; what replaced it since cannot make the open or a read wait.
+            let res = open_nowait(file).and_then(|f| {
                 let reader = Capped {
                     inner: f,
                     left: &mut bytes_left,
@@ -1298,29 +1621,25 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
             scan_cut |= one(path, &rel_text(root, path), &mut found, &*out)?;
             Ok(found.truncated || scan_cut)
         };
-        walk_paid(root, &mut spent, &mut visit)?;
+        walk_paid(root, None, false, &mut spent, &mut visit)?;
         scan_cut |= spent.cut;
     } else {
         scan_cut |= one(root, shown, &mut found, out)?;
     }
-    // The limit stops the walk the moment it is reached, so when both are set the limit came first.
-    let cause = match (found.truncated, scan_cut) {
-        (true, _) => Some(Cut::Limit),
-        (false, true) => Some(Cut::Scan),
-        _ => None,
-    };
-    let mut answer = json!({"matches": found.hits, "truncated": cause.is_some()});
-    match cause {
-        Some(Cut::Limit) => answer["truncated_by"] = json!("limit"),
-        Some(Cut::Scan) => answer["truncated_by"] = json!("scan"),
-        None => {}
-    }
+    let cause = cut_cause(found.truncated, scan_cut);
+    let mut answer = json!({"matches": found.hits});
+    mark_cut(&mut answer, cause);
     reply_json(out, 200, Vec::new(), &answer)
 }
 
-/// For the walk's differential test (`tests/search_walk.rs`, through `__walk`): the files `walk_paid` visits
-/// under `root` with an unlimited budget, in order, and the files `ignore::Walk` yields.
-pub(crate) fn walk_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+/// For the walk's differential test (`tests/search_walk.rs`, through `__walk`): what `walk_paid` visits
+/// under `root` with an unlimited budget, in order, and what `ignore::Walk` yields. With `all`, to `depth`,
+/// every entry as a list sees them; without, the files a search reads.
+pub(crate) fn walk_both(
+    root: &Path,
+    depth: Option<usize>,
+    all: bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     struct Nobody;
     impl Out for Nobody {
         fn head(&mut self, _: &Head) -> io::Result<()> {
@@ -1338,15 +1657,15 @@ pub(crate) fn walk_files(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
         out: &Nobody,
     };
     let mut paid = Vec::new();
-    let ok = walk_paid(root, &mut spent, &mut |p: &Path, _| {
+    let ok = walk_paid(root, depth, all, &mut spent, &mut |p: &Path, _| {
         paid.push(p.to_path_buf());
         Ok(false)
     })
     .is_ok();
     assert!(ok, "walk_paid failed under {}", root.display());
-    let theirs = walk(root, None)
+    let theirs = walk(root, depth)
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter(|e| e.depth() > 0 && (all || e.file_type().is_some_and(|t| t.is_file())))
         .map(ignore::DirEntry::into_path)
         .collect();
     (paid, theirs)

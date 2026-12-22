@@ -272,8 +272,8 @@ fn production_places_the_counts_where_the_model_does() {
     );
     assert_eq!(
         launch.matches("let _held = held;").count(),
-        2,
-        "both job paths own the hold"
+        3,
+        "every job path owns the hold"
     );
     assert_eq!(
         files.matches("launch(&call.ctx").count(),

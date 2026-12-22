@@ -762,3 +762,92 @@ async fn measure_search_scan_rate() {
     )
     .await;
 }
+
+/// A list reads at most the entry budget, and says so.
+/// row: F5
+#[tokio::test]
+async fn a_list_the_budget_ends_says_scan_and_keeps_what_it_read() {
+    let fx = Fx::with("search_budget=1000000:20\n");
+    for d in ["d0", "d1", "d2"] {
+        std::fs::create_dir(fx.work.join(d)).unwrap();
+        filler(&fx.work.join(d), 10, 10);
+    }
+    let a = fx
+        .rest
+        .call("GET", "/v1/files/list?path=work&depth=2", &[], b"")
+        .await;
+    assert_eq!(a.status, 200);
+    assert_eq!(cause(&a), (true, Some("scan".into())), "{}", a.json());
+    // `d0` whole; `d1` is listed, and the budget ends inside it, so none of what it holds is.
+    let got: Vec<String> = a.json()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap().to_string())
+        .collect();
+    let mut want = vec!["d0".to_string()];
+    want.extend((0..10).map(|i| format!("d0/f{i:02}.txt")));
+    want.push("d1".to_string());
+    assert_eq!(got, want);
+}
+
+/// row: F5
+#[tokio::test]
+async fn a_client_that_disconnects_stops_a_list() {
+    let scratch = tempfile::tempdir().unwrap();
+    let seen = scratch.path().join("seen");
+    let fault = format!("search_slow=20\nsearch_progress={}\n", seen.display());
+    let fx = Fx::with(&fault);
+    filler(&fx.work, 90, 10);
+    let mut sock = TcpStream::connect(fx.e.addr).unwrap();
+    sock.write_all(&request("GET", "/v1/files/list?path=work", &[], b""))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while progress(&seen) < 5 {
+        assert!(Instant::now() < deadline, "the walk never counted an entry");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(sock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stopped = progress(&seen);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(progress(&seen), stopped, "the list kept going");
+    assert!(stopped < 90, "the walk had already finished");
+}
+
+/// utime + stime of `pid` in clock ticks (100 a second), all threads.
+fn ticks(pid: u32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let f: Vec<&str> = s.rsplit(')').next().unwrap().split_whitespace().collect();
+    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+}
+
+/// Hashing 64 GiB takes minutes: once nobody is waiting, it stops.
+#[tokio::test]
+async fn a_client_that_disconnects_stops_a_stat_and_a_read_hashing() {
+    let fx = Fx::with("");
+    let f = fx.work.join("sparse");
+    std::fs::File::create(&f)
+        .unwrap()
+        .set_len(64 << 30)
+        .unwrap();
+    for route in [
+        "/v1/files/stat?path=work/sparse",
+        "/v1/files?path=work/sparse",
+    ] {
+        let mut sock = TcpStream::connect(fx.e.addr).unwrap();
+        sock.write_all(&request("GET", route, &[], b"")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let start = ticks(fx.e.pid());
+        while ticks(fx.e.pid()) < start + 10 {
+            assert!(Instant::now() < deadline, "{route}: the hash never began");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(sock);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let left = ticks(fx.e.pid());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let spent = ticks(fx.e.pid()) - left;
+        assert!(spent < 20, "{route}: {spent} ticks after the client left");
+    }
+}
