@@ -917,8 +917,8 @@ A crash of execd loses nothing the kernel holds. A crash of the machine (power l
 | a keyed start's claim (K10)                      | always: synced before the start answers                                                |
 | any other change of the table (start, end, keep, | within two syncs of its append (milliseconds on a healthy disk; as long as the disk    |
 | removal, a name's mark)                          | takes on a slow one)                                                                   |
-| an ended job's output (`out`, `err`, ring,       | all of it: synced, with its directory entries, before the job is ended for anyone      |
-| `journal`, `times`)                              |                                                                                        |
+| an ended job's output (`out`, `err`, ring,       | all of it once the ledger says it ended: synced, with its directory entries, before    |
+| `journal`, `times`)                              | that row is written. The end is announced first (below)                                |
 | a running job's output                           | best effort: no periodic `fsync`, so what the kernel had not written back (seconds) is |
 |                                                  | lost                                                                                   |
 
@@ -927,16 +927,33 @@ holds one, so one pass runs and at most one is pending and any number of changes
 `fdatasync`s the log, then `fsync`s the directory if a name in it changed (and, once, the directory's parent). No start
 answers after it, and no lock is held across it.
 
-**An ended job's output** is synced by its supervisor after the last read of the spool and before the kernel's
-`GroupEmpty` step, off the runtime, on a sync turn of its own (`OUTPUT_SYNCS`, 8: never a disk writer's, so an `fsync`
-a disk hangs stops no start) and under no lock: every file with bytes, the spool's directories, then
-the directories that name the spool, the files and then the directories, up to eight `fsync`s at once so they share journal commits. So no row, `list` or stream says ended before the output is on disk, and the log,
-which the kernel may write back at any moment, never holds an ended row ahead of its output. The cost is on the job's end
-alone (about 4.5 ms for a small job on the bench's NVMe), and `kill` and whatever else answers on the end waits with it.
+**A job's end does not wait for the disk.** The supervisor announces the end (the kernel's `GroupEmpty` step:
+`list`, streams, `kill`, callbacks) as soon as the last read of the spool is done. Then, in this order (`jobs::settle`):
+
+1. the output is synced, off the runtime, on a sync turn of its own (`OUTPUT_SYNCS`, 8: never a disk writer's, so an
+   `fsync` a disk hangs stops no start): every file with bytes, the spool's directories, then the directories that name
+   the spool, up to eight `fsync`s at once so they share journal commits;
+2. the ledger's row is written as ended.
+
+Until step 2 the ledger keeps the job as **running, with the status its end was announced with** (`Entry::unended`,
+`Job::unsynced`), so the log, which the kernel may write back at any moment, never holds an ended row ahead of its
+output. So an end a caller has seen:
+
+- survives a crash or restart of execd with its status and output: the next execd ends the job with the row's status
+  (the page cache of this boot still holds the output), and syncs before saving it ended;
+- can, after a **machine** crash before the row is durable, come back as ended `-1` (lost). The window is the output's
+  sync and then the ledger's: the first is about 16 ms at p50 and 24 ms at p95 on a sandbox's disk (what waiting for it
+  added to an end, n=150) and about 5 ms on an EC2 gp3 root volume, and as long as the disk takes on a slow one. It comes
+  back with whatever of the output reached the disk. A start has the same window. A job whose shell had exited before its
+  group did, and whose row already said so durably, comes back with the shell's status instead, its output best effort
+  like a running job's.
+
+Waiting for the sync before the announcement cost every job's end that much (p50 2.2 to 18.2 ms, p95 3.1 to 26.6 ms),
+and the agent runs each foreground command as a held job. The sync holds the output's files (`Output::files`), not its
+lock: reads go on, and a removal or the retention unlinks only after it. The retention leaves a job being synced.
 
 **A job a restart finds over** (its processes died while no execd watched them) has output no one synced. The server
-answers that it ended at once, and the ledger keeps the row it had (`Job::unsynced`) until the output is synced, so the
-order is the same as above.
+answers that it ended at once and takes the same two steps.
 
 **A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`). The ledger's is retried
 by the one retry that retries a failed write ("A ledger write that fails is retried"): the next attempt rewrites the whole table,
@@ -946,8 +963,9 @@ every change. An ended job's output is not retried, since execd has no other cop
 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
 execd starts (`crash_shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
-`mut_end_before_output_synced`,
-`mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
+`mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
+`mut_recover_trusts_unsynced_status`, `mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and
+`mut_ledger_no_retry`.
 
 ### A job's output is kept in files; a shutdown leaves its groups (S1-S5)
 
@@ -1050,10 +1068,11 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
 - A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
 
-**The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that job's output lock and no cell's, on a
-thread of its own, after its sync turn is taken. A removal and the retention delete under the same lock, so neither takes the
-files from under it (`a_removal_waits_for_an_output_sync_in_flight`, red under `mut_output_sync_unlocked`); a read of that job's
-bytes waits for it. With no thread to sync on it is a failed sync (logged, counted), never an `fsync` on the runtime.
+**The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that output's files (`Output::files`), no
+output's or cell's lock, on a thread of its own, after its sync turn is taken. A removal and the retention take the files
+before they unlink, so neither takes them from under the sync (`a_removal_waits_for_an_output_sync_in_flight`, red under
+`mut_output_sync_unlocked`); reads do not wait for it. With no thread to sync on it is a failed sync (logged, counted),
+never an `fsync` on the runtime.
 
 `tests/faults.rs` holds one job's journal write, chunk write and chunk read and is served `list`, another job's `read` and `/livez`
 (`a_stuck_journal_write_does_not_stall_list_or_another_jobs_read`, `..._chunk_write_...`, `..._chunk_read_...`, the last red under

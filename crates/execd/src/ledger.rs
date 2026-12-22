@@ -38,7 +38,7 @@
 //! change is durable within two syncs of its append. A sync that fails is logged at error, counted
 //! ([`Ledger::failures`]) and answered by rewriting the whole table at the next change (Linux may drop the pages a failed
 //! `fsync` could not write, so syncing the same file again proves nothing). A keyed start's claim ([`Ledger::claim`]) is
-//! synced before it answers. A job's output is synced before its end is recorded (`jobs.rs`).
+//! synced before it answers. A job's output is synced before its end is recorded (`jobs::settle`).
 //!
 //! The files are `0600` in a `0700` directory. A file that does not parse, or names a version this
 //! execd does not know, is read as empty and never trusted; so is a log whose records stop making
@@ -100,7 +100,7 @@ pub(crate) struct Entry {
     pub mark: String,
     pub phase: Saved,
     pub pgid: i32,
-    /// The shell's exit code, once it has one (`exited`, `ended`).
+    /// The shell's exit code, once it has one (`exited`, `ended`; `running` for [`Entry::unended`]).
     pub code: Option<i32>,
     pub signal: Option<i32>,
     /// When it ended (`ended`).
@@ -419,6 +419,19 @@ impl Entry {
             notify: crate::job_kernel::notify_record(k.notify, notify_lost),
             lost,
         })
+    }
+
+    /// An ended job whose output is not yet on disk, as it is saved until then: running, with the status
+    /// its end was announced with (none for a lost one). A restart on this boot ends it with that status; one
+    /// after a machine crash ends it as lost (`jobs::recover`).
+    pub fn unended(mut self) -> Self {
+        if self.phase == Saved::Ended {
+            self.phase = Saved::Running;
+            self.code = self.code.filter(|&c| c != crate::job_kernel::LOST_CODE);
+            self.signal = self.signal.filter(|_| self.code.is_some());
+            (self.at, self.told) = (None, None);
+        }
+        self
     }
 
     /// Whether this row was saved by this boot of the machine ([`boot_id`]).

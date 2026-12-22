@@ -1184,7 +1184,7 @@ mod tests {
             tombstoned: false,
             keeper: None,
             pipes_lost: false,
-            unsynced: None,
+            unsynced: false,
         };
         job.push(b"abc\n", false);
         job
