@@ -1569,7 +1569,7 @@
           "files"
         ],
         "summary": "Read a file",
-        "description": "The file's exact bytes, streamed, with an `ETag`. `Range: bytes=a-b` reads part of it (`206`).",
+        "description": "The file's exact bytes, streamed, with an `ETag`. `Range: bytes=a-b` reads part of it (`206`). A file that states no size, as under `/proc`, is read to its end first, up to 16 MiB (`400 invalid_request` beyond). Only a regular file is read.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -1662,7 +1662,7 @@
             }
           },
           "400": {
-            "description": "No `path`, the path is a directory, or it goes through a file. Error codes: `missing_path`, `is_directory`, `not_a_directory`.",
+            "description": "No `path`, the path is a directory or another thing that is not a regular file, it goes through a file, or it states no size and holds more than 16 MiB. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1673,7 +1673,8 @@
             "x-error-codes": [
               "missing_path",
               "is_directory",
-              "not_a_directory"
+              "not_a_directory",
+              "invalid_request"
             ]
           },
           "401": {
@@ -1760,7 +1761,7 @@
           "files"
         ],
         "summary": "Write a file atomically",
-        "description": "Writes the body to a temp file and renames it into place, keeping an existing file's mode and making missing parent directories. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`).",
+        "description": "Writes the body to a temp file and renames it into place, making missing parent directories. A replaced file keeps its owner, group, mode, extended attributes and POSIX ACL; `setuid`, `setgid` and `security.*` attributes (file capabilities) are not carried to the new content. When they cannot be kept the file is not replaced (`403`). Only a regular file is replaced. Writes through a symlink. `If-None-Match: *` creates only; `If-Match: <etag>` writes only if unchanged (`412` otherwise, also when the file is missing). There is no size limit: the body streams to disk, bounded only by the disk (`507 disk_full`). An upload whose body makes no progress for 60 seconds is cut off (`408`), leaving the target unchanged; a slow one that keeps moving is not. Writes to conflicting paths are served in the order they arrived.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -1838,7 +1839,7 @@
             }
           },
           "400": {
-            "description": "No `path`, or the path is a directory or runs through a file. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`, `unknown_field`.",
+            "description": "No `path`, or the path is a directory or another thing that is not a regular file, or runs through a file. Error codes: `missing_path`, `is_directory`, `not_a_directory`, `invalid_request`, `unknown_field`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1868,7 +1869,7 @@
             ]
           },
           "403": {
-            "description": "Not permitted as the run-as user. Error codes: `permission_denied`.",
+            "description": "Not permitted as the run-as user, or the replaced file's owner, group or attributes cannot be kept. Error codes: `permission_denied`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1878,6 +1879,19 @@
             },
             "x-error-codes": [
               "permission_denied"
+            ]
+          },
+          "408": {
+            "description": "No part of the body arrived for 60 seconds. Nothing was changed. Error codes: `request_timeout`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "request_timeout"
             ]
           },
           "412": {
@@ -2057,7 +2071,7 @@
           "files"
         ],
         "summary": "Describe a path",
-        "description": "Kind, size, mtime, mode, whether it is writable, and an etag for `If-Match`. A dangling symlink is `404`.",
+        "description": "Kind, size, mtime, mode, whether it is writable, and an etag for `If-Match`. A dangling symlink is `404`. The `etag` reads the whole file; a client that disconnects stops it.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2170,7 +2184,7 @@
           "files"
         ],
         "summary": "List a directory",
-        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth.",
+        "description": "Structured entries, sorted, hidden files included, `.git` skipped, `.gitignore` honoured. Depth 1 unless `glob` is given (then unlimited unless `depth`). A glob without `/` matches the base name at any depth. A list reads at most 200000 directory entries, counting every entry the walk reads whether or not it is ignored or listed (fixed, not a parameter): when that ends the walk the answer is `truncated: true`, `truncated_by: \"scan\"`, with the entries gathered so far; a directory with more entries than are left is not listed at all. A client that disconnects stops the list.",
         "parameters": [
           {
             "$ref": "#/components/parameters/path"
@@ -2395,7 +2409,7 @@
             }
           },
           "400": {
-            "description": "No `path` or `q`, a bad regex or glob, or a malformed number or out-of-range `limit`. Error codes: `missing_path`, `invalid_query`, `invalid_request`, `not_a_directory`.",
+            "description": "No `path` or `q`, a `path` that is neither a directory nor a regular file, a bad regex or glob, or a malformed number or out-of-range `limit`. Error codes: `missing_path`, `invalid_query`, `invalid_request`, `not_a_directory`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3852,7 +3866,15 @@
           },
           "truncated": {
             "type": "boolean",
-            "description": "`limit` cut the list."
+            "description": "The answer is not the whole list: `truncated_by` says why."
+          },
+          "truncated_by": {
+            "type": "string",
+            "enum": [
+              "limit",
+              "scan"
+            ],
+            "description": "Present only when `truncated` is true. `limit`: `limit` entries were listed and more exist. `scan`: the scan budget (see the operation) ended the walk first; narrow `path` or `depth`. `limit` wins when both would apply."
           }
         },
         "required": [

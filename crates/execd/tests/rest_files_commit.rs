@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use support::Execd;
 use support::http::request;
-use support::rest::Rest;
+use support::rest::{Rest, assert_error};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn names(dir: &Path) -> Vec<String> {
@@ -38,7 +38,8 @@ async fn if_match_is_decided_again_when_the_upload_ends() {
         .call("GET", &format!("/v1/files?path={}", f.display()), &[], b"")
         .await;
     let tag = got.header("etag").unwrap().to_string();
-    // A body of 1 MiB, of which 64 KiB is sent before the file changes underneath.
+    // A body of 1 MiB, of which 512 KiB (more than execd gathers before it stages) is sent before the file
+    // changes underneath.
     let body = vec![b'U'; 1 << 20];
     let head = request(
         "PUT",
@@ -51,7 +52,7 @@ async fn if_match_is_decided_again_when_the_upload_ends() {
     );
     let mut s = tokio::net::TcpStream::connect(e.addr).await.unwrap();
     s.write_all(&head).await.unwrap();
-    s.write_all(&body[..65_536]).await.unwrap();
+    s.write_all(&body[..524_288]).await.unwrap();
     // The upload has begun once its temp file is beside the target (state, not time).
     let deadline = Instant::now() + Duration::from_secs(10);
     while names(e.dir.path()) == ["f"] {
@@ -63,7 +64,7 @@ async fn if_match_is_decided_again_when_the_upload_ends() {
     }
     // Keep the bytes distinct in size from v1 so the new tag differs whatever the clock says.
     std::fs::write(&f, b"changed by someone else").unwrap();
-    s.write_all(&body[65_536..]).await.unwrap();
+    s.write_all(&body[524_288..]).await.unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).await.unwrap();
     let text = String::from_utf8_lossy(&raw);
@@ -209,4 +210,82 @@ async fn atomic_writes_allow_the_full_filename_limit() {
         assert_eq!(names(e.dir.path()), [leaf]);
         std::fs::remove_file(f).unwrap();
     }
+}
+
+async fn upload_head(e: &Execd, path: &Path, length: usize) -> tokio::net::TcpStream {
+    let mut s = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    let head = format!(
+        "PUT /v1/files?path={} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n",
+        path.display()
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut s, head.as_bytes())
+        .await
+        .unwrap();
+    s
+}
+
+async fn answer_of(mut s: tokio::net::TcpStream) -> support::http::Answer {
+    let mut raw = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::io::AsyncReadExt::read_to_end(&mut s, &mut raw),
+    )
+    .await
+    .expect("an answer within 30 s")
+    .unwrap();
+    support::http::parse(&raw)
+}
+
+/// More uploads waiting for their bodies than the blocking pool has threads (512): every other file operation
+/// is still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_waiting_on_their_clients_hold_no_blocking_thread() {
+    let e = Execd::start(&[], &[]);
+    std::fs::write(e.dir.path().join("seen"), "x").unwrap();
+    let mut held = Vec::new();
+    for i in 0..520 {
+        held.push(upload_head(&e, &e.dir.path().join(format!("u{i}")), 10).await);
+    }
+    let rest = Rest::new(e.addr.into(), None);
+    let url = format!("/v1/files/stat?path={}/seen", e.dir.path().display());
+    // All of them have reached their wait when the server has taken them in: a few seconds at most.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let a = tokio::time::timeout(Duration::from_secs(15), rest.call("GET", &url, &[], b""))
+        .await
+        .expect("a stat of an unrelated file while 520 uploads wait");
+    assert_eq!(a.status, 200);
+    drop(held);
+}
+
+/// An upload that makes no progress is cut off, leaving nothing; one that is slow but moving is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_stops_arriving_is_cut_off_and_a_slow_one_is_not() {
+    use tokio::io::AsyncWriteExt as _;
+    let scratch = tempfile::tempdir().unwrap();
+    let fault = scratch.path().join("fault");
+    std::fs::write(&fault, "upload_idle=1500\n").unwrap();
+    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let work = e.dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let f = work.join("f");
+    std::fs::write(&f, "old").unwrap();
+    // Nothing at all, and part of a body large enough to have been staged.
+    for sent in [0usize, 1 << 20] {
+        let mut s = upload_head(&e, &f, 2 << 20).await;
+        s.write_all(&vec![b'n'; sent]).await.unwrap();
+        let a = answer_of(s).await;
+        assert_error(&a, 408, "request_timeout");
+    }
+    // The path was given up, the temporary file first: a later write wins.
+    let mut s = upload_head(&e, &f, 8).await;
+    let started = std::time::Instant::now();
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.write_all(b"s").await.unwrap();
+    }
+    let a = answer_of(s).await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    assert!(started.elapsed() > Duration::from_millis(1500));
+    assert_eq!(std::fs::read(&f).unwrap(), b"ssssssss");
+    assert_eq!(names(&work), ["f"]);
 }

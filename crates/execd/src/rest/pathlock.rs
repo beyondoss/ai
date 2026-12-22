@@ -1,36 +1,47 @@
 //! The per-path write lock K4 (file writes, deletes) and K5 (archive uploads) share: one writer at a time over a
 //! path and everything under it.
 //!
-//! `lock(path)` waits while any held path conflicts with it. Which paths conflict is `file_kernel::lock_conflict`
+//! `lock(path)` waits while any held path conflicts with it, or any earlier waiter's does: first come, first
+//! served among conflicting paths, so an upload to `D` is not overtaken for ever by later writes under `D`. The
+//! table and that decision are `file_kernel::LockTable`; which paths conflict is `file_kernel::lock_conflict`
 //! (a path, its ancestors and its descendants; siblings do not), so an archive upload that holds `D` keeps out a
 //! write to `D/sub/f` until the upload commits or cleans up, and two writes to different files of one directory
-//! do not wait for each other.
+//! do not wait for each other. A waiter that gives up leaves the queue and wakes those behind it.
 //!
-//! The key is the absolute path with `.` and `..` folded, the last component's symlinks followed (a write
-//! through a link and a write to its target are one key) and the deepest existing ancestor canonicalised (two
-//! spellings through a symlinked directory are one key). It does not order a writer outside execd. Held in one
-//! process-wide table; a guard releases when dropped, wherever it is dropped: a job that owns one keeps the path
-//! until it has finished cleaning up, even when the request that started it is gone.
+//! The key is the path the kernel would reach: every link followed where it stands, the last component's too (a
+//! write through a link and a write to its target are one key), and `..` applied to what came before it *after*
+//! that (`w/link/../f` is beside the link's target, not in `w`). Names that do not exist yet stay as written. It
+//! does not order a writer outside execd. Held in one process-wide table; a guard releases when dropped,
+//! wherever it is dropped: a job that owns one keeps the path until it has finished cleaning up, even when the
+//! request that started it is gone.
 //!
 //! Fault point `lock_wait=<file>` (debug builds): a request that has to wait appends the path to `<file>` once it
 //! is waiting, so a test can observe that a request arrived and is blocked, rather than guess from time.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::sync::Notify;
 
-use crate::file_kernel::lock_conflict;
+use crate::file_kernel::LockTable;
 
 struct Table {
-    held: Mutex<Vec<PathBuf>>,
+    locks: Mutex<LockTable>,
     freed: Notify,
+}
+
+impl Table {
+    fn locks(&self) -> MutexGuard<'_, LockTable> {
+        self.locks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 fn table() -> &'static Table {
     static T: OnceLock<Table> = OnceLock::new();
     T.get_or_init(|| Table {
-        held: Mutex::new(Vec::new()),
+        locks: Mutex::new(LockTable::new()),
         freed: Notify::new(),
     })
 }
@@ -44,13 +55,21 @@ pub(crate) struct PathGuard {
 impl Drop for PathGuard {
     fn drop(&mut self) {
         let t = table();
-        {
-            let mut held = t.held.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(i) = held.iter().position(|p| *p == self.key) {
-                held.swap_remove(i);
-            }
-        }
+        t.locks().release(&self.key);
         t.freed.notify_waiters();
+    }
+}
+
+/// A place in the queue, given up if the wait is dropped.
+struct Waiting(Option<u64>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0 {
+            let t = table();
+            t.locks().leave(ticket);
+            t.freed.notify_waiters();
+        }
     }
 }
 
@@ -58,30 +77,28 @@ impl Drop for PathGuard {
 /// could hold a conflicting lock.
 pub(crate) fn hold(path: &Path) -> PathGuard {
     let key = key_of(path);
-    table()
-        .held
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(key.clone());
+    table().locks().hold(&key);
     PathGuard { key }
 }
 
-/// Take the write lock on `path` (absolute), waiting for every conflicting holder.
+/// Take the write lock on `path` (absolute), waiting for every conflicting holder and earlier waiter.
 pub(crate) async fn lock(path: &Path) -> PathGuard {
     let t = table();
     let key = key_of(path);
+    let mut place = Waiting(None);
     let mut announced = false;
     loop {
         // Register for the wake-up before looking, so a release between the look and the wait is not lost.
         let wake = t.freed.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
-        {
-            let mut held = t.held.lock().unwrap_or_else(PoisonError::into_inner);
-            if !held.iter().any(|h| lock_conflict(h, &key)) {
-                held.push(key.clone());
+        let asked = t.locks().ask(place.0, &key);
+        match asked {
+            Ok(()) => {
+                place.0 = None;
                 return PathGuard { key };
             }
+            Err(ticket) => place.0 = Some(ticket),
         }
         if !announced {
             announced = true;
@@ -100,52 +117,37 @@ pub(crate) async fn lock(path: &Path) -> PathGuard {
     }
 }
 
-/// The lock key: lexically normal, the last component's symlinks (at most 40 hops) followed, then the deepest
-/// existing ancestor canonical. Idempotent: the key of a key is itself.
+/// The lock key of `path`: what the kernel would resolve it to, links followed (at most 40) as they
+/// are met and `..` applied after them; a name that does not exist stays. Idempotent: the key of a key is itself.
 pub(crate) fn key_of(path: &Path) -> PathBuf {
-    let mut p = normalize(path);
-    for _ in 0..40 {
-        let Ok(m) = std::fs::symlink_metadata(&p) else {
-            break;
-        };
-        if !m.file_type().is_symlink() {
-            break;
+    let parts = |p: &Path| -> VecDeque<OsString> {
+        p.components()
+            .filter(|c| !matches!(c, Component::RootDir | Component::CurDir))
+            .map(|c| c.as_os_str().to_os_string())
+            .collect()
+    };
+    // A relative `EXECD_ROOT` gives relative paths; `absolute` leaves `..` for the walk below.
+    let mut left = parts(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    let mut out = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(name) = left.pop_front() {
+        if name == ".." {
+            out.pop();
+            continue;
         }
-        let Ok(link) = std::fs::read_link(&p) else {
-            break;
-        };
-        p = normalize(&p.parent().unwrap_or(Path::new("/")).join(link));
-    }
-    // Canonicalise what exists; the names below it (a path being created) stay as written.
-    let mut rest = Vec::new();
-    let mut cur = p.clone();
-    loop {
-        if let Ok(c) = std::fs::canonicalize(&cur) {
-            let mut out = c;
-            out.extend(rest.iter().rev());
-            return out;
-        }
-        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
-            return p;
-        };
-        rest.push(name);
-        if !cur.pop() {
-            return p;
-        }
-    }
-}
-
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
+        out.push(&name);
+        // `read_link` fails on what is not a link, and on what is not there.
+        if hops < 40
+            && let Ok(link) = std::fs::read_link(&out)
+        {
+            hops += 1;
+            out.pop();
+            if link.is_absolute() {
+                out = PathBuf::from("/");
             }
-            other => out.push(other.as_os_str()),
+            let mut to = parts(&link);
+            to.append(&mut left);
+            left = to;
         }
     }
     out
@@ -198,6 +200,34 @@ mod tests {
         drop((after, sibling));
     }
 
+    #[test]
+    fn dot_dot_is_applied_after_the_link_before_it() {
+        let d = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::create_dir_all(real.join("w")).unwrap();
+        std::fs::create_dir_all(real.join("other/sub")).unwrap();
+        std::os::unix::fs::symlink("../other/sub", real.join("w/link")).unwrap();
+        assert_eq!(key_of(&real.join("w/link/../f")), real.join("other/f"));
+    }
+
+    /// A waiter that gives up must not leave those behind it waiting for a release that never comes.
+    #[tokio::test]
+    async fn a_waiter_that_leaves_lets_the_one_behind_it_go() {
+        let d = Path::new("/leave-test/D");
+        let held = lock(&d.join("a")).await;
+        let upload = tokio::spawn(async move { drop(lock(d).await) });
+        tokio::task::yield_now().await;
+        let behind = tokio::spawn(async move { drop(lock(&d.join("b")).await) });
+        tokio::task::yield_now().await;
+        assert!(!behind.is_finished(), "a later write overtook the waiter");
+        upload.abort();
+        tokio::time::timeout(Duration::from_secs(5), behind)
+            .await
+            .expect("woken by the waiter that left")
+            .unwrap();
+        drop(held);
+    }
+
     #[tokio::test]
     async fn a_second_spelling_waits_and_the_table_empties() {
         let g = lock(Path::new("/nonexistent-pathlock-test/x")).await;
@@ -210,9 +240,8 @@ mod tests {
         waiter.await.unwrap();
         assert!(
             !table()
-                .held
-                .lock()
-                .unwrap()
+                .locks()
+                .held()
                 .iter()
                 .any(|p| p.starts_with("/nonexistent-pathlock-test"))
         );

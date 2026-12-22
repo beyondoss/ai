@@ -300,13 +300,16 @@ fn the_mutation_turns_its_property_red() {
 
 mod lock {
     use super::{Checker, Model, Property};
-    use execd::file_kernel::lock_conflict;
-    use std::path::{Path, PathBuf};
+    use execd::file_kernel::LockTable;
+    use std::path::Path;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum Ph {
         Idle,
+        /// Refused with this ticket.
+        Waiting(u64),
         Held,
+        /// Released, or gave up waiting.
         Done,
     }
 
@@ -314,36 +317,97 @@ mod lock {
     #[derive(Clone, Debug)]
     pub struct Cfg(pub Vec<&'static str>);
 
-    impl Model for Cfg {
-        type State = Vec<Ph>;
-        type Action = (usize, bool); // (actor, true = take, false = release)
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct St {
+        /// Production's table: `lock()` and the guard's drop call nothing else.
+        table: LockTable,
+        phases: Vec<Ph>,
+        /// The world's own record of who asked first, among those still waiting.
+        queue: Vec<usize>,
+        /// A grant went past an earlier waiter that conflicts with it.
+        overtaken: bool,
+    }
 
-        fn init_states(&self) -> Vec<Vec<Ph>> {
-            vec![vec![Ph::Idle; self.0.len()]]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Act {
+        Ask(usize),
+        /// The client of a waiter left.
+        Leave(usize),
+        Release(usize),
+    }
+
+    /// The world's own test of a conflict, not the kernel's.
+    fn clash(a: &str, b: &str) -> bool {
+        Path::new(a).starts_with(b) || Path::new(b).starts_with(a)
+    }
+
+    impl Model for Cfg {
+        type State = St;
+        type Action = Act;
+
+        fn init_states(&self) -> Vec<St> {
+            vec![St {
+                table: LockTable::new(),
+                phases: vec![Ph::Idle; self.0.len()],
+                queue: Vec::new(),
+                overtaken: false,
+            }]
         }
 
-        fn actions(&self, s: &Vec<Ph>, out: &mut Vec<(usize, bool)>) {
-            for (i, p) in s.iter().enumerate() {
-                match p {
-                    // The lock grants exactly when the kernel says no holder conflicts.
-                    Ph::Idle => {
-                        let want = Path::new(self.0[i]);
-                        let free = s.iter().enumerate().all(|(j, q)| {
-                            *q != Ph::Held || !lock_conflict(Path::new(self.0[j]), want)
-                        });
-                        if free {
-                            out.push((i, true));
+        fn actions(&self, s: &St, out: &mut Vec<Act>) {
+            for (i, p) in s.phases.iter().enumerate() {
+                match *p {
+                    Ph::Idle => out.push(Act::Ask(i)),
+                    Ph::Waiting(t) => {
+                        // A woken waiter asks again; asking when nothing changed is no transition.
+                        if s.table.clone().ask(Some(t), Path::new(self.0[i])).is_ok() {
+                            out.push(Act::Ask(i));
                         }
+                        out.push(Act::Leave(i));
                     }
-                    Ph::Held => out.push((i, false)),
+                    Ph::Held => out.push(Act::Release(i)),
                     Ph::Done => {}
                 }
             }
         }
 
-        fn next_state(&self, s: &Vec<Ph>, (i, take): (usize, bool)) -> Option<Vec<Ph>> {
+        fn next_state(&self, s: &St, a: Act) -> Option<St> {
             let mut n = s.clone();
-            n[i] = if take { Ph::Held } else { Ph::Done };
+            match a {
+                Act::Ask(i) => {
+                    let ticket = match s.phases[i] {
+                        Ph::Waiting(t) => Some(t),
+                        _ => None,
+                    };
+                    match n.table.ask(ticket, Path::new(self.0[i])) {
+                        Ok(()) => {
+                            let at = n.queue.iter().position(|q| *q == i);
+                            let ahead = &n.queue[..at.unwrap_or(n.queue.len())];
+                            n.overtaken |= ahead.iter().any(|q| clash(self.0[*q], self.0[i]));
+                            n.queue.retain(|q| *q != i);
+                            n.phases[i] = Ph::Held;
+                        }
+                        Err(t) => {
+                            if ticket.is_none() {
+                                n.queue.push(i);
+                            }
+                            n.phases[i] = Ph::Waiting(t);
+                        }
+                    }
+                }
+                Act::Leave(i) => {
+                    let Ph::Waiting(t) = s.phases[i] else {
+                        return None;
+                    };
+                    n.table.leave(t);
+                    n.queue.retain(|q| *q != i);
+                    n.phases[i] = Ph::Done;
+                }
+                Act::Release(i) => {
+                    n.table.release(Path::new(self.0[i]));
+                    n.phases[i] = Ph::Done;
+                }
+            }
             Some(n)
         }
 
@@ -351,23 +415,20 @@ mod lock {
             vec![
                 Property::always(
                     "K5a no two holders of one path, an ancestor or a descendant",
-                    |m: &Cfg, s: &Vec<Ph>| {
-                        let held: Vec<PathBuf> = s
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, p)| **p == Ph::Held)
-                            .map(|(i, _)| PathBuf::from(m.0[i]))
+                    |m: &Cfg, s: &St| {
+                        let held: Vec<usize> = (0..m.0.len())
+                            .filter(|i| s.phases[*i] == Ph::Held)
                             .collect();
-                        // Two held paths: neither is the other's prefix (the world's own test, not the kernel's).
-                        held.iter().enumerate().all(|(a, x)| {
-                            held.iter()
-                                .enumerate()
-                                .all(|(b, y)| a == b || !(x.starts_with(y) || y.starts_with(x)))
-                        })
+                        held.iter()
+                            .all(|a| held.iter().all(|b| a == b || !clash(m.0[*a], m.0[*b])))
                     },
                 ),
-                Property::eventually("K5b every request gets its turn", |_, s: &Vec<Ph>| {
-                    s.iter().all(|p| *p == Ph::Done)
+                Property::eventually("K5b every request gets its turn", |_, s: &St| {
+                    s.phases.iter().all(|p| *p == Ph::Done)
+                }),
+                // What makes K5b hold for a waiter however many later requests arrive.
+                Property::always("K5c no grant passes an earlier waiter", |_, s: &St| {
+                    !s.overtaken
                 }),
             ]
         }
@@ -384,15 +445,20 @@ mod lock {
     }
 }
 
-/// K5: an upload to `/D`, a write to `/D/sub/f`, a write to `/D` itself and a sibling `/E`, all asking for the
-/// lock in every order. The lock, driven by `lock_conflict` (the function production calls), never holds a path
-/// with its ancestor or descendant, and every request is granted in the end.
+/// K5: a write under `/D`, an upload to `/D`, a later write under it and a sibling `/E`, asking in every order,
+/// waiters giving up at any point. The table production holds never grants a path with its ancestor or
+/// descendant, never lets a request pass an earlier conflicting waiter, and grants every request in the end.
 #[test]
 fn an_upload_and_the_writes_under_it_never_hold_the_lock_together() {
-    let hit = lock::red(lock::Cfg(vec!["/x/D", "/x/D/sub/f", "/x/D/g", "/x/E"]));
+    let hit = lock::red(lock::Cfg(vec!["/x/D/sub/f", "/x/D", "/x/D/g", "/x/E"]));
     if cfg!(feature = "mut_lock_ignores_descendants") {
         assert!(
             hit.contains(&"K5a no two holders of one path, an ancestor or a descendant"),
+            "{hit:?}"
+        );
+    } else if cfg!(feature = "mut_lock_overtakes") {
+        assert!(
+            hit.contains(&"K5c no grant passes an earlier waiter"),
             "{hit:?}"
         );
     } else {

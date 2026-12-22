@@ -9,9 +9,10 @@
 //! Where an operation runs: with `EXECD_RUN_AS` in the run-as helper, a child process that has switched to
 //! the target identity before it touches a path; otherwise on a blocking thread. See `fsops.rs`.
 
-use std::io::{self, Read};
+use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
@@ -20,7 +21,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-use super::fsops::{self, FsErr, Head, Out, Req};
+use super::fsops::{self, FsErr, Head, Out, Req, Upload};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
@@ -30,6 +31,19 @@ use crate::http::{Body, Resp};
 /// `limit`'s ceiling (`fs.rs` `HARD_CAP`) and the context window's (`fs.rs` `MAX_CONTEXT`).
 const MAX_LIMIT: usize = 10_000;
 const MAX_CONTEXT: usize = 100;
+/// How long a write's body may make no progress before the upload is cut off (`408`). Progress restarts it, so
+/// a slow upload that is moving is never cut.
+const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+/// What an in-process write gathers of its body before it takes a blocking thread to write it: a body no larger
+/// is written and committed in one visit.
+const WRITE_BATCH: usize = 256 * 1024;
+
+/// [`UPLOAD_IDLE`], or what the debug-only fault `upload_idle=<ms>` says.
+fn upload_idle() -> Duration {
+    crate::fault::at("upload_idle")
+        .and_then(|v| v.parse().ok())
+        .map_or(UPLOAD_IDLE, Duration::from_millis)
+}
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     match handle(call, op).await {
@@ -94,6 +108,7 @@ fn api(e: FsErr) -> (ApiError, Option<u64>) {
             ApiError::new(507, "disk_full", "no space left on the device"),
             None,
         ),
+        FsErr::CannotKeep(m) => (ApiError::new(403, "permission_denied", m), None),
         FsErr::Io(m) => (ApiError::new(500, "io_error", m), None),
     }
 }
@@ -250,18 +265,47 @@ async fn handle(mut call: Call, op: Op) -> Result<Resp, ApiError> {
     };
     let Link {
         input,
-        head,
+        mut head,
         output,
     } = launch(&call.ctx, req, guard);
     if op == Op::FileWrite {
         // The body, frame by frame, to the job. A send that fails means the job has already answered (a
         // refusal); a body that fails is a client that left. Either way the sender is dropped without `End`,
         // which tells a job still reading that the write is aborted.
+        // The wait for the client is here, on no thread of the blocking pool.
+        let idle = upload_idle();
+        let mut deadline = tokio::time::Instant::now() + idle;
         let mut whole = true;
-        while let Some(frame) = call.body.frame().await {
+        loop {
+            let frame = match tokio::time::timeout_at(deadline, call.body.frame()).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(_) => {
+                    drop(input);
+                    // A write already refused has its answer; any other ends here, and the job, its sender
+                    // gone, removes what it staged before it gives up the path.
+                    if let Ok(Head::Err(e)) = head.try_recv() {
+                        return Ok(fs_error_resp(e));
+                    }
+                    crate::log_warn!(
+                        "files kind=upload_idle status=408 seconds={}",
+                        idle.as_secs()
+                    );
+                    return Err(ApiError::new(
+                        408,
+                        "request_timeout",
+                        format!("no part of the body arrived for {} seconds", idle.as_secs()),
+                    ));
+                }
+            };
             let sent = match frame {
                 Ok(f) => match f.into_data() {
-                    Ok(data) if !data.is_empty() => input.send(In::Data(data)).await.is_ok(),
+                    Ok(data) if !data.is_empty() => {
+                        let sent = input.send(In::Data(data)).await.is_ok();
+                        // After the send: the time the disk took is not the client's.
+                        deadline = tokio::time::Instant::now() + idle;
+                        sent
+                    }
                     _ => true,
                 },
                 Err(_) => false,
@@ -335,25 +379,29 @@ fn launch(ctx: &std::sync::Arc<Ctx>, req: Req, guard: Option<PathGuard>) -> Link
     let (input, rx) = mpsc::channel(4);
     let (head_tx, head) = oneshot::channel();
     let (out_tx, output) = mpsc::channel(1);
+    let mut out = ChanOut {
+        head: Some(head_tx),
+        tx: out_tx,
+    };
     match ctx.opts.run_as.as_ref() {
-        None => {
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                let _held = held;
-                let mut body = ChanReader {
-                    rx,
-                    cur: Bytes::new(),
-                    done: false,
-                };
-                let mut out = ChanOut {
-                    head: Some(head_tx),
-                    tx: out_tx,
-                };
-                if let Err(e) = fsops::run(req, &mut body, &mut out) {
-                    crate::log_warn!("files kind=out error={e}");
-                }
-            });
-        }
+        None => match req {
+            Req::Write { path, shown, cond } => {
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _held = held;
+                    write_job(Upload::new(path, shown, cond), rx, out).await;
+                });
+            }
+            req => {
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    let _held = held;
+                    if let Err(e) = fsops::run(req, &mut io::empty(), &mut out) {
+                        crate::log_warn!("files kind=out error={e}");
+                    }
+                });
+            }
+        },
         Some(run_as) => {
             let mut cmd = tokio::process::Command::from(run_as.fs_command());
             for name in &ctx.scrub {
@@ -370,6 +418,9 @@ fn launch(ctx: &std::sync::Arc<Ctx>, req: Req, guard: Option<PathGuard>) -> Link
             tokio::spawn(async move {
                 let _guard = guard;
                 let _held = held;
+                let (Some(head_tx), out_tx) = (out.head, out.tx) else {
+                    return;
+                };
                 helper(cmd, req, rx, head_tx, out_tx).await;
             });
         }
@@ -381,31 +432,42 @@ fn launch(ctx: &std::sync::Arc<Ctx>, req: Req, guard: Option<PathGuard>) -> Link
     }
 }
 
-/// The body of a write on a blocking thread.
-struct ChanReader {
-    rx: mpsc::Receiver<In>,
-    cur: Bytes,
-    done: bool,
-}
-
-impl Read for ChanReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done {
-            return Ok(0);
-        }
-        while self.cur.is_empty() {
-            match self.rx.blocking_recv() {
-                Some(In::Data(b)) => self.cur = b,
-                Some(In::End) => {
-                    self.done = true;
-                    return Ok(0);
+/// A write run in this process. It waits for its body as a task and takes a blocking thread only to work on
+/// what has arrived, so a client that sends slowly, or not at all, holds none of the pool.
+async fn write_job(mut upload: Upload, mut rx: mpsc::Receiver<In>, mut out: ChanOut) {
+    let mut batch: Vec<Bytes> = Vec::new();
+    let mut held = 0;
+    loop {
+        let (last, aborted) = match rx.recv().await {
+            Some(In::Data(b)) => {
+                held += b.len();
+                batch.push(b);
+                if held < WRITE_BATCH {
+                    continue;
                 }
-                None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                (false, false)
             }
+            Some(In::End) => (true, false),
+            None => (false, true),
+        };
+        let chunks = std::mem::take(&mut batch);
+        held = 0;
+        // The path is given up only after this returns, the temporary file gone with it.
+        let step = tokio::task::spawn_blocking(move || {
+            let next = if aborted {
+                upload.abort(&mut out).map(|()| None)
+            } else {
+                upload.step(&chunks, last, &mut out)
+            };
+            (next, out)
+        })
+        .await;
+        match step {
+            Ok((Ok(Some(next)), o)) => (upload, out) = (next, o),
+            Ok((Ok(None), _)) => return,
+            Ok((Err(e), _)) => return crate::log_warn!("files kind=out error={e}"),
+            Err(e) => return crate::log_error!("files kind=write task failed: {e}"),
         }
-        let n = self.cur.len().min(buf.len());
-        buf[..n].copy_from_slice(&self.cur.split_to(n));
-        Ok(n)
     }
 }
 
@@ -445,7 +507,8 @@ async fn helper(
     out_tx: mpsc::Sender<Bytes>,
 ) {
     let fail = |why: String| Head::Err(FsErr::Io(why));
-    let cancellable = matches!(req, Req::Search { .. });
+    // What changes nothing is stopped when its request ends.
+    let cancellable = !matches!(req, Req::Write { .. } | Req::Delete { .. });
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -490,7 +553,7 @@ async fn helper(
         let mut out = BufReader::new(stdout);
         let mut line = String::new();
         let mut head_tx = Some(head_tx);
-        // A search answers only at its end. When the request ends first (the client left) nobody wants the
+        // A stat, read, list or search answers only after its work. When the request ends first (the client left) nobody wants the
         // answer: stop the helper at once instead of letting it read the rest of the tree.
         let first = match head_tx.as_mut().filter(|_| cancellable) {
             Some(tx) => tokio::select! {

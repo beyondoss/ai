@@ -840,3 +840,104 @@ async fn a_refused_create_leaves_no_parent_directories() {
         "a refused write made directories"
     );
 }
+
+/// A write that is sure to hold its path's lock: its first bytes are enough to be staged, so its temporary file
+/// appears in `parent`, and the rest is never sent until the caller sends it.
+async fn holding(a: std::net::SocketAddr, path: &Path, parent: &Path) -> tokio::net::TcpStream {
+    let head = format!(
+        "PUT {} HTTP/1.1\r\nHost: execd\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        files_url(path),
+        BODY + 1
+    );
+    let mut sock = tokio::net::TcpStream::connect(a).await.unwrap();
+    sock.write_all(head.as_bytes()).await.unwrap();
+    sock.write_all(&blob(b'h')).await.unwrap();
+    until_file(parent, |_| {
+        names(parent).iter().any(|n| n.starts_with(".execd-"))
+    })
+    .await;
+    sock
+}
+
+async fn until_file(p: &Path, ok: impl Fn(&Path) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ok(p) {
+        assert!(Instant::now() < deadline, "waiting on {}", p.display());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// A server whose fault file makes it report each path a request waits for.
+fn reporting_waits(scratch: &Path) -> (Execd, PathBuf) {
+    let (fault, waited) = (scratch.join("fault"), scratch.join("waited"));
+    std::fs::write(&fault, format!("lock_wait={}\n", waited.display())).unwrap();
+    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    (e, waited)
+}
+
+fn waits_for(path: &Path) -> impl Fn(&Path) -> bool {
+    let line = format!("{}\n", path.display());
+    move |f| {
+        std::fs::read_to_string(f)
+            .unwrap_or_default()
+            .contains(&line)
+    }
+}
+
+/// `w/link/../f` is `other/f` to the kernel, and so to the lock.
+/// row: K4
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spelling_through_a_link_and_dot_dot_waits_for_the_files_lock() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (e, waited) = reporting_waits(scratch.path());
+    let root = std::fs::canonicalize(e.dir.path()).unwrap();
+    std::fs::create_dir_all(root.join("w")).unwrap();
+    std::fs::create_dir_all(root.join("other/sub")).unwrap();
+    std::os::unix::fs::symlink("../other/sub", root.join("w/link")).unwrap();
+    let held = holding(rest(&e).addr, &root.join("other/f"), &root.join("other")).await;
+    let second = {
+        let (r, p) = (rest(&e), root.join("w/link/../f"));
+        tokio::spawn(async move { put(&r, &p, &[], b"through-link").await })
+    };
+    until_file(&waited, waits_for(&root.join("other/f"))).await;
+    assert!(!second.is_finished() && !root.join("other/f").exists());
+    drop(held);
+    assert_won(&second.await.unwrap(), 201);
+}
+
+/// An upload waiting for `D` is not passed by a write under `D` that arrives after it.
+/// row: K5
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_is_not_overtaken_by_later_writes_under_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (e, waited) = reporting_waits(scratch.path());
+    let d = std::fs::canonicalize(e.dir.path()).unwrap().join("D");
+    std::fs::create_dir(&d).unwrap();
+    let started = Instant::now();
+    let mut first = holding(rest(&e).addr, &d.join("a"), &d).await;
+    // Small enough to be sent whole while the server, waiting for the lock, reads none of it.
+    let mut tar = Vec::new();
+    entry(&mut tar, "u", b'0', 0o644, b"x");
+    tar.extend_from_slice(&[0; 1024]);
+    let mut upload = start_upload(rest(&e).addr, &d, &tar, tar.len()).await;
+    until_file(&waited, waits_for(&d)).await;
+    let later = {
+        let (r, p) = (rest(&e), d.join("b"));
+        tokio::spawn(async move { put(&r, &p, &[], b"later").await })
+    };
+    until_file(&waited, waits_for(&d.join("b"))).await;
+    first.write_all(b"h").await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), upload.read_to_end(&mut raw))
+        .await
+        .expect("the upload answers")
+        .unwrap();
+    assert_eq!(support::http::parse(&raw).status, 204);
+    // Each step here was the lock's doing: nothing waited for an upload to be given up on.
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_won(&later.await.unwrap(), 201);
+}
