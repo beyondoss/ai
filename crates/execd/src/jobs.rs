@@ -3531,11 +3531,11 @@ impl Tailing {
 
     /// End the output past what was read: readers are shown a gap, the log an error.
     async fn lose(self: &Arc<Self>) {
+        let torn = self.torn.load(Ordering::Acquire);
         let me = self.clone();
-        let unread = proc::off_runtime(move || locked(&me.tail).unread()).await;
+        let unread = proc::off_runtime(move || locked(&me.tail).unread(torn)).await;
         // A batch that panicked may have taken bytes no file offset shows: a loss of unknown size.
-        let torn = u64::from(self.torn.load(Ordering::Acquire));
-        let lost = unread.max(torn);
+        let lost = unread.max(u64::from(torn));
         if lost == 0 {
             return;
         }

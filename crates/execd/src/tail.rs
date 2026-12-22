@@ -376,11 +376,12 @@ impl Tail {
         self.error.take()
     }
 
-    /// The bytes of the streams whose last read was refused (`execd_jobs::tail::lost_bytes`).
-    pub fn unread(&self) -> u64 {
+    /// The bytes not read of the streams whose last read was refused (`execd_jobs::tail::lost_bytes`);
+    /// of every stream when `torn`, a batch having panicked with no say which it was reading.
+    pub fn unread(&self, torn: bool) -> u64 {
         self.streams
             .iter()
-            .filter(|s| s.failed.is_some())
+            .filter(|s| torn || s.failed.is_some())
             .map(|s| {
                 let len = s.file.metadata().ok().map(|m| m.len());
                 crate::job_kernel::tail::lost_bytes(len, s.off)

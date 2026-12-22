@@ -185,13 +185,14 @@ async fn a_spool_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
 async fn a_start_whose_row_was_not_saved_says_so() {
     let state = tempfile::tempdir().unwrap();
     let s = state.path().join("ledger");
+    // Saved, and nothing said about it.
+    let other = tempfile::tempdir().unwrap();
+    let fine = Execd::start(&[("EXECD_STATE_DIR", other.path().to_str().unwrap())], &[]);
+    assert_eq!(start(&fine, "fine", "true").await.get("saved"), None);
     let e = Execd::start(&[("EXECD_STATE_DIR", s.to_str().unwrap())], &[]);
-    assert_eq!(start(&e, "fine", "true").await.get("saved"), None);
-    ended(&e, "fine").await;
     // The log cannot be opened to append, and the table cannot be written aside.
     let log = s.join("execd-jobs.log");
     let tmp = s.join("execd-jobs.json.tmp");
-    let _ = std::fs::remove_file(&log);
     std::fs::create_dir(&log).unwrap();
     std::fs::create_dir_all(tmp.join("in-the-way")).unwrap();
     assert_eq!(start(&e, "rpc", "true").await["saved"], false);
