@@ -836,7 +836,7 @@ impl Drop for Ring {
     fn drop(&mut self) {
         self.pack = None;
         if self.made && !self.keep {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            spool::remove_tree(&self.dir, "-");
         }
     }
 }
