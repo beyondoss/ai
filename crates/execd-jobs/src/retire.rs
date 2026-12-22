@@ -18,6 +18,10 @@
 //! | [`Intake::settle`] | idle only for the close it answers, with nothing else in flight, no job and no foreign work (RT2); busy reopens (RT4) |
 //! | [`Intake::commit`] | only a token whose gate never reopened, inside its lease (RT3) |
 //! | [`Intake::reopen`] | the token's gate opens; any other token is a no-op |
+//! | [`Intake::seal`] | may this execd hand over to a successor now: only with the gate open, every request in flight one a client resumes by cursor, and nothing else that only this process's memory holds (SW1); it shuts the gate in the same step (SW2) |
+//!
+//! A follow or an attach is counted like any request, and marked ([`Intake::mark_resumable`]): a swap ends
+//! it as a restart does and its client resumes by cursor, so it does not hold the swap back.
 
 // Verus takes `x = x + 1` with its overflow guard, not `+=`.
 #![allow(clippy::assign_op_pattern)]
@@ -49,6 +53,15 @@ pub enum Admit {
     Full,
 }
 
+/// The answer to "may this execd seal now".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seal {
+    /// Intake is shut under `token` ([`Intake::reopen`] opens it again).
+    Sealed { token: u64 },
+    /// Something would be lost with this process, or intake is shut already: nothing changed.
+    Busy,
+}
+
 /// The answer to a retire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -65,6 +78,8 @@ pub struct Intake {
     pub in_flight: u64,
     /// The token the next close takes.
     pub next: u64,
+    /// The requests in flight a client resumes by cursor (a follow, an attach).
+    pub resumable: u64,
 }
 
 pub open spec fn token_of(g: Gate) -> Option<u64> {
@@ -149,8 +164,9 @@ impl Intake {
             r.gate == Gate::Open,
             r.in_flight == 0,
             r.next == seed,
+            r.resumable == 0,
     {
-        Intake { gate: Gate::Open, in_flight: 0, next: seed }
+        Intake { gate: Gate::Open, in_flight: 0, next: seed, resumable: 0 }
     }
 
     /// RT1 (with [`Self::close`]): a request is admitted only through an open gate. A lease that ran out
@@ -218,6 +234,7 @@ impl Intake {
         ensures
             final(self).in_flight == if old(self).in_flight > 0 { (old(self).in_flight - 1) as u64 } else { 0 },
             final(self).gate == old(self).gate,
+            final(self).resumable == old(self).resumable,
             final(self).next == old(self).next,
     {
         if self.in_flight > 0 {
@@ -290,6 +307,67 @@ impl Intake {
         let work = if others <= u64::MAX - jobs { others + jobs } else { u64::MAX };
         let work = if work <= u64::MAX - foreign { work + foreign } else { u64::MAX };
         Verdict::Busy { work: if work == 0 { 1 } else { work } }
+    }
+
+    /// An admitted request is one its client resumes by cursor.
+    pub fn mark_resumable(&mut self)
+        ensures
+            final(self).resumable == if old(self).resumable < old(self).in_flight { (old(self).resumable + 1) as u64 } else { old(self).resumable },
+            final(self).in_flight == old(self).in_flight,
+            final(self).gate == old(self).gate,
+            final(self).next == old(self).next,
+    {
+        if self.resumable < self.in_flight {
+            self.resumable = self.resumable + 1;
+        }
+    }
+
+    /// A marked request is done: both counts drop in one step, so what is left never reads as resumable
+    /// when it is not.
+    pub fn leave_resumable(&mut self)
+        ensures
+            final(self).resumable == if old(self).resumable > 0 { (old(self).resumable - 1) as u64 } else { 0 },
+            final(self).in_flight == if old(self).in_flight > 0 { (old(self).in_flight - 1) as u64 } else { 0 },
+            final(self).gate == old(self).gate,
+            final(self).next == old(self).next,
+    {
+        if self.resumable > 0 {
+            self.resumable = self.resumable - 1;
+        }
+        self.leave();
+    }
+
+    /// SW1, SW2: whether this process may seal for a successor now. `held` counts what only its memory
+    /// holds beyond the requests (an open piped stdin, an owed callback). It may, exactly when the gate is
+    /// open, every request in flight is resumable and `held` is zero; the gate then shuts in the same step,
+    /// so nothing is admitted that the exit would cut.
+    pub fn seal(&mut self, now: u64, held: u64) -> (r: Seal)
+        ensures
+            r is Sealed ==> (old(self).gate == Gate::Open || expired(old(self).gate, now))
+                && old(self).in_flight <= old(self).resumable
+                && held == 0
+                && r->Sealed_token == old(self).next
+                && final(self).gate == (Gate::Closing { token: old(self).next }),
+            // Completeness: an open, quiet server is always sealed.
+            (old(self).gate == Gate::Open || expired(old(self).gate, now))
+                && old(self).in_flight <= old(self).resumable && held == 0 ==> r is Sealed,
+            r is Busy ==> *final(self) == *old(self),
+            final(self).in_flight == old(self).in_flight,
+            final(self).resumable == old(self).resumable,
+    {
+        let open = match self.gate {
+            Gate::Open => true,
+            Gate::Retired { until, .. } => now >= until,
+            _ => false,
+        };
+        let cut = !cfg!(feature = "mut_seal_cuts_requests") && self.in_flight > self.resumable;
+        if !open || cut || held != 0 {
+            return Seal::Busy;
+        }
+        let token = self.next;
+        self.next = if self.next < u64::MAX { self.next + 1 } else { 0 };
+        self.gate = Gate::Closing { token };
+        Seal::Sealed { token }
     }
 
     /// RT3: the host is deleting the server. True only for a token whose gate has stayed shut since its
@@ -461,6 +539,28 @@ mod tests {
             Gate::Closing { token: t2 },
             "a stale settle opens nothing"
         );
+    }
+
+    /// SW1 (red under `mut_seal_cuts_requests`): a request that would die with the process holds the
+    /// seal back; a follow does not; a sealed intake admits nothing until it reopens.
+    #[test]
+    fn a_seal_waits_for_what_the_exit_would_cut() {
+        let mut i = Intake::new(1);
+        assert_eq!(i.enter(0, None), Admit::In); // a follow
+        i.mark_resumable();
+        assert_eq!(i.enter(0, None), Admit::In); // a one-shot
+        assert_eq!(i.seal(0, 0), Seal::Busy);
+        assert_eq!(i.gate, Gate::Open);
+        i.leave();
+        assert_eq!(i.seal(0, 1), Seal::Busy, "state only memory holds");
+        let token = 1; // the first token of this intake
+        assert_eq!(i.seal(0, 0), Seal::Sealed { token });
+        assert_eq!(i.enter(0, None), Admit::Retiring);
+        assert_eq!(i.seal(0, 0), Seal::Busy, "sealed already");
+        assert!(i.reopen(token));
+        i.leave_resumable();
+        assert_eq!((i.in_flight, i.resumable), (0, 0));
+        assert_eq!(i.enter(0, None), Admit::In);
     }
 
     /// RT4: the liveness partner. A held token commits; a stale reopen opens nothing.

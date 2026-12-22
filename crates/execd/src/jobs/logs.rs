@@ -1314,6 +1314,7 @@ mod tests {
             tails: tail::Hub::new().unwrap(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             restarting: std::sync::atomic::AtomicBool::new(false),
+            drain: None,
             groups: proc::Groups::new(false),
             client: tokio::sync::OnceCell::new(),
             epoch: std::time::Instant::now(),

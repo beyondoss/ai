@@ -118,6 +118,10 @@ fn not_found() -> ApiError {
 /// is refused by the RPC, so the ops that run nothing carry a placeholder, as the clients do).
 pub(super) async fn rpc(call: &Call, mut req: Request, job: Value) -> Resp {
     req.job = Some(job);
+    // Only an attach: the `logs` op gives its count back with it (L5), and REST's `logs` is one document.
+    if req.job.as_ref().is_some_and(|j| j["op"] == "attach") {
+        req.hold = call.hold.clone();
+    }
     req.beat = http::beat_of(&call.parts.headers, call.ctx.opts.heartbeat);
     jobs::serve(&call.ctx, req).await
 }

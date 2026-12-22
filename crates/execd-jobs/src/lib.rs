@@ -1767,6 +1767,11 @@ pub proof fn lemma_admit_peer_complete(cred: PeerCred, e: Expected)
 }
 
 /// The keeper protocol's version, which the keeper's `Ready` says and execd knows.
+///
+/// **Before changing it:** an execd that meets a keeper of another version hangs its terminal up, and a
+/// terminal's keeper outlives a restart and a binary swap (`execd/src/swap.rs`). The successor cannot
+/// see this before it takes over, so a release that changes this number must not be swapped in: it ends
+/// every open terminal. Teach execd the old version too, or roll that release out by replacing sandboxes.
 pub const KEEPER_VERSION: u8 = 1;
 
 /// What answered execd's connect to a terminal's keeper: whom it was (`peer`) and, if it was admitted

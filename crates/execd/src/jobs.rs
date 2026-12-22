@@ -319,11 +319,25 @@ impl Jobs {
     /// [`crate::ledger`]'s file complete — a retention sweep's one pass and a restart's (`jobs::recover`)
     /// — where the cost is one write per sweep, not per life change, and an execd that knows nothing of
     /// the log still reads the file.
-    pub fn save_whole(&self) {
-        if !self.ledger.enabled() {
-            return;
+    pub fn save_whole(&self) -> bool {
+        !self.ledger.enabled() || self.ledger.save_whole(|| self.entries())
+    }
+
+    /// What of the jobs only this process's memory holds, so that a successor would lose it: each open
+    /// piped stdin (the job would read its end) and each callback owed.
+    pub(crate) fn held_in_memory(&self) -> u64 {
+        let cells = locked(&self.map).all();
+        let mut held = 0;
+        for (_, cell) in cells {
+            let j = locked(&cell);
+            if !j.removed && j.notifier.owes() {
+                held += 1;
+            }
+            if !j.k.ended() && j.stdin.as_ref().is_some_and(|s| s.is_open_pipe()) {
+                held += 1;
+            }
         }
-        self.ledger.save_whole(|| self.entries());
+        held
     }
 
     /// [`Self::save`] for a keyed start's claim: durable, and how it came out (K10). Blocking; a start
@@ -1557,6 +1571,13 @@ impl JobStdin {
         })
     }
 
+    /// A pipe this process holds the write end of, not yet closed. A terminal's is its keeper's.
+    fn is_open_pipe(&self) -> bool {
+        self.term.is_none()
+            && !self.dead.is_cancelled()
+            && self.pipe.try_lock().map_or(true, |p| p.is_some())
+    }
+
     /// A terminal's input, which its keeper has applied `written` bytes of.
     fn terminal(link: Arc<term::Link>, written: u64) -> Arc<Self> {
         Arc::new(Self {
@@ -2060,6 +2081,10 @@ async fn serve_op(
             // Today's order, kept only as the mutant that proves the window is real: the count is
             // taken here, after the decision, where a sweep can run between the two.
             let watching = watching.unwrap_or_else(|| Watching::new(ctx, &cell));
+            // A swap ends this stream as a restart does, and the client attaches again by offset.
+            if let Some(hold) = req.hold.as_ref().and_then(std::sync::Weak::upgrade) {
+                hold.resumable();
+            }
             let (resp, out) = http::stream_response();
             tokio::spawn(stream_job(
                 ctx.clone(),

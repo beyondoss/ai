@@ -259,6 +259,9 @@ mut_retire_counts_before_close = [
 mut_hold_uncounted = [
   "beyond-execd-jobs/mut_hold_uncounted",
 ] # a job handed off by an admitted request is not counted (RT5)
+mut_seal_cuts_requests = [
+  "beyond-execd-jobs/mut_seal_cuts_requests",
+] # a swap seals over a request in flight (SW1)
 mut_commit_ignores_token = [
   "beyond-execd-jobs/mut_commit_ignores_token",
 ] # a commit is granted whatever the gate holds (RT3)
@@ -606,6 +609,7 @@ beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
 beyond-execd-ring = { path = "../execd-ring", version = "0.1.0" }
 # The heartbeat, the one-shot's first answer and a job's signal scope (`execd::wire_kernel`), written inside `verus!`.
 beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
+beyond-handoff = { git = "https://github.com/beyondoss/handoff", rev = "572871f6c199e9af5ea09be9ed3ce2e6df871134" }
 bytes.workspace = true
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }

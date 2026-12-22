@@ -837,15 +837,15 @@ impl Ledger {
     /// file is the table and the log is empty after it. A sweep writes whole because its unlinks follow
     /// this write and the order is only safe when the ledger it leaves is the table itself. Best effort,
     /// as [`Self::save`].
-    pub fn save_whole(&self, snapshot: impl FnOnce() -> Vec<Entry>) {
-        let Some(dir) = &self.dir else { return };
+    pub fn save_whole(&self, snapshot: impl FnOnce() -> Vec<Entry>) -> bool {
+        let Some(dir) = &self.dir else { return true };
         let mut st = crate::proc::locked(&self.state);
         if st.forgotten {
-            return;
+            return false;
         }
         let rows = snapshot();
         st.marks.note(&rows);
-        self.whole(dir, &mut st, false, &rows);
+        self.whole(dir, &mut st, false, &rows)
     }
 
     /// The server is going away and kills every group: the table is empty, and both files say so.
@@ -1108,6 +1108,33 @@ impl Rows {
             .collect();
         (rows, self.saved)
     }
+}
+
+/// The saved rows of the ledger in `dir`, read and nothing else, for a successor to judge before it takes
+/// over: where [`Ledger::load`] starts empty over a table it cannot parse, this refuses.
+pub(crate) fn read_strict(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    let read = |name: &str| match fs::read(dir.join(name)) {
+        Ok(b) => Ok(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    };
+    let bytes = read(FILE)?;
+    let rows = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        match serde_json::from_slice::<File>(&bytes) {
+            Ok(f) if f.version == VERSION => f.jobs,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "this execd cannot read the jobs ledger",
+                ));
+            }
+        }
+    };
+    let mut rows = Rows::of(rows, Marks::default());
+    replay(&read(LOG)?, (bytes.len() as u64, crc32(&bytes)), &mut rows);
+    Ok(rows.entries().0)
 }
 
 /// Apply the log's records to `rows`, and return the bytes of the log after its header (what the fold's
