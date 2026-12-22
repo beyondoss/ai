@@ -3182,8 +3182,10 @@ mod tests {
         let (first, cursor) = read_once(&ctx, None, Some(2), None).await;
         assert!(first.iter().any(|e| e["line"] == "a"), "{first:?}");
         for name in ["j0", "j1"] {
-            let cell = locked(&ctx.jobs.map).remove(&("s".into(), name.into()));
-            locked(&cell.expect("there")).removed = true;
+            let mut map = locked(&ctx.jobs.map);
+            let cell = map.get(&("s".into(), name.into())).cloned().expect("there");
+            assert_eq!(map.take(&[(("s".into(), name.into()), cell.clone())]).len(), 1);
+            locked(&cell).removed = true;
         }
         let (next, cursor) = read_once(&ctx, Some(cursor), None, None).await;
         assert_eq!(next.len(), 1, "{next:?}");
