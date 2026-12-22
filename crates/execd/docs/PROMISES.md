@@ -1,0 +1,144 @@
+# What execd promises
+
+The rulebook of [SIMULATION.md](SIMULATION.md): models and simulation judge these promises by these
+names. **Always** is judged on a whole run. **After calm** is judged once faults have stopped and a
+stated time has passed.
+
+Each promise lists what it assumes about the world, who in the code enforces that assumption, and
+what would show it false today: a test, a model property or a proof. **Nothing** means nothing.
+Unqualified files are under `crates/execd/`. "Oracle" is the function in
+`crates/execd-sim/src/oracle.rs` that judges a simulated history. No director writes histories yet, so
+today the oracle judges only handwritten and generated ones.
+
+|     | Promise                                                                                                   | Kind       | Oracle                            |
+| --- | --------------------------------------------------------------------------------------------------------- | ---------- | --------------------------------- |
+| P1  | A job that runs is supervised: it is listed running while it has processes, and ended once it has none    | after calm | `p1_supervised`                   |
+| P2  | An accepted stop kills, or names the survivors                                                            | after calm | `p2_stop_kills`                   |
+| P3  | Every output byte served is the byte the job wrote at that offset; anything missing is a declared gap     | always     | `p3_output`                       |
+| P4  | A keyed start runs at most once, across retries and restarts, until a removal frees its key               | always     | `p4_runs_once`                    |
+| P5  | A file read returns the latest completed write, or one that overlapped it; an older value never returns   | always     | `p5_p6_files`                     |
+| P6  | An operation answered with an error says what it changed and will change, and changes nothing else, later | always     | `p5_p6_files`, `p6_refused_start` |
+| P7  | execd answers `/livez`, and whatever waits on nothing another holds, within a bound, and does not die     | always     | `p7_answers`                      |
+| P8  | Nothing execd contains leaks: processes, cgroups, descriptors, threads, files, in-flight counts           | after calm | `p8_leaks`                        |
+| P9  | One scope never sees or touches another's jobs, unless the embedder grants it                             | always     | `p9_scopes`                       |
+| P10 | A lost job, status or callback is reported to a caller, not only to a log                                 | always     | `p10_loss`                        |
+
+## P1: a job that runs is supervised
+
+"Accepted" means execd has begun it, whether or not the client stayed for the answer.
+
+| Assumes                                                    | Enforced by                                                                                   | Shown false by                                                                                                                            |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| A start that spawned reaches its supervisor, client or no  | `jobs::owned` and `committed` (`src/jobs.rs`)                                                 | `job_model` O1 (`mut_op_in_handler`); `tests/faults.rs` `a_start_whose_client_leaves_after_the_spawn_is_still_supervised`                 |
+| After a restart every live group is watched again          | `execd_jobs::recover` (Verus, R2), `supervise_adopted`                                        | `job_model` `CRASHES` P1; `tests/restart.rs` `a_killed_execds_jobs_are_in_the_next_ones_table_with_their_status`                          |
+| A spawn cut off before its save leaves nothing running     | keyed: `recover`'s `KillMarked` (K11); unkeyed: the cgroup sweep, `orphan_action` (Verus, F5) | `job_model` `CRASHES` P1 (`mut_fence_orphan_survives`); `tests/job_fence.rs` `a_restart_adopts_the_job_cgroup_and_kills_one_nobody_names` |
+| **The job has a cgroup** (for an unkeyed start cut off so) | **nothing** on a host where none can be made: the row was never written, and nothing names it | **nothing**                                                                                                                               |
+| A job's end is noticed once its group empties              | the supervisor; `proc::job_gone` or the cgroup's `populated`                                  | `tests/job_escape.rs`, `tests/job_fence.rs`; `job_model` takes noticing as fair                                                           |
+
+## P2: an accepted stop kills, or names the survivors
+
+Accepted: answered, or the job got the stop's signal. A stop execd died before either owes nothing.
+
+| Assumes                                   | Enforced by                                           | Shown false by                                                                                                                                                  |
+| ----------------------------------------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SIGKILL` follows `SIGTERM`, client or no | `jobs::owned`                                         | `job_model` O2; `tests/faults.rs` `a_kill_whose_client_leaves_during_the_grace_still_kills`, `a_rest_delete_whose_client_leaves_during_the_grace_still_deletes` |
+| A stop before the spawn is not lost       | `step`'s `stop_owed` (Verus), `await_owed`            | `job_model` S1 (`mut_stop_owed_dropped`)                                                                                                                        |
+| Every process of the job is found         | `cgroup.kill`; unfenced, the group and the job's mark | `tests/job_escape.rs`, `tests/job_fence.rs`; unfenced, a process that leaves the group and clears its environment: **nothing**                                  |
+| Survivors are named                       | `stop_jobs`, `proc::job_members`                      | `tests/rest_jobs_lifecycle.rs` `stop_reports_the_survivors_it_could_not_kill`                                                                                   |
+
+## P3: served bytes are the job's bytes
+
+About a job's output. A gap is an answer that starts past the offset asked.
+
+| Assumes                                             | Enforced by                                           | Shown false by                                                                                    |
+| --------------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Offsets and eviction are right                      | `execd_ring` (Verus, R1 to R6)                        | Verus; the differential test in `src/ring.rs`                                                     |
+| **A job only appends to its output**                | **nothing**: it can reopen `/dev/stderr` and truncate | **nothing**                                                                                       |
+| Every byte written reaches the ring                 | the tail (`src/tail.rs`)                              | `tests/faults.rs` `output_past_one_batch_keeps_its_order_and_every_byte`, `tests/pipe_backlog.rs` |
+| A read error is not the end of the output           | **nothing**: it counts as end of file                 | **nothing**                                                                                       |
+| A restart keeps offsets                             | `execd_jobs::resume`, `replay_skip` (Verus, X1 to X3) | `tests/restart.rs` `a_client_resumes_at_its_offset_across_a_crash_with_no_gap`                    |
+| A failed journal append does not corrupt the replay | **nothing**: the journal has no checksum              | **nothing**                                                                                       |
+| An ended job's output is on disk before its row     | `sync_output`                                         | `tests/ledger_durability.rs` `an_ended_row_is_never_durable_before_its_output`                    |
+| A terminal's keeper loses nothing                   | `keeper::step` (Verus)                                | `tests/keeper_model.rs`, `tests/pty.rs`                                                           |
+
+## P4: a keyed start runs once
+
+| Assumes                                | Enforced by                                                      | Shown false by                                                                                                           |
+| -------------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| A key in use replays its job           | `start_decision` under the table's lock (Verus)                  | `job_model` K1 to K4; `tests/startkey.rs`; `tests/rest_jobs_lifecycle.rs` `concurrent_starts_with_one_key_spawn_once`    |
+| The claim is on disk before the spawn  | `launch` (Verus, K10), `Ledger::claim`                           | `job_model` K10; `tests/startkey.rs` `a_claim_that_cannot_be_saved_refuses_the_start_and_its_retry_runs`                 |
+| A claim cut off is never spawned again | `recover` (Verus, K9)                                            | `job_model` `CRASHES` K1; `tests/startkey.rs` `a_keyed_start_claimed_and_never_saved_is_lost_and_its_retry_never_spawns` |
+| A keyed job is never reaped            | the retention's veto (`src/jobs.rs`)                             | `tests/retention.rs` `a_keyed_job_replays_after_every_deadline`                                                          |
+| **The ledger survives the restart**    | the embedder's choice of `EXECD_STATE_DIR`; without one, nothing | `tests/ledger_durability.rs` `a_power_loss_keeps_the_jobs_and_an_ended_jobs_output` (a ledger on a disk)                 |
+
+## P5: an older value never returns
+
+About writes made through execd. A writer outside it, a job included, is not one: a conditional
+write can overwrite its change (`tests/file_commit_model.rs`, K4e, documented).
+
+| Assumes                                                      | Enforced by                                    | Shown false by                                                                                              |
+| ------------------------------------------------------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| One conditional write wins                                   | the path lock and `file_kernel::decide`        | `tests/file_commit_model.rs`; `tests/rest_files_races.rs` `same_if_match_has_one_winner`                    |
+| A write is all or nothing                                    | a temporary and a rename (`src/rest/fsops.rs`) | `tests/rest_files_races.rs` `unconditional_write_racing_if_match_never_tears`                               |
+| A write inside a live upload waits for it                    | `src/rest/pathlock.rs`                         | `tests/rest_files_races.rs` `a_write_inside_a_live_upload_waits_for_its_commit`; `file_commit_model` (lock) |
+| Two spellings of one file take one lock                      | **nothing** for `..` after a link              | **nothing**                                                                                                 |
+| Arbitrary interleavings of write, delete, upload and restart | no kernel                                      | **nothing** (an `upload_model` is planned)                                                                  |
+
+## P6: an error says what changed
+
+An error that names no path claims it changed none and will change none.
+
+| Assumes                                     | Enforced by                                                                             | Shown false by                                                                                                                         |
+| ------------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| A refused or dropped upload changes nothing | staging, then apply (`src/rest/archive.rs`)                                             | `tests/rest_files_races.rs` `corrupt_tar_is_400_invalid_archive_and_leaves_nothing`, `dropped_upload_leaves_existing_target_unchanged` |
+| A partial apply says so                     | `apply_disk_full`                                                                       | `tests/rest_disk_full.rs` `put_archive_that_runs_out_while_applying_says_it_is_partial`                                                |
+| An apply that answered an error is over     | **nothing**: its journal is rolled forward at a later start, and only the `507` says so | **nothing**                                                                                                                            |
+| A start answered with an error never runs   | `ClaimGuard`, the error paths of `start_job`                                            | `tests/faults.rs`, `tests/rest_jobs_lifecycle.rs` `a_start_that_cannot_spawn_is_500_spawn_failed_and_leaves_no_job`                    |
+
+## P7: execd answers
+
+Widened from `/livez` alone: an execd that answers its probe while every file operation waits is not
+answering. A request that waits on what another job or client holds (a path lock) is not covered.
+
+| Assumes                                      | Enforced by                                         | Shown false by                                                                                                          |
+| -------------------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| No disk write blocks the runtime             | writes on their own threads                         | `tests/faults.rs` `a_stuck_output_write_does_not_stall_an_unrelated_caller` (holds before the job's lock, not under it) |
+| No lock is held across disk I/O              | **nothing**: the job's cell lock is                 | **nothing**                                                                                                             |
+| No request's computation is unbounded        | **nothing** (archive path checks, recursive delete) | **nothing**                                                                                                             |
+| Slow clients do not use up the blocking pool | **nothing**                                         | **nothing**                                                                                                             |
+| Descriptors running out is answered          | the accept loop's shedding                          | `tests/faults.rs` `a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`                                |
+| Something restarts an execd that stops       | what runs execd, outside this repository            | **nothing** here                                                                                                        |
+
+## P8: nothing leaks
+
+Not leaks: what execd documents it cannot contain, a streamed command's or an unfenced job's process
+that leaves its group.
+
+| Assumes                                | Enforced by                                   | Shown false by                                                                                          |
+| -------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| A mixed workload returns to its start  | each owner's release                          | `tests/baseline.rs` `execd_returns_to_its_starting_state_after_a_mixed_workload`; `tests/reaper.rs`     |
+| In-flight counts return to zero        | `execd_jobs::retire` (Verus), `src/admit.rs`  | `tests/inflight_model.rs`; `tests/rest_inflight_job.rs`                                                 |
+| A spool that cannot be removed is seen | a log line and the next start's sweep         | `tests/cleanup.rs` `a_spool_that_cannot_be_removed_is_logged_with_its_mark_and_swept_at_the_next_start` |
+| Work stops when its client leaves      | per operation; **nothing** for list and stat  | **nothing** for them                                                                                    |
+| No thread blocks for good              | **nothing** (a FIFO opened by search or list) | **nothing**                                                                                             |
+
+## P9: scopes
+
+Jobs only: files are one filesystem. The embedder's grant is the one way to read another scope's logs.
+
+| Assumes                                   | Enforced by                                 | Shown false by                                                                                                                       |
+| ----------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Every lookup is within the caller's scope | `Table::{get, in_scope}`, `visible` (Verus) | `job_model` J2 (`mut_scope_ignored`); `tests/jobtable.rs`; `tests/logs_scope.rs` `without_a_grant_a_request_sees_only_its_own_scope` |
+| The caller's scope is its own             | the embedder's authorizer                   | `tests/auth_matrix.rs` (that it runs first, not what it grants)                                                                      |
+
+## P10: a loss is said
+
+A status of `-1` says it was lost. A job ended and neither kept nor keyed is reaped by the retention:
+that is expiry, not loss.
+
+| Assumes                              | Enforced by                                                            | Shown false by                                                                                          |
+| ------------------------------------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| A lost status is `-1`, never another | `recover` (Verus, R1 to R3)                                            | `tests/restart.rs` `a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_the_lost_one` |
+| Dropped output answers as a gap      | the ring's offsets, the tombstone                                      | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                  |
+| An accepted start's row is saved     | **nothing**: a failed save is logged, and the start answers 200        | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only)   |
+| A callback survives a restart        | **nothing**: the target is not saved (documented in `ARCHITECTURE.md`) | **nothing**                                                                                             |
