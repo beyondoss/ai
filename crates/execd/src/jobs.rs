@@ -1534,7 +1534,7 @@ impl JobStdin {
         tokio::spawn(async move {
             me.pipe.lock().await.take();
             if let Some(t) = &me.term {
-                t.close().await;
+                t.close();
             }
         });
     }
@@ -1765,6 +1765,16 @@ fn hung_up(written: u64) -> Resp {
     .resp()
 }
 
+/// `503` for a terminal whose keeper is not reading. The write or resize may still be applied when it reads
+/// again; a retry of a write at the same position lands once.
+fn stalled(written: Option<u64>) -> Resp {
+    crate::log_error!(
+        "a terminal's keeper is not reading: nothing from it for {} s",
+        term::KEEPER_STALL.as_secs()
+    );
+    Refused::Stalled { written }.resp()
+}
+
 /// A write to a terminal: the keeper applies it (and counts it, so a retry across a restart of
 /// execd still lands once); this sends it and waits until the keeper says it landed, the terminal
 /// hung up, or the request's time ran out (a short write: the exact `written`). The `pipe` mutex,
@@ -1794,9 +1804,15 @@ async fn write_term(
         kernel::Plan::Apply { .. } => {}
     }
     let mut rx = stdin.written.subscribe();
-    if !link.send(&term::write_frame(job.at, data)).await {
-        return hung_up(written());
+    match link.send(term::write_frame(job.at, data)).await {
+        term::Sent::Queued => {}
+        term::Sent::Gone => return hung_up(written()),
+        term::Sent::Stalled => return stalled(Some(written())),
     }
+    // The keeper answers every write frame at once, landed or not: silence is a keeper that is not reading,
+    // which no wait for the bytes to land (the program's to decide) would tell apart.
+    let silent = tokio::time::Instant::now() + term::KEEPER_STALL;
+    let mut heard = false;
     let target = job.at.saturating_add(len);
     loop {
         if *rx.borrow_and_update() >= target {
@@ -1807,6 +1823,10 @@ async fn write_term(
                 if r.is_err() {
                     return hung_up(written());
                 }
+                heard = true;
+            }
+            () = tokio::time::sleep_until(silent), if !heard => {
+                return stalled(Some(written()));
             }
             () = stdin.dead.cancelled() => {
                 return if written() >= target {
@@ -2338,10 +2358,12 @@ async fn resize_job(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
         Resizable::HungUp => return Refused::HungUp { written: None }.resp(),
         Resizable::Yes => {}
     }
-    if let (Act::Resize { size }, Some(link)) = (act, link)
-        && !link.send(&term::resize_frame(size)).await
-    {
-        return Refused::HungUp { written: None }.resp();
+    if let (Act::Resize { size }, Some(link)) = (act, link) {
+        match link.send(term::resize_frame(size)).await {
+            term::Sent::Queued => {}
+            term::Sent::Gone => return Refused::HungUp { written: None }.resp(),
+            term::Sent::Stalled => return stalled(None),
+        }
     }
     ctx.save_jobs().await;
     http::json_response(200, &json!({ "cols": size.cols, "rows": size.rows }))
@@ -3097,7 +3119,9 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     if let (Act::Resize { size }, Some(link)) = (&act, stdin.as_ref().and_then(|s| s.term.as_ref()))
     {
         // A size asked for while the job was spawning reaches the terminal at its spawn (T1-live).
-        link.send(&term::resize_frame(*size)).await;
+        if link.send(term::resize_frame(*size)).await != term::Sent::Queued {
+            crate::log_error!("the size asked for while a terminal was starting did not reach it");
+        }
     }
     ctx.jobs.bump_activity();
     let written = ctx.save_jobs().await;

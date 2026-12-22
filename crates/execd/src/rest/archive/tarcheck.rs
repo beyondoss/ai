@@ -2,19 +2,81 @@
 //!
 //! A streaming reader of the 512-byte block format: it verifies each header's checksum, resolves each member's
 //! effective name (ustar prefix, GNU `L`/`K` long names, pax `path`/`linkpath`/`size`) and refuses the members a
-//! safe extraction cannot have: a name that is absolute, has a `..` component or is not UTF-8; a member whose path
+//! safe extraction cannot have: a name that is absolute, has a `..` component, is not UTF-8 or is one the kernel
+//! could never create (`PATH_MAX`, `NAME_MAX`); a member whose path
 //! goes through a symlink the archive itself made; a hard link to such a path or out of the archive's root;
 //! devices, fifos, sparse files and unknown member types. It works on arbitrary chunks, so the upload is checked
-//! as it streams and nothing is held but one header and the symlinks' names.
+//! as it streams and nothing is held but one header and the symlinks' names. Its work is linear in the bytes fed,
+//! and one call does no more than its chunk and one metadata member ([`META_MAX`]), so it runs between the reads
+//! of the upload on the runtime thread.
 //!
 //! [`Checker::feed`] hands back the bytes to forward to `tar -x`: a header only once it has passed, data as it
 //! arrives. The end marker is not forwarded; the caller writes its own, so what extracts is what was checked.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 const BLOCK: usize = 512;
 /// A pax or long-name member's text: more than this is not a name.
 const META_MAX: u64 = 1 << 20;
+/// `PATH_MAX` counts the NUL: the longest path a system call takes is one byte less.
+const PATH_BYTES: usize = 4095;
+/// `NAME_MAX`.
+const NAME_BYTES: usize = 255;
+
+/// The archive's symlinks as a tree of their components, so a path is checked against all of them in one walk.
+/// Flat (nodes by index), so dropping it does not recurse.
+struct Links(Vec<Node>);
+
+#[derive(Default)]
+struct Node {
+    children: HashMap<Box<str>, usize>,
+    link: bool,
+}
+
+impl Links {
+    fn new() -> Self {
+        Self(vec![Node::default()])
+    }
+
+    fn add(&mut self, path: &str) {
+        let mut at = 0;
+        for part in path.split('/') {
+            at = match self.0[at].children.get(part) {
+                Some(&next) => next,
+                None => {
+                    let next = self.0.len();
+                    self.0.push(Node::default());
+                    self.0[at].children.insert(part.into(), next);
+                    next
+                }
+            };
+        }
+        self.0[at].link = true;
+    }
+
+    /// Whether `path` itself is a symlink.
+    fn is(&self, path: &str) -> bool {
+        path.split('/')
+            .try_fold(0, |at, part| self.0[at].children.get(part).copied())
+            .is_some_and(|at| self.0[at].link)
+    }
+
+    /// Whether one of `path`'s parents is a symlink.
+    fn above(&self, path: &str) -> bool {
+        let mut at = 0;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            let Some(&next) = self.0[at].children.get(part) else {
+                return false;
+            };
+            if parts.peek().is_some() && self.0[next].link {
+                return true;
+            }
+            at = next;
+        }
+        false
+    }
+}
 
 /// Why the archive is refused.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +110,7 @@ pub(crate) struct Checker {
     block: Vec<u8>,
     meta: Vec<u8>,
     pending: Pending,
-    symlinks: HashSet<String>,
+    symlinks: Links,
 }
 
 impl Checker {
@@ -58,7 +120,7 @@ impl Checker {
             block: Vec::with_capacity(BLOCK),
             meta: Vec::new(),
             pending: Pending::default(),
-            symlinks: HashSet::new(),
+            symlinks: Links::new(),
         }
     }
 
@@ -173,7 +235,7 @@ impl Checker {
                 if size != 0 || path.is_empty() {
                     return bad("a symlink member is malformed");
                 }
-                self.symlinks.insert(path);
+                self.symlinks.add(&path);
                 0
             }
             b'1' => {
@@ -185,7 +247,7 @@ impl Checker {
                     None => text(&h[157..257])?,
                 };
                 let target = normal(&link)?;
-                if self.symlinks.contains(&target) {
+                if self.symlinks.is(&target) {
                     return bad("a hard link to a symlink");
                 }
                 self.not_through_a_link(&target)?;
@@ -207,12 +269,8 @@ impl Checker {
     /// A member whose path has a symlink of this archive's own among its parents would extract outside the
     /// tree it is in.
     fn not_through_a_link(&self, path: &str) -> Result<(), Invalid> {
-        let mut end = 0;
-        for part in path.split('/') {
-            if end > 0 && self.symlinks.contains(&path[..end - 1]) {
-                return bad("a member path goes through a symlink");
-            }
-            end += part.len() + 1;
+        if self.symlinks.above(path) {
+            return bad("a member path goes through a symlink");
         }
         Ok(())
     }
@@ -395,11 +453,17 @@ fn normal(name: &str) -> Result<String, Invalid> {
     if name.starts_with('/') {
         return bad("a member name is absolute");
     }
+    if name.trim_end_matches('/').len() > PATH_BYTES {
+        return bad("a member name is longer than a path can be");
+    }
     let mut parts = Vec::new();
     for part in name.split('/') {
         match part {
             "" | "." => {}
             ".." => return bad("a member name has a `..` component"),
+            p if p.len() > NAME_BYTES => {
+                return bad("a member name has a component longer than a file name can be");
+            }
             p => parts.push(p),
         }
     }
@@ -531,6 +595,38 @@ mod tests {
             "a boundary without an end marker reads as complete"
         );
         assert!(run(&end(), 512).unwrap().1, "an empty archive");
+    }
+
+    /// A name the kernel could never create is refused, and the longest it could is taken.
+    #[test]
+    fn a_name_no_filesystem_call_takes_is_refused() {
+        let longest = |part: usize, len: usize| {
+            let mut n = "a".repeat(part);
+            while n.len() < len {
+                n.push('/');
+                n.push_str(&"b".repeat((len - n.len()).min(200)));
+            }
+            n
+        };
+        assert!(normal(&"a".repeat(255)).is_ok());
+        assert!(normal(&"a".repeat(256)).is_err());
+        let max = longest(200, 4095);
+        assert_eq!(max.len(), 4095);
+        assert!(normal(&max).is_ok());
+        assert!(normal(&format!("{max}/")).is_ok());
+        assert!(normal(&format!("{max}x")).is_err());
+    }
+
+    /// Only a path's parents count, and a hard link sees the link itself.
+    #[test]
+    fn the_symlink_tree_answers_for_parents_and_for_the_path_itself() {
+        let mut l = Links::new();
+        l.add("a/b");
+        l.add("c");
+        assert!(l.above("a/b/x") && l.above("c/x/y"));
+        assert!(!l.above("a/b") && !l.above("a/x") && !l.above("ab/x") && !l.above(""));
+        assert!(l.is("a/b") && l.is("c"));
+        assert!(!l.is("a") && !l.is("a/b/x") && !l.is("x"));
     }
 
     #[test]

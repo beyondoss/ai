@@ -465,3 +465,150 @@ fn an_upload_and_the_writes_under_it_never_hold_the_lock_together() {
         assert!(hit.is_empty(), "{hit:?}");
     }
 }
+
+// ---- K5: an apply that is over is never replayed ----------------------------------------------------------------
+
+mod replay {
+    use super::{Checker, Model, Property};
+    use execd::file_kernel::archive_replays;
+
+    /// The disk and execd around one committed upload (`archive/journal.rs`: `finish`, `retire`, `recover`).
+    /// Each step is one the code takes, in its order; the record's removal may fail, and execd may die between any
+    /// two. The lock is held from the commit until the answer, and again by `recover` before the first request.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub struct S {
+        pub record: bool,
+        pub stage: bool,
+        /// The lock is held: no later write can run.
+        pub locked: bool,
+        pub alive: bool,
+        /// A later write to the path (a new file, or the deletion of a directory the apply made) has been
+        /// acknowledged.
+        pub newer: bool,
+        /// The stage's rename failed: the record goes first.
+        pub rename_failed: bool,
+        /// The replay undid it: a `Move` lands the upload's bytes while the stage is there, and a `Mkdir` remakes
+        /// a deleted directory whether or not it is.
+        pub overwritten: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum A {
+        /// The apply ends, applied or in an error: the stage is renamed away, or (after a failed rename, once
+        /// the record is gone) removed in place.
+        Retire,
+        RenameFails,
+        /// The background task tries to retire a stuck upload again (`journal::release`).
+        Retry,
+        /// The record is removed, or cannot be.
+        Remove(bool),
+        /// The answer goes out and the lock is released.
+        Release,
+        Write,
+        Crash,
+        /// A new execd: `recover`.
+        Start,
+    }
+
+    pub struct M;
+
+    impl Model for M {
+        type State = S;
+        type Action = A;
+
+        fn init_states(&self) -> Vec<S> {
+            vec![S {
+                record: true,
+                stage: true,
+                locked: true,
+                alive: true,
+                newer: false,
+                rename_failed: false,
+                overwritten: false,
+            }]
+        }
+
+        fn actions(&self, s: &S, out: &mut Vec<A>) {
+            if !s.alive {
+                out.push(A::Start);
+                return;
+            }
+            out.push(A::Crash);
+            if s.locked {
+                if s.stage && !s.rename_failed {
+                    out.extend([A::Retire, A::RenameFails]);
+                } else {
+                    if s.record {
+                        out.extend([A::Remove(true), A::Remove(false)]);
+                    } else if s.stage {
+                        out.push(A::Retire);
+                    }
+                    // With its record and its stage both left, the lock is held and the retirement tried again.
+                    if s.record && s.stage {
+                        out.push(A::Retry);
+                    } else {
+                        out.push(A::Release);
+                    }
+                }
+            } else if !s.newer {
+                out.push(A::Write);
+            }
+        }
+
+        fn next_state(&self, s: &S, a: A) -> Option<S> {
+            let mut n = s.clone();
+            match a {
+                A::Retire => n.stage = false,
+                A::RenameFails => n.rename_failed = true,
+                A::Retry => n.rename_failed = false,
+                A::Remove(ok) => n.record = !ok,
+                A::Release => n.locked = false,
+                A::Write => n.newer = true,
+                A::Crash => n.alive = false,
+                A::Start => {
+                    n.alive = true;
+                    n.rename_failed = false;
+                    n.locked = n.record;
+                    if n.record && archive_replays(true, n.stage) {
+                        // The roll-forward, then it is retired like any apply.
+                        n.overwritten |= n.newer;
+                    }
+                }
+            }
+            (n != *s).then_some(n)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                Property::always(
+                    "K5c a later acknowledged write is never replayed over",
+                    |_, s: &S| !s.overwritten,
+                ),
+                Property::sometimes("a record outlives its answer", |_, s: &S| {
+                    s.record && s.newer
+                }),
+            ]
+        }
+    }
+
+    pub fn red() -> (bool, bool) {
+        let c = M.checker().spawn_bfs().join();
+        (
+            c.discovery("K5c a later acknowledged write is never replayed over")
+                .is_some(),
+            c.discovery("a record outlives its answer").is_some(),
+        )
+    }
+}
+
+/// K5: whatever fails and wherever execd dies, a restart replays nothing over a write acknowledged after the upload
+/// was over, because `archive_replays` (the function `recover` calls) needs the stage.
+#[test]
+fn an_apply_that_is_over_is_never_replayed() {
+    let (overwritten, reached) = replay::red();
+    assert!(reached, "the model never leaves a record behind");
+    assert_eq!(
+        overwritten,
+        cfg!(feature = "mut_archive_replay_ignores_stage")
+    );
+}

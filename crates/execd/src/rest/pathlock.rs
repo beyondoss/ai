@@ -15,6 +15,10 @@
 //! wherever it is dropped: a job that owns one keeps the path until it has finished cleaning up, even when the
 //! request that started it is gone.
 //!
+//! A holder that cannot say when it will let go (an archive upload that could not be retired) marks its guard
+//! [`stick`](PathGuard::stick): whoever waits, or would, for a path that conflicts is refused with [`Stuck`]
+//! rather than left waiting.
+//!
 //! Fault point `lock_wait=<file>` (debug builds): a request that has to wait appends the path to `<file>` once it
 //! is waiting, so a test can observe that a request arrived and is blocked, rather than guess from time.
 
@@ -52,6 +56,34 @@ pub(crate) struct PathGuard {
     key: PathBuf,
 }
 
+impl PathGuard {
+    /// Refuse, from now until this guard is dropped, every request that would wait on its path, those already
+    /// waiting too.
+    pub(crate) fn stick(&self) {
+        let t = table();
+        t.locks().stick(&self.key);
+        t.freed.notify_waiters();
+    }
+}
+
+/// The path is held by a holder that is [stuck](PathGuard::stick).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stuck;
+
+impl From<Stuck> for super::ApiError {
+    fn from(_: Stuck) -> Self {
+        crate::log_warn!("files kind=path_stuck status=503");
+        Self::new(
+            503,
+            "path_stuck",
+            "an archive upload over this path failed and execd cannot yet retire its record (it can neither \
+             remove the record nor rename the stage; see execd's log), so a write here could later be undone; \
+             execd is retrying",
+        )
+        .retry_after(1)
+    }
+}
+
 impl Drop for PathGuard {
     fn drop(&mut self) {
         let t = table();
@@ -82,7 +114,7 @@ pub(crate) fn hold(path: &Path) -> PathGuard {
 }
 
 /// Take the write lock on `path` (absolute), waiting for every conflicting holder and earlier waiter.
-pub(crate) async fn lock(path: &Path) -> PathGuard {
+pub(crate) async fn lock(path: &Path) -> Result<PathGuard, Stuck> {
     let t = table();
     let key = key_of(path);
     let mut place = Waiting(None);
@@ -92,11 +124,18 @@ pub(crate) async fn lock(path: &Path) -> PathGuard {
         let wake = t.freed.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
-        let asked = t.locks().ask(place.0, &key);
+        let asked = {
+            let mut locks = t.locks();
+            // Its place in the queue is given up as `place` drops.
+            if locks.is_stuck(&key) {
+                return Err(Stuck);
+            }
+            locks.ask(place.0, &key)
+        };
         match asked {
             Ok(()) => {
                 place.0 = None;
-                return PathGuard { key };
+                return Ok(PathGuard { key });
             }
             Err(ticket) => place.0 = Some(ticket),
         }
@@ -177,7 +216,7 @@ mod tests {
     #[tokio::test]
     async fn a_path_waits_for_its_ancestors_and_descendants_not_its_siblings() {
         let d = Path::new("/lock-test/D");
-        let held = lock(d).await;
+        let held = lock(d).await.unwrap();
         let sibling = tokio::time::timeout(Duration::from_secs(5), lock(Path::new("/lock-test/E")))
             .await
             .expect("a sibling does not wait");
@@ -214,10 +253,10 @@ mod tests {
     #[tokio::test]
     async fn a_waiter_that_leaves_lets_the_one_behind_it_go() {
         let d = Path::new("/leave-test/D");
-        let held = lock(&d.join("a")).await;
-        let upload = tokio::spawn(async move { drop(lock(d).await) });
+        let held = lock(&d.join("a")).await.unwrap();
+        let upload = tokio::spawn(async move { drop(lock(d).await.unwrap()) });
         tokio::task::yield_now().await;
-        let behind = tokio::spawn(async move { drop(lock(&d.join("b")).await) });
+        let behind = tokio::spawn(async move { drop(lock(&d.join("b")).await.unwrap()) });
         tokio::task::yield_now().await;
         assert!(!behind.is_finished(), "a later write overtook the waiter");
         upload.abort();
@@ -228,11 +267,33 @@ mod tests {
         drop(held);
     }
 
+    /// Who waits for a stuck path, or comes to, is refused; its release ends that.
+    #[tokio::test]
+    async fn a_stuck_path_refuses_instead_of_waiting() {
+        let d = Path::new("/stuck-test/D");
+        let held = lock(d).await.unwrap();
+        let waiting = tokio::spawn(async move { lock(&d.join("a")).await.map(drop) });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        held.stick();
+        assert_eq!(waiting.await.unwrap(), Err(Stuck));
+        assert_eq!(lock(Path::new("/stuck-test")).await.err(), Some(Stuck));
+        drop(lock(Path::new("/stuck-test/E")).await.unwrap());
+        drop(held);
+        drop(lock(&d.join("a")).await.unwrap());
+    }
+
     #[tokio::test]
     async fn a_second_spelling_waits_and_the_table_empties() {
-        let g = lock(Path::new("/nonexistent-pathlock-test/x")).await;
+        let g = lock(Path::new("/nonexistent-pathlock-test/x"))
+            .await
+            .unwrap();
         let waiter = tokio::spawn(async move {
-            drop(lock(Path::new("/nonexistent-pathlock-test/./x")).await);
+            drop(
+                lock(Path::new("/nonexistent-pathlock-test/./x"))
+                    .await
+                    .unwrap(),
+            );
         });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());

@@ -2,19 +2,24 @@
 //!
 //! One file per upload in `<state dir>/archive/`, written before the upload's first byte is staged (so a crash
 //! mid-upload leaves a record to clean the stage by) and rewritten, atomically and durably, with the apply's list
-//! of steps once the archive is staged and checked. A journal with steps is a decision: the steps are applied
-//! (live, or by [`recover`] on the next start) until none is left to apply, then the stage and the journal go.
-//! A journal without steps only says "remove this stage". Without a state directory there is no journal: a crash
-//! mid-apply then leaves the apply as far as it got (the jobs ledger has the same optional home).
+//! of steps once the archive is staged and checked. A journal with steps is a decision: a crash from there on is
+//! rolled forward by [`recover`] on the next start. **Only a crash**: an apply that ends, applied or in an error,
+//! is over, and [`retire`] renames its stage away before anything else happens, which is what makes the record
+//! inert even if it cannot be removed ([`crate::file_kernel::archive_replays`]). A journal without steps only
+//! says "remove this stage". With a state directory, an upload that cannot be journaled is refused. Without one
+//! there is no journal: a crash mid-apply then leaves the apply as far as it got (the jobs ledger has the same
+//! optional home).
 //!
 //! The steps are idempotent: `Mkdir` is `mkdir -p`, and `Move` skips a source that is already gone (it was moved
 //! before the crash). They run as the run-as identity, through the same helper commands run through.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::PathGuard;
 use crate::Ctx;
 use crate::proc::{self, Pg};
 
@@ -33,6 +38,7 @@ struct Record {
     steps: Option<Vec<Step>>,
 }
 
+#[derive(Clone)]
 pub(super) struct Journal {
     file: PathBuf,
     lock: PathBuf,
@@ -44,17 +50,20 @@ fn dir(state: &Path) -> PathBuf {
 }
 
 impl Journal {
-    /// Record that `stage` exists. `None` without a state directory, or when the record cannot be written
-    /// (logged: the upload goes on without a crash record rather than fail for a missing nicety).
-    pub(super) fn begin(ctx: &Ctx, lock: &Path, stage: &Path) -> Option<Self> {
+    /// Record that `stage` exists. `Ok(None)` without a state directory; `Err` when the record cannot be written,
+    /// and then there is no upload: nothing is ever committed without its journal. Blocks.
+    pub(super) fn begin(
+        state: Option<&Path>,
+        lock: &Path,
+        stage: &Path,
+    ) -> std::io::Result<Option<Self>> {
         static N: AtomicU64 = AtomicU64::new(0);
-        let dir = dir(ctx.opts.state_dir.as_deref()?);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let Some(state) = state else { return Ok(None) };
+        let dir = dir(state);
         let file = dir.join(format!(
-            "{}-{nanos}-{}.json",
+            "{}-{}-{}.json",
             std::process::id(),
+            nanos(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
         let j = Self {
@@ -62,19 +71,15 @@ impl Journal {
             lock: lock.to_path_buf(),
             stage: stage.to_path_buf(),
         };
-        match std::fs::create_dir_all(&dir).and_then(|()| j.write(None, false)) {
-            Ok(()) => Some(j),
-            Err(e) => {
-                crate::log_error!(
-                    "archive journal cannot be written dir={}: {e}",
-                    dir.display()
-                );
-                None
-            }
-        }
+        std::fs::create_dir_all(&dir).and_then(|()| j.write(None, false))?;
+        Ok(Some(j))
     }
 
-    /// The decision: from here the apply rolls forward, however execd ends.
+    pub(super) fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// The decision: from here an apply that execd dies in is rolled forward. Blocks.
     pub(super) fn commit(&self, steps: &[Step]) -> std::io::Result<()> {
         self.write(Some(steps.to_vec()), true)
     }
@@ -99,29 +104,222 @@ impl Journal {
         }
         Ok(())
     }
+}
 
-    /// The upload is over, applied or abandoned: drop the record.
-    pub(super) fn remove(&self) {
-        forget(&self.file);
+pub(super) fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// The name a stage is renamed to once its upload is over.
+fn retired(stage: &Path) -> PathBuf {
+    let mut s = stage.as_os_str().to_owned();
+    s.push(".done");
+    s.into()
+}
+
+/// Whether a path is certainly gone.
+fn gone(p: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What [`retire`] could not do.
+pub(super) struct Retired {
+    /// The journal is still there **and so is its stage**: a restart would run it, so the path's lock must not be
+    /// released (nothing may be written that the replay would undo).
+    pub replayable: bool,
+}
+
+/// End an upload, however it went: rename its stage away (from here its record replays nothing), remove it, and
+/// remove the record. A crash at any point leaves nothing a restart would run, and what is left it cleans. If the
+/// rename fails, the record goes first and the stage only after it. Blocks.
+pub(super) fn retire(stage: &Path, record: Option<&Path>) -> Retired {
+    use std::io::ErrorKind::NotFound;
+    let done = retired(stage);
+    let renamed = match if crate::fault::at("archive_stage_retire").is_some() {
+        Err(std::io::Error::other("fault archive_stage_retire"))
+    } else {
+        std::fs::rename(stage, &done)
+    } {
+        Ok(()) => true,
+        Err(e) if e.kind() == NotFound => true,
+        Err(e) => {
+            crate::log_error!(
+                "archive stage cannot be renamed stage={}: {e}",
+                stage.display()
+            );
+            false
+        }
+    };
+    if renamed {
+        // Durable before the answer goes out: the record must not outlive a stage that comes back.
+        if let Some(parent) = stage.parent()
+            && let Err(e) = std::fs::File::open(parent).and_then(|d| d.sync_all())
+        {
+            crate::log_error!("archive stage parent cannot be synced: {e}");
+        }
+        if crate::fault::at("archive_retire").is_some_and(|v| v == "exit") {
+            crate::log_error!("fault archive_retire=exit: exiting with the stage renamed");
+            std::process::exit(86);
+        }
+        remove_stage(&done);
+    }
+    let record_left = record.is_some_and(|file| {
+        let removed = if crate::fault::at("archive_record_remove").is_some() {
+            Err(std::io::Error::other("fault archive_record_remove"))
+        } else {
+            std::fs::remove_file(file)
+        };
+        match removed {
+            Ok(()) => false,
+            Err(e) if e.kind() == NotFound => false,
+            Err(e) => {
+                crate::log_error!(
+                    "archive journal cannot be removed file={}: {e}",
+                    file.display()
+                );
+                true
+            }
+        }
+    });
+    if !renamed && !record_left {
+        remove_stage(stage);
+    }
+    Retired {
+        replayable: record_left && !renamed,
     }
 }
 
-/// The exit status of the apply script when a step failed after something of this run had taken effect (an
-/// earlier step, or the directories a failed `mkdir -p` made before it ran out): the target is no longer as it
-/// was. A failure with nothing made exits 1.
-pub(super) const EXIT_PARTIAL: i32 = 3;
+/// Where in the target a step writes.
+fn lands(s: &Step) -> &str {
+    match s {
+        Step::Mkdir { path } => path,
+        Step::Move { to, .. } => to,
+    }
+}
 
-/// The arguments of the `sh` that applies `steps`: one `sh` over a chunk, its arguments the steps.
+/// Whether a step's effect is in place, read from the disk (the stage must still be there).
+fn in_place(s: &Step) -> bool {
+    match s {
+        Step::Mkdir { path } => Path::new(path).is_dir(),
+        Step::Move { from, to } => gone(Path::new(from)) && !gone(Path::new(to)),
+    }
+}
+
+/// What is in place of an apply that failed: the paths written and the paths not, each in the order of the steps
+/// (the first of `not_applied` is the one that failed).
+#[derive(Debug, Default)]
+pub(super) struct Report {
+    pub applied: Vec<String>,
+    pub not_applied: Vec<String>,
+}
+
+fn report(steps: &[Step]) -> Report {
+    let mut r = Report::default();
+    for s in steps {
+        let to = lands(s).to_string();
+        if in_place(s) {
+            r.applied.push(to);
+        } else {
+            r.not_applied.push(to);
+        }
+    }
+    r
+}
+
+/// How an apply ended in an error.
+pub(super) enum ApplyError {
+    /// A step failed; the shell's stderr.
+    Step(String),
+    /// The shell could not be run.
+    Spawn(std::io::Error),
+}
+
+/// An apply that ended in an error, with what it left.
+pub(super) struct Failed {
+    pub error: ApplyError,
+    pub report: Report,
+    /// The upload could not be retired yet: its path is still locked, and until it is a restart runs it.
+    pub kept: bool,
+}
+
+/// Run `steps` and end the upload: applied or not, its stage and record go and the lock is released. A failed apply
+/// is **over**: nothing runs the rest later.
+pub(super) async fn finish(
+    ctx: &Ctx,
+    stage: PathBuf,
+    record: Option<PathBuf>,
+    steps: std::sync::Arc<Vec<Step>>,
+    lock: PathGuard,
+) -> Result<(), Failed> {
+    let failed = apply(ctx, &steps).await.err();
+    if failed.is_some() && crate::fault::at("archive_failed").is_some_and(|v| v == "exit") {
+        crate::log_error!("fault archive_failed=exit: exiting with the failure undecided");
+        std::process::exit(86);
+    }
+    let broke = failed.is_some();
+    let ended = tokio::task::spawn_blocking(move || {
+        // Read while the stage is there: it is the evidence.
+        let report = broke.then(|| report(&steps));
+        let r = retire(&stage, record.as_deref());
+        release(lock, &r, stage, record);
+        (report.unwrap_or_default(), r)
+    })
+    .await;
+    // A cleanup that panicked: nothing is known to be retired.
+    let (report, retired) = ended.unwrap_or_else(|e| {
+        crate::log_error!("archive cleanup did not run: {e}");
+        (Report::default(), Retired { replayable: true })
+    });
+    match failed {
+        None => Ok(()),
+        Some(error) => Err(Failed {
+            error,
+            report,
+            kept: retired.replayable,
+        }),
+    }
+}
+
+/// Release the path's lock, unless a restart would still run this upload: then the path stays locked, refusing
+/// whoever would wait for it, while a task goes on retiring the upload. Called in the runtime or on its pool.
+pub(super) fn release(lock: PathGuard, r: &Retired, stage: PathBuf, record: Option<PathBuf>) {
+    if !r.replayable {
+        return;
+    }
+    crate::log_error!(
+        "archive upload cannot be retired: its path refuses writes until it can be stage={}",
+        stage.display()
+    );
+    lock.stick();
+    tokio::spawn(async move {
+        let mut wait = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(wait).await;
+            let (stage, record) = (stage.clone(), record.clone());
+            let retired =
+                tokio::task::spawn_blocking(move || retire(&stage, record.as_deref())).await;
+            if retired.is_ok_and(|r| !r.replayable) {
+                break;
+            }
+            wait = (wait * 2).min(RETIRE_WAIT_MAX);
+        }
+        crate::log_warn!("archive upload retired at last: its path is unlocked");
+        drop(lock);
+    });
+}
+
+/// The longest wait between tries to retire an upload.
+const RETIRE_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// The arguments of the `sh` that applies `steps`: one `sh` over a chunk, its arguments the steps. It stops at
+/// the first step that fails.
 pub(super) fn apply_args(steps: &[Step]) -> Vec<String> {
-    const SCRIPT: &str = r#"n=0
-fail() { if [ "$n" -gt 0 ]; then exit 3; fi; exit 1; }
-while [ "$#" -gt 0 ]; do
+    const SCRIPT: &str = r#"while [ "$#" -gt 0 ]; do
   case "$1" in
-    m) t=; p=$2
-       while [ -n "$p" ] && [ ! -e "$p" ] && [ ! -L "$p" ]; do t=$p; p=${p%/*}; done
-       mkdir -p -- "$2" || { if [ -n "$t" ] && [ -e "$t" ]; then n=1; fi; fail; }
-       n=1; shift 2;;
-    v) if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$3" || fail; n=1; fi; shift 3;;
+    m) mkdir -p -- "$2" || exit 1; shift 2;;
+    v) if [ -e "$2" ] || [ -L "$2" ]; then mv -T -- "$2" "$3" || exit 1; fi; shift 3;;
     *) exit 2;;
   esac
 done"#;
@@ -204,21 +402,22 @@ pub(super) async fn run_cmd(
     Ok((status?, text))
 }
 
-/// Run `steps` to completion.
-pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), String> {
+/// Run `steps` to completion, or to the first that fails.
+pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), ApplyError> {
     for chunk in steps.chunks(CHUNK) {
         match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}
-            Ok((_, why)) => return Err(why.trim().to_string()),
-            Err(e) => return Err(format!("cannot run the apply: {e}")),
+            Ok((_, why)) => return Err(ApplyError::Step(why)),
+            Err(e) => return Err(ApplyError::Spawn(e)),
         }
     }
     Ok(())
 }
 
-/// Finish what a crashed execd left: roll forward every journal that holds steps, clean the stage of every one
-/// that does not. The path of each is locked from here, before the first request, and unlocked as its upload is
-/// finished, so a request for that path waits for the end state.
+/// Finish what a crashed execd left: roll forward every journal whose apply was interrupted, clean the stage of
+/// every other. The path of each is locked from here, before the first request, and unlocked as its upload is
+/// finished, so a request for that path waits for the end state. A roll-forward that fails is over like any failed
+/// apply: it is logged with what it left, and not tried again.
 pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
     let Some(state) = ctx.opts.state_dir.as_deref() else {
         return;
@@ -255,22 +454,32 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
         let held = super::pathlock::hold(&record.lock);
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            if let Some(steps) = &record.steps {
+            let probe = record.stage.clone();
+            let present = tokio::task::spawn_blocking(move || !gone(&probe))
+                .await
+                .unwrap_or(true);
+            let steps = record.steps.unwrap_or_default();
+            let steps = if crate::file_kernel::archive_replays(!steps.is_empty(), present) {
                 crate::log_warn!(
                     "archive apply rolled forward steps={} stage={}",
                     steps.len(),
                     record.stage.display()
                 );
-                if let Err(why) = apply(&ctx, steps).await {
-                    // Kept: the next start tries again, and the failure is loud now.
-                    crate::log_error!("archive roll-forward failed file={}: {why}", file.display());
-                    return;
-                }
+                steps
+            } else {
+                Vec::new()
+            };
+            if let Err(f) = finish(&ctx, record.stage, Some(file), steps.into(), held).await {
+                let why = match f.error {
+                    ApplyError::Step(s) => s.trim().to_string(),
+                    ApplyError::Spawn(e) => format!("cannot run the apply: {e}"),
+                };
+                crate::log_error!(
+                    "archive roll-forward failed and is over applied={:?} not_applied={:?}: {why}",
+                    f.report.applied,
+                    f.report.not_applied
+                );
             }
-            let stage = record.stage.clone();
-            let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
-            forget(&file);
-            drop(held);
         });
     }
 }
@@ -316,22 +525,32 @@ mod tests {
             .code()
     }
 
-    /// A failure at the first step exits 1 (nothing ran); one after a step took effect exits `EXIT_PARTIAL`.
+    /// The apply stops at the first step that fails, and the report says which paths are in place.
     #[test]
-    fn the_apply_script_says_whether_a_step_ran_before_it_failed() {
+    fn a_failed_apply_stops_there_and_the_report_says_what_is_in_place() {
         let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("file");
-        std::fs::write(&file, b"x").unwrap();
-        let bad = |n: &str| Step::Mkdir {
-            path: file.join(n).to_str().unwrap().to_string(),
-        };
-        let good = Step::Mkdir {
-            path: d.path().join("ok/dir").to_str().unwrap().to_string(),
-        };
-        assert_eq!(run_sh(&[bad("a")]), Some(1));
-        assert_eq!(run_sh(&[good.clone(), bad("b")]), Some(EXIT_PARTIAL));
-        assert_eq!(run_sh(&[good]), Some(0));
-        assert!(d.path().join("ok/dir").is_dir());
+        let at = |n: &str| d.path().join(n).to_str().unwrap().to_string();
+        std::fs::write(at("file"), b"x").unwrap();
+        std::fs::write(at("s1"), b"1").unwrap();
+        std::fs::write(at("s2"), b"2").unwrap();
+        let steps = [
+            Step::Mkdir { path: at("ok") },
+            Step::Move {
+                from: at("s1"),
+                to: at("ok/a"),
+            },
+            Step::Mkdir {
+                path: at("file/no"),
+            },
+            Step::Move {
+                from: at("s2"),
+                to: at("ok/b"),
+            },
+        ];
+        assert_eq!(run_sh(&steps), Some(1));
+        let r = report(&steps);
+        assert_eq!(r.applied, [at("ok"), at("ok/a")]);
+        assert_eq!(r.not_applied, [at("file/no"), at("ok/b")]);
     }
 
     /// Every command the archive runs sees the C locale, with or without the run-as helper in front of it:

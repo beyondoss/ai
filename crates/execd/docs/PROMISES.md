@@ -103,12 +103,12 @@ write can overwrite its change (`tests/file_commit_model.rs`, K4e, documented).
 
 An error that names no path claims it changed none and will change none.
 
-| Assumes                                     | Enforced by                                                                             | Shown false by                                                                                                                         |
-| ------------------------------------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| A refused or dropped upload changes nothing | staging, then apply (`src/rest/archive.rs`)                                             | `tests/rest_files_races.rs` `corrupt_tar_is_400_invalid_archive_and_leaves_nothing`, `dropped_upload_leaves_existing_target_unchanged` |
-| A partial apply says so                     | `apply_disk_full`                                                                       | `tests/rest_disk_full.rs` `put_archive_that_runs_out_while_applying_says_it_is_partial`                                                |
-| An apply that answered an error is over     | **nothing**: its journal is rolled forward at a later start, and only the `507` says so | **nothing**                                                                                                                            |
-| A start answered with an error never runs   | `ClaimGuard`, the error paths of `start_job`                                            | `tests/faults.rs`, `tests/rest_jobs_lifecycle.rs` `a_start_that_cannot_spawn_is_500_spawn_failed_and_leaves_no_job`                    |
+| Assumes                                     | Enforced by                                                     | Shown false by                                                                                                                                      |
+| ------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A refused or dropped upload changes nothing | staging, then apply (`src/rest/archive.rs`)                     | `tests/rest_files_races.rs` `corrupt_tar_is_400_invalid_archive_and_leaves_nothing`, `dropped_upload_leaves_existing_target_unchanged`              |
+| A partial apply says so                     | `apply_failed`: `applied` and `not_applied`, read from the disk | `tests/rest_disk_full.rs` `put_archive_that_runs_out_while_applying_says_it_is_partial_and_is_over`                                                 |
+| An apply that answered an error is over     | `journal::finish`, `file_kernel::archive_replays`               | `tests/file_commit_model.rs` `an_apply_that_is_over_is_never_replayed`; `tests/rest_files_races.rs` `a_failed_apply_is_reported_and_never_replayed` |
+| A start answered with an error never runs   | `ClaimGuard`, the error paths of `start_job`                    | `tests/faults.rs`, `tests/rest_jobs_lifecycle.rs` `a_start_that_cannot_spawn_is_500_spawn_failed_and_leaves_no_job`                                 |
 
 ## P7: execd answers
 
@@ -119,11 +119,11 @@ answering. A request that waits on what another job or client holds (a path lock
 | -------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | No disk write blocks the runtime             | writes on their own threads                                                 | `tests/faults.rs` `a_stuck_output_write_does_not_stall_an_unrelated_caller`                                                                                                                                       |
 | No disk I/O under a lock the runtime takes   | a job's output has its own lock, apart from its cell (`src/jobs/output.rs`) | `tests/faults.rs` `a_stuck_journal_write_does_not_stall_list_or_another_jobs_read`, `a_stuck_chunk_write_does_not_stall_list_or_another_jobs_read`, `a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read` |
-| No request's computation is unbounded        | **nothing** (archive path checks, recursive delete)                         | **nothing**                                                                                                                                                                                                       |
+| No request's computation is unbounded        | the upload check is linear (`tarcheck`); `rmtree` for a recursive delete    | `tests/rest_files_races.rs` `a_name_of_half_a_million_components_is_refused_without_stopping_the_server`                                                                                                          |
 | Slow clients do not use up the blocking pool | **nothing**                                                                 | **nothing**                                                                                                                                                                                                       |
 | Descriptors running out is answered          | the accept loop's shedding                                                  | `tests/faults.rs` `a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`                                                                                                                          |
 | A lock or lease does not outlive a sleep     | **nothing**: a retire lease can                                             | **nothing**                                                                                                                                                                                                       |
-| A long file name is not an internal error    | **nothing** for an upload's staging name                                    | **nothing**                                                                                                                                                                                                       |
+| A long file name is not an internal error    | the stage's name does not hold the target's                                 | `tests/rest_files_races.rs` `an_upload_to_the_longest_name_works`                                                                                                                                                 |
 | Something restarts an execd that stops       | what runs execd, outside this repository                                    | **nothing** here                                                                                                                                                                                                  |
 
 ## P8: nothing leaks
@@ -162,11 +162,11 @@ that is expiry, not loss.
 
 ## P11: a success did what was asked
 
-| Assumes                                        | Enforced by                                                                          | Shown false by                                                      |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
-| A read gives all a plain read gives            | `src/rest/fsops.rs`; **nothing** where the metadata's length is 0 (`/proc`)          | **nothing**                                                         |
-| A write keeps owner, mode and kind, or refuses | the mode is copied; **nothing** for owner or kind                                    | `tests/rest_files.rs` `put_keeps_an_existing_files_mode` (the mode) |
-| A job's input arrives as sent, nothing added   | `stdin_plan` (Verus) for a pipe; **nothing** for a terminal write abandoned part way | `tests/pty.rs` `input_lands_once_in_order_and_eof_is_refused`       |
+| Assumes                                        | Enforced by                                                                 | Shown false by                                                                                                                                         |
+| ---------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A read gives all a plain read gives            | `src/rest/fsops.rs`; **nothing** where the metadata's length is 0 (`/proc`) | **nothing**                                                                                                                                            |
+| A write keeps owner, mode and kind, or refuses | the mode is copied; **nothing** for owner or kind                           | `tests/rest_files.rs` `put_keeps_an_existing_files_mode` (the mode)                                                                                    |
+| A job's input arrives as sent, nothing added   | `stdin_plan` (Verus) for a pipe; one writer per terminal (`term::Link`)     | `tests/pty.rs` `input_lands_once_in_order_and_eof_is_refused`; `tests/rest_jobs_io.rs` `a_terminal_write_whose_client_leaves_never_corrupts_the_input` |
 
 ## P12: a later request never holds back an earlier one
 

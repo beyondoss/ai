@@ -196,14 +196,15 @@ async fn put_file_that_makes_a_parent_then_runs_out_leaves_no_parent() {
 }
 
 /// A disk that fills while the archive is applied (its stage is made, the parent directories are not): the `507`
-/// says part of the archive is in place only when a step ran (none of it, when the first step failed), and where it says neither nothing is left.
+/// lists what is in place and what is not, the upload is over (no record, no stage), and a restart adds nothing.
 #[tokio::test]
-async fn put_archive_that_runs_out_while_applying_says_it_is_partial() {
-    let state = tempfile::tempdir().unwrap();
+async fn put_archive_that_runs_out_while_applying_says_it_is_partial_and_is_over() {
     let mut partial = 0;
     for keep in 0..10 {
+        let state = tempfile::tempdir().unwrap();
+        let settings = [("EXECD_STATE_DIR", state.path().to_str().unwrap())];
         let disk = Disk::mount(1024, 16);
-        let e = Execd::start(&[("EXECD_STATE_DIR", state.path().to_str().unwrap())], &[]);
+        let e = Execd::start(&settings, &[]);
         let r = Rest::new(e.addr.into(), None);
         disk.fill_inodes_leaving(keep);
         let t = disk.path().join("a/b/out");
@@ -213,27 +214,48 @@ async fn put_archive_that_runs_out_while_applying_says_it_is_partial() {
         if a.status != 507 {
             continue;
         }
-        assert_error(&a, 507, "disk_full");
-        let body = String::from_utf8_lossy(&a.body).into_owned();
-        if body.contains("part of it is in place") {
-            partial += 1;
-            assert!(
-                body.contains("next starts"),
-                "the journal finishes it: {body}"
-            );
-        } else if body.contains("none of it is in place") {
-            // The first step failed: the target is as it was, and the journal still applies it all.
-            assert!(
-                body.contains("next starts"),
-                "the journal finishes it: {body}"
-            );
-        } else {
-            assert_eq!(
-                disk.names(),
-                Vec::<String>::new(),
-                "keep={keep}: a 507 that says nothing changed leaves nothing: {body}"
-            );
-        }
+        assert_error_keys(&a, &mut partial);
+        assert_eq!(
+            std::fs::read_dir(state.path().join("archive"))
+                .unwrap()
+                .count(),
+            0,
+            "keep={keep}: a record of a failed upload is left"
+        );
+        drop(e);
+        std::fs::remove_dir_all(disk.path().join("inodes")).unwrap();
+        let before = disk.names();
+        let _e = Execd::start(&settings, &[]);
+        assert!(!t.exists(), "keep={keep}: a restart applied it");
+        assert_eq!(disk.names(), before);
+        assert!(
+            !before.iter().any(|n| n.starts_with(".upload-")),
+            "keep={keep}: a stage is left: {before:?}"
+        );
     }
     assert!(partial > 0, "no free-inode count reached the apply");
+}
+
+/// A `507` either says nothing of an apply (it failed before it) or lists both halves.
+fn assert_error_keys(a: &support::http::Answer, partial: &mut u32) {
+    let v = a.json();
+    let err = &v["error"];
+    assert_eq!(err["code"], "disk_full", "{v}");
+    let message = err["message"].as_str().unwrap();
+    let Some(applied) = err["applied"].as_array() else {
+        assert!(!message.contains("in place"), "{v}");
+        return;
+    };
+    let not = err["not_applied"].as_array().unwrap();
+    assert!(!not.is_empty(), "{v}");
+    assert!(message.contains("upload it again"), "{v}");
+    if applied.is_empty() {
+        assert!(message.contains("none of it is in place"), "{v}");
+    } else {
+        *partial += 1;
+        assert!(message.contains("part of it is in place"), "{v}");
+        for p in applied {
+            assert!(Path::new(p.as_str().unwrap()).is_dir(), "{v}");
+        }
+    }
 }
