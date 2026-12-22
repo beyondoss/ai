@@ -494,6 +494,33 @@ mut_cursor_trusts_lost_times = [
 mut_cursor_lists_done = [
   "beyond-execd-jobs/mut_cursor_lists_done",
 ] # a cursor names every run (LG17)
+mut_search_stops_unprogressed = [
+  "beyond-execd-jobs/mut_search_stops_unprogressed",
+]
+mut_search_stop_drops_runs = [
+  "beyond-execd-jobs/mut_search_stop_drops_runs",
+]
+mut_search_stop_mid_rescan = [
+  "beyond-execd-jobs/mut_search_stop_mid_rescan",
+]
+mut_search_never_stops = [
+  "beyond-execd-jobs/mut_search_never_stops",
+]
+mut_search_stop_not_more = [
+  "beyond-execd-jobs/mut_search_stop_not_more",
+]
+mut_context_after_one_more = [
+  "beyond-execd-jobs/mut_context_after_one_more",
+]
+mut_context_drops_after = [
+  "beyond-execd-jobs/mut_context_drops_after",
+]
+mut_context_keeps_one_less = [
+  "beyond-execd-jobs/mut_context_keeps_one_less",
+]
+mut_context_ignores_bytes = [
+  "beyond-execd-jobs/mut_context_ignores_bytes",
+]
 mut_tail_stops_when_full = [
   "beyond-execd-jobs/mut_tail_stops_when_full",
 ] # a tail reads no further run once it has n lines (LG18)
@@ -641,6 +668,8 @@ beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
 beyond-execd-ring = { path = "../execd-ring", version = "0.1.0" }
 # The heartbeat, the one-shot's first answer and a job's signal scope (`execd::wire_kernel`), written inside `verus!`.
 beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
+# The log query language (`query=` of the `logs` op).
+beyond-logs-query = { path = "../logs-query", version = "0.1.0" }
 bytes.workspace = true
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }

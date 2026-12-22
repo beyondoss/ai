@@ -1445,12 +1445,25 @@
             }
           },
           {
-            "name": "contains",
+            "name": "query",
             "in": "query",
             "required": false,
-            "description": "Only lines containing this text (ANSI escapes ignored).",
+            "description": "Only lines this query takes: words and \"phrases\" (any case), `/regex/`, `field:value` on JSON lines (`level:>=warn`, `status:>=500`), `AND`, `OR`, `-x`. A space means AND. A `+` here is a space. `started`, `exited` and `gap` are always given.",
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "context",
+            "in": "query",
+            "required": false,
+            "description": "With each match, up to this many lines before and after it, of the same run and stream. Matching lines then say `match`.",
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0,
+              "maximum": 50
             }
           },
           {
@@ -1513,7 +1526,7 @@
             }
           },
           "400": {
-            "description": "A malformed number, an unknown query parameter, or a `cursor` or `stream` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream` or `contains` (`cursor_query_mismatch`: start again without it). Error codes: `invalid_request`, `cursor_query_mismatch`.",
+            "description": "A malformed number, an unknown query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is refused says what was expected and at which character. Error codes: `invalid_request`, `cursor_query_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4222,7 +4235,7 @@
           },
           "more": {
             "type": "boolean",
-            "description": "The answer stopped at `limit` or its size cap."
+            "description": "The answer stopped at `limit`, its size cap, or a search's time budget (which may be before any line): read again from `cursor`."
           },
           "before": {
             "type": "string",
@@ -4279,6 +4292,22 @@
           "partial": {
             "type": "boolean",
             "description": "A part of a line longer than 64 KiB; the next part continues it."
+          },
+          "level": {
+            "type": "string",
+            "description": "`line`: a JSON line's level, under the names common loggers use."
+          },
+          "message": {
+            "type": "string",
+            "description": "`line`: a JSON line's message."
+          },
+          "match": {
+            "type": "boolean",
+            "description": "`line`: with `context`, this line matches `query`."
+          },
+          "context_cut": {
+            "type": "boolean",
+            "description": "`line`: fewer lines than `context` asked come before this match, for their size (256 KiB)."
           },
           "bytes": {
             "type": "integer",

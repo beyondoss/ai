@@ -42,6 +42,18 @@ pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
     }
 }
 
+/// The query string with a `+` in `query` read as the space a form sends it for (`curl --data-urlencode`).
+fn form_query(raw: &str) -> String {
+    let pairs: Vec<String> = raw
+        .split('&')
+        .map(|p| match p.strip_prefix("query=") {
+            Some(v) => format!("query={}", v.replace('+', "%20")),
+            None => p.to_owned(),
+        })
+        .collect();
+    pairs.join("&")
+}
+
 fn number(q: &Query, key: &str) -> Result<Option<u64>, ApiError> {
     q.get(key)
         .map(|v| {
@@ -78,15 +90,17 @@ struct Frames {
 }
 
 async fn run(call: &Call) -> Result<Resp, ApiError> {
+    let raw = call.parts.uri.query().map(form_query);
     let (q, jobs) = Query::parse_repeating(
-        call.parts.uri.query(),
+        raw.as_deref(),
         &[
             "scope",
             "all_scopes",
             "job",
             "run",
             "stream",
-            "contains",
+            "query",
+            "context",
             "cursor",
             "limit",
             "tail",
@@ -146,15 +160,10 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     if !jobs.is_empty() {
         job["names"] = json!(jobs);
     }
-    for (key, member) in [
-        ("run", None),
-        ("stream", None),
-        ("contains", Some("match")),
-        ("cursor", None),
-    ] {
+    for key in ["run", "stream", "query", "context", "cursor"] {
         let Some(v) = q.get(key) else { continue };
-        job[member.unwrap_or(key)] = if key == "run" {
-            json!(number(&q, "run")?)
+        job[key] = if key == "run" || key == "context" {
+            json!(number(&q, key)?)
         } else {
             json!(v)
         };
@@ -174,14 +183,19 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     let mut before = None;
     // Until a tail's one cursor frame: the tail is whole in one document, and the wait does not cut its scan.
     let mut tailing = tail.is_some();
+    // Likewise until a search's first cursor frame: without one, a poll would give back the cursor it was
+    // sent and never get past the backlog.
+    let mut unplaced = q.get("query").is_some();
     let mut buf: Vec<u8> = Vec::new();
     'read: loop {
         let chunk = match deadline {
-            Some(d) if !tailing => match tokio::time::timeout_at(d.into(), rx.recv()).await {
-                Ok(c) => c,
-                // The wait is over: whatever no cursor frame has followed stays for the next read.
-                Err(_) => break,
-            },
+            Some(d) if !tailing && !unplaced => {
+                match tokio::time::timeout_at(d.into(), rx.recv()).await {
+                    Ok(c) => c,
+                    // The wait is over: whatever no cursor frame has followed stays for the next read.
+                    Err(_) => break,
+                }
+            }
             _ => rx.recv().await,
         };
         let Some(chunk) = chunk else { break };
@@ -200,9 +214,11 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             }
             if let Some(c) = frame.get("cursor").and_then(Value::as_str) {
                 cursor = Some(c.to_owned());
+                unplaced = false;
+                let unfinished = frame.get("more").is_some();
+                more |= unfinished;
                 if let Some(b) = frame.get("before").and_then(Value::as_str) {
                     before = Some(b.to_owned());
-                    more = true;
                 }
                 done.entries.append(&mut pending.entries);
                 done.bytes += pending.bytes;
@@ -211,8 +227,8 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                     more = true;
                     break 'read;
                 }
-                // A long poll answers with the first batch that has something.
-                if deadline.is_some() && !done.entries.is_empty() {
+                // A long poll answers with the first batch that has something, or that ran out of time.
+                if deadline.is_some() && (unfinished || !done.entries.is_empty()) {
                     break 'read;
                 }
             } else if frame.get("type").is_some() {

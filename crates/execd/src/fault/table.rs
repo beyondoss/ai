@@ -108,6 +108,7 @@ points! {
     BodyIdle "body.idle" KNOB Blocking "rest/files.rs: how long a body may make no progress, in ms";
     PeerIdle "peer.idle" KNOB Blocking "http.rs: how long a peer may take nothing of its answers, in ms";
     SearchBudget "search.budget" KNOB Blocking "rest/fsops.rs: `<bytes>:<entries>`, or `off`";
+    LogsBudget "logs.budget" KNOB Blocking "jobs/logs/search.rs: how long one answer of a log search reads, in ms";
     LedgerForceFold "ledger.force_fold" KNOB Blocking "ledger.rs: fold at this write, whatever the log's size";
     UploadChunk "upload.chunk_steps" KNOB Blocking "rest/archive/journal.rs: how many apply steps a run takes";
     SyncShadow "sync.shadow" KNOB Blocking "fault.rs: where what each fsync made durable is copied";

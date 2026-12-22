@@ -234,7 +234,7 @@
 //! | `write` | `id`, `at`, `data`, `eof` | `{"written": N, "closed"?: true}` |
 //! | `signal` | `ids`, `signal` | `{"sent": [id, ..]}` |
 //! | `resize` | `id`, `cols`, `rows` | `{"cols", "rows"}` |
-//! | `logs` | `names`?, `stream`? (`stdout`, `stderr`, `both`: default), `match`?, `where`?, `follow`?, `cursor`?, `limit`?, `all_scopes`? (see "Logs") | a stream of NDJSON: line frames `{"t", "name", "run", "stream", "offset", "line", "partial"?}`, event frames `{"event": "started"\|"gap"\|"exited", "name", "run", "code"?, "signal"?, "bytes"?}`, `{"cursor"}` frames, and `{}` heartbeats while it follows |
+//! | `logs` | `names`?, `stream`? (`stdout`, `stderr`, `both`: default), `query`?, `context`?, `follow`?, `cursor`?, `limit`?, `all_scopes`? (see "Logs") | a stream of NDJSON: line frames `{"t", "name", "run", "stream", "offset", "line", "partial"?}`, event frames `{"event": "started"\|"gap"\|"exited", "name", "run", "code"?, "signal"?, "bytes"?}`, `{"cursor", "more"?}` frames, and `{}` heartbeats while it follows |
 //!
 //! - **A job** runs in a process group (or cgroup) of its own, its stdin empty unless it was
 //!   started with `stdin_open` ("Job stdin"), its stdout and stderr one combined **output**, of
