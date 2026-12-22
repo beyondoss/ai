@@ -227,8 +227,8 @@ async fn a_power_loss_keeps_the_jobs_and_an_ended_jobs_output() {
     assert!(output(a, "done").await == written, "the output changed");
 }
 
-/// No row that says a job ended is durable before the job's output is: with the output's sync held, another
-/// job's change syncs the ledger, and the job is neither ended nor saved so. Red under
+/// No row that says a job ended is durable before the job's output is: with the output's sync held, the end is
+/// announced, another job's change syncs the ledger, and the job is still not saved as ended. Red under
 /// `mut_end_before_output_synced`.
 #[tokio::test]
 async fn an_ended_row_is_never_durable_before_its_output() {
@@ -246,8 +246,8 @@ async fn an_ended_row_is_never_durable_before_its_output() {
         m.surviving_rows().contains_key("other")
     })
     .await;
-    assert_ne!(m.surviving_rows()["done"], "ended");
-    assert_ne!(listed(a, "done").await.unwrap().0, "ended");
+    assert_eq!(listed(a, "done").await.unwrap().0, "ended");
+    assert_eq!(m.surviving_rows()["done"], "running");
 
     fs::remove_file(&hold).unwrap();
     eventually("the end is durable", || {
@@ -282,6 +282,96 @@ async fn a_failed_sync_is_loud() {
         .all(|want| text.contains(want))
     })
     .await;
+}
+
+/// Starts a job whose output sync is held, and waits for its end to be announced and its unended row, status
+/// included, to be durable.
+async fn ended_unsynced(m: &Machine, addr: SocketAddr) -> PathBuf {
+    let hold: PathBuf = m.ctl.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    m.faults(&format!("output_sync={}\n", hold.display()));
+    start(addr, "done", "printf hello; exit 3").await;
+    until_ended(addr, "done").await;
+    eventually("the unended row is durable with its status", || {
+        let disk = m.survivors();
+        ["execd-jobs.json", "execd-jobs.log"].iter().any(|f| {
+            let bytes = fs::read(disk.path().join("state").join(f)).unwrap_or_default();
+            String::from_utf8_lossy(&bytes).contains("\"code\":3")
+        })
+    })
+    .await;
+    assert_eq!(m.surviving_rows()["done"], "running");
+    hold
+}
+
+/// A disk that hangs an ended job's sync delays neither its end nor its output: the held stream finishes, and
+/// a read answers. Red under `mut_end_waits_for_output_sync`.
+#[tokio::test]
+async fn a_hung_disk_does_not_delay_an_end() {
+    let m = Machine::new();
+    let hold: PathBuf = m.ctl.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    m.faults(&format!("output_sync={}\n", hold.display()));
+    let execd = m.boot("boot-a");
+    let a = SocketAddr::V4(execd.addr);
+    let body = json!({
+        "command": "sh", "args": ["-c", "printf hello; exit 3"], "stream": true,
+        "job": { "op": "start", "scope": "s", "id": "done", "hold": true },
+    });
+    // Less than the longest the fault holds a sync (5 s).
+    let soon = Duration::from_secs(2);
+    let stream = tokio::time::timeout(soon, post(a, &[], &body))
+        .await
+        .expect("the end waited for a hung sync");
+    let parked = m.ctl.path().join("hold.parked");
+    eventually("the output sync is held", || parked.exists()).await;
+    let read = tokio::time::timeout(soon, output(a, "done"))
+        .await
+        .expect("a read waited for a hung sync");
+    assert!(
+        stream.frames().iter().any(|f| f["exit_code"] == 3),
+        "{:?}",
+        stream.frames()
+    );
+    assert_eq!(read, b"hello");
+    fs::remove_file(&hold).unwrap();
+}
+
+/// execd restarting between an end's announcement and its sync loses nothing: the job is ended with the status
+/// the caller saw. Red under `mut_recover_drops_announced_status`.
+#[tokio::test]
+async fn an_execd_restart_before_the_sync_keeps_the_announced_status() {
+    let m = Machine::new();
+    let mut first = m.boot("boot-a");
+    let hold = ended_unsynced(&m, SocketAddr::V4(first.addr)).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    fs::remove_file(&hold).unwrap();
+    m.faults("");
+    let second = m.boot("boot-a");
+    let a = SocketAddr::V4(second.addr);
+    let (state, code, _) = listed(a, "done").await.unwrap();
+    assert_eq!((state.as_str(), code), ("ended", json!(3)));
+    assert_eq!(output(a, "done").await, b"hello");
+    eventually("the end is durable", || {
+        m.surviving_rows()["done"] == "ended"
+    })
+    .await;
+}
+
+/// A machine crash in that window brings the job back as lost (-1), not as the status over output the disk may
+/// not hold. Red under `mut_recover_trusts_unsynced_status`.
+#[tokio::test]
+async fn a_machine_crash_before_the_sync_ends_the_job_as_lost() {
+    let m = Machine::new();
+    let first = m.boot("boot-a");
+    let hold = ended_unsynced(&m, SocketAddr::V4(first.addr)).await;
+    m.crash(first);
+    fs::remove_file(&hold).unwrap();
+    m.faults("");
+    let second = m.boot("boot-b");
+    let (state, code, _) = listed(SocketAddr::V4(second.addr), "done").await.unwrap();
+    assert_eq!((state.as_str(), code), ("ended", json!(-1)));
 }
 
 /// A job a restart finds over has output no one synced: the server answers for it at once, and no row that
@@ -338,6 +428,47 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
     assert_eq!(listed(a, "done").await.unwrap().0, "ended");
 }
 
+/// A job that outlives an execd restart and ends under the next one is settled like any other: its output is
+/// synced and then its end is durable, so a machine crash after that keeps both.
+#[tokio::test]
+async fn an_adopted_jobs_end_becomes_durable() {
+    let m = Machine::new();
+    let go = m.ctl.path().join("go");
+    let mut first = m.boot("boot-a");
+    let a = SocketAddr::V4(first.addr);
+    let script = format!(
+        "echo before; while [ ! -e {} ]; do sleep 0.05; done; echo after",
+        go.display()
+    );
+    start(a, "done", &script).await;
+    while output(a, "done").await != b"before\n" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eventually("the running row is durable", || {
+        m.surviving_rows()
+            .get("done")
+            .is_some_and(|p| p == "running")
+    })
+    .await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+
+    let second = m.boot("boot-a");
+    let a = SocketAddr::V4(second.addr);
+    assert_eq!(listed(a, "done").await.unwrap().0, "running");
+    fs::write(&go, b"").unwrap();
+    until_ended(a, "done").await;
+    eventually("the end is durable", || {
+        m.surviving_rows()["done"] == "ended"
+    })
+    .await;
+    m.crash(second);
+    let third = m.boot("boot-b");
+    let a = SocketAddr::V4(third.addr);
+    assert_eq!(listed(a, "done").await.unwrap().0, "ended");
+    assert_eq!(output(a, "done").await, b"before\nafter\n");
+}
+
 /// A removal waits for the output's sync in flight: it deletes the files only once the sync is done with them.
 /// Red under `mut_output_sync_unlocked`.
 #[tokio::test]
@@ -351,7 +482,7 @@ async fn a_removal_waits_for_an_output_sync_in_flight() {
     start(a, "done", "printf hello").await;
     let parked = m.ctl.path().join("hold.parked");
     eventually("the output sync is held", || parked.exists()).await;
-    // The job's group is empty and its end waits on the sync, so the removal can take it.
+    // The job has ended and its output is being synced; a removal takes it from the table at once.
     let removal = tokio::spawn(job(a, json!({"op":"remove","scope":"s","ids":["done"]})));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(

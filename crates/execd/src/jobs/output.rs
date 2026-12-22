@@ -11,8 +11,11 @@
 //!
 //! **A removal and a batch in flight** (ai#810). A batch takes this lock before the kernel's `Push` and holds it
 //! through the journal's write. A removal marks the cell under the cell's lock and then deletes the files under
-//! this one ([`delete`]), so it either waits for the batch or the batch is refused (`Discard`). An ended job's
-//! `fsync` (`jobs::sync_output`) holds it the same way.
+//! this one ([`delete`]), so it either waits for the batch or the batch is refused (`Discard`).
+//!
+//! **A removal and an ended job's `fsync`** (`jobs::sync_output`). The sync holds [`Output::files`], not this
+//! lock, so reads go on; a deletion lets go of the output, then takes the files before it unlinks.
+//! Order: output, then files.
 
 use std::sync::Arc;
 
@@ -34,6 +37,8 @@ pub(crate) struct Output {
     /// Bytes past the ring's end that could not be read from the spool: the output ends that much
     /// later, and a read of them is a gap.
     pub lost: u64,
+    /// The spool's files: an ended job's `fsync` holds them, and a deletion takes them before it unlinks.
+    pub files: Arc<Mutex<()>>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Output>>;
@@ -50,6 +55,7 @@ impl Output {
             journal: None,
             spool: None,
             lost: 0,
+            files: Arc::default(),
         }
     }
 
@@ -70,12 +76,16 @@ impl Output {
         Arc::new(Mutex::new(self))
     }
 
-    /// Drop what is held, in memory and as handles: the files and the spool to delete are handed back.
-    fn let_go(&mut self) -> (Vec<std::path::PathBuf>, Option<Spool>) {
-        let files = self.ring.evict_all();
+    /// Drop what is held, in memory and as handles: what to delete is handed back.
+    fn let_go(&mut self) -> Unlink {
+        let chunks = self.ring.evict_all();
         self.times.drop_all();
         self.journal = None;
-        (files, self.spool.take())
+        Unlink {
+            chunks,
+            spool: self.spool.take(),
+            files: self.files.clone(),
+        }
     }
 
     /// The job ended and its output is all read: an ended job holds no descriptor.
@@ -122,7 +132,9 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
         Some(ran) => ran.is_some(),
         None => {
             for out in &outputs {
-                delete_held(&mut *out.lock().await);
+                let gone = out.lock().await.let_go();
+                let _files = gone.files.clone().lock_owned().await;
+                gone.unlink();
             }
             true
         }
@@ -175,21 +187,25 @@ impl super::Job {
 /// (`removed`, or `tombstoned`), so a batch that takes the lock afterwards writes nothing. Blocking, for a thread
 /// of its own ([`delete_all`]), and idempotent.
 fn delete(out: &Mutex<Output>) {
-    let (files, spool) = out.blocking_lock().let_go();
-    unlink(files, spool);
+    let gone = out.blocking_lock().let_go();
+    let _files = gone.files.blocking_lock();
+    gone.unlink();
 }
 
-/// [`delete`] for a caller that holds the lock already.
-fn delete_held(out: &mut Output) {
-    let (files, spool) = out.let_go();
-    unlink(files, spool);
+/// What a deletion unlinks, once it holds the output's files.
+struct Unlink {
+    chunks: Vec<std::path::PathBuf>,
+    spool: Option<Spool>,
+    files: Arc<Mutex<()>>,
 }
 
-fn unlink(files: Vec<std::path::PathBuf>, spool: Option<Spool>) {
-    if let Some(sp) = spool {
-        sp.remove();
-    }
-    for f in files {
-        let _ = std::fs::remove_file(f);
+impl Unlink {
+    fn unlink(&self) {
+        if let Some(sp) = &self.spool {
+            sp.remove();
+        }
+        for f in &self.chunks {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
