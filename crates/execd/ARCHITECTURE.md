@@ -423,11 +423,10 @@ removal reset the notifier to its default and such a `keep` began a callback for
 (`crates/agent/tests/notify_model.rs`, properties X1 to X4) runs this table's kernel next to the notifier to hold that seam.
 
 **A client that leaves.** hyper drops a request's handler when its client goes, so an operation that changes a job (`start`, `signal`,
-`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike) runs on a task of its own (`jobs::owned_op`), which the handler
+`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike, `DELETE` and `PATCH` included) runs on a task of its own (`jobs::owned`), which the handler
 only waits on. It ends whether or not anyone reads its answer: a spawned job always gets its supervisor and its tail, and an accepted
 `kill` sends the `SIGKILL` its grace promised. A `start` can still be called off until the moment it spawns, and then its row goes
-(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. Not covered: a REST `PATCH` applies all its changes in one step under
-the job's lock, but runs in its handler, so a client that leaves then can leave them out of the ledger until its next write. Red under `mut_op_in_handler`
+(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. REST's `signal` stays in its handler: it is one step, on a thread that runs whether or not it is awaited. Red under `mut_op_in_handler`
 (`tests/faults.rs`).
 
 ### The job kernel: `job_kernel`
@@ -621,7 +620,10 @@ operation resolves another scope's job, J3 a removed job never answers again (an
 J4 an ended job never changes, J5 output offsets only move forward over what is held, J6 a kept job never dies with a held client,
 J7 a job leaves only with its group empty, J8 no signal reaches an ended job, PT1 a patch's `keep`, `seen` and `notify` land together as sent (a `seen` never drops a `notify`; `Ev::Patch`, one event for the RPC's `keep` and `seen` and REST's `PATCH`), PT2 a `DELETE ?mark=` stops and takes only the incarnation named (`Ev::Stop { mark_ok }`, decided with the job's mark under its lock, taken by the cell), PT3 a refused `signal` or `stop` says why (`Act::Refused { why: Ended | Absent }`, `Act::Mismatch`) as the world was, J9 a stream follows the job it attached to, never a later job of its id, J10 a take removes only the job that was checked, never its key's successor, J11 (OS boundary, below), K1 a keyed start never runs a second job for its key and spec, K2 a replay names the job started under its key and spec and a key used for another spec never starts, K3 (liveness, `k = 1`) a retry of a keyed start whose job is in the table is answered with it and a fresh key on a free id starts, K4 a start with no key never replays, L1 an ended job can always be removed, L2 an ended
 job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs.rs` stops calling the kernel or writes job state
-outside it. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
+outside it. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
+spawn and the supervisor are two steps, and a `kill` is `SIGTERM`, `SIGKILL` and answer. O1 every spawned job gets a
+supervisor, and O2 an accepted kill ends its job or reports a survivor, both liveness under weak fairness on execd's own
+tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
 
 The kernel is a crate of its own because Verus verifies a crate whole, and execd's async stack is not Verus's to build. `mise run verify:kernels` proves it (CI's `verus` job); `mise run verify:kernels -- --features mut_x` must go red for each mutation below (the table's storage is a `Vec` inside `verus!`, so `mut_remove_keeps_entry` and `mut_scope_ignored` are proven too; the crate README names what stays outside).
 
@@ -644,6 +646,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_stop_ignores_mark`               | PT2 (K2; same test; Verus `post_act`)                                                 |
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
+| `mut_op_in_handler`                   | O1, O2 (`job_model` `LEAVES`; `tests/faults.rs`)                                      |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |

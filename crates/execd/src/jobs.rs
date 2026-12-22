@@ -1762,7 +1762,7 @@ pub(crate) async fn serve(ctx: &Arc<Ctx>, mut req: Request) -> Resp {
         _ => return http::error_response(400, "bad job"),
     };
     let line = Line::new("job", &req.command);
-    let resp = if changes_a_job(&job.op) && !cfg!(feature = "mut_op_in_handler") {
+    let resp = if changes_a_job(&job.op) {
         owned_op(ctx, req, job).await
     } else {
         serve_op(ctx, &req, job, data, &AtomicBool::new(false)).await
@@ -1793,18 +1793,23 @@ impl Drop for Leaving {
     }
 }
 
-/// Run `job`'s operation to its end whether or not its client stays for the answer. A `start` is the one that can
-/// still be called off, until the moment it spawns: nothing runs yet, and [`ClaimGuard`] takes its row out.
-async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
+/// Run `op` to its end on a task of its own, whether or not its client stays for the answer. Until `committed` is set
+/// a client that leaves calls it off instead.
+async fn owned<T: Send + 'static>(
+    ctx: &Arc<Ctx>,
+    committed: Arc<AtomicBool>,
+    op: impl Future<Output = T> + Send + 'static,
+) -> T {
+    if cfg!(feature = "mut_op_in_handler") {
+        return op.await;
+    }
     let (tell, left) = tokio::sync::oneshot::channel();
     let mut leaving = Leaving(ctx.clone(), Some(tell));
-    let ctx = ctx.clone();
     let task = tokio::spawn(async move {
-        let committed = AtomicBool::new(job.op != "start");
-        let mut op = std::pin::pin!(serve_op(&ctx, &req, job, Vec::new(), &committed));
+        let mut op = std::pin::pin!(op);
         let _held = tokio::select! {
             biased;
-            resp = &mut op => return Some(resp),
+            done = &mut op => return Some(done),
             held = left => held,
         };
         if committed.load(Ordering::Relaxed) {
@@ -1813,13 +1818,26 @@ async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
             None
         }
     });
-    let answered = task.await;
+    let done = task.await;
     leaving.1 = None;
-    match answered {
-        Ok(Some(resp)) => resp,
-        // `None` only once this handler is gone, so this is a panic in the operation (tokio reports it).
-        Ok(None) | Err(_) => http::error_response(500, "the operation failed"),
+    match done {
+        Ok(Some(done)) => done,
+        // Called off, which happens only once this handler is gone.
+        Ok(None) => std::future::pending().await,
+        // A panic in the operation is one in its handler, as it was before it had a task.
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
     }
+}
+
+/// An RPC operation that changes a job. A `start` is the one that can be called off, until the moment it spawns:
+/// nothing runs yet, and [`ClaimGuard`] takes its row out.
+async fn owned_op(ctx: &Arc<Ctx>, req: Request, job: JobReq) -> Resp {
+    let committed = Arc::new(AtomicBool::new(job.op != "start"));
+    let (theirs, set) = (ctx.clone(), committed.clone());
+    owned(ctx, committed, async move {
+        serve_op(&theirs, &req, job, Vec::new(), &set).await
+    })
+    .await
 }
 
 /// `committed` is set the moment a start can no longer be called off ([`owned_op`]).
@@ -2307,6 +2325,20 @@ pub(crate) async fn patch_job(
     Patched::Done(row)
 }
 
+/// REST's `PATCH`: [`patch_job`] on a task of its own ([`owned`]), so the ledger has it whoever stays to hear.
+pub(crate) async fn rest_patch(
+    ctx: &Arc<Ctx>,
+    key: Key,
+    mark: Option<String>,
+    patch: Patch,
+) -> Patched {
+    let theirs = ctx.clone();
+    owned(ctx, Arc::new(AtomicBool::new(true)), async move {
+        patch_job(&theirs, key, mark.as_deref(), patch, true).await
+    })
+    .await
+}
+
 /// What a `keep`, `seen` or `PATCH` of one job came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Patched {
@@ -2424,19 +2456,27 @@ pub(crate) enum Deleted {
 /// Stop and remove the incarnation of `key` that `mark` names (any, with none), as one decision (K2):
 /// the mark is checked against the very job whose group is stopped and whose entry is taken, under the
 /// job's lock and by the cell, never by the id again, so a job started under the same id between the
-/// steps is neither stopped nor taken.
+/// steps is neither stopped nor taken. On a task of its own ([`owned`]), as every operation that changes a job.
 pub(crate) async fn delete_job(
     ctx: &Arc<Ctx>,
-    key: &Key,
-    mark: Option<&str>,
+    key: Key,
+    mark: Option<String>,
     grace: Duration,
 ) -> Deleted {
+    let theirs = ctx.clone();
+    owned(ctx, Arc::new(AtomicBool::new(true)), async move {
+        delete_one(&theirs, &key, mark, grace).await
+    })
+    .await
+}
+
+async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Duration) -> Deleted {
     let Some(cell) = ctx.jobs.get(key) else {
         return Deleted::NoJob;
     };
     let (act, pg, jmark) = {
         let mut j = locked(&cell);
-        let mark_ok = kernel::mark_ok(&mark.map(str::to_string), &j.mark);
+        let mark_ok = kernel::mark_ok(&mark, &j.mark);
         let act = kernel::step(&mut j.k, Ev::Stop { mark_ok });
         (act, j.pg(), j.mark.clone())
     };
