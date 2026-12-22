@@ -119,9 +119,17 @@ async fn a_ledger_write_that_failed_is_made_again_without_another_change() {
     // cannot be written aside (a directory that is not empty stands where the new file goes).
     let log = s.join("execd-jobs.log");
     let tmp = s.join("execd-jobs.json.tmp");
-    let _ = std::fs::remove_file(&log);
-    std::fs::create_dir(&log).unwrap();
-    std::fs::create_dir_all(tmp.join("in-the-way")).unwrap();
+    // execd may be saving at this moment (its start's save, or the retry of a sync that found no log), which puts
+    // either file back: each obstacle goes in again until it stands, the table's first, since it stops the retry.
+    until("the table's obstacle", || {
+        std::fs::create_dir_all(tmp.join("in-the-way")).is_ok()
+    })
+    .await;
+    until("the log's obstacle", || {
+        let _ = std::fs::remove_file(&log);
+        std::fs::create_dir(&log).is_ok()
+    })
+    .await;
 
     start(addr, "unsaved", "exec sleep 300").await;
     assert!(
