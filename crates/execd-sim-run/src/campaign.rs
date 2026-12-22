@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use execd::__points::{DIE, FAIL, SHORT, TABLE};
 use execd_sim::coverage::Coverage;
 use execd_sim::generate::{Rng, generate};
-use execd_sim::history::{Event, History, PointFault};
+use execd_sim::history::{Event, History, Op, PointFault};
 use execd_sim::ops::OpKind;
 use execd_sim::oracle::{Verdict, judge};
-use execd_sim::plan::{Act, Plan};
+use execd_sim::plan::{Act, After, Plan, Step};
 use execd_sim::sweep::{Combo, Outside, PointTable, Reach, Strike, combos, plan, unswept};
 use tokio::task::JoinSet;
 
@@ -350,6 +350,83 @@ const FIRST: [Outside; 3] = [
     Outside::RestartExecd,
 ];
 
+/// `plan` with the operation under test asked for by three clients, who all go away once the server has
+/// answered a later request: what holds up one holds up several, and what a departed client leaves
+/// behind is behind three times.
+fn crowd(mut plan: Plan) -> Plan {
+    let Some(at) = plan
+        .steps
+        .iter()
+        .position(|s| matches!(s.act, Act::Call { client: 1, .. }))
+    else {
+        return plan;
+    };
+    let tested = plan.steps[at].clone();
+    let Act::Call { scope, op, .. } = &tested.act else {
+        return plan;
+    };
+    let mut id = plan.steps.iter().map(|s| s.id).max().unwrap_or(0);
+    let mut fresh = || {
+        id += 1;
+        id
+    };
+    let mut add = Vec::new();
+    let mut calls = vec![tested.id];
+    for (client, label) in [(11, "x"), (12, "y")] {
+        let mut op = op.clone();
+        match &mut op {
+            Op::Exec { run, .. } => run.push_str(label),
+            Op::Start { run, job, key, .. } => {
+                run.push_str(label);
+                job.push_str(label);
+                if let Some(key) = key {
+                    key.push_str(label);
+                }
+            }
+            _ => {}
+        }
+        let step = Step {
+            id: fresh(),
+            after: tested.after.clone(),
+            act: Act::Call {
+                client,
+                scope: scope.clone(),
+                op,
+            },
+        };
+        calls.push(step.id);
+        add.push(step);
+    }
+    let list = fresh();
+    add.push(Step {
+        id: list,
+        after: calls.iter().map(|c| After::Sent(*c)).collect(),
+        act: Act::Call {
+            client: 0,
+            scope: scope.clone(),
+            op: Op::List,
+        },
+    });
+    let mut gone = Vec::new();
+    for client in [1, 11, 12] {
+        let step = Step {
+            id: fresh(),
+            after: vec![After::Done(list)],
+            act: Act::Leave { client },
+        };
+        gone.push(After::Done(step.id));
+        add.push(step);
+    }
+    // A command is not ended before its clients have gone.
+    for step in &mut plan.steps[at + 1..] {
+        if matches!(step.act, Act::Finish { .. }) {
+            step.after.extend(gone.iter().cloned());
+        }
+    }
+    plan.steps.splice(at + 1..at + 1, add);
+    plan
+}
+
 /// Which points each operation reaches, from a first run of each. The call under test is client 1's.
 pub async fn reach(c: &Campaign, tally: &mut Tally) -> Reach {
     let mut reach = Reach::new();
@@ -357,14 +434,26 @@ pub async fn reach(c: &Campaign, tally: &mut Tally) -> Reach {
     let mut plans: Vec<(String, OpKind, Plan)> = OpKind::ALL
         .iter()
         .flat_map(|&op| {
-            FIRST.map(|outside| {
-                let first = plan(&Combo {
+            let mut first: Vec<(String, OpKind, Plan)> = FIRST
+                .map(|outside| {
+                    let first = plan(&Combo {
+                        op,
+                        strike: Strike::Outside(outside),
+                        then: None,
+                    });
+                    (format!("reach-{}-{}", op.name(), outside.name()), op, first)
+                })
+                .into();
+            first.push((
+                format!("reach-{}-crowd", op.name()),
+                op,
+                crowd(plan(&Combo {
                     op,
-                    strike: Strike::Outside(outside),
+                    strike: Strike::Outside(Outside::SlowReader),
                     then: None,
-                });
-                (format!("reach-{}-{}", op.name(), outside.name()), op, first)
-            })
+                })),
+            ));
+            first
         })
         .collect();
     let ops: BTreeMap<String, OpKind> = plans.iter().map(|(n, op, _)| (n.clone(), *op)).collect();
@@ -402,7 +491,19 @@ pub fn sweep_plans(reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> 
         .iter()
         .enumerate()
         .filter(|(i, _)| i % shard.1 == shard.0)
-        .map(|(_, combo)| (combo.to_string(), plan(combo)))
+        .flat_map(|(_, combo)| {
+            let one = plan(combo);
+            // A point that stays broken is also met by three clients who go away.
+            let stays = matches!(
+                combo.strike,
+                Strike::At {
+                    fault: PointFault::FailStays,
+                    ..
+                }
+            ) && combo.then.is_none();
+            let many = stays.then(|| (format!("{combo}+crowd"), crowd(one.clone())));
+            std::iter::once((combo.to_string(), one)).chain(many)
+        })
         .collect()
 }
 
@@ -483,6 +584,9 @@ const UNREACHED: &[(&str, &[&str])] = &[
 /// spool's writes, removals). Whether an operation's run is still going when its job's work gets there is
 /// the scheduler's, so a combination at one of these may not happen on any try.
 const LATE: &[&str] = &[
+    // A start's job is stopped only if its client goes at the wrong moment.
+    "stop.accepted",
+    "stop.signalled",
     "cgroup.kill",
     "cgroup.mkdir",
     "cgroup.rmdir",
@@ -513,8 +617,12 @@ const LATE: &[&str] = &[
     "lane.thread",
 ];
 
-/// Whether the combination named (`op@point:fault`) is at a point of [`LATE`].
+/// Whether the combination named (`op@point:fault`) is at a point of [`LATE`], or turns on when a client
+/// goes: who is where by then is the scheduler's too.
 pub fn late(name: &str) -> bool {
+    if name.ends_with("+crowd") || name.ends_with(":leave") {
+        return true;
+    }
     name.split_once('@')
         .and_then(|(_, rest)| rest.split_once(':'))
         .is_some_and(|(point, _)| LATE.contains(&point))

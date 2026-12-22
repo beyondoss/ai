@@ -316,7 +316,16 @@ impl Build {
 
     /// A fault from outside once `call` is sent. A death is followed by a restart.
     pub fn outside(&mut self, call: u32, fault: Fault) {
-        self.down(vec![After::Sent(call)], fault);
+        // A clock step takes no time: one while a request is on its way is one before it began, so it
+        // comes once the request is answered, where that does not wait for the command.
+        let answered = matches!(fault, Fault::StepClock { .. })
+            && matches!(&self.steps[call as usize - 1].act, Act::Call { op, .. } if !op.lasts());
+        let when = if answered {
+            After::Done(call)
+        } else {
+            After::Sent(call)
+        };
+        self.down(vec![when], fault);
     }
 
     fn down(&mut self, after: Vec<After>, fault: Fault) {
