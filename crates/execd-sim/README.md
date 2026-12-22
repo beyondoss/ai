@@ -13,6 +13,12 @@ oracle judges it.
 
 Both files are JSON with a `version`; another version is refused.
 
+## What `Op` does not have yet
+
+A sweep must cover every operation of execd's. `Op` has start, stop, remove, keep, list, a job's input and
+output, and a file's write, delete, upload and read. It has none of: the one-shot and streamed commands,
+attach, stdin's end of file, signal, stat, directory list, search, logs, archive read, retire.
+
 ## A verdict
 
 Four lists, and it passed only if all are empty: `violations` (a promise broken, with the events that
@@ -28,6 +34,11 @@ path), `not_judged` (the history lacks what would decide an after-calm promise o
 - A job records a line before it writes it, records `Exited` when it finishes by itself, and records
   the stop's signal when it gets it.
 - After `Settled`: each run's processes, a `List` per scope, a probe and the leftovers.
+- Where a sent path names another file (a link, `..`), a `Resolved` sight of it, from the disk.
+- A file's `Meta` before and after a write of it, and what a job read from its input (`Received`).
+- A `File` sight of what a plain read gives, for a file nothing in the plan writes (`/proc`).
+- The points `path.queued` and `path.granted` of every change to a file, and `ledger.synced`.
+- Whether the ledger is on a disk (`ledger_durable`).
 - A path that P5 judges is written only through execd, or by a `Write` the history holds.
 
 ## Tests

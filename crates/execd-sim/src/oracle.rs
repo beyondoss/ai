@@ -7,8 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::history::{Answer, Event, History, Leftover, Op, Row, Witness};
-use crate::register::{Act, Found, search};
+use crate::history::{
+    Answer, Event, Fault, GRANTED, History, Leftover, Meta, Op, QUEUED, Row, SYNCED, Witness,
+};
+use crate::register::{Act, Does, Found, MAX_STATES, search};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Promise {
@@ -22,6 +24,8 @@ pub enum Promise {
     P8,
     P9,
     P10,
+    P11,
+    P12,
 }
 
 /// A broken promise, with the places in the history that show it.
@@ -67,6 +71,7 @@ impl Verdict {
 
 /// One operation, with where it was sent and answered.
 struct Call<'h> {
+    id: u32,
     sent: usize,
     scope: &'h str,
     op: &'h Op,
@@ -84,14 +89,26 @@ struct Index<'h> {
     calls: Vec<Call<'h>>,
     seen: Vec<(usize, &'h Witness)>,
     settled: Option<usize>,
+    /// The points reached, by name and operation.
+    points: Vec<(usize, &'h str, Option<u32>)>,
+    /// Where each client that left did.
+    left: BTreeMap<u32, usize>,
+    /// Where the power was lost.
+    losses: Vec<usize>,
+    /// The first fault of any kind.
+    faulted: Option<usize>,
+    /// What a sent path names on disk, where a witness saw it name something else.
+    files: BTreeMap<(u32, &'h str), &'h str>,
 }
 
 impl<'h> Index<'h> {
     fn new(h: &'h History, v: &mut Verdict) -> Self {
         let mut calls: Vec<Call<'h>> = Vec::new();
         let mut ids: BTreeMap<u32, usize> = BTreeMap::new();
-        let mut left = BTreeSet::new();
+        let mut left = BTreeMap::new();
         let (mut seen, mut settled) = (Vec::new(), None);
+        let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
+        let mut files = BTreeMap::new();
         for (at, event) in h.events.iter().enumerate() {
             match event {
                 Event::Sent { id, scope, op } => {
@@ -100,6 +117,7 @@ impl<'h> Index<'h> {
                             .push(format!("event {at}: operation {id} sent twice"));
                     }
                     calls.push(Call {
+                        id: *id,
                         sent: at,
                         scope,
                         op,
@@ -108,7 +126,7 @@ impl<'h> Index<'h> {
                 }
                 Event::Answered { id, answer } => {
                     match ids.get(id).and_then(|i| calls.get_mut(*i)) {
-                        Some(c) if c.answer.is_none() && !left.contains(id) => {
+                        Some(c) if c.answer.is_none() && !left.contains_key(id) => {
                             if !answers(c.op, answer) {
                                 v.malformed
                                     .push(format!("event {at}: not an answer to {:?}", c.op));
@@ -121,11 +139,26 @@ impl<'h> Index<'h> {
                     }
                 }
                 Event::Left { id } => {
-                    left.insert(*id);
+                    left.insert(*id, at);
                 }
-                Event::Witness(w) => seen.push((at, w)),
+                Event::Witness(w) => {
+                    if let Witness::Resolved { id, path, file } = w {
+                        files.insert((*id, path.as_str()), file.as_str());
+                    }
+                    seen.push((at, w));
+                }
                 Event::Settled => settled = Some(at),
-                Event::Point { .. } | Event::Injected { .. } | Event::Fault(_) | Event::Calm => {}
+                Event::Point { name, id } => points.push((at, name.as_str(), *id)),
+                Event::Injected { .. } => {
+                    faulted.get_or_insert(at);
+                }
+                Event::Fault(fault) => {
+                    faulted.get_or_insert(at);
+                    if *fault == Fault::PowerLoss {
+                        losses.push(at);
+                    }
+                }
+                Event::Calm => {}
             }
         }
         Self {
@@ -133,7 +166,47 @@ impl<'h> Index<'h> {
             calls,
             seen,
             settled,
+            points,
+            left,
+            losses,
+            faulted,
+            files,
         }
+    }
+
+    /// The file operation `id` names by `path`.
+    fn file(&self, id: u32, path: &'h str) -> &'h str {
+        self.files.get(&(id, path)).copied().unwrap_or(path)
+    }
+
+    /// Whether what the ledger held at event `at` is still held after every later power loss. `claim`:
+    /// a keyed start's, which is synced before anything is spawned.
+    fn kept_through_loss(&self, at: usize, claim: bool) -> bool {
+        self.losses.iter().filter(|l| **l > at).all(|l| {
+            self.h.ledger_durable
+                && (claim
+                    || self
+                        .points
+                        .iter()
+                        .any(|(p, name, _)| *name == SYNCED && *p > at && p < l))
+        })
+    }
+
+    /// Whether an answer at `now` may lack the end of `run`'s output: the power was lost, and execd had
+    /// not said the job ended (an ended job's output is on disk before anyone is told).
+    fn tail_may_be_lost(&self, run: &str, now: usize) -> bool {
+        self.losses.iter().filter(|l| **l < now).any(|l| {
+            let told = self.calls.iter().any(|c| match (c.op, c.answer) {
+                (Op::Output { run: r, .. }, Some((at, Answer::Output { done, .. }))) => {
+                    r == run && *done && at < *l
+                }
+                (Op::List, Some((at, Answer::Rows(rows)))) => {
+                    at < *l && rows.iter().any(|r| r.run == run && r.ended.is_some())
+                }
+                _ => false,
+            });
+            !(self.h.ledger_durable && told)
+        })
     }
 
     /// The scope that started `run`, and where.
@@ -204,6 +277,7 @@ fn answers(op: &Op, answer: &Answer) -> bool {
             | (
                 Op::Remove { .. }
                     | Op::Keep { .. }
+                    | Op::Input { .. }
                     | Op::Write { .. }
                     | Op::Delete { .. }
                     | Op::Upload { .. },
@@ -226,6 +300,10 @@ pub fn judge(history: &History) -> Verdict {
     p8_leaks(&ix, &mut v);
     p9_scopes(&ix, &mut v);
     p10_loss(&ix, &mut v);
+    p11_reads(&ix, &mut v);
+    p11_writes(&ix, &mut v);
+    p11_input(&ix, &mut v);
+    p12_order(&ix, &mut v);
     v
 }
 
@@ -355,6 +433,7 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
             if *done
                 && let Some(exit) = finished
                 && offset != total
+                && !(offset < total && ix.tail_may_be_lost(run, at))
             {
                 v.accuse(
                     Promise::P3,
@@ -444,7 +523,13 @@ fn p4_runs_once(ix: &Index<'_>, v: &mut Verdict) {
                     && keyed.iter().any(|s| *s > c.sent)
             })
             .count();
-        let allowed = unkeyed + usize::from(!keyed.is_empty()) + freed;
+        // A ledger in memory goes with the power, and its keys with it.
+        let forgot = ix
+            .losses
+            .iter()
+            .filter(|l| !ix.h.ledger_durable && keyed.iter().any(|s| s > *l))
+            .count();
+        let allowed = unkeyed + usize::from(!keyed.is_empty()) + freed + forgot;
         if spawns.len() > allowed {
             keyed.extend(spawns.iter().copied());
             v.accuse(
@@ -456,23 +541,33 @@ fn p4_runs_once(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
-/// One operation on one path, before it is known how strictly to read an error.
+/// One operation on one file, before it is known how strictly to read an error.
 struct FileOp<'h> {
     sent: usize,
+    /// `None`: a witness's sight, or the power going.
     call: Option<&'h Call<'h>>,
-    read: bool,
-    value: Option<&'h str>,
+    /// The path as sent, which an error names.
+    path: &'h str,
+    does: Does<'h>,
 }
 
 impl<'h> FileOp<'h> {
+    fn answered(&self) -> usize {
+        self.call.and_then(|c| c.answer).map_or(self.sent, |a| a.0)
+    }
+
+    fn read(&self) -> bool {
+        matches!(self.does, Does::Read(_))
+    }
+
     /// The register's view of it as known at event `now`. `strict` reads an error as P6 does: it
     /// happened before its answer, and only to the paths it names.
-    fn act(&self, path: &str, now: usize, strict: bool) -> Option<Act<'h>> {
+    fn act(&self, now: usize, strict: bool) -> Option<Act<'h>> {
         let (by, must) = match self.call.and_then(|c| c.answer) {
-            // A witness's read is an instant.
+            // What no one sent is an instant.
             _ if self.call.is_none() => (Some(self.sent), true),
             Some((at, Answer::Error { changed, later, .. })) if at <= now && strict => {
-                let names = |paths: &[String]| paths.iter().any(|p| p == path);
+                let names = |paths: &[String]| paths.iter().any(|p| p == self.path);
                 if names(later) {
                     (None, false)
                 } else if names(changed) {
@@ -489,60 +584,89 @@ impl<'h> FileOp<'h> {
             sent: self.sent,
             by,
             must,
-            read: self.read,
-            value: self.value,
+            does: self.does,
         })
     }
 }
 
-/// P5: a read returns the latest completed write, or one that overlapped it. P6: an operation
-/// answered with an error changes only what it names, and nothing later.
-///
-/// Both are one search: P5 lets a failed write happen at any time, P6 holds it to its answer.
-fn p5_p6_files(ix: &Index<'_>, v: &mut Verdict) {
-    let mut paths: BTreeMap<&str, Vec<FileOp<'_>>> = BTreeMap::new();
+/// Every operation and sight, by the file it is about.
+fn by_file<'h>(ix: &'h Index<'h>) -> BTreeMap<&'h str, Vec<FileOp<'h>>> {
+    let mut files: BTreeMap<&str, Vec<FileOp<'_>>> = BTreeMap::new();
     for c in &ix.calls {
-        let mut on = |path, read, value| {
-            paths.entry(path).or_default().push(FileOp {
+        let mut on = |path: &'h str, does| {
+            files.entry(ix.file(c.id, path)).or_default().push(FileOp {
                 sent: c.sent,
                 call: Some(c),
-                read,
-                value,
+                path,
+                does,
             });
         };
+        let write = |value| Does::Write { value, over: None };
         match (c.op, c.answer) {
-            (Op::Write { path, value }, _) => on(path.as_str(), false, Some(value.as_str())),
-            (Op::Delete { path }, _) => on(path.as_str(), false, None),
+            (Op::Write { path, value, over }, _) => on(
+                path,
+                Does::Write {
+                    value: Some(value),
+                    over: over.as_deref(),
+                },
+            ),
+            (Op::Delete { path }, _) => on(path, write(None)),
             (Op::Upload { files }, _) => {
                 for (path, value) in files {
-                    on(path.as_str(), false, Some(value.as_str()));
+                    on(path, write(Some(value)));
                 }
             }
             (Op::Read { path }, Some((_, Answer::Value(value)))) => {
-                on(path.as_str(), true, value.as_deref());
+                on(path, Does::Read(value.as_deref()));
             }
             _ => {}
         }
     }
     for (at, w) in &ix.seen {
         if let Witness::File { path, value } = w {
-            paths.entry(path).or_default().push(FileOp {
+            files.entry(path).or_default().push(FileOp {
                 sent: *at,
                 call: None,
-                read: true,
-                value: value.as_deref(),
+                path,
+                does: Does::Read(value.as_deref()),
             });
         }
     }
-    for (path, ops) in paths {
+    files
+}
+
+/// Whether nothing in the history writes the file, and a witness saw what a plain read of it gives.
+fn only_witnessed(ops: &[FileOp<'_>]) -> bool {
+    ops.iter().all(FileOp::read) && ops.iter().any(|o| o.call.is_none())
+}
+
+/// P5: a read returns the latest completed write, or one that overlapped it. P6: an operation
+/// answered with an error changes only what it names, and nothing later. A power loss takes back any
+/// write, none of which execd syncs.
+///
+/// Both are one search: P5 lets a failed write happen at any time, P6 holds it to its answer.
+fn p5_p6_files(ix: &Index<'_>, v: &mut Verdict) {
+    for (file, mut ops) in by_file(ix) {
+        if only_witnessed(&ops) {
+            continue;
+        }
+        ops.extend(ix.losses.iter().map(|at| FileOp {
+            sent: *at,
+            call: None,
+            path: file,
+            does: Does::PowerLoss,
+        }));
         // Each read in the order it was answered: the first that cannot be explained is the evidence.
-        let answered = |o: &FileOp<'_>| o.call.and_then(|c| c.answer).map_or(o.sent, |a| a.0);
-        let mut reads: Vec<usize> = ops.iter().filter(|o| o.read).map(answered).collect();
+        let mut reads: Vec<usize> = ops
+            .iter()
+            .filter(|o| o.read())
+            .map(FileOp::answered)
+            .collect();
         reads.sort_unstable();
         'reads: for now in reads {
             let known = |o: &&FileOp<'_>| {
-                if o.read {
-                    answered(o) <= now
+                if o.read() {
+                    o.answered() <= now
                 } else {
                     o.sent < now
                 }
@@ -551,12 +675,12 @@ fn p5_p6_files(ix: &Index<'_>, v: &mut Verdict) {
                 let acts: Vec<Act<'_>> = ops
                     .iter()
                     .filter(known)
-                    .filter_map(|o| o.act(path, now, strict))
+                    .filter_map(|o| o.act(now, strict))
                     .collect();
                 match search(&acts) {
                     Found::Order => {}
                     Found::TooMany => {
-                        v.too_ambiguous.push((promise, path.to_string()));
+                        v.too_ambiguous.push((promise, file.to_string()));
                         break 'reads;
                     }
                     Found::None => {
@@ -569,7 +693,7 @@ fn p5_p6_files(ix: &Index<'_>, v: &mut Verdict) {
                             promise,
                             events,
                             format!(
-                                "{path}: no order of its writes explains the read answered at {now}"
+                                "{file}: no order of its writes explains the read answered at {now}"
                             ),
                         );
                         break 'reads;
@@ -608,8 +732,21 @@ fn p6_refused_start(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
-/// P7: what waits on nothing is answered within the bound, and execd does not die.
+/// P7: what waits on nothing is answered within the bound, and execd does not die. With no fault
+/// behind it, and after calm whatever came before, no request is answered with an internal error.
 fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
+    for c in &ix.calls {
+        if let Some((at, Answer::Error { code, .. })) = c.answer
+            && *code >= 500
+            && (ix.faulted.is_none_or(|f| f > at) || ix.settled.is_some_and(|s| at > s))
+        {
+            v.accuse(
+                Promise::P7,
+                vec![c.sent, at],
+                format!("{:?} was answered {code} with no fault to blame", c.op),
+            );
+        }
+    }
     let bound = ix.h.probe_bound_ms;
     let probed = |w: &Witness| matches!(w, Witness::Probe { .. });
     if !ix.calls.is_empty() && !ix.seen.iter().any(|(_, w)| probed(w)) {
@@ -697,20 +834,28 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         let Some((start, scope)) = ix.started(run) else {
             continue;
         };
-        let accepted = ix.calls.iter().any(|c| {
-            matches!(c.answer, Some((_, Answer::Started { run: r })) if r == run && c.scope == scope)
+        // Where it was first accepted, and whether by a claim.
+        let accepted = ix.calls.iter().find_map(|c| match c.answer {
+            Some((at, Answer::Started { run: r })) if r == run && c.scope == scope => {
+                Some((at, matches!(c.op, Op::Start { key: Some(_), .. })))
+            }
+            _ => None,
         });
         let exit = ix.seen.iter().find_map(|(at, w)| match w {
             Witness::Exited { run: r, code } if r == run => Some((*at, *code)),
             _ => None,
         });
         // An accepted job stays listed until a removal, with its own status or the one that says it is lost.
-        if accepted && !ix.removal_asked(run) {
+        if let Some((at, claim)) = accepted
+            && !ix.removal_asked(run)
+        {
+            let kept = ix.kept_through_loss(at, claim);
             match ix.list(scope) {
                 None => {
                     v.not_judged.insert(Promise::P10);
                 }
                 Some((at, rows)) => match rows.iter().find(|r| r.run == run) {
+                    None if !kept => {}
                     None => v.accuse(
                         Promise::P10,
                         vec![start, at],
@@ -734,7 +879,8 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         // A callback accepted is made once the job has ended.
         for c in &ix.calls {
             let asked = matches!(c.op, Op::Keep { run: r, notify: true } if r == run) && c.ok();
-            if !asked || ix.removal_asked(run) {
+            let lost = c.answer.is_some_and(|a| !ix.kept_through_loss(a.0, false));
+            if !asked || lost || ix.removal_asked(run) {
                 continue;
             }
             let called = ix
@@ -751,6 +897,234 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
                 None => {
                     v.not_judged.insert(Promise::P10);
                 }
+            }
+        }
+    }
+}
+
+/// P11, reads: a file no one here writes is read whole, as a plain read of the disk gives it.
+fn p11_reads(ix: &Index<'_>, v: &mut Verdict) {
+    for (file, ops) in by_file(ix) {
+        if !only_witnessed(&ops) {
+            continue;
+        }
+        let sights: Vec<&FileOp<'_>> = ops.iter().filter(|o| o.call.is_none()).collect();
+        for o in ops.iter().filter(|o| o.call.is_some()) {
+            let Does::Read(value) = o.does else { continue };
+            if !sights
+                .iter()
+                .any(|s| matches!(s.does, Does::Read(v) if v == value))
+            {
+                let mut events: Vec<usize> = sights.iter().map(|s| s.sent).collect();
+                events.extend([o.sent, o.answered()]);
+                v.accuse(
+                    Promise::P11,
+                    events,
+                    format!("{file}: read as {value:?}, which a plain read never gave"),
+                );
+            }
+        }
+    }
+}
+
+/// P11, writes: a write that succeeded left the file's owner, mode and kind as they were.
+fn p11_writes(ix: &Index<'_>, v: &mut Verdict) {
+    let metas: Vec<(usize, &str, Meta)> = ix
+        .seen
+        .iter()
+        .filter_map(|(at, w)| match w {
+            Witness::Meta { file, meta } => Some((*at, file.as_str(), *meta)),
+            _ => None,
+        })
+        .collect();
+    for c in &ix.calls {
+        let (Op::Write { path, .. }, Some((answered, Answer::Ok))) = (c.op, c.answer) else {
+            continue;
+        };
+        let file = ix.file(c.id, path);
+        let of = |m: &&(usize, &str, Meta)| m.1 == file;
+        let Some(before) = metas.iter().filter(of).rev().find(|m| m.0 < c.sent) else {
+            continue;
+        };
+        let Some(after) = metas.iter().filter(of).find(|m| m.0 > answered) else {
+            v.not_judged.insert(Promise::P11);
+            continue;
+        };
+        // A delete or an upload between the two sights may have made another file.
+        let remade = ix.calls.iter().any(|d| {
+            let touches = match d.op {
+                Op::Delete { path } => ix.file(d.id, path) == file,
+                Op::Upload { files } => files.iter().any(|(p, _)| ix.file(d.id, p) == file),
+                _ => false,
+            };
+            touches && d.sent < after.0 && d.answer.is_none_or(|a| a.0 > before.0)
+        });
+        if !remade && before.2 != after.2 {
+            v.accuse(
+                Promise::P11,
+                vec![before.0, c.sent, answered, after.0],
+                format!(
+                    "{file} was {:?} and is {:?} after a write",
+                    before.2, after.2
+                ),
+            );
+        }
+    }
+}
+
+/// P11, input: what a job reads is what was sent to it: each input whole if answered, at most a piece
+/// from its start if not, in an order the answers allow, and nothing else.
+fn p11_input(ix: &Index<'_>, v: &mut Verdict) {
+    for run in ix.runs() {
+        let mut got = Vec::new();
+        let mut events = Vec::new();
+        for (at, w) in &ix.seen {
+            if let Witness::Received { run: r, data } = w
+                && r == run
+            {
+                got.extend_from_slice(data.as_bytes());
+                events.push(*at);
+            }
+        }
+        if got.is_empty() {
+            continue;
+        }
+        let sent: Vec<(&Call<'_>, &[u8])> = ix
+            .calls
+            .iter()
+            .filter_map(|c| match c.op {
+                Op::Input { run: r, data } if r == run => Some((c, data.as_bytes())),
+                _ => None,
+            })
+            .collect();
+        match arrives(&got, &sent) {
+            Found::Order => {}
+            Found::TooMany => v.too_ambiguous.push((Promise::P11, run.to_string())),
+            Found::None => {
+                events.extend(sent.iter().map(|(c, _)| c.sent));
+                events.sort_unstable();
+                v.accuse(
+                    Promise::P11,
+                    events,
+                    format!("{run} read bytes that are not what was sent to it"),
+                );
+            }
+        }
+    }
+}
+
+/// Whether `got` is the start of what the inputs `sent` can have put in a pipe.
+fn arrives(got: &[u8], sent: &[(&Call<'_>, &[u8])]) -> Found {
+    if sent.len() > 128 {
+        return Found::TooMany;
+    }
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![(0u128, 0usize)];
+    while let Some((used, at)) = todo.pop() {
+        if at == got.len() {
+            return Found::Order;
+        }
+        for (i, (c, data)) in sent.iter().enumerate() {
+            // An input answered before this one was sent goes first.
+            let early = sent.iter().enumerate().any(|(j, (b, _))| {
+                used & (1 << j) == 0 && b.ok() && b.answer.is_some_and(|a| a.0 < c.sent)
+            });
+            if used & (1 << i) != 0 || early {
+                continue;
+            }
+            let rest = &got[at..];
+            let common = rest.iter().zip(*data).take_while(|(a, b)| a == b).count();
+            // The job may stop reading inside an input; one not answered may have landed in part.
+            if common == rest.len() {
+                return Found::Order;
+            }
+            let landed = if c.ok() {
+                if common < data.len() {
+                    continue;
+                }
+                common..=common
+            } else {
+                1..=common
+            };
+            for n in landed {
+                let next = (used | (1 << i), at + n);
+                if seen.insert(next) {
+                    if seen.len() > MAX_STATES {
+                        return Found::TooMany;
+                    }
+                    todo.push(next);
+                }
+            }
+        }
+    }
+    Found::None
+}
+
+/// Whether one path is the other or holds it.
+fn overlaps(a: &str, b: &str) -> bool {
+    let under = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+    a == b || under(a, b) || under(b, a)
+}
+
+/// P12: of two changes to overlapping files, the one that asked for the lock later is not given it
+/// first, unless the earlier one's client has gone or it was already answered.
+fn p12_order(ix: &Index<'_>, v: &mut Verdict) {
+    let point = |id: u32, name: &str| {
+        ix.points
+            .iter()
+            .find(|(_, n, i)| *n == name && *i == Some(id))
+            .map(|p| p.0)
+    };
+    let changes: Vec<(&Call<'_>, Vec<&str>)> = ix
+        .calls
+        .iter()
+        .filter_map(|c| {
+            let files = match c.op {
+                Op::Write { path, .. } | Op::Delete { path } => vec![ix.file(c.id, path)],
+                Op::Upload { files } => files.iter().map(|(p, _)| ix.file(c.id, p)).collect(),
+                _ => return None,
+            };
+            Some((c, files))
+        })
+        .collect();
+    for (a, mine) in &changes {
+        for (b, theirs) in &changes {
+            let conflict =
+                a.id != b.id && mine.iter().any(|x| theirs.iter().any(|y| overlaps(x, y)));
+            // `a` was still under way when `b` was sent.
+            if !conflict || b.sent < a.sent || a.answer.is_some_and(|x| x.0 < b.sent) {
+                continue;
+            }
+            let (Some(asked_a), Some(asked_b)) = (point(a.id, QUEUED), point(b.id, QUEUED)) else {
+                if a.ok() || b.ok() {
+                    v.not_judged.insert(Promise::P12);
+                }
+                continue;
+            };
+            let (first, second, after) = if asked_a < asked_b {
+                (a, b, asked_b)
+            } else {
+                (b, a, asked_a)
+            };
+            let Some(given) = point(second.id, GRANTED) else {
+                if second.ok() {
+                    v.not_judged.insert(Promise::P12);
+                }
+                continue;
+            };
+            let before = |at: Option<usize>| at.is_some_and(|at| at < given);
+            if !before(point(first.id, GRANTED))
+                && !before(ix.left.get(&first.id).copied())
+                && !before(first.answer.map(|x| x.0))
+            {
+                v.accuse(
+                    Promise::P12,
+                    vec![first.sent, second.sent, after, given],
+                    format!(
+                        "operation {} was given its lock ahead of {}, which asked first",
+                        second.id, first.id
+                    ),
+                );
             }
         }
     }

@@ -14,8 +14,16 @@ pub struct History {
     pub version: u32,
     /// How long a probe may take (P7).
     pub probe_bound_ms: u64,
+    /// The jobs ledger is on a disk (`EXECD_STATE_DIR`), not in memory: what a power loss keeps.
+    pub ledger_durable: bool,
     pub events: Vec<Event>,
 }
+
+/// The point where a change to files has asked for its paths' lock, and where it was given it.
+pub const QUEUED: &str = "path.queued";
+pub const GRANTED: &str = "path.granted";
+/// The point where the ledger's changes so far are on the disk.
+pub const SYNCED: &str = "ledger.synced";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,14 +80,21 @@ pub enum Op {
         notify: bool,
     },
     List,
+    /// Bytes for the job's standard input.
+    Input {
+        run: String,
+        data: String,
+    },
     /// The job's output from offset `from`.
     Output {
         run: String,
         from: u64,
     },
+    /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {
         path: String,
         value: String,
+        over: Option<String>,
     },
     Delete {
         path: String,
@@ -199,8 +214,32 @@ pub enum Witness {
     ExecdDied,
     /// What is there now and was not before the run.
     Leftovers(Vec<Leftover>),
-    /// A file as it is on disk.
+    /// A file as a plain read of the disk gives it.
     File { path: String, value: Option<String> },
+    /// Operation `id` sent `path`, and it names `file` on the disk.
+    Resolved { id: u32, path: String, file: String },
+    /// What `file` is, apart from its bytes.
+    Meta { file: String, meta: Meta },
+    /// What the command of `run` read from its standard input, in order.
+    Received { run: String, data: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Meta {
+    pub owner: u32,
+    pub group: u32,
+    pub mode: u32,
+    pub kind: FileKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    File,
+    Directory,
+    Fifo,
+    Socket,
+    Device,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +263,7 @@ impl History {
         Self {
             version: VERSION,
             probe_bound_ms,
+            ledger_durable: true,
             events,
         }
     }

@@ -8,6 +8,18 @@ use std::collections::HashSet;
 pub(crate) const MAX_STATES: usize = 200_000;
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) enum Does<'a> {
+    /// Leaves `value`; with `over`, only where the file holds that.
+    Write {
+        value: Option<&'a str>,
+        over: Option<&'a str>,
+    },
+    Read(Option<&'a str>),
+    /// The power is lost: what was not synced is gone, so the file holds any value it has held.
+    PowerLoss,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Act<'a> {
     /// The event that sent it.
     pub sent: usize,
@@ -15,8 +27,7 @@ pub(crate) struct Act<'a> {
     pub by: Option<usize>,
     /// It took effect (answered ok, or a read's answer).
     pub must: bool,
-    pub read: bool,
-    pub value: Option<&'a str>,
+    pub does: Does<'a>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,16 +64,31 @@ pub(crate) fn search(acts: &[Act<'_>]) -> Found {
         }
         for (i, (a, over)) in acts.iter().zip(&over).enumerate() {
             let me = 1 << i;
-            if done & me != 0 || over & musts & !done & !me != 0 || (a.read && a.value != value) {
+            if done & me != 0 || over & musts & !done & !me != 0 {
                 continue;
             }
+            let after = match a.does {
+                Does::Read(read) if read == value => vec![value],
+                Does::Write {
+                    value: new,
+                    over: held,
+                } if held.is_none_or(|h| value == Some(h)) => vec![new],
+                Does::Read(_) | Does::Write { .. } => continue,
+                Does::PowerLoss => std::iter::once(None)
+                    .chain(acts.iter().enumerate().filter_map(|(j, b)| match b.does {
+                        Does::Write { value, .. } if done & (1 << j) != 0 => Some(value),
+                        _ => None,
+                    }))
+                    .collect(),
+            };
             let next = done | me | (over & !musts);
-            let value = if a.read { value } else { a.value };
-            if seen.insert((next, value)) {
-                if seen.len() > MAX_STATES {
-                    return Found::TooMany;
+            for value in after {
+                if seen.insert((next, value)) {
+                    if seen.len() > MAX_STATES {
+                        return Found::TooMany;
+                    }
+                    todo.push((next, value));
                 }
-                todo.push((next, value));
             }
         }
     }

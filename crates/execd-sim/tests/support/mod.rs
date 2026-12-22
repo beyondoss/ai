@@ -1,7 +1,9 @@
 //! Handwritten histories: each helper appends what a director would have written.
 #![allow(dead_code)]
 
-use execd_sim::history::{Answer, Chunk, Event, History, Leftover, Op, Row, Witness};
+use execd_sim::history::{
+    Answer, Chunk, Event, Fault, GRANTED, History, Leftover, Op, QUEUED, Row, SYNCED, Witness,
+};
 use execd_sim::oracle::{Promise, Verdict, judge};
 
 #[derive(Default)]
@@ -38,6 +40,25 @@ impl H {
     }
     pub fn saw(&mut self, w: Witness) {
         self.events.push(Event::Witness(w));
+    }
+
+    pub fn point(&mut self, name: &str, id: Option<u32>) {
+        self.events.push(Event::Point {
+            name: name.into(),
+            id,
+        });
+    }
+    pub fn queued(&mut self, id: u32) {
+        self.point(QUEUED, Some(id));
+    }
+    pub fn granted(&mut self, id: u32) {
+        self.point(GRANTED, Some(id));
+    }
+    pub fn synced(&mut self) {
+        self.point(SYNCED, None);
+    }
+    pub fn power_loss(&mut self) {
+        self.events.push(Event::Fault(Fault::PowerLoss));
     }
 
     pub fn start(&mut self, run: &str, key: Option<&str>) {
@@ -161,11 +182,19 @@ pub fn write(path: &str, value: &str) -> Op {
     Op::Write {
         path: path.into(),
         value: value.into(),
+        over: None,
+    }
+}
+pub fn write_over(path: &str, value: &str, over: &str) -> Op {
+    Op::Write {
+        path: path.into(),
+        value: value.into(),
+        over: Some(over.into()),
     }
 }
 pub fn failed(changed: &[&str]) -> Answer {
     Answer::Error {
-        code: 500,
+        code: 409,
         changed: changed.iter().map(|p| (*p).into()).collect(),
         later: Vec::new(),
     }

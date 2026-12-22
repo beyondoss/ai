@@ -71,6 +71,37 @@ pub enum Act {
         point: String,
     },
     Fault(Fault),
+    /// How a client behaves from here on.
+    Client {
+        client: u32,
+        does: ClientFault,
+    },
+    /// What the job that step `step` starts does.
+    Job {
+        step: u32,
+        does: JobFault,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFault {
+    ReadsSlowly,
+    ReadsNothing,
+    /// Sends part of a request body and then nothing.
+    StallsBody,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobFault {
+    /// Reopens its own standard output and error.
+    RewritesOutput,
+    IgnoresSigterm,
+    DoubleForks,
+    /// Writes faster than it is read.
+    Floods,
+    EndsWhileExecdIsDown,
 }
 
 impl Plan {
@@ -79,7 +110,9 @@ impl Plan {
         let (mut before, mut calls) = (BTreeSet::new(), BTreeSet::new());
         for step in &plan.steps {
             let target = match step.act {
-                Act::Inject { step, .. } | Act::Release { step, .. } => Some(step),
+                Act::Inject { step, .. } | Act::Release { step, .. } | Act::Job { step, .. } => {
+                    Some(step)
+                }
                 _ => None,
             };
             if step.after.iter().any(|a| !before.contains(&a.step()))
