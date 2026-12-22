@@ -90,57 +90,54 @@ pub fn points(
     set.spawn(async move {
         let mut connections = JoinSet::new();
         while let Ok((sock, _)) = listener.accept().await {
-            // Read here, not in a task of its own: arrivals are heard in the order execd made them,
-            // which is what says who asked for a lock first. The line is written with the connect.
-            let (read, mut write) = sock.into_split();
-            let mut read = BufReader::new(read);
-            let mut line = String::new();
-            if read.read_line(&mut line).await.is_err() {
-                continue;
-            }
-            let Ok(said) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            let point = said["point"].as_str().unwrap_or_default().to_string();
-            if point == "sync.shadow" {
-                let word = shadow
-                    .as_ref()
-                    .map_or_else(|| "go".to_string(), |s| format!("set {s}"));
-                let _ = write.write_all(format!("{word}\n").as_bytes()).await;
-                continue;
-            }
-            if point == "wall.offset" {
-                let word = match clock.load(Ordering::Relaxed) {
-                    0 => "go".to_string(),
-                    ms => format!("set {ms}"),
-                };
-                let _ = write.write_all(format!("{word}\n").as_bytes()).await;
-                continue;
-            }
-            if KNOBS.contains(&point.as_str()) {
-                let _ = write.write_all(b"go\n").await;
-                continue;
-            }
-            let (word, mut answer) = oneshot::channel::<String>();
-            let (closed, gone) = oneshot::channel();
-            let _ = tx.send(Msg::Arrived(Arrival {
-                point,
-                kind: said["kind"].as_str().unwrap_or_default().to_string(),
-                who: said["who"].as_str().unwrap_or_default().to_string(),
-                len: said["len"]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    .unwrap_or(0),
-                pid: said["pid"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .unwrap_or(0),
-                call: said["call"].as_str().and_then(|c| c.parse().ok()),
-                job: said["job"].as_str().map(str::to_string),
-                word,
-                gone,
-            }));
+            let (tx, shadow, clock) = (tx.clone(), shadow.clone(), clock.clone());
             connections.spawn(async move {
+                let (read, mut write) = sock.into_split();
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                if read.read_line(&mut line).await.is_err() {
+                    return;
+                }
+                let Ok(said) = serde_json::from_str::<Value>(&line) else {
+                    return;
+                };
+                let point = said["point"].as_str().unwrap_or_default().to_string();
+                if point == "sync.shadow" {
+                    let word = shadow.map_or_else(|| "go".to_string(), |s| format!("set {s}"));
+                    let _ = write.write_all(format!("{word}\n").as_bytes()).await;
+                    return;
+                }
+                if point == "wall.offset" {
+                    let word = match clock.load(Ordering::Relaxed) {
+                        0 => "go".to_string(),
+                        ms => format!("set {ms}"),
+                    };
+                    let _ = write.write_all(format!("{word}\n").as_bytes()).await;
+                    return;
+                }
+                if KNOBS.contains(&point.as_str()) {
+                    let _ = write.write_all(b"go\n").await;
+                    return;
+                }
+                let (word, mut answer) = oneshot::channel::<String>();
+                let (closed, gone) = oneshot::channel();
+                let _ = tx.send(Msg::Arrived(Arrival {
+                    point,
+                    kind: said["kind"].as_str().unwrap_or_default().to_string(),
+                    who: said["who"].as_str().unwrap_or_default().to_string(),
+                    len: said["len"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0),
+                    pid: said["pid"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    call: said["call"].as_str().and_then(|c| c.parse().ok()),
+                    job: said["job"].as_str().map(str::to_string),
+                    word,
+                    gone,
+                }));
                 let mut rest = [0u8; 1];
                 tokio::select! {
                     word = &mut answer => if let Ok(word) = word {
