@@ -131,9 +131,8 @@ pub enum Answer {
     },
     /// A read: the file's value, `None` for no file.
     Value(Option<String>),
-    /// Refused or failed, saying which paths it changed all the same, and which it still will (an
-    /// archive on a full disk is finished at the next start, and its `507` says so). An error that
-    /// says nothing claims both are empty.
+    /// Refused or failed, saying which paths it changed all the same, and which it still will. An
+    /// error that says nothing claims both are empty.
     Error {
         code: u16,
         changed: Vec<String>,

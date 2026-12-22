@@ -50,6 +50,10 @@ pub(crate) enum Refused {
     },
     NoTerminal,
     Ended,
+    /// The terminal's keeper is not reading; a write says how much of the stream landed.
+    Stalled {
+        written: Option<u64>,
+    },
     /// The job's row exists but its process is not spawned yet (a start in flight): nothing to signal.
     Starting,
     TooLarge,
@@ -88,7 +92,7 @@ impl Refused {
             | Self::Starting => 409,
             Self::TooLarge => 413,
             Self::TooManyWrites => 429,
-            Self::NoPty => 503,
+            Self::NoPty | Self::Stalled { .. } => 503,
             Self::DiskFull(_) => 507,
             Self::StartFailed(_) | Self::Failed => 500,
         }
@@ -116,6 +120,7 @@ impl Refused {
             Self::HungUp { .. } => "terminal_hung_up",
             Self::NoTerminal => "no_terminal",
             Self::Ended => "job_ended",
+            Self::Stalled { .. } => "terminal_stalled",
             Self::Starting => "job_starting",
             Self::TooLarge => "too_large",
             Self::TooManyWrites => "too_many_writes",
@@ -153,6 +158,7 @@ impl Refused {
                 "the job is over".into()
             }
             Self::Ended => "the job has ended".into(),
+            Self::Stalled { .. } => "the terminal's keeper is not reading".into(),
             Self::Starting => "the job has not started yet".into(),
             Self::TooLarge => "write too large".into(),
             Self::TooManyWrites => "too many writes waiting on this job".into(),
@@ -173,16 +179,19 @@ impl Refused {
 
     /// `Retry-After` seconds of a refusal that is "try again".
     pub(crate) fn retry_after(&self) -> Option<u32> {
-        matches!(self, Self::TooManyWrites | Self::NoPty | Self::Starting)
-            .then_some(1)
-            .filter(|_| !cfg!(feature = "mut_retry_after_dropped"))
+        matches!(
+            self,
+            Self::TooManyWrites | Self::NoPty | Self::Starting | Self::Stalled { .. }
+        )
+        .then_some(1)
+        .filter(|_| !cfg!(feature = "mut_retry_after_dropped"))
     }
 
     /// How much of the stream landed, for the refusals that say so.
     pub(crate) fn written(&self) -> Option<u64> {
         match self {
             Self::Gap { written } | Self::StdinClosed { written } => Some(*written),
-            Self::HungUp { written } => *written,
+            Self::HungUp { written } | Self::Stalled { written } => *written,
             _ => None,
         }
     }
@@ -196,6 +205,9 @@ impl Refused {
                 json!({ "written": written, "closed": true, "error": error })
             }
             Self::HungUp {
+                written: Some(written),
+            }
+            | Self::Stalled {
                 written: Some(written),
             } => {
                 json!({ "error": error, "written": written })
@@ -295,6 +307,11 @@ mod tests {
                 Refused::StdinClosed { written: 3 },
                 409,
                 r#"{"closed":true,"error":"stdin is closed","written":3}"#,
+            ),
+            (
+                Refused::Stalled { written: Some(3) },
+                503,
+                r#"{"error":"the terminal's keeper is not reading","written":3}"#,
             ),
             (Refused::NoStdin, 409, r#"{"error":"the job has no stdin"}"#),
             (

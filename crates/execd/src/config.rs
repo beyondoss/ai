@@ -98,7 +98,7 @@ pub fn parse<E: Fn(&str) -> Option<String>>(env: E) -> Result<Config, String> {
         jobs_dir: get("EXECD_JOBS_DIR").map(PathBuf::from),
         state_dir: get("EXECD_STATE_DIR").map(PathBuf::from),
         cgroup_parent: get("EXECD_CGROUP_PARENT").map(PathBuf::from),
-        terminals_max: get("EXECD_TERMINALS_MAX").and_then(|v| v.parse().ok()),
+        terminals_max: number("EXECD_TERMINALS_MAX", get("EXECD_TERMINALS_MAX"))?,
         retention: execd::Retention {
             output_ms: number::<u64>("EXECD_JOB_OUTPUT_MS", get("EXECD_JOB_OUTPUT_MS"))?
                 .unwrap_or(execd::ENDED_OUTPUT_MS),
@@ -287,6 +287,7 @@ mod tests {
     fn errors_name_the_variable_and_the_value() {
         for (k, v) in [
             ("EXECD_MAX_RESPONSE_BYTES", "lots"),
+            ("EXECD_TERMINALS_MAX", "lots"),
             ("EXECD_WORKER_THREADS", "-1"),
             ("EXECD_IDLE_TIMEOUT_MS", "soon"),
             ("EXECD_LOG", "info,foo=debug"),

@@ -2466,3 +2466,85 @@ async fn a_signal_racing_the_jobs_exit_is_delivered_or_ended_never_404() {
     assert_eq!(delivered + ended_seen, 40);
     eprintln!("signals that lost the race: {ended_seen} of 40");
 }
+
+// ---- a terminal's keeper that is not reading ----
+
+/// The pid of the keeper of the only terminal `execd` runs.
+fn keeper_of(execd: u32) -> nix::unistd::Pid {
+    let pid = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|d| d.file_name().to_str()?.parse::<i32>().ok())
+        .find(|p| {
+            let stat = std::fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
+            let ppid = stat
+                .rsplit(')')
+                .next()
+                .and_then(|r| r.split_whitespace().nth(1));
+            let cmd = std::fs::read(format!("/proc/{p}/cmdline")).unwrap_or_default();
+            ppid == Some(execd.to_string().as_str()) && cmd.split(|&b| b == 0).any(|a| a == b"keep")
+        })
+        .expect("the keeper");
+    nix::unistd::Pid::from_raw(pid)
+}
+
+/// Writes whose clients leave while the keeper is stopped (a stalled disk, here `SIGSTOP`) never leave half a frame
+/// on its socket: nothing is typed that no client sent and the terminal lives. A client that stays is told the
+/// keeper is not reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_terminal_write_whose_client_leaves_never_corrupts_the_input() {
+    use nix::sys::signal::{Signal, kill};
+    let f = start().await;
+    let execd = f.execd.as_ref().unwrap();
+    let (out, ready) = (
+        execd.dir.path().join("typed"),
+        execd.dir.path().join("ready"),
+    );
+    let script = format!(
+        "stty raw -echo; touch {}; exec cat > {}",
+        ready.display(),
+        out.display()
+    );
+    start_job(
+        &f,
+        Via::Rest,
+        "t",
+        &script,
+        json!({ "pty": { "cols": 80, "rows": 24 } }),
+    )
+    .await;
+    let deadline = Instant::now() + T;
+    while !ready.exists() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let keeper = keeper_of(execd.child.id());
+    kill(keeper, Signal::SIGSTOP).unwrap();
+    for (byte, n) in [(b'a', 100_000usize), (b'b', 128 * 1024), (b'c', 1_000)] {
+        let body = vec![byte; n];
+        let left =
+            tokio::time::timeout(Duration::from_secs(1), stdin(&f, "t", &["at=0"], &body)).await;
+        assert!(left.is_err(), "a stopped keeper answered a write");
+    }
+    // A client that stays is answered, not held for as long as the keeper is stopped.
+    let stayed = tokio::time::timeout(T, stdin(&f, "t", &["at=0"], b"c")).await;
+    kill(keeper, Signal::SIGCONT).unwrap();
+    let body = vec![b'd'; 128 * 1024];
+    let a = stdin(&f, "t", &["at=100000", "timeout_ms=10000"], &body).await;
+    assert_eq!(a.status, 200, "{}", text(&a));
+    let want = 100_000 + body.len();
+    let deadline = Instant::now() + T;
+    while std::fs::metadata(&out).unwrap().len() < want as u64 {
+        assert!(Instant::now() < deadline, "the input never all arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let typed = std::fs::read(&out).unwrap();
+    let stray = typed
+        .iter()
+        .filter(|b| !matches!(b, b'a' | b'b' | b'c' | b'd'))
+        .count();
+    assert_eq!((typed.len(), stray), (want, 0), "framing was typed");
+    let a = stayed.expect("a write to a stopped keeper was held");
+    assert_error_with(&a, 503, "terminal_stalled", &[("written", json!(0))]);
+    assert_eq!(a.header("Retry-After"), Some("1"));
+}

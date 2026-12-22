@@ -11,8 +11,9 @@
 //! own tool calls, which are bounded by its session.
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -26,7 +27,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -397,10 +398,129 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// client that is not reading (see [`crate::frame::READ_BUF`]); 16 KiB is no slower than 400 KiB.
 const HTTP_BUF: usize = 16 * 1024;
 
-/// On an HTTP/1.1 request: closes its connection. For a response whose client takes none of it, which the
-/// connection would otherwise hold until the kernel gave up on the peer.
+/// The connection a request came on, for a response that has to know whether its client is taking it.
 #[derive(Clone)]
-pub(crate) struct CutConnection(pub(crate) CancellationToken);
+pub(crate) struct Transport {
+    /// On HTTP/1.1, closes the connection: for a response whose client takes none of it, which the connection
+    /// would otherwise hold until the kernel gave up on the peer. `None` on HTTP/2, where closing it would end
+    /// every other stream on it.
+    cut: Option<CancellationToken>,
+    /// Bytes the socket has accepted from us.
+    accepted: Arc<AtomicU64>,
+    ends: Option<(SocketAddr, SocketAddr)>,
+}
+
+impl Transport {
+    pub(crate) fn cut(&self) {
+        if let Some(cut) = &self.cut {
+            cut.cancel();
+        }
+    }
+
+    /// Bytes the peer has taken: what the socket accepted less what it still holds unacknowledged. Accepted
+    /// bytes alone would not do: a full socket accepts more only once a third of its buffer has drained, which
+    /// for a slow client is many minutes. Of the whole connection, so on HTTP/2 one stream's progress is every
+    /// stream's. Where the kernel's queue cannot be read, it is the accepted count. Reads `/proc`: it blocks.
+    pub(crate) fn delivered(&self) -> u64 {
+        let accepted = self.accepted.load(Ordering::Acquire);
+        let queued = self
+            .ends
+            .and_then(|(local, peer)| send_queue(local, peer))
+            .unwrap_or(0);
+        accepted.saturating_sub(queued)
+    }
+}
+
+/// The unacknowledged bytes of the socket between `local` and `peer`: `tx_queue` in `/proc/net/tcp{,6}`.
+fn send_queue(local: SocketAddr, peer: SocketAddr) -> Option<u64> {
+    // The kernel prints an address as its 32-bit words in this machine's byte order.
+    let hex = |a: SocketAddr| {
+        let words = |b: &[u8]| {
+            b.chunks_exact(4)
+                .map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]])))
+                .collect::<String>()
+        };
+        let ip = match a.ip() {
+            std::net::IpAddr::V4(v4) => words(&v4.octets()),
+            std::net::IpAddr::V6(v6) => words(&v6.octets()),
+        };
+        format!("{ip}:{:04X}", a.port())
+    };
+    let table = if local.is_ipv4() {
+        "/proc/self/net/tcp"
+    } else {
+        "/proc/self/net/tcp6"
+    };
+    let (local, peer) = (hex(local), hex(peer));
+    std::fs::read_to_string(table)
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mut f = line.split_ascii_whitespace().skip(1);
+            if f.next()? != local || f.next()? != peer {
+                return None;
+            }
+            let (tx, _) = f.nth(1)?.split_once(':')?;
+            u64::from_str_radix(tx, 16).ok()
+        })
+}
+
+/// A socket that counts what it accepts ([`Transport`]).
+struct Counted {
+    sock: tokio::net::TcpStream,
+    accepted: Arc<AtomicU64>,
+}
+
+impl Counted {
+    fn count(&self, r: Poll<std::io::Result<usize>>) -> Poll<std::io::Result<usize>> {
+        if let Poll::Ready(Ok(n)) = &r {
+            self.accepted.fetch_add(*n as u64, Ordering::Release);
+        }
+        r
+    }
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.sock).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.sock).poll_write(cx, buf);
+        self.count(r)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let r = Pin::new(&mut self.sock).poll_write_vectored(cx, bufs);
+        self.count(r)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.sock.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.sock).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.sock).poll_shutdown(cx)
+    }
+}
 
 async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: CancellationToken) {
     let _ = sock.set_nodelay(true);
@@ -419,14 +539,18 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let ctx_for_svc = ctx.clone();
     let cut = CancellationToken::new();
     let cut_by_a_request = cut.clone();
+    let accepted = Arc::new(AtomicU64::new(0));
+    let counted = accepted.clone();
+    let ends = sock.local_addr().ok().zip(sock.peer_addr().ok());
     let svc = hyper::service::service_fn(move |mut req: HttpRequest<Incoming>| {
         let ctx = ctx_for_svc.clone();
         let tracked = tracked.clone();
-        // Not HTTP/2: closing it would end every other stream on it.
-        if req.version() < hyper::Version::HTTP_2 {
-            req.extensions_mut()
-                .insert(CutConnection(cut_by_a_request.clone()));
-        }
+        let http1 = req.version() < hyper::Version::HTTP_2;
+        req.extensions_mut().insert(Transport {
+            cut: http1.then(|| cut_by_a_request.clone()),
+            accepted: counted.clone(),
+            ends,
+        });
         async move {
             // The embedder's route hook sees a request after the authorizer and before anything
             // reads it. A claimed request is not execd's work and is never counted, so a stream
@@ -498,7 +622,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
         .timer(TokioTimer::new())
         .max_buf_size(HTTP_BUF)
         .header_read_timeout(HEAD_TIMEOUT);
-    let conn = builder.serve_connection(TokioIo::new(sock), svc);
+    let conn = builder.serve_connection(TokioIo::new(Counted { sock, accepted }), svc);
     tokio::pin!(conn);
     // With no idle timeout this future never completes and never arms a timer.
     let idle = async {

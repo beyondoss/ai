@@ -102,6 +102,17 @@ pub fn lock_conflict(held: &std::path::Path, want: &std::path::Path) -> bool {
     held.starts_with(want)
 }
 
+/// Whether a restart runs an archive upload's journaled apply (K5). `has_steps`: the upload reached its commit.
+/// `stage_present`: its staging directory is still there. An apply that is over, however it ended, has had its
+/// stage renamed away before its answer is sent and before the path's lock is released, so a record that could
+/// not be removed replays nothing over a later write; only an apply that was interrupted still has both.
+#[must_use]
+pub fn archive_replays(has_steps: bool, stage_present: bool) -> bool {
+    #[cfg(feature = "mut_archive_replay_ignores_stage")]
+    let stage_present = stage_present || has_steps;
+    has_steps && stage_present
+}
+
 /// The path lock's table: who holds a path, and who waits for one, in the order they asked. `rest/pathlock.rs`
 /// keeps one and only adds the waking; `tests/file_commit_model.rs` drives the same one.
 ///
@@ -115,6 +126,8 @@ pub struct LockTable {
     /// `(ticket, path)`, in arrival order.
     waiting: Vec<(u64, std::path::PathBuf)>,
     next: u64,
+    /// Held paths whose release waits on execd's own repair ([`stick`](Self::stick)).
+    stuck: Vec<std::path::PathBuf>,
 }
 
 impl LockTable {
@@ -124,6 +137,7 @@ impl LockTable {
             held: Vec::new(),
             waiting: Vec::new(),
             next: 0,
+            stuck: Vec::new(),
         }
     }
 
@@ -162,8 +176,23 @@ impl LockTable {
         self.held.push(path.to_path_buf());
     }
 
+    /// Mark a held `path` as one that may stay held for long: who would wait for it is told instead
+    /// ([`is_stuck`](Self::is_stuck)). Its release clears the mark.
+    pub fn stick(&mut self, path: &std::path::Path) {
+        self.stuck.push(path.to_path_buf());
+    }
+
+    /// Whether asking for `want` would wait on a stuck path.
+    #[must_use]
+    pub fn is_stuck(&self, want: &std::path::Path) -> bool {
+        self.stuck.iter().any(|s| lock_conflict(s, want))
+    }
+
     /// Release one hold of `path`.
     pub fn release(&mut self, path: &std::path::Path) {
+        if let Some(i) = self.stuck.iter().position(|p| p == path) {
+            self.stuck.swap_remove(i);
+        }
         if let Some(i) = self.held.iter().position(|p| p == path) {
             self.held.swap_remove(i);
         }
