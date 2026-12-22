@@ -614,7 +614,7 @@ jobs:
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.execd == 'true'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -634,7 +634,8 @@ jobs:
       # kernel, so one architecture is enough, and this job runs exactly when that kernel changes.
       - name: job-table model (release)
         run: cargo nextest run -p beyond-execd --locked --release --profile ci-model -E 'binary(=job_model)'
-        timeout-minutes: 20
+        # A cold cache spends 18 of these minutes compiling.
+        timeout-minutes: 45
       - name: report flaky model tests
         if: always()
         run: python3 -I .github/scripts/flaky-report.py "execd-arm64-model" target/nextest/ci-model/junit.xml

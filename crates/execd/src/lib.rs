@@ -56,11 +56,13 @@ mod proc;
 mod refused;
 mod rest;
 mod ring;
+mod rmtree;
 mod runas;
 mod spool;
 mod tail;
 mod term;
 mod times;
+mod wall;
 
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
@@ -85,7 +87,15 @@ pub mod __fuzz {
 pub mod __walk {
     /// `(files walk_paid visits, files ignore::Walk yields)` under `root`, each in order.
     pub fn files(root: &std::path::Path) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
-        crate::rest::fsops::walk_files(root)
+        crate::rest::fsops::walk_both(root, None, false)
+    }
+
+    /// The same for a list: every entry, to `depth`.
+    pub fn entries(
+        root: &std::path::Path,
+        depth: Option<usize>,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        crate::rest::fsops::walk_both(root, depth, true)
     }
 }
 
@@ -312,6 +322,14 @@ pub struct Options {
     /// `None`: nothing is kept, as before. Use a directory that dies with the machine the jobs run
     /// on (tmpfs): a ledger that outlives its processes only names groups that are gone.
     pub state_dir: Option<PathBuf>,
+    /// The cgroup (a `cgroup2` directory, absolute) that everything execd starts for a caller is born
+    /// under: each job's and command's own cgroup is made inside it, and what has none (file and
+    /// archive helpers, an unfenced job) joins it. Its limits then cover all of it and none of execd.
+    /// [`serve`] fails if it cannot be used, and a start whose child cannot move into it fails: nothing
+    /// runs outside it. Do not enable controllers for its children (`cgroup.subtree_control`): a
+    /// process could not join it. `None` (the default): execd's own cgroup, and jobs where it can make
+    /// none run unfenced.
+    pub cgroup_parent: Option<PathBuf>,
     /// The most output a one-shot answer carries; see [`MAX_RESPONSE_BYTES`].
     pub max_response_bytes: usize,
     /// The most a request may carry; see [`MAX_REQUEST_BYTES`].
@@ -395,6 +413,7 @@ impl Options {
             retention: Retention::default(),
             jobs_dir: None,
             state_dir: None,
+            cgroup_parent: None,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_request_bytes: MAX_REQUEST_BYTES,
             observer: None,
@@ -428,6 +447,7 @@ impl std::fmt::Debug for Options {
             .field("retention", &self.retention)
             .field("jobs_dir", &self.jobs_dir)
             .field("state_dir", &self.state_dir)
+            .field("cgroup_parent", &self.cgroup_parent)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("observer", &self.observer.is_some())
@@ -545,6 +565,8 @@ pub(crate) struct Ctx {
     pub jobs: jobs::Jobs,
     /// Where kept jobs' output is held.
     pub spool: spool::JobsDir,
+    /// Where everything started here is born (`Options::cgroup_parent`).
+    pub cgroups: fence::Base,
     /// Wakes a job's tail when its spool file is written (`tail.rs`).
     pub tails: Arc<tail::Hub>,
     /// Set when a shutdown begins: a held job's client leaving with it is not a client leaving.
@@ -558,6 +580,8 @@ pub(crate) struct Ctx {
     pub client: tokio::sync::OnceCell<Result<reqwest::Client, String>>,
     /// The kernel's clock starts here.
     pub epoch: Instant,
+    /// [`Self::now_ms`]'s state.
+    pub lease_clock: std::sync::Mutex<job_kernel::retire::Clock>,
     pub next_seq: AtomicU64,
     /// Requests in flight, server-wide: the sum of every connection's own count.
     pub in_flight: admit::InFlightCount,
@@ -592,9 +616,13 @@ impl Ctx {
         }
     }
 
-    /// The server's clock in ms (from [`Self::epoch`]), for the retirement lease.
+    /// The retirement lease's clock in ms (`execd_jobs::retire::Clock`): it runs across a sleep the
+    /// monotonic clock does not see.
     pub fn now_ms(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let mono = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut clock = proc::locked(&self.lease_clock);
+        *clock = clock.tick(mono, wall_ms());
+        clock.now
     }
 
     pub fn activity_changed(&self) {
@@ -622,18 +650,20 @@ impl Ctx {
     /// ledger's: `Ledger::save` takes the file's writer lock and only then snapshots the table, so
     /// writes are serialized and the last file written is the last state snapshotted, whichever
     /// thread wrote it. A write that was asked for earlier can never land over a newer one.
-    pub(crate) async fn save_jobs(self: &Arc<Self>) {
+    ///
+    /// `false`: the write did not reach the files (it is retried, `jobs::start_ledger_retry`).
+    pub(crate) async fn save_jobs(self: &Arc<Self>) -> bool {
         if !self.jobs.ledger().enabled() {
-            return;
+            return true;
         }
         if cfg!(feature = "mut_ledger_write_inline") {
-            self.jobs.save();
-            return;
+            return self.jobs.save();
         }
         let turn = self.disk_turn().await;
         let me = self.clone();
-        proc::off_runtime(move || me.jobs.save()).await;
+        let written = proc::off_runtime(move || me.jobs.save()).await;
         drop(turn);
+        written
     }
 
     /// [`Self::save_jobs`] for a keyed start's claim (K10): written, synced, renamed and its directory
@@ -796,6 +826,13 @@ impl Handle {
     }
 }
 
+/// The wall clock, in ms since the epoch.
+pub(crate) fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Serve on `listener`, which the server holds until [`Handle::shutdown`]. Must be called inside a
 /// tokio runtime.
 pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Result<Handle> {
@@ -833,18 +870,26 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         .as_deref()
         .map_or_else(ledger::Ledger::disabled, ledger::Ledger::at);
     let ledger_on = ledger.enabled();
+    // Fail closed: a named cgroup that cannot be used stops the start, before anything runs.
+    let cgroups = fence::Base::open(opts.cgroup_parent.as_deref())?;
     let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
     let ctx = Arc::new(Ctx {
         opts,
         scrub,
         jobs: jobs::Jobs::new(activity.clone(), ledger),
         spool,
+        cgroups,
         tails: tail::Hub::new()?,
         stopping: std::sync::atomic::AtomicBool::new(false),
         restarting: std::sync::atomic::AtomicBool::new(false),
         groups: proc::Groups::new(ledger_on),
         client: tokio::sync::OnceCell::new(),
         epoch: Instant::now(),
+        lease_clock: std::sync::Mutex::new(job_kernel::retire::Clock {
+            now: 0,
+            mono: 0,
+            wall: wall_ms(),
+        }),
         next_seq: AtomicU64::new(0),
         // A fresh first token per start: a token from before a restart never names a gate after it.
         in_flight: admit::InFlightCount::new(
@@ -862,7 +907,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     let reaper = CancellationToken::new();
     proc::start_reaper(reaper.clone())?;
     // The jobs a previous execd started, before the first request can name one.
-    jobs::recover(&ctx);
+    jobs::recover(&ctx)?;
     // The keeper of the jobs' pipes, before the first command can run: it is then nobody's child here.
     if let Err(e) = jobs::pipe_keeper(&ctx, true) {
         log_warn!("cannot start the jobs' output keeper; a job's start tries again: {e}");

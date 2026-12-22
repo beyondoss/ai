@@ -65,13 +65,13 @@ pub(crate) struct Row<'a> {
     /// The job's name (ADR 0005); absent for an unnamed job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<&'a str>,
+    /// A restart dropped the job's notify target and none has been given since; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notify_lost: bool,
     /// The `keep`'s number; `null` for a held start.
     pub num: Option<u64>,
     #[serde(rename = "outputEnd")]
     pub output_end: u64,
-    /// Bytes the job wrote are not in its output; absent unless so.
-    #[serde(rename = "outputLost", skip_serializing_if = "std::ops::Not::not")]
-    pub output_lost: bool,
     #[serde(rename = "outputStart")]
     pub output_start: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,8 +98,6 @@ pub(crate) struct ReadBody<'a> {
     pub data: B64<'a>,
     pub end: u64,
     pub offset: u64,
-    #[serde(rename = "outputLost", skip_serializing_if = "std::ops::Not::not")]
-    pub output_lost: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pty: Option<Pty>,
     #[serde(skip_serializing_if = "Option::is_none")]

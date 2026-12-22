@@ -223,6 +223,31 @@ pub enum Launch {
     Failed,
 }
 
+/// NL1: whether a job's saved row says it has a callback wanted: it holds a target (`target`), or a
+/// restart already dropped one and nobody has given another (`lost`). The target itself, its URL and
+/// its token, is never saved.
+pub fn notify_record(target: bool, lost: bool) -> (r: bool)
+    ensures
+        r == (target || lost),
+{
+    if cfg!(feature = "mut_restart_forgets_notify") {
+        return false;
+    }
+    target || lost
+}
+
+/// NL2: whether a job still says its target was lost after a patch of its `notify`: a `keep` or a
+/// `PATCH` that gives a target or clears it answers the loss; one that leaves `notify` alone does not.
+pub fn notify_lost_after(lost: bool, patch: &Notify) -> (r: bool)
+    ensures
+        r == (lost && *patch is Keep),
+{
+    if cfg!(feature = "mut_keep_leaves_notify_lost") {
+        return lost;
+    }
+    lost && matches!(patch, Notify::Keep)
+}
+
 /// K10, K16: whether a start spawns. `claim` is how its claim's write came out, `None` for a start with no key (it
 /// has no claim to write).
 ///

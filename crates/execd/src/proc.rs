@@ -36,7 +36,7 @@ use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 use tokio::sync::{oneshot, watch};
 
-use crate::fence;
+use crate::fence::{self, Join};
 use crate::job_kernel;
 use crate::wire_kernel as wire;
 
@@ -174,18 +174,36 @@ fn register(pid: u32, pgid: i32) -> (oneshot::Receiver<ExitStatus>, u64) {
     (exit, sp)
 }
 
-/// Spawn `cmd`'s program as a one-shot's child, in the cgroup whose open `cgroup.procs` is `procs`
-/// before it runs anything ([`execd_cgroup::spawn_joined`]), leading a new process group. The same
-/// registration as [`spawn`].
-pub(crate) fn spawn_joined(
-    cmd: &std::process::Command,
-    procs: &std::fs::File,
+/// Whether a child can move into `join`'s cgroup: one is started on a program that is not there, so
+/// "not found" says the move was made and anything else is why it was not.
+pub(crate) fn probe_join(join: &Join) -> io::Result<()> {
+    let Some(procs) = &join.procs else {
+        return Ok(());
+    };
+    let none = std::process::Command::new("/proc/self/execd-no-such-program");
+    match execd_cgroup::spawn_joined(&none, procs, false, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::other("the probe's program ran")),
+    }
+}
+
+/// Spawn `cmd`'s program as a one-shot's child, leading a new process group, in `join`'s cgroup
+/// before it runs anything ([`execd_cgroup::spawn_joined`], which unlike [`spawn`] copies no page
+/// tables). `cmd`'s stdout and stderr are pipes and its stdin is one with `stdin_piped`, else
+/// `/dev/null`: `cmd` must say the same, for the case with no cgroup, which is [`spawn`].
+pub(crate) fn spawn_oneshot(
+    cmd: &mut std::process::Command,
+    join: Join,
     stdin_piped: bool,
 ) -> io::Result<Proc> {
+    let Some(procs) = &join.procs else {
+        return spawn(cmd, join);
+    };
     let _spawning = SPAWNING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = execd_cgroup::spawn_joined(cmd, procs, stdin_piped)?;
+    let c = execd_cgroup::spawn_joined(cmd, procs, join.reset_oom, stdin_piped)?;
     // Pids are below 2^22: this holds. If it did not, the child is in a cgroup that is killed
     // when the lease is given back, and the caller is told.
     let Ok(pgid) = i32::try_from(c.pid) else {
@@ -209,13 +227,18 @@ pub(crate) fn spawn_joined(
     })
 }
 
-/// Spawn `cmd` as the leader of a new process group.
+/// Spawn `cmd` as the leader of a new process group, in `join`'s cgroup before it runs anything.
+/// With [`spawn_oneshot`], the only way execd starts a process for a caller (`tests/spawn_sites.rs`
+/// holds that), and both take the [`Join`] that says where it is born.
 ///
 /// [`SPAWNING`] is held shared across the spawn, so the reaper cannot collect the child before it
 /// is registered, and concurrent spawns do not wait for each other.
-pub(crate) fn spawn(cmd: &mut std::process::Command) -> io::Result<Proc> {
+pub(crate) fn spawn(cmd: &mut std::process::Command, join: Join) -> io::Result<Proc> {
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0);
+    if join.procs.is_some() || join.reset_oom {
+        execd_cgroup::enter_on_spawn(cmd, join.procs, join.reset_oom);
+    }
     // Poison is recovered, as for every lock here: a panic elsewhere must not stop a spawn.
     let _spawning = SPAWNING
         .read()
@@ -799,16 +822,20 @@ impl Groups {
 /// Run `f`, which starts a process and waits for that one to end, while this process adopts no
 /// orphan, so what the process left is adopted by whoever is above. Only before any command has been
 /// started: an orphan of one would be lost to execd.
-pub(crate) fn without_subreaping(f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn without_subreaping(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     if !SUBREAPER.load(Ordering::Relaxed) {
         return f();
     }
-    // The reaper must not collect what `f` waits for.
-    let _no_reaping = no_reaping();
     nix::sys::prctl::set_child_subreaper(false).map_err(io::Error::from)?;
-    let r = f();
+    let r = unreaped(&mut f);
     let back = nix::sys::prctl::set_child_subreaper(true).map_err(io::Error::from);
     r.and(back)
+}
+
+/// Run `f`, which starts a process and waits for it, with the reaper kept from collecting it first.
+pub(crate) fn unreaped(f: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+    let _no_reaping = no_reaping();
+    f()
 }
 
 /// Make this process the subreaper of its descendants: a process that loses its parent is adopted
@@ -1069,7 +1096,11 @@ mod tests {
         };
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("30");
-        let proc = spawn(&mut cmd).unwrap();
+        let proc = spawn(
+            &mut cmd,
+            fence::Base::open(None).unwrap().join(None).unwrap(),
+        )
+        .unwrap();
         let pgid = proc.pgid;
         let pg = proc.pg();
         assert!(held_now(pg), "a spawned group is held");

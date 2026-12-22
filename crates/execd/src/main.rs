@@ -118,11 +118,21 @@ fn raise_open_file_limit(enabled: bool) -> Option<u64> {
 }
 
 /// The bearer a previous image of this process left in a descriptor, read and closed.
-fn take_inherited_bearer() -> Option<String> {
-    let fd: i32 = std::env::var(BEARER_FD).ok()?.parse().ok()?;
-    let token = std::fs::read_to_string(format!("/proc/self/fd/{fd}")).ok();
+///
+/// `Err` when a descriptor is named and gives no token: a bearer that was handed over must not
+/// silently vanish.
+fn take_inherited_bearer() -> Result<Option<String>, String> {
+    let Some(named) = std::env::var_os(BEARER_FD) else {
+        return Ok(None);
+    };
+    let fd: i32 = named
+        .to_str()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("cannot read the bearer: {BEARER_FD} is not a descriptor"))?;
+    let token = std::fs::read_to_string(format!("/proc/self/fd/{fd}"))
+        .map_err(|e| format!("cannot read the bearer from descriptor {fd}: {e}"))?;
     let _ = nix::unistd::close(fd);
-    token
+    Ok(Some(token))
 }
 
 /// What `EXECD_BEARER_FILE` / `EXECD_BEARER` hold, with trailing newlines trimmed. `Err` for a file
@@ -162,6 +172,16 @@ fn main() -> ExitCode {
         eprint!("{}", config::USAGE);
         return ExitCode::from(2);
     }
+    // A setting that is not text would read as unset: no bearer, or commands left running as root.
+    if let Some((name, _)) = std::env::vars_os()
+        .find(|(k, v)| k.to_str().is_some_and(|k| k.starts_with("EXECD_")) && v.to_str().is_none())
+    {
+        eprintln!(
+            "execd: cannot read the bearer or a setting: {} is not UTF-8",
+            name.to_string_lossy()
+        );
+        return ExitCode::from(2);
+    }
     let cli = match config::parse(|k| std::env::var(k).ok()) {
         Ok(cli) => cli,
         Err(e) => {
@@ -173,7 +193,13 @@ fn main() -> ExitCode {
         eprintln!("execd: {e}");
         return ExitCode::FAILURE;
     }
-    let inherited = take_inherited_bearer();
+    let inherited = match take_inherited_bearer() {
+        Ok(inherited) => inherited,
+        Err(e) => {
+            eprintln!("execd: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     execd::log::set_level(cli.log_level);
     let soft_nofile = raise_open_file_limit(cli.raise_nofile);
     let runtime = match runtime(cli.worker_threads) {
@@ -248,6 +274,7 @@ async fn run(
     opts.max_response_bytes = cli.max_response_bytes;
     opts.jobs_dir = cli.jobs_dir.clone();
     opts.state_dir = cli.state_dir.clone();
+    opts.cgroup_parent = cli.cgroup_parent.clone();
     opts.terminals_max = cli.terminals_max;
     opts.retention = cli.retention;
     opts.max_in_flight = match cli.max_streams {

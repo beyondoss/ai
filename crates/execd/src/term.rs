@@ -174,8 +174,11 @@ pub(crate) fn read_status(dir: &Path) -> Option<(i32, Option<i32>)> {
 
 fn write_status(code: i32, signal: Option<i32>) {
     let body = format!("{code} {}\n", signal.unwrap_or(0));
-    if std::fs::write("status.tmp", body).is_ok() {
-        let _ = std::fs::rename("status.tmp", STATUS);
+    if let Err(e) =
+        std::fs::write("status.tmp", body).and_then(|()| std::fs::rename("status.tmp", STATUS))
+    {
+        // The job's end is then recorded with the lost status (-1) if execd does not hear it.
+        eprintln!("execd keeper: cannot record the shell's status {code}: {e}");
     }
 }
 

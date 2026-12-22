@@ -148,7 +148,7 @@ impl Base {
 /// Remove `path` and all it holds. Gone already is done. Any other failure is logged under `whose`
 /// (a job's mark, `-` for a whole server's directory) and answered `false`: what is left stays.
 pub(crate) fn remove_tree(path: &Path, whose: &str) -> bool {
-    match fs::remove_dir_all(path) {
+    match crate::rmtree::remove_dir_all(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             crate::log_warn!(
                 "cannot remove job output mark={whose} path={}: {e}",

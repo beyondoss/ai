@@ -31,7 +31,8 @@ variables alone ([Configuration](#configuration)).
 | `src/rest/logs.rs`             | `GET /v1/logs`: the `logs` op, run through `jobs::serve`, its NDJSON frames gathered into `{lines, events, cursor, more}`; no second reader                                                                                                                                                 |
 | `src/rest/files.rs`            | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                                                                                                              |
 | `src/rest/fsops.rs`            | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode)                                                                                            |
-| `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: a path waits for held ancestors and descendants (`file_kernel::lock_conflict`)                                                                                                                                         |
+| `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: first come, first served among conflicting paths (`file_kernel::LockTable`)                                                                                                                                            |
+| `src/rmtree.rs`                | recursive removal, the only one: iterative, three descriptors at any depth, follows no link (file deletes, job spools and rings, archive stages)                                                                                                                                            |
 | `src/file_kernel.rs`           | K4's decision: (the file's ETag now, `If-Match`/`If-None-Match`) to commit or refuse; pure, called by `fsops.rs` and by `tests/file_commit_model.rs`                                                                                                                                        |
 | `src/rest/archive.rs`          | `GET`/`PUT /v1/files/archive` (K5): a streamed `tar`, and an all-or-nothing merge of an uploaded tar into a path; `archive/tarcheck.rs` is the streaming check of the upload (checksums, names, links), `archive/journal.rs` the apply journal and its recovery                             |
 | `src/term.rs`                  | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                                                                                                               |
@@ -45,8 +46,10 @@ variables alone ([Configuration](#configuration)).
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
+| `crates/execd-sim`             | the simulator's pure half (not published): plan, history, and the oracle of `docs/PROMISES.md`                                                                                                                                                                                              |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
+| `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
 | `crates/execd-cgroup`          | the `unsafe` steps of the fence: a child writes itself into its cgroup before it execs, a job's in a `pre_exec` closure, a one-shot's as the first step of a `CLONE_VM \| CLONE_VFORK` clone (`spawn_joined`)                                                                               |
 | `src/spool.rs`                 | the jobs directory: where a kept job's retained output lives, the hole-punch probe and punch, and stale-directory cleanup                                                                                                                                                                   |
@@ -59,7 +62,7 @@ variables alone ([Configuration](#configuration)).
 
 execd has no command-line flags. It is configured by `EXECD_*` environment variables, each read once at startup in
 `src/config.rs` and nowhere else: `EXECD_LISTEN`, `EXECD_ROOT`, `EXECD_HOME`, `EXECD_BEARER_FILE`, `EXECD_BEARER`,
-`EXECD_INSECURE_NO_AUTH`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`,
+`EXECD_INSECURE_NO_AUTH`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`, `EXECD_CGROUP_PARENT`,
 `EXECD_LOG`, `EXECD_WORKER_THREADS`, `EXECD_IDLE_TIMEOUT_MS`, and the four retention knobs `EXECD_JOB_OUTPUT_MS`,
 `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX` and `EXECD_JOB_ENTRY_MS` (the table is in the README; see "Ended jobs: retention").
 The pool that bounds off-loop disk work is not a variable: it is the constant `DISK_WRITERS` (eight), and the reasons for the number
@@ -121,30 +124,64 @@ before the end frame aborts the write, which removes its temporary file. Its std
 choice and its numbers are in `docs/rest/DESIGN.md` ("Open implementation questions").
 
 The operation runs as an owned job (a blocking thread or a task) that holds the path's lock, so a client that hangs up mid-body
-releases the path only after its temporary file is gone. `pathlock.rs` is the lock: a list of held keys in a process-wide table, waiters woken on every release,
-the key the absolute path with `.` and `..` folded and the last component's symlinks followed (so a write through a link and a
-write to its target are one key). A write and a delete take it; reads do not (a replace is
-a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock: a path waits for every held ancestor and descendant (`file_kernel::lock_conflict`; `tests/file_commit_model.rs` models it), so an upload holding `D` until it commits keeps out a write to `D/sub/f`, and the key's deepest existing ancestor is canonical, so a spelling through a symlinked directory is the same key. Archive extraction stays a `tar` spawn through the run-as helper's `run` mode, the same switch as the `fs` mode (DESIGN.md, lane AF).
+releases the path only after its temporary file is gone. `pathlock.rs` is the lock: a process-wide `file_kernel::LockTable` (held paths, and waiters in arrival order), waiters woken on every release
+and on a waiter giving up. Among conflicting paths it is first come, first served, so an upload to `D` is not passed for ever by writes under `D`.
+The key is the path the kernel would reach: every link followed where it stands, the last component's included (so a write through a link and a
+write to its target are one key), and `..` applied after that (`w/link/../f` is beside the link's target). A write and a delete take it; reads do not (a replace is
+a rename, so a reader sees the old file or the new one). The archive routes (K5) take the same lock: a path waits for every held ancestor and descendant (`file_kernel::lock_conflict`; `tests/file_commit_model.rs` drives the table production holds), so an upload holding `D` until it commits keeps out a write to `D/sub/f`. Archive extraction stays a `tar` spawn through the run-as helper's `run` mode, the same switch as the `fs` mode (DESIGN.md, lane AF).
 
-A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`); read the file's ETag if a condition
+A write (K4): resolve the last component's symlinks; refuse a directory (`400 is_directory`) and anything else that is not a
+regular file (`400 invalid_request`, the read's answer); read the file's ETag if a condition
 names one and ask `file_kernel::decide`, so a refused write leaves nothing behind; refuse a replace the identity may not make
 (`access(W_OK)`: `403`); create the temporary file beside the target (making parents, `400 not_a_directory` when one is a file);
 copy the body into it, hashing as it goes; read the ETag again and `decide` again, now that the body has ended (a writer outside
 execd that changed the file during the upload is seen, though K4 promises nothing against one: the window left is the few
-microseconds between that read and the rename); copy the old file's mode onto the temporary; rename over the target. Both
+microseconds between that read and the rename); give the temporary what the old file has (below); rename over the target. Both
 decisions are the kernel's, which sees only the ETag it is given and never a remembered one. The ETag is the SHA-256 (128 bits) of
 the bytes joined to device, inode, size, mtime and ctime (`fsops::make_etag`): it follows the bytes and it follows the commit (a
 rename puts a new inode in place, so a write of identical bytes is a new ETag too). `tests/file_commit_model.rs` runs
 `decide` under concurrent writers and an outside writer, with the world (the disk) separate from each writer's belief (the ETag it read);
 the outside writer's overwrite is a trace the model finds, the documented non-guarantee. A write is not `fsync`ed.
 
-**Bounds.** A file request holds one blocking thread (or one helper process and one task) until its answer is delivered or its client is
-gone, and at most 256 KiB of body or answer in flight per request (bounded channels); a write streams to disk, so no request size is
-buffered, and `max_request_bytes` does not apply to it. The number of requests is bounded by `max_in_flight`. A client that
-stalls a read holds its thread until the connection ends; a client that stalls a write holds the path's lock.
+What a replacement keeps (`fsops::keep`), in this order: owner and group (first, because a change of owner clears mode bits), the
+extended attributes, the mode, the POSIX ACL (after the mode, whose group bits are its mask; an ACL the directory's default gave
+the temporary file, and the old file lacked, is removed). `setuid`, `setgid` and `security.*` (file capabilities, labels) are not
+carried to new content. If any of the rest cannot be given, the write is `403 permission_denied` and nothing is replaced: a root
+execd does not take a user's file, and an unprivileged one does not take another's that it may only write.
 
-List uses `ignore` (the walk, `.gitignore`/`.ignore` files with or without a repository, no global ignore file, `.git`
-skipped, entries in depth-first order sorted by name) and `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Search walks with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them and the scan budget must count them. A
+A recursive delete, like every recursive removal in the crate, is `rmtree::remove_dir_all`: `std`'s recurses a level of the tree on
+the stack, and a command can make a tree deep enough to abort execd.
+
+**Waiting on the client.** An in-process write is a task, not a blocking thread: it gathers up to 256 KiB of body (or all of it)
+and only then takes a thread to stage it, so a small write is one visit to the pool and a client that sends nothing holds none of
+it. A body that makes no progress for 60 s is cut off (`408 request_timeout`), the temporary file removed before the path is given
+up; any non-empty frame restarts the clock, so a slow upload that moves is never cut (and holds its path while it does). The
+run-as helper is fed by a task too, under the same clock.
+
+A read's thread reads and hands over 256 KiB pieces while the client keeps up (one visit, no handing between threads); when a
+piece is not taken within 10 ms the thread goes back to the pool and a task waits, then takes a thread again for the rest. A client that takes no piece for 60 s is cut off (`files kind=download_idle`): the
+body ends short of its `Content-Length`, and an HTTP/1.1 connection, which writes nothing until its client reads, is closed
+(`http::CutConnection`). An HTTP/2 connection is not, for the sake of its other streams: the stalled stream stays until its
+client reads or resets it. The measure is a whole piece plus what the kernel buffers, so a client must take some tens of KiB a
+second.
+
+**Waiting on the file system.** Search and list open everything, ignore files included, `O_NONBLOCK` and require a regular file,
+so a FIFO holds nothing; `list` walks with `walk_paid` for that reason (`ignore`'s walker opens ignore files itself) and is held to
+it by `tests/search_walk.rs`. A read of a file that states no size (`/proc`) reads it to its end first, to 16 MiB, so its length
+and ETag are of the bytes sent. Stat, read, list and search stop when their client leaves.
+
+A killed execd can leave a write's `.execd-<hex>.tmp` beside its target. Nothing sweeps them: execd keeps no record of where it
+wrote, another execd may own a live one, and a record per write would cost every write for the sake of a rare kill.
+
+**Bounds.** A stat, delete, list or search holds one blocking thread (or one helper process and one task) until its answer is
+made; a read and a write hold a thread only while they have bytes to move. At most 256 KiB of answer, or of body
+(plus one frame), is in flight per request; a write streams to disk, so no request size is buffered, and `max_request_bytes` does
+not apply to it. The number of requests is bounded by `max_in_flight`. A client that stalls a read or a write holds no
+thread, and is cut off after 60 s without progress (a stalled write holds its path until then). List and search read at most 200,000 entries
+(`truncated_by: "scan"`); search at most 256 MiB.
+
+List and search honour `.gitignore`/`.ignore` files with or without a repository (no global ignore file), skip `.git`, and give
+entries in depth-first order sorted by name, as `ignore` does; search matches with `grep-regex`/`grep-searcher` (`rg`'s own engine, binary files skipped). Both walk with `walk_paid` instead of `ignore::Walk`, with the same rules, because `ignore` drops ignored entries and errors before any hook sees them (the scan budget must count them) and opens ignore files in a way a FIFO blocks. A
 `glob` is tested after the walk, not given to it as an override, because an override that matches beats the ignore files. An
 unreadable subdirectory below the requested root is skipped as `rg` skips it; the root itself is checked first (`403`).
 
@@ -259,14 +296,18 @@ child ──stderr──► pump ─┘                  │
 Both channels are bounded. A client that stops reading stalls `Sink::put`, which stalls the pumps, which fills the pipes, which
 blocks the command on its own write. Nothing grows. There are four ways out of a stream, and `run_stream` ends in exactly one:
 
-- **Finished.** The shell exits. If its group has no live member, the pipes are settled (read until they close, go quiet for
-  100 ms, or one pipe-capacity of further bytes has gone by) and the final frame follows.
+A streamed command is born in a cgroup of its own, lent from the same pool as a one-shot's, and everything in it is killed
+on every way out of the exchange, so nothing it started outlives the stream by leaving its group.
+
+- **Finished.** The shell exits. If its group has no live member, what left the group (`setsid`, `timeout`, a double fork) is
+  `SIGKILL`ed and named in the final frame's `background`, the pipes are settled (read until they close, go quiet for
+  100 ms, or one pipe-capacity of further bytes has gone by) and the final frame follows. A server is a job (`POST /jobs`).
 - **Leftovers.** If the group still has a live member, the pipes are settled, `{"shell_exit": N}` is sent, and the stream stays
   open (output, heartbeats, the deadline and disconnect kills all still apply) until the group is empty. Then the final frame
   carries the shell's own status.
-- **Timed out.** At `timeout_ms` the group is killed and `{"timed_out": true}` is sent, ignoring the deadline for that frame.
-- **Disconnect.** The client left: the response body is dropped, the sender's `closed()` resolves, and the group is killed at
-  once. This does not wait for a heartbeat write to fail.
+- **Timed out.** At `timeout_ms` the group and the cgroup are killed and `{"timed_out": true}` is sent, ignoring the deadline for that frame.
+- **Disconnect.** The client left: the response body is dropped, the sender's `closed()` resolves, and the group and the
+  cgroup are killed at once. This does not wait for a heartbeat write to fail.
 
 ### jobs and notify: `jobs`, `notify`
 
@@ -416,6 +457,13 @@ verified, 30 s at most) and feeds back what happened. A job's latest `keep` gove
 and a removed job's timers are dropped with it. The token is held in the job and in the request header, and appears in no log,
 no answer, no argument and no environment; `Debug` for it prints `<redacted>`.
 
+**A restart drops the target, and says so.** The target is held in memory only: the token is a secret, and writing it beside the
+ledger would be a new place a secret lives (and a URL can carry one too). The saved row says only that a callback was wanted
+(`notify`, `execd_jobs::notify_record`), and a job recovered from such a row answers `"notify_lost": true` in `list` and `GET
+/v1/jobs/{id}`, across later restarts, until a `keep` or `PATCH` gives a target or clears it (`notify_lost_after`). Its end is not
+called back; the caller that polls learns it has to set the target again. Red under `mut_restart_forgets_notify`,
+`mut_keep_leaves_notify_lost`.
+
 The notifier lives in the job's cell and is tied to the cell, never to its `(scope, id)`: an attempt and a timer hold the cell, and
 the key only names the callback's body, so a later job of the same id is never settled by an old job's answer. When the table lets a
 job go, `Jobs::remove` leaves its notifier as the kernel's removed job (`Notifier::removed`, `exec_notify::Event::Removed`), which
@@ -469,6 +517,11 @@ A client frees a job with `remove`, `kill` with `remove` or `wipe`; a job no cli
 An ended job a client never removes used to stay until execd exited: up to its 8 MiB of output (plus stderr labels and the unfinished
 chunk in memory) and one table entry, forever. `Options::retention` bounds both, in two tiers, with **no protocol change**:
 
+**Ages and waits are on the wall clock.** A job's age is wall-clock seconds since its end, so the sweeper's wait for the next
+deadline is a `CLOCK_REALTIME` `timerfd` with an absolute time (`src/wall.rs`), which the kernel re-arms when the clock is set. A
+monotonic sleep would not do: a machine that slept wakes with its wall clock set forward and its monotonic clock possibly where
+it was, so output would outlive its time and then vanish when another job ended.
+
 | knob                     | default             | tier  | what it does                                                                       |
 | ------------------------ | ------------------- | ----- | ---------------------------------------------------------------------------------- |
 | `EXECD_JOB_OUTPUT_MS`    | 900000 (15 min)     | 1, on | drop an ended job's output this long after its end; keep its entry                 |
@@ -497,9 +550,11 @@ Each of the three costs that scales with the table is answered here:
   (`SWEEP_ACTIONS_MAX`), which leaves the ledger and the table empty and every reaped id answering `gone`/`404`.
 - **A ledger write that fails is retried** (`jobs::start_ledger_retry`), 100 ms later and then doubling to every 5 s, until
   one succeeds, and is logged at ERROR each time. Without it the row waited for the next change of some job's life, and a
-  restart before that killed the job as unknown. What this does not cover: the start (or other change) still answers
-  as it did, so its caller is not told, and a restart while every retry still fails loses the change (`tests/cleanup.rs`,
-  red under `mut_ledger_no_retry`).
+  restart before that killed the job as unknown. A start whose row did not reach the files
+  answers `"saved": false` (RPC and REST; the first frame of a held start too; a replayed keyed start asks the ledger again),
+  decided by `execd_wire::unsaved_start`. Absent otherwise, and always with no ledger. Other changes (`keep`, `remove`) still
+  answer as they did, and a restart while every retry still fails loses the change (`tests/cleanup.rs`, red under
+  `mut_ledger_no_retry`; `tests/silent.rs`, red under `mut_start_hides_unsaved`).
 - **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on a thread
   of its own (`proc::off_runtime`), one write per change of a job's life, and the change's own answer awaits it. What that keeps is
   the promise the inline write made — when a `start` answers, the file names the job; when a `remove` answers, it does not — and
@@ -625,7 +680,7 @@ job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs
 outside it. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
 spawn and the supervisor are two steps, and a `kill` is `SIGTERM`, `SIGKILL` and answer. O1 every spawned job gets a
 supervisor, and O2 an accepted kill ends its job or reports a survivor, both liveness under weak fairness on execd's own
-tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
+tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. **execd dying** at any step of those, an owned operation still finishing and two stops of one job at once included, is `CRASHES`: P1 (a process that runs is a supervised job's), and the kernels' own rows across the restart. What execd promises, and what checks each promise, is [docs/PROMISES.md](docs/PROMISES.md); `crates/execd-sim` judges a run's history by it. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
 
 The kernel is a crate of its own because Verus verifies a crate whole, and execd's async stack is not Verus's to build. `mise run verify:kernels` proves it (CI's `verus` job); `mise run verify:kernels -- --features mut_x` must go red for each mutation below (the table's storage is a `Vec` inside `verus!`, so `mut_remove_keeps_entry` and `mut_scope_ignored` are proven too; the crate README names what stays outside).
 
@@ -649,6 +704,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
 | `mut_op_in_handler`                   | O1, O2 (`job_model` `LEAVES`; `tests/faults.rs`)                                      |
+| `mut_fence_orphan_survives`           | P1 (`job_model` `CRASHES`: an unsaved spawn outlives a restart)                       |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |
@@ -796,7 +852,8 @@ A job's spool follows the table: every job `recover` brings back, running or res
 `-1`, included), keeps it (`keeps_spool`; red under `mut_lost_job_drops_output`), so its output is read like any ended job's until
 the retention drops it; only a dropped job's spool is swept (`Spool::retain`).
 
-A file that does not parse is read as empty; a log of a file that is not the one there (a fold renamed its file and died
+A file that is there and **cannot be read** stops the start with an error: read as empty, every job it names would be killed as
+nobody's and its output deleted. A file that does not parse is read as empty (logged at ERROR); a log of a file that is not the one there (a fold renamed its file and died
 before its log) is dropped, which costs nothing because the file it names already holds those records.
 
 R5: recovering what recovery returned changes nothing, so a restart during a restart is safe. Proven in Verus
@@ -805,7 +862,7 @@ R5: recovering what recovery returned changes nothing, so a restart during a res
 `mut_recover_forgets_shell_status`) are red in both. A held start no one kept dies with its client, whose connection went
 with the old process: recovery sends it the same `Disconnect` any client leaving does.
 
-What does not survive: a `notify` target and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
+What does not survive: a `notify` target (the row says it was lost, above) and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
 (below): its ledger entry names its spool directory.
 
 ### What a machine crash keeps
@@ -875,12 +932,13 @@ user can reopen them. It is single-threaded over `epoll`, holds 64 KiB of buffer
   names (`pipes`; in the spool base, peer uid checked), and starts its own keeper for new jobs. A job that ended meanwhile has
   its verdict in its spool: an empty file, `whole` or `lost` (no data, so the `fsync` of an ended job's output waits for
   nothing more).
-- **Loss is said, never silent.** If the keeper dies, each job it held gets `SIGPIPE` at its next write, and the job says
-  `outputLost: true` (`list`, `read`, `output_lost` on the stream's final frame, the ledger) at once, or at the restart that
-  finds it gone (`output_lost`, K9: no answer and no verdict is a loss).
+- **Loss is said, never silent.** If the keeper dies, each job it held gets `SIGPIPE` at its next write, an ERROR names the job
+  at once, and its output ends in a **gap** past what was read, as for any output execd could not read (`lost` in the ledger
+  row; declared with the job's last read, or at the restart that finds the keeper gone). Its size is unknown: one byte.
+  `keeper::output_lost` decides it (K9: no answer and no verdict is a loss).
 - **Full disk.** The keeper holds the bytes the file refused and stops reading that pipe, so the job blocks at 64 KiB and goes
   on when there is room (before, its own `write` failed with `ENOSPC`). A job that ends while the disk still takes nothing
-  waits 5 s, then ends with `outputLost`.
+  waits 5 s, then ends with that gap.
 - **Backpressure.** A job now waits when the keeper falls behind (a slow disk, or one busy core). One keeper serves every job,
   so a write to the spool that hangs holds them all; it is the same disk each job wrote to itself before.
 - **What a job sees.** `isatty` is false, as before. `/dev/stdout`, `/dev/stderr` and `/proc/self/fd/N` open with `>`, `>>` or
@@ -912,6 +970,14 @@ no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's
 as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
 wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
 (`FALLOC_FL_PUNCH_HOLE`), so a spool holds what execd has not read plus under 64 KiB per stream.
+**A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
+tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
+`READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
+bytes past what was read (the file's length less the offset; 1 when even that cannot be asked), a read, a stream and `logs`
+answer it as a **gap**, an ERROR names the job, and the ledger row keeps the count (`lost`) so a restart does not answer a
+complete output. A batch that panics is the same loss. So is a recovered job whose named spool cannot be opened. Red under
+`mut_read_error_is_eof` (`tests/silent.rs`).
+
 A job needs no settle of its pipes (read until they close, go quiet 100 ms, or one pipe's worth of late bytes): when the shell
 exits or the group empties, the keeper is asked for what they hold, then execd reads the files to their ends. A restarted execd opens a recovered job's files and reads from the
 exact byte it stopped at (X1-X3, below), so what the job wrote while execd was down, on each stream and labelled, is read back.
@@ -1272,7 +1338,7 @@ TLS or a private network); and a holder of the bearer doing what the bearer allo
 change it. So a bearer delivered in `EXECD_BEARER` would sit in execd's `environ` for any command that runs as execd's uid to
 read, however carefully execd keeps it from the commands' own environment. execd therefore starts by writing the token to a
 memfd and re-executing itself without the variable (`EXECD_BEARER_FD` names the descriptor, which the new image reads and closes
-before it spawns anything). The new image's `environ` never held the token. If the memfd cannot be created or the re-exec fails, execd exits before it listens, because serving would leave the token in `/proc/<pid>/environ`. Delivery by environment is still
+before it spawns anything). The new image's `environ` never held the token. A descriptor that is named and gives no token, and an `EXECD_*` variable that is not UTF-8, stop the start too: either would read as "no bearer". If the memfd cannot be created or the re-exec fails, execd exits before it listens, because serving would leave the token in `/proc/<pid>/environ`. Delivery by environment is still
 the weaker choice: the launcher's own environment, `docker inspect`, a process supervisor's unit file and the first instants
 before the re-execution all hold it. **Prefer `EXECD_BEARER_FILE`** (mode 0600; execd warns when others can read it), and **use
 `EXECD_RUN_AS`** when the commands are not trusted: without it a command is the same uid as execd and can read the token from execd's
@@ -1317,8 +1383,8 @@ What the spec and the conformance verifier assume, and what holds:
   bearer on a command line leaks it that way: `sudo` records the command it runs in `SUDO_COMMAND`, which every command below
   it inherits. Hand the token over in a file, or in the environment, never as an argument.
 - No `no_new_privs`: it would break `sudo` in a sandbox image that wants it.
-- A one-shot or a stream is killed by its process group. A command that leaves its group (`timeout`, `setsid`, a daemon) survives
-  the kill of its timeout, a disconnect and the shutdown sweep, with or without `EXECD_RUN_AS`.
+- A one-shot or a stream is killed by its cgroup, what left its group (`timeout`, `setsid`, a daemon) included. Where execd
+  can make none (below), it is killed by its process group alone, and what left the group survives.
 - Where execd cannot make a cgroup for a job (a read-only, missing or undelegated cgroupfs; Docker without a cgroup namespace;
   a kernel without `cgroup.kill`) the job is **unfenced** and is what a job always was: its process group plus every process
   that carries `EXECD_JOB_MARK=<token>` (its environment, read from `/proc/<pid>/environ`). A process that leaves the group
@@ -1374,7 +1440,7 @@ each and a job's `trap` running on each.
   reused. No kernel feature is needed: the children files (`CONFIG_PROC_CHILDREN`) that an earlier version walked are absent
   from the Fargate and E2B kernels, and are not used.
 - **The job's cgroup (the fence).** Each job is born into a cgroup of its own, `<base>/job-<owner>-<mark>`, where `<base>` is
-  execd's own cgroup (`/proc/self/cgroup`; in a Beyond guest, under `/sys/fs/cgroup/workload`) and `<owner>` a hash of the state
+  the cgroup named by `EXECD_CGROUP_PARENT` (`Options::cgroup_parent`), else execd's own (`/proc/self/cgroup`), and `<owner>` a hash of the state
   directory, so a restart finds its own and sweeps only its own. No controller is enabled on these children, so membership,
   `cgroup.kill` and `cgroup.events` (all core files) are all it takes, the no-internal-processes rule does not apply, and the
   memory limits of the cgroup above still cover every job. The child enters it before it execs: it writes `0` to the
@@ -1406,6 +1472,20 @@ each and a job's `trap` running on each.
   start's orphan sweep finds the cgroup (with a ledger). A stop of execd waits for the removals in flight.
   **A spool that cannot be removed** is logged with its mark and stays under it, where the next start's sweep
   (`Spool::retain`) tries again (`tests/cleanup.rs`).
+- **The named parent.** With `EXECD_CGROUP_PARENT` everything execd starts for a caller is born under that cgroup and none of
+  it in execd's: a job, a one-shot and a stream in cgroups of their own inside it; a terminal's keeper in its job's cgroup
+  (the job's kill must reach it and the session it starts, and it is the job's work); the run-as file helper, `tar`, `mkdir`
+  and the archive apply's `sh`, and a job or command that could not be fenced, in the parent itself. A memory limit there
+  then covers all of it and not execd. It is structural: `proc::spawn` and `proc::spawn_oneshot` are the only starts, each
+  takes the `Join` that only `fence::Base` makes, and `tests/spawn_sites.rs` lists every spawn in the crates so a new one
+  turns it red. execd checks at start that the directory is on `cgroup2`, that a cgroup can be made and removed under it,
+  and that a process can move into it (a probe), and refuses to start otherwise; a child that cannot move in later fails
+  its start. Do not enable domain controllers for the parent's children (`cgroup.subtree_control`): no process could join
+  it. Recovery adopts and sweeps under the same base. Where execd's own `oom_score_adj` is below 0 (the deployment
+  protects it from the OOM killer), every child's is put back to 0 before it execs. A child that joins a cgroup by
+  `pre_exec` (a job, a helper) costs a `fork`; a one-shot and a stream do not. `tests/cgroup_parent.rs` drives each path
+  (red under `mut_unfenced_left_outside` and `mut_oom_score_inherited`).
+
 - **The end of a job.** (An unfenced job; a fenced job's end is its cgroup's, above.) A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
   `job_gone_owned` for a job this server spawned). The mark is read from `/proc/<pid>/environ`, one `openat` and one read per
   process on the box: measured at 679 file opens of a 13.0 ms cycle over 329 processes, 1 483 and 28.7 ms over 731, while
@@ -2197,7 +2277,9 @@ Idle answers `{"idle": true, "token": T, "lease_ms": L}` and keeps intake shut: 
 health paths and a route hook's claim is `503 the server is retiring`. Busy answers `{"idle": false,
 "work": N}` and reopens. `commit` (with `T`) is `200` only while `T` still holds the gate inside its lease,
 and then the gate never reopens: the host deletes the server. `reopen` (with `T`) opens the gate `T` holds
-and nothing else. A lease that runs out (default 10 min, at most 1 h) reopens at the next arrival; a reopen
+and nothing else. A lease that runs out (default 10 min, at most 1 h) reopens at the next arrival; it is timed on
+`execd_jobs::retire::Clock` (RT6), which runs as fast as the faster of the monotonic and the wall clock, so a retire answered,
+never committed, and followed by a sleep does not leave the woken server refusing requests; a reopen
 by any path drops the token, so its commit is `409`. The decisions are `execd_jobs::retire`'s (RT1-RT5,
 proven in Verus); `tests/inflight_model.rs` checks that the count is true: against each operation's real lifetime (handler,
 job, effect), idle is never answered under an effect that has not landed; a restart starts a fresh open gate with a fresh first token.

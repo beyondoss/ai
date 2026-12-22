@@ -10,7 +10,7 @@
 //! **Not execd's child.** A child that never exits would keep execd's "no child left" answer for a
 //! job's end from ever being given (`proc::job_gone_owned`). So it is started before any command:
 //! through a parent that exits at once, while execd is briefly not the subreaper. (One started again,
-//! after the first died, is a child.)
+//! after the first died, comes back to execd as an orphan, and is reaped as one.)
 //!
 //! **With a ledger** the jobs outlive execd, so the keeper must be reachable and remembered: it
 //! listens on a socket in the spool base, each job's ledger row names it, and a verdict is left in the
@@ -638,34 +638,34 @@ struct Link {
     dead: AtomicBool,
 }
 
-/// Start the keeper process. Detached, it is started through a parent that exits at once, waited for
-/// here while this process is not the subreaper, so it is reaped by whoever is above.
+/// Start the keeper process: through a parent that exits at once and is waited for here, so the keeper is
+/// nobody's child of this process. `at_start`: no command has run yet, so this process stops being the
+/// subreaper meanwhile and whoever is above adopts it; later it comes back to the subreaper as an orphan.
+///
+/// It is born in execd's own cgroup, never the one the callers' work goes in (`cgroup_parent`): it is
+/// execd's, a limit on that work must not throttle or kill it.
 fn spawn_keeper(
     exe: &Path,
     base: OwnedFd,
     theirs: OwnedFd,
     durable: bool,
-    detach: bool,
+    at_start: bool,
 ) -> io::Result<()> {
     let mut cmd = Command::new(exe);
     cmd.arg(crate::runas::HELPER_FLAG)
         .arg(KEEP_PIPES)
         .args(durable.then_some(LEDGER))
-        .args(detach.then_some(DETACH))
+        .arg(DETACH)
         .env_clear()
         .stdin(Stdio::from(theirs))
         .stdout(Stdio::from(File::from(base)))
         .stderr(Stdio::inherit());
-    if detach {
-        return crate::proc::without_subreaping(|| cmd.status().map(drop));
+    let mut run = move || cmd.spawn()?.wait().map(drop);
+    if at_start {
+        crate::proc::without_subreaping(run)
+    } else {
+        crate::proc::unreaped(&mut run)
     }
-    let mut child = crate::proc::spawn(&mut cmd)?;
-    // Collected whenever it ends.
-    tokio::spawn(async move {
-        let st = child.wait().await;
-        crate::log_debug!("the output keeper ended: {st:?}");
-    });
-    Ok(())
 }
 
 /// The keeper this execd started, as it holds it. Dropping it closes the connection: the keeper then
@@ -690,13 +690,13 @@ impl Keeper {
     ///
     /// `exe` is execd's own binary. `None`: this process cannot be re-exec'd (a host that embeds execd
     /// without [`crate::helper_main`]) and has no ledger, so no job could be adopted by a later one:
-    /// the same loop runs on a thread here. `durable`: there is a ledger. `detach`: no command has run
-    /// yet, so the keeper is started as nobody's child of this process (see the module).
+    /// the same loop runs on a thread here. `durable`: there is a ledger. `at_start`: no command has run
+    /// yet (see [`spawn_keeper`]).
     pub fn start(
         exe: Option<&Path>,
         base: &OwnedFd,
         durable: bool,
-        detach: bool,
+        at_start: bool,
         gone: impl FnOnce(&str) + Send + 'static,
     ) -> io::Result<Arc<Self>> {
         let (ours, theirs) = rustix::net::socketpair(
@@ -707,7 +707,7 @@ impl Keeper {
         )?;
         let base = base.try_clone()?;
         match exe {
-            Some(exe) => spawn_keeper(exe, base, theirs, durable, detach)?,
+            Some(exe) => spawn_keeper(exe, base, theirs, durable, at_start)?,
             None => {
                 std::thread::Builder::new()
                     .name("execd-keeper".into())

@@ -102,7 +102,7 @@ impl Journal {
 
     /// The upload is over, applied or abandoned: drop the record.
     pub(super) fn remove(&self) {
-        let _ = std::fs::remove_file(&self.file);
+        forget(&self.file);
     }
 }
 
@@ -185,12 +185,13 @@ impl Drop for Kill {
 /// Run `cmd` to its end (stdin closed, stdout dropped): whether it succeeded, and the head of its stderr. Spawned
 /// the way every command is, so execd's reaper, which collects every child, gives it its status.
 pub(super) async fn run_cmd(
+    ctx: &Ctx,
     mut cmd: std::process::Command,
 ) -> std::io::Result<(std::process::ExitStatus, String)> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut p = proc::spawn(&mut cmd)?;
+    let mut p = proc::spawn(&mut cmd, ctx.cgroups.join(None)?)?;
     let _kill = Kill(p.pg());
     let err = p.stderr.take();
     let text = async {
@@ -206,7 +207,7 @@ pub(super) async fn run_cmd(
 /// Run `steps` to completion.
 pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), String> {
     for chunk in steps.chunks(CHUNK) {
-        match run_cmd(apply_command(ctx, chunk)).await {
+        match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}
             Ok((_, why)) => return Err(why.trim().to_string()),
             Err(e) => return Err(format!("cannot run the apply: {e}")),
@@ -222,14 +223,20 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
     let Some(state) = ctx.opts.state_dir.as_deref() else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(dir(state)) else {
-        return;
+    let entries = match std::fs::read_dir(dir(state)) {
+        Ok(entries) => entries,
+        // No upload was ever journalled.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            crate::log_error!("archive journals unreadable; unfinished uploads stay so: {e}");
+            return;
+        }
     };
     for e in entries.flatten() {
         let file = e.path();
         match file.extension().and_then(|x| x.to_str()) {
             Some("tmp") => {
-                let _ = std::fs::remove_file(&file);
+                forget(&file);
                 continue;
             }
             Some("json") => {}
@@ -262,9 +269,21 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
             }
             let stage = record.stage.clone();
             let _ = tokio::task::spawn_blocking(move || remove_stage(&stage)).await;
-            let _ = std::fs::remove_file(&file);
+            forget(&file);
             drop(held);
         });
+    }
+}
+
+/// Remove a journal's file. One that stays is read again at every start, so it is said.
+fn forget(file: &Path) {
+    match std::fs::remove_file(file) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::log_error!(
+            "archive journal could not be removed file={}: {e}",
+            file.display()
+        ),
     }
 }
 
@@ -272,7 +291,7 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
 /// removal passes it).
 pub(super) fn remove_stage(stage: &Path) {
     for _ in 0..200 {
-        match std::fs::remove_dir_all(stage) {
+        match crate::rmtree::remove_dir_all(stage) {
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),

@@ -50,6 +50,19 @@ async fn ended(addr: SocketAddr, id: &str) -> Value {
     }
 }
 
+/// Whether the job says more output existed than it holds: main's gap at the end (`lost`).
+async fn lost(addr: SocketAddr, id: &str) -> bool {
+    let v = job(
+        addr,
+        json!({"op":"read","scope":"s","id":id,"offset":0,"max":1 << 20}),
+    )
+    .await;
+    let held = base64::engine::general_purpose::STANDARD
+        .decode(v["data"].as_str().unwrap())
+        .unwrap();
+    v["end"].as_u64().unwrap() > v["offset"].as_u64().unwrap() + held.len() as u64
+}
+
 /// The whole output, from the start.
 async fn output(addr: SocketAddr, id: &str) -> Vec<u8> {
     let mut all = Vec::new();
@@ -59,13 +72,13 @@ async fn output(addr: SocketAddr, id: &str) -> Vec<u8> {
             json!({"op":"read","scope":"s","id":id,"offset":all.len(),"max":1 << 20}),
         )
         .await;
-        assert_eq!(v["offset"], json!(all.len()), "a gap: {}", v["offset"]);
         let data = base64::engine::general_purpose::STANDARD
             .decode(v["data"].as_str().unwrap())
             .unwrap();
         if data.is_empty() {
             return all;
         }
+        assert_eq!(v["offset"], json!(all.len()), "a gap: {}", v["offset"]);
         all.extend_from_slice(&data);
     }
 }
@@ -73,7 +86,7 @@ async fn output(addr: SocketAddr, id: &str) -> Vec<u8> {
 async fn run(addr: SocketAddr, id: &str, script: &str) -> String {
     start(addr, id, script).await;
     let r = ended(addr, id).await;
-    assert_eq!(r["outputLost"], Value::Null, "{r}");
+    assert!(!lost(addr, id).await, "{r}");
     String::from_utf8_lossy(&output(addr, id).await).into_owned()
 }
 
@@ -203,7 +216,7 @@ async fn a_job_that_ends_while_execd_is_down_keeps_everything_it_wrote() {
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
     let r = ended(a2, "w").await;
-    assert_eq!(r["outputLost"], Value::Null, "{r}");
+    assert!(!lost(a2, "w").await, "{r}");
     let out = output(a2, "w").await;
     // `err` is the other stream: where it falls among the last `x`s is not said.
     assert_eq!(out.len(), 7 + 1_048_576 + 4);
@@ -248,7 +261,7 @@ async fn a_kill_with_bytes_in_the_pipe_ends_after_they_are_kept() {
     assert_ne!(held["state"], "ended", "ended with bytes not yet kept");
     kill.await.unwrap();
     let r = ended(a, "k").await;
-    assert_eq!(r["outputLost"], Value::Null, "{r}");
+    assert!(!lost(a, "k").await, "{r}");
     assert_eq!(output(a, "k").await, b"first\nin-the-pipe\ntoo\n");
 }
 
@@ -297,16 +310,14 @@ async fn a_killed_keeper_is_said_on_the_job() {
     .await;
     signal(keeper_of(&execd), nix::sys::signal::Signal::SIGKILL);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while row(a, "v").await["outputLost"] != json!(true) {
+    while !execd.log().contains("its keeper ended") {
         assert!(Instant::now() < deadline, "the loss was never said");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     std::fs::write(&go, b"").unwrap();
     let r = ended(a, "v").await;
     assert_eq!(r["signal"], json!(13), "{r}");
-    assert_eq!(r["outputLost"], json!(true), "{r}");
-    let read = job(a, json!({"op":"read","scope":"s","id":"v","offset":0})).await;
-    assert_eq!(read["outputLost"], json!(true), "{read}");
+    assert!(lost(a, "v").await, "{r}");
     assert_eq!(run(a, "next", "echo ok").await, "ok\n");
 }
 
@@ -326,13 +337,13 @@ async fn a_keeper_killed_while_execd_is_down_is_said_at_the_restart() {
     std::thread::sleep(Duration::from_millis(100));
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    assert_eq!(row(a2, "w").await["outputLost"], json!(true));
     job(
         a2,
         json!({"op":"kill","scope":"s","ids":["w"],"grace_ms":0}),
     )
     .await;
-    assert_eq!(ended(a2, "w").await["outputLost"], json!(true));
+    ended(a2, "w").await;
+    assert!(lost(a2, "w").await);
 }
 
 /// A tmpfs, unmounted on drop.
@@ -398,7 +409,7 @@ async fn a_full_disk_holds_the_job_until_there_is_room() {
     std::fs::remove_file(fill).unwrap();
     let r = ended(a, "f").await;
     assert_eq!(r["code"], json!(0), "{r}");
-    assert_eq!(r["outputLost"], Value::Null, "{r}");
+    assert!(!lost(a, "f").await, "{r}");
     let out = output(a, "f").await;
     assert_eq!(out.len(), 1_048_576 + 4);
     assert!(out.ends_with(b"yend\n"));
@@ -417,6 +428,6 @@ async fn a_job_that_ends_on_a_full_disk_says_what_is_lost() {
     let _fill = disk.fill();
     std::fs::write(&go, b"").unwrap();
     let r = ended(a, "f").await;
-    assert_eq!(r["outputLost"], json!(true), "{r}");
+    assert!(lost(a, "f").await, "{r}");
     assert!(execd.log().contains("output is lost"), "{}", execd.log());
 }

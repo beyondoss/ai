@@ -86,6 +86,8 @@ c -X POST $H/v1/exec -d '{"command":"sh","args":["-c","sleep 100 & echo launched
 {"background":[{"argv0":"sleep","pid":4242}],"exit_code":0,"stderr":"","stdout":"bGF1bmNoZWQK"}
 ```
 
+A streamed command (`stream: true`) is the same: a process still in its group keeps the stream open (`shell_exit`), and what left the group is killed when the command ends, times out or you hang up; the final frame lists it in `background`.
+
 To run a server, use a job (`POST /v1/jobs`): it keeps running after the request, and its output is kept.
 
 A command that cannot be found is exit code 127 with a message on stderr, still `200`. A typo in the request is not:
@@ -460,7 +462,9 @@ etag: "b8f7fca62bff222b81939eb73fed6294"
 {"etag":"\"b8f7fca62bff222b81939eb73fed6294\"","kind":"file","mode":"0664","mtime":"2026-12-18T21:57:47.137669257Z","path":"src/hello.txt","size":12,"writable":true}
 ```
 
-An existing file keeps its mode. The body is the file's stat.
+An existing file keeps its owner, group, mode, extended attributes and ACL; `setuid` and `setgid` are cleared. If they
+cannot be kept the write is `403` and the file is left as it was. The body is the file's stat. An upload that sends nothing
+for 60 seconds is cut off with `408`.
 
 ### Write only if unchanged, or only if new
 
