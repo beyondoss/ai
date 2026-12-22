@@ -52,7 +52,7 @@ use std::sync::Weak;
 
 use bytes::Buf;
 use execd_jobs::logs::{
-    Cursor, EXITED, GAP, Key, LINE, STARTED, cursor_lists, cursor_resume, gap_cuts, given,
+    Cursor, EXITED, GAP, Key, LINE, STARTED, by_mark, cursor_lists, cursor_resume, gap_cuts, given,
     item_time, mark_advance, may_omit, merge_lt, over_budget, tail_holds, tail_reads, tail_start,
 };
 use memchr::memmem;
@@ -62,6 +62,7 @@ use serde_json::Map;
 use super::output::Output;
 use super::*;
 use crate::http::Hold;
+use crate::refused::Refused;
 
 /// The longest text of one line frame: longer lines are parts, all but the last marked `partial`.
 pub(crate) const PART_MAX: usize = 64 * 1024;
@@ -357,6 +358,10 @@ struct Src {
     /// The members of its line frames, per stream ([`line_head`]).
     head: [Vec<u8>; 2],
     scope: String,
+    /// The job's mark, where the entries carry it: the library's read only ([`read`]).
+    mark: Option<String>,
+    /// The members that end its line frames ([`line_tail`]).
+    tail: Vec<u8>,
     /// Its name, or its id when it has none.
     job: String,
     run: u64,
@@ -402,6 +407,8 @@ impl Src {
             cell,
             born,
             scope,
+            mark: None,
+            tail: Vec::new(),
             job,
             run,
             at: 0,
@@ -759,21 +766,45 @@ fn usize_of(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-/// The cursor on the wire: the mark, the greatest stamp seen, and the runs that differ from the mark, each
-/// `[born]` (nothing of it given) or `[born, stdout, stderr]` with a fourth member when an offset is inside a
-/// line the reader is skipping (bit 0 stdout, bit 1 stderr).
+/// What a cursor belongs to: a hash of its query's filters (not of how much it asks for). A new filter joins
+/// here. FNV-1a over their canonical JSON: it must answer the same after a restart, and is no secret.
+fn query_hash(scope: Option<&str>, w: &Want) -> u64 {
+    let mut names = w.names.clone();
+    names.sort_unstable();
+    names.dedup();
+    let mut wh = w.wh.clone();
+    wh.sort_unstable();
+    let contains = w.needle.as_ref().map(|n| n.needle());
+    let raw =
+        serde_json::to_vec(&(scope, names, w.run, w.stream, contains, wh)).unwrap_or_default();
+    raw.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The cursor's fourth member in a run's entry: an offset is inside a line being skipped (stdout, stderr), and
+/// the run's end was given.
+const CUT_OUT: u64 = 1;
+const CUT_ERR: u64 = 2;
+const EXIT_GIVEN: u64 = 4;
+
+/// The cursor on the wire: its query ([`query_hash`]), the mark, the greatest stamp seen, and the runs that
+/// differ from the mark, each `[born]` (nothing of it given) or `[born, stdout, stderr]` with a fourth member of
+/// flags when any is set.
 #[derive(Serialize, De)]
 struct CursorDoc {
     v: u8,
+    q: u64,
     k: [u64; 4],
     s: u64,
     o: Vec<Vec<u64>>,
 }
 
-fn encode(mark: Key, seen: u64, open: Vec<Vec<u64>>) -> String {
+fn encode(query: u64, mark: Key, seen: u64, open: Vec<Vec<u64>>) -> String {
     use base64::Engine as _;
     let doc = CursorDoc {
         v: 3,
+        q: query,
         k: [mark.time, mark.job, mark.pos, u64::from(mark.rank)],
         s: seen,
         o: open,
@@ -785,6 +816,7 @@ fn encode(mark: Key, seen: u64, open: Vec<Vec<u64>>) -> String {
 /// A cursor read back.
 #[derive(Default)]
 struct Given {
+    query: u64,
     mark: Option<Key>,
     seen: u64,
     open: HashMap<u64, Vec<u64>>,
@@ -805,6 +837,7 @@ fn decode_cursor(text: &str) -> Option<Given> {
         open.insert(e[0], e);
     }
     (doc.v == 3).then_some(Given {
+        query: doc.q,
         mark: Some(Key {
             time,
             job,
@@ -830,10 +863,16 @@ fn line_head(job: &str, run: u64, stream: &str) -> Vec<u8> {
     h
 }
 
-/// `,"scope":".."` for a query over every scope; nothing otherwise.
-fn scope_tail(scope: &str) -> Vec<u8> {
-    let mut t = b",\"scope\":".to_vec();
-    let _ = serde_json::to_writer(&mut t, scope);
+/// What ends a line's frame after the line: `,"mark":".."` for the library's read, `,"scope":".."` for a query
+/// over every scope.
+fn line_tail(mark: Option<&str>, scope: Option<&str>) -> Vec<u8> {
+    let mut t = Vec::new();
+    for (key, value) in [(&b",\"mark\":"[..], mark), (&b",\"scope\":"[..], scope)] {
+        if let Some(v) = value {
+            t.extend_from_slice(key);
+            let _ = serde_json::to_writer(&mut t, v);
+        }
+    }
     t
 }
 
@@ -892,14 +931,18 @@ fn push_json_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&bytes[run..]);
 }
 
-/// One line's frame, `{"type":"line","t":..,"job":..,"run":..,"stream":..,"line":..,"partial"?:true,"scope"?:..}`
-/// and a newline: byte for byte what `serde_json` writes for the struct of those members (a test holds it to
-/// that).
+/// One line's frame,
+/// `{"type":"line","t":..,"job":..,"run":..,"stream":..,"offset":..,"line":..,"partial"?:true,"scope"?:..}` and a
+/// newline: byte for byte what `serde_json` writes for the struct of those members (a test holds it to that).
+/// `offset` is that of the line's first byte, of a part's own for a part: with the job, run and stream it is the
+/// line's identity (ADR 0005, L7).
 fn write_line(out: &mut Vec<u8>, t: &str, head: &[u8], l: &Ln, tail: Option<&[u8]>) {
     out.extend_from_slice(b"{\"type\":\"line\",\"t\":\"");
     out.extend_from_slice(t.as_bytes());
     out.extend_from_slice(b"\",");
     out.extend_from_slice(head);
+    out.extend_from_slice(b",\"offset\":");
+    push_u64(out, l.start);
     out.extend_from_slice(b",\"line\":\"");
     match std::str::from_utf8(&l.text) {
         Ok(text) => push_json_text(out, text),
@@ -928,6 +971,8 @@ struct EventFrame<'a> {
     signal: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mark: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'a str>,
 }
@@ -1179,7 +1224,11 @@ struct Reader {
     ctx: Arc<Ctx>,
     /// `Some`: this scope's jobs; `None`: every scope's (`all_scopes`, granted).
     scope: Option<String>,
+    /// Every entry says its job's mark: the library's read, never the op's.
+    marks: bool,
     want: Want,
+    /// [`query_hash`] of this read, as its cursors carry it.
+    query: u64,
     limit: Option<u64>,
     sent: u64,
     /// The newest lines asked for, until they are found.
@@ -1223,8 +1272,10 @@ impl Reader {
         cin: Given,
     ) -> Self {
         Self {
+            query: query_hash(scope.as_deref(), &want),
             ctx,
             scope,
+            marks: false,
             want,
             limit,
             sent: 0,
@@ -1270,6 +1321,11 @@ impl Reader {
             j.stamp_end();
             let born = j.born;
             let mut src = Src::new(cell.clone(), born, scope, name.clone(), j.run);
+            src.mark = self.marks.then(|| j.mark.clone());
+            src.tail = line_tail(
+                src.mark.as_deref(),
+                self.scope.is_none().then_some(src.scope.as_str()),
+            );
             self.known.insert(born);
             self.seen = self.seen.max(born);
             match self.cin.open.get(&born) {
@@ -1278,7 +1334,9 @@ impl Reader {
                     src.gave = true;
                     src.below = [e[1], e[2]];
                     src.frag = src.below;
-                    src.skip = [OUT, ERR].map(|s| e.get(3).is_some_and(|c| c >> s & 1 == 1));
+                    let flags = e.get(3).copied().unwrap_or(0);
+                    src.skip = [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0);
+                    src.exited = flags & EXIT_GIVEN != 0;
                     for s in 0..2 {
                         if self.want.stream[s] && src.below[s] > j.out_end {
                             return Err(format!(
@@ -1290,7 +1348,7 @@ impl Reader {
                 }
                 Some(_) => {}
                 // Not named and not new: what is at or before the mark was given.
-                None if born <= self.cin.seen => {
+                None if by_mark(born, self.cin.seen, !j.times_lost) => {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }
@@ -1368,6 +1426,7 @@ impl Reader {
             code: fin.map(|f| f.code.unwrap_or(-1)),
             signal: fin.and_then(|f| f.signal),
             bytes,
+            mark: src.mark.as_deref(),
             scope: self.scope.is_none().then_some(src.scope.as_str()),
         };
         let _ = serde_json::to_writer(&mut *out, &f);
@@ -1413,8 +1472,7 @@ impl Reader {
                         if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
                             self.tbuf = (l.ns, times::rfc3339(l.ns));
                         }
-                        let scope = self.scope.is_none().then(|| scope_tail(&src.scope));
-                        write_line(out, &self.tbuf.1, &src.head[l.stream], &l, scope.as_deref());
+                        write_line(out, &self.tbuf.1, &src.head[l.stream], &l, Some(&src.tail));
                         self.sent += 1;
                     }
                 }
@@ -1506,7 +1564,12 @@ impl Reader {
             }
         }
         if newest.cut {
-            self.before = Some(encode(tail_start(newest.oldest()), self.seen, Vec::new()));
+            self.before = Some(encode(
+                self.query,
+                tail_start(newest.oldest()),
+                self.seen,
+                Vec::new(),
+            ));
         }
         if !newest.full() {
             // Fewer than asked: the tail is everything.
@@ -1539,7 +1602,8 @@ impl Reader {
                     ..mark
                 },
             );
-            src.gone |= src.exited;
+            // Left out of the cursor as given, unless it cannot be resumed by time.
+            src.gone |= src.exited && !locked(&src.cell).times_lost;
             // Bytes its ring evicted are a gap among the tail's entries when the oldest it holds is past the mark.
             let (output, base) = {
                 let j = locked(&src.cell);
@@ -1578,16 +1642,15 @@ impl Reader {
         let mut open = Vec::new();
         let mut hints = 0u64;
         for s in &self.srcs {
-            let sealed = {
+            let (sealed, timed) = {
                 let j = locked(&s.cell);
                 if j.removed || s.gone {
                     continue;
                 }
                 // An open line or an untold gap is an entry to come that `next` may not show.
-                j.k.ended()
-                    && !j.times_lost
-                    && s.gap_from.is_none()
-                    && s.open.iter().all(Option::is_none)
+                let sealed =
+                    j.k.ended() && s.gap_from.is_none() && s.open.iter().all(Option::is_none);
+                (sealed, !j.times_lost)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
             if s.after.is_some() && s.at == 0 {
@@ -1595,23 +1658,28 @@ impl Reader {
             }
             let next = s.next().map(|n| n.0);
             let partial = s.gave;
-            if !cursor_lists(sealed, next, self.mark, partial, hints) {
+            if !cursor_lists(sealed, timed, next, self.mark, partial, hints) {
                 continue;
             }
-            hints += u64::from(may_omit(sealed, next, self.mark));
+            hints += u64::from(may_omit(sealed, timed, next, self.mark));
             let mut e = vec![s.born];
             if s.started {
                 e.push(s.pos(&self.want, OUT));
                 e.push(s.pos(&self.want, ERR));
-                let cuts =
-                    u64::from(s.cut(&self.want, OUT)) | u64::from(s.cut(&self.want, ERR)) << 1;
-                if cuts != 0 {
-                    e.push(cuts);
+                let flags = [
+                    (s.cut(&self.want, OUT), CUT_OUT),
+                    (s.cut(&self.want, ERR), CUT_ERR),
+                    (s.exited, EXIT_GIVEN),
+                ]
+                .iter()
+                .fold(0, |f, &(set, bit)| if set { f | bit } else { f });
+                if flags != 0 {
+                    e.push(flags);
                 }
             }
             open.push(e);
         }
-        encode(self.mark, self.seen, open)
+        encode(self.query, self.mark, self.seen, open)
     }
 
     /// End a batch: the cursor frame that names what it gave.
@@ -1651,8 +1719,9 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
         limit: job.limit,
         tail: job.tail,
     };
-    let reader = match open(ctx, query) {
+    let reader = match open(ctx, query, false) {
         Ok(r) => r,
+        Err(e) if e.code.is_some() => return Refused::CursorQuery.resp(),
         Err(e) => return http::error_response(e.status, &e.message),
     };
     let (resp, out) = http::stream_response();
@@ -1670,7 +1739,7 @@ pub(crate) fn read(
     query: crate::LogsQuery,
 ) -> Result<tokio::sync::mpsc::Receiver<Bytes>, crate::LogsError> {
     let follow = query.follow;
-    let reader = open(ctx, query)?;
+    let reader = open(ctx, query, true)?;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let sink = Sink::new(tx, ctx.opts.heartbeat, None);
     tokio::spawn(drive(reader, follow, None, sink));
@@ -1678,9 +1747,10 @@ pub(crate) fn read(
 }
 
 /// The query's reader, its cursor checked against the jobs it names. The one place `logs` is parsed.
-fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError> {
+fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crate::LogsError> {
     let bad = |status, message: &str| crate::LogsError {
         status,
+        code: None,
         message: message.to_string(),
     };
     let stream = match q.stream.as_deref() {
@@ -1728,7 +1798,18 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError>
         wh,
     };
     let limit = q.limit.filter(|&n| n > 0);
+    if q.cursor.as_deref().is_some_and(|c| !c.is_empty())
+        && cin.query != query_hash(q.scope.as_deref(), &want)
+    {
+        let refused = Refused::CursorQuery;
+        return Err(crate::LogsError {
+            status: refused.status(),
+            code: Some(refused.code()),
+            message: refused.sentence(),
+        });
+    }
     let mut reader = Reader::new(ctx.clone(), q.scope, want, limit, q.tail, cin);
+    reader.marks = marks;
     reader.discover().map_err(|why| bad(409, &why))?;
     Ok(reader)
 }
@@ -1858,9 +1939,12 @@ mod tests {
             job: &'a str,
             run: u64,
             stream: &'a str,
+            offset: u64,
             line: &'a str,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             partial: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mark: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             scope: Option<&'a str>,
         }
@@ -1877,24 +1961,31 @@ mod tests {
             b"0123456789012345678901234567890123456789012345678901234567890\"\x01\x1f\x08\x0c\r y",
         ];
         for text in texts {
-            for (partial, scope) in [(false, None), (true, Some("sc\"ope")), (false, Some("s"))] {
-                for (name, run, st) in [("web", 1, ERR), ("a\"b\\c", 7, OUT)] {
+            for (partial, mark, scope) in [
+                (false, None, None),
+                (true, Some("m\"k"), Some("sc\"ope")),
+                (false, Some("m"), None),
+                (false, None, Some("s")),
+            ] {
+                for (name, run, st, offset) in
+                    [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)]
+                {
                     let l = Ln {
                         stream: st,
-                        start: 0,
+                        start: offset,
                         ns: 0,
                         partial,
                         text: Bytes::copy_from_slice(text),
                     };
                     let t = times::rfc3339(1_700_000_000_123_456_789);
                     let mut got = Vec::new();
-                    let tail = scope.map(scope_tail);
+                    let tail = line_tail(mark, scope);
                     write_line(
                         &mut got,
                         &t,
                         &line_head(name, run, STREAMS[st]),
                         &l,
-                        tail.as_deref(),
+                        Some(&tail),
                     );
                     let lossy = String::from_utf8_lossy(text);
                     let mut want = serde_json::to_vec(&Frame {
@@ -1903,8 +1994,10 @@ mod tests {
                         job: name,
                         run,
                         stream: STREAMS[st],
+                        offset,
                         line: &lossy,
                         partial,
+                        mark,
                         scope,
                     })
                     .unwrap();
@@ -1981,6 +2074,7 @@ mod tests {
             wh: Vec::new(),
         };
         let cin = Given {
+            query: query_hash(Some("s"), &want),
             mark: Some(ZERO),
             seen: born,
             open: HashMap::from([(born, vec![born, 1000, 1000])]),
@@ -2136,7 +2230,7 @@ mod tests {
             tail,
             ..Default::default()
         };
-        let mut r = open(ctx, query).unwrap();
+        let mut r = open(ctx, query, false).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
         let mut sink = Sink::new(tx, Duration::from_secs(60), None);
         let collect = tokio::spawn(async move {
@@ -2256,23 +2350,19 @@ mod tests {
                 for stderr in [false, true] {
                     let mut want: Vec<_> = job.lines.iter().filter(|l| l.2 == stderr).collect();
                     want.sort_by_key(|l| l.1);
-                    let want: Vec<&str> = want.iter().map(|l| l.3.as_str()).collect();
-                    let had: Vec<&str> = mine
+                    let want: Vec<(u64, &str)> = want.iter().map(|l| (l.1, l.3.as_str())).collect();
+                    let had: Vec<(u64, &str)> = mine
                         .iter()
                         .filter(|e| e["type"] == "line" && (e["stream"] == "stderr") == stderr)
-                        .map(|e| e["line"].as_str().unwrap())
+                        .map(|e| (e["offset"].as_u64().unwrap(), e["line"].as_str().unwrap()))
                         .collect();
+                    let short =
+                        |v: &[(u64, &str)]| v.iter().map(|l| (l.0, l.1.len())).collect::<Vec<_>>();
                     assert!(
                         had == want,
-                        "seed {seed} job {i} stderr {stderr}: {} lines, want {}: {:?} / {:?}",
-                        had.len(),
-                        want.len(),
-                        had.iter()
-                            .map(|l| (&l[..l.len().min(8)], l.len()))
-                            .collect::<Vec<_>>(),
-                        want.iter()
-                            .map(|l| (&l[..l.len().min(8)], l.len()))
-                            .collect::<Vec<_>>(),
+                        "seed {seed} job {i} stderr {stderr}: (offset, length) {:?} / {:?}",
+                        short(&had),
+                        short(&want),
                     );
                 }
                 let kinds: Vec<&str> = mine.iter().map(|e| e["type"].as_str().unwrap()).collect();
@@ -2333,6 +2423,49 @@ mod tests {
         assert!(next.is_empty(), "seed {seed} after tail {n}: {next:?}");
     }
 
+    /// P1: a run whose time index was refused, restarted with earlier times than a cursor's mark: the cursor that
+    /// left it out reads it from the start (repeated, never skipped), names it from then on, and the paging ends.
+    #[tokio::test]
+    async fn p1_a_run_with_lost_times_repeats_and_is_never_skipped() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = start(&ctx, 0, 1_000, dir.path());
+        for n in 0..5 {
+            old.write(&format!("{n}\n"), false, 5_000_000_000);
+        }
+        old.end(5_000_000_000);
+        // A cursor past the run's every entry, which names no run.
+        let mut new = start(&ctx, 1, 2_000, dir.path());
+        new.write("later\n", false, 9_000_000_000);
+        let (first, cursor) = read_once(&ctx, None, None, None).await;
+        assert_eq!(first.iter().filter(|e| e["type"] == "line").count(), 6);
+        // What a restart leaves of it: no index, so its lines take its birth.
+        {
+            let mut j = locked(&old.cell);
+            j.times_lost = true;
+            j.output.try_lock().expect("unshared").times = Times::memory();
+        }
+        let mut got = Vec::new();
+        let mut cursor = Some(cursor);
+        for _ in 0..20 {
+            let (e, c) = read_once(&ctx, cursor, Some(2), None).await;
+            cursor = Some(c);
+            if e.is_empty() {
+                break;
+            }
+            got.extend(e);
+        }
+        let lines: Vec<&str> = got
+            .iter()
+            .filter(|e| e["type"] == "line")
+            .map(|e| e["line"].as_str().unwrap())
+            .collect();
+        assert_eq!(lines, ["0", "1", "2", "3", "4"], "{got:?}");
+        assert_eq!(got.iter().filter(|e| e["type"] == "exited").count(), 1);
+        let (again, _) = read_once(&ctx, cursor, None, None).await;
+        assert!(again.is_empty(), "it repeats once: {again:?}");
+    }
+
     /// P11: 1,000 finished runs cost the cursor nothing, read to the end, part of the way or as a tail.
     #[tokio::test]
     async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
@@ -2385,7 +2518,7 @@ mod tests {
             tail: Some(5),
             ..Default::default()
         };
-        let mut r = open(&ctx, query).unwrap();
+        let mut r = open(&ctx, query, false).unwrap();
         r.tail = None;
         r.tailing = true;
         r.find_tail(5).await;
@@ -2453,7 +2586,7 @@ mod tests {
                     ..Default::default()
                 };
                 let start = std::time::Instant::now();
-                let mut r = open(&ctx, query).unwrap();
+                let mut r = open(&ctx, query, false).unwrap();
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
                 let mut sink = Sink::new(tx, Duration::from_secs(60), None);
                 let read = tokio::spawn(async move {

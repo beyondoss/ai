@@ -520,12 +520,17 @@ async fn an_evicted_range_is_one_gap_with_the_exact_byte_count() {
         g.events
     );
     assert_eq!(gaps[0]["bytes"], (first - 1) * LINE);
+    assert_eq!(g.lines[0]["offset"], (first - 1) * LINE);
     exactly("flood", &got, first, TOTAL);
     // The gap comes before the line it precedes.
     let pos = g.body.find(r#""type":"gap""#).unwrap();
     assert!(pos < g.body.find(r#""type":"line""#).unwrap());
     // Resumed from the answer's cursor, nothing is repeated and no gap is said again.
-    let again = logs(a, json!({ "scope": "s", "cursor": g.cursor.unwrap() })).await;
+    let again = logs(
+        a,
+        json!({ "scope": "s", "names": ["flood"], "cursor": g.cursor.unwrap() }),
+    )
+    .await;
     assert!(again.lines.is_empty() && kinds(&again.events, "gap").is_empty());
 }
 
@@ -734,14 +739,17 @@ async fn a_long_line_is_parts_and_never_cut() {
         4,
         "200000 bytes are 3 parts of 65536 and one of 3392"
     );
+    let mut offset = "before\n".len() as u64;
     for (i, p) in parts.iter().enumerate() {
         let last = i == parts.len() - 1;
+        assert_eq!(p["offset"], offset);
         assert_eq!(p.get("partial").is_some(), !last, "part {i}: {p}");
         if !last {
             assert_eq!(p["partial"], true);
         }
         let len = p["line"].as_str().unwrap().len();
         assert_eq!(len, if last { 3392 } else { 65536 });
+        offset += len as u64;
     }
     assert!(g.lines[0].get("partial").is_none());
 }
@@ -763,11 +771,12 @@ async fn a_scope_sees_only_its_own_jobs() {
     assert!(theirs.lines.iter().all(|l| l["job"] == "cache"));
     let cross = logs(a, json!({ "scope": "s", "names": ["cache"] })).await;
     assert!(cross.lines.is_empty() && cross.events.is_empty());
-    // A cursor of another scope shows nothing of that scope's.
+    // A cursor of another scope's query is refused, with its own code.
     let c = logs(a, json!({ "scope": "t" })).await.cursor.unwrap();
-    let foreign = logs(a, json!({ "scope": "s", "cursor": c })).await;
+    let foreign = logs_with(a, &[], json!({ "scope": "s", "cursor": c })).await;
+    assert_eq!(foreign.status, 400, "{}", foreign.body);
     assert!(
-        foreign.lines.iter().all(|l| l["job"] == "web"),
+        foreign.body.contains("cursor_query_mismatch"),
         "{}",
         foreign.body
     );

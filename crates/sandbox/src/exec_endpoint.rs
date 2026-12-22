@@ -260,7 +260,7 @@
 //!   jobs (256 MiB by default), else `400`; absent is the endpoint's own.
 //! - **Logs.** `logs` reads the output of the scope's jobs (a one-shot command is not one) as one list of entries in time
 //!   order, each with `type`, `t` (RFC 3339, nine fractional digits, UTC), `job` (the job's name, or its id when it has none)
-//!   and `run`. A `line` has `stream` and `line`, the bytes up to a newline as UTF-8 text, `t` the time of the read that
+//!   and `run`. A `line` has `stream`, `offset` (of its first byte, a part's own for a part) and `line`, the bytes up to a newline as UTF-8 text, `t` the time of the read that
 //!   delivered its first byte; a line over 64 KiB is sent as parts of at most 64 KiB, every part but the last with
 //!   `"partial": true`: nothing is cut. `started` is the run's start, `exited` its end (`code`, and `signal` when a signal
 //!   killed it), after the run's last line; `gap` says the endpoint no longer holds output the reader had not read, with
@@ -270,7 +270,7 @@
 //!   values strings) keeps the lines that are JSON objects whose top-level field has that value (a string equals it, a number
 //!   or boolean has that text), and a line that is not a JSON object never matches; `limit` ends the answer after that many
 //!   lines. A `cursor` frame follows every batch of frames and ends a non-following answer; its text is opaque, goes with the
-//!   query that gave it, and passed back as `cursor` it resumes after what the frame's batch gave (no entry twice, none
+//!   query that gave it (other filters are `400`, `code: "cursor_query_mismatch"`), and passed back as `cursor` it resumes after what the frame's batch gave (no entry twice, none
 //!   missed); a cursor the endpoint did not give is `400`, one that is not a position of a job `409`. `tail: N` (never with
 //!   `cursor` or `limit`) answers the newest N lines and every entry from the oldest of them on. With
 //!   `follow` the stream stays open, sends new lines as they are written, and a heartbeat when quiet. **A request that only

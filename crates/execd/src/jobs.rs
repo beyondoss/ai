@@ -4666,7 +4666,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             born,
             end_ns,
             last_ns,
-            times_lost: false,
+            times_lost: times.stopped(),
             mark: e.mark.clone(),
             fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),

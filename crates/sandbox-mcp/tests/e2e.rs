@@ -2052,7 +2052,7 @@ async fn job_logs_resumes_by_cursor_across_reconnects_with_no_gap_and_no_duplica
         let r = call(
             client.peer(),
             "job_logs",
-            json!({"scope": "alpha", "cursor": cursor.clone().unwrap()}),
+            json!({"scope": "alpha", "name": "web", "cursor": cursor.clone().unwrap()}),
         )
         .await;
         let again = ok(&r);
@@ -2065,10 +2065,10 @@ async fn job_logs_resumes_by_cursor_across_reconnects_with_no_gap_and_no_duplica
     .unwrap();
 }
 
-/// `limit` is counted before the `run` filter: a page another run filled still says `more`, so a caller that reads
-/// until `more` is false gets every line of the run it asked for.
+/// `run` is the endpoint's filter: its pages hold that run only, and reading until `more` is false gets every line
+/// of it.
 #[tokio::test]
-async fn job_logs_of_one_run_says_more_while_other_runs_fill_the_pages() {
+async fn job_logs_of_one_run_gives_every_line_of_it() {
     tokio::time::timeout(DEADLINE, async {
         let (_dir, server) = real_execd().await;
         let client = connect(&exec_url(&server)).await;
@@ -2181,9 +2181,12 @@ async fn job_logs_never_reads_another_scope() {
             json!({"scope": "beta", "cursor": mine["cursor"]}),
         )
         .await;
+        // A cursor of another scope's query is refused, and the refusal says what to do.
+        assert_eq!(error_kind(&r), "endpoint", "{:?}", r.structured_content);
         assert!(
-            texts(ok(&r)).is_empty(),
-            "a cursor of another scope moves nothing"
+            format!("{:?}", r.structured_content).contains("start again without it"),
+            "{:?}",
+            r.structured_content
         );
 
         let r = call(

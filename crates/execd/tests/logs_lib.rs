@@ -16,6 +16,7 @@ use beyond_test_support::ports;
 use execd::LogsQuery;
 use serde_json::{Value, json};
 use support::http::post;
+use support::rest::Rest;
 use tokio::sync::mpsc::Receiver;
 
 async fn start() -> (execd::Handle, tempfile::TempDir) {
@@ -103,7 +104,7 @@ fn numbers(lines: &[&Value]) -> Vec<u64> {
 }
 
 /// A cursor from one read resumes the next: every line once, `started` and `exited` once, no gap, and each
-/// line carries its job's name and run.
+/// line carries its job's name, run and offset.
 #[tokio::test]
 async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     let (server, _dir) = start().await;
@@ -126,8 +127,13 @@ async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     assert_eq!(numbers(&first.lines()), (1..=100).collect::<Vec<_>>());
     let l = first.lines()[0];
     assert_eq!(
-        (l["job"].as_str(), l["run"].as_u64()),
-        (Some("web"), Some(1))
+        (l["job"].as_str(), l["run"].as_u64(), l["offset"].as_u64()),
+        (Some("web"), Some(1), Some(0))
+    );
+    assert_eq!(
+        first.lines()[1]["offset"],
+        3,
+        "n1 and its newline are three bytes"
     );
     let rest = drain(
         server
@@ -238,5 +244,67 @@ async fn a_refused_query_is_an_error() {
         })
         .unwrap_err();
     assert_eq!(e.status, 400);
+    let c = drain(server.logs(query()).unwrap()).await.cursor;
+    let e = server
+        .logs(LogsQuery {
+            cursor: c,
+            stream: Some("stderr".into()),
+            ..query()
+        })
+        .unwrap_err();
+    assert_eq!((e.status, e.code), (400, Some("cursor_query_mismatch")));
+    server.shutdown().await;
+}
+
+/// The library's entries carry the job's mark, so the same id started again (unnamed, both run 0) is told apart;
+/// REST's carry none.
+#[tokio::test]
+async fn an_id_started_again_has_another_mark() {
+    let (server, _dir) = start().await;
+    let mut marks = Vec::new();
+    for _ in 0..2 {
+        let r = post(
+            server.local_addr(),
+            &[],
+            &json!({ "command": "echo", "args": ["hi"],
+                     "job": { "op": "start", "scope": "s", "id": "again", "hold": false } }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        ended(&server).await;
+        let got = drain(server.logs(query()).unwrap()).await;
+        let entries: Vec<&Value> = got
+            .frames
+            .iter()
+            .filter(|f| f.get("type").is_some())
+            .collect();
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(
+            (
+                got.lines()[0]["job"].as_str(),
+                got.lines()[0]["run"].as_u64()
+            ),
+            (Some("again"), Some(0))
+        );
+        let mark = entries[0]["mark"].as_str().expect("a mark").to_string();
+        assert!(
+            entries.iter().all(|e| e["mark"] == mark.as_str()),
+            "{entries:?}"
+        );
+        let rest = Rest::new(server.local_addr(), None);
+        let doc = rest.call("GET", "/v1/logs?scope=s", &[], b"").await.json();
+        let shown = doc["entries"].as_array().unwrap();
+        assert_eq!(shown.len(), 3);
+        assert!(shown.iter().all(|e| e.get("mark").is_none()), "{doc}");
+        marks.push(mark);
+        let r = post(
+            server.local_addr(),
+            &[],
+            &json!({ "command": "true", "job": { "op": "remove", "scope": "s", "ids": ["again"] } }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+    assert_ne!(marks[0], marks[1]);
     server.shutdown().await;
 }

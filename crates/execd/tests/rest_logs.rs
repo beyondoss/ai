@@ -174,6 +174,7 @@ async fn an_evicted_range_is_one_gap_with_its_bytes() {
         (first[0] - 1) * LINE,
         "the gap is the bytes before the first line given"
     );
+    assert_eq!(lines_of(&doc)[0]["offset"], (first[0] - 1) * LINE);
     assert_eq!(doc["more"], true);
     // The next document continues at the next line and says no second gap.
     let next = get(
@@ -219,15 +220,30 @@ async fn filters_and_scope_isolate_exactly() {
     }
     let mine = get(&rest, "scope=t").await;
     assert_eq!(lines_of(&mine).len(), 50);
-    let foreign = get(
+    // P1: a cursor belongs to its query. Other filters are refused; how much is asked for may differ, and so
+    // may the order of the jobs.
+    let cursor = get(&rest, "scope=s&job=web&job=cache&limit=1").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for q in [
+        "scope=t&job=web&job=cache",
+        "scope=s&job=web",
+        "scope=s&job=web&job=cache&stream=stdout",
+        "scope=s&job=web&job=cache&run=1",
+        "scope=s&job=web&job=cache&contains=o",
+    ] {
+        let r = rest
+            .call("GET", &format!("/v1/logs?{q}&cursor={cursor}"), &[], b"")
+            .await;
+        assert_error(&r, 400, "cursor_query_mismatch");
+    }
+    let next = get(
         &rest,
-        &format!("scope=s&cursor={}", mine["cursor"].as_str().unwrap()),
+        &format!("scope=s&job=cache&job=web&stream=both&limit=10&cursor={cursor}"),
     )
     .await;
-    assert!(
-        lines_of(&foreign).iter().all(|l| l["job"] == "web"),
-        "another scope's cursor shows nothing of that scope's"
-    );
+    assert_eq!(lines_of(&next).len(), 2, "{next}");
 }
 
 /// `follow_ms` is a long poll: it answers with the first line, and with nothing it waits and gives the cursor back.

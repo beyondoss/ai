@@ -1457,7 +1457,7 @@
             "name": "cursor",
             "in": "query",
             "required": false,
-            "description": "Where to resume: the `cursor` of an earlier answer.",
+            "description": "Where to resume: the `cursor` of an earlier answer to the same query (`limit` and `follow_ms` may differ).",
             "schema": {
               "type": "string"
             }
@@ -1513,7 +1513,7 @@
             }
           },
           "400": {
-            "description": "A malformed number, an unknown query parameter, or a `cursor` or `stream` that is not valid. Error codes: `invalid_request`.",
+            "description": "A malformed number, an unknown query parameter, or a `cursor` or `stream` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream` or `contains` (`cursor_query_mismatch`: start again without it). Error codes: `invalid_request`, `cursor_query_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1522,7 +1522,8 @@
               }
             },
             "x-error-codes": [
-              "invalid_request"
+              "invalid_request",
+              "cursor_query_mismatch"
             ]
           },
           "401": {
@@ -4266,6 +4267,10 @@
               "stderr"
             ],
             "description": "`line`."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "`line`: the offset of its first byte in the job's output, of a part's own for a part. With `job`, `run` and `stream` it identifies the line."
           },
           "line": {
             "type": "string",

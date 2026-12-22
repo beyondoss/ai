@@ -421,15 +421,14 @@ pub struct JobAttachArgs {
 pub struct JobLogsArgs {
     /// Read only this job: its `name` of `job_start`, or its id when it has none. Default: every job of the scope.
     name: Opt<String>,
-    /// Keep only this run of the name (the `run` `job_start` answered). The cursor still moves past the
-    /// other runs, and `limit` counts them. Default: every run.
+    /// Keep only this run of the name (the `run` `job_start` answered). Default: every run.
     run: Opt<u64>,
     /// `stdout`, `stderr` or `both` (default).
     stream: Opt<String>,
     /// Keep only lines that contain this text (ANSI escapes ignored for the comparison).
     contains: Opt<String>,
-    /// Resume after the `cursor` an earlier call answered: its lines are not repeated and none is
-    /// skipped. Default: from the start of what the sandbox still holds.
+    /// Resume after the `cursor` an earlier call with the same filters answered: its lines are not
+    /// repeated and none is skipped. Default: from the start of what the sandbox still holds.
     cursor: Opt<String>,
     /// The most lines to read. Default 200, at most 1000. The text returned is also capped near 128 KiB;
     /// `more` says there is more, and the same `cursor` call continues.
@@ -1020,7 +1019,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "job_logs",
-        description = "Read the output of the scope's jobs as one list in time order, with a cursor. Returns entries, each with type and t: line (job, run, stream, line; partial is true for all but the last part of a line over 64 KiB), started, exited (code and signal) and gap (bytes the sandbox no longer held); and cursor and more. job is the job's name, or its id. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
+        description = "Read the output of the scope's jobs as one list in time order, with a cursor. Returns entries, each with type and t: line (job, run, stream, offset, line; partial is true for all but the last part of a line over 64 KiB), started, exited (code and signal) and gap (bytes the sandbox no longer held); and cursor and more. job is the job's name, or its id. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn job_logs(&self, Parameters(a): Parameters<JobLogsArgs>) -> ToolReply {
@@ -1727,6 +1726,9 @@ impl SandboxMcp {
         if let Some(name) = a.name.into_inner() {
             job["names"] = json!([job_name(&name)?]);
         }
+        if let Some(run) = a.run.into_inner() {
+            job["run"] = json!(run);
+        }
         if let Some(text) = a.contains.into_inner() {
             job["match"] = json!(text);
         }
@@ -1750,7 +1752,7 @@ impl SandboxMcp {
             )
             .await?;
         let mut reader = FrameReader::new(resp);
-        let mut got = Collector::new(cursor, a.run.into_inner());
+        let mut got = Collector::new(cursor);
         let deadline = tokio::time::Instant::now() + follow;
         let mut interrupted = None;
         let mut cut_short = false;
@@ -1786,7 +1788,7 @@ impl SandboxMcp {
             }
         }
         let page = got.finish();
-        // `limit` is the endpoint's, counted before the run filter: a page it filled has more, however few are left.
+        // A page the endpoint filled to `limit` has more.
         let more = cut_short || page.read >= limit;
         let mut out = page.into_result(scope.name(), more);
         // A broken answer is told, never swallowed: the cursor still resumes exactly where it was committed.

@@ -15,6 +15,7 @@
 //! | [`merge_lt`] | one total order over `(time, run, place, rank)` for every entry, each run's own order kept |
 //! | [`log_stamp`], [`item_time`] | runs' stamps only rise; no line is timed before its run was born |
 //! | [`given`], [`mark_advance`], [`may_omit`], [`cursor_lists`] | what a cursor says was given, which runs it must name, and how many it names |
+//! | [`by_mark`] | a run whose time index was refused is never resumed by time |
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
 //! | [`over_budget`] | how many runs' output a read holds at once |
 
@@ -443,18 +444,32 @@ pub fn mark_advance(mark: Key, k: Key) -> (r: Key)
     if merge_lt(&mark, &k) { k } else { mark }
 }
 
-pub open spec fn omits(sealed: bool, next: Option<Key>, mark: Key) -> bool {
-    sealed && match next {
+/// LG21: whether a run the cursor does not name is resumed from the mark: it was born by `seen`, and its times
+/// can be trusted against the mark (`timed`). A run whose time index the disk refused is timed otherwise after a
+/// restart, so what is "at or before the mark" of it is not what was given: it is read from the start of its
+/// ring, which may repeat entries and never skips one. (The read that does so names it, so it repeats once.)
+pub fn by_mark(born: u64, seen: u64, timed: bool) -> (r: bool)
+    ensures
+        r <==> (born <= seen && timed),
+{
+    if cfg!(feature = "mut_cursor_trusts_lost_times") {
+        return born <= seen;
+    }
+    born <= seen && timed
+}
+
+pub open spec fn omits(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> bool {
+    sealed && timed && match next {
         Some(k) => key_lt(mark, k),
         None => true,
     }
 }
 
-/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), and the first entry
-/// of it not yet given (`next`, or none) is past the mark.
-pub fn may_omit(sealed: bool, next: Option<Key>, mark: Key) -> (r: bool)
+/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), its times can be
+/// trusted (`timed`, LG21), and the first entry of it not yet given (`next`, or none) is past the mark.
+pub fn may_omit(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> (r: bool)
     ensures
-        r <==> omits(sealed, next, mark),
+        r <==> omits(sealed, timed, next, mark),
 {
     if cfg!(feature = "mut_cursor_omits_unsealed") {
         return match next {
@@ -465,7 +480,7 @@ pub fn may_omit(sealed: bool, next: Option<Key>, mark: Key) -> (r: bool)
     if cfg!(feature = "mut_cursor_omits_pending") {
         return sealed;
     }
-    sealed && match next {
+    sealed && (timed || cfg!(feature = "mut_cursor_trusts_lost_times")) && match next {
         Some(k) => merge_lt(&mark, &k),
         None => true,
     }
@@ -496,25 +511,27 @@ pub proof fn lemma_omitted_run_resumes_exactly(items: Seq<Key>, given_set: Set<i
 /// The most finished runs a cursor names only to spare the next read a rescan: runs read part of the way.
 pub const HINTS: u64 = 16;
 
-pub open spec fn lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> bool {
-    !omits(sealed, next, mark) || (partial && next is Some && hints < HINTS)
+pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> bool {
+    !omits(sealed, timed, next, mark) || (partial && next is Some && hints < HINTS)
 }
 
 /// LG17: whether a cursor names a run: one it may not leave out, or (at most [`HINTS`] of them) a finished run
 /// read part of the way (`partial`), whose offsets save reading its output from the start.
-pub fn cursor_lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> (r: bool)
+pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> (r: bool)
     ensures
-        r <==> lists(sealed, next, mark, partial, hints),
+        r <==> lists(sealed, timed, next, mark, partial, hints),
 {
     if cfg!(feature = "mut_cursor_lists_done") {
         return true;
     }
-    !may_omit(sealed, next, mark) || (partial && next.is_some() && hints < HINTS)
+    !may_omit(sealed, timed, next, mark) || (partial && next.is_some() && hints < HINTS)
 }
 
-/// A run as a cursor sees it: whether it is sealed, its next entry, whether it was read part of the way.
+/// A run as a cursor sees it: whether it is sealed and timed, its next entry, whether it was read part of the
+/// way.
 pub struct RunAt {
     pub sealed: bool,
+    pub timed: bool,
     pub next: Option<Key>,
     pub partial: bool,
 }
@@ -528,9 +545,9 @@ pub open spec fn listed(runs: Seq<RunAt>, mark: Key) -> (nat, nat)
     } else {
         let (n, h) = listed(runs.drop_last(), mark);
         let r = runs.last();
-        if !omits(r.sealed, r.next, mark) {
+        if !omits(r.sealed, r.timed, r.next, mark) {
             (n + 1, h)
-        } else if lists(r.sealed, r.next, mark, r.partial, h as u64) {
+        } else if lists(r.sealed, r.timed, r.next, mark, r.partial, h as u64) {
             (n + 1, h + 1)
         } else {
             (n, h)
@@ -538,7 +555,8 @@ pub open spec fn listed(runs: Seq<RunAt>, mark: Key) -> (nat, nat)
     }
 }
 
-/// The runs a cursor may not leave out: still writing, or with an entry at or before the mark still to give.
+/// The runs a cursor may not leave out: still writing, untimed, or with an entry at or before the mark still to
+/// give.
 pub open spec fn open_runs(runs: Seq<RunAt>, mark: Key) -> nat
     decreases runs.len(),
 {
@@ -546,7 +564,7 @@ pub open spec fn open_runs(runs: Seq<RunAt>, mark: Key) -> nat
         0
     } else {
         let r = runs.last();
-        open_runs(runs.drop_last(), mark) + if omits(r.sealed, r.next, mark) { 0nat } else { 1nat }
+        open_runs(runs.drop_last(), mark) + if omits(r.sealed, r.timed, r.next, mark) { 0nat } else { 1nat }
     }
 }
 

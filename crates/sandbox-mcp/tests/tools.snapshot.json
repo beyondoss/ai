@@ -201,7 +201,7 @@
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read the output of the scope's jobs as one list in time order, with a cursor. Returns entries, each with type and t: line (job, run, stream, line; partial is true for all but the last part of a line over 64 KiB), started, exited (code and signal) and gap (bytes the sandbox no longer held); and cursor and more. job is the job's name, or its id. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
+    "description": "Read the output of the scope's jobs as one list in time order, with a cursor. Returns entries, each with type and t: line (job, run, stream, offset, line; partial is true for all but the last part of a line over 64 KiB), started, exited (code and signal) and gap (bytes the sandbox no longer held); and cursor and more. job is the job's name, or its id. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -211,7 +211,7 @@
           "type": "string"
         },
         "cursor": {
-          "description": "Resume after the `cursor` an earlier call answered: its lines are not repeated and none is\nskipped. Default: from the start of what the sandbox still holds.",
+          "description": "Resume after the `cursor` an earlier call with the same filters answered: its lines are not\nrepeated and none is skipped. Default: from the start of what the sandbox still holds.",
           "type": "string"
         },
         "follow_ms": {
@@ -231,7 +231,7 @@
           "type": "string"
         },
         "run": {
-          "description": "Keep only this run of the name (the `run` `job_start` answered). The cursor still moves past the\nother runs, and `limit` counts them. Default: every run.",
+          "description": "Keep only this run of the name (the `run` `job_start` answered). Default: every run.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

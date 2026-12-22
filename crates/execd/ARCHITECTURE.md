@@ -1303,6 +1303,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG17 a cursor names at most the open runs and `HINTS` finished ones                                                                                                                                                                                   | `cursor_lists`                                          | `mut_cursor_lists_done`                                                            |
 | LG18 a tail reads every run that could hold one of its lines                                                                                                                                                                                          | `tail_reads`                                            | `mut_tail_stops_when_full`                                                         |
 | LG19 a full tail reads on from exactly its oldest line                                                                                                                                                                                                | `tail_start`                                            | `mut_tail_start_past_oldest`                                                       |
+| LG21 a run whose time index was refused is never resumed by time                                                                                                                                                                                      | `by_mark`, `may_omit`                                   | `mut_cursor_trusts_lost_times`                                                     |
 | LG20 a read holds the output of at most `LOADED_MAX` runs                                                                                                                                                                                             | `over_budget`                                           | `mut_read_holds_every_run`                                                         |
 | LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                         |
 | L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                   | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`) |
@@ -1319,7 +1320,7 @@ mise run verify:kernels -- --features mut_cursor_skips_silently                 
 
 `{"job": {"op": "logs", "scope", "names"?, "run"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?, "tail"?}}` answers NDJSON:
 entry frames, `{"cursor", "before"?}` frames, and the stream's `{}` heartbeat while it follows. An entry is
-`{"type": "line", "t", "job", "run", "stream", "line", "partial"?}`, or `{"type": "started"|"exited"|"gap", "t", "job",
+`{"type": "line", "t", "job", "run", "stream", "offset", "line", "partial"?}`, or `{"type": "started"|"exited"|"gap", "t", "job",
 "run", "code"?, "signal"?, "bytes"?}`. `job` is the job's name, or its id when it has none (`run` 0); `names` selects by
 the same. Every job of the table is read, where its ring and time index are (no second store); a one-shot command is not
 a job, so its output is not there.
@@ -1338,7 +1339,8 @@ took: an entry that arrived after it is dropped, never returned, so the next rea
 true when the answer stopped at `limit` or at 4 MiB of entries. An `error` frame is `409 conflict`; the op's `400` and
 `403` are `invalid_request` and `forbidden`.
 
-**Lines.** A line is the bytes of one stream up to a newline; `line` is them as text (a byte that is not UTF-8 is
+**Lines.** A line is the bytes of one stream up to a newline, its identity `(job, run, stream, offset of its first byte)`
+(L7); `line` is them as text (a byte that is not UTF-8 is
 U+FFFD). A line over 64 KiB is parts of at most 64 KiB, all but the last `"partial": true`; each part is known inside
 the cursor by the output offset of its own first byte, so a resume between parts is exact however the streams
 interleave. An unterminated last line of a running job is not delivered until it ends or the job does.
@@ -1362,12 +1364,19 @@ disk. The reader yields to the runtime after every chunk.
 "value"}` on the top-level fields of a line that parses as a JSON object. `names` and `run` choose the jobs. `limit` ends
 the answer after that many lines.
 
-**The cursor** is URL-safe base64 of `{"v":3,"k":[t, run, place, rank],"s":seen,"o":[[born, stdout, stderr, cut]]}`: the
+**The cursor** is URL-safe base64 of `{"v":3,"q":query,"k":[t, run, place, rank],"s":seen,"o":[[born, stdout, stderr, flags]]}`: the
 mark, the greatest stamp seen, and the runs that differ from the mark, each `[born]` (nothing given) or with each
-stream's offset of the first line not yet given (`cut`: bits for an offset inside a skipped fragment). A run born after
-`seen` is new; any other run not named was given everything at or before the mark. A cursor goes with the query that gave
-it: with other filters or another scope it may skip entries, never show another scope's. A cursor that is not this
+stream's offset of the first line not yet given (`flags`: bits for an offset inside a skipped fragment, and for the run's end given). A run born after
+`seen` is new; any other run not named was given everything at or before the mark. A cursor that is not this
 encoding is `400`; one past a job's end `409`.
+
+**Its query.** `q` is `query_hash` of the filters (`scope` or `all_scopes`, `names` as a set, `run`, `stream`, `match`,
+`where`; not `limit`, `tail` or `follow`): a cursor used with others is `400 cursor_query_mismatch`
+(`Refused::CursorQuery`), for REST, the op and `Handle::logs`.
+
+**Lost times (LG21).** A time-index write the disk refuses removes the `times` file, so a restarted execd knows that
+job's times are not the ones given before (`Times::stopped`). Such a run is never left out of a cursor (`may_omit`) and
+one a cursor does not name is read from the start of its ring (`by_mark`): entries may repeat once; none is skipped.
 
 **Gaps.** `cursor_resume` said `Gap` (the ring evicted bytes the reader had not read): one `gap` per eviction, before the
 next line, whose `bytes` is the distance from where the reader was to the first line it is given (the evicted bytes and
@@ -1390,7 +1399,8 @@ execd (Beyond's in-guest `sandbox-exec` reads a sandbox's logs this way and push
 logs-only access level and knows nothing of who reads). `jobs::logs::open` is the one parser of the query and `Reader` the one
 reader: `serve` (the HTTP op) and `jobs::logs::read` (the library) both build a `Reader` there and drive it with the same `run`; they
 differ only in the sink (the response body, or the receiver) and in the grant (the library's `scope: None` is every scope; the caller is
-the host, so there is no `log_grant` to ask). The receiver yields the op's NDJSON frames in batches, each ending with a cursor frame; a
+the host, so there is no `log_grant` to ask). Only the library's entries carry `mark`, the job's mark
+(`Reader::marks`): an unnamed job is run 0 and its id can be started again, so the mark is what tells two apart. The receiver yields the op's NDJSON frames in batches, each ending with a cursor frame; a
 refused query (`400` malformed `stream`/`where`/`cursor`, `409` cursor past a job's end) is a `LogsError { status, message }` before any
 frame. Dropping the receiver ends a follow. `tests/logs_lib.rs`: a cursor resumes with no gap and no duplicate, a gap says its bytes, a
 follow follows, a refused query is an error.
@@ -1409,7 +1419,7 @@ by arriving; execd does nothing for that.
 | the job is removed under a query                                                       | its source is dropped; no entry, and it is not in the next cursor                                                                                 |
 | the ring evicts what the reader had not read (a slow follower, a resume from far back) | one `gap` with the byte count, then the surviving suffix; the cursor never names an evicted byte                                                  |
 | the time index has no entry for a line (no read was recorded)                          | the line takes the run's birth                                                                                                                    |
-| a restart of execd with a time index the disk had refused to take                      | the reader that saw the run named it, so its offsets are exact; a later cursor that leaves it out times its lines by the records that landed      |
+| a restart of execd with a time index the disk had refused to take                      | that job is read again from the start by a cursor that does not name it: entries may repeat, none is skipped                                      |
 | a restart of execd                                                                     | marks and offsets persist (the ledger, the spool): a resume from a cursor before the crash gives no gap and no duplicate (`tests/job_logs_op.rs`) |
 | a `where` value that is not a string, an unknown `stream`, a cursor that is not ours   | `400` before any byte                                                                                                                             |
 
