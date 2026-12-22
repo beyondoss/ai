@@ -326,7 +326,7 @@ impl Tail {
             // round of empty reads.
             let mut full = false;
             for (i, s) in self.streams.iter_mut().enumerate() {
-                let n = match s.file.read_at(&mut self.buf, s.off) {
+                let n = match read_spool(&s.file, &mut self.buf, s.off) {
                     Ok(n) => n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                         full = true;
@@ -352,6 +352,15 @@ impl Tail {
             }
         }
         Drained::More
+    }
+}
+
+/// One read of a spool file, and where a test makes it fail (`fault.rs`).
+fn read_spool(file: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
+    match crate::fault::at("spool_read").as_deref() {
+        Some("panic") => panic!("injected spool read panic"),
+        Some(_) => Err(io::Error::from_raw_os_error(nix::libc::EIO)),
+        None => file.read_at(buf, off),
     }
 }
 
