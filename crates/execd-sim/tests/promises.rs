@@ -1,0 +1,634 @@
+//! For every promise, a history that keeps it and one that breaks it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use execd_sim::history::{
+    Answer, Event, Fault, FileKind, Leftover, Meta, Op, PointFault, Row, Witness,
+};
+use execd_sim::oracle::Promise::{P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12};
+use support::*;
+
+/// A job that writes, is read to its end and exits, with every after-calm sight of it.
+fn one_job() -> H {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.wrote("r1", "1\n");
+    h.wrote("r1", "2\n");
+    h.output("r1", 0, 0, "1\n", false);
+    h.exited("r1", 0);
+    h.output("r1", 2, 2, "2\n", true);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h
+}
+
+#[test]
+fn a_good_job_keeps_every_promise() {
+    one_job().holds();
+}
+
+#[test]
+fn p1_a_job_is_listed_as_its_processes_are() {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.settle(&[("r1", &[10])], &[("r1", None)]);
+    h.holds();
+
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.settle(&[("r1", &[])], &[("r1", None)]);
+    h.breaks(P1);
+}
+
+#[test]
+fn p2_a_stop_kills_or_names_the_survivors() {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.call(stop("r1"), stopped(&[10]));
+    h.settle(&[("r1", &[10])], &[("r1", None)]);
+    h.holds();
+
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.call(stop("r1"), stopped(&[]));
+    h.settle(&[("r1", &[10])], &[("r1", None)]);
+    h.breaks(P2);
+
+    // No answer and no sign of it: the stop may never have happened.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    let id = h.send(stop("r1"));
+    h.left(id);
+    h.settle(&[("r1", &[10])], &[("r1", None)]);
+    h.holds();
+}
+
+#[test]
+fn p3_served_bytes_are_the_jobs_bytes() {
+    // A declared gap.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.wrote("r1", "1\n2\n3\n");
+    h.exited("r1", 0);
+    h.output("r1", 0, 4, "3\n", true);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h.holds();
+
+    // The same bytes served without a gap, at the wrong offset.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.wrote("r1", "1\n2\n3\n");
+    h.output("r1", 0, 0, "3\n", false);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h.breaks(P3);
+
+    // One offset, two different bytes.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.wrote("r1", "1\n2\n");
+    h.output("r1", 2, 2, "2\n", false);
+    h.output("r1", 2, 2, "1\n", false);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h.breaks(P3);
+}
+
+#[test]
+fn p4_a_keyed_start_runs_once() {
+    let mut h = H::default();
+    let lost = h.send(start("r1", Some("k")));
+    h.left(lost);
+    h.ran("r1", 10);
+    h.events
+        .push(Event::Fault(execd_sim::history::Fault::RestartExecd));
+    h.start("r1", Some("k"));
+    h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+    h.holds();
+
+    let mut twice = h;
+    twice.ran("r1", 11);
+    twice.breaks(P4);
+
+    // A removal frees the key.
+    let mut h = H::default();
+    h.start("r1", Some("k"));
+    h.ran("r1", 10);
+    h.call(Op::Remove { run: "r1".into() }, Answer::Ok);
+    h.start("r1", Some("k"));
+    h.ran("r1", 11);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h.holds();
+}
+
+#[test]
+fn p5_a_read_never_returns_an_older_value() {
+    // Overlapping writes may land in either order, and an unanswered one at any time or never.
+    let mut h = H::default();
+    let first = h.send(write("f", "a"));
+    let second = h.send(write("f", "b"));
+    for id in [second, first] {
+        h.queued(id);
+    }
+    h.granted(second);
+    h.granted(first);
+    h.answer(second, Answer::Ok);
+    h.answer(first, Answer::Ok);
+    h.read("f", Some("a"));
+    let lost = h.send(write("f", "c"));
+    h.left(lost);
+    h.read("f", Some("a"));
+    h.read("f", Some("c"));
+    h.read("f", Some("c"));
+    h.settle(&[], &[]);
+    h.holds();
+
+    let mut h = H::default();
+    h.write("f", "a");
+    h.write("f", "b");
+    h.read("f", Some("a"));
+    h.settle(&[], &[]);
+    h.breaks(P5);
+
+    // What the lost write left is there, and then is not.
+    let mut h = H::default();
+    h.write("f", "a");
+    let lost = h.send(write("f", "b"));
+    h.left(lost);
+    h.read("f", Some("b"));
+    h.read("f", Some("a"));
+    h.settle(&[], &[]);
+    h.breaks(P5);
+
+    // A value nothing wrote, seen on the disk itself.
+    let mut h = H::default();
+    h.write("f", "a");
+    h.saw(Witness::File {
+        path: "f".into(),
+        value: None,
+    });
+    h.settle(&[], &[]);
+    h.breaks(P5);
+}
+
+#[test]
+fn p6_a_failed_operation_changes_only_what_it_says_and_nothing_later() {
+    let mut h = H::default();
+    let upload = Op::Upload {
+        files: vec![("f".into(), "u".into()), ("g".into(), "u".into())],
+    };
+    h.call(upload.clone(), failed(&["f"]));
+    h.read("f", Some("u"));
+    h.read("g", None);
+    h.write("f", "new");
+    h.read("f", Some("new"));
+    h.settle(&[], &[]);
+    h.holds();
+
+    // It said it would still be applied, and was.
+    let mut h = H::default();
+    h.events.push(Event::Injected {
+        id: 1,
+        point: "archive.apply".into(),
+        fault: PointFault::Full,
+    });
+    h.call(
+        upload.clone(),
+        Answer::Error {
+            code: 507,
+            changed: Vec::new(),
+            later: vec!["g".into()],
+        },
+    );
+    h.read("g", None);
+    h.read("g", Some("u"));
+    h.settle(&[], &[]);
+    h.holds();
+
+    // It changed a path it did not name.
+    let mut h = H::default();
+    h.call(upload.clone(), failed(&["f"]));
+    h.read("g", Some("u"));
+    h.settle(&[], &[]);
+    h.breaks(P6);
+
+    // It changed something after its answer.
+    let mut h = H::default();
+    h.call(upload, failed(&["f"]));
+    h.write("f", "new");
+    h.read("f", Some("u"));
+    h.settle(&[], &[]);
+    h.breaks(P6);
+
+    // A refused start runs all the same.
+    let mut h = H::default();
+    h.call(start("r1", None), failed(&[]));
+    h.ran("r1", 10);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h.breaks(P6);
+}
+
+#[test]
+fn p7_the_server_answers() {
+    let mut h = one_job();
+    h.probe(Some(1000));
+    h.holds();
+    h.probe(Some(1001));
+    h.breaks(P7);
+    let mut h = one_job();
+    h.probe(None);
+    h.breaks(P7);
+    let mut h = one_job();
+    h.saw(Witness::ExecdDied);
+    h.breaks(P7);
+}
+
+#[test]
+fn p8_nothing_leaks() {
+    // What execd documents it cannot contain is not a leak of execd's.
+    let mut h = H::default();
+    h.call(Op::List, Answer::Rows(Vec::new()));
+    h.settle_with(
+        &[],
+        &[],
+        vec![Leftover::Process {
+            pid: 9,
+            contained: false,
+        }],
+    );
+    h.holds();
+
+    for leftover in [
+        Leftover::Process {
+            pid: 9,
+            contained: true,
+        },
+        Leftover::Cgroup("job-x".into()),
+        Leftover::Thread("tokio".into()),
+        Leftover::InFlight(1),
+    ] {
+        let mut h = H::default();
+        h.call(Op::List, Answer::Rows(Vec::new()));
+        h.settle_with(&[], &[], vec![leftover]);
+        h.breaks(P8);
+    }
+}
+
+#[test]
+fn p9_a_scope_reaches_only_its_own_jobs() {
+    let mut h = one_job();
+    h.call_as("b", Op::List, Answer::Rows(Vec::new()));
+    h.call_as("b", stop("r1"), failed(&[]));
+    h.holds();
+
+    h.call_as(
+        "b",
+        Op::List,
+        Answer::Rows(vec![Row {
+            run: "r1".into(),
+            ended: Some(0),
+        }]),
+    );
+    h.breaks(P9);
+
+    let mut h = one_job();
+    h.call_as("b", stop("r1"), stopped(&[]));
+    h.breaks(P9);
+}
+
+#[test]
+fn p10_a_loss_is_said() {
+    // A lost status is said to be lost.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.exited("r1", 3);
+    h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+    h.holds();
+
+    // The job is gone and no one asked for that.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.settle(&[("r1", &[])], &[]);
+    h.breaks(P10);
+
+    // Another status than the job's own.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.exited("r1", 3);
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h.breaks(P10);
+}
+
+/// Not a pass: the history does not show what would decide it.
+#[test]
+fn what_was_not_seen_is_not_judged() {
+    let mut h = H::default();
+    h.start("r1", None);
+    let v = h.judge();
+    assert!(v.violations.is_empty() && !v.passed(), "{v:#?}");
+    assert_eq!(
+        v.not_judged.iter().copied().collect::<Vec<_>>(),
+        [P1, P7, P8, P10]
+    );
+}
+
+#[test]
+fn past_the_search_bound_is_too_ambiguous_never_a_pass() {
+    let mut h = H::default();
+    // Unanswered writes that all overlap, and a value none of them wrote: every subset in every
+    // order would have to be tried.
+    for i in 0..40 {
+        let id = h.send(write("f", &i.to_string()));
+        h.left(id);
+    }
+    h.read("f", Some("nobody"));
+    h.settle(&[], &[]);
+    let v = h.judge();
+    assert_eq!(v.too_ambiguous, [(P5, "f".to_string())], "{v:#?}");
+    assert!(!v.passed() && !v.broke(P5));
+}
+
+#[test]
+fn an_impossible_history_is_refused() {
+    let mut h = H::default();
+    h.answer(7, Answer::Ok);
+    let id = h.send(write("f", "a"));
+    h.answer(id, Answer::Value(None));
+    h.answer(id, Answer::Ok);
+    assert_eq!(h.judge().malformed.len(), 3);
+}
+
+#[test]
+fn p5_two_spellings_are_one_file() {
+    // Two writers each replace the value they both read: one of them must be refused.
+    let racing = |second: Answer| {
+        let mut h = H::default();
+        h.write("other/f", "v0");
+        let a = h.send(write_over("other/f", "a", "v0"));
+        let b = h.send(write_over("w/link/../f", "b", "v0"));
+        h.saw(Witness::Resolved {
+            id: b,
+            path: "w/link/../f".into(),
+            file: "other/f".into(),
+        });
+        for id in [a, b] {
+            h.queued(id);
+            h.granted(id);
+        }
+        h.answer(a, Answer::Ok);
+        h.answer(b, second);
+        h.read("other/f", Some("a"));
+        h.settle(&[], &[]);
+        h
+    };
+    racing(failed(&[])).holds();
+    racing(Answer::Ok).breaks(P5);
+}
+
+#[test]
+fn p7_no_internal_error_without_a_fault_and_none_after_calm() {
+    let five_hundred = || Answer::Error {
+        code: 500,
+        changed: Vec::new(),
+        later: Vec::new(),
+    };
+    let refused = |faulted: bool| {
+        let mut h = H::default();
+        let id = h.send(Op::List);
+        if faulted {
+            h.events.push(Event::Injected {
+                id,
+                point: "list.read".into(),
+                fault: PointFault::Fail,
+            });
+        }
+        h.answer(id, five_hundred());
+        h.settle(&[], &[]);
+        h
+    };
+    refused(true).holds();
+    refused(false).breaks(P7);
+
+    let mut h = refused(true);
+    h.call(Op::List, five_hundred());
+    h.breaks(P7);
+}
+
+#[test]
+fn p11_a_read_returns_what_a_plain_read_gives() {
+    let read = |got: &str| {
+        let mut h = H::default();
+        h.saw(Witness::File {
+            path: "/proc/version".into(),
+            value: Some("Linux".into()),
+        });
+        h.read("/proc/version", Some(got));
+        h.settle(&[], &[]);
+        h
+    };
+    read("Linux").holds();
+    read("").breaks(P11);
+}
+
+#[test]
+fn p11_a_write_keeps_owner_mode_and_kind() {
+    let was = Meta {
+        owner: 65534,
+        group: 65534,
+        mode: 0o600,
+        kind: FileKind::File,
+    };
+    let write_then = |after: Meta| {
+        let mut h = H::default();
+        h.saw(Witness::Meta {
+            file: "f".into(),
+            meta: was,
+        });
+        h.write("f", "a");
+        h.saw(Witness::Meta {
+            file: "f".into(),
+            meta: after,
+        });
+        h.settle(&[], &[]);
+        h
+    };
+    write_then(was).holds();
+    write_then(Meta { owner: 0, ..was }).breaks(P11);
+    write_then(Meta { mode: 0o644, ..was }).breaks(P11);
+    write_then(Meta {
+        kind: FileKind::Fifo,
+        ..was
+    })
+    .breaks(P11);
+}
+
+#[test]
+fn p11_input_arrives_as_sent() {
+    // One input answered, one whose client left, and what the job read.
+    let read = |got: &str| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.call(
+            Op::Input {
+                run: "r1".into(),
+                data: "one;".into(),
+            },
+            Answer::Ok,
+        );
+        let lost = h.send(Op::Input {
+            run: "r1".into(),
+            data: "two;".into(),
+        });
+        h.left(lost);
+        h.saw(Witness::Received {
+            run: "r1".into(),
+            data: got.into(),
+        });
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        h
+    };
+    for legal in ["one;", "on", "one;tw", "one;two;"] {
+        read(legal).holds();
+    }
+    for wrong in ["two;", "one;one;", "one;\u{8}two;", "onetwo;"] {
+        read(wrong).breaks(P11);
+    }
+}
+
+#[test]
+fn p12_a_later_request_does_not_hold_back_an_earlier_one() {
+    // An upload waits behind a write; a second write asks after it.
+    let after = |overtakes: bool| {
+        let mut h = H::default();
+        let first = h.send(write("d/f", "a"));
+        h.queued(first);
+        h.granted(first);
+        let upload = h.send(Op::Upload {
+            files: vec![("d/f".into(), "u".into())],
+        });
+        h.queued(upload);
+        let later = h.send(write("d", "w"));
+        h.queued(later);
+        let order = if overtakes {
+            [later, upload]
+        } else {
+            [upload, later]
+        };
+        h.answer(first, Answer::Ok);
+        for id in order {
+            h.granted(id);
+            h.answer(id, Answer::Ok);
+        }
+        h.settle(&[], &[]);
+        h
+    };
+    after(false).holds();
+    after(true).breaks(P12);
+}
+
+#[test]
+fn p1_across_a_power_loss() {
+    let lost = |row: Option<i32>| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.ran("r1", 10);
+        h.power_loss();
+        h.settle(&[("r1", &[])], &[("r1", row)]);
+        h
+    };
+    lost(Some(-1)).holds();
+    lost(None).breaks(P1);
+}
+
+#[test]
+fn p3_across_a_power_loss() {
+    // A running job's output is not synced: its end may be lost, never changed.
+    let after = |told_ended: bool, served: &str| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        if told_ended {
+            h.output("r1", 0, 0, "1\n2\n", true);
+        }
+        h.power_loss();
+        h.output("r1", 0, 0, served, true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    after(false, "1\n").holds();
+    after(false, "2\n").breaks(P3);
+    // Once execd said it ended, the output was on the disk.
+    after(true, "1\n2\n").holds();
+    after(true, "1\n").breaks(P3);
+}
+
+#[test]
+fn p4_across_a_power_loss() {
+    let twice = |durable: bool| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.ran("r1", 10);
+        h.power_loss();
+        h.start("r1", Some("k"));
+        h.ran("r1", 11);
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        let mut history = h.history();
+        history.ledger_durable = durable;
+        execd_sim::oracle::judge(&history)
+    };
+    // In memory the ledger went with the power, and the key with it.
+    assert!(twice(false).passed());
+    assert!(twice(true).broke(P4));
+}
+
+#[test]
+fn p5_across_a_power_loss() {
+    let read = |value: Option<&str>| {
+        let mut h = H::default();
+        h.write("f", "a");
+        h.write("f", "b");
+        h.power_loss();
+        h.read("f", value);
+        // What is on the disk then stays.
+        h.read("f", value);
+        h.settle(&[], &[]);
+        h
+    };
+    for survived in [Some("b"), Some("a"), None] {
+        read(survived).holds();
+    }
+    read(Some("never written")).breaks(P5);
+    read(Some("ab")).breaks(P5);
+
+    let mut h = read(Some("a"));
+    h.read("f", Some("b"));
+    h.breaks(P5);
+}
+
+#[test]
+fn p10_across_a_power_loss() {
+    let gone = |key: Option<&str>, synced: bool, durable: bool| {
+        let mut h = H::default();
+        h.start("r1", key);
+        if synced {
+            h.synced();
+        }
+        h.events.push(Event::Fault(Fault::PowerLoss));
+        h.settle(&[("r1", &[])], &[]);
+        let mut history = h.history();
+        history.ledger_durable = durable;
+        execd_sim::oracle::judge(&history)
+    };
+    // Not yet on the disk, or never going to be: it may be gone.
+    assert!(gone(None, false, true).passed());
+    assert!(gone(None, true, false).passed());
+    assert!(gone(Some("k"), false, false).passed());
+    // On the disk: a change the sync covered, and a keyed start's claim.
+    assert!(gone(None, true, true).broke(P10));
+    assert!(gone(Some("k"), false, true).broke(P10));
+}
