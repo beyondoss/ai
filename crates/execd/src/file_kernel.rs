@@ -116,7 +116,10 @@ pub fn archive_replays(has_steps: bool, stage_present: bool) -> bool {
 /// Whether an upload's record removal is synced before it is over: where no synced rename says the stage is gone.
 #[must_use]
 pub fn archive_syncs_removal(renamed: bool, rename_synced: bool) -> bool {
-    !(renamed && rename_synced) && !cfg!(feature = "mut_archive_retire_trusts_unsynced")
+    if cfg!(feature = "mut_archive_retire_trusts_unsynced") {
+        return false;
+    }
+    !(renamed && rename_synced)
 }
 
 /// Whether an upload is over for good, so its path's lock may go: a restart, after a death of execd or of the
