@@ -1016,6 +1016,7 @@ mod tests {
             scrub: Vec::new(),
             jobs: Jobs::new(activity.clone(), Ledger::disabled()),
             spool: crate::spool::JobsDir::open(None, None).unwrap(),
+            cgroups: crate::fence::Base::open(None).unwrap(),
             tails: tail::Hub::new().unwrap(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             restarting: std::sync::atomic::AtomicBool::new(false),

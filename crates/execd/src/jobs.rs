@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::answer;
 use crate::exec::{self, Cut, Sink};
-use crate::fence;
+use crate::fence::{self, Join};
 use crate::frame::{self, FRAME_MAX};
 use crate::http::{self, Line, Request, Resp};
 use crate::job_kernel::{
@@ -2557,7 +2557,7 @@ async fn launch_term(
     size: Size,
     out: std::fs::File,
     dir: &Path,
-    procs: Option<std::fs::File>,
+    join: Join,
 ) -> Result<TermLead, Refused> {
     // A cap on open terminals (a test's way to the 503 without filling the machine's ptys).
     let max = ctx.opts.terminals_max.map(|m| m as u64);
@@ -2589,10 +2589,7 @@ async fn launch_term(
         .stdout(Stdio::from(out))
         .stderr(Stdio::inherit());
     // The keeper is born in the job's cgroup, and so is the session it starts.
-    if let Some(p) = procs {
-        execd_cgroup::enter_on_spawn(&mut k, p);
-    }
-    let mut keeper = proc::spawn(&mut k).map_err(|e| {
+    let mut keeper = proc::spawn(&mut k, join).map_err(|e| {
         crate::log_warn!("cannot start a terminal's keeper: {e}");
         Refused::StartFailed("cannot start the terminal".into())
     })?;
@@ -2663,18 +2660,6 @@ async fn launch_term(
         pgid,
         written,
     })
-}
-
-/// Spawn `cmd` as a job's leader: born in its cgroup when it has one (`procs` is the cgroup's
-/// `cgroup.procs`), so nothing it starts is ever outside it.
-fn spawn_fenced(
-    cmd: &mut std::process::Command,
-    procs: Option<std::fs::File>,
-) -> std::io::Result<proc::Proc> {
-    if let Some(p) = procs {
-        execd_cgroup::enter_on_spawn(cmd, p);
-    }
-    proc::spawn(cmd)
 }
 
 /// Start a job: its own process group, its output kept under the retention, its end recorded once
@@ -2837,12 +2822,15 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         mark: &mark,
         keep: false,
     };
-    let mut procs = None;
+    let mut fenced = None;
     let mut fence_path = None;
-    if let Ok(f) = fence::create(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
-        match f.procs_for_child() {
-            Ok(p) => {
-                procs = Some(p);
+    if let Ok(f) = ctx
+        .cgroups
+        .create(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
+    {
+        match ctx.cgroups.join(Some(&f)) {
+            Ok(j) => {
+                fenced = Some(j);
                 fence_path = Some(f.path());
             }
             Err(e) => {
@@ -2852,9 +2840,18 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         }
     }
     // F1: the job is fenced exactly when a cgroup was made and its first process will be born in it.
-    if kernel::fence::is_fenced(procs.is_some()) {
+    if kernel::fence::is_fenced(fenced.is_some()) {
         locked(&cell).fence = fence_path;
     }
+    // Unfenced, it is still born under the named parent if there is one, or it does not start.
+    let join = match fenced.map_or_else(|| ctx.cgroups.join(None), Ok) {
+        Ok(j) => j,
+        Err(e) => {
+            ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+            crate::log_warn!("cannot open the cgroup a job starts in: {e}");
+            return Refused::StartFailed("cannot start the job in its cgroup".into()).resp();
+        }
+    };
     // The job's output goes where the kernel says (S1): its spool files, which the job inherits
     // and which outlive execd, read by a tail that wakes on each write. A terminal's output is one
     // stream: its keeper writes `out` and nothing writes `err` (`kernel::sinks`).
@@ -2906,7 +2903,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     committed.store(true, Ordering::Relaxed);
     let lead = match (pty, keeper_out, &spool_dir) {
         (Some(size), Some(out), Some(dir)) => {
-            match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {
+            match launch_term(ctx, req, &mut cmd, size, out, dir, join).await {
                 Ok(t) => {
                     if let Some(f) = fence::of(&mark) {
                         f.set_keeper(t.keeper.pgid);
@@ -2919,7 +2916,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 }
             }
         }
-        _ => match spawn_fenced(&mut cmd, procs) {
+        _ => match proc::spawn(&mut cmd, join) {
             Ok(p) => Lead::Proc(p),
             Err(e) => {
                 ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
@@ -3766,7 +3763,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             .fence
             .as_deref()
             .filter(|_| same_boot)
-            .and_then(|p| fence::adopt(&e.mark, p));
+            .and_then(|p| ctx.cgroups.adopt(&e.mark, p));
         if let (Some(f), Some(t)) = (&held, &e.term) {
             f.set_keeper(t.keeper_pid);
         }
@@ -4031,9 +4028,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
     // F5: a job cgroup of this ledger that no entry came back for belongs to a job nobody can find or
     // end: what runs in it is killed and it is removed, so nothing runs unseen.
     if ctx.jobs.ledger.enabled() {
-        let n = fence::sweep_orphans(&fence::owner(ctx.opts.state_dir.as_deref()), &|m| {
-            fence::of(m).is_some()
-        });
+        let n = ctx
+            .cgroups
+            .sweep_orphans(&fence::owner(ctx.opts.state_dir.as_deref()), &|m| {
+                fence::of(m).is_some()
+            });
         if n > 0 {
             crate::log_warn!("killed {n} job cgroup(s) the ledger did not name");
         }

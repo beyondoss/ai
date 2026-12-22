@@ -2792,7 +2792,7 @@ fn production_calls_the_kernel() {
         .find("kernel::launch(claim)")
         .expect("the keyed start's claim goes through the kernel's launch");
     let spawn = prod
-        .find("spawn_fenced(&mut cmd, procs)")
+        .find("proc::spawn(&mut cmd, join)")
         .expect("the spawn");
     assert!(
         claim < intent,

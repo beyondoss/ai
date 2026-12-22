@@ -57,7 +57,7 @@ variables alone ([Configuration](#configuration)).
 
 execd has no command-line flags. It is configured by `EXECD_*` environment variables, each read once at startup in
 `src/config.rs` and nowhere else: `EXECD_LISTEN`, `EXECD_ROOT`, `EXECD_HOME`, `EXECD_BEARER_FILE`, `EXECD_BEARER`,
-`EXECD_INSECURE_NO_AUTH`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`,
+`EXECD_INSECURE_NO_AUTH`, `EXECD_RUN_AS`, `EXECD_MAX_RESPONSE_BYTES`, `EXECD_JOBS_DIR`, `EXECD_STATE_DIR`, `EXECD_CGROUP_PARENT`,
 `EXECD_LOG`, `EXECD_WORKER_THREADS`, `EXECD_IDLE_TIMEOUT_MS`, and the four retention knobs `EXECD_JOB_OUTPUT_MS`,
 `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX` and `EXECD_JOB_ENTRY_MS` (the table is in the README; see "Ended jobs: retention").
 The pool that bounds off-loop disk work is not a variable: it is the constant `DISK_WRITERS` (eight), and the reasons for the number
@@ -257,14 +257,18 @@ child ──stderr──► pump ─┘                  │
 Both channels are bounded. A client that stops reading stalls `Sink::put`, which stalls the pumps, which fills the pipes, which
 blocks the command on its own write. Nothing grows. There are four ways out of a stream, and `run_stream` ends in exactly one:
 
-- **Finished.** The shell exits. If its group has no live member, the pipes are settled (read until they close, go quiet for
-  100 ms, or one pipe-capacity of further bytes has gone by) and the final frame follows.
+A streamed command is born in a cgroup of its own, lent from the same pool as a one-shot's, and everything in it is killed
+on every way out of the exchange, so nothing it started outlives the stream by leaving its group.
+
+- **Finished.** The shell exits. If its group has no live member, what left the group (`setsid`, `timeout`, a double fork) is
+  `SIGKILL`ed and named in the final frame's `background`, the pipes are settled (read until they close, go quiet for
+  100 ms, or one pipe-capacity of further bytes has gone by) and the final frame follows. A server is a job (`POST /jobs`).
 - **Leftovers.** If the group still has a live member, the pipes are settled, `{"shell_exit": N}` is sent, and the stream stays
   open (output, heartbeats, the deadline and disconnect kills all still apply) until the group is empty. Then the final frame
   carries the shell's own status.
-- **Timed out.** At `timeout_ms` the group is killed and `{"timed_out": true}` is sent, ignoring the deadline for that frame.
-- **Disconnect.** The client left: the response body is dropped, the sender's `closed()` resolves, and the group is killed at
-  once. This does not wait for a heartbeat write to fail.
+- **Timed out.** At `timeout_ms` the group and the cgroup are killed and `{"timed_out": true}` is sent, ignoring the deadline for that frame.
+- **Disconnect.** The client left: the response body is dropped, the sender's `closed()` resolves, and the group and the
+  cgroup are killed at once. This does not wait for a heartbeat write to fail.
 
 ### jobs and notify: `jobs`, `notify`
 
@@ -1237,8 +1241,8 @@ What the spec and the conformance verifier assume, and what holds:
   bearer on a command line leaks it that way: `sudo` records the command it runs in `SUDO_COMMAND`, which every command below
   it inherits. Hand the token over in a file, or in the environment, never as an argument.
 - No `no_new_privs`: it would break `sudo` in a sandbox image that wants it.
-- A one-shot or a stream is killed by its process group. A command that leaves its group (`timeout`, `setsid`, a daemon) survives
-  the kill of its timeout, a disconnect and the shutdown sweep, with or without `EXECD_RUN_AS`.
+- A one-shot or a stream is killed by its cgroup, what left its group (`timeout`, `setsid`, a daemon) included. Where execd
+  can make none (below), it is killed by its process group alone, and what left the group survives.
 - Where execd cannot make a cgroup for a job (a read-only, missing or undelegated cgroupfs; Docker without a cgroup namespace;
   a kernel without `cgroup.kill`) the job is **unfenced** and is what a job always was: its process group plus every process
   that carries `EXECD_JOB_MARK=<token>` (its environment, read from `/proc/<pid>/environ`). A process that leaves the group
@@ -1294,7 +1298,7 @@ each and a job's `trap` running on each.
   reused. No kernel feature is needed: the children files (`CONFIG_PROC_CHILDREN`) that an earlier version walked are absent
   from the Fargate and E2B kernels, and are not used.
 - **The job's cgroup (the fence).** Each job is born into a cgroup of its own, `<base>/job-<owner>-<mark>`, where `<base>` is
-  execd's own cgroup (`/proc/self/cgroup`; in a Beyond guest, under `/sys/fs/cgroup/workload`) and `<owner>` a hash of the state
+  the cgroup named by `EXECD_CGROUP_PARENT` (`Options::cgroup_parent`), else execd's own (`/proc/self/cgroup`), and `<owner>` a hash of the state
   directory, so a restart finds its own and sweeps only its own. No controller is enabled on these children, so membership,
   `cgroup.kill` and `cgroup.events` (all core files) are all it takes, the no-internal-processes rule does not apply, and the
   memory limits of the cgroup above still cover every job. The child enters it before it execs: it writes `0` to the
@@ -1326,6 +1330,20 @@ each and a job's `trap` running on each.
   start's orphan sweep finds the cgroup (with a ledger). A stop of execd waits for the removals in flight.
   **A spool that cannot be removed** is logged with its mark and stays under it, where the next start's sweep
   (`Spool::retain`) tries again (`tests/cleanup.rs`).
+- **The named parent.** With `EXECD_CGROUP_PARENT` everything execd starts for a caller is born under that cgroup and none of
+  it in execd's: a job, a one-shot and a stream in cgroups of their own inside it; a terminal's keeper in its job's cgroup
+  (the job's kill must reach it and the session it starts, and it is the job's work); the run-as file helper, `tar`, `mkdir`
+  and the archive apply's `sh`, and a job or command that could not be fenced, in the parent itself. A memory limit there
+  then covers all of it and not execd. It is structural: `proc::spawn` and `proc::spawn_oneshot` are the only starts, each
+  takes the `Join` that only `fence::Base` makes, and `tests/spawn_sites.rs` lists every spawn in the crates so a new one
+  turns it red. execd checks at start that the directory is on `cgroup2`, that a cgroup can be made and removed under it,
+  and that a process can move into it (a probe), and refuses to start otherwise; a child that cannot move in later fails
+  its start. Do not enable domain controllers for the parent's children (`cgroup.subtree_control`): no process could join
+  it. Recovery adopts and sweeps under the same base. Where execd's own `oom_score_adj` is below 0 (the deployment
+  protects it from the OOM killer), every child's is put back to 0 before it execs. A child that joins a cgroup by
+  `pre_exec` (a job, a helper) costs a `fork`; a one-shot and a stream do not. `tests/cgroup_parent.rs` drives each path
+  (red under `mut_unfenced_left_outside` and `mut_oom_score_inherited`).
+
 - **The end of a job.** (An unfenced job; a fenced job's end is its cgroup's, above.) A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
   `job_gone_owned` for a job this server spawned). The mark is read from `/proc/<pid>/environ`, one `openat` and one read per
   process on the box: measured at 679 file opens of a 13.0 ms cycle over 329 processes, 1 483 and 28.7 ms over 731, while
