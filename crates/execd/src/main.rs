@@ -132,9 +132,6 @@ fn take_inherited_bearer() -> Result<Option<String>, String> {
     let token = std::fs::read_to_string(format!("/proc/self/fd/{fd}"))
         .map_err(|e| format!("cannot read the bearer from descriptor {fd}: {e}"))?;
     let _ = nix::unistd::close(fd);
-    if token.trim_end_matches(['\n', '\r']).is_empty() {
-        return Err(format!("cannot read the bearer: descriptor {fd} is empty"));
-    }
     Ok(Some(token))
 }
 
