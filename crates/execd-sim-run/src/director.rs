@@ -1006,7 +1006,10 @@ impl Director<'_> {
                     let file = machine::resolve(&root, path).unwrap_or_else(|| path.clone());
                     self.saw(Witness::Meta { file, meta });
                 }
+                // A file outside the root, which nothing writes (`/proc`): under it, a path has
+                // other spellings, and a sight taken as the power goes is of a disk about to be lost.
                 if let Op::Read { path } = &op
+                    && path.starts_with('/')
                     && !self.written.contains(path)
                 {
                     self.sight(path);
