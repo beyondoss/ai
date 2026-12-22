@@ -11,7 +11,7 @@ use execd_sim::generate::{Rng, generate};
 use execd_sim::history::{Answer, Event, History, Op, PointFault};
 use execd_sim::ops::OpKind;
 use execd_sim::plan::{Act, After, Plan, Step};
-use execd_sim::sweep::{Combo, Strike, combos};
+use execd_sim::sweep::{Strike, combos};
 use support::universe::universe;
 
 #[test]
@@ -82,7 +82,7 @@ fn a_seed_gives_the_same_plan_everywhere() {
 }
 
 /// Changes when the generator does, and only then.
-const PINNED: u64 = 0x574b_fdbb_dbd9_beab;
+const PINNED: u64 = 0x4622_842a_c2bb_5a5e;
 
 /// The seeds needed until each of `want` has been in a plan.
 fn seeds_until(want: usize, mut seen_in: impl FnMut(&Plan) -> Vec<String>) -> u64 {
@@ -134,7 +134,10 @@ fn every_operation_point_and_fault_shows_up() {
             })
             .collect()
     });
-    let all = combos(&table, &reach).len();
+    let all = combos(&table, &reach)
+        .iter()
+        .filter(|c| c.then.is_none())
+        .count();
     let every = seeds_until(all, |p| {
         strikes(p).iter().map(|(_, c)| c.to_string()).collect()
     });
@@ -146,6 +149,48 @@ fn every_operation_point_and_fault_shows_up() {
     assert!(faults <= 100, "{faults}");
     assert!(every <= 2 * all as u64, "{every}");
 }
+
+/// P9's plan: two scopes start under one job name and one key, and both list, none waiting for the
+/// other to be answered.
+#[test]
+fn two_scopes_meet_under_one_name_and_key() {
+    let (table, reach) = universe();
+    let meets = |p: &Plan| {
+        let calls = |scope: &str, pred: &dyn Fn(&Op) -> bool| -> Vec<&Step> {
+            p.steps
+                .iter()
+                .filter(
+                    |s| matches!(&s.act, Act::Call { scope: x, op, .. } if x == scope && pred(op)),
+                )
+                .collect()
+        };
+        let start = |scope: &str| {
+            calls(
+                scope,
+                &|o| matches!(o, Op::Start { job, key: Some(k), .. } if job == "twin" && k == "k-twin"),
+            )
+        };
+        let (a, b) = (start("a"), start("b"));
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let twins = [a[0].id, b[0].id];
+        // The lists of both scopes that wait only for one of those starts to be sent.
+        ["a", "b"].iter().all(|scope| {
+            calls(scope, &|o| *o == Op::List).iter().any(|l| {
+                l.after
+                    .iter()
+                    .any(|w| matches!(w, After::Sent(s) if twins.contains(s)))
+            })
+        })
+    };
+    let first =
+        (0..SCOPE_SEEDS).find(|seed| meets(&generate(*seed, &table, &reach, &Coverage::default())));
+    println!("two scopes meet at seed {first:?}");
+    assert!(first.is_some(), "not within {SCOPE_SEEDS} seeds");
+}
+
+const SCOPE_SEEDS: u64 = 40;
 
 fn step(id: u32, after: Vec<After>, act: Act) -> Step {
     Step { id, after, act }
@@ -224,7 +269,9 @@ fn coverage_counts_only_what_the_history_shows() {
 #[test]
 fn coverage_merges_and_shares() {
     let (table, reach) = universe();
-    let all = combos(&table, &reach);
+    let mut all = combos(&table, &reach);
+    let both_tiers = all.clone();
+    all.retain(|c| c.then.is_none());
     let n = all.len() as u64;
     let total = n * (n - 1) / 2 + n * OpKind::ALL.len() as u64;
     let name = |i: usize| all[i].to_string();
@@ -238,10 +285,9 @@ fn coverage_merges_and_shares() {
     two.add(&name(0), "start@gone:die");
     one.merge(&two);
     assert_eq!(one.tried(&name(0), &name(1)), 2);
-    assert_eq!(one.share(&all), (3, total));
+    assert_eq!(one.share(&both_tiers), (3, total));
     let json = serde_json::to_string(&one).unwrap();
     assert_eq!(serde_json::from_str::<Coverage>(&json).unwrap(), one);
-    let _: Vec<Combo> = all;
 }
 
 #[test]

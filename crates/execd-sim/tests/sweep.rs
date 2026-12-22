@@ -5,28 +5,29 @@ mod support;
 
 use std::collections::BTreeSet;
 
+use execd_sim::history::{Fault, PointFault};
 use execd_sim::ops::OpKind;
-use execd_sim::plan::{Act, Plan};
-use execd_sim::sweep::{Combo, Outside, Strike, combos, missing, plan, unswept};
+use execd_sim::plan::{Act, After, Plan};
+use execd_sim::sweep::{Combo, Outside, Strike, Then, combos, missing, plan, unswept};
 use support::universe::universe;
 
 #[test]
 fn one_plan_for_each_operation_point_and_fault() {
     let (table, reach) = universe();
     let all = combos(&table, &reach);
-    let at_points: usize = reach
-        .values()
-        .flatten()
-        .map(|point| table[point].len())
-        .sum();
-    assert_eq!(
-        all.len(),
-        at_points + OpKind::ALL.len() * Outside::ALL.len()
-    );
+    let words = || reach.values().flatten().flat_map(|point| &table[point]);
+    let at_points = words().count();
+    // Each disk fault again, before a restart and before a power loss.
+    let disk = words()
+        .filter(|w| matches!(w, PointFault::Fail | PointFault::Full | PointFault::Partial))
+        .count();
+    let outside = OpKind::ALL.len() * Outside::ALL.len();
+    assert_eq!(all.len(), at_points + outside + disk * Then::ALL.len());
+    assert_eq!(all.iter().filter(|c| c.then.is_some()).count(), disk * 2);
     println!(
-        "{} combinations: {at_points} at points, {} from outside",
+        "{} combinations: {at_points} at points, {outside} from outside, {} in the second tier",
         all.len(),
-        all.len() - at_points
+        disk * 2
     );
     let names: BTreeSet<String> = all.iter().map(Combo::to_string).collect();
     assert_eq!(names.len(), all.len(), "two combinations share a name");
@@ -50,12 +51,58 @@ fn every_plan_of_the_sweep_runs_to_its_end_and_strikes_once() {
             calls.into_iter().any(|k| k == combo.op),
             "{combo} never asks"
         );
-        let struck = execd_sim::coverage::strikes(&p);
-        assert_eq!(
-            struck.iter().map(|s| &s.1).collect::<Vec<_>>(),
-            vec![&combo],
-            "{p:#?}"
-        );
+        let struck: Vec<Combo> = execd_sim::coverage::strikes(&p)
+            .into_iter()
+            .map(|s| s.1)
+            .collect();
+        let mut wanted = vec![Combo {
+            then: None,
+            ..combo.clone()
+        }];
+        wanted.extend(combo.then.map(|then| Combo {
+            op: combo.op,
+            strike: Strike::Outside(match then {
+                Then::Restart => Outside::KillExecd,
+                Then::PowerLoss => Outside::PowerLoss,
+            }),
+            then: None,
+        }));
+        assert_eq!(struck, wanted, "{combo}: {p:#?}");
+        if combo.then.is_some() {
+            killed_once_the_call_is_over(&combo, &p);
+        }
+    }
+}
+
+/// The kill waits for the call under test to be over, and for a command it started to have ended.
+fn killed_once_the_call_is_over(combo: &Combo, p: &Plan) {
+    let asked = |id: u32| p.call(id).is_some_and(|(client, _)| client == 1);
+    let kill = p
+        .steps
+        .iter()
+        .find(|s| matches!(s.act, Act::Fault(Fault::KillExecd | Fault::PowerLoss)))
+        .unwrap();
+    assert!(
+        kill.after
+            .iter()
+            .any(|a| matches!(a, After::Done(c) if asked(*c))),
+        "{combo}: {kill:?}"
+    );
+    let (call, starts) = p
+        .steps
+        .iter()
+        .find_map(|s| match &s.act {
+            Act::Call { client: 1, op, .. } => Some((s.id, op.starts())),
+            _ => None,
+        })
+        .unwrap();
+    if starts {
+        let ended = p
+            .steps
+            .iter()
+            .find(|s| s.act == Act::Finish { step: call })
+            .unwrap();
+        assert!(kill.after.contains(&After::Done(ended.id)), "{combo}");
     }
 }
 
@@ -67,8 +114,18 @@ fn what_was_not_run_is_named() {
     assert!(missing(&all, &ran).is_empty());
     ran.remove("start@start.spawned:die");
     ran.remove("retire!pause_execd");
+    ran.remove("start@journal.append:full+restart");
+    ran.remove("upload@archive.apply:fail+power_loss");
     let left: Vec<String> = missing(&all, &ran).iter().map(|c| c.to_string()).collect();
-    assert_eq!(left, ["start@start.spawned:die", "retire!pause_execd"]);
+    assert_eq!(
+        left,
+        [
+            "start@journal.append:full+restart",
+            "start@start.spawned:die",
+            "upload@archive.apply:fail+power_loss",
+            "retire!pause_execd"
+        ]
+    );
 }
 
 #[test]

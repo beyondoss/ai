@@ -1,5 +1,6 @@
 //! One thing goes wrong: every operation, every point it reaches, every fault that point allows, and
-//! every fault from outside, one plan each.
+//! every fault from outside, one plan each. Then what a disk fault left is put to the test: each one
+//! again, with execd killed, or the power lost, once the call is over.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -57,11 +58,42 @@ pub enum Strike {
     Outside(Outside),
 }
 
-/// One operation and the one thing that goes wrong with it.
+/// The second tier: what happens after a disk fault, before execd is started again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Then {
+    /// Killed once the call is over.
+    Restart,
+    /// The power is lost once the call is over. A point table does not say what execd claims is
+    /// durable, so every disk fault has this one.
+    PowerLoss,
+}
+
+impl Then {
+    pub const ALL: [Self; 2] = [Self::Restart, Self::PowerLoss];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Restart => "restart",
+            Self::PowerLoss => "power_loss",
+        }
+    }
+}
+
+/// Whether the fault is the disk's: one that can leave something behind for a restart to find.
+fn disk(fault: PointFault) -> bool {
+    matches!(
+        fault,
+        PointFault::Fail | PointFault::Full | PointFault::Partial
+    )
+}
+
+/// One operation and the one thing that goes wrong with it, and for the second tier what follows.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Combo {
     pub op: OpKind,
     pub strike: Strike,
+    /// Only after a disk fault at a point.
+    pub then: Option<Then>,
 }
 
 pub(crate) fn word(fault: PointFault) -> &'static str {
@@ -79,9 +111,13 @@ impl fmt::Display for Combo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.strike {
             Strike::At { point, fault } => {
-                write!(f, "{}@{point}:{}", self.op.name(), word(*fault))
+                write!(f, "{}@{point}:{}", self.op.name(), word(*fault))?;
             }
-            Strike::Outside(o) => write!(f, "{}!{}", self.op.name(), o.name()),
+            Strike::Outside(o) => write!(f, "{}!{}", self.op.name(), o.name())?,
+        }
+        match self.then {
+            Some(then) => write!(f, "+{}", then.name()),
+            None => Ok(()),
         }
     }
 }
@@ -97,12 +133,18 @@ pub fn combos(table: &PointTable, reach: &Reach) -> Vec<Combo> {
                     point: point.clone(),
                     fault,
                 };
-                all.push(Combo { op, strike });
+                let thens = Then::ALL.map(Some).into_iter().filter(|_| disk(fault));
+                all.extend(std::iter::once(None).chain(thens).map(|then| Combo {
+                    op,
+                    strike: strike.clone(),
+                    then,
+                }));
             }
         }
         all.extend(Outside::ALL.map(|o| Combo {
             op,
             strike: Strike::Outside(o),
+            then: None,
         }));
     }
     all
@@ -164,6 +206,9 @@ pub fn plan(combo: &Combo) -> Plan {
                 },
             ),
         },
+    }
+    if let Some(then) = combo.then {
+        b.after_the_call(call, then);
     }
     b.finish(0)
 }

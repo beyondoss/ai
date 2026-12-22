@@ -8,7 +8,7 @@ history; the oracle judges it.
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `plan`     | A partial order of steps: client operations, faults at a point or from outside, job scripts, setup; `check` refuses a plan that waits for what cannot happen |
 | `ops`      | The operations, and execd's `operationId`s and job ops mapped to them or excluded                                                                            |
-| `sweep`    | One plan per operation x point x fault, and per operation x outside fault, from a point table and a reach map                                                |
+| `sweep`    | One plan per operation x point x fault and per operation x outside fault; then each disk fault before a restart and a power loss                             |
 | `generate` | A seed and what has been tried, to a plan; its own random source                                                                                             |
 | `shrink`   | A failing plan and a "does it still fail?" call, to a small plan                                                                                             |
 | `coverage` | Which pairs (two faults, or a fault and an overlapping operation) have run; merges across runs                                                               |

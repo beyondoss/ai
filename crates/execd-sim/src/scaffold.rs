@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use crate::history::{Fault, Op, PointFault};
 use crate::ops::OpKind;
 use crate::plan::{Act, After, ClientFault, JobFault, Plan, Step, Thing};
+use crate::sweep::Then;
 
 /// The client of setup and of the reads afterwards.
 pub(crate) const SETUP: u32 = 0;
@@ -70,13 +71,17 @@ impl Build {
 
     /// A call under test, after setup and whatever else `after` says.
     pub fn call(&mut self, client: u32, after: Vec<After>, op: Op) -> u32 {
+        self.call_in(SCOPE, client, after, op)
+    }
+
+    pub fn call_in(&mut self, scope: &str, client: u32, after: Vec<After>, op: Op) -> u32 {
         let mut all = self.after_setup();
         all.extend(after);
         let id = self.push(
             all,
             Act::Call {
                 client,
-                scope: SCOPE.into(),
+                scope: scope.into(),
                 op,
             },
         );
@@ -311,12 +316,48 @@ impl Build {
 
     /// A fault from outside once `call` is sent. A death is followed by a restart.
     pub fn outside(&mut self, call: u32, fault: Fault) {
+        self.down(vec![After::Sent(call)], fault);
+    }
+
+    fn down(&mut self, after: Vec<After>, fault: Fault) {
         let down = matches!(fault, Fault::KillExecd | Fault::PowerLoss);
-        let id = self.push(vec![After::Sent(call)], Act::Fault(fault));
+        let id = self.push(after, Act::Fault(fault));
         self.upsets.push(id);
         if down {
             self.restart(vec![After::Done(id)]);
         }
+    }
+
+    /// Once `call` is over, end execd as `then` says and start it again. A command the call started,
+    /// or waits for, is ended first: it has then written all it will, past every point of its output.
+    pub fn after_the_call(&mut self, call: u32, then: Then) {
+        let Some(Act::Call { op, .. }) = self.steps.get(call as usize - 1).map(|s| &s.act) else {
+            return;
+        };
+        let (lasts, starts) = (op.lasts(), op.starts());
+        let command = if starts {
+            Some(call)
+        } else {
+            let run = op.run().filter(|_| lasts);
+            run.and_then(|r| self.jobs.iter().find(|j| j.run == r))
+                .map(|j| j.start)
+        };
+        let mut after = vec![After::Done(call)];
+        if let Some(start) = command {
+            // A call that lasts is over only when its command is.
+            let wait = if lasts {
+                After::Sent(call)
+            } else {
+                After::Done(call)
+            };
+            let finish = self.push(vec![wait], Act::Finish { step: start });
+            after.push(After::Done(finish));
+        }
+        let fault = match then {
+            Then::Restart => Fault::KillExecd,
+            Then::PowerLoss => Fault::PowerLoss,
+        };
+        self.down(after, fault);
     }
 
     pub fn leave(&mut self, call: u32, client: u32) {
@@ -409,9 +450,9 @@ impl Build {
         let mut retries = Vec::new();
         for (call, client) in &calls {
             let (lasts, retry) = match &self.steps[*call as usize - 1].act {
-                Act::Call { op, .. } => (
+                Act::Call { op, scope, .. } => (
                     op.lasts(),
-                    (op.kind() == OpKind::StartKeyed).then(|| op.clone()),
+                    (op.kind() == OpKind::StartKeyed).then(|| (scope.clone(), op.clone())),
                 ),
                 _ => continue,
             };
@@ -423,36 +464,40 @@ impl Build {
             retries.extend(retry);
         }
         let ready = self.after_setup();
-        let observe = |build: &mut Self, after: &[After], op: Op| {
+        let observe = |build: &mut Self, after: &[After], scope: &str, op: Op| {
             let mut all = ready.clone();
             all.extend_from_slice(after);
             build.push(
                 all,
                 Act::Call {
                     client: SETUP,
-                    scope: SCOPE.into(),
+                    scope: scope.into(),
                     op,
                 },
             )
         };
-        let mut jobs: Vec<(u32, Option<String>)> = self
+        // Each command, with the scope and run to read its output back by.
+        let mut jobs: Vec<(u32, Option<(String, String)>)> = self
             .jobs
             .iter()
-            .map(|j| (j.start, Some(j.run.clone())))
+            .map(|j| (j.start, Some((SCOPE.into(), j.run.clone()))))
             .collect();
+        let mut scopes = BTreeSet::from([SCOPE.to_string()]);
         for (call, _) in &calls {
-            if let Act::Call { op, .. } = &self.steps[*call as usize - 1].act
-                && op.starts()
-            {
+            let Act::Call { op, scope, .. } = &self.steps[*call as usize - 1].act else {
+                continue;
+            };
+            scopes.insert(scope.clone());
+            if op.starts() {
                 let run = matches!(op, Op::Start { .. })
-                    .then(|| op.run().map(String::from))
+                    .then(|| op.run().map(|r| (scope.clone(), r.to_string())))
                     .flatten();
                 jobs.push((*call, run));
             }
         }
         // A client whose answer was lost asks again.
-        for op in retries {
-            observe(&mut self, &settled, op);
+        for (scope, op) in retries {
+            observe(&mut self, &settled, &scope, op);
         }
         let mut finished = settled.clone();
         for (start, _) in &jobs {
@@ -467,14 +512,16 @@ impl Build {
             }
         }
         for (_, run) in jobs {
-            if let Some(run) = run {
-                observe(&mut self, &finished, Op::Output { run, from: 0 });
+            if let Some((scope, run)) = run {
+                observe(&mut self, &finished, &scope, Op::Output { run, from: 0 });
             }
         }
         for path in std::mem::take(&mut self.paths) {
-            observe(&mut self, &finished, Op::Read { path });
+            observe(&mut self, &finished, SCOPE, Op::Read { path });
         }
-        observe(&mut self, &finished, Op::List);
+        for scope in scopes {
+            observe(&mut self, &finished, &scope, Op::List);
+        }
         Plan::new(seed, self.steps)
     }
 }

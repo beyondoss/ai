@@ -545,7 +545,7 @@ fn every_covered_bug_is_rejected_by_its_promise() {
 enum Found {
     /// One plan of the sweep has what it takes: this combination.
     Sweep(&'static str),
-    /// Two things, so only a generated plan can: a fault and a second fault or operation.
+    /// Two things the sweep does not put together: only a generated plan can.
     Pair(&'static str),
     /// A value or a setup the sweep does not choose, so only a generated plan can.
     Random(&'static str),
@@ -587,6 +587,7 @@ fn does(p: &Plan, what: JobFault) -> bool {
 fn places(p: &Plan, pred: impl Fn(&Thing) -> bool) -> bool {
     has(p, |a| matches!(a, Act::Place { what, .. } if pred(what)))
 }
+/// execd is started again after a fault at a point: killed for it, or restarted.
 fn restarts(p: &Plan) -> bool {
     has(p, |a| *a == Act::Fault(Fault::RestartExecd))
 }
@@ -625,15 +626,19 @@ const EXPOSED: &[(&str, Found, Needs)] = &[
     ("R7b", Found::Sweep("stop_remove@remove.cgroup:fail"), |p| {
         at(p, OpKind::StopRemove, "remove.cgroup", &[PointFault::Fail])
     }),
-    ("R8", Found::Pair("a failed append, then a restart"), |p| {
-        at(p, OpKind::Start, "journal.append", DISK) && restarts(p)
-    }),
+    (
+        "R8",
+        Found::Sweep("start@journal.append:fail+restart"),
+        |p| at(p, OpKind::Start, "journal.append", DISK) && restarts(p),
+    ),
     ("R9a", Found::Sweep("output@spool.read:fail"), |p| {
         at(p, OpKind::Output, "spool.read", &[PointFault::Fail])
     }),
-    ("R9b", Found::Pair("a row not saved, then a restart"), |p| {
-        at(p, OpKind::Start, "start.ledger_append", DISK) && restarts(p)
-    }),
+    (
+        "R9b",
+        Found::Sweep("start@start.ledger_append:fail+restart"),
+        |p| at(p, OpKind::Start, "start.ledger_append", DISK) && restarts(p),
+    ),
     (
         "R9c",
         Found::Sweep("remove@remove.unlink_spool:fail"),
@@ -649,9 +654,11 @@ const EXPOSED: &[(&str, Found, Needs)] = &[
     ("R10b", Found::Sweep("retire!pause_execd"), |p| {
         outside(p, OpKind::Retire, Outside::PauseExecd)
     }),
-    ("U1", Found::Pair("a failed apply, then a restart"), |p| {
-        at(p, OpKind::Upload, "archive.apply", DISK) && restarts(p)
-    }),
+    (
+        "U1",
+        Found::Sweep("upload@archive.apply:fail+restart"),
+        |p| at(p, OpKind::Upload, "archive.apply", DISK) && restarts(p),
+    ),
     ("U2", Found::Random("a deep tree"), |p| {
         places(p, |t| matches!(t, Thing::Tree { .. }))
             && asks(p, |o| matches!(o, Op::Delete { path } if path == "deep"))

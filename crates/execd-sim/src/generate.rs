@@ -41,6 +41,8 @@ impl Rng {
     }
 }
 
+/// One plan in so many has two scopes side by side.
+const TWINS: usize = 4;
 /// How many candidates are drawn to find one tried little.
 const DRAWS: usize = 8;
 /// The components of a name as deep as an archive can hold one.
@@ -271,11 +273,35 @@ fn apply(b: &mut Build, s: &Struck) {
     }
 }
 
+/// Two scopes that use one job name and one key, and list at the same time (P9).
+fn twins(b: &mut Build, rng: &mut Rng) {
+    let mut lists = Vec::new();
+    let mut starts = Vec::new();
+    for (client, scope) in [(5, "a"), (6, "b")] {
+        let run = b.run();
+        let start = Op::Start {
+            job: "twin".into(),
+            run,
+            key: Some("k-twin".into()),
+            pty: false,
+        };
+        starts.push(b.call_in(scope, client, Vec::new(), start));
+        lists.push((client + 2, scope));
+    }
+    // Each list is another client's, so neither waits for the other.
+    for (client, scope) in lists {
+        let after = vec![After::Sent(*rng.pick(&starts))];
+        b.call_in(scope, client, after, Op::List);
+    }
+}
+
 /// The same inputs give the same plan.
 pub fn generate(seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) -> Plan {
     let mut rng = Rng::new(seed);
     let rng = &mut rng;
-    let all = combos(table, reach);
+    // Single faults: the sweep's second tier is two, which pairs make by themselves.
+    let mut all = combos(table, reach);
+    all.retain(|c| c.then.is_none());
     let mut b = Build::default();
     let w = world(&mut b, rng);
 
@@ -383,6 +409,10 @@ pub fn generate(seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) 
     if rng.one_in(400) {
         let files = vec![("w/".repeat(DEEP_NAME) + "f", b.value())];
         b.call(3, Vec::new(), Op::Upload { files });
+    }
+
+    if rng.one_in(TWINS) {
+        twins(&mut b, rng);
     }
 
     for s in &struck {

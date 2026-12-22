@@ -59,9 +59,14 @@ impl Coverage {
         }
     }
 
-    /// How many of the pairs there are over `combos` have been run, and how many there are.
+    /// How many of the pairs there are over `combos` have been run, and how many there are. The
+    /// sweep's second tier is left out: each of those is a pair already.
     pub fn share(&self, combos: &[Combo]) -> (u64, u64) {
-        let names: BTreeSet<String> = combos.iter().map(Combo::to_string).collect();
+        let names: BTreeSet<String> = combos
+            .iter()
+            .filter(|c| c.then.is_none())
+            .map(Combo::to_string)
+            .collect();
         let overlaps: BTreeSet<String> = OpKind::ALL.iter().map(|o| overlap_name(*o)).collect();
         let n = names.len() as u64;
         let total = n * n.saturating_sub(1) / 2 + n * overlaps.len() as u64;
@@ -159,6 +164,7 @@ pub fn strikes(plan: &Plan) -> Vec<(u32, Combo)> {
                 Combo {
                     op: op.kind(),
                     strike,
+                    then: None,
                 },
             ));
         }
