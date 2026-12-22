@@ -1286,7 +1286,10 @@ mod tests {
         ledger.request_sync();
         eventually("a failure", || ledger.failures() > 0 && ledger.unsaved());
         ledger.save(|| vec![row("a")]);
-        assert!(dir.path().join(LOG).is_file(), "the table was not rewritten");
+        assert!(
+            dir.path().join(LOG).is_file(),
+            "the table was not rewritten"
+        );
         eventually("saved again", || !ledger.unsaved());
     }
 

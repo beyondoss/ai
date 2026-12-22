@@ -296,7 +296,9 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     eventually("the running row is durable", || {
-        m.surviving_rows().get("done").is_some_and(|p| p == "running")
+        m.surviving_rows()
+            .get("done")
+            .is_some_and(|p| p == "running")
     })
     .await;
     // execd dies and then the job: the page cache is kept, the output is not synced.
@@ -379,7 +381,9 @@ async fn a_failed_ledger_sync_is_made_again_without_another_change() {
         assert!(!m.surviving_rows().contains_key("live"));
         m.faults("");
         eventually("the row is durable", || {
-            m.surviving_rows().get("live").is_some_and(|p| p == "running")
+            m.surviving_rows()
+                .get("live")
+                .is_some_and(|p| p == "running")
         })
         .await;
         kill_group(live);
