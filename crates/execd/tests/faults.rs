@@ -856,6 +856,36 @@ async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
     wipe(&e).await;
 }
 
+/// Where no thread can be made for a job's output (a process limit), the batch waits for one and the runtime
+/// never writes it itself, which could block it for good on the output's lock: the server answers, and the
+/// output arrives once a thread can be made.
+#[tokio::test]
+async fn output_with_no_thread_to_write_it_waits_and_the_server_answers() {
+    let hold = Hold::new();
+    let e = Execd::start(&[], &[hold.env()]);
+    other_job(&e).await;
+    std::fs::write(&hold.fault, "output_thread=fail\n").unwrap();
+    assert_eq!(
+        start_job(&e, "slow", "echo slow; exec sleep 30")
+            .await
+            .status,
+        200
+    );
+    until("the wait", || async {
+        e.log().contains("cannot make a thread to write")
+    })
+    .await;
+    assert_eq!(livez_within(&e, Duration::from_secs(2)).await, Some(200));
+    assert_eq!(read(&e, "other", 0).await.data, b"other\n");
+    assert_eq!(read(&e, "slow", 0).await.end, 0);
+    hold.release();
+    until("the job's output", || async {
+        read(&e, "slow", 0).await.data == b"slow\n"
+    })
+    .await;
+    wipe(&e).await;
+}
+
 /// A job with a reader attached drains on a hot lane (a thread of its own, holding a disk-writer permit).
 /// With the disk stuck again, the lane is what is stuck: an unrelated caller, and a command, are served
 /// (the same isolation as the pool's). Red under `mut_tail_write_inline`'s path only for the unwatched

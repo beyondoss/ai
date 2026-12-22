@@ -25,7 +25,7 @@
 //! `journal_before_record=<file>` ([`park_blocking`]: a tail's batch that has pushed a chunk's bytes into the ring waits before it
 //! writes the job's journal), `chunk_before_write=<file>` and `chunk_before_read=<file>` ([`park_blocking`]: a chunk's write, or a
 //! read of one, waits) and `journal_write=short|full` (an append lands half its record and fails; with `full` no whole rewrite
-//! succeeds either).
+//! succeeds either), `output_thread=fail` (no thread can be made to write a job's output).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

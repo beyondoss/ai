@@ -438,7 +438,7 @@ impl Jobs {
         // so a handler dropped here still deletes them, counted as work in flight until it has (RT5).
         let deleted = (!outputs.is_empty()).then(|| {
             let held = ctx.hold();
-            tokio::spawn(proc::off_runtime(move || {
+            tokio::spawn(output::on_thread(move || {
                 for out in &outputs {
                     output::delete(out);
                 }
@@ -448,9 +448,9 @@ impl Jobs {
         self.bump();
         ctx.save_jobs().await;
         if let Some(task) = deleted
-            && let Err(e) = task.await
+            && !matches!(task.await, Ok(Some(())))
         {
-            crate::log_warn!("cannot delete a removed job's output: {e}");
+            crate::log_warn!("cannot delete a removed job's output: the deletion panicked");
         }
         taken
     }
@@ -939,7 +939,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
         // ledger names (`a_crash_after_the_ledger_write_leaves_no_spool_behind`).
         let turn = ctx.disk_turn().await;
         let ctx = ctx.clone();
-        proc::off_runtime(move || {
+        let swept = output::on_thread(move || {
             ctx.jobs.save_whole();
             if crate::fault::at("sweep_after_save").as_deref() == Some("exit") {
                 // A test's crash between the durable marker and the unlinks.
@@ -950,6 +950,9 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
             }
         })
         .await;
+        if swept.is_none() {
+            crate::log_warn!("a retention sweep panicked before its files were deleted");
+        }
         drop(turn);
         crate::log_info!(
             "retention sweep acted ended={} bytes={} tombstoned={} reaped={} kept={:?}",
@@ -3414,7 +3417,10 @@ impl Tailing {
                     }
                 };
                 let this = self.clone();
-                let drained = proc::off_runtime(move || this.drain_batch(tail::ROUNDS)).await;
+                // A panicked batch counts as refused ([`Drained`]'s default).
+                let drained = output::on_thread(move || this.drain_batch(tail::ROUNDS))
+                    .await
+                    .unwrap_or_default();
                 drop(slot);
                 drained
             };
@@ -3444,7 +3450,7 @@ impl Tailing {
             // step answers `Discard`, nothing is written) or waits for its journal write. A journal write that
             // ran after the unlinks could re-create `journal` in a directory `remove_dir_all` had already listed,
             // and leave it behind. The cell itself is locked only to ask and, below, to publish.
-            let mut out = output::lock_blocking(&self.out);
+            let mut out = self.out.blocking_lock();
             {
                 let mut j = locked(&self.cell);
                 // A tombstoned job's output was dropped: nothing more of it is kept.
@@ -3468,7 +3474,7 @@ impl Tailing {
                 self.publish(&out);
                 drop(out);
                 crate::fault::park_blocking("journal_before_record");
-                out = output::lock_blocking(&self.out);
+                out = self.out.blocking_lock();
             } else {
                 // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
                 crate::fault::park_blocking("journal_before_record");

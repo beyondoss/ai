@@ -5,7 +5,7 @@
 //! cell (or the map) takes an output's lock, and no I/O happens under a cell's lock: the runtime thread takes
 //! every cell's lock ([`super::Jobs::alive`], `list`), so a disk that stops answering under one would stop the
 //! server. The output's lock is async: the runtime only ever *awaits* it, and a thread blocks on it
-//! ([`lock_blocking`]). Whoever holds it is the only one that reads or changes the ring, and publishes the
+//! ([`on_thread`]). Whoever holds it is the only one that reads or changes the ring, and publishes the
 //! ring's `base` and `end` to the cell before letting go, so under this lock the cell's numbers are the
 //! ring's.
 //!
@@ -13,11 +13,9 @@
 //! through the journal's write. A removal marks the cell under the cell's lock and then deletes the files under
 //! this one ([`delete`]), so it either waits for the batch or the batch is refused (`Discard`).
 
-use std::future::Future;
 use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
 
-use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::proc;
 use crate::ring::Ring;
@@ -67,28 +65,38 @@ pub(crate) fn fresh(retain: usize, ctx: &crate::Ctx) -> Shared {
     Output::new(Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout())).shared()
 }
 
-struct Unpark(std::thread::Thread);
-
-impl Wake for Unpark {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Take the output's lock on a thread that may block. Unlike `Mutex::blocking_lock` it does not panic where
-/// [`proc::off_runtime`] could make no thread and runs its closure on the runtime's.
-pub(crate) fn lock_blocking(out: &Mutex<Output>) -> MutexGuard<'_, Output> {
-    if let Ok(g) = out.try_lock() {
-        return g;
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut lock = std::pin::pin!(tokio::task::unconstrained(out.lock()));
+/// Run `f`, which takes an output's lock, on a thread of its own, and never on the runtime's: unlike
+/// [`proc::off_runtime`] there is no inline way out. A released lock is handed to its next waiter, and a reader
+/// on the runtime lets go only once the runtime runs it, so the runtime blocking on that lock would never
+/// wake. Where no thread can be made this waits and asks again, logged once a call. `None`: `f` panicked.
+pub(crate) async fn on_thread<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let slot = Arc::new(std::sync::Mutex::new(Some(f)));
+    let mut warned = false;
     loop {
-        match lock.as_mut().poll(&mut cx) {
-            Poll::Ready(g) => return g,
-            Poll::Pending => std::thread::park(),
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let theirs = slot.clone();
+        // A test's process limit (`EXECD_TEST_FAULT`).
+        let spawned = crate::fault::at("output_thread").is_none()
+            && std::thread::Builder::new()
+                .name("execd-output".into())
+                .stack_size(256 << 10)
+                .spawn(move || {
+                    let f = proc::locked(&theirs).take();
+                    if let Some(f) = f {
+                        let _ = tx.send(f());
+                    }
+                })
+                .is_ok();
+        if spawned {
+            return rx.await.ok();
         }
+        if !warned {
+            warned = true;
+            crate::log_warn!("cannot make a thread to write a job's output; waiting for one");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -126,11 +134,11 @@ impl super::Job {
 }
 
 /// Delete what the output holds on disk: a removal, or the retention dropping it. The cell is already marked
-/// (`removed`, or `tombstoned`), so a batch that takes the lock afterwards writes nothing. Blocking, and
-/// idempotent.
+/// (`removed`, or `tombstoned`), so a batch that takes the lock afterwards writes nothing. Blocking, for
+/// [`on_thread`] only, and idempotent.
 pub(crate) fn delete(out: &Mutex<Output>) {
     let (files, spool) = {
-        let mut o = lock_blocking(out);
+        let mut o = out.blocking_lock();
         let files = o.ring.evict_all();
         o.times.drop_all();
         o.journal = None;
