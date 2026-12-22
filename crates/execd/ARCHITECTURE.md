@@ -433,9 +433,11 @@ machine crash kills the process too) before the spawn. A restart kills what carr
 never answered. A host with cgroups writes nothing extra; its sweep finds the process (F5). A disk that refuses that row does not
 refuse the start.
 
-_The replay's wait (K14, K15)._ A replay that arrives while the original is still spawning polls for its group; what each poll answers
-(`replay_poll`: answer, wait, or refuse with `500` "the job did not start") is the kernel's, over the group, whether the job ended, whether it was removed
+_The replay's wait (K14, K15, K17)._ A replay that arrives while the original is still spawning polls for its group; what each poll answers
+(`replay_poll`: answer, wait, start again, or refuse with `500` "the job did not start") is the kernel's, over the group, whether the job ended, whether it was removed
 and how many polls were made. A job that has a group or has ended is always answered; a refusal is only for a job that never started, and the wait is bounded.
+A replay whose original left the table without spawning (its client went before the spawn, or it failed) has its row and key to
+itself again, and starts the job as a first send would (K17): another client leaving is no `500` for this one.
 
 _Test points._ A debug build reads `EXECD_POINTS`, the Unix socket of a test's director. Each time execd reaches a
 point it connects, says which point and who (a job's mark, a path or a scope) and waits for one word: `go`,
@@ -882,6 +884,9 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_valid_key_refused`               | K13 (Verus on `key_valid`)                                                            |
 | `mut_replay_refuses_started`          | K14 (Verus on `replay_poll`)                                                          |
 | `mut_replay_waits_forever`            | K15 (Verus on `replay_poll`)                                                          |
+| `mut_replay_refuses_abandoned`        | K17 (Verus on `replay_poll`; `tests/startkey.rs`)                                     |
+| `mut_end_told_before_output`          | D1 (Verus on `withhold_end`; `job_model` J4; `tests/restart.rs`)                      |
+| `mut_stop_forgotten_on_restart`       | S2 (Verus on `step`; `job_model` O2; `tests/restart.rs`)                              |
 
 ### The OS boundary (J11)
 
@@ -939,6 +944,14 @@ R5: recovering what recovery returned changes nothing, so a restart during a res
 `mut_recover_forgets_shell_status`) are red in both. A held start no one kept dies with its client, whose connection went
 with the old process: recovery sends it the same `Disconnect` any client leaving does.
 
+**An accepted stop outlives execd (S2).** `Ev::Stop` marks the job (`stop_owed`), and `kill`, `wipe` and `DELETE` save the table
+before they signal, waiting at most 250 ms for it (`STOP_SAVE_WAIT`): a hung disk never holds a stop back, and only then may
+a restart forget one. A restart that adopts the group asks `Ev::Resume` and carries the stop out again: `SIGTERM`, the default grace,
+`SIGKILL`. A removal the stop asked for is not saved. A stop that left no survivor is carried out (`Ev::Stopped`): nothing is owed.
+
+A job a restart answered as lost (K9) has no group: a stop that removes and `DELETE` take it, as `remove` does, though no group
+can be observed empty.
+
 What does not survive: a `notify` target (the row says it was lost, above) and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
 (below): its ledger entry names its spool directory.
 
@@ -988,10 +1001,16 @@ and the agent runs each foreground command as a held job. The sync holds the out
 lock: reads go on, and a removal or the retention unlinks only after it. The retention leaves a job being synced.
 
 **A job a restart finds over** (its processes died while no execd watched them, or the one that did died before its row
-said ended) has output nothing vouches for. The server answers that it ended at once and syncs the output, but **no row
+said ended) has output nothing vouches for. The server answers that it ended and syncs the output, but **no row
 says it ended** (`persist::found_over_unvouched`): the dead execd may have seen a sync of it fail, and after a failed
 `fsync` another one succeeds and writes nothing. So a machine crash later brings it back as lost (`-1`), whatever status
 its row carried, with the output the sync could put down.
+
+**Its end is told with its final offset (D1, D2).** Recovery reads no output file, to keep startup bounded. Where a keeper has not
+answered or a file holds bytes past what was read, `withhold_end` puts the job in `Phase::Draining`: listed, read, attached to and
+followed as not ended (no signal reaches it; a stop finds nothing to stop; a removal takes it). The task that finishes its output
+then steps `Ev::Drained`, which tells the end, with the saved status and time, and owes the callback. The ledger's row is the
+end itself throughout. With nothing unread the end is told at once. Then the output is synced.
 
 **A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`). The ledger's is retried
 by the one retry that retries a failed write ("A ledger write that fails is retried"): the next attempt rewrites the whole table,

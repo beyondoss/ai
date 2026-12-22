@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::Execd;
-use support::http::post;
+use support::http::{post, request, try_post};
 use support::points::Points;
+use tokio::io::AsyncWriteExt as _;
 
 /// A job that appends a line to `mark` each time it runs, then sleeps.
 fn script(mark: &std::path::Path) -> String {
@@ -506,6 +507,45 @@ async fn an_orphan_of_a_crash_between_the_spawn_and_the_save_is_killed_and_the_r
     assert_eq!(runs(&mark), 1, "the retry started nothing");
 }
 
+/// K17: the first send's client leaves before anything is spawned while a retry waits for it: the retry starts
+/// the job itself. Red under `mut_replay_refuses_abandoned` (the retry is `500`, "the job did not start").
+#[tokio::test]
+async fn a_retry_of_a_start_whose_client_left_before_the_spawn_starts_the_job() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("mark");
+    let sc = script(&mark);
+    points.hold("start.before_spawn");
+    points.hold("start.replay_wait");
+    let body = json!({ "command": "sh", "args": ["-c", sc],
+        "job": { "op": "start", "scope": "s", "id": "j1", "hold": false, "idempotency_key": "k" } });
+    let mut first = tokio::net::TcpStream::connect(a).await.unwrap();
+    first
+        .write_all(&request("POST", "/exec", &[], body.to_string().as_bytes()))
+        .await
+        .unwrap();
+    points.reached("start.before_spawn", 1).await;
+    let retry = tokio::spawn({
+        let sc = sc.clone();
+        async move { start(a, "j1", Some("k"), &sc, json!({})).await }
+    });
+    points.reached("start.replay_wait", 1).await;
+    drop(first);
+    until("the first start was called off", async || {
+        ids(a).await.is_empty()
+    })
+    .await;
+    points.release("start.replay_wait");
+    points.reached("start.before_spawn", 2).await;
+    points.release("start.before_spawn");
+    let (status, v) = retry.await.unwrap();
+    assert_eq!(status, 200, "{v}");
+    until("the job ran", async || runs(&mark) == 1).await;
+    kill(a, &["j1"]).await;
+}
+
 /// K11 for a start with no key, on a host where no cgroup can be made: execd dies between the spawn and the
 /// group's save. Nothing but the intent row names the process, and the restart kills it by its mark. Red under
 /// `mut_unfenced_start_unnamed`.
@@ -553,4 +593,29 @@ async fn an_unfenced_unkeyed_start_cut_off_after_the_spawn_is_killed_at_the_rest
     // It was never answered: the id is free.
     let (s, v) = start(SocketAddr::V4(e.addr), "j", None, "true", json!({})).await;
     assert_eq!(s, 200, "{v}");
+}
+
+/// K9: a job a restart answers as lost has no group, and a stop that removes takes it all the same. Red under
+/// `mut_lost_job_not_removable` (it stays listed for good: its key keeps the retention off it).
+#[tokio::test]
+async fn a_lost_keyed_job_is_taken_by_a_stop_that_removes() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let points = Points::new();
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap()), points.env()];
+    {
+        let e = Execd::start(&settings, &[]);
+        let a = SocketAddr::V4(e.addr);
+        points.die("start.before_spawn");
+        let job = json!({ "op": "start", "scope": "s", "id": "j", "hold": false, "idempotency_key": "k" });
+        let body = json!({ "command": "true", "job": job });
+        assert!(try_post(a, &[], &body).await.is_none(), "execd did not die");
+    }
+    points.clear();
+    let e = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(e.addr);
+    assert_eq!(ids(a).await, vec!["j".to_string()]);
+    kill(a, &["j"]).await;
+    assert_eq!(ids(a).await, Vec::<String>::new());
 }

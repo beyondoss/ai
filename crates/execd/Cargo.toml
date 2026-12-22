@@ -125,6 +125,16 @@ mut_scope_ignored = [
 mut_remove_keeps_entry = [
   "beyond-execd-jobs/mut_remove_keeps_entry",
 ] # a removed job stays in the table (J3)
+mut_lost_job_not_removable = [
+  "beyond-execd-jobs/mut_lost_job_not_removable",
+] # K9
+mut_stop_waits_for_ledger = [] # a stop signals only once its row is saved, however long the disk takes (`tests/faults.rs`)
+mut_stop_forgotten_on_restart = [
+  "beyond-execd-jobs/mut_stop_forgotten_on_restart",
+] # S2
+mut_end_told_before_output = [
+  "beyond-execd-jobs/mut_end_told_before_output",
+] # D1
 mut_end_rewritten = [
   "beyond-execd-jobs/mut_end_rewritten",
 ] # a second end rewrites an ended job's code (J4)
@@ -212,6 +222,9 @@ mut_valid_key_refused = [
 mut_replay_refuses_started = [
   "beyond-execd-jobs/mut_replay_refuses_started",
 ]
+mut_replay_refuses_abandoned = [
+  "beyond-execd-jobs/mut_replay_refuses_abandoned",
+] # K17
 mut_replay_waits_forever = [
   "beyond-execd-jobs/mut_replay_waits_forever",
 ]

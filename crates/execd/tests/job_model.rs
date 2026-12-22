@@ -82,9 +82,9 @@
 //!
 //! `CRASHES` is `LEAVES_DELETE` with execd dying at any step (`A::RestartAll`, `A::SpawnCrash`), so also while an
 //! owned operation (`jobs::owned`) is still finishing, and with two stops of one job in flight. A stop that execd
-//! died before answering was never accepted: nothing is owed for it. The jobs are fenced: a restart kills the
-//! cgroup of a job the ledger does not give back (`orphan_action`). Of an unfenced host only the cut between an
-//! unkeyed start's spawn and its save is checked (F6, its own test).
+//! died on before it signalled was never accepted: nothing is owed for it. One that signalled stays owed (S2). The
+//! jobs are fenced: a restart kills the cgroup of a job the ledger does not give back (`orphan_action`). Of an
+//! unfenced host only the cut between an unkeyed start's spawn and its save is checked (F6, its own test).
 //! Not covered of a crash: the ledger is the table (a save that is late or fails is not modelled), and a
 //! `remove` or `wipe` is one step here unless it is a kill's.
 //!
@@ -189,6 +189,8 @@ struct Sim {
     end: u8,
     /// What the job's end was when the supervisor recorded it: `(code, signal, end offset)`.
     snap: Option<(i32, Option<i32>, u8)>,
+    /// A restart found the job over with its files not read to their ends: what the last read will still add.
+    unread: Option<u8>,
     was_kept: bool,
     /// A terminal job (the model's `term` runs): its facts below are the environment's.
     term: bool,
@@ -255,6 +257,11 @@ enum Claimed {
 }
 
 impl Sim {
+    /// The world's fact that the job's processes are gone and execd has seen it: told, or withheld.
+    fn over(&self) -> bool {
+        self.snap.is_some() || self.unread.is_some()
+    }
+
     fn alive(&self) -> bool {
         self.shell || self.desc || self.fg
     }
@@ -432,6 +439,8 @@ enum A {
     /// The shell starts a foreground command in a group of its own.
     FgChild(usize),
     FgDies(usize),
+    /// The last read of a job a restart found over is done: its end is told.
+    Drain(usize),
     /// execd restarts: every live job goes through `recover`.
     Restart(usize),
 }
@@ -468,6 +477,8 @@ struct Jobs {
     kills: usize,
     /// Jobs have a cgroup, which a restart kills when the ledger does not give its job back.
     fenced: bool,
+    /// A restart may find a job's files not read to their ends, so that its end is withheld.
+    drain: bool,
 }
 
 /// One scope, one id, two jobs: a key is reused after a removal.
@@ -488,6 +499,7 @@ const REUSE: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// One scope, one id, two jobs, no streams: a `remove`/`wipe` decides, other clients remove and
 /// restart the id, then it takes (J10).
@@ -508,6 +520,7 @@ const SLOW: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// One scope, one id, two jobs, marks and a slow take: a `DELETE ?mark=` decides, the id is restarted, then it takes (PT2).
 const DELETE: Jobs = Jobs {
@@ -527,6 +540,7 @@ const DELETE: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// Two scopes that both use one id (no ring: the ring is REUSE's and STREAMS').
 const SCOPES: Jobs = Jobs {
@@ -546,6 +560,7 @@ const SCOPES: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// One scope, two ids: `kill` of one id leaves the other (no streams, no ring).
 const IDS: Jobs = Jobs {
@@ -565,6 +580,7 @@ const IDS: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// One terminal job, held and kept, two clients: resizes at any step (spawning too), a keeper that
 /// dies, a foreground command in its own group, a client that leaves, and a restart of execd.
@@ -585,6 +601,7 @@ const PTY: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// One job, two clients, two bytes: streams and the ring (a gap, an eviction under a reader).
 const STREAMS: Jobs = Jobs {
@@ -604,6 +621,7 @@ const STREAMS: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 
 /// Keys and specs: two keys, two specs, two ids, two jobs: a keyed start retried after a lost answer, after a
@@ -627,6 +645,7 @@ const KEYED: Jobs = Jobs {
     split_spawn: false,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 
 /// One scope, one id, two jobs, keyed and unkeyed: clients that leave a start or a kill at each wait, a
@@ -648,6 +667,7 @@ const LEAVES: Jobs = Jobs {
     split_spawn: true,
     kills: 1,
     fenced: false,
+    drain: false,
 };
 /// [`LEAVES`] with REST `DELETE`s.
 const LEAVES_DELETE: Jobs = Jobs {
@@ -661,6 +681,18 @@ const CRASHES: Jobs = Jobs {
     kills: 2,
     fenced: true,
     ..LEAVES_DELETE
+};
+
+/// One job of [`LEAVES`] with execd restarting: an end found then is told once its output is read (J4), and a
+/// stop it cut off is carried out (O2).
+const DRAIN: Jobs = Jobs {
+    max_jobs: 1,
+    keys: 0,
+    specs: 0,
+    restart: true,
+    drain: true,
+    kills: 2,
+    ..LEAVES
 };
 
 /// Whether a job operation's handler runs it itself, and so drops it when its client leaves. Production's rule
@@ -678,10 +710,11 @@ fn digest(spec: u8) -> String {
 impl St {
     /// execd restarts: its table is gone; every job the ledger saved comes back as `recover` decides
     /// (`jobs::recover`): the table is rebuilt, with each job's key record when the kernel keeps it.
-    fn restart(&mut self, fenced: bool) {
-        // Every task of execd dies with it: a stop it had not answered was never accepted.
+    fn restart(&mut self, fenced: bool, drain: bool) {
+        // Every task of execd dies with it. A stop that signalled its job was accepted, and stays owed (P2); one
+        // of a spawning job never reached it.
         for k in std::mem::take(&mut self.killing) {
-            for h in k.targets.into_iter().chain(k.owed) {
+            for h in k.owed {
                 self.sims[h].kill_accepted = false;
             }
         }
@@ -745,6 +778,12 @@ impl St {
                 continue;
             }
             if how == Recovery::Adopt {
+                if kernel::step(&mut state, Ev::Resume) == Act::Stop {
+                    // As any stop: what cannot die stays listed running, a survivor.
+                    sim.survivor |= sim.stuck;
+                    sim.shell = false;
+                    sim.desc = false;
+                }
                 sim.sup = if sim.shell {
                     Sup::Wait
                 } else if sim.desc {
@@ -757,8 +796,16 @@ impl St {
                     sim.desc = false;
                 }
             } else {
+                // A job whose pumps still ran has a byte nobody read.
+                let unread = sim.unread.or((drain && sim.pumps).then_some(1));
+                if how == Recovery::Restore {
+                    kernel::withhold_end(&mut state, unread.is_some());
+                    sim.unread = unread;
+                }
                 sim.pumps = false;
                 sim.sup = Sup::Done;
+                // Over: any stop of it is satisfied.
+                sim.kill_accepted = false;
                 if let Phase::Ended { code, signal, .. } = state.phase
                     && sim.snap.is_none()
                 {
@@ -839,7 +886,7 @@ impl St {
         let mut stopping = Vec::new();
         for (_, h) in &named {
             self.resolved(scope, *h);
-            let ended = self.sims[*h].snap.is_some();
+            let ended = self.sims[*h].over();
             let spawning = self.sims[*h].sup == Sup::Idle;
             let act = kernel::step(&mut self.sims[*h].k, Ev::Stop { mark_ok: true });
             // PT3: a stop of a job that has not ended stops it; of one that has, says `ended`; of one whose
@@ -873,6 +920,9 @@ impl St {
             sim.desc = false;
             // `stop_jobs` signals the marked processes that left the group as well.
             sim.fg = false;
+            if !sim.alive() {
+                kernel::step(&mut sim.k, Ev::Stopped);
+            }
         }
         if remove {
             let named = self.table.in_scope(&scope_name(scope), pick);
@@ -908,7 +958,8 @@ impl St {
     /// execd has no step left to take: what F (see the module doc) leads to.
     fn execd_idle(&self) -> bool {
         let jobs = self.sims.iter().all(|x| {
-            (x.k.removed || x.k.phase != Phase::Spawning)
+            x.unread.is_none()
+                && (x.k.removed || x.k.phase != Phase::Spawning)
                 && match x.sup {
                     Sup::Unstarted => x.start_dropped,
                     Sup::Wait => x.shell,
@@ -1086,6 +1137,9 @@ impl Model for Jobs {
                         out.push(A::SpawnCrash(i));
                     }
                 }
+            }
+            if sim.unread.is_some() {
+                out.push(A::Drain(i));
             }
             if sim.shell {
                 out.push(A::ShellDies(i));
@@ -1287,6 +1341,7 @@ impl Model for Jobs {
                     base: 0,
                     end: 0,
                     snap: None,
+                    unread: None,
                     was_kept: client.is_none(),
                     term: self.term,
                     keeper: false,
@@ -1383,6 +1438,7 @@ impl Model for Jobs {
                             base: 0,
                             end: 0,
                             snap: None,
+                            unread: None,
                             was_kept: true,
                             term: false,
                             keeper: false,
@@ -1417,7 +1473,7 @@ impl Model for Jobs {
                     }
                 }
             }
-            A::RestartAll => s.restart(self.fenced),
+            A::RestartAll => s.restart(self.fenced, self.drain),
             A::ClaimOk(i) => {
                 // `start_job`: the claim is written, then the kernel says whether to spawn.
                 if kernel::launch(Some(Persist::Durable)) == Launch::Spawn {
@@ -1447,7 +1503,7 @@ impl Model for Jobs {
                 sim.shell = true;
                 sim.desc = true;
                 sim.pumps = true;
-                s.restart(self.fenced);
+                s.restart(self.fenced, self.drain);
             }
             A::SpawnOk(i) => {
                 if s.sims[i].idem.is_some() && s.sims[i].claimed != Claimed::Durable {
@@ -1541,6 +1597,8 @@ impl Model for Jobs {
                 for &h in &k.targets {
                     if s.sims[h].alive() {
                         s.sims[h].survivor = true;
+                    } else {
+                        kernel::step(&mut s.sims[h].k, Ev::Stopped);
                     }
                 }
                 for &h in &k.owed {
@@ -1575,6 +1633,16 @@ impl Model for Jobs {
                     sim.sup = Sup::Reported;
                 } else {
                     sim.sup = Sup::Reaping;
+                }
+            }
+            A::Drain(i) => {
+                let sim = &mut s.sims[i];
+                sim.end += sim.unread.take()?;
+                kernel::step(&mut sim.k, Ev::Drained);
+                if let Phase::Ended { code, signal, .. } = sim.k.phase
+                    && sim.snap.is_none()
+                {
+                    sim.snap = Some((code, signal, sim.end));
                 }
             }
             A::Reap(i) => {
@@ -1691,7 +1759,7 @@ impl Model for Jobs {
                 let h = s.table.get(&key(scope, id))?;
                 s.resolved(scope, h);
                 let sim = &mut s.sims[h];
-                let ended = sim.snap.is_some();
+                let ended = sim.over();
                 let spawned = sim.sup != Sup::Idle;
                 let act = kernel::step(&mut sim.k, Ev::Signal);
                 if act == Act::Signal && sim.k.ended() {
@@ -1741,7 +1809,7 @@ impl Model for Jobs {
                 s.resolved(scope, h);
                 // One decision: this job's mark against the mark named, then the stop of this job's group.
                 let ok = kernel::mark_ok(&want, &s.sims[h].mark);
-                let ended = s.sims[h].snap.is_some();
+                let ended = s.sims[h].over();
                 match kernel::step(&mut s.sims[h].k, Ev::Stop { mark_ok: ok }) {
                     Act::Mismatch => {
                         // PT2, live: the incarnation named is never refused for its own mark.
@@ -2447,6 +2515,12 @@ fn faithful_keyed() {
     check(KEYED);
 }
 
+/// ... and with a restart that finds output unread.
+#[test]
+fn faithful_drain() {
+    check(DRAIN);
+}
+
 /// ... and with two clients.
 #[test]
 fn faithful_streams() {
@@ -2499,10 +2573,20 @@ fn ended_is_final() {
             signal: None,
         },
         ended.clone(),
+        Phase::Draining {
+            pgid: 5,
+            code: 3,
+            signal: Some(9),
+            at: 7,
+            shell_told: true,
+        },
     ];
     let events = || {
         [
             Ev::Spawned { pgid: 9 },
+            Ev::Drained,
+            Ev::Resume,
+            Ev::Stopped,
             Ev::ShellExit {
                 code: 1,
                 signal: None,
@@ -2574,6 +2658,14 @@ fn ended_is_final() {
                     kernel::step(&mut s, ev.clone());
                     if let Phase::Ended { .. } = before.phase {
                         assert_eq!(s.phase, before.phase, "J4: {ev:?} changed an ended job");
+                    }
+                    if let Phase::Draining { .. } = before.phase {
+                        let want = if matches!(ev, Ev::Drained) {
+                            &ended
+                        } else {
+                            &before.phase
+                        };
+                        assert_eq!(&s.phase, want, "D2: {ev:?} over a withheld end");
                     }
                     assert!(!before.removed || s.removed, "J3: {ev:?} revived a job");
                     assert!(!before.kept() || s.kept(), "J6: {ev:?} un-kept a job");
@@ -2672,8 +2764,8 @@ fn patch_signal_and_stop_say_what_they_did() {
             assert_eq!(act, want, "K3: stop over {:?}", base.phase);
             assert_eq!(
                 s.stop_owed,
-                matches!(base.phase, Phase::Spawning),
-                "S1: only a stop of a spawning job is owed"
+                !matches!(base.phase, Phase::Ended { .. }),
+                "S1: a stop of a job that is not over is owed"
             );
             if let Phase::Spawning = base.phase {
                 // S1: the spawn answers the debt and discharges it.
@@ -2685,7 +2777,6 @@ fn patch_signal_and_stop_say_what_they_did() {
                     },
                     "S1: the spawn of a stopped job kills"
                 );
-                assert!(!s.stop_owed, "S1: the spawn discharges the debt");
             }
             let mut s = base.clone();
             assert_eq!(
@@ -2705,6 +2796,7 @@ fn patch_signal_and_stop_say_what_they_did() {
     feature = "mut_scope_ignored",
     feature = "mut_remove_keeps_entry",
     feature = "mut_end_rewritten",
+    feature = "mut_end_told_before_output",
     feature = "mut_disconnect_kills_kept",
     feature = "mut_stream_follows_key",
     feature = "mut_remove_live",
@@ -2743,6 +2835,7 @@ fn patch_signal_and_stop_say_what_they_did() {
     feature = "mut_stop_ignores_mark",
     feature = "mut_refusal_reason_swapped",
     feature = "mut_stop_owed_dropped",
+    feature = "mut_stop_forgotten_on_restart",
     feature = "mut_op_in_handler"
 ))]
 #[test]
@@ -2775,6 +2868,8 @@ fn the_mutation_turns_its_property_red() {
             "J2: "
         } else if cfg!(feature = "mut_remove_keeps_entry") {
             "J3: "
+        } else if cfg!(feature = "mut_end_told_before_output") {
+            "J4: "
         } else if cfg!(feature = "mut_end_rewritten") {
             // The model's supervisor sends one end; the kernel check names this one.
             let r = std::panic::catch_unwind(ended_is_final);
@@ -2850,13 +2945,24 @@ fn the_mutation_turns_its_property_red() {
             "PT2: "
         } else if cfg!(feature = "mut_refusal_reason_swapped") {
             "PT3: "
+        } else if cfg!(feature = "mut_stop_forgotten_on_restart") {
+            "O2: "
         } else if cfg!(feature = "mut_stop_owed_dropped") {
             "S1: "
         } else {
             unreachable!("a mutation with no property")
         };
     let mut red: Vec<&str> = Vec::new();
-    for m in [DELETE, SLOW, REUSE, SCOPES, IDS, STREAMS, PTY, KEYED] {
+    // A restart's mutations are red where ends are withheld; the others take no restart to show.
+    let configs: &[Jobs] = if cfg!(any(
+        feature = "mut_end_told_before_output",
+        feature = "mut_stop_forgotten_on_restart"
+    )) {
+        &[DRAIN]
+    } else {
+        &[DELETE, SLOW, REUSE, SCOPES, IDS, STREAMS, PTY, KEYED]
+    };
+    for &m in configs {
         // A red run stops when the named property fails: the counterexample is the evidence.
         let named: std::collections::BTreeSet<&'static str> = m
             .properties()
@@ -2912,6 +3018,10 @@ fn production_calls_the_kernel() {
         "Ev::Spawned {",
         "Ev::ShellExit {",
         "Ev::GroupEmpty {",
+        "Ev::Drained",
+        "Ev::Resume",
+        "Ev::Stopped",
+        "kernel::withhold_end(",
         "Ev::Patch {",
         "Ev::Taken",
         "Ev::Push",
@@ -3036,7 +3146,7 @@ fn production_calls_the_kernel() {
     // The only insert is the kernel table's, after `admit` said fresh, under the same lock.
     let at = prod.find("map.insert(").expect("the table insert");
     assert!(
-        prod[..at].rfind(".begin(").is_some_and(|a| at - a < 2600),
+        prod[..at].rfind(".begin(").is_some_and(|a| at - a < 3200),
         "the insert is no longer behind `begin` (admit, with the key's replay)"
     );
 }

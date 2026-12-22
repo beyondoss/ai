@@ -1248,6 +1248,22 @@ async fn read_job(
     Some(read_answer(status, window))
 }
 
+/// How long a stop waits for its row to be saved before it signals: an append takes milliseconds, so this is
+/// room for a busy disk, and under a `kill`'s own 300 ms grace for a stuck one.
+const STOP_SAVE_WAIT: Duration = Duration::from_millis(250);
+
+/// Save that a stop is accepted (S2), without letting the disk hold the signals back: past [`STOP_SAVE_WAIT`]
+/// the save goes on alone and the stop goes ahead.
+async fn save_stop(ctx: &Arc<Ctx>) {
+    let theirs = ctx.clone();
+    let save = tokio::spawn(async move { theirs.save_jobs().await });
+    if cfg!(feature = "mut_stop_waits_for_ledger") {
+        let _ = save.await;
+    } else {
+        let _ = tokio::time::timeout(STOP_SAVE_WAIT, save).await;
+    }
+}
+
 /// `SIGTERM` the jobs (each `(pgid, mark)`), wait up to `grace` for them to empty, `SIGKILL` what is
 /// left, wait up to a second more (jobs `kill`).
 async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
@@ -2145,10 +2161,21 @@ async fn serve_op(
             let stopping: Vec<(proc::Pg, String)> =
                 targets.iter().map(|(_, _, g, m)| (*g, m.clone())).collect();
             // The cells whose processes this stop owes an end: the guard let them through and they were running.
-            let stopped: Vec<(Key, JobCell)> = targets
+            let mut stopped: Vec<(Key, JobCell)> = targets
                 .iter()
                 .map(|(k, c, _, _)| (k.clone(), c.clone()))
                 .collect();
+            // And those over with an end still to tell, which `wait_ended` waits for.
+            stopped.extend(
+                named
+                    .iter()
+                    .filter(|(_, c)| locked(c).k.draining())
+                    .cloned(),
+            );
+            // Saved before anything is signalled: a restart from here on carries the stop out (S2).
+            if !stopping.is_empty() {
+                save_stop(ctx).await;
+            }
             stop_jobs(&stopping, grace).await;
             let mut survivors = Vec::new();
             for (id, c) in &owed {
@@ -2161,6 +2188,15 @@ async fn serve_op(
                 let left = proc::job_members_async(g.id, m).await;
                 if !left.is_empty() {
                     survivors.push(json!({ "id": id, "pids": left }));
+                }
+            }
+            // A stop carried out is owed no longer; one that left a survivor still is (S2).
+            for (k, c) in &stopped {
+                if !survivors
+                    .iter()
+                    .any(|v| v["id"].as_str() == Some(k.1.as_str()))
+                {
+                    kernel::step(&mut locked(c).k, Ev::Stopped);
                 }
             }
             if wipe || job.remove {
@@ -2636,6 +2672,7 @@ async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Dura
             }
         }
         Act::Stop => {
+            save_stop(ctx).await;
             let one = [(pg, jmark.clone())];
             stop_jobs(&one, grace).await;
             let left = proc::job_members_async(pg.id, &jmark).await;
@@ -2643,6 +2680,7 @@ async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Dura
                 ctx.jobs.bump();
                 return Deleted::Survivors(left);
             }
+            kernel::step(&mut locked(&cell).k, Ev::Stopped);
         }
         // Ended: nothing to stop; the removal below counts an ended job.
         Act::Refused { why: Unsent::Ended } => {}
@@ -2853,85 +2891,93 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         Answer(Resp),
         Replay(Key, Option<JobCell>),
     }
-    let gate = {
-        let mut map = locked(&ctx.jobs.map);
-        // The kernel's decision (K1-K5): a key already used for this command replays its job, a key used
-        // for another command is refused, and an id in the table is the claim.
-        let begin = map.begin(
-            &key.0,
-            &key.1,
-            idem.as_ref().map(|i| i.key.as_str()),
-            idem.as_ref().map_or("", |i| i.digest.as_str()),
-        );
-        match begin {
-            Begin::Refuse(Refusal::IdExists) => Gate::Answer(Refused::Exists.resp()),
-            Begin::Refuse(Refusal::KeyReused) => Gate::Answer(Refused::KeyConflict.resp()),
-            Begin::Replay(id) => {
-                let replayed = (job.scope.clone(), id);
-                let cell = map.get(&replayed);
-                Gate::Replay(replayed, cell)
-            }
-            Begin::Start => {
-                // LG1, LG2: under the table's lock, so two starts of one name are not both admitted.
-                let run = admit_name(&map, &key.0, job.name.as_deref());
-                match run {
-                    Err(refused) => Gate::Answer(refused.resp()),
-                    Ok(run) => {
-                        // Until the spawn gives the group, the entry is the claim on the id.
-                        let cell = Arc::new(Mutex::new(Job {
-                            mark: proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed)),
-                            fence: None,
-                            sp: 0,
-                            label: job.label.clone(),
-                            name: job.name.clone(),
-                            run: run.unwrap_or(0),
-                            last: run.is_some(),
-                            retain,
-                            argv: Argv {
-                                command: req.command.clone(),
-                                args: req.args.clone(),
-                            },
-                            out_base: 0,
-                            out_end: 0,
-                            output: output::fresh(retain, ctx),
-                            spool_dir: None,
-                            k: kernel::State::new(epoch(), job.hold, pty),
-                            notify: None,
-                            notify_lost: false,
-                            lost: 0,
-                            notifier: Notifier::default(),
-                            stdin: None,
-                            streams: 0,
-                            idem: idem.clone(),
-                            tombstoned: false,
-                            keeper: None,
-                            pipes_lost: false,
-                            unsynced: false,
-                            unvouched: false,
-                            intent: false,
-                        }));
-                        map.insert(key.clone(), cell.clone());
-                        // The key's record goes in with the entry, under the same lock: no other start sees the id
-                        // without it.
-                        if let Some(i) = &idem {
-                            map.record(Rec {
-                                scope: key.0.clone(),
-                                key: i.key.clone(),
-                                id: key.1.clone(),
-                                digest: i.digest.clone(),
-                            });
+    // Ends with this request owning a new row, or answered. It goes round only when the start it replays was
+    // called off before it spawned (K17).
+    let cell = loop {
+        let gate = {
+            let mut map = locked(&ctx.jobs.map);
+            // The kernel's decision (K1-K5): a key already used for this command replays its job, a key used
+            // for another command is refused, and an id in the table is the claim.
+            let begin = map.begin(
+                &key.0,
+                &key.1,
+                idem.as_ref().map(|i| i.key.as_str()),
+                idem.as_ref().map_or("", |i| i.digest.as_str()),
+            );
+            match begin {
+                Begin::Refuse(Refusal::IdExists) => Gate::Answer(Refused::Exists.resp()),
+                Begin::Refuse(Refusal::KeyReused) => Gate::Answer(Refused::KeyConflict.resp()),
+                Begin::Replay(id) => {
+                    let replayed = (job.scope.clone(), id);
+                    let cell = map.get(&replayed);
+                    Gate::Replay(replayed, cell)
+                }
+                Begin::Start => {
+                    // LG1, LG2: under the table's lock, so two starts of one name are not both admitted.
+                    let run = admit_name(&map, &key.0, job.name.as_deref());
+                    match run {
+                        Err(refused) => Gate::Answer(refused.resp()),
+                        Ok(run) => {
+                            // Until the spawn gives the group, the entry is the claim on the id.
+                            let cell = Arc::new(Mutex::new(Job {
+                                mark: proc::new_job_mark(
+                                    ctx.next_seq.fetch_add(1, Ordering::Relaxed),
+                                ),
+                                fence: None,
+                                sp: 0,
+                                label: job.label.clone(),
+                                name: job.name.clone(),
+                                run: run.unwrap_or(0),
+                                last: run.is_some(),
+                                retain,
+                                argv: Argv {
+                                    command: req.command.clone(),
+                                    args: req.args.clone(),
+                                },
+                                out_base: 0,
+                                out_end: 0,
+                                output: output::fresh(retain, ctx),
+                                spool_dir: None,
+                                k: kernel::State::new(epoch(), job.hold, pty),
+                                notify: None,
+                                notify_lost: false,
+                                lost: 0,
+                                notifier: Notifier::default(),
+                                stdin: None,
+                                streams: 0,
+                                idem: idem.clone(),
+                                tombstoned: false,
+                                keeper: None,
+                                pipes_lost: false,
+                                unsynced: false,
+                                unvouched: false,
+                                intent: false,
+                            }));
+                            map.insert(key.clone(), cell.clone());
+                            // The key's record goes in with the entry, under the same lock: no other start sees the id
+                            // without it.
+                            if let Some(i) = &idem {
+                                map.record(Rec {
+                                    scope: key.0.clone(),
+                                    key: i.key.clone(),
+                                    id: key.1.clone(),
+                                    digest: i.digest.clone(),
+                                });
+                            }
+                            Gate::Run(cell)
                         }
-                        Gate::Run(cell)
                     }
                 }
             }
-        }
-    };
-    let cell = match gate {
-        Gate::Run(cell) => cell,
-        Gate::Answer(resp) => return resp,
-        Gate::Replay(replayed, cell) => {
-            return replay_job(ctx, req, job, replayed, cell).await;
+        };
+        match gate {
+            Gate::Run(cell) => break cell,
+            Gate::Answer(resp) => return resp,
+            Gate::Replay(replayed, cell) => {
+                if let Some(resp) = replay_job(ctx, req, job, replayed, cell).await {
+                    return resp;
+                }
+            }
         }
     };
     let mut claimed = ClaimGuard {
@@ -3318,25 +3364,27 @@ async fn replay_job(
     job: &JobReq,
     key: Key,
     cell: Option<JobCell>,
-) -> Resp {
+) -> Option<Resp> {
     let mut waited = 0;
     let (cell, pgid) = loop {
         let (pgid, ended, removed) = match &cell {
             Some(c) => {
                 let j = locked(c);
-                (j.k.pgid(), j.k.ended(), j.k.removed)
+                (j.k.pgid(), j.k.ended() || j.k.draining(), j.k.removed)
             }
             None => (0, false, true),
         };
         match (kernel::replay_poll(pgid, ended, removed, waited), &cell) {
             // A job a restart found claimed and never spawned is ended with no group: its answer is that.
             (Replied::Answer, Some(c)) => break (c.clone(), pgid),
-            (Replied::Wait, _) => {
+            (Replied::Again, _) => return None,
+            (Replied::Wait, Some(c)) => {
+                fault::point(At::ReplayWait, Who::Mark(&point_mark(c))).await;
                 waited += 1;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             // A refusal, or (never: no job is no group, so the kernel refuses it) an answer with no job: fail closed.
-            _ => return Refused::StartFailed("the job did not start".into()).resp(),
+            _ => return Some(Refused::StartFailed("the job did not start".into()).resp()),
         }
     };
     // The replay answers as the first start did, with the same incarnation's mark and terminal.
@@ -3387,9 +3435,9 @@ async fn replay_job(
             )
             .await;
         });
-        resp
+        Some(resp)
     } else {
-        http::json_response(200, &first)
+        Some(http::json_response(200, &first))
     }
 }
 
@@ -4213,6 +4261,21 @@ async fn supervise_after(
     settle(ctx, cell).await;
 }
 
+/// Tell the end [`recover`] withheld, now that the output's end offset is final. An end never withheld: nothing.
+async fn tell_end(ctx: &Arc<Ctx>, cell: &JobCell, key: &Key) {
+    {
+        let mut j = locked(cell);
+        let Act::Ended { notify, .. } = kernel::step(&mut j.k, Ev::Drained) else {
+            return;
+        };
+        if notify {
+            notify::change(ctx, cell, key, &mut j);
+        }
+    }
+    ctx.jobs.bump();
+    ctx.save_jobs().await;
+}
+
 /// The job's mark, for a point to say which job: read only where there are points.
 fn point_mark(cell: &JobCell) -> String {
     if cfg!(debug_assertions) {
@@ -4296,6 +4359,9 @@ async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) -> bool {
     true
 }
 
+/// The `SIGTERM` grace of a stop carried out again after a restart: a `kill`'s default.
+const RESUMED_GRACE: Duration = Duration::from_millis(300);
+
 /// How many times a restart's sweep of a lost claim's marked processes looks again after a kill.
 const SWEEP_PASSES: usize = 5;
 
@@ -4312,6 +4378,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     // The one bound on everything this start waits for from the keepers it finds: never the disk.
     let asked_by = std::time::Instant::now() + pipes::STARTUP_ASK;
     let saved = ctx.jobs.ledger.load()?;
+    // Stops a previous execd accepted and did not finish.
+    let mut resumed: Vec<(proc::Pg, String)> = Vec::new();
     fault::point_blocking(At::RecoverLoaded, Who::Execd);
     // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
     {
@@ -4429,6 +4497,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     proc::kill_group(pg);
                 }
             }
+            if kernel::step(&mut state, Ev::Resume) == Act::Stop {
+                resumed.push((pg, e.mark.clone()));
+            }
             Some(pg)
         } else {
             None
@@ -4522,6 +4593,12 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         };
         let tail = tail.filter(|_| lost == 0);
         let spool_dir = spool.as_ref().map(|s| s.dir().to_path_buf());
+        // The end is told only with its final offset. A keeper that has not answered, or bytes in the files
+        // past what was read, leave it open: it is withheld until the last read below. Never read here: the
+        // server is not up yet.
+        let unread =
+            spool.is_some() && (keeper.is_some() || tail.as_ref().is_some_and(Tail::behind));
+        kernel::withhold_end(&mut state, unread);
         let cell: JobCell = Arc::new(Mutex::new(Job {
             mark: e.mark.clone(),
             fence: fence_path,
@@ -4655,9 +4732,13 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     let out = locked(&cell).output.clone();
                     out.lock().await.close();
                 }
+                tell_end(&ctx, &cell, &key).await;
                 settle(&ctx, &cell).await;
             });
         }
+    }
+    if !resumed.is_empty() {
+        tokio::spawn(async move { stop_jobs(&resumed, RESUMED_GRACE).await });
     }
     // F5: a job cgroup of this ledger that no entry came back for belongs to a job nobody can find or
     // end: what runs in it is killed and it is removed, so nothing runs unseen.

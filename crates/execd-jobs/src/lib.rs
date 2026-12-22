@@ -339,8 +339,11 @@ pub enum Replied {
     Answer,
     /// The original start has not spawned yet: look again.
     Wait,
-    /// The job never started (it was removed, or the wait ran out): `500`, "the job did not start".
+    /// The wait ran out on a job that never started: `500`, "the job did not start".
     Refuse,
+    /// The original start was called off before it spawned (its client left, or it failed) and its row and key
+    /// are gone: this request starts the job, as if it were the first.
+    Again,
 }
 
 /// K14, K15: what a replay does. `pgid` is the job's group (`0`: none yet), `ended` whether it has ended,
@@ -350,11 +353,14 @@ pub enum Replied {
 ///   whatever else is true of it: the replay never says "did not start" of a job that did.
 /// - K15 (the progress half): a replay waits only while the job is in the table with no group and the wait has not
 ///   run out (`waited < REPLAY_POLLS`, the ranking function), and it refuses only a job that never started: a
-///   replay always ends, in an answer or a refusal.
+///   replay always ends, in an answer, a refusal or a start of its own.
+/// - K17: a replay of a start that left the table without spawning starts the job itself: a client that left is no
+///   failure of the one that asks again.
 pub fn replay_poll(pgid: i32, ended: bool, removed: bool, waited: u32) -> (r: Replied)
     ensures
         (pgid != 0 || ended) ==> r is Answer,
-        (pgid == 0 && !ended && (removed || waited >= REPLAY_POLLS)) ==> r is Refuse,
+        (pgid == 0 && !ended && removed) ==> r is Again,
+        (pgid == 0 && !ended && !removed && waited >= REPLAY_POLLS) ==> r is Refuse,
         (pgid == 0 && !ended && !removed && waited < REPLAY_POLLS) ==> r is Wait,
 {
     if cfg!(feature = "mut_replay_refuses_started") && removed {
@@ -362,6 +368,8 @@ pub fn replay_poll(pgid: i32, ended: bool, removed: bool, waited: u32) -> (r: Re
     }
     if pgid != 0 || ended {
         Replied::Answer
+    } else if removed && !cfg!(feature = "mut_replay_refuses_abandoned") {
+        Replied::Again
     } else if removed {
         Replied::Refuse
     } else if waited >= REPLAY_POLLS && !cfg!(feature = "mut_replay_waits_forever") {
@@ -398,6 +406,16 @@ pub enum Phase {
         signal: Option<i32>,
         at: u64,
         /// The shell's exit was reported first (the group outlived it): a stream says so.
+        shell_told: bool,
+    },
+    /// Ended, found so by a restart, with output not yet read: the end is withheld ([`withhold_end`]), since
+    /// an end is told only with its final offset. [`Ev::Drained`] tells it. Never saved: the ledger's row is
+    /// the end itself.
+    Draining {
+        pgid: i32,
+        code: i32,
+        signal: Option<i32>,
+        at: u64,
         shell_told: bool,
     },
 }
@@ -488,6 +506,7 @@ pub open spec fn pgid_s(s: State) -> i32 {
         Phase::Running { pgid } => pgid,
         Phase::Exited { pgid, .. } => pgid,
         Phase::Ended { pgid, .. } => pgid,
+        Phase::Draining { pgid, .. } => pgid,
     }
 }
 
@@ -496,6 +515,7 @@ pub open spec fn shell_code_s(s: State) -> Option<i32> {
     match s.phase {
         Phase::Ended { code, shell_told, .. } => if shell_told { Some(code) } else { None },
         Phase::Exited { code, .. } => Some(code),
+        Phase::Draining { code, shell_told, .. } => if shell_told { Some(code) } else { None },
         Phase::Spawning => None,
         Phase::Running { .. } => None,
     }
@@ -546,6 +566,7 @@ impl State {
             Phase::Running { pgid } => *pgid,
             Phase::Exited { pgid, .. } => *pgid,
             Phase::Ended { pgid, .. } => *pgid,
+            Phase::Draining { pgid, .. } => *pgid,
         }
     }
 
@@ -555,6 +576,16 @@ impl State {
     {
         match &self.phase {
             Phase::Ended { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn draining(&self) -> (r: bool)
+        ensures
+            r == (self.phase is Draining),
+    {
+        match &self.phase {
+            Phase::Draining { .. } => true,
             _ => false,
         }
     }
@@ -573,12 +604,17 @@ impl State {
     pub fn named(&self) -> (r: (Named, Option<i32>))
         ensures
             (self.phase is Ended) == (r.0 is Ended),
-            (self.phase is Exited) == (r.0 is Exited),
-            r.1 is Some <==> (self.phase is Ended || self.phase is Exited),
+            (self.phase is Exited || (self.phase is Draining && self.phase->Draining_shell_told)) == (r.0 is Exited),
+            r.1 is Some <==> (self.phase is Ended || r.0 is Exited),
     {
         match &self.phase {
             Phase::Ended { code, .. } => (Named::Ended, Some(*code)),
             Phase::Exited { code, .. } => (Named::Exited, Some(*code)),
+            Phase::Draining { code, shell_told, .. } => if *shell_told {
+                (Named::Exited, Some(*code))
+            } else {
+                (Named::Running, None)
+            },
             Phase::Spawning => (Named::Running, None),
             Phase::Running { .. } => (Named::Running, None),
         }
@@ -589,6 +625,7 @@ impl State {
         match &self.phase {
             Phase::Ended { signal, .. } => *signal,
             Phase::Exited { signal, .. } => *signal,
+            Phase::Draining { signal, shell_told, .. } => if *shell_told { *signal } else { None },
             Phase::Spawning => None,
             Phase::Running { .. } => None,
         }
@@ -617,6 +654,7 @@ impl State {
         match &self.phase {
             Phase::Ended { code, shell_told, .. } => if *shell_told { Some(*code) } else { None },
             Phase::Exited { code, .. } => Some(*code),
+            Phase::Draining { code, shell_told, .. } => if *shell_told { Some(*code) } else { None },
             Phase::Spawning => None,
             Phase::Running { .. } => None,
         }
@@ -657,6 +695,12 @@ impl State {
 pub enum Ev {
     /// The process is spawned; its group is `pgid`.
     Spawned { pgid: i32 },
+    /// A withheld end's output is all read, or declared lost: tell the end.
+    Drained,
+    /// The processes an accepted stop was to end are gone, none surviving: nothing is owed it.
+    Stopped,
+    /// A restart adopted the job: a stop accepted before it, and not carried out, is owed still.
+    Resume,
     /// The shell exited and its group is not empty.
     ShellExit { code: i32, signal: Option<i32> },
     /// The group is empty and the pumps have drained: the end is observable. `now` is the shell's
@@ -776,7 +820,8 @@ pub open spec fn phase_rank(p: Phase) -> int {
         Phase::Spawning => 0,
         Phase::Running { .. } => 1,
         Phase::Exited { .. } => 2,
-        Phase::Ended { .. } => 3,
+        Phase::Draining { .. } => 3,
+        Phase::Ended { .. } => 4,
     }
 }
 
@@ -784,6 +829,10 @@ pub open spec fn phase_rank(p: Phase) -> int {
 /// observed empty (J7, L1).
 pub open spec fn removable(old: State, ev: Ev) -> bool {
     ev is Remove && ((ev->Remove_ended_counts && old.phase is Ended)
+        // D3: a withheld end's processes are gone, whatever its group's number names now.
+        || old.phase is Draining
+        // K9: an end with no group (a start a restart answered as lost) has no process to observe.
+        || (old.phase is Ended && pgid_s(old) == 0)
         || (pgid_s(old) != 0 && ev->Remove_empty))
 }
 
@@ -796,16 +845,54 @@ pub open spec fn notify_after(had: bool, n: Notify) -> bool {
     }
 }
 
+/// The job's processes are gone: its end is told, or withheld.
+pub open spec fn over(p: Phase) -> bool {
+    p is Ended || p is Draining
+}
+
+/// The end a withheld end tells.
+pub open spec fn told(p: Phase) -> Phase {
+    match p {
+        Phase::Draining { pgid, code, signal, at, shell_told } => Phase::Ended { pgid, code, signal, at, shell_told },
+        _ => p,
+    }
+}
+
+/// D1: an end a restart found (`s` ended) with output not yet read (`unread`) is withheld; nothing else is
+/// touched. What it withholds is exactly the end ([`told`]), so [`Ev::Drained`] gives the job back.
+pub fn withhold_end(s: &mut State, unread: bool)
+    ensures
+        unread && old(s).phase is Ended ==> final(s).phase is Draining,
+        !(unread && old(s).phase is Ended) ==> *final(s) == *old(s),
+        told(final(s).phase) == told(old(s).phase),
+        *final(s) == (State { phase: final(s).phase, ..*old(s) }),
+{
+    if unread && !cfg!(feature = "mut_end_told_before_output") {
+        if let Phase::Ended { pgid, code, signal, at, shell_told } = s.phase {
+            s.phase = Phase::Draining { pgid, code, signal, at, shell_told };
+        }
+    }
+}
+
 /// What `step` promises about the job's life: J4 (an ended job never changes), one way only, final
 /// `removed`, `Kept` never back to `Held` (J6), and each phase change is its own event's.
 pub open spec fn post_life(old: State, ev: Ev, s: State) -> bool {
     // J4: ended is final (code, signal, time and shell_told included).
     &&& (old.phase is Ended ==> s.phase == old.phase)
-    // S1: a stop of a spawning job is owed until the spawn answers it, and only such a stop owes one.
-    &&& (s.stop_owed == ((old.stop_owed && !(ev is Spawned && old.phase is Spawning))
-        || (ev is Stop && ev->Stop_mark_ok && old.phase is Spawning)))
+    // S1, S2: an accepted stop stays owed until it is carried out or the job's end is seen: the spawn of a
+    // spawning job answers it, and a restart that adopts the job carries it out again. Only an accepted stop
+    // owes one.
+    &&& (s.stop_owed == ((old.stop_owed
+        && !(ev is GroupEmpty && (old.phase is Running || old.phase is Exited))
+        && !(ev is Stopped && !(old.phase is Spawning)))
+        || (ev is Stop && ev->Stop_mark_ok && !over(old.phase))))
     &&& phase_rank(old.phase) <= phase_rank(s.phase)
-    &&& (s.phase != old.phase ==> (ev is Spawned || ev is ShellExit || ev is GroupEmpty))
+    &&& (s.phase != old.phase ==> (ev is Spawned || ev is ShellExit || ev is GroupEmpty || ev is Drained))
+    // D2: a withheld end is told only by `Drained`, and exactly as it was withheld.
+    &&& (old.phase is Draining && ev is Drained ==> s.phase == told(old.phase))
+    &&& (old.phase is Draining && !(ev is Drained) ==> s.phase == old.phase)
+    &&& (!(old.phase is Draining) && ev is Drained ==> s.phase == old.phase)
+    &&& (s.phase is Draining ==> old.phase is Draining)
     &&& (old.phase is Spawning && ev is Spawned ==> s.phase == (Phase::Running { pgid: ev->Spawned_pgid }))
     &&& (!(old.phase is Spawning) && ev is Spawned ==> s.phase == old.phase)
     &&& (old.phase is Running && ev is ShellExit ==> s.phase == (Phase::Exited {
@@ -879,7 +966,11 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     &&& (ev is Taken ==> act == (Act::Release { close_term: old.term is Open }))
     &&& ((old.phase is Running || old.phase is Exited) && ev is GroupEmpty
         ==> act == (Act::Ended { notify: !old.removed, close_term: old.term is Open }))
-    &&& ((old.phase is Spawning || old.phase is Ended) && ev is GroupEmpty ==> act is Nothing)
+    &&& (over(old.phase) && ev is GroupEmpty ==> act is Nothing)
+    &&& (old.phase is Spawning && ev is GroupEmpty ==> act is Nothing)
+    // D2: telling a withheld end owes what an end owes.
+    &&& (old.phase is Draining && ev is Drained ==> act == (Act::Ended { notify: !old.removed, close_term: false }))
+    &&& (!(old.phase is Draining) && ev is Drained ==> act is Nothing)
     &&& (old.phase is Running && ev is ShellExit ==> act is Exited)
     &&& (!(old.phase is Running) && ev is ShellExit ==> act is Nothing)
     // K1: a patch owes notify's kernel a feed exactly when it touched `notify`: a patch that leaves the
@@ -888,7 +979,7 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     // J6: only a held start's connection, with nobody having kept the job, and the job still
     // running, kills; a kept job never dies with a client.
     &&& (act is Kill ==> ((ev is Disconnect && ev->Disconnect_hold && old.claim is Held
-        && !(old.phase is Ended) && act->Kill_pgid == pgid_s(old))
+        && !over(old.phase) && act->Kill_pgid == pgid_s(old))
         || (ev is Spawned && old.phase is Spawning && old.stop_owed && act->Kill_pgid == ev->Spawned_pgid)))
     // S1: the spawn of a job whose stop is owed kills its group at once, the group and every process that
     // carries its mark: the job never runs on.
@@ -898,7 +989,7 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     // carries its mark; a terminal's session is one such (a shell puts each command in a group of its own).
     &&& (act is Kill ==> act->Kill_marked)
     &&& (ev is Disconnect ==> ((act is Kill) <==> (ev->Disconnect_hold && old.claim is Held
-        && !(old.phase is Ended))))
+        && !over(old.phase))))
     &&& (old.claim is Kept && ev is Disconnect ==> !(act is Kill))
     // J7 and L1: `Take` exactly when the job may leave; an ended job always may (when `remove`
     // counts it), whatever its group's number names now.
@@ -906,24 +997,26 @@ pub open spec fn post_act(old: State, ev: Ev, act: Act) -> bool {
     &&& (ev is Remove ==> ((act is Take) <==> removable(old, ev)))
     &&& (ev is Remove && ev->Remove_ended_counts && old.phase is Ended ==> act is Take)
     // J8: a group is signalled only while the job has one and has not ended.
-    &&& (act is Signal ==> (ev is Signal && !(old.phase is Ended) && pgid_s(old) != 0))
-    &&& (ev is Signal ==> ((act is Signal) <==> (!(old.phase is Ended) && pgid_s(old) != 0)))
+    &&& (act is Signal ==> (ev is Signal && !over(old.phase) && pgid_s(old) != 0))
+    &&& (ev is Signal ==> ((act is Signal) <==> (!over(old.phase) && pgid_s(old) != 0)))
     // K3: a signal that reaches nothing says why: the job ended, or it has no group yet.
     &&& (ev is Signal && !(act is Signal) ==> act == (Act::Refused {
-        why: if old.phase is Ended { Unsent::Ended } else { Unsent::Absent },
+        why: if over(old.phase) { Unsent::Ended } else { Unsent::Absent },
     }))
     // K2: a stop is of the incarnation named: another's mark stops nothing (and says so), whatever its
     // phase; this one's stops unless it has ended, and then says why.
     &&& (ev is Stop && !ev->Stop_mark_ok ==> act is Mismatch)
     // S1: a stop of a spawning job has no group to signal: it is owed, not refused and not lost.
-    &&& (ev is Stop && ev->Stop_mark_ok ==> (if old.phase is Ended {
+    &&& (ev is Stop && ev->Stop_mark_ok ==> (if over(old.phase) {
         act == (Act::Refused { why: Unsent::Ended })
     } else if old.phase is Spawning {
         act is StopOwed
     } else {
         act is Stop
     }))
-    &&& (act is Stop ==> (ev is Stop && ev->Stop_mark_ok && !(old.phase is Spawning)))
+    &&& (act is Stop ==> ((ev is Stop && ev->Stop_mark_ok && !(old.phase is Spawning)) || ev is Resume))
+    // S2: an adopted job with a stop owed is stopped, and no other is by a restart.
+    &&& (ev is Resume ==> ((act is Stop) <==> (old.stop_owed && (old.phase is Running || old.phase is Exited))))
     &&& (act is StopOwed ==> (ev is Stop && ev->Stop_mark_ok && old.phase is Spawning))
     &&& (act is Mismatch ==> (ev is Stop && !ev->Stop_mark_ok))
     &&& (act is Refused ==> (ev is Signal || ev is Stop))
@@ -986,9 +1079,7 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
                 }
                 s.phase = Phase::Running { pgid };
                 // S1: a stop asked while the job was spawning is answered now: kill the group, whatever else.
-                // The debt is paid: nothing later reads it.
                 let owed = s.stop_owed && !cfg!(feature = "mut_stop_owed_dropped");
-                s.stop_owed = false;
                 if let Term::Open { size, applied } = s.term {
                     s.term = Term::Open { size, applied: true };
                     if !applied && !owed {
@@ -1009,6 +1100,32 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
                 Act::Nothing
             }
         },
+        Ev::Stopped => {
+            if let Phase::Spawning = s.phase {
+            } else {
+                s.stop_owed = false;
+            }
+            Act::Nothing
+        },
+        Ev::Resume => {
+            let adopted = match s.phase {
+                Phase::Running { .. } | Phase::Exited { .. } => true,
+                _ => false,
+            };
+            if adopted && s.stop_owed && !cfg!(feature = "mut_stop_forgotten_on_restart") {
+                Act::Stop
+            } else {
+                Act::Nothing
+            }
+        },
+        Ev::Drained => {
+            if let Phase::Draining { pgid, code, signal, at, shell_told } = s.phase {
+                s.phase = Phase::Ended { pgid, code, signal, at, shell_told };
+                Act::Ended { notify: !s.removed, close_term: false }
+            } else {
+                Act::Nothing
+            }
+        },
         Ev::GroupEmpty { code, signal, now } => {
             let (pgid, shell_told) = match s.phase {
                 Phase::Running { pgid } => (pgid, false),
@@ -1020,8 +1137,11 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
                     (pgid, shell_told)
                 },
                 Phase::Spawning => return Act::Nothing,
+                Phase::Draining { .. } => return Act::Nothing,
             };
             s.phase = Phase::Ended { pgid, code, signal, at: now, shell_told };
+            // The job is over: no stop is owed it.
+            s.stop_owed = false;
             let mut close_term = false;
             if let Term::Open { size, .. } = s.term {
                 if !cfg!(feature = "mut_end_keeps_terminal") {
@@ -1066,10 +1186,11 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
             }
         },
         Ev::Signal => {
-            let running = !s.ended() && s.pgid() != 0;
+            let gone = s.ended() || s.draining();
+            let running = !gone && s.pgid() != 0;
             if running || cfg!(feature = "mut_signal_ended") && s.pgid() != 0 {
                 Act::Signal
-            } else if s.ended() != cfg!(feature = "mut_refusal_reason_swapped") {
+            } else if gone != cfg!(feature = "mut_refusal_reason_swapped") {
                 Act::Refused { why: Unsent::Ended }
             } else {
                 Act::Refused { why: Unsent::Absent }
@@ -1078,18 +1199,20 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
         Ev::Stop { mark_ok } => {
             if !mark_ok && !cfg!(feature = "mut_stop_ignores_mark") {
                 Act::Mismatch
-            } else if s.ended() {
+            } else if s.ended() || s.draining() {
                 Act::Refused { why: Unsent::Ended }
             } else if let Phase::Spawning = s.phase {
                 s.stop_owed = true;
                 Act::StopOwed
             } else {
+                s.stop_owed = true;
                 Act::Stop
             }
         },
         Ev::Remove { empty, ended_counts } => {
             let ended = ended_counts && s.ended() && !cfg!(feature = "mut_ended_not_removable");
-            if ended || (s.pgid() != 0 && empty) || cfg!(feature = "mut_remove_live") {
+            let lost = s.ended() && s.pgid() == 0 && !cfg!(feature = "mut_lost_job_not_removable");
+            if ended || lost || s.draining() || (s.pgid() != 0 && empty) || cfg!(feature = "mut_remove_live") {
                 Act::Take
             } else {
                 Act::Nothing
@@ -1097,7 +1220,7 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
         },
         Ev::Disconnect { hold } => {
             let kept = s.kept() && !cfg!(feature = "mut_disconnect_kills_kept");
-            if hold && !kept && !s.ended() {
+            if hold && !kept && !s.ended() && !s.draining() {
                 let terminal = match s.term {
                     Term::No => false,
                     _ => true,
@@ -1155,6 +1278,7 @@ pub open spec fn end_rank(p: Phase) -> int {
         Phase::Spawning => 2,
         Phase::Running { .. } => 1,
         Phase::Exited { .. } => 1,
+        Phase::Draining { .. } => 1,
         Phase::Ended { .. } => 0,
     }
 }
@@ -1165,6 +1289,8 @@ pub open spec fn end_rank(p: Phase) -> int {
 pub open spec fn fair_end(old: State, ev: Ev) -> bool {
     (old.phase is Spawning && ev is Spawned)
     || ((old.phase is Running || old.phase is Exited) && ev is GroupEmpty)
+    // F4: the read of a withheld end's output finishes: it gives up on what it cannot read (TR5).
+    || (old.phase is Draining && ev is Drained)
 }
 
 /// L1, the end half: every fair step lowers `end_rank` (strictly, until zero), so a job ends in at
@@ -1319,6 +1445,8 @@ pub fn alive_in_boot(same_boot: bool, os_alive: bool) -> (r: bool)
 pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> (r: (State, Recovery, Sweep))
     ensures
         s.phase is Ended ==> (r.1 is Restore && r.0 == State { term: term_closed(s.term), ..s }),
+        // A withheld end is never saved; given one, it is the end it withholds.
+        s.phase is Draining ==> (r.1 is Restore && r.0 == State { phase: told(s.phase), term: term_closed(s.term), ..s }),
         (!s.removed && (s.phase is Running || s.phase is Exited) && alive) ==> (r.1 is Adopt && r.0 == State {
             term: term_adopted(s.term, keeper),
             ..s
@@ -1332,6 +1460,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                 shell_told: false,
             },
             term: term_closed(s.term),
+            stop_owed: false,
             ..s
         }),
         (!s.removed && s.phase is Exited && !alive) ==> (r.1 is Restore && r.0 == State {
@@ -1343,9 +1472,10 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                 shell_told: true,
             },
             term: term_closed(s.term),
+            stop_owed: false,
             ..s
         }),
-        ((s.phase is Spawning && !keyed) || (s.removed && !(s.phase is Ended))) ==> r.1 is Drop,
+        ((s.phase is Spawning && !keyed) || (s.removed && !over(s.phase))) ==> r.1 is Drop,
         // K9: the saved intent of a keyed start that never got its group (a crash between the claim and the spawn's
         // save) comes back as a job that ended with the lost status: in the table, never spawning again, its key's
         // record kept (`keeps_record`). The retry replays it; no restart sequence runs the command twice.
@@ -1435,6 +1565,11 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
             },
             Sweep::Nothing,
         ),
+        Phase::Draining { pgid, code, signal, at, shell_told } => (
+            State { phase: Phase::Ended { pgid, code, signal, at, shell_told }, claim, seen, removed, started, term: closed, notify, stop_owed },
+            Recovery::Restore,
+            Sweep::Nothing,
+        ),
         Phase::Running { pgid } => {
             if removed {
                 (State { phase: Phase::Running { pgid }, claim, seen, removed, started, term, notify, stop_owed }, Recovery::Drop, Sweep::Nothing)
@@ -1450,7 +1585,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                         started,
                         term: closed,
                         notify,
-                        stop_owed,
+                        stop_owed: false,
                     },
                     Recovery::Restore,
                     Sweep::Nothing,
@@ -1479,7 +1614,7 @@ pub fn recover(s: State, alive: bool, keeper: Keeper, now: u64, keyed: bool) -> 
                         started,
                         term: closed,
                         notify,
-                        stop_owed,
+                        stop_owed: false,
                     },
                     Recovery::Restore,
                     Sweep::Nothing,
@@ -1500,6 +1635,7 @@ pub open spec fn recover_spec(s: State, alive: bool, keeper: Keeper, now: u64, k
             }
         },
         Phase::Ended { .. } => (State { term: term_closed(s.term), ..s }, Recovery::Restore),
+        Phase::Draining { .. } => (State { phase: told(s.phase), term: term_closed(s.term), ..s }, Recovery::Restore),
         Phase::Running { pgid } => {
             if s.removed {
                 (s, Recovery::Drop)
@@ -1516,6 +1652,7 @@ pub open spec fn recover_spec(s: State, alive: bool, keeper: Keeper, now: u64, k
                             shell_told: false,
                         },
                         term: term_closed(s.term),
+                        stop_owed: false,
                         ..s
                     },
                     Recovery::Restore,
@@ -1528,7 +1665,7 @@ pub open spec fn recover_spec(s: State, alive: bool, keeper: Keeper, now: u64, k
             } else if alive {
                 (State { term: term_adopted(s.term, keeper), ..s }, Recovery::Adopt)
             } else {
-                (State { phase: Phase::Ended { pgid, code, signal, at: now, shell_told: true }, term: term_closed(s.term), ..s }, Recovery::Restore)
+                (State { phase: Phase::Ended { pgid, code, signal, at: now, shell_told: true }, term: term_closed(s.term), stop_owed: false, ..s }, Recovery::Restore)
             }
         },
     }

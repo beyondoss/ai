@@ -237,6 +237,11 @@ impl Cell {
         match self.st.phase {
             jk::Phase::Spawning | jk::Phase::Running { .. } => Phase::Running,
             jk::Phase::Exited { .. } => Phase::Exited,
+            // An end a restart found and has not told: listed as `State::named` lists it.
+            jk::Phase::Draining {
+                shell_told: true, ..
+            } => Phase::Exited,
+            jk::Phase::Draining { .. } => Phase::Running,
             jk::Phase::Ended { .. } => Phase::Ended,
         }
     }

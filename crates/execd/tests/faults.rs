@@ -1481,3 +1481,82 @@ async fn a_rest_delete_whose_client_leaves_during_the_grace_still_deletes() {
     .await;
     assert_no_panic(&e);
 }
+
+// ---- a stop does not wait for the disk ----
+
+/// Start the three jobs a stop is tried on, each ignoring `SIGTERM`, and give their groups.
+async fn stop_victims(e: &Execd) -> Vec<i32> {
+    let mut groups = Vec::new();
+    for id in ["kill", "delete", "kill-remove"] {
+        let a = start_job(e, id, "trap '' TERM; while :; do sleep 0.1; done").await;
+        assert_eq!(a.status, 200);
+        groups.push(i32::try_from(a.json()["started"].as_i64().unwrap()).unwrap());
+    }
+    groups
+}
+
+/// A kill, a `DELETE` and a kill with `remove`, sent and not waited for: an answer may wait for the disk, the
+/// signals do not.
+async fn stops_reach_their_jobs(e: &Execd, groups: &[i32]) {
+    let to = addr(e);
+    let kill = |id: &str, remove: bool| {
+        let body = job_op(json!({ "op": "kill", "ids": [id], "grace_ms": 100, "remove": remove }));
+        tokio::spawn(async move { post(to, &[], &body).await })
+    };
+    let delete = format!("/v1/jobs/delete?scope={SCOPE}&grace_ms=100");
+    let sent = [
+        kill("kill", false),
+        tokio::spawn(async move { send(to, "DELETE", &delete, &[], b"").await }),
+        kill("kill-remove", true),
+    ];
+    until("every stopped job's processes to end", || async {
+        groups.iter().all(|&g| {
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(g), None)
+                == Err(nix::errno::Errno::ESRCH)
+        })
+    })
+    .await;
+    drop(sent);
+}
+
+/// The ledger's disk hangs a write: a stop saves what it owes for a bounded time and signals all the same.
+/// Red under `mut_stop_waits_for_ledger`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_its_job_while_the_ledger_write_hangs() {
+    let state = tempfile::tempdir().unwrap();
+    let points = Points::new();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let groups = stop_victims(&e).await;
+    points.hold("ledger.append");
+    stops_reach_their_jobs(&e, &groups).await;
+    points.release("ledger.append");
+}
+
+/// Every disk-writer turn is held by a stuck batch: the same. Red under `mut_stop_waits_for_ledger`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_reaches_its_job_while_every_disk_turn_is_held() {
+    let state = tempfile::tempdir().unwrap();
+    let gate = Gate::answering();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[gate.env()],
+    );
+    let groups = stop_victims(&e).await;
+    gate.close();
+    for i in 0..execd::DISK_WRITERS {
+        assert_eq!(
+            start_job(&e, &format!("busy{i}"), CHATTER).await.status,
+            200
+        );
+    }
+    until("every turn held by a stuck batch", || async {
+        gate.held() == execd::DISK_WRITERS
+    })
+    .await;
+    stops_reach_their_jobs(&e, &groups).await;
+    gate.open();
+    wipe(&e).await;
+}

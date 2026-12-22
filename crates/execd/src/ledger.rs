@@ -153,6 +153,9 @@ pub(crate) struct Entry {
     /// Bytes at the end of the output that could not be read from the spool; 0 for none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lost: u64,
+    /// A stop of it was accepted (`State::stop_owed`): a restart that finds its group alive carries it out.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop: bool,
 }
 
 /// The kernel's id of this boot (`/proc/sys/kernel/random/boot_id`), read once; `EXECD_BOOT_ID` stands in for
@@ -362,7 +365,15 @@ impl Entry {
             Phase::Exited { pgid, code, signal } => {
                 (Saved::Exited, pgid, Some(code), signal, None, None)
             }
+            // A withheld end is saved as the end it is.
             Phase::Ended {
+                pgid,
+                code,
+                signal,
+                at,
+                shell_told,
+            }
+            | Phase::Draining {
                 pgid,
                 code,
                 signal,
@@ -404,6 +415,7 @@ impl Entry {
             told,
             kept,
             seen: k.seen,
+            stop: k.stop_owed,
             started: k.started,
             spool: spool.map(|p| p.to_string_lossy().into_owned()),
             out,
@@ -494,7 +506,7 @@ impl Entry {
             },
             // The ledger holds no notify target: a restored job has none (the host `keep`s again).
             notify: false,
-            stop_owed: false,
+            stop_owed: self.stop,
         }
     }
 }
