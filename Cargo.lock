@@ -562,6 +562,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "beyond-execd-sim-run"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "beyond-execd",
+ "beyond-execd-sim",
+ "beyond-test-support",
+ "clap",
+ "nix 0.31.4",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tar",
+ "tokio",
+]
+
+[[package]]
 name = "beyond-execd-wire"
 version = "0.1.0"
 dependencies = [

@@ -224,6 +224,9 @@ pub struct Row {
     pub run: String,
     /// `None` while it runs; `Some(-1)` says the status was lost.
     pub ended: Option<i32>,
+    /// The row says the callback the job owed was lost.
+    #[serde(default)]
+    pub notify_lost: bool,
 }
 
 /// A line of a job's output, without its newline.

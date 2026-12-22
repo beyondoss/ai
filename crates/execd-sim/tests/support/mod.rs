@@ -140,6 +140,7 @@ impl H {
         let rows = rows
             .iter()
             .map(|(run, ended)| Row {
+                notify_lost: false,
                 run: (*run).into(),
                 ended: *ended,
             })

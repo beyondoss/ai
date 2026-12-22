@@ -1,0 +1,495 @@
+//! Many plans at once, and what they add up to: reach, the sweep, random seeds, the hunt for a bug put
+//! back, replay and shrinking.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use execd::__points::{DIE, FAIL, SHORT, TABLE};
+use execd_sim::coverage::Coverage;
+use execd_sim::generate::generate;
+use execd_sim::history::{Event, History, PointFault};
+use execd_sim::ops::OpKind;
+use execd_sim::oracle::{Verdict, judge};
+use execd_sim::plan::{Act, Plan};
+use execd_sim::sweep::{Combo, Outside, PointTable, Reach, Strike, combos, plan, unswept};
+use tokio::task::JoinSet;
+
+use crate::director::{Config, Notes, Outcome, run};
+
+/// Every point of execd and the faults its row allows. Knobs are not points.
+pub fn table() -> PointTable {
+    TABLE
+        .iter()
+        .filter(|r| r.words & DIE != 0)
+        .map(|r| {
+            let mut faults = BTreeSet::from([PointFault::Hold, PointFault::Die, PointFault::Leave]);
+            if r.words & FAIL != 0 {
+                faults.extend([PointFault::Fail, PointFault::Full]);
+            }
+            if r.words & SHORT != 0 {
+                faults.insert(PointFault::Partial);
+            }
+            (r.name.to_string(), faults)
+        })
+        .collect()
+}
+
+pub struct Campaign {
+    pub cfg: Arc<Config>,
+    /// Plans run at once.
+    pub jobs: usize,
+    /// Where failures are written.
+    pub out: PathBuf,
+    pub runs: Arc<AtomicU64>,
+}
+
+pub struct Ran {
+    pub name: String,
+    pub plan: Plan,
+    pub result: Result<(Outcome, Verdict), String>,
+}
+
+/// A violation with its particulars left out, so that the same bug found twice is one.
+pub fn signature(promise: &str, what: &str) -> String {
+    let mut shape = String::new();
+    for word in what.split_whitespace() {
+        let word = if word.chars().any(|c| c.is_ascii_digit()) {
+            "#"
+        } else {
+            word
+        };
+        shape.push(' ');
+        shape.push_str(word);
+    }
+    shape.truncate(90);
+    format!("{promise}{shape}")
+}
+
+/// What went wrong around the run, so that a bug that needs no fault is told from one that needs one.
+fn context(history: &History) -> String {
+    let mut seen = BTreeSet::new();
+    for e in &history.events {
+        match e {
+            Event::Fault(f) => {
+                let name = serde_json::to_value(f).unwrap_or_default();
+                seen.insert(name.as_str().map_or_else(
+                    || {
+                        name.as_object()
+                            .and_then(|o| o.keys().next().cloned())
+                            .unwrap_or_default()
+                    },
+                    str::to_string,
+                ));
+            }
+            Event::Injected { fault, .. } => {
+                seen.insert(format!("{fault:?}"));
+            }
+            _ => {}
+        }
+    }
+    seen.into_iter().collect::<Vec<_>>().join(",")
+}
+
+pub fn signatures(history: &History, v: &Verdict) -> BTreeSet<String> {
+    let context = context(history);
+    v.violations
+        .iter()
+        .map(|v| {
+            format!(
+                "{} [{context}]",
+                signature(&format!("{:?}", v.promise), &v.what)
+            )
+        })
+        .collect()
+}
+
+impl Campaign {
+    fn sim(&self) -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            self.runs.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    pub async fn one(cfg: Arc<Config>, sim: String, name: String, plan: Plan) -> Ran {
+        let result = match run(&plan, &cfg, &sim).await {
+            Ok(outcome) => {
+                let verdict = judge(&outcome.history);
+                Ok((outcome, verdict))
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        Ran { name, plan, result }
+    }
+
+    /// Run the plans `next` gives, several at once, until it gives none or `each` says stop.
+    pub async fn each(
+        &self,
+        mut next: impl FnMut(&Coverage) -> Option<(String, Plan)>,
+        mut each: impl FnMut(Ran) -> bool,
+    ) -> Coverage {
+        let mut tried = Coverage::default();
+        let mut set = JoinSet::new();
+        let mut stop = false;
+        loop {
+            while !stop && set.len() < self.jobs {
+                let Some((name, plan)) = next(&tried) else {
+                    break;
+                };
+                set.spawn(Self::one(self.cfg.clone(), self.sim(), name, plan));
+            }
+            let Some(done) = set.join_next().await else {
+                return tried;
+            };
+            let Ok(ran) = done else {
+                eprintln!(
+                    "a run of the director panicked: {done:?}",
+                    done = done.err()
+                );
+                std::process::exit(crate::DIRECTOR);
+            };
+            if let Ok((outcome, _)) = &ran.result {
+                tried.record(&ran.plan, &outcome.history);
+            }
+            stop |= each(ran);
+        }
+    }
+
+    /// Write a failing run's plan, history and verdict, and say where.
+    pub fn keep(&self, ran: &Ran) -> std::io::Result<PathBuf> {
+        let dir = self.out.join(ran.name.replace(['/', ' '], "_"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("plan.json"),
+            ran.plan.to_json().map_err(std::io::Error::other)?,
+        )?;
+        match &ran.result {
+            Ok((outcome, verdict)) => {
+                std::fs::write(
+                    dir.join("history.json"),
+                    outcome.history.to_json().map_err(std::io::Error::other)?,
+                )?;
+                std::fs::write(dir.join("execd.log"), &outcome.log)?;
+                std::fs::write(
+                    dir.join("verdict.txt"),
+                    format!("{}\n{:#?}\n", text(verdict), outcome.notes),
+                )?;
+            }
+            Err(e) => std::fs::write(dir.join("verdict.txt"), e)?,
+        }
+        Ok(dir)
+    }
+}
+
+pub fn text(v: &Verdict) -> String {
+    let mut out = String::new();
+    for x in &v.violations {
+        out.push_str(&format!(
+            "broke {:?}: {} (events {:?})\n",
+            x.promise, x.what, x.events
+        ));
+    }
+    for (p, what) in &v.too_ambiguous {
+        out.push_str(&format!("too ambiguous {p:?}: {what}\n"));
+    }
+    for p in &v.not_judged {
+        out.push_str(&format!("not judged {p:?}\n"));
+    }
+    for m in &v.malformed {
+        out.push_str(&format!("malformed: {m}\n"));
+    }
+    if out.is_empty() {
+        out.push_str("every promise held\n");
+    }
+    out
+}
+
+/// What a set of runs came to.
+#[derive(Default)]
+pub struct Tally {
+    pub plans: u64,
+    pub broken: BTreeMap<String, (u64, PathBuf, String)>,
+    pub director: Vec<String>,
+    pub not_judged: BTreeMap<String, u64>,
+    pub stalled: u64,
+    /// Where a few of the runs that stalled are.
+    stalls: Vec<PathBuf>,
+    pub ambiguous: BTreeMap<String, u64>,
+    pub unreached: BTreeMap<String, u64>,
+    pub not_applied: BTreeMap<String, u64>,
+    pub unfenced: bool,
+}
+
+impl Tally {
+    fn notes(&mut self, notes: &Notes) {
+        self.stalled += u64::from(!notes.stalled.is_empty());
+        for (_, p) in &notes.ambiguous {
+            *self.ambiguous.entry(p.clone()).or_default() += 1;
+        }
+        for (_, p) in &notes.unreached {
+            *self.unreached.entry(p.clone()).or_default() += 1;
+        }
+        for what in &notes.not_applied {
+            *self.not_applied.entry(what.clone()).or_default() += 1;
+        }
+        self.unfenced |= !notes.fenced;
+    }
+
+    /// Count one run; write it down if it is the first of its kind. Returns the signatures it broke.
+    pub fn take(&mut self, c: &Campaign, ran: &Ran) -> BTreeSet<String> {
+        self.plans += 1;
+        // Every run's files, for a look at one that broke nothing.
+        if std::env::var_os("SIM_KEEP").is_some() {
+            let _ = c.keep(ran);
+        }
+        let (outcome, verdict) = match &ran.result {
+            Ok(x) => x,
+            Err(e) => {
+                let dir = c.keep(ran).unwrap_or_default();
+                self.director
+                    .push(format!("{}: {e} ({})", ran.name, dir.display()));
+                return BTreeSet::new();
+            }
+        };
+        self.notes(&outcome.notes);
+        if !outcome.notes.stalled.is_empty() && self.stalls.len() < 5 {
+            self.stalls.extend(c.keep(ran).ok());
+        }
+        for p in &verdict.not_judged {
+            *self.not_judged.entry(format!("{p:?}")).or_default() += 1;
+        }
+        if !verdict.malformed.is_empty() {
+            let dir = c.keep(ran).unwrap_or_default();
+            self.director.push(format!(
+                "{}: malformed history {:?} ({})",
+                ran.name,
+                verdict.malformed,
+                dir.display()
+            ));
+        }
+        let broke = signatures(&outcome.history, verdict);
+        for s in &broke {
+            match self.broken.get_mut(s) {
+                Some(known) => known.0 += 1,
+                None => {
+                    let dir = c.keep(ran).unwrap_or_default();
+                    let what = text(verdict);
+                    println!(
+                        "BROKEN {s}\n  {}  plan {}\n  replay: execd-sim replay {}/plan.json --times 20",
+                        what.lines().next().unwrap_or_default(),
+                        ran.name,
+                        dir.display()
+                    );
+                    self.broken.insert(s.clone(), (1, dir, what));
+                }
+            }
+        }
+        broke
+    }
+
+    pub fn report(&self, took: Duration) {
+        println!(
+            "{} plans in {:.0} s: {:.0} plans/min",
+            self.plans,
+            took.as_secs_f64(),
+            self.plans as f64 * 60.0 / took.as_secs_f64().max(0.001)
+        );
+        for (s, (n, dir, _)) in &self.broken {
+            println!("broken x{n}: {s}  [{}]", dir.display());
+        }
+        for e in self.director.iter().take(10) {
+            println!("director: {e}");
+        }
+        println!("director errors: {}", self.director.len());
+        println!("not judged, by promise: {:?}", self.not_judged);
+        println!("runs that stalled: {} {:?}", self.stalled, self.stalls);
+        println!(
+            "faults applied to an inexact arrival, by point: {:?}",
+            self.ambiguous
+        );
+        println!(
+            "faults never applied, point not reached: {:?}",
+            self.unreached
+        );
+        println!("faults the director cannot apply: {:?}", self.not_applied);
+        if self.unfenced {
+            println!("NOTE: no cgroup parent could be made, so jobs ran unfenced (run as root)");
+        }
+    }
+
+    pub fn code(&self) -> i32 {
+        if !self.director.is_empty() {
+            crate::DIRECTOR
+        } else if !self.broken.is_empty() {
+            crate::BROKEN
+        } else if !self.not_judged.is_empty()
+            || !self.unreached.is_empty()
+            || !self.not_applied.is_empty()
+        {
+            crate::GAP
+        } else {
+            0
+        }
+    }
+}
+
+/// A plan of one operation with nothing going wrong: a clock step is not applied.
+fn quiet(op: OpKind) -> Plan {
+    plan(&Combo {
+        op,
+        strike: Strike::Outside(Outside::StepClock),
+        then: None,
+    })
+}
+
+/// Which points each operation reaches, from a first run of each. The call under test is client 1's.
+pub async fn reach(c: &Campaign, tally: &mut Tally) -> Reach {
+    let mut reach = Reach::new();
+    let known = table();
+    let mut ops = OpKind::ALL.iter();
+    let mut names = BTreeMap::new();
+    c.each(
+        |_| {
+            ops.next().map(|op| {
+                let name = format!("reach-{}", op.name());
+                names.insert(name.clone(), *op);
+                (name, quiet(*op))
+            })
+        },
+        |ran| {
+            if let (Ok((outcome, _)), Some(name)) = (&ran.result, Some(ran.name.clone())) {
+                let op = OpKind::ALL
+                    .iter()
+                    .find(|o| name == format!("reach-{}", o.name()));
+                let tested = ran
+                    .plan
+                    .steps
+                    .iter()
+                    .find(|s| matches!(s.act, Act::Call { client: 1, .. }))
+                    .map(|s| s.id);
+                if let Some(op) = op {
+                    reach.entry(*op).or_default().extend(
+                        outcome
+                            .notes
+                            .reach
+                            .iter()
+                            .filter(|(id, p)| Some(*id) == tested && known.contains_key(p))
+                            .map(|(_, p)| p.clone()),
+                    );
+                }
+            }
+            // A quiet plan has nothing wrong in it: what it breaks is a finding like any other.
+            tally.take(c, &ran);
+            false
+        },
+    )
+    .await;
+    reach
+}
+
+pub fn sweep_plans(reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> {
+    combos(&table(), reach)
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % shard.1 == shard.0)
+        .map(|(_, combo)| (combo.to_string(), plan(combo)))
+        .collect()
+}
+
+pub fn never_reached(reach: &Reach) -> Vec<String> {
+    unswept(&table(), reach).0
+}
+
+/// What a hunt looks for and how long for.
+pub struct Hunt {
+    /// Signatures seen without the bug: not evidence of it.
+    pub known: BTreeSet<String>,
+    pub budget: Duration,
+    pub seed: u64,
+}
+
+/// First the sweep, then random seeds, until something new breaks or the budget is spent. Returns the
+/// name of the plan that found it, the plans it took and the plan.
+pub async fn hunt(c: &Campaign, h: &Hunt, tally: &mut Tally) -> Option<(String, u64, Plan)> {
+    let started = Instant::now();
+    let reach = reach(c, tally).await;
+    let fresh = |t: &Tally| t.broken.keys().any(|k| !h.known.contains(k));
+    let found: std::cell::RefCell<Option<(String, u64, Plan)>> = std::cell::RefCell::new(None);
+    if fresh(tally) {
+        let (_, dir, _) = tally.broken.iter().find(|(k, _)| !h.known.contains(*k))?.1;
+        let plan = Plan::from_json(&std::fs::read_to_string(dir.join("plan.json")).ok()?).ok()?;
+        return Some(("reach".into(), tally.plans, plan));
+    }
+    let mut sweep = sweep_plans(&reach, (0, 1)).into_iter();
+    println!("sweep: {} plans", sweep.len());
+    let mut seed = h.seed;
+    let points = table();
+    let mut look = |ran: Ran| {
+        let new = tally.take(c, &ran).iter().any(|s| !h.known.contains(s));
+        if new && found.borrow().is_none() {
+            *found.borrow_mut() = Some((ran.name.clone(), tally.plans, ran.plan.clone()));
+        }
+        found.borrow().is_some() || started.elapsed() > h.budget
+    };
+    c.each(
+        |tried| {
+            if started.elapsed() > h.budget || found.borrow().is_some() {
+                return None;
+            }
+            sweep.next().or_else(|| {
+                seed += 1;
+                Some((
+                    format!("seed-{seed}"),
+                    generate(seed, &points, &reach, tried),
+                ))
+            })
+        },
+        &mut look,
+    )
+    .await;
+    found.into_inner()
+}
+
+/// How many of `times` runs of `plan` broke something not in `known`.
+pub async fn replay(
+    c: &Campaign,
+    plan: &Plan,
+    times: u64,
+    known: &BTreeSet<String>,
+) -> (u64, Tally) {
+    let mut tally = Tally::default();
+    let (mut i, mut hits) = (0, 0);
+    c.each(
+        |_| {
+            (i < times).then(|| {
+                i += 1;
+                (format!("replay-{i}"), plan.clone())
+            })
+        },
+        |ran| {
+            hits += u64::from(tally.take(c, &ran).iter().any(|s| !known.contains(s)));
+            false
+        },
+    )
+    .await;
+    (hits, tally)
+}
+
+/// Every event a history holds of one kind, for a reader.
+pub fn summary(events: &[Event]) -> String {
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("{i:4} {}\n", serde_json::to_string(e).unwrap_or_default()))
+        .collect()
+}
+
+pub fn read_known(path: Option<&Path>) -> BTreeSet<String> {
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}

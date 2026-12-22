@@ -453,6 +453,24 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
                 v.not_judged.insert(Promise::P2);
             }
             Some((seen, alive)) => {
+                // A start sent after the stop (a retry, its key freed) may have run the command again: that
+                // one was not this stop's.
+                let again = ix.calls.iter().any(|s| {
+                    s.sent > c.sent && matches!(s.op, Op::Start { run: r, .. } if r == run)
+                });
+                let later: Vec<u32> = ix
+                    .seen
+                    .iter()
+                    .filter_map(|(at, w)| match w {
+                        Witness::Ran { run: r, pid } if again && r == run && *at > accepted => {
+                            Some(*pid)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !later.is_empty() {
+                    continue;
+                }
                 if alive.iter().any(|p| !named.contains(p)) {
                     v.accuse(
                         Promise::P2,
@@ -1097,6 +1115,11 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         for c in &ix.calls {
             let asked = matches!(c.op, Op::Keep { run: r, notify: true } if r == run) && c.ok();
             let lost = c.answer.is_some_and(|a| !ix.kept_through_loss(a.0, false));
+            // A loss that is said is not a silent one: the caller asks again.
+            let said = ix.calls.iter().any(|l| {
+                matches!(l.answer, Some((_, Answer::Rows(rows))) if rows.iter().any(|r| r.run == run && r.notify_lost))
+            });
+            let lost = lost || said;
             if !asked || lost || ix.removal_asked(run) {
                 continue;
             }

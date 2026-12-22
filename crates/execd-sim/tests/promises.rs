@@ -289,6 +289,7 @@ fn p9_a_scope_reaches_only_its_own_jobs() {
         "b",
         Op::List,
         Answer::Rows(vec![Row {
+            notify_lost: false,
             run: "r1".into(),
             ended: Some(0),
         }]),
