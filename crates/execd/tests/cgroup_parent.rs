@@ -348,7 +348,7 @@ fn execd_refuses_to_start_on_a_parent_it_cannot_use() {
     let refused = |parent: &str| {
         let (status, log) = Execd::run_to_exit(
             &[
-                ("EXECD_LISTEN", "127.0.0.1:0"),
+                ("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN),
                 ("EXECD_CGROUP_PARENT", parent),
             ],
             &[],
