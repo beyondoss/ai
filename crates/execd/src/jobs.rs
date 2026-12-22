@@ -1486,6 +1486,8 @@ struct JobReq {
     cursor: Option<String>,
     /// `logs`: at most this many lines.
     limit: Option<u64>,
+    /// `logs`: the newest this many lines, then a cursor. Not with `cursor` or `limit`.
+    tail: Option<u64>,
     /// `logs`: every scope's jobs, if the embedder's `log_grant` allows (else `403`).
     all_scopes: bool,
     /// `start`: keep the job's stdin open for `write` (default: `/dev/null`).

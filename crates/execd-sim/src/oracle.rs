@@ -446,7 +446,7 @@ fn answers(op: &Op, answer: &Answer) -> bool {
             | (Op::Exec { .. }, Answer::Ran { .. })
             | (Op::Get { .. }, Answer::Rows(_))
             | (Op::Wipe, Answer::Stopped { .. })
-            | (Op::Logs, Answer::Lines(_))
+            | (Op::Logs { .. }, Answer::Lines(_))
             | (Op::Stat { .. }, Answer::Size(_))
             | (Op::ListDir { .. } | Op::Search { .. }, Answer::Paths(_))
             | (Op::ReadArchive { .. }, Answer::Files(_))
@@ -798,9 +798,19 @@ fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
 /// it wrote them.
 fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
-        let (Op::Logs, Some((at, Answer::Lines(lines)))) = (c.op, c.answer) else {
+        let (Op::Logs { tail }, Some((at, Answer::Lines(lines)))) = (c.op, c.answer) else {
             continue;
         };
+        if let Some(n) = tail
+            && lines.len() > *n as usize
+        {
+            v.accuse(
+                Promise::P3,
+                vec![c.sent, at],
+                format!("a tail of {n} answered {} lines", lines.len()),
+            );
+            return;
+        }
         let mut rest: BTreeMap<(&str, bool), (Vec<u8>, usize)> = BTreeMap::new();
         for line in lines {
             let (record, from) = rest

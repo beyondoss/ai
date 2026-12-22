@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use beyond_test_support::ports;
 use serde_json::{Value, json};
 use support::http::post;
+use support::rest::{Rest, assert_error};
 use support::stream::Stream;
 
 async fn start(opts: impl FnOnce(&mut execd::Options)) -> (execd::Handle, tempfile::TempDir) {
@@ -143,6 +144,76 @@ async fn the_embedders_grant_is_the_one_way_to_read_another_scope() {
         only,
         vec![(Some("b".into()), "cache".into(), "from-b".into())]
     );
+    server.shutdown().await;
+}
+
+async fn get(rest: &Rest, headers: &[(&str, &str)], query: &str) -> Value {
+    let r = rest
+        .call("GET", &format!("/v1/logs?{query}"), headers, b"")
+        .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()
+}
+
+/// A line as `(scope?, text)`.
+type Scoped = (Option<String>, String);
+
+/// The lines of a document, and the scope every event says.
+fn scoped(doc: &Value) -> (Vec<Scoped>, Vec<Option<String>>) {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let mut lines: Vec<_> = doc["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (text(&l["scope"]), text(&l["line"]).unwrap()))
+        .collect();
+    lines.sort();
+    let events = doc["events"].as_array().unwrap();
+    (lines, events.iter().map(|e| text(&e["scope"])).collect())
+}
+
+/// L4, P9: `GET /v1/logs` reads another scope only with `all_scopes=true` and the embedder's grant; without the
+/// parameter a second scope's lines never appear, granted or not, in a tail as in a read.
+#[tokio::test]
+async fn rest_reads_another_scope_only_with_the_grant() {
+    let (server, _dir) = start(|o| {
+        o.log_grant = Some(Arc::new(|h| h.get("x-logs-all").is_some()));
+    })
+    .await;
+    two_scopes(&server).await;
+    let rest = Rest::new(server.local_addr(), None);
+    let grant: [(&str, &str); 1] = [("x-logs-all", "yes")];
+    let own = vec![(None, "from-a".to_string())];
+    for headers in [&grant[..], &[]] {
+        for query in ["scope=a", "scope=a&tail=10", "scope=a&all_scopes=false"] {
+            let (lines, events) = scoped(&get(&rest, headers, query).await);
+            assert_eq!(lines, own, "{query}");
+            assert!(events.iter().all(Option::is_none), "{query}: {events:?}");
+        }
+    }
+    for query in ["all_scopes=true", "all_scopes=true&tail=10"] {
+        let r = rest
+            .call("GET", &format!("/v1/logs?{query}"), &[], b"")
+            .await;
+        assert_error(&r, 403, "forbidden");
+        let (lines, events) = scoped(&get(&rest, &grant, query).await);
+        assert_eq!(
+            lines,
+            vec![
+                (Some("a".into()), "from-a".to_string()),
+                (Some("b".into()), "from-b".to_string()),
+            ],
+            "{query}"
+        );
+        assert_eq!(events.len(), 4, "{events:?}");
+        assert!(events.iter().all(Option::is_some), "{events:?}");
+    }
+    for query in ["all_scopes=true&scope=a", "all_scopes=yes"] {
+        let r = rest
+            .call("GET", &format!("/v1/logs?{query}"), &grant, b"")
+            .await;
+        assert_error(&r, 400, "invalid_request");
+    }
     server.shutdown().await;
 }
 

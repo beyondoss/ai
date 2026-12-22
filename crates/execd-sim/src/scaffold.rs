@@ -216,7 +216,7 @@ impl Build {
             },
             K::Logs => {
                 self.ended_job();
-                Op::Logs
+                Op::Logs { tail: None }
             }
             K::Write => {
                 self.file("d/f");
