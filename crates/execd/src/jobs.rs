@@ -4114,7 +4114,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // A row saved as running with a status is an end announced before its output was synced
         // ([`Entry::unended`]). This boot's page cache still holds that output, so the status is the job's;
         // after a machine crash it is not, and the job is lost.
-        if e.phase == Saved::Running
+        if matches!(e.phase, Saved::Running)
             && (same_boot || cfg!(feature = "mut_recover_trusts_unsynced_status"))
             && !cfg!(feature = "mut_recover_drops_announced_status")
             && let Some(code) = e.code
