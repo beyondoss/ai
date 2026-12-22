@@ -10,18 +10,33 @@ Unqualified files are under `crates/execd/`. "Oracle" is the function in
 `crates/execd-sim/src/oracle.rs` that judges a simulated history. No director writes histories yet, so
 today the oracle judges only handwritten and generated ones.
 
-|     | Promise                                                                                                   | Kind       | Oracle                            |
-| --- | --------------------------------------------------------------------------------------------------------- | ---------- | --------------------------------- |
-| P1  | A job that runs is supervised: it is listed running while it has processes, and ended once it has none    | after calm | `p1_supervised`                   |
-| P2  | An accepted stop kills, or names the survivors                                                            | after calm | `p2_stop_kills`                   |
-| P3  | Every output byte served is the byte the job wrote at that offset; anything missing is a declared gap     | always     | `p3_output`                       |
-| P4  | A keyed start runs at most once, across retries and restarts, until a removal frees its key               | always     | `p4_runs_once`                    |
-| P5  | A file read returns the latest completed write, or one that overlapped it; an older value never returns   | always     | `p5_p6_files`                     |
-| P6  | An operation answered with an error says what it changed and will change, and changes nothing else, later | always     | `p5_p6_files`, `p6_refused_start` |
-| P7  | execd answers `/livez`, and whatever waits on nothing another holds, within a bound, and does not die     | always     | `p7_answers`                      |
-| P8  | Nothing execd contains leaks: processes, cgroups, descriptors, threads, files, in-flight counts           | after calm | `p8_leaks`                        |
-| P9  | One scope never sees or touches another's jobs, unless the embedder grants it                             | always     | `p9_scopes`                       |
-| P10 | A lost job, status or callback is reported to a caller, not only to a log                                 | always     | `p10_loss`                        |
+|     | Promise                                                                                                                                                                                                             | Kind       | Oracle                                 |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | -------------------------------------- |
+| P1  | A job that runs is supervised: it is listed running while it has processes, and ended once it has none                                                                                                              | after calm | `p1_supervised`                        |
+| P2  | An accepted stop kills, or names the survivors                                                                                                                                                                      | after calm | `p2_stop_kills`                        |
+| P3  | Every output byte served is the byte the job wrote at that offset; anything missing is a declared gap                                                                                                               | always     | `p3_output`                            |
+| P4  | A keyed start runs at most once, across retries and restarts, until a removal frees its key                                                                                                                         | always     | `p4_runs_once`                         |
+| P5  | A file read returns the latest completed write, or one that overlapped it, by whatever spelling; an older value never returns                                                                                       | always     | `p5_p6_files`                          |
+| P6  | An operation answered with an error says what it changed and will change, and changes nothing else, later                                                                                                           | always     | `p5_p6_files`, `p6_refused_start`      |
+| P7  | execd answers `/livez`, and whatever waits on nothing another holds, within a bound, and does not die; with no fault it answers no request with a 5xx, and after calm it takes every request as a fresh server does | always     | `p7_answers`                           |
+| P8  | Nothing execd contains leaks: processes, cgroups, descriptors, threads, files, in-flight counts                                                                                                                     | after calm | `p8_leaks`                             |
+| P9  | One scope never sees or touches another's jobs, unless the embedder grants it                                                                                                                                       | always     | `p9_scopes`                            |
+| P10 | A lost job, status or callback is reported to a caller, not only to a log                                                                                                                                           | always     | `p10_loss`                             |
+| P11 | A success did what was asked, all of it, and nothing else                                                                                                                                                           | always     | `p11_reads`, `p11_writes`, `p11_input` |
+| P12 | Among requests that conflict, a later one never holds back an earlier one                                                                                                                                           | always     | `p12_order`                            |
+
+## A power loss
+
+What was answered may be gone afterwards, where execd does not say it is durable. Never a value nothing wrote,
+nor a torn one.
+
+| Kept                                                                                                | Not kept                                                             |
+| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| with the ledger on a disk: a keyed start's claim; other table changes once synced (`ledger.synced`) | with the ledger in memory (`/run`): the whole table                  |
+| an ended job's output, once anyone was told it ended (#832)                                         | a running job's output past what the kernel wrote back               |
+|                                                                                                     | a file write, delete or upload: none is synced (`src/rest/fsops.rs`) |
+
+`tests/ledger_durability.rs` rebuilds the disk from what was synced and is what would show the first column false.
 
 ## P1: a job that runs is supervised
 
@@ -76,13 +91,13 @@ About a job's output. A gap is an answer that starts past the offset asked.
 About writes made through execd. A writer outside it, a job included, is not one: a conditional
 write can overwrite its change (`tests/file_commit_model.rs`, K4e, documented).
 
-| Assumes                                                      | Enforced by                                    | Shown false by                                                                                              |
-| ------------------------------------------------------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| One conditional write wins                                   | the path lock and `file_kernel::decide`        | `tests/file_commit_model.rs`; `tests/rest_files_races.rs` `same_if_match_has_one_winner`                    |
-| A write is all or nothing                                    | a temporary and a rename (`src/rest/fsops.rs`) | `tests/rest_files_races.rs` `unconditional_write_racing_if_match_never_tears`                               |
-| A write inside a live upload waits for it                    | `src/rest/pathlock.rs`                         | `tests/rest_files_races.rs` `a_write_inside_a_live_upload_waits_for_its_commit`; `file_commit_model` (lock) |
-| Two spellings of one file take one lock                      | **nothing** for `..` after a link              | **nothing**                                                                                                 |
-| Arbitrary interleavings of write, delete, upload and restart | no kernel                                      | **nothing** (an `upload_model` is planned)                                                                  |
+| Assumes                                                      | Enforced by                                               | Shown false by                                                                                              |
+| ------------------------------------------------------------ | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| One conditional write wins                                   | the path lock and `file_kernel::decide`                   | `tests/file_commit_model.rs`; `tests/rest_files_races.rs` `same_if_match_has_one_winner`                    |
+| A write is all or nothing                                    | a temporary and a rename (`src/rest/fsops.rs`)            | `tests/rest_files_races.rs` `unconditional_write_racing_if_match_never_tears`                               |
+| A write inside a live upload waits for it                    | `src/rest/pathlock.rs`                                    | `tests/rest_files_races.rs` `a_write_inside_a_live_upload_waits_for_its_commit`; `file_commit_model` (lock) |
+| Two spellings of one file take one lock                      | `src/rest/pathlock.rs`; **nothing** for `..` after a link | **nothing**                                                                                                 |
+| Arbitrary interleavings of write, delete, upload and restart | no kernel                                                 | **nothing** (an `upload_model` is planned)                                                                  |
 
 ## P6: an error says what changed
 
@@ -107,6 +122,8 @@ answering. A request that waits on what another job or client holds (a path lock
 | No request's computation is unbounded        | **nothing** (archive path checks, recursive delete) | **nothing**                                                                                                             |
 | Slow clients do not use up the blocking pool | **nothing**                                         | **nothing**                                                                                                             |
 | Descriptors running out is answered          | the accept loop's shedding                          | `tests/faults.rs` `a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`                                |
+| A lock or lease does not outlive a sleep     | **nothing**: a retire lease can                     | **nothing**                                                                                                             |
+| A long file name is not an internal error    | **nothing** for an upload's staging name            | **nothing**                                                                                                             |
 | Something restarts an execd that stops       | what runs execd, outside this repository            | **nothing** here                                                                                                        |
 
 ## P8: nothing leaks
@@ -142,3 +159,17 @@ that is expiry, not loss.
 | Dropped output answers as a gap      | the ring's offsets, the tombstone                                      | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                  |
 | An accepted start's row is saved     | **nothing**: a failed save is logged, and the start answers 200        | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only)   |
 | A callback survives a restart        | **nothing**: the target is not saved (documented in `ARCHITECTURE.md`) | **nothing**                                                                                             |
+
+## P11: a success did what was asked
+
+| Assumes                                        | Enforced by                                                                          | Shown false by                                                      |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| A read gives all a plain read gives            | `src/rest/fsops.rs`; **nothing** where the metadata's length is 0 (`/proc`)          | **nothing**                                                         |
+| A write keeps owner, mode and kind, or refuses | the mode is copied; **nothing** for owner or kind                                    | `tests/rest_files.rs` `put_keeps_an_existing_files_mode` (the mode) |
+| A job's input arrives as sent, nothing added   | `stdin_plan` (Verus) for a pipe; **nothing** for a terminal write abandoned part way | `tests/pty.rs` `input_lands_once_in_order_and_eof_is_refused`       |
+
+## P12: a later request never holds back an earlier one
+
+| Assumes                                | Enforced by                                        | Shown false by |
+| -------------------------------------- | -------------------------------------------------- | -------------- |
+| A waiter is served before later askers | **nothing**: `src/rest/pathlock.rs` keeps no queue | **nothing**    |

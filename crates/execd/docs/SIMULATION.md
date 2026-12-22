@@ -61,18 +61,20 @@ Each layer covers the one before it: a model assumes its kernel, the simulation 
 One table, `docs/PROMISES.md`. A row has: the promise, what it assumes about the world, who enforces that, how it is
 judged, and which models and oracle rules check it. A promise nothing checks is listed as such. The first set:
 
-|     | Promise                                                                                                 | Kind       |
-| --- | ------------------------------------------------------------------------------------------------------- | ---------- |
-| P1  | A job that runs is supervised: it ends in the table once its processes have                             | after calm |
-| P2  | An accepted stop kills, or names the survivors                                                          | after calm |
-| P3  | Every output byte served is the byte the job wrote at that offset; anything missing is a declared gap   | always     |
-| P4  | A keyed start runs at most once, across retries and restarts                                            | always     |
-| P5  | A file read returns the latest completed write, or one that overlapped it; an older value never returns | always     |
-| P6  | An operation answered with an error says what it changed, and changes nothing later                     | always     |
-| P7  | The server answers `/livez` within a bound, whatever one job, client or disk does                       | always     |
-| P8  | Nothing leaks: processes, cgroups, descriptors, threads, files, in-flight counts                        | after calm |
-| P9  | One scope never sees or touches another's                                                               | always     |
-| P10 | A loss is reported to a caller, not only to a log                                                       | always     |
+|     | Promise                                                                                                                                                                                         | Kind       |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| P1  | A job that runs is supervised: it ends in the table once its processes have                                                                                                                     | after calm |
+| P2  | An accepted stop kills, or names the survivors                                                                                                                                                  | after calm |
+| P3  | Every output byte served is the byte the job wrote at that offset; anything missing is a declared gap                                                                                           | always     |
+| P4  | A keyed start runs at most once, across retries and restarts                                                                                                                                    | always     |
+| P5  | A file read returns the latest completed write, or one that overlapped it, by whatever spelling; an older value never returns                                                                   | always     |
+| P6  | An operation answered with an error says what it changed, and changes nothing later                                                                                                             | always     |
+| P7  | The server answers `/livez` within a bound, whatever one job, client or disk does; with no fault it answers no request with a 5xx, and after calm it takes every request as a fresh server does | always     |
+| P8  | Nothing leaks: processes, cgroups, descriptors, threads, files, in-flight counts                                                                                                                | after calm |
+| P9  | One scope never sees or touches another's                                                                                                                                                       | always     |
+| P10 | A loss is reported to a caller, not only to a log                                                                                                                                               | always     |
+| P11 | A success did what was asked, all of it, and nothing else                                                                                                                                       | always     |
+| P12 | Among requests that conflict, a later one never holds back an earlier one                                                                                                                       | always     |
 
 **Always** is judged on the whole run. **After calm** is judged once faults have stopped and a stated time has passed. It
 is the models' fairness assumption, made concrete: liveness is only promised when the world lets go.
@@ -235,7 +237,7 @@ Each stage is useful alone, and the next starts only when the last meets its con
 | 1 | Rulebook; `upload_model`, `persist_model`, `CRASHES`                        | Each model is red with its bug put back                                                             |
 | 2 | Points as one mechanism; existing hooks moved to it                         | Every existing fault test passes on it, the old hooks are gone, and the release binary is unchanged |
 | 3 | Plan, history, oracle                                                       | The oracle rejects every bad history. No execd involved yet                                         |
-| 4 | Director, sweep, generator, shrinker; jobs and output (P1 to P4, P7 to P10) | The sweep is complete, and it finds the catalogue's job bugs unaided                                |
+| 4 | Director, sweep, generator, shrinker; jobs and output (P1 to P4, P7 to P12) | The sweep is complete, and it finds the catalogue's job bugs unaided                                |
 | 5 | Files and uploads (P5, P6)                                                  | It finds the catalogue's file bugs unaided; `jobtable.rs` is deleted, its checks all covered here   |
 | 6 | Nightly, corpus, coverage gate, Beyond's `sandbox-exec`                     | It has run clean for the release's stated number of plans                                           |
 
