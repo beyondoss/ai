@@ -13,6 +13,7 @@
 //! | [`cursor_resume`] | where a read from a cursor starts: the next byte, a gap of exactly the evicted bytes, or a refusal |
 //! | [`gap_cuts`] | a read after a gap skips a cut fragment only when the first byte held begins no line |
 //! | [`merge_lt`], [`merge_pick`] | one total order over `(time, name, run, offset)` for lines of several jobs, each job's own order kept |
+//! | [`tail_holds`] | what a read of the newest `n` lines keeps: a line, or a gap, with fewer than `n` lines after it |
 
 use vstd::prelude::*;
 
@@ -607,6 +608,28 @@ pub fn merge_pick(heads: &[Key]) -> (i: usize)
         j += 1;
     }
     best
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tail: the newest lines of a merge.
+// ---------------------------------------------------------------------------------------------
+
+/// LG12, LG12-live: a read of the newest `n` lines, in the merge's order: whether something that `after` lines
+/// of the merge follow is inside it. A line is inside exactly when fewer than `n` lines are newer than it, so
+/// the read keeps the newest `n` and, of fewer than `n`, every one. A gap is asked with the lines from the first
+/// one after it on: it is told only when the read reaches back past that line, since otherwise every byte it lost
+/// is older than all `n`.
+pub fn tail_holds(after: u64, n: u64) -> (r: bool)
+    ensures
+        r <==> after < n,
+{
+    if cfg!(feature = "mut_tail_keeps_one_more") {
+        return after <= n;
+    }
+    if cfg!(feature = "mut_tail_keeps_one_less") {
+        return n > 0 && after < n - 1;
+    }
+    after < n
 }
 
 } // verus!

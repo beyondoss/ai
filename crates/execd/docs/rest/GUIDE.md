@@ -445,6 +445,15 @@ answer stopped at it, so read again from `cursor`. `follow_ms=N` waits up to N m
 once with it; with nothing it answers empty and the cursor you sent. A `gap` event says how many bytes the ring dropped before the first
 line you were given, once. A `cursor` that is not a position of these jobs is `409 conflict` (or `400` if it is not one this route gave).
 
+`tail=N` (1 to 10000) answers the newest N lines and a cursor after them: the first read of a log view. Read on from
+`cursor` for what came after. It takes neither `cursor` nor `limit`, and the whole tail is one document (`more` is
+false). `name`, `run`, `stream` and `contains` apply first, so N counts lines that pass them. Every job says `started`
+and `exited` even if all its lines are older than the tail; a `gap` is said only if the tail reaches back to it.
+
+```sh
+c "$H/v1/logs?scope=s&name=web&tail=200"
+```
+
 ## Files
 
 ### Write a file

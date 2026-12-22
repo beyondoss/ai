@@ -207,7 +207,7 @@ fn coverage_counts_only_what_the_history_shows() {
         0,
         vec![
             call(1, 1, Op::List),
-            call(2, 2, Op::Logs),
+            call(2, 2, Op::Logs { tail: None }),
             step(
                 3,
                 Vec::new(),
@@ -241,7 +241,7 @@ fn coverage_counts_only_what_the_history_shows() {
             vec![
                 sent(1, Op::List),
                 injected.clone(),
-                sent(2, Op::Logs),
+                sent(2, Op::Logs { tail: None }),
                 done(2),
                 done(1),
             ],
@@ -255,10 +255,15 @@ fn coverage_counts_only_what_the_history_shows() {
             sent(1, Op::List),
             injected,
             done(1),
-            sent(2, Op::Logs),
+            sent(2, Op::Logs { tail: None }),
             done(2),
         ],
-        vec![sent(1, Op::List), sent(2, Op::Logs), done(2), done(1)],
+        vec![
+            sent(1, Op::List),
+            sent(2, Op::Logs { tail: None }),
+            done(2),
+            done(1),
+        ],
     ] {
         let mut apart = Coverage::default();
         apart.record(&plan, &History::new(1, events));

@@ -829,3 +829,238 @@ async fn a_cursor_names_jobs_by_mark_and_streams_by_offset() {
     );
     assert!(exited);
 }
+
+// ---- `tail` (LG12) ----
+
+/// `got` is exactly the newest `n` of `full`, the same lines in the same order.
+fn newest(full: &[Value], got: &[Value], n: usize) {
+    let want = &full[full.len().saturating_sub(n)..];
+    assert_eq!(got.len(), want.len(), "tail {n}");
+    assert!(
+        got == want,
+        "tail {n} is not the newest {n} lines of the merge"
+    );
+}
+
+/// `tail: n` is the newest `n` lines of the same merge; every job says `started` and `exited`, the one whose lines
+/// are all older than the tail too; the cursor continues after them.
+#[tokio::test]
+async fn tail_is_the_newest_n_of_the_merge() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "early", &counted("early", 3, false)).await;
+    ended(a, "s", &["early"]).await;
+    for (n, err) in [("web", false), ("db", true)] {
+        start(a, n, &counted(n, 400, err)).await;
+    }
+    ended(a, "s", &["web", "db"]).await;
+    let full = logs(a, json!({ "scope": "s" })).await;
+    assert_eq!(full.lines.len(), 803);
+    for n in [1, 7, 500, 803, 10_000] {
+        let t = logs(a, json!({ "scope": "s", "tail": n })).await;
+        newest(&full.lines, &t.lines, n);
+        assert_eq!(kinds(&t.events, "started").len(), 3, "{:?}", t.events);
+        assert_eq!(kinds(&t.events, "exited").len(), 3, "{:?}", t.events);
+        assert!(kinds(&t.events, "gap").is_empty(), "{:?}", t.events);
+        let next = logs(a, json!({ "scope": "s", "cursor": t.cursor.unwrap() })).await;
+        assert!(
+            next.lines.is_empty() && next.events.is_empty(),
+            "{}",
+            next.body
+        );
+    }
+}
+
+/// The filters are applied first: `tail` counts the lines that pass them.
+#[tokio::test]
+async fn tail_counts_the_lines_that_pass_the_filters() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    for (n, err) in [("web", false), ("db", true)] {
+        start(a, n, &counted(n, 3000, err)).await;
+    }
+    ended(a, "s", &["web", "db"]).await;
+    for q in [
+        json!({ "scope": "s", "match": "7" }),
+        json!({ "scope": "s", "stream": "stderr" }),
+        json!({ "scope": "s", "names": ["web"], "match": "#29" }),
+    ] {
+        let full = logs(a, q.clone()).await;
+        let mut t = q.clone();
+        t["tail"] = json!(5);
+        let got = logs(a, t).await;
+        newest(&full.lines, &got.lines, 5);
+    }
+}
+
+/// A running job: the tail is its complete lines, and the cursor gives exactly what came after, the line that was
+/// unterminated included, once.
+#[tokio::test]
+async fn tail_then_the_cursor_gives_exactly_what_came_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("go");
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let script = format!(
+        "{}; printf 'web#51 ha'; while [ ! -e {} ]; do sleep 0.02; done; echo lf; i=52; while [ $i -le 80 ]; do echo \"web#$i\"; i=$((i+1)); done",
+        counted("web", 50, false),
+        flag.display()
+    );
+    start(a, "web", &script).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let t = loop {
+        let t = logs(a, json!({ "scope": "s", "tail": 5 })).await;
+        if t.lines.last().is_some_and(|l| l["line"] == "web#50") {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "{}", t.body);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    exactly("web", &numbers(&t.lines, "web"), 46, 50);
+    assert!(kinds(&t.events, "exited").is_empty());
+    std::fs::write(&flag, b"").unwrap();
+    ended(a, "s", &["web"]).await;
+    let next = logs(a, json!({ "scope": "s", "cursor": t.cursor.unwrap() })).await;
+    exactly("web", &numbers(&next.lines, "web"), 51, 80);
+    assert_eq!(next.lines[0]["line"], "web#51 half");
+    assert!(kinds(&next.events, "started").is_empty());
+    assert_eq!(kinds(&next.events, "exited").len(), 1);
+}
+
+/// With `follow`, the tail is followed by the lines as they are written, each once.
+#[tokio::test]
+async fn tail_with_follow_goes_on_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("go");
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let script = format!(
+        "{}; while [ ! -e {} ]; do sleep 0.02; done; i=31; while [ $i -le 60 ]; do echo \"web#$i\"; i=$((i+1)); done; exec sleep 60",
+        counted("web", 30, false),
+        flag.display()
+    );
+    start(a, "web", &script).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while logs(a, json!({ "scope": "s" })).await.lines.len() < 30 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let q = json!({ "op": "logs", "scope": "s", "tail": 3, "follow": true });
+    let mut s = Stream::open(a, &[], &json!({ "command": "true", "job": q })).await;
+    assert_eq!(s.status, 200);
+    let first = s
+        .frames_until(Duration::from_secs(10), |f| {
+            f.iter().any(|x| x.get("cursor").is_some())
+        })
+        .await;
+    let (lines, _, _) = sort_frames(first);
+    exactly("web", &numbers(&lines, "web"), 28, 30);
+    std::fs::write(&flag, b"").unwrap();
+    let live = s
+        .frames_until(Duration::from_secs(10), |f| {
+            f.iter().any(|x| x["line"] == "web#60")
+        })
+        .await;
+    let lines: Vec<Value> = live
+        .into_iter()
+        .filter(|f| f.get("line").is_some())
+        .collect();
+    exactly("web", &numbers(&lines, "web"), 31, 60);
+}
+
+/// A part of a long line counts as one line.
+#[tokio::test]
+async fn tail_counts_the_parts_of_a_long_line() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let script = "echo a; awk 'BEGIN{s=sprintf(\"%1000s\",\"\");gsub(/ /,\"y\",s);for(i=0;i<150;i++)printf \"%s\",s;print \"\"}'; echo b";
+    start(a, "web", script).await;
+    ended(a, "s", &["web"]).await;
+    let full = logs(a, json!({ "scope": "s" })).await;
+    assert_eq!(full.lines.len(), 5);
+    let t = logs(a, json!({ "scope": "s", "tail": 3 })).await;
+    newest(&full.lines, &t.lines, 3);
+    assert_eq!(t.lines[0]["partial"], true);
+}
+
+/// A job that never stops writing does not keep a tail reading: it ends where the job was when it was asked.
+#[tokio::test]
+async fn tail_of_a_job_that_never_stops_writing_ends() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "web", "exec yes web#1").await;
+    for _ in 0..5 {
+        let t = tokio::time::timeout(
+            Duration::from_secs(30),
+            logs(a, json!({ "scope": "s", "tail": 100 })),
+        )
+        .await
+        .expect("the tail did not end");
+        assert!(t.lines.len() <= 100);
+        assert!(t.cursor.is_some());
+    }
+}
+
+/// An evicted range inside the tail is one `gap`, as in a read from the start; one older than every line of the
+/// tail is not said. The tail reaches it exactly when it asks for more lines than are held after it.
+#[tokio::test]
+async fn tail_says_a_gap_only_when_it_reaches_it() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "old", &counted("old", 3, false)).await;
+    ended(a, "s", &["old"]).await;
+    // 10 000 bytes a line, 15 MB: past the 8 MiB floor, and fewer than 10 000 lines held.
+    let script = "awk 'BEGIN{p=sprintf(\"%9986s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<=1500;i++)printf \"flood#%06d %s\\n\",i,p}'";
+    start(a, "flood", script).await;
+    ended(a, "s", &["flood"]).await;
+    let one = logs(a, json!({ "scope": "s", "names": ["flood"] })).await;
+    let held = one.lines.len();
+    assert!(held > 500 && held < 1500, "{held}");
+    let lost = kinds(&one.events, "gap")[0]["bytes"].clone();
+    for (n, told) in [
+        (1, false),
+        (held - 1, false),
+        (held, false),
+        (held + 1, true),
+    ] {
+        let t = logs(a, json!({ "scope": "s", "names": ["flood"], "tail": n })).await;
+        newest(&one.lines, &t.lines, n);
+        let gaps = kinds(&t.events, "gap");
+        assert_eq!(gaps.len(), usize::from(told), "tail {n} of {held}");
+        assert!(gaps.iter().all(|g| g["bytes"] == lost), "{gaps:?}");
+    }
+    // Two jobs: the lines lost are newer than `old`'s, so a tail that reaches `old` reaches them.
+    let full = logs(a, json!({ "scope": "s" })).await;
+    let t = logs(a, json!({ "scope": "s", "tail": held + 2 })).await;
+    newest(&full.lines, &t.lines, held + 2);
+    assert_eq!(kinds(&t.events, "gap").len(), 1);
+    // Where it was: after `old`'s lines and before the first line of `flood` held.
+    let gap = t.body.find(r#""event":"gap""#).unwrap();
+    assert!(t.body.find(r#""line":"old#3""#).unwrap() < gap);
+    assert!(gap < t.body.find(r#""line":"flood#"#).unwrap());
+    let next = logs(a, json!({ "scope": "s", "cursor": t.cursor.unwrap() })).await;
+    assert!(
+        next.lines.is_empty() && next.events.is_empty(),
+        "{}",
+        next.body
+    );
+}
+
+#[tokio::test]
+async fn tail_refuses_a_cursor_a_limit_and_a_count_out_of_bounds() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "web", "echo web#1").await;
+    ended(a, "s", &["web"]).await;
+    let cursor = logs(a, json!({ "scope": "s" })).await.cursor.unwrap();
+    for q in [
+        json!({ "scope": "s", "tail": 5, "cursor": cursor }),
+        json!({ "scope": "s", "tail": 5, "limit": 5 }),
+        json!({ "scope": "s", "tail": 0 }),
+        json!({ "scope": "s", "tail": 10_001 }),
+    ] {
+        let g = logs_with(a, &[], q.clone()).await;
+        assert_eq!(g.status, 400, "{q}: {}", g.body);
+        assert!(g.body.contains("tail"), "{}", g.body);
+    }
+}

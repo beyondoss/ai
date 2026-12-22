@@ -1390,7 +1390,7 @@
           "jobs"
         ],
         "summary": "Read a scope's job logs",
-        "description": "The output of the scope's named jobs as lines, merged by time, resumable by `cursor`: the `logs` op of the RPC, as one document. `cursor` is opaque; send the last answer's `cursor` to read on: every line and event is given once, none twice, none skipped. A line the ring evicted before it was read is one `gap` event with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first line or event, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`.",
+        "description": "The output of the scope's named jobs as lines, merged by time, resumable by `cursor`: the `logs` op of the RPC, as one document. `cursor` is opaque; send the last answer's `cursor` to read on: every line and event is given once, none twice, none skipped. A line the ring evicted before it was read is one `gap` event with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first line or event, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. `tail=N` answers the newest N lines that pass the filters, and a cursor that continues after them; lines older than those are not a gap.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -1445,6 +1445,17 @@
             "description": "Where to resume: the `cursor` of an earlier answer.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "description": "The newest this many lines (1 to 10000), in the order of any read, then a `cursor` after them. Not with `cursor` or `limit`. The whole tail is one document, whatever its size, and `more` is false. A part of a long line counts as a line. Every job says `started` and `exited` as in a read with no cursor; a `gap` is told only when the tail reaches back past it.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
             }
           },
           {

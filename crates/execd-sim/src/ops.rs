@@ -140,7 +140,7 @@ impl Op {
             Self::Resize { .. } => K::Resize,
             Self::Output { .. } => K::Output,
             Self::Attach { .. } => K::Attach,
-            Self::Logs => K::Logs,
+            Self::Logs { .. } => K::Logs,
             Self::Write { .. } => K::Write,
             Self::Delete { .. } => K::Delete,
             Self::Upload { .. } => K::Upload,

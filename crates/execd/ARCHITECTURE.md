@@ -1294,6 +1294,7 @@ every line it emits and `cursor_resume` decides where every job's read starts, a
 | LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                         | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`  |
 | LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live)                                                       | `gap_cuts`                                              | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`                            |
 | LG8 the merge order is a strict total order over (time, name, run, offset)                                                                                                                                                                            | `merge_lt`, `merge_pick`, `lemma_key_order`             | `mut_merge_time_descending`, `mut_merge_ignores_run`, `mut_merge_pick_last`        |
+| LG12 the newest `n` lines are those with fewer than `n` after them; a gap only when reached (live: all of fewer) | `tail_holds` | `mut_tail_keeps_one_more`, `mut_tail_keeps_one_less` |
 | LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                         |
 | L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                   | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`) |
 
@@ -1307,7 +1308,7 @@ mise run verify:kernels -- --features mut_cursor_skips_silently                 
 
 ### The `logs` op (L3-L7, L10, ADR 0005; `src/jobs/logs.rs`, `tests/job_logs_op.rs`, `tests/logs_scope.rs`)
 
-`{"job": {"op": "logs", "scope", "names"?, "run"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?}}` answers NDJSON:
+`{"job": {"op": "logs", "scope", "names"?, "run"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?, "tail"?}}` answers NDJSON:
 line frames `{"t", "name", "run", "stream", "offset", "line", "partial"?}`, event frames `{"event": "started"|"gap"|"exited",
 "name", "run", "code"?, "signal"?, "bytes"?}`, `{"cursor"}` frames, and the stream's `{}` heartbeat while it follows. It reads
 the named jobs' rings and time index where they are (no second store): a job with no `name` is not a log source.
@@ -1326,6 +1327,17 @@ nothing and the cursor it was given. `more` is true when the answer stopped at `
 first byte. `line` is the raw bytes as text (a byte that is not UTF-8 is U+FFFD). A line over 64 KiB is parts of at most
 64 KiB, each at its own offset, all but the last `"partial": true`; nothing is cut or dropped (L10). An unterminated last
 line of a running job is not delivered (the cursor stays before it) until it ends or the job does.
+
+**Tail** (`tail: N`, the first read of a log view; not with `cursor` or `limit`, `400`; `N` is 1 to 10000, the most lines
+a REST document holds). The same merge from each ring's first byte to where the job's output ended when the reader
+found the job, so a job that writes without stopping cannot keep the scan going; the last `N` lines that passed the
+filters are kept (`tail_holds`), copied out of their chunks when a filter passes only some lines of each. Then: `started`
+for every job of the query, the lines (each `gap` the tail reaches before the line it preceded), `exited` for those
+that ended, and one `cursor` frame: batches before it carry none, so a reader cut off has been given nothing. The
+positions in that cursor are past everything scanned, so a resume gives exactly what came after. With `follow` the
+read goes on from there. Memory is the kept lines (never more than the output held) and a chunk a job. It scans the
+whole ring: there is no second reading path from the end. A job that laps its ring during the scan shows as a `gap`,
+as in any read.
 
 **The merge.** Per round the reader refills every job whose wanted streams have no line ready (one 64 KiB ring read under
 the job's output lock) and emits `merge_pick` of the ready heads, again and again: memory is a chunk of lines a job, whatever the

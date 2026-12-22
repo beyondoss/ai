@@ -189,7 +189,9 @@ impl World {
                 run: run(rng),
                 from: 0,
             },
-            K::Logs => Op::Logs,
+            K::Logs => Op::Logs {
+                tail: rng.one_in(2).then(|| 1 + rng.below(20) as u32),
+            },
             K::Write => {
                 let path = path(rng);
                 b.paths.insert(path.clone());

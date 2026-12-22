@@ -11,6 +11,9 @@
 //! batch that has a line or an event, and answers at once with it; with nothing it answers empty, with the
 //! cursor it was given. `more` is true when the answer stopped at `limit` or at [`MAX_BYTES`]: read again from `cursor`.
 //!
+//! `tail=N` answers the newest N lines and a cursor after them, in one document whatever its size (`more` is
+//! false); it takes neither `cursor` nor `limit`, and `follow_ms` waits only if the tail is empty.
+//!
 //! The request's scope is its own (`scope`, default `""`); no REST route reads another scope, so `all_scopes`
 //! is not here.
 
@@ -90,6 +93,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "contains",
             "cursor",
             "limit",
+            "tail",
             "follow_ms",
         ],
     )?;
@@ -105,12 +109,19 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "`follow_ms` is 0 to {MAX_FOLLOW_MS}"
         )));
     }
+    let tail = number(&q, "tail")?;
     let mut job = json!({
         "op": "logs",
         "scope": q.get("scope").unwrap_or(""),
-        "limit": limit,
         "follow": follow_ms > 0,
     });
+    // A tail has no default limit; one that is given goes to the op, which refuses the pair.
+    if tail.is_none() || q.get("limit").is_some() {
+        job["limit"] = json!(limit);
+    }
+    if let Some(n) = tail {
+        job["tail"] = json!(n);
+    }
     if let Some(n) = q.get("name") {
         job["names"] = json!([n]);
     }
@@ -139,15 +150,17 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     let (mut done, mut pending) = (Frames::default(), Frames::default());
     let mut cursor = q.get("cursor").map(str::to_owned);
     let mut more = false;
+    // Until a tail's one cursor frame: the tail is whole in one document, and the wait does not cut its scan.
+    let mut tailing = tail.is_some();
     let mut buf: Vec<u8> = Vec::new();
     'read: loop {
         let chunk = match deadline {
-            Some(d) => match tokio::time::timeout_at(d.into(), rx.recv()).await {
+            Some(d) if !tailing => match tokio::time::timeout_at(d.into(), rx.recv()).await {
                 Ok(c) => c,
                 // The wait is over: whatever no cursor frame has followed stays for the next read.
                 Err(_) => break,
             },
-            None => rx.recv().await,
+            _ => rx.recv().await,
         };
         let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk);
@@ -169,7 +182,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 done.events.append(&mut pending.events);
                 done.bytes += pending.bytes;
                 pending.bytes = 0;
-                if done.bytes >= MAX_BYTES {
+                if !std::mem::take(&mut tailing) && done.bytes >= MAX_BYTES {
                     more = true;
                     break 'read;
                 }
@@ -195,7 +208,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "the logs op ended without a cursor for its last frames",
         ));
     }
-    more |= done.lines.len() as u64 >= limit;
+    more |= tail.is_none() && done.lines.len() as u64 >= limit;
     Ok(json_ok(
         200,
         &json!({
