@@ -30,6 +30,9 @@ pub enum Promise {
     P12,
 }
 
+/// The status of a terminal whose output could no longer be kept.
+const SPOOL_FAILED: i32 = 74;
+
 /// A lease longer than any settle bound.
 const LONG_LEASE_MS: u64 = 60_000;
 
@@ -221,6 +224,20 @@ impl<'h> Index<'h> {
                         began && *name == SYNCED && p < l
                     }))
         })
+    }
+
+    /// Whether `run`'s terminal is one execd said it gave up on: its spool could not be written, so the
+    /// command was killed, what it had left was dropped, and [`SPOOL_FAILED`] is its status (Q6).
+    fn spool_failed(&self, run: &str) -> bool {
+        let failed = self.h.events.iter().any(|e| {
+            matches!(e, Event::Injected { point, fault, .. }
+                if point == "term.output.write" && *fault != PointFault::Hold)
+        });
+        failed
+            && self.calls.iter().any(|c| {
+                matches!(c.answer, Some((_, Answer::Rows(rows)))
+                    if rows.iter().any(|r| r.run == run && r.ended == Some(SPOOL_FAILED)))
+            })
     }
 
     /// Whether an answer at `now` may lack the end of `run`'s output: the power was lost, and execd had
@@ -658,7 +675,10 @@ fn served_right(
             && !(from > asked && chunks.is_empty())
             && let Some(exit) = finished
             && offset != total
-            && !(offset < total && (ix.tail_may_be_lost(run, at) || ix.lost_unsaved(run, at)))
+            && !(offset < total
+                && (ix.tail_may_be_lost(run, at)
+                    || ix.lost_unsaved(run, at)
+                    || ix.spool_failed(run)))
         {
             v.accuse(
                 Promise::P3,
@@ -1306,6 +1326,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
                             && code != own
                             && code != -1
                             && !killed(code)
+                            && !(code == SPOOL_FAILED && ix.spool_failed(run))
                         {
                             v.accuse(
                                 Promise::P10,
