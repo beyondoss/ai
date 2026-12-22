@@ -306,3 +306,35 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
     );
     assert!(second.log().contains(&mark), "{}", second.log());
 }
+
+/// A bearer that was handed over and cannot be read is not "no bearer", which on a loopback address
+/// would serve every local caller.
+#[test]
+fn a_bearer_that_cannot_be_read_stops_the_start() {
+    let listen = ("EXECD_LISTEN", "127.0.0.1:0");
+    let (status, log) =
+        Execd::run_to_exit(&[listen, ("EXECD_BEARER_FD", "999")], &[], false);
+    assert!(!status.success(), "{log}");
+    assert!(log.contains("cannot read the bearer"), "{log}");
+
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut child = std::process::Command::new(support::test_bin())
+        .env("EXECD_LISTEN", "127.0.0.1:0")
+        .env("EXECD_BEARER", std::ffi::OsStr::from_bytes(b"\xff"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("execd served with a bearer it could not read");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
