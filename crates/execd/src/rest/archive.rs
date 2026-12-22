@@ -16,11 +16,6 @@
 //! nothing applies the rest later. Any failure before the commit removes the stage and leaves the target as it
 //! was. The lock is held until the upload is over, so the next write to the path sees the end state.
 //!
-//! Fault points (debug builds, `EXECD_TEST_FAULT`): `archive_before_commit=<file>` parks the upload after its
-//! checks, before the commit, while `<file>` exists; `archive_apply=exit` exits execd (86) once the apply is
-//! journaled and its first step has run; `archive_failed=exit`, once a step has failed and before anything is
-//! retired; `archive_retire=exit`, once the stage is renamed away and before the record is removed;
-//! `archive_stage_retire=fail` and `archive_record_remove=fail` make those two fail.
 
 mod journal;
 mod tarcheck;
@@ -40,9 +35,10 @@ use super::files::{Sink, body_idle, upload_stalled};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
+use crate::fault::{self, At, Who};
 use crate::http::{Body, Resp, Transport};
 use crate::proc;
-use journal::{ApplyError, Failed, Journal, Kill, Step, apply_command, command, run_cmd};
+use journal::{ApplyError, Failed, Journal, Kill, Step, command, run_cmd};
 
 pub(crate) use journal::recover;
 
@@ -445,7 +441,7 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     }
     match decide(&ctx, &stage, &anchor, &rest, &target).await {
         Ok(steps) => {
-            crate::fault::park("archive_before_commit").await;
+            fault::point(At::UploadStaged, Who::Path(&target)).await;
             // From the commit on, the upload is its own task: a client that leaves does not cut the apply short.
             tokio::spawn(commit(ctx, up, steps))
                 .await
@@ -518,7 +514,13 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
                 return Err(invalid_archive(why));
             }
         };
-        if !fwd.is_empty() && stdin.write_all(&fwd).await.is_err() {
+        if !fwd.is_empty()
+            && fault::write_all_async(At::UploadStageWrite, Who::Path(stage), &fwd, |b| {
+                stdin.write_all(b)
+            })
+            .await
+            .is_err()
+        {
             tar_gone = true; // tar quit early: its own error is the answer, below
             break;
         }
@@ -532,7 +534,10 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
             return Err(invalid_archive("it ends inside a member"));
         }
         // The end marker is ours, so what tar reads is what was checked.
-        let _ = stdin.write_all(&[0u8; 1024]).await;
+        let _ = fault::write_all_async(At::UploadStageWrite, Who::Path(stage), &[0u8; 1024], |b| {
+            stdin.write_all(b)
+        })
+        .await;
     }
     drop(stdin);
     let status = child.wait().await.map_err(|e| io_error(&e))?;
@@ -726,14 +731,7 @@ async fn commit(
     let Some(lock) = up.lock.take() else {
         return Err(internal("the upload lost its lock"));
     };
-    crate::fault::park("archive_before_apply").await;
-    if crate::fault::at("archive_apply").is_some_and(|v| v == "exit")
-        && let Some(first) = steps.first()
-    {
-        run(&ctx, apply_command(&ctx, std::slice::from_ref(first))).await?;
-        crate::log_error!("fault archive_apply=exit: exiting after the first step");
-        std::process::exit(86);
-    }
+    fault::point(At::UploadJournaled, Who::Path(&stage)).await;
     journal::finish(&ctx, stage, record, steps, lock)
         .await
         .map_err(apply_failed)

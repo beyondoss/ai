@@ -18,9 +18,6 @@
 //! A holder that cannot say when it will let go (an archive upload that could not be retired) marks its guard
 //! [`stick`](PathGuard::stick): whoever waits, or would, for a path that conflicts is refused with [`Stuck`]
 //! rather than left waiting.
-//!
-//! Fault point `lock_wait=<file>` (debug builds): a request that has to wait appends the path to `<file>` once it
-//! is waiting, so a test can observe that a request arrived and is blocked, rather than guess from time.
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -29,6 +26,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::sync::Notify;
 
+use crate::fault::{self, At, Who};
 use crate::file_kernel::LockTable;
 
 struct Table {
@@ -118,6 +116,7 @@ pub(crate) async fn lock(path: &Path) -> Result<PathGuard, Stuck> {
     let t = table();
     let key = key_of(path);
     let mut place = Waiting(None);
+    let mut queued = false;
     let mut announced = false;
     loop {
         // Register for the wake-up before looking, so a release between the look and the wait is not lost.
@@ -132,25 +131,29 @@ pub(crate) async fn lock(path: &Path) -> Result<PathGuard, Stuck> {
             }
             locks.ask(place.0, &key)
         };
-        match asked {
+        // The place is taken (or the lock) before a point says so: a request dropped at the point gives it up.
+        let granted = match asked {
             Ok(()) => {
                 place.0 = None;
-                return Ok(PathGuard { key });
+                true
             }
-            Err(ticket) => place.0 = Some(ticket),
+            Err(ticket) => {
+                place.0 = Some(ticket);
+                false
+            }
+        };
+        let guard = granted.then(|| PathGuard { key: key.clone() });
+        if !queued {
+            queued = true;
+            fault::point(At::PathQueued, Who::Path(&key)).await;
+        }
+        if let Some(guard) = guard {
+            fault::point(At::PathGranted, Who::Path(&key)).await;
+            return Ok(guard);
         }
         if !announced {
             announced = true;
-            if let Some(file) = crate::fault::at("lock_wait") {
-                use std::io::Write as _;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(file)
-                {
-                    let _ = writeln!(f, "{}", key.display());
-                }
-            }
+            fault::point(At::PathWaiting, Who::Path(&key)).await;
         }
         wake.await;
     }

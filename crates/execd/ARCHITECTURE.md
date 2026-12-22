@@ -17,7 +17,9 @@ variables alone ([Configuration](#configuration)).
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
 | `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
-| `src/fault.rs`                 | the test knob `EXECD_TEST_FAULT` (debug builds only): where a keyed start's claim write fails, where execd exits after the spawn, where the ledger's append is cut short or its fold is split                                                                                               |
+| `src/fault.rs`                 | test points (debug builds only): `point` between two steps, `io` and `write` around every effect; see "Test points"                                                                                                                                                                         |
+| `src/fault/table.rs`           | every point by name, the words it obeys and whether a task or a thread waits there                                                                                                                                                                                                          |
+| `src/fault/channel.rs`         | the wire to a test's director: one connection to its socket for each arrival                                                                                                                                                                                                                |
 | `src/runas.rs`                 | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                                                                                                                             |
 | `src/admit.rs`                 | the count of requests in flight, its admission against `max_in_flight`, and the retirement gate: one `execd_jobs::retire::Intake` under one lock (RT1-RT4; loom models)                                                                                                                     |
 | `src/http.rs`                  | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                                                                                                              |
@@ -407,10 +409,15 @@ _The replay's wait (K14, K15)._ A replay that arrives while the original is stil
 (`replay_poll`: answer, wait, or refuse with `500` "the job did not start") is the kernel's, over the group, whether the job ended, whether it was removed
 and how many polls were made. A job that has a group or has ended is always answered; a refusal is only for a job that never started, and the wait is bounded.
 
-_Test knob._ `EXECD_TEST_FAULT` (a debug build only) names a file whose lines `claim_save=full|eio` and `after_spawn=exit` make the claim's write fail or
-execd exit between the spawn and the group's save, `sweep_after_save=exit` and `ledger_slow=<ms>` a retention sweep's crash window and a ledger write
-that costs that long, and `ledger_append_crash=<n>`, `ledger_fold=1` and `ledger_fold_crash=exit` a ledger record cut short, a forced fold and the crash
-between a fold's two files; removing the file clears the fault. It is read in `fault.rs` alone.
+_Test points._ A debug build reads `EXECD_POINTS`, the Unix socket of a test's director. Each time execd reaches a
+point it connects, says which point and who (a job's mark, a path or a scope) and waits for one word: `go`,
+`fail <errno>`, `short <n>` or `torn <n>` (only `n` bytes are written; `torn` then dies), `die` (as by `SIGKILL`),
+`panic`, or `set <value>` for a limit or a choice. Not answering holds the point, for as long as the director likes;
+closing releases it. Without the variable a point costs one relaxed atomic load. A release build has none of it: each
+wrapper is its effect alone and no name is in the binary. Every write, sync, rename, unlink, mkdir, owner or mode
+change and spawn goes through `fault::io` or `fault::write` (`tests/points.rs` fails on a direct call), so a fault or
+a hold can be put on any of them. The two keepers and the file helper are processes of their own that reach the same
+socket, handed on to them where their environment is cleared. `src/fault/table.rs` is the list.
 
 **Output streams.** (`src/ring.rs` does the I/O; which offsets are held, where a read starts, which chunks retention drops and which bytes are stderr are the Verus-proven kernel `crates/execd-ring`, R1 to R6 in its docs, and `ring.rs`'s tests hold the whole to a plain `Vec` under random pushes, reads and refused chunks.) The ring keeps which pipe each byte came from, one bit per byte: an in-memory bitmap for the unfinished tail,
 allocated at the job's first stderr byte, and 8 KiB of bits for each full chunk — in the chunk's stride in the job's pack, or,
@@ -962,7 +969,7 @@ a pass over the rewrite succeeds. A pass that panics is a pass that failed, and 
 every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends.
 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
-execd starts (`crash_shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
+execd starts (`sync.shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
 `mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
 `mut_recover_trusts_unsynced_status`, `mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and
 `mut_ledger_no_retry`.
@@ -1772,10 +1779,9 @@ which goes red when the journal append is removed.
 raise and the sizing are seen on a limit this machine does not have);
 `the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`;
 `with_raise_nofile_zero_the_soft_limit_is_left_as_inherited`; `stream_limit` (in `lib.rs`) and the
-`admit` loom models. The stuck-disk seam is `EXECD_TEST_FAULT` `tail_gate=<dir>` (debug builds only,
-like every fault point): a batch with output to write creates `<dir>/held-<n>`, waits while
-`<dir>/closed` exists, records the most ever held at once in `<dir>/most`, and leaves. No test sleeps
-to reach a state.
+`admit` loom models. A stuck disk is a director holding
+`tail.batch`, which also says how many batches are held and the most there ever were. No test sleeps to reach a
+state.
 
 ## Deviations from the reference mock
 

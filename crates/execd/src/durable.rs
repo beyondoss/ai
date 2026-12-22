@@ -1,26 +1,22 @@
 //! The syncs a machine crash is answered by: every `fsync` of the jobs ledger and of a job's output goes
-//! through here, so a test can record exactly what reached the disk (`fault::synced`) and rebuild the
+//! through here, so a test can record exactly what reached the disk (`fault::sync`) and rebuild the
 //! directory a power loss would leave.
 
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::fault::{self, At, Who};
+
 /// `fdatasync` a file's bytes and size.
 pub(crate) fn file(f: &File) -> io::Result<()> {
-    crate::fault::sync_fails()?;
-    f.sync_data()?;
-    crate::fault::synced(f);
-    Ok(())
+    fault::sync(At::Fsync, Who::Execd, f, || f.sync_data())
 }
 
 /// `fsync` a directory: the names in it.
 pub(crate) fn dir(path: &Path) -> io::Result<()> {
-    crate::fault::sync_fails()?;
     let d = File::open(path)?;
-    d.sync_all()?;
-    crate::fault::synced(&d);
-    Ok(())
+    fault::sync(At::Fsync, Who::Path(path), &d, || d.sync_all())
 }
 
 /// The most `fsync`s of one job's output asked for at once.
@@ -48,9 +44,11 @@ pub(crate) fn output(spool: &Path) -> io::Result<()> {
             let asked: Vec<_> = batch
                 .iter()
                 .map(|p| {
-                    std::thread::Builder::new()
-                        .stack_size(128 << 10)
-                        .spawn_scoped(s, move || one(p))
+                    fault::io(At::SyncThread, Who::Path(&p.0), || {
+                        std::thread::Builder::new()
+                            .stack_size(128 << 10)
+                            .spawn_scoped(s, move || one(p))
+                    })
                 })
                 .collect();
             asked.into_iter().try_for_each(|t| {

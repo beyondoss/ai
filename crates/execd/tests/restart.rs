@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 async fn job(addr: SocketAddr, op: Value) -> Value {
     let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
@@ -236,10 +237,9 @@ async fn a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_by
     let state = tempfile::tempdir().unwrap();
     let ctl = tempfile::tempdir().unwrap();
     let s = state.path().join("ledger");
-    let fault = ctl.path().join("fault");
-    std::fs::write(&fault, "").unwrap();
+    let points = Points::new();
     let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a1 = SocketAddr::V4(first.addr);
     let (two, three) = (ctl.path().join("two"), ctl.path().join("three"));
     let script = format!(
@@ -249,10 +249,10 @@ async fn a_failed_journal_append_then_good_ones_and_a_crash_recover_the_exact_by
     );
     start(a1, "j", &script).await;
     assert_eq!(output_of(a1, "j", 4).await.0, b"one\n");
-    std::fs::write(&fault, "journal_write=short\n").unwrap();
+    points.short_half("journal.append");
     std::fs::write(&two, b"").unwrap();
     assert_eq!(output_of(a1, "j", 8).await.0, b"one\ntwo\n");
-    std::fs::write(&fault, "").unwrap();
+    points.clear();
     std::fs::write(&three, b"").unwrap();
     assert_eq!(output_of(a1, "j", 14).await.0, b"one\ntwo\nthree\n");
     crash(&mut first);
@@ -279,10 +279,9 @@ async fn output_the_journal_could_not_take_is_still_there_after_a_crash() {
     let state = tempfile::tempdir().unwrap();
     let ctl = tempfile::tempdir().unwrap();
     let s = state.path().join("ledger");
-    let fault = ctl.path().join("fault");
-    std::fs::write(&fault, "").unwrap();
+    let points = Points::new();
     let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a1 = SocketAddr::V4(first.addr);
     let go = ctl.path().join("go");
     let script = format!(
@@ -290,7 +289,8 @@ async fn output_the_journal_could_not_take_is_still_there_after_a_crash() {
         wait_for(&go)
     );
     start(a1, "j", &script).await;
-    std::fs::write(&fault, "journal_write=full\n").unwrap();
+    points.short_half("journal.append");
+    points.fail("journal.rewrite", nix::libc::ENOSPC);
     std::fs::write(&go, b"").unwrap();
     let want: String = (0..20_000).map(|i| format!("{i:09}\n")).collect();
     assert!(output_of(a1, "j", want.len()).await.0 == want.as_bytes());

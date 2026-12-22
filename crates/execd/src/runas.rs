@@ -23,6 +23,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
+use crate::fault::{self, At, Who};
 use nix::unistd::{Gid, Group, Uid, User};
 
 /// The argument that makes `execd` act as the switch helper instead of a server. It is the first
@@ -116,15 +117,16 @@ impl RunAs {
                 self.uid
             ));
         }
-        let mut child = std::process::Command::new("/proc/self/exe")
+        let mut check = std::process::Command::new("/proc/self/exe");
+        check
             .arg(HELPER_FLAG)
             .arg("check")
             .args(self.identity_args())
             .arg(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = fault::io(At::RunasSpawn, Who::Execd, || check.spawn())
             .map_err(|e| format!("EXECD_RUN_AS: cannot start the switch helper: {e}"))?;
         // The helper answers one line once it has switched, then waits for stdin to close.
         let mut line = String::new();
@@ -304,11 +306,12 @@ fn helper(args: &[OsString]) -> ExitCode {
                 );
                 return ExitCode::from(127);
             }
-            let err = std::process::Command::new(command)
-                .args(argv)
-                .env_remove(ENV_BLOB)
-                .envs(env)
-                .exec();
+            let mut cmd = std::process::Command::new(command);
+            cmd.args(argv).env_remove(ENV_BLOB).envs(env);
+            // `exec` comes back only as an error.
+            let Err(err) = fault::io(At::RunasExec, Who::Execd, || {
+                Err::<std::convert::Infallible, _>(cmd.exec())
+            });
             // 127: not there; 126: there and cannot be run (see `exec::spawn_failure`).
             if err.kind() == std::io::ErrorKind::NotFound {
                 eprint!("{}", crate::exec::not_found(&command.to_string_lossy()));

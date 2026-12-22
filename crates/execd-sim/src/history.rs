@@ -66,6 +66,14 @@ pub enum Op {
         job: String,
         run: String,
         key: Option<String>,
+        /// The job runs on a terminal.
+        #[serde(default)]
+        pty: bool,
+    },
+    /// A command that lives no longer than its request: one-shot, or streamed.
+    Exec {
+        run: String,
+        stream: bool,
     },
     Stop {
         run: String,
@@ -74,22 +82,55 @@ pub enum Op {
     Remove {
         run: String,
     },
+    /// Stop and remove every job of the scope.
+    Wipe,
     /// Ask to be called back when the job ends.
     Keep {
         run: String,
         notify: bool,
     },
+    /// Say how far the job's output has been read.
+    Seen {
+        run: String,
+        offset: u64,
+    },
     List,
+    /// One job's row.
+    Get {
+        run: String,
+    },
     /// Bytes for the job's standard input.
     Input {
         run: String,
         data: String,
+    },
+    /// The end of the job's standard input.
+    CloseInput {
+        run: String,
+    },
+    /// Send the signal named, `SIGKILL` and the like.
+    Signal {
+        run: String,
+        signal: String,
+    },
+    /// Set the size of the job's terminal.
+    Resize {
+        run: String,
+        cols: u16,
+        rows: u16,
     },
     /// The job's output from offset `from`.
     Output {
         run: String,
         from: u64,
     },
+    /// The same, streamed until the job ends.
+    Attach {
+        run: String,
+        from: u64,
+    },
+    /// The output of the scope's jobs as lines.
+    Logs,
     /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {
         path: String,
@@ -106,6 +147,28 @@ pub enum Op {
     Read {
         path: String,
     },
+    Stat {
+        path: String,
+    },
+    /// Every file at any depth under `path`.
+    ListDir {
+        path: String,
+    },
+    /// The files under `path` that hold `query`.
+    Search {
+        path: String,
+        query: String,
+    },
+    /// The files under `path`, with what they hold (an archive download).
+    ReadArchive {
+        path: String,
+    },
+    /// Shut intake if nothing is under way.
+    Retire,
+    /// Keep intake shut for good, with the token the last retire answered.
+    Commit,
+    /// Open intake again, with that token.
+    Reopen,
 }
 
 /// What execd said. `Ok`, `Started` and `Stopped` say the run named was acted on: a request that
@@ -131,6 +194,22 @@ pub enum Answer {
     },
     /// A read: the file's value, `None` for no file.
     Value(Option<String>),
+    /// A command's output, per stream in order; `code` once it has finished, `None` when the client
+    /// stopped listening first.
+    Ran {
+        code: Option<i32>,
+        chunks: Vec<Chunk>,
+    },
+    Lines(Vec<Line>),
+    /// A stat: the file's size, `None` for no file.
+    Size(Option<u64>),
+    /// The paths a list or a search gave, each whole: nothing cut off by a limit.
+    Paths(Vec<String>),
+    /// An archive: `(path, value)`.
+    Files(Vec<(String, String)>),
+    Retired {
+        idle: bool,
+    },
     /// Refused or failed, saying which paths it changed all the same, and which it still will. An
     /// error that says nothing claims both are empty.
     Error {
@@ -145,6 +224,14 @@ pub struct Row {
     pub run: String,
     /// `None` while it runs; `Some(-1)` says the status was lost.
     pub ended: Option<i32>,
+}
+
+/// A line of a job's output, without its newline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    pub run: String,
+    pub stderr: bool,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +288,10 @@ pub enum Witness {
     },
     /// The command of `run` received the signal a stop sends first.
     Signalled { run: String },
+    /// The command of `run` caught another signal, by name.
+    Caught { run: String, signal: String },
+    /// The command of `run` read the end of its standard input.
+    InputEnded { run: String },
     /// The command finished by itself with `code`: its record of its output is whole.
     Exited { run: String, code: i32 },
     /// The processes of `run` that are alive (`/proc`, cgroups).

@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::answer;
 use crate::exec::{self, Cut, Sink};
+use crate::fault::{self, At, Who};
 use crate::fence::{self, Join};
 use crate::frame::{self, FRAME_MAX};
 use crate::http::{self, Line, Request, Resp};
@@ -972,10 +973,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
             let ctx = ctx.clone();
             move || {
                 ctx.jobs.save_whole();
-                if crate::fault::at("sweep_after_save").as_deref() == Some("exit") {
-                    // A test's crash between the durable marker and the unlinks.
-                    std::process::exit(86);
-                }
+                fault::point_blocking(At::RetentionSaved, Who::Execd);
             }
         };
         proc::off_runtime(save).await;
@@ -1247,6 +1245,12 @@ async fn read_job(
 /// left, wait up to a second more (jobs `kill`).
 async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
     let jobs = jobs.to_vec();
+    // Not even the loop in a release build.
+    if cfg!(debug_assertions) {
+        for (_, mark) in &jobs {
+            fault::point(At::StopAccepted, Who::Mark(mark)).await;
+        }
+    }
     proc::off_runtime({
         let jobs = jobs.clone();
         move || {
@@ -1256,6 +1260,11 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
         }
     })
     .await;
+    if cfg!(debug_assertions) {
+        for (_, mark) in &jobs {
+            fault::point(At::StopSignalled, Who::Mark(mark)).await;
+        }
+    }
     let any_live = |jobs: &[(proc::Pg, String)]| {
         let jobs = jobs.to_vec();
         async move {
@@ -1728,7 +1737,9 @@ async fn write_stdin(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, data: Vec<u8>)
         let Some(p) = pipe.as_mut() else { break };
         let step = async {
             tokio::select! {
-                r = p.write(&body[landed as usize..]) => Some(r),
+                r = fault::write_async(At::JobStdin, Who::Execd, &body[landed as usize..], |b| {
+                    p.write(b)
+                }) => Some(r),
                 () = stdin.dead.cancelled() => None,
                 () = async {
                     match deadline {
@@ -1988,9 +1999,9 @@ async fn serve_op(
             let Some(cell) = jobs.get(&k) else {
                 return Refused::NoJob.resp();
             };
-            // A test parks the attach between the lookup and the decision (`attach_before_decide`) to
-            // prove a job taken in between answers `404`, never a stream of a job that is gone.
-            crate::fault::park("attach_before_decide").await;
+            // A job taken between the lookup and the decision answers `404`, never a stream of a job that
+            // is gone.
+            fault::point(At::AttachLookup, Who::Scope(&job.scope)).await;
             let output = job.output.unwrap_or(true);
             // The mark and the stream's start are the kernel's (M1, M4 to M6), read under one lock —
             // and the stream is registered in that same lock (`Watching::open`), so the retention's
@@ -2019,10 +2030,8 @@ async fn serve_op(
             let Some((from, mark, watching)) = from else {
                 return Refused::NoJob.resp();
             };
-            // The window this closes, made testable: a test parks the attach here
-            // (`EXECD_TEST_FAULT`, `attach_after_decide`) and proves a sweep cannot take the job
-            // while it is parked.
-            crate::fault::park("attach_after_decide").await;
+            // The window this closes, made testable: a sweep cannot take the job while the attach is held here.
+            fault::point(At::AttachDecided, Who::Mark(&mark)).await;
             // Today's order, kept only as the mutant that proves the window is real: the count is
             // taken here, after the decision, where a sweep can run between the two.
             let watching = watching.unwrap_or_else(|| Watching::new(ctx, &cell));
@@ -2158,8 +2167,8 @@ async fn serve_op(
                 jobs.remove(ctx, &gone).await;
             }
             jobs.bump();
-            // A test parks here: the processes are gone, the answer not yet made (`tests/rest_markguard.rs`).
-            crate::fault::park("kill_before_answer").await;
+            // The processes are gone, the answer not yet made (`tests/rest_markguard.rs`).
+            fault::point(At::StopAnswer, Who::Scope(&job.scope)).await;
             // The job's own end is recorded a step after its processes are gone: wait for that on the cell
             // that was stopped, so a job started under the id meanwhile is never the one waited for.
             let alive: std::collections::HashSet<&str> =
@@ -2450,8 +2459,8 @@ pub(crate) async fn patch_job(
         ctx.jobs.bump_activity();
         ctx.save_jobs().await;
     }
-    // A test parks here: the patch is applied, the answer not yet made (`tests/rest_markguard.rs`).
-    crate::fault::park("patch_after_apply").await;
+    // The patch is applied, the answer not yet made (`tests/rest_markguard.rs`).
+    fault::point(At::PatchAnswer, Who::Scope(&key.0)).await;
     Patched::Done(row)
 }
 
@@ -2947,6 +2956,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         Stdio::null()
     });
     let mark = locked(&cell).mark.clone();
+    fault::point_blocking(At::StartReserved, Who::Mark(&mark));
     cmd.env(proc::JOB_MARK_ENV, &mark);
     // The job's cgroup, which its first process is born into (`crate::fence`): every process it
     // ever starts is the job's wherever it goes. Where one cannot be made the job runs unfenced,
@@ -3040,8 +3050,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
             }
         }
     }
-    // A test's hold between the claim and the spawn: the row exists, the process does not.
-    crate::fault::park("start_before_spawn").await;
+    // The row exists, the process does not.
+    fault::point(At::StartBeforeSpawn, Who::Mark(&mark)).await;
     // From here the start runs to its end: a process nobody supervises would be "running" for ever.
     committed.store(true, Ordering::Relaxed);
     // The job holds pipes, never its spool files, which a `>` through `/proc` would truncate.
@@ -3091,10 +3101,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     fence_guard.keep = true;
     // The child has its own copies of the write ends; execd holds none.
     drop(cmd);
-    if crate::fault::at("after_spawn").as_deref() == Some("exit") {
-        // A test's crash of execd between the spawn and the group's save (K11).
-        std::process::exit(86);
-    }
+    // Spawned, the group not yet saved (K11).
+    fault::point_blocking(At::StartSpawned, Who::Mark(&mark));
     let (pgid, pg) = match &lead {
         Lead::Proc(p) => (p.pgid, p.pg()),
         // The session leads a group of its own, which a keeper started: held as an adopted one.
@@ -3135,6 +3143,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     }
     ctx.jobs.bump_activity();
     let written = ctx.save_jobs().await;
+    fault::point_blocking(At::StartSaved, Who::Mark(&mark));
     let unsaved = crate::wire_kernel::unsaved_start(ctx.jobs.ledger.enabled(), written);
 
     let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
@@ -3176,6 +3185,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         }
     }
 
+    fault::point_blocking(At::StartSupervised, Who::Mark(&mark));
     let opened = job.stdin_open || pty.is_some();
     let fenced = locked(&cell).fence.is_some();
     let named = {
@@ -3709,15 +3719,17 @@ impl Tailing {
         crate::log_debug!("hot lane taken mark={}", locked(&self.cell).mark);
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let lane = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("execd-lane".into())
-            .spawn(move || {
-                let end = lane.run_lane();
-                crate::log_debug!("hot lane released mark={}", locked(&lane.cell).mark);
-                drop(permit);
-                lane.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
-                let _ = tx.send(end);
-            });
+        let spawned = fault::io(At::LaneThread, Who::Execd, || {
+            std::thread::Builder::new()
+                .name("execd-lane".into())
+                .spawn(move || {
+                    let end = lane.run_lane();
+                    crate::log_debug!("hot lane released mark={}", locked(&lane.cell).mark);
+                    drop(permit);
+                    lane.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
+                    let _ = tx.send(end);
+                })
+        });
         if spawned.is_err() {
             // `permit` and the count went with the closure that never ran.
             self.ctx.hot_lanes.fetch_sub(1, Ordering::AcqRel);
@@ -3897,7 +3909,7 @@ impl Tailing {
         tail.drain_batch(rounds, |data, stderr| {
             if !gated {
                 gated = true;
-                tail_gate();
+                fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
             }
             // The output stays locked from the kernel's `Push` to the journal's write: a removal marks the cell
             // and then deletes under this lock ([`output::delete_all`]), so it lands before this batch's step (the
@@ -3912,11 +3924,10 @@ impl Tailing {
                 // The order #810 removed: the output is let go of before the journal is written.
                 self.publish(&out);
                 drop(out);
-                crate::fault::park_blocking("journal_before_record");
+                fault::point_blocking(At::JournalBeforeRecord, Who::Mark(&point_mark(&self.cell)));
                 out = self.out.blocking_lock();
             } else {
-                // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
-                crate::fault::park_blocking("journal_before_record");
+                fault::point_blocking(At::JournalBeforeRecord, Who::Mark(&point_mark(&self.cell)));
             }
             self.journal(&mut out, data, stderr, pushed)
         })
@@ -3933,7 +3944,7 @@ impl Tailing {
                 return tail.drain_batch(rounds, |data, stderr| {
                     if !gated {
                         gated = true;
-                        tail_gate();
+                        fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
                     }
                     match self.push(&mut out, data, stderr) {
                         Some(pushed) => self.journal(&mut out, data, stderr, pushed),
@@ -3978,14 +3989,10 @@ impl Tailing {
             .journal
             .as_mut()
             .is_none_or(|journal| journal.record(stderr, data, pushed.tail_len));
-        // A test's crash with the journal's advance on disk and the chunk it names not
-        // (`EXECD_TEST_FAULT`, debug builds only; nothing in a shipped build). Only after a
+        // Where a crash can leave the journal's advance on disk and the chunk it names not. Only after a
         // flush: a record that followed no flush has advanced nothing.
-        if pushed.flushed
-            && cfg!(debug_assertions)
-            && crate::fault::at("pack_torn_after_journal").is_some()
-        {
-            out.ring.lose_pack_tail();
+        if pushed.flushed && cfg!(debug_assertions) {
+            fault::point_blocking(At::JournalFlushed, Who::Path(&out.ring.pack_path()));
         }
         // After the journal: no client is told of a byte a restart could put at another offset.
         self.publish(out);
@@ -4001,34 +4008,6 @@ impl Tailing {
             j.out_end = out.end();
         }
     }
-}
-
-/// The test seam for a slow disk (`EXECD_TEST_FAULT` `tail_gate=<dir>`, debug builds only): a batch
-/// with output to write holds here, with a file `<dir>/held-<n>` naming it, for as long as
-/// `<dir>/closed` exists. A disk that never answers, released when the test says. The most batches
-/// ever held at once is kept in `<dir>/most`.
-fn tail_gate() {
-    let Some(dir) = crate::fault::at("tail_gate").map(std::path::PathBuf::from) else {
-        return;
-    };
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    static NOW: AtomicUsize = AtomicUsize::new(0);
-    static MOST: Mutex<usize> = Mutex::new(0);
-    let held = dir.join(format!("held-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-    let _ = std::fs::write(&held, b"");
-    let now = NOW.fetch_add(1, Ordering::AcqRel) + 1;
-    {
-        let mut most = locked(&MOST);
-        if now > *most {
-            *most = now;
-            let _ = std::fs::write(dir.join("most"), now.to_string());
-        }
-    }
-    while dir.join("closed").exists() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    NOW.fetch_sub(1, Ordering::AcqRel);
-    let _ = std::fs::remove_file(held);
 }
 
 /// What a tail does after one batch: read the next one, or stop.
@@ -4163,6 +4142,7 @@ async fn supervise_after(
     }
     // The group is empty: what its pipes still held goes to the files, and then the tail reads them to
     // their ends.
+    fault::point_blocking(At::EndGroupEmpty, Who::Mark(&mark));
     finish_output(ctx, cell).await;
     if let Some((t, task)) = tail {
         finish_tail((t, task)).await;
@@ -4172,6 +4152,7 @@ async fn supervise_after(
         out.lock().await.close();
     }
     drop(exits);
+    fault::point_blocking(At::EndOutputFinished, Who::Mark(&mark));
     // Nothing is left in the job's cgroup: it goes.
     fence::release(&mark);
     if cfg!(feature = "mut_end_waits_for_output_sync") {
@@ -4198,13 +4179,22 @@ async fn supervise_after(
             }
         }
     }
-    crate::fault::park("supervise_before_release").await;
+    fault::point(At::EndRelease, Who::Mark(&mark)).await;
     for g in release {
         ctx.groups.remove(*g);
     }
     ctx.jobs.bump();
     ctx.save_jobs().await;
     settle(ctx, cell).await;
+}
+
+/// The job's mark, for a point to say which job: read only where there are points.
+fn point_mark(cell: &JobCell) -> String {
+    if cfg!(debug_assertions) {
+        locked(cell).mark.clone()
+    } else {
+        String::new()
+    }
 }
 
 /// Whether a job that just ended is saved as running until [`settle`] has synced its output.
@@ -4216,10 +4206,12 @@ fn unsynced_at_end(ctx: &Ctx) -> bool {
 /// the ledger say it ended. A failed sync is loud ([`sync_output`]) and the row says ended all the same.
 async fn settle(ctx: &Arc<Ctx>, cell: &JobCell) {
     sync_output(ctx, cell).await;
+    fault::point_blocking(At::EndOutputSynced, Who::Mark(&point_mark(cell)));
     let held = std::mem::take(&mut locked(cell).unsynced);
     if held {
         ctx.save_jobs().await;
     }
+    fault::point_blocking(At::EndSaved, Who::Mark(&point_mark(cell)));
     // The end is what makes a job a candidate for the retention (a deadline, or the count ceiling, which
     // has no clock): look when nothing else is owed.
     ctx.jobs.wake_retention();
@@ -4256,9 +4248,10 @@ async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
         Some(out.files.clone().lock_owned().await)
     };
     drop(out);
+    let mark = point_mark(cell);
     let synced = output::try_thread(move || {
         let _held = (files, hold);
-        crate::fault::park_blocking("output_sync");
+        fault::point_blocking(At::OutputSyncBegin, Who::Mark(&mark));
         crate::durable::output(&spool)
     })
     .await;
@@ -4292,6 +4285,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     // The one bound on everything this start waits for from the keepers it finds: never the disk.
     let asked_by = std::time::Instant::now() + pipes::STARTUP_ASK;
     let saved = ctx.jobs.ledger.load()?;
+    fault::point_blocking(At::RecoverLoaded, Who::Execd);
     // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
     {
         let mut map = locked(&ctx.jobs.map);
@@ -4300,6 +4294,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         }
     }
     for e in saved {
+        fault::point_blocking(At::RecoverJob, Who::Mark(&e.mark));
         // The job's cgroup, if the ledger names one that is still there: its members are the job's,
         // wherever they went. A job whose cgroup is gone is unfenced from here.
         // R3b: a row of another boot has no processes: whatever the scan below finds under its group number is not the job's.
@@ -4654,6 +4649,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     // accepts anything, and the machine has at most one record to append — what recovery changed. A log a
     // crash left torn is not appended to at all: the load says so and this write folds it instead.
     ctx.jobs.save();
+    fault::point_blocking(At::RecoverSaved, Who::Execd);
     // A recovered ended job is a candidate for the retention at once: its deadline may be long past.
     ctx.jobs.wake_retention();
     Ok(())

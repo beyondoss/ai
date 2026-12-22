@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use support::Execd;
 use support::http::{Answer, request};
+use support::points::{Points, assert_died};
 use support::rest::{Rest, assert_error};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -515,8 +516,8 @@ async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
     }
 }
 
-/// Execd dies in the middle of applying an archive (`EXECD_TEST_FAULT`, `archive_apply=exit`: after the apply is
-/// journaled in the state directory and its first rename is done). The next execd on the same `EXECD_STATE_DIR`
+/// Execd dies in the middle of applying an archive: after the apply is journaled in the state directory and its
+/// first step is done (`upload.step`, one step a run). The next execd on the same `EXECD_STATE_DIR`
 /// rolls the apply forward: the archive is fully applied (new and replaced files exact, the target's other files
 /// kept), and no staging directory remains beside the target.
 /// row: K5
@@ -524,8 +525,9 @@ async fn corrupt_tar_is_400_invalid_archive_and_leaves_nothing() {
 async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
     let root = tempfile::tempdir().unwrap();
     let state = root.path().join("state");
-    let fault = root.path().join("fault");
-    std::fs::write(&fault, "archive_apply=exit\n").unwrap();
+    let points = Points::new();
+    points.set("upload.chunk_steps", 1);
+    points.die_at("upload.step", 2);
     let settings = [("EXECD_STATE_DIR", state.to_str().unwrap())];
     let parent = root.path().join("work");
     std::fs::create_dir(&parent).unwrap();
@@ -535,7 +537,7 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
     let before = snapshot(&d);
     let tar = tar_replacing(b'R');
 
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     {
         // The server dies mid-answer: send the whole upload and read whatever comes, which may be nothing.
         let mut sock = tokio::net::TcpStream::connect(first.addr).await.unwrap();
@@ -567,11 +569,7 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(
-        status.code(),
-        Some(86),
-        "execd did not exit at the apply fault"
-    );
+    assert_died(status);
 
     // The restart, on the same state directory and without the fault.
     let second = Execd::start(&settings, &[]);
@@ -628,23 +626,9 @@ async fn a_crash_mid_apply_is_rolled_forward_on_restart() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_inside_a_live_upload_waits_for_its_commit() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (fault, hold, waited) = (
-        scratch.path().join("fault"),
-        scratch.path().join("hold"),
-        scratch.path().join("waited"),
-    );
-    std::fs::write(&hold, b"").unwrap();
-    std::fs::write(
-        &fault,
-        format!(
-            "archive_before_commit={}\nlock_wait={}\n",
-            hold.display(),
-            waited.display()
-        ),
-    )
-    .unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let points = Points::new();
+    points.hold("upload.staged");
+    let e = Execd::start(&[], &[points.env()]);
     let r = rest(&e);
     let parent = e.dir.path().join("work");
     std::fs::create_dir(&parent).unwrap();
@@ -653,15 +637,7 @@ async fn a_write_inside_a_live_upload_waits_for_its_commit() {
     let tar = tar_of(b'W');
     // The whole body: the upload is complete and checked, and is held at its commit.
     let mut sock = start_upload(r.addr, &d, &tar, tar.len()).await;
-    let parked = scratch.path().join("hold.parked");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !parked.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the upload never reached its commit"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    points.reached("upload.staged", 1).await;
 
     let inside = d.join("sub/f0.txt");
     let waiting = {
@@ -669,17 +645,7 @@ async fn a_write_inside_a_live_upload_waits_for_its_commit() {
         tokio::spawn(async move { put(&r, &inside, &[("If-None-Match", "*")], b"early").await })
     };
     // The server reports the write has arrived and is waiting for the path.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !std::fs::read_to_string(&waited)
-        .unwrap_or_default()
-        .contains(inside.to_str().unwrap())
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the write inside the target never arrived at the path's lock"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    points.reached_by("path.waiting", &inside).await;
     // An unrelated request is answered while both are in flight, so the server is serving, and the write is
     // still waiting.
     let other = e.dir.path().join("other.txt");
@@ -694,7 +660,7 @@ async fn a_write_inside_a_live_upload_waits_for_its_commit() {
     );
 
     // Release the upload: it commits.
-    std::fs::remove_file(&hold).unwrap();
+    points.release("upload.staged");
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), sock.read_to_end(&mut raw))
         .await
@@ -755,23 +721,9 @@ async fn upload_cut_after_the_end_marker_changes_nothing() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_inside_a_live_upload_waits_for_its_commit() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (fault, hold, waited) = (
-        scratch.path().join("fault"),
-        scratch.path().join("hold"),
-        scratch.path().join("waited"),
-    );
-    std::fs::write(&hold, b"").unwrap();
-    std::fs::write(
-        &fault,
-        format!(
-            "archive_before_commit={}\nlock_wait={}\n",
-            hold.display(),
-            waited.display()
-        ),
-    )
-    .unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let points = Points::new();
+    points.hold("upload.staged");
+    let e = Execd::start(&[], &[points.env()]);
     let r = rest(&e);
     let parent = e.dir.path().join("work");
     std::fs::create_dir(&parent).unwrap();
@@ -779,36 +731,18 @@ async fn a_delete_inside_a_live_upload_waits_for_its_commit() {
     seed(&d);
     let tar = tar_of(b'D');
     let mut sock = start_upload(r.addr, &d, &tar, tar.len()).await;
-    let parked = scratch.path().join("hold.parked");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !parked.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the upload never reached its commit"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    points.reached("upload.staged", 1).await;
     let inside = d.join("sub/f1.txt");
     let waiting = {
         let (r, inside) = (r.clone(), inside.clone());
         tokio::spawn(async move { r.call("DELETE", &files_url(&inside), &[], b"").await })
     };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !std::fs::read_to_string(&waited)
-        .unwrap_or_default()
-        .contains(inside.to_str().unwrap())
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the delete inside the target never arrived at the path's lock"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    points.reached_by("path.waiting", &inside).await;
     assert!(
         !waiting.is_finished(),
         "the delete answered while the upload was open"
     );
-    std::fs::remove_file(&hold).unwrap();
+    points.release("upload.staged");
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), sock.read_to_end(&mut raw))
         .await
@@ -843,15 +777,16 @@ async fn a_refused_create_leaves_no_parent_directories() {
 
 // ---- K5: an apply that ends in an error is over; only a crash leaves one for the next start ----
 
-/// An upload of `a/f1` and `b/f2` into `D`, parked after its checks, with whatever `faults` adds.
+/// An upload of `a/f1` and `b/f2` into `D`, held after its checks; a test adds its faults to `points`.
 struct Parked {
+    points: Points,
     scratch: tempfile::TempDir,
     target: PathBuf,
     state: PathBuf,
 }
 
 impl Parked {
-    fn new(faults: &str) -> Self {
+    fn new() -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let p = scratch.path();
         let target = p.join("D");
@@ -860,17 +795,11 @@ impl Parked {
         }
         std::fs::write(target.join("a/f1"), "old").unwrap();
         std::fs::write(target.join("b/f2"), "old").unwrap();
-        std::fs::write(p.join("hold"), "").unwrap();
-        std::fs::write(
-            p.join("fault"),
-            format!(
-                "archive_before_commit={}\n{faults}",
-                p.join("hold").display()
-            ),
-        )
-        .unwrap();
+        let points = Points::new();
+        points.hold("upload.staged");
         let state = p.join("state");
         Self {
+            points,
             target,
             state,
             scratch,
@@ -878,8 +807,7 @@ impl Parked {
     }
 
     fn start(&self, faulted: bool) -> Execd {
-        let fault = self.scratch.path().join("fault");
-        let env = [("EXECD_TEST_FAULT", fault.to_str().unwrap())];
+        let env = [self.points.env()];
         Execd::start(
             &[("EXECD_STATE_DIR", self.state.to_str().unwrap())],
             if faulted { &env } else { &[] },
@@ -915,14 +843,7 @@ impl Parked {
     }
 
     fn release(&self) {
-        std::fs::remove_file(self.scratch.path().join("hold")).unwrap();
-    }
-
-    fn add_fault(&self, line: &str) {
-        let fault = self.scratch.path().join("fault");
-        let mut lines = std::fs::read_to_string(&fault).unwrap();
-        lines.push_str(line);
-        std::fs::write(fault, lines).unwrap();
+        self.points.release("upload.staged");
     }
 
     /// Whether a record holds the apply's steps.
@@ -985,7 +906,7 @@ async fn exited_at_fault(e: &mut Execd) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = e.child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(86));
+            assert_died(status);
             return;
         }
         assert!(Instant::now() < deadline, "execd never reached the fault");
@@ -1000,10 +921,8 @@ async fn exited_at_fault(e: &mut Execd) {
 async fn a_failed_apply_is_reported_and_never_replayed() {
     for client_stays in [true, false] {
         // The second park is past the commit, where a client that leaves no longer cancels the upload.
-        let up = Parked::new("");
-        let apply = up.scratch.path().join("apply");
-        std::fs::write(&apply, "").unwrap();
-        up.add_fault(&format!("archive_before_apply={}\n", apply.display()));
+        let up = Parked::new();
+        up.points.hold("upload.journaled");
         let e = up.start(true);
         let mut sock = up.send_and_break(&e).await;
         up.release();
@@ -1013,12 +932,12 @@ async fn a_failed_apply_is_reported_and_never_replayed() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let answered = if client_stays {
-            std::fs::remove_file(&apply).unwrap();
+            up.points.release("upload.journaled");
             Some(answer_on(&mut sock).await)
         } else {
             drop(sock);
             tokio::time::sleep(Duration::from_millis(300)).await;
-            std::fs::remove_file(&apply).unwrap();
+            up.points.release("upload.journaled");
             // Nobody is answered: the record going is the upload being over.
             let deadline = Instant::now() + Duration::from_secs(10);
             while up.records() != 0 && Instant::now() < deadline {
@@ -1059,7 +978,8 @@ async fn a_failed_apply_is_reported_and_never_replayed() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_that_cannot_be_removed_replays_nothing() {
-    let up = Parked::new("archive_record_remove=fail\n");
+    let up = Parked::new();
+    up.points.fail("upload.record.remove", nix::libc::EIO);
     let e = up.start(true);
     let mut sock = up.send_and_break(&e).await;
     up.release();
@@ -1080,10 +1000,11 @@ async fn a_record_that_cannot_be_removed_replays_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_left_record_does_not_remake_a_deleted_directory() {
     let scratch = tempfile::tempdir().unwrap();
-    let (fault, state) = (scratch.path().join("fault"), scratch.path().join("state"));
-    std::fs::write(&fault, "archive_record_remove=fail\n").unwrap();
+    let state = scratch.path().join("state");
+    let points = Points::new();
+    points.fail("upload.record.remove", nix::libc::EIO);
     let settings = [("EXECD_STATE_DIR", state.to_str().unwrap())];
-    let e = Execd::start(&settings, &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let e = Execd::start(&settings, &[points.env()]);
     let target = scratch.path().join("a/b/out");
     let mut tar = Vec::new();
     entry(&mut tar, "f", b'0', 0o644, b"x");
@@ -1111,9 +1032,9 @@ async fn a_left_record_does_not_remake_a_deleted_directory() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_that_cannot_be_retired_refuses_writes_until_it_is() {
-    let up = Parked::new("archive_record_remove=fail\narchive_stage_retire=fail\n");
-    let waited = up.scratch.path().join("waited");
-    up.add_fault(&format!("lock_wait={}\n", waited.display()));
+    let up = Parked::new();
+    up.points.fail("upload.record.remove", nix::libc::EIO);
+    up.points.fail("upload.stage.rename", nix::libc::EIO);
     let e = up.start(true);
     let mut sock = up.send_and_break(&e).await;
     let (r, f2) = (rest(&e), up.target.join("b/f2"));
@@ -1122,11 +1043,7 @@ async fn an_upload_that_cannot_be_retired_refuses_writes_until_it_is() {
         let (r, f2) = (r.clone(), f2.clone());
         tokio::spawn(async move { put(&r, &f2, &[], b"NEWER").await })
     };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !waited.exists() {
-        assert!(Instant::now() < deadline, "the write never waited");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    up.points.reached_by("path.waiting", &f2).await;
     up.release();
     let (status, body) = answer_on(&mut sock).await;
     assert_eq!(status, 500, "{body}");
@@ -1144,7 +1061,7 @@ async fn an_upload_that_cannot_be_retired_refuses_writes_until_it_is() {
     assert_eq!(up.records(), 1);
 
     // The cause goes: the background retry retires the upload and lets the path go.
-    std::fs::remove_file(up.scratch.path().join("fault")).unwrap();
+    up.points.clear();
     std::fs::remove_dir(&f2).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -1165,7 +1082,8 @@ async fn an_upload_that_cannot_be_retired_refuses_writes_until_it_is() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_before_the_failure_is_decided_is_an_interrupted_apply() {
-    let up = Parked::new("archive_failed=exit\n");
+    let up = Parked::new();
+    up.points.die("upload.failed");
     let mut e = up.start(true);
     let _sock = up.send_and_break(&e).await;
     up.release();
@@ -1181,7 +1099,8 @@ async fn a_crash_before_the_failure_is_decided_is_an_interrupted_apply() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_between_retiring_the_stage_and_the_record_replays_nothing() {
-    let up = Parked::new("archive_retire=exit\n");
+    let up = Parked::new();
+    up.points.die("upload.stage_retired");
     let mut e = up.start(true);
     let _sock = up.send_and_break(&e).await;
     up.release();
@@ -1296,29 +1215,17 @@ async fn until_file(p: &Path, ok: impl Fn(&Path) -> bool) {
     }
 }
 
-/// A server whose fault file makes it report each path a request waits for.
-fn reporting_waits(scratch: &Path) -> (Execd, PathBuf) {
-    let (fault, waited) = (scratch.join("fault"), scratch.join("waited"));
-    std::fs::write(&fault, format!("lock_wait={}\n", waited.display())).unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
-    (e, waited)
-}
-
-fn waits_for(path: &Path) -> impl Fn(&Path) -> bool {
-    let line = format!("{}\n", path.display());
-    move |f| {
-        std::fs::read_to_string(f)
-            .unwrap_or_default()
-            .contains(&line)
-    }
+/// A server that tells its director each path a request waits for.
+fn reporting_waits() -> (Execd, Points) {
+    let points = Points::new();
+    (Execd::start(&[], &[points.env()]), points)
 }
 
 /// `w/link/../f` is `other/f` to the kernel, and so to the lock.
 /// row: K4
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spelling_through_a_link_and_dot_dot_waits_for_the_files_lock() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (e, waited) = reporting_waits(scratch.path());
+    let (e, waited) = reporting_waits();
     let root = std::fs::canonicalize(e.dir.path()).unwrap();
     std::fs::create_dir_all(root.join("w")).unwrap();
     std::fs::create_dir_all(root.join("other/sub")).unwrap();
@@ -1328,7 +1235,9 @@ async fn a_spelling_through_a_link_and_dot_dot_waits_for_the_files_lock() {
         let (r, p) = (rest(&e), root.join("w/link/../f"));
         tokio::spawn(async move { put(&r, &p, &[], b"through-link").await })
     };
-    until_file(&waited, waits_for(&root.join("other/f"))).await;
+    waited
+        .reached_by("path.waiting", &root.join("other/f"))
+        .await;
     assert!(!second.is_finished() && !root.join("other/f").exists());
     drop(held);
     assert_won(&second.await.unwrap(), 201);
@@ -1338,8 +1247,7 @@ async fn a_spelling_through_a_link_and_dot_dot_waits_for_the_files_lock() {
 /// row: K5
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_is_not_overtaken_by_later_writes_under_it() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (e, waited) = reporting_waits(scratch.path());
+    let (e, waited) = reporting_waits();
     let d = std::fs::canonicalize(e.dir.path()).unwrap().join("D");
     std::fs::create_dir(&d).unwrap();
     let started = Instant::now();
@@ -1349,12 +1257,12 @@ async fn an_upload_is_not_overtaken_by_later_writes_under_it() {
     entry(&mut tar, "u", b'0', 0o644, b"x");
     tar.extend_from_slice(&[0; 1024]);
     let mut upload = start_upload(rest(&e).addr, &d, &tar, tar.len()).await;
-    until_file(&waited, waits_for(&d)).await;
+    waited.reached_by("path.waiting", &d).await;
     let later = {
         let (r, p) = (rest(&e), d.join("b"));
         tokio::spawn(async move { put(&r, &p, &[], b"later").await })
     };
-    until_file(&waited, waits_for(&d.join("b"))).await;
+    waited.reached_by("path.waiting", &d.join("b")).await;
     first.write_all(b"h").await.unwrap();
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(30), upload.read_to_end(&mut raw))
@@ -1377,9 +1285,9 @@ async fn an_upload_is_not_overtaken_by_later_writes_under_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_archive_upload_is_cut_off_and_a_slow_one_is_not() {
     let scratch = tempfile::tempdir().unwrap();
-    let fault = scratch.path().join("fault");
-    std::fs::write(&fault, "body_idle=1500\n").unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let points = Points::new();
+    points.set("body.idle", 1500);
+    let e = Execd::start(&[], &[points.env()]);
     let parent = scratch.path().join("work");
     let d = parent.join("D");
     std::fs::create_dir_all(&d).unwrap();
@@ -1446,10 +1354,9 @@ fn has_tar(execd: u32) -> bool {
 /// closes, and the stream does not end as whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_archive_download_that_stops_being_read_ends_its_tar() {
-    let scratch = tempfile::tempdir().unwrap();
-    let fault = scratch.path().join("fault");
-    std::fs::write(&fault, "body_idle=1500\n").unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let points = Points::new();
+    points.set("body.idle", 1500);
+    let e = Execd::start(&[], &[points.env()]);
     let tree = e.dir.path().join("tree");
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(tree.join("big"), vec![b'd'; 16 << 20]).unwrap();
@@ -1494,9 +1401,9 @@ async fn a_cut_archive_download_over_h2_never_reads_as_whole() {
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
     let scratch = tempfile::tempdir().unwrap();
-    let fault = scratch.path().join("fault");
-    std::fs::write(&fault, "body_idle=1500\n").unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let points = Points::new();
+    points.set("body.idle", 1500);
+    let e = Execd::start(&[], &[points.env()]);
     let tree = e.dir.path().join("tree");
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(tree.join("big"), vec![b'd'; 16 << 20]).unwrap();
@@ -1562,17 +1469,16 @@ async fn read_slowly_then_all(e: &Execd, path_and_query: &str) -> Vec<u8> {
     all
 }
 
-fn slow_server(scratch: &Path) -> Execd {
-    let fault = scratch.join("fault");
-    std::fs::write(&fault, "body_idle=8000\n").unwrap();
-    Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())])
+fn slow_server() -> (Execd, Points) {
+    let points = Points::new();
+    points.set("body.idle", 8000);
+    (Execd::start(&[], &[points.env()]), points)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_file_download_at_a_kibibyte_a_second_is_not_cut() {
     const SIZE: usize = 16 << 20;
-    let scratch = tempfile::tempdir().unwrap();
-    let e = slow_server(scratch.path());
+    let (e, _points) = slow_server();
     let big = e.dir.path().join("big");
     std::fs::write(&big, vec![b'd'; SIZE]).unwrap();
     let all = read_slowly_then_all(&e, &files_url(&big)).await;
@@ -1582,8 +1488,7 @@ async fn a_file_download_at_a_kibibyte_a_second_is_not_cut() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_archive_download_at_a_kibibyte_a_second_is_not_cut() {
-    let scratch = tempfile::tempdir().unwrap();
-    let e = slow_server(scratch.path());
+    let (e, _points) = slow_server();
     let tree = e.dir.path().join("tree");
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(tree.join("big"), vec![b'd'; 16 << 20]).unwrap();
