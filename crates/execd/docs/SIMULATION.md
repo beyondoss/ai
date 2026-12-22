@@ -180,7 +180,7 @@ exactly what to fix: some order that matters has no point in it. Add one there, 
 | Client  | leaves at a point; reads slowly or never; stalls its body; retries after a lost answer                                       |
 | Disk    | an effect stalls, fails, is full, or lands partly                                                                            |
 | execd   | killed at a point; restarted for a restore; stopped and continued (a sleeping VM); wall clock stepped                        |
-| Machine | power lost: the disk holds only what was synced (`crash_shadow`, built for `ledger_durability.rs`)                           |
+| Machine | power lost: the disk holds only what was synced (`sync.shadow`, built for `ledger_durability.rs`)                            |
 | Job     | rewrites its own stdout and stderr; ignores `SIGTERM`; double-forks; writes faster than it is read; ends while execd is down |
 
 A plan has at most three faults. Bugs so far needed one or two, and a small failure can be understood.

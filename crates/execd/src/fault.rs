@@ -138,12 +138,16 @@ mod live {
 }
 
 /// Between two steps of a task: held, the thread serves others, and the request can be dropped here.
-#[inline(always)]
+#[cfg(debug_assertions)]
 pub(crate) async fn point(at: At, who: Who<'_>) {
-    #[cfg(debug_assertions)]
     live::reach_async(at, who, None).await;
-    #[cfg(not(debug_assertions))]
-    let _ = (at, who);
+}
+
+/// A release build's: ready at once, and nothing of it is left in the task.
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn point(_: At, _: Who<'_>) -> std::future::Ready<()> {
+    std::future::ready(())
 }
 
 /// Between two steps, holding the thread: on a blocking thread, or where the code never yields.
@@ -192,15 +196,9 @@ fn asked(at: At, who: Who<'_>, len: usize) -> Result<Cut, i32> {
     }
 }
 
-#[inline(always)]
+#[cfg(debug_assertions)]
 async fn asked_async(at: At, who: Who<'_>, len: usize) -> Result<Cut, i32> {
-    #[cfg(debug_assertions)]
-    return cut(live::reach_async(at, who, Some(len)).await);
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = (at, who, len);
-        Ok(Cut::Whole)
-    }
+    cut(live::reach_async(at, who, Some(len)).await)
 }
 
 /// Never reached in a release build, which never cuts a write.
@@ -251,7 +249,7 @@ pub(crate) fn write_all<E: Injected>(
 }
 
 /// [`write`] for a task's write.
-#[inline(always)]
+#[cfg(debug_assertions)]
 pub(crate) async fn write_async<'b, T, F>(
     at: At,
     who: Who<'_>,
@@ -275,7 +273,7 @@ where
 }
 
 /// [`write_all`] for a task's write.
-#[inline(always)]
+#[cfg(debug_assertions)]
 pub(crate) async fn write_all_async<'b, F>(
     at: At,
     who: Who<'_>,
@@ -300,6 +298,24 @@ where
         }
     }
 }
+
+/// A release build's: the effect's own future.
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(crate) fn write_async<'b, T, F>(
+    _: At,
+    _: Who<'_>,
+    buf: &'b [u8],
+    effect: impl FnOnce(&'b [u8]) -> F,
+) -> F
+where
+    F: Future<Output = io::Result<T>>,
+{
+    effect(buf)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) use write_async as write_all_async;
 
 /// A test's value for a limit or a choice; `None` with no director, which is always so in a release build.
 #[inline(always)]

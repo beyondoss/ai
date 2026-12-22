@@ -1245,8 +1245,11 @@ async fn read_job(
 /// left, wait up to a second more (jobs `kill`).
 async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
     let jobs = jobs.to_vec();
-    for (_, mark) in &jobs {
-        fault::point(At::StopAccepted, Who::Mark(mark)).await;
+    // Not even the loop in a release build.
+    if cfg!(debug_assertions) {
+        for (_, mark) in &jobs {
+            fault::point(At::StopAccepted, Who::Mark(mark)).await;
+        }
     }
     proc::off_runtime({
         let jobs = jobs.clone();
@@ -1257,8 +1260,10 @@ async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
         }
     })
     .await;
-    for (_, mark) in &jobs {
-        fault::point(At::StopSignalled, Who::Mark(mark)).await;
+    if cfg!(debug_assertions) {
+        for (_, mark) in &jobs {
+            fault::point(At::StopSignalled, Who::Mark(mark)).await;
+        }
     }
     let any_live = |jobs: &[(proc::Pg, String)]| {
         let jobs = jobs.to_vec();
