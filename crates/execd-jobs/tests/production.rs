@@ -145,6 +145,24 @@ fn production_calls_the_log_kernels() {
     for needle in ["kernel::logs::name_start(", "kernel::logs::retain_admit("] {
         assert!(jobs.contains(needle), "jobs.rs no longer calls {needle}");
     }
+    let reader = read("execd/src/jobs/logs.rs");
+    for needle in [
+        "item_time(",
+        "given(",
+        "mark_advance(",
+        "cursor_lists(",
+        "tail_holds(",
+        "tail_reads(",
+        "tail_start(",
+        "over_budget(",
+        "merge_lt(",
+    ] {
+        assert!(
+            reader.contains(needle),
+            "jobs/logs.rs no longer calls {needle}"
+        );
+    }
+    assert!(jobs.contains("kernel::logs::log_stamp("));
     let times = read("execd/src/times.rs");
     for needle in ["index_push(", "index_load(", "index_cover("] {
         assert!(times.contains(needle), "times.rs no longer calls {needle}");
@@ -162,9 +180,16 @@ fn production_calls_the_log_kernels() {
         "pub fn index_cover(",
         "pub fn cursor_resume(",
         "pub fn merge_lt(",
-        "pub fn merge_pick(",
+        "pub fn log_stamp(",
+        "pub fn item_time(",
+        "pub fn given(",
+        "pub fn mark_advance(",
+        "pub fn may_omit(",
+        "pub fn cursor_lists(",
         "pub fn tail_holds(",
-        "pub fn tail_gap(",
+        "pub fn tail_reads(",
+        "pub fn tail_start(",
+        "pub fn over_budget(",
     ] {
         assert!(verified.contains(decision), "{decision} is outside verus!");
     }

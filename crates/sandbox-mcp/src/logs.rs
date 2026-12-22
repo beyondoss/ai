@@ -1,6 +1,6 @@
 //! What one `logs` answer is worth keeping.
 //!
-//! The endpoint's answer is NDJSON: line frames, event frames and `{"cursor"}` frames (ADR 0005, "Logs"). A cursor
+//! The endpoint's answer is NDJSON: entry frames (each with a `type`) and `{"cursor"}` frames (ADR 0005, "Logs"). A cursor
 //! frame "names exactly what the batch gave": a client counts a line once the frame after it arrived. So a page keeps
 //! frames only up to the last cursor frame it saw, and hands that cursor back; frames after it (a batch cut short by
 //! the page's size, the follow deadline or a broken connection) are dropped, and the next call, resumed from the
@@ -11,10 +11,9 @@ use serde_json::{Map, Value, json};
 /// The committed part of an answer.
 #[derive(Debug, Default, PartialEq)]
 pub struct Page {
-    /// Line frames: `t`, `name`, `run`, `stream`, `offset`, `line`, and `partial` when the line is a part.
-    pub lines: Vec<Value>,
-    /// Event frames: `started`, `gap` (with `bytes`) and `exited` (with `code` and maybe `signal`).
-    pub events: Vec<Value>,
+    /// The entry frames in the order they came: `line` (`t`, `job`, `run`, `stream`, `line`, and `partial` when
+    /// the line is a part), `started`, `gap` (with `bytes`) and `exited` (with `code` and maybe `signal`).
+    pub entries: Vec<Value>,
     /// Where the next call resumes: the last cursor frame, else the one the call was resumed from.
     pub cursor: Option<String>,
     /// The size of the committed lines' text.
@@ -27,15 +26,14 @@ pub struct Page {
 pub struct Collector {
     page: Page,
     run: Option<u64>,
-    pending_lines: Vec<Value>,
-    pending_events: Vec<Value>,
+    pending: Vec<Value>,
     pending_bytes: usize,
     pending_read: usize,
 }
 
 impl Collector {
     /// `resume` is the cursor the request carried: it stays the answer's cursor until a frame moves it, so a
-    /// call that heard nothing new does not lose its place. `run` keeps only that run's lines and events (the
+    /// call that heard nothing new does not lose its place. `run` keeps only that run's entries (the
     /// cursor still moves past the rest: they were read, and filtered out on purpose).
     pub fn new(resume: Option<String>, run: Option<u64>) -> Self {
         Self {
@@ -44,8 +42,7 @@ impl Collector {
                 ..Page::default()
             },
             run,
-            pending_lines: Vec::new(),
-            pending_events: Vec::new(),
+            pending: Vec::new(),
             pending_bytes: 0,
             pending_read: 0,
         }
@@ -60,24 +57,20 @@ impl Collector {
             let c = c
                 .as_str()
                 .ok_or_else(|| format!("a cursor frame without a text cursor: {frame}"))?;
-            self.page.lines.append(&mut self.pending_lines);
-            self.page.events.append(&mut self.pending_events);
+            self.page.entries.append(&mut self.pending);
             self.page.bytes += std::mem::take(&mut self.pending_bytes);
             self.page.read += std::mem::take(&mut self.pending_read);
             self.page.cursor = Some(c.to_string());
-        } else if obj.contains_key("event") {
+        } else if obj.contains_key("type") {
+            let line = obj.get("line");
+            self.pending_read += usize::from(line.is_some());
             if self.wanted(obj) {
-                self.pending_events.push(frame);
-            }
-        } else if let Some(line) = obj.get("line") {
-            self.pending_read += 1;
-            if self.wanted(obj) {
-                self.pending_bytes += line.as_str().map_or(0, str::len);
-                self.pending_lines.push(frame);
+                self.pending_bytes += line.and_then(Value::as_str).map_or(0, str::len);
+                self.pending.push(frame);
             }
         } else if !obj.is_empty() {
             return Err(format!(
-                "a logs frame that is none of line, event, cursor: {frame}"
+                "a logs frame that is neither an entry nor a cursor: {frame}"
             ));
         }
         // `{}` is a heartbeat.
@@ -106,8 +99,7 @@ impl Page {
     pub fn into_result(self, scope: &str, more: bool) -> Value {
         json!({
             "scope": scope,
-            "lines": self.lines,
-            "events": self.events,
+            "entries": self.entries,
             "cursor": self.cursor,
             "more": more,
         })
@@ -119,7 +111,7 @@ mod tests {
     use super::*;
 
     fn line(run: u64, n: u64) -> Value {
-        json!({"t": "2026-01-01T00:00:00.000000000Z", "name": "web", "run": run, "stream": "stdout", "offset": n, "line": format!("l{n}")})
+        json!({"type": "line", "t": "2026-01-01T00:00:00.000000000Z", "job": "web", "run": run, "stream": "stdout", "line": format!("l{n}")})
     }
 
     fn feed(c: &mut Collector, frames: Vec<Value>) {
@@ -143,7 +135,7 @@ mod tests {
             ],
         );
         let page = c.finish();
-        assert_eq!(page.lines, vec![line(1, 0), line(1, 3)]);
+        assert_eq!(page.entries, vec![line(1, 0), line(1, 3)]);
         assert_eq!(page.cursor.as_deref(), Some("c1"));
     }
 
@@ -152,24 +144,24 @@ mod tests {
         let mut c = Collector::new(Some("c0".into()), None);
         feed(&mut c, vec![json!({}), json!({}), line(1, 0)]);
         let page = c.finish();
-        assert!(page.lines.is_empty());
+        assert!(page.entries.is_empty());
         assert_eq!(page.cursor.as_deref(), Some("c0"));
     }
 
     #[test]
-    fn a_gap_event_is_kept_with_its_byte_count_and_in_its_own_list() {
+    fn a_gap_is_kept_with_its_byte_count_in_its_place() {
         let mut c = Collector::new(None, None);
         feed(
             &mut c,
             vec![
-                json!({"event": "gap", "name": "web", "run": 1, "bytes": 77}),
+                json!({"type": "gap", "job": "web", "run": 1, "bytes": 77}),
                 line(1, 77),
                 json!({"cursor": "c1"}),
             ],
         );
         let page = c.finish();
-        assert_eq!(page.events[0]["bytes"], 77);
-        assert_eq!(page.lines.len(), 1);
+        assert_eq!(page.entries[0]["bytes"], 77);
+        assert_eq!(page.entries[1], line(1, 77));
     }
 
     #[test]
@@ -180,7 +172,7 @@ mod tests {
             vec![line(1, 0), line(2, 0), json!({"cursor": "c1"})],
         );
         let page = c.finish();
-        assert_eq!(page.lines, vec![line(2, 0)]);
+        assert_eq!(page.entries, vec![line(2, 0)]);
         assert_eq!(page.cursor.as_deref(), Some("c1"));
         // The endpoint's `limit` counted both lines, so both decide whether there is more to read.
         assert_eq!(page.read, 2);

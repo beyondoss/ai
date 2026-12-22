@@ -180,6 +180,16 @@ impl Times {
         self.entries.get(i.saturating_sub(1)).map(|e| e.1)
     }
 
+    /// The time of the last read recorded; 0 for none.
+    pub fn last(&self) -> u64 {
+        self.entries.last().map_or(0, |e| e.1)
+    }
+
+    /// A write was refused: the file is short of the index, so a restart would time later lines earlier.
+    pub fn stopped(&self) -> bool {
+        self.disk.as_ref().is_some_and(|d| d.stopped)
+    }
+
     #[cfg(test)]
     pub fn entries(&self) -> &[(u64, u64)] {
         &self.entries

@@ -57,10 +57,16 @@ fn counted(name: &str, n: u64, stderr: bool) -> String {
 fn numbers(lines: &[Value], name: &str) -> Vec<u64> {
     lines
         .iter()
-        .filter(|l| l["name"] == name)
+        .filter(|l| l["job"] == name.trim_end_matches('#'))
         .map(|l| {
             let t = l["line"].as_str().unwrap();
-            t[name.len() + 1..].parse().unwrap()
+            let from = name.trim_end_matches('#').len() + 1;
+            t[from..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap()
         })
         .collect()
 }
@@ -69,6 +75,25 @@ fn rig() -> (Execd, Rest, SocketAddr) {
     let execd = Execd::start(&[], &[]);
     let a = SocketAddr::V4(execd.addr);
     (execd, Rest::new(a, None), a)
+}
+
+/// The entries of one type in a document.
+fn of(doc: &Value, kind: &str) -> Vec<Value> {
+    doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == kind)
+        .cloned()
+        .collect()
+}
+
+fn lines_of(doc: &Value) -> Vec<Value> {
+    of(doc, "line")
+}
+
+fn empty(doc: &Value) -> bool {
+    doc["entries"].as_array().unwrap().is_empty()
 }
 
 async fn get(rest: &Rest, query: &str) -> Value {
@@ -98,8 +123,8 @@ async fn resume_by_cursor_gives_every_line_once() {
             format!("scope=s&limit=211&cursor={cursor}")
         };
         let doc = get(&rest, &q).await;
-        let lines = doc["lines"].as_array().unwrap();
-        events.extend(doc["events"].as_array().unwrap().iter().cloned());
+        let lines = lines_of(&doc);
+        events.extend(doc["entries"].as_array().unwrap().iter().cloned());
         cursor = doc["cursor"].as_str().unwrap().to_owned();
         if lines.is_empty() {
             assert_eq!(doc["more"], false);
@@ -119,13 +144,12 @@ async fn resume_by_cursor_gives_every_line_once() {
     assert_eq!(numbers(&all, "db"), want);
     // Each run starts once and exits once, across all the documents.
     for kind in ["started", "exited"] {
-        let n = events.iter().filter(|e| e["event"] == kind).count();
+        let n = events.iter().filter(|e| e["type"] == kind).count();
         assert_eq!(n, 2, "{kind}: {events:?}");
     }
     // The cursor of the last document is stable: the same read again is empty.
     let again = get(&rest, &format!("scope=s&cursor={cursor}")).await;
-    assert!(again["lines"].as_array().unwrap().is_empty());
-    assert!(again["events"].as_array().unwrap().is_empty());
+    assert!(empty(&again), "{again}");
 }
 
 /// An evicted range is one `gap` with the exact byte count, first in its document, and told once across documents.
@@ -140,42 +164,28 @@ async fn an_evicted_range_is_one_gap_with_its_bytes() {
     );
     start_in(a, "s", "flood", &script).await;
     ended(a, "s", &["flood"]).await;
-    let doc = get(&rest, "scope=s&name=flood&limit=500").await;
-    let gaps: Vec<&Value> = doc["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["event"] == "gap")
-        .collect();
-    assert_eq!(gaps.len(), 1, "{:?}", doc["events"]);
-    let first = doc["lines"][0]["offset"].as_u64().unwrap();
+    let doc = get(&rest, "scope=s&job=flood&limit=500").await;
+    let gaps = of(&doc, "gap");
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    let first = numbers(&lines_of(&doc), "flood#");
+    assert_eq!(first.len(), 500);
     assert_eq!(
-        gaps[0]["bytes"], first,
+        gaps[0]["bytes"],
+        (first[0] - 1) * LINE,
         "the gap is the bytes before the first line given"
     );
-    assert_eq!(first % LINE, 0, "the first line kept is whole");
-    assert_eq!(doc["lines"].as_array().unwrap().len(), 500);
     assert_eq!(doc["more"], true);
     // The next document continues at the next line and says no second gap.
     let next = get(
         &rest,
         &format!(
-            "scope=s&name=flood&limit=500&cursor={}",
+            "scope=s&job=flood&limit=500&cursor={}",
             doc["cursor"].as_str().unwrap()
         ),
     )
     .await;
-    assert!(
-        next["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["event"] != "gap")
-    );
-    assert_eq!(
-        next["lines"][0]["offset"].as_u64().unwrap(),
-        first + 500 * LINE
-    );
+    assert!(of(&next, "gap").is_empty());
+    assert_eq!(numbers(&lines_of(&next), "flood#")[0], first[0] + 500);
 }
 
 /// `name`, `run`, `stream` and `contains` select; a scope reads only its own jobs.
@@ -187,9 +197,7 @@ async fn filters_and_scope_isolate_exactly() {
     ended(a, "s", &["web"]).await;
     ended(a, "t", &["cache"]).await;
     let lines = |d: &Value| -> Vec<String> {
-        d["lines"]
-            .as_array()
-            .unwrap()
+        lines_of(d)
             .iter()
             .map(|l| l["line"].as_str().unwrap().to_owned())
             .collect()
@@ -200,27 +208,25 @@ async fn filters_and_scope_isolate_exactly() {
         ["out-1", "out-2"]
     );
     assert_eq!(
-        lines(&get(&rest, "scope=s&name=web&run=1&stream=stdout").await),
+        lines(&get(&rest, "scope=s&job=web&run=1&stream=stdout").await),
         ["out-1", "out-2"]
     );
-    assert!(lines(&get(&rest, "scope=s&name=web&run=2").await).is_empty());
+    assert!(lines(&get(&rest, "scope=s&job=web&run=2").await).is_empty());
     // Another scope reads nothing of this one's, by name, by default scope or by a cursor of its own.
-    for q in ["scope=t&name=web", "name=web", "scope=u"] {
+    for q in ["scope=t&job=web", "job=web", "scope=u"] {
         let d = get(&rest, q).await;
-        assert!(d["lines"].as_array().unwrap().is_empty(), "{q}");
-        assert!(d["events"].as_array().unwrap().is_empty(), "{q}");
+        assert!(empty(&d), "{q}: {d}");
     }
     let mine = get(&rest, "scope=t").await;
-    assert_eq!(mine["lines"].as_array().unwrap().len(), 50);
+    assert_eq!(lines_of(&mine).len(), 50);
     let foreign = get(
         &rest,
         &format!("scope=s&cursor={}", mine["cursor"].as_str().unwrap()),
     )
     .await;
-    assert_eq!(
-        foreign["lines"].as_array().unwrap().len(),
-        3,
-        "another scope's cursor moves nothing"
+    assert!(
+        lines_of(&foreign).iter().all(|l| l["job"] == "web"),
+        "another scope's cursor shows nothing of that scope's"
     );
 }
 
@@ -237,7 +243,7 @@ async fn follow_ms_waits_for_the_next_line() {
                 let q = format!("scope=s&follow_ms=10000&cursor={cursor}");
                 let doc = get(&rest, &q).await;
                 cursor = doc["cursor"].as_str().unwrap().to_owned();
-                if !doc["lines"].as_array().unwrap().is_empty() {
+                if !lines_of(&doc).is_empty() {
                     return doc;
                 }
             }
@@ -245,15 +251,15 @@ async fn follow_ms_waits_for_the_next_line() {
         }
     };
     let first = get(&rest, "scope=s&follow_ms=10000").await;
-    let first = if first["lines"].as_array().unwrap().is_empty() {
+    let first = if lines_of(&first).is_empty() {
         next_line(first["cursor"].as_str().unwrap().to_owned()).await
     } else {
         first
     };
-    assert_eq!(first["lines"][0]["line"], "first");
+    assert_eq!(lines_of(&first)[0]["line"], "first");
     let t = Instant::now();
     let second = next_line(first["cursor"].as_str().unwrap().to_owned()).await;
-    assert_eq!(second["lines"][0]["line"], "second", "{second}");
+    assert_eq!(lines_of(&second)[0]["line"], "second", "{second}");
     assert!(
         t.elapsed() < Duration::from_secs(9),
         "answered when the line came, not at the deadline"
@@ -262,7 +268,7 @@ async fn follow_ms_waits_for_the_next_line() {
     let c2 = second["cursor"].as_str().unwrap().to_owned();
     let t = Instant::now();
     let idle = get(&rest, &format!("scope=s&follow_ms=300&cursor={c2}")).await;
-    assert!(idle["lines"].as_array().unwrap().is_empty());
+    assert!(empty(&idle), "{idle}");
     assert_eq!(idle["cursor"], c2.as_str());
     assert!(t.elapsed() >= Duration::from_millis(250));
     let _ = post(
@@ -303,16 +309,20 @@ async fn tail_is_the_newest_lines_and_a_cursor_after_them() {
     start_in(a, "s", "web", &counted("web", 2000, false)).await;
     ended(a, "s", &["web"]).await;
     let doc = get(&rest, "scope=s&tail=5").await;
-    let lines = doc["lines"].as_array().unwrap();
-    assert_eq!(numbers(lines, "web"), [1996, 1997, 1998, 1999, 2000]);
+    let lines = lines_of(&doc);
+    assert_eq!(numbers(&lines, "web"), [1996, 1997, 1998, 1999, 2000]);
     assert_eq!(doc["more"], false);
+    // P9: the end of the run is in the tail; its start is older than the oldest line.
+    assert_eq!(
+        (of(&doc, "exited").len(), of(&doc, "started").len()),
+        (1, 0)
+    );
     let cursor = doc["cursor"].as_str().unwrap();
     let next = get(&rest, &format!("scope=s&cursor={cursor}")).await;
-    assert!(next["lines"].as_array().unwrap().is_empty());
-    assert!(next["events"].as_array().unwrap().is_empty());
+    assert!(empty(&next), "{next}");
     // More than the default `limit`, whole.
     let many = get(&rest, "scope=s&tail=1500").await;
-    assert_eq!(many["lines"].as_array().unwrap().len(), 1500);
+    assert_eq!(lines_of(&many).len(), 1500);
     assert_eq!(many["more"], false);
     // Nothing to tail yet: the long poll waits, and answers the first line.
     let script = "sleep 0.5; echo late#1; exec sleep 30";
@@ -321,11 +331,7 @@ async fn tail_is_the_newest_lines_and_a_cursor_after_them() {
         start_in(a, "later", "late", script).await;
     });
     assert!(got["cursor"].is_string(), "{got}");
-    assert!(
-        !got["lines"].as_array().unwrap().is_empty()
-            || !got["events"].as_array().unwrap().is_empty(),
-        "{got}"
-    );
+    assert!(!empty(&got), "{got}");
     for bad in [
         format!("scope=s&tail=5&cursor={cursor}"),
         "scope=s&tail=5&limit=5".into(),
@@ -337,19 +343,22 @@ async fn tail_is_the_newest_lines_and_a_cursor_after_them() {
     }
 }
 
-/// A tail's byte bound drops its oldest lines, never its newest, and the document's own cap never cuts a tail:
-/// the newest line is there and `more` is false.
+/// P10: a tail's byte bound drops its oldest lines, never its newest, and says so: `more`, and `before` for where
+/// it begins. The document's own cap never cuts a tail.
 #[tokio::test]
-async fn a_tail_past_the_documents_cap_keeps_the_newest_lines() {
+async fn a_tail_past_the_byte_cap_keeps_the_newest_lines_and_says_so() {
     let (_execd, rest, a) = rig();
     let script = "y=$(head -c 60000 /dev/zero | tr '\\0' y); i=1; while [ $i -le 100 ]; do echo \"web#$i $y\"; i=$((i+1)); done";
     start_in(a, "s", "web", script).await;
     ended(a, "s", &["web"]).await;
     let doc = get(&rest, "scope=s&tail=100").await;
-    let lines = doc["lines"].as_array().unwrap();
+    let got = numbers(&lines_of(&doc), "web#");
     // 60 000 bytes and a few of number: 69 fit in 4 MiB, and their JSON is past the cap of a page.
-    assert_eq!(lines.len(), 69);
-    assert!(lines[0]["line"].as_str().unwrap().starts_with("web#32 "));
-    assert!(lines[68]["line"].as_str().unwrap().starts_with("web#100 "));
-    assert_eq!(doc["more"], false);
+    assert_eq!(got, (32..=100).collect::<Vec<_>>());
+    assert_eq!(doc["more"], true);
+    assert!(doc["before"].is_string(), "{}", doc["cursor"]);
+    let r = rest
+        .call("GET", "/v1/logs?scope=s&before=x", &[], b"")
+        .await;
+    assert_error(&r, 400, "invalid_request");
 }

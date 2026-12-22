@@ -72,13 +72,10 @@ impl Got {
         }
     }
     fn lines(&self) -> Vec<&Value> {
-        self.frames
-            .iter()
-            .filter(|f| f.get("line").is_some())
-            .collect()
+        self.frames.iter().filter(|f| f["type"] == "line").collect()
     }
     fn events(&self, kind: &str) -> Vec<&Value> {
-        self.frames.iter().filter(|f| f["event"] == kind).collect()
+        self.frames.iter().filter(|f| f["type"] == kind).collect()
     }
 }
 
@@ -106,7 +103,7 @@ fn numbers(lines: &[&Value]) -> Vec<u64> {
 }
 
 /// A cursor from one read resumes the next: every line once, `started` and `exited` once, no gap, and each
-/// line carries its job's name, run and offset.
+/// line carries its job's name and run.
 #[tokio::test]
 async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     let (server, _dir) = start().await;
@@ -129,13 +126,8 @@ async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     assert_eq!(numbers(&first.lines()), (1..=100).collect::<Vec<_>>());
     let l = first.lines()[0];
     assert_eq!(
-        (l["name"].as_str(), l["run"].as_u64(), l["offset"].as_u64()),
-        (Some("web"), Some(1), Some(0))
-    );
-    assert_eq!(
-        first.lines()[1]["offset"],
-        3,
-        "n1 and its newline are three bytes"
+        (l["job"].as_str(), l["run"].as_u64()),
+        (Some("web"), Some(1))
     );
     let rest = drain(
         server
@@ -170,7 +162,7 @@ async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     server.shutdown().await;
 }
 
-/// A flood past the ring: one `gap` whose `bytes` is the distance to the first line kept, which is that line's offset.
+/// A flood past the ring: one `gap` whose `bytes` is the distance to the first line kept.
 #[tokio::test]
 async fn an_evicted_range_is_one_gap_with_its_bytes() {
     let (server, _dir) = start().await;
@@ -185,19 +177,15 @@ async fn an_evicted_range_is_one_gap_with_its_bytes() {
     let got = drain(server.logs(query()).unwrap()).await;
     let gaps = got.events("gap");
     assert_eq!(gaps.len(), 1, "{:?}", got.events("gap"));
-    let first = got.lines()[0]["offset"].as_u64().unwrap();
-    assert!(first > 0);
-    assert_eq!(gaps[0]["bytes"].as_u64(), Some(first));
-    // The kept lines are every line from there to the end, once.
-    let at = got
+    let at: Vec<u64> = got
         .lines()
         .iter()
-        .map(|l| l["offset"].as_u64().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        at,
-        (first / 99..150_000).map(|i| i * 99).collect::<Vec<_>>()
-    );
+        .map(|l| l["line"].as_str().unwrap()[6..13].parse().unwrap())
+        .collect();
+    // The kept lines are every line from there to the end, once.
+    assert!(at[0] > 1);
+    assert_eq!(gaps[0]["bytes"].as_u64(), Some((at[0] - 1) * 99));
+    assert_eq!(at, (at[0]..=150_000).collect::<Vec<_>>());
     server.shutdown().await;
 }
 

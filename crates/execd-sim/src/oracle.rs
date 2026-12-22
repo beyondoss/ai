@@ -783,6 +783,15 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
         }
         let mut rest: BTreeMap<(&str, bool), (Vec<u8>, usize)> = BTreeMap::new();
         for line in lines {
+            // P9: a run's exit never sorts before its last line.
+            if line.after_exit {
+                v.accuse(
+                    Promise::P3,
+                    vec![c.sent, at],
+                    format!("{}: a line after its run's exit", line.run),
+                );
+                return;
+            }
             let (record, from) = rest
                 .entry((line.run.as_str(), line.stderr))
                 .or_insert_with(|| (ix.wrote(&line.run, line.stderr), 0));

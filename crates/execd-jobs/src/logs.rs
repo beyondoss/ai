@@ -12,8 +12,11 @@
 //! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
 //! | [`cursor_resume`] | where a read from a cursor starts: the next byte, a gap of exactly the evicted bytes, or a refusal |
 //! | [`gap_cuts`] | a read after a gap skips a cut fragment only when the first byte held begins no line |
-//! | [`merge_lt`], [`merge_pick`] | one total order over `(time, name, run, offset)` for lines of several jobs, each job's own order kept |
-//! | [`tail_holds`], [`tail_gap`] | what a read of the newest `n` lines keeps (at most [`TAIL_BYTES`] of text), and which gaps it tells |
+//! | [`merge_lt`] | one total order over `(time, run, place, rank)` for every entry, each run's own order kept |
+//! | [`log_stamp`], [`item_time`] | runs' stamps only rise; no line is timed before its run was born |
+//! | [`given`], [`mark_advance`], [`may_omit`], [`cursor_lists`] | what a cursor says was given, which runs it must name, and how many it names |
+//! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
+//! | [`over_budget`] | how many runs' output a read holds at once |
 
 use vstd::prelude::*;
 
@@ -311,237 +314,57 @@ pub fn gap_cuts(at: u64, next: u64, starts_line: bool) -> (r: bool)
 }
 
 // ---------------------------------------------------------------------------------------------
-// The merge: one order for the lines of many jobs.
+// The one order: every entry of a read has a key, and a read is the entries in key order.
 // ---------------------------------------------------------------------------------------------
 
-/// `a` sorts before `b` as bytes (a prefix before what extends it).
-pub open spec fn lex_lt(a: Seq<u8>, b: Seq<u8>) -> bool
-    decreases a.len(),
-{
-    if a.len() == 0 {
-        b.len() > 0
-    } else if b.len() == 0 {
-        false
-    } else if a[0] != b[0] {
-        a[0] < b[0]
-    } else {
-        lex_lt(a.subrange(1, a.len() as int), b.subrange(1, b.len() as int))
-    }
-}
+/// A key's rank among entries at one time, job and place: a run's start, a gap before the line it was lost
+/// before, the line, the run's end.
+pub const STARTED: u8 = 0;
 
-proof fn lemma_lex_irrefl(a: Seq<u8>)
-    ensures
-        !lex_lt(a, a),
-    decreases a.len(),
-{
-    if a.len() > 0 {
-        lemma_lex_irrefl(a.subrange(1, a.len() as int));
-    }
-}
+pub const GAP: u8 = 1;
 
-proof fn lemma_lex_trans(a: Seq<u8>, b: Seq<u8>, c: Seq<u8>)
-    requires
-        lex_lt(a, b),
-        lex_lt(b, c),
-    ensures
-        lex_lt(a, c),
-    decreases a.len(),
-{
-    if a.len() > 0 && b.len() > 0 && c.len() > 0 && a[0] == b[0] && b[0] == c[0] {
-        lemma_lex_trans(
-            a.subrange(1, a.len() as int),
-            b.subrange(1, b.len() as int),
-            c.subrange(1, c.len() as int),
-        );
-    }
-}
+pub const LINE: u8 = 2;
 
-proof fn lemma_lex_total(a: Seq<u8>, b: Seq<u8>)
-    ensures
-        a == b || lex_lt(a, b) || lex_lt(b, a),
-    decreases a.len(),
-{
-    if a.len() > 0 && b.len() > 0 && a[0] == b[0] {
-        let at = a.subrange(1, a.len() as int);
-        let bt = b.subrange(1, b.len() as int);
-        lemma_lex_total(at, bt);
-        if at == bt {
-            assert(a =~= b) by {
-                assert(a.len() == b.len());
-                assert forall|i: int| 0 <= i < a.len() implies a[i] == b[i] by {
-                    if i > 0 {
-                        assert(at[i - 1] == bt[i - 1]);
-                    }
-                }
-            }
-        }
-    }
-}
+pub const EXITED: u8 = 3;
 
-/// A line's place in a merge: when it was read, which job (`name`, `run`), where in that job's output.
-#[derive(Clone, Copy, Debug)]
-pub struct Key<'a> {
+/// An entry's place: when (`t`), which run (`job`: the stamp it was born with, unique), where in the run's
+/// output (`pos`) and what it is (`rank`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
     pub time: u64,
-    pub name: &'a [u8],
-    pub run: u64,
-    pub offset: u64,
+    pub job: u64,
+    pub pos: u64,
+    pub rank: u8,
 }
 
-/// The order: by time, then name, then run, then offset.
 pub open spec fn key_lt(a: Key, b: Key) -> bool {
-    a.time < b.time || (a.time == b.time && (lex_lt(a.name@, b.name@) || (a.name@ == b.name@ && (a.run < b.run || (a.run == b.run && a.offset < b.offset)))))
+    a.time < b.time || (a.time == b.time && (a.job < b.job || (a.job == b.job && (a.pos < b.pos
+        || (a.pos == b.pos && a.rank < b.rank)))))
 }
 
-/// LG8: the order is total and strict: no key sorts before itself, two distinct keys are ordered one way and
-/// never both, and it is transitive, so a merge of sorted inputs by it has one answer.
+/// LG8: the order is total and strict.
 pub proof fn lemma_key_order(a: Key, b: Key, c: Key)
     ensures
         !key_lt(a, a),
         key_lt(a, b) ==> !key_lt(b, a),
         key_lt(a, b) && key_lt(b, c) ==> key_lt(a, c),
-        (a.time == b.time && a.name@ == b.name@ && a.run == b.run && a.offset == b.offset) || key_lt(a, b) || key_lt(b, a),
+        a == b || key_lt(a, b) || key_lt(b, a),
 {
-    lemma_lex_irrefl(a.name@);
-    lemma_lex_irrefl(b.name@);
-    lemma_lex_total(a.name@, b.name@);
-    if key_lt(a, b) && key_lt(b, c) && a.time == b.time && b.time == c.time {
-        if lex_lt(a.name@, b.name@) && lex_lt(b.name@, c.name@) {
-            lemma_lex_trans(a.name@, b.name@, c.name@);
-        }
-    }
-    if key_lt(a, b) && key_lt(b, a) && lex_lt(a.name@, b.name@) && lex_lt(b.name@, a.name@) {
-        lemma_lex_trans(a.name@, b.name@, a.name@);
-    }
 }
 
-/// LG9: one job's lines, in the order the job wrote them (offset up), are in the merge's order whenever their
-/// times do not decrease, which is what the time index guarantees ([`index_push`]): a merge never reorders a
-/// job's own output.
+/// LG9: one run's lines in the order it wrote them (place up, time not down, which LG4 and [`item_time`]
+/// guarantee) are in the order: a read never reorders a run's own output.
 pub proof fn lemma_job_order(a: Key, b: Key)
     requires
-        a.name@ == b.name@,
-        a.run == b.run,
-        a.offset < b.offset,
+        a.job == b.job,
+        a.pos < b.pos,
         a.time <= b.time,
     ensures
         key_lt(a, b),
 {
-    lemma_lex_irrefl(a.name@);
 }
 
-/// How two byte strings compare.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cmp {
-    Lt,
-    Eq,
-    Gt,
-}
-
-fn bytes_cmp(a: &[u8], b: &[u8]) -> (c: Cmp)
-    ensures
-        c == Cmp::Lt <==> lex_lt(a@, b@),
-        c == Cmp::Eq <==> a@ == b@,
-        c == Cmp::Gt <==> lex_lt(b@, a@),
-{
-    let mut i: usize = 0;
-    while i < a.len() && i < b.len()
-        invariant
-            i <= a@.len(),
-            i <= b@.len(),
-            a@.subrange(0, i as int) == b@.subrange(0, i as int),
-        decreases a@.len() - i,
-    {
-        if a[i] != b[i] {
-            proof {
-                lemma_lex_prefix(a@, b@, i as int);
-            }
-            return if a[i] < b[i] { Cmp::Lt } else { Cmp::Gt };
-        }
-        i += 1;
-    }
-    proof {
-        lemma_lex_prefix_end(a@, b@, i as int);
-    }
-    if a.len() == b.len() {
-        Cmp::Eq
-    } else if a.len() < b.len() {
-        Cmp::Lt
-    } else {
-        Cmp::Gt
-    }
-}
-
-/// The first `i` bytes agree and byte `i` differs: the order is that byte's.
-proof fn lemma_lex_prefix(a: Seq<u8>, b: Seq<u8>, i: int)
-    requires
-        0 <= i < a.len(),
-        i < b.len(),
-        a.subrange(0, i) == b.subrange(0, i),
-        a[i] != b[i],
-    ensures
-        lex_lt(a, b) <==> a[i] < b[i],
-        lex_lt(b, a) <==> b[i] < a[i],
-        a != b,
-    decreases i,
-{
-    if i > 0 {
-        assert(a.subrange(0, i)[0] == a[0]);
-        assert(b.subrange(0, i)[0] == b[0]);
-        assert(a[0] == b[0]);
-        let at = a.subrange(1, a.len() as int);
-        let bt = b.subrange(1, b.len() as int);
-        assert(at.subrange(0, i - 1) == bt.subrange(0, i - 1)) by {
-            assert(at.subrange(0, i - 1) =~= a.subrange(0, i).subrange(1, i));
-            assert(bt.subrange(0, i - 1) =~= b.subrange(0, i).subrange(1, i));
-        }
-        assert(at[i - 1] == a[i]);
-        assert(bt[i - 1] == b[i]);
-        lemma_lex_prefix(at, bt, i - 1);
-    }
-}
-
-/// The first `i` bytes agree and one string ended at `i` (or both did): the shorter sorts first, equal strings
-/// are equal.
-proof fn lemma_lex_prefix_end(a: Seq<u8>, b: Seq<u8>, i: int)
-    requires
-        0 <= i <= a.len(),
-        i <= b.len(),
-        a.subrange(0, i) == b.subrange(0, i),
-        i == a.len() || i == b.len(),
-    ensures
-        lex_lt(a, b) <==> a.len() < b.len(),
-        lex_lt(b, a) <==> b.len() < a.len(),
-        a == b <==> a.len() == b.len(),
-    decreases i,
-{
-    if i > 0 {
-        assert(a.subrange(0, i)[0] == a[0]);
-        assert(b.subrange(0, i)[0] == b[0]);
-        assert(a[0] == b[0]);
-        let at = a.subrange(1, a.len() as int);
-        let bt = b.subrange(1, b.len() as int);
-        assert(at.subrange(0, i - 1) == bt.subrange(0, i - 1)) by {
-            assert(at.subrange(0, i - 1) =~= a.subrange(0, i).subrange(1, i));
-            assert(bt.subrange(0, i - 1) =~= b.subrange(0, i).subrange(1, i));
-        }
-        lemma_lex_prefix_end(at, bt, i - 1);
-        if a.len() == b.len() && at == bt {
-            assert(a =~= b) by {
-                assert forall|k: int| 0 <= k < a.len() implies a[k] == b[k] by {
-                    if k > 0 {
-                        assert(at[k - 1] == bt[k - 1]);
-                    }
-                }
-            }
-        }
-    } else {
-        if a.len() == 0 && b.len() == 0 {
-            assert(a =~= b);
-        }
-    }
-}
-
-/// LG8: whether `a` sorts before `b` in the merge.
+/// LG8: whether `a` sorts before `b`.
 pub fn merge_lt(a: &Key, b: &Key) -> (r: bool)
     ensures
         r == key_lt(*a, *b),
@@ -552,75 +375,204 @@ pub fn merge_lt(a: &Key, b: &Key) -> (r: bool)
     if a.time != b.time {
         return a.time < b.time;
     }
-    let c = bytes_cmp(a.name, b.name);
-    match c {
-        Cmp::Lt => return true,
-        Cmp::Gt => return false,
-        Cmp::Eq => {},
+    if a.job != b.job && !cfg!(feature = "mut_merge_ignores_run") {
+        return a.job < b.job;
     }
-    if cfg!(feature = "mut_merge_ignores_run") {
-        return a.offset < b.offset;
+    if a.pos != b.pos {
+        return a.pos < b.pos;
     }
-    if a.run != b.run {
-        return a.run < b.run;
-    }
-    a.offset < b.offset
+    a.rank < b.rank
 }
 
-/// LG8, LG9: which of the heads (the next line of each job being merged) comes first: one no other sorts
-/// before. A merge that takes it and then the next line of that job emits every line once, in the order, and
-/// each job's lines in its own.
-pub fn merge_pick(heads: &[Key]) -> (i: usize)
-    requires
-        heads@.len() > 0,
+// ---------------------------------------------------------------------------------------------
+// The stamps: when a run was born and ended, and when a line happened.
+// ---------------------------------------------------------------------------------------------
+
+/// LG13: the stamp of a run born or ended at `now`, after `last`: never at or before an earlier stamp, so two
+/// runs never share one and a clock stepped back does not put a restart before the crash it follows.
+pub fn log_stamp(now: u64, last: u64) -> (r: u64)
     ensures
-        i < heads@.len(),
-        forall|j: int| 0 <= j < heads@.len() ==> !key_lt(heads@[j], heads@[i as int]),
+        r >= now,
+        last < u64::MAX ==> r > last,
+        r == now || r == last + 1 || (last == u64::MAX && r == last),
 {
-    let mut best: usize = 0;
-    let mut j: usize = 1;
-    proof {
-        lemma_key_order(heads@[0], heads@[0], heads@[0]);
+    if cfg!(feature = "mut_log_stamp_follows_clock") {
+        return now;
     }
-    while j < heads.len()
-        invariant
-            1 <= j <= heads@.len(),
-            best < j,
-            forall|k: int| 0 <= k < j ==> !key_lt(heads@[k], heads@[best as int]),
-        decreases heads@.len() - j,
-    {
-        let lt = merge_lt(&heads[j], &heads[best]);
-        let take = if cfg!(feature = "mut_merge_pick_last") { true } else { lt };
-        if take {
-            proof {
-                // `heads[j]` sorts before the best so far, so nothing before `j` sorts before it either.
-                assert forall|k: int| 0 <= k < j + 1 implies !key_lt(heads@[k], heads@[j as int]) by {
-                    if k < j {
-                        lemma_key_order(heads@[k], heads@[best as int], heads@[j as int]);
-                        lemma_key_order(heads@[k], heads@[j as int], heads@[best as int]);
-                    } else {
-                        lemma_key_order(heads@[j as int], heads@[j as int], heads@[j as int]);
-                    }
-                }
-            }
-            best = j;
-        }
-        j += 1;
+    let next = last.saturating_add(1);
+    if now > next { now } else { next }
+}
+
+/// LG14: a line's time: when its bytes were read, and never before its run was born, so a run's start sorts
+/// before its lines.
+pub fn item_time(read: u64, born: u64) -> (r: u64)
+    ensures
+        r >= born,
+        r >= read,
+        r == read || r == born,
+{
+    if cfg!(feature = "mut_item_time_before_start") {
+        return read;
     }
-    best
+    if read > born { read } else { born }
 }
 
 // ---------------------------------------------------------------------------------------------
-// The tail: the newest lines of a merge.
+// The cursor: "every entry up to `mark` was given", and an entry only for a run that differs from that.
 // ---------------------------------------------------------------------------------------------
 
-/// The most line text a tail keeps, in bytes: what one REST document holds. Far above a part of a long line,
-/// so the newest line is always kept.
+/// LG15: whether an entry at `k` is one a cursor with `mark` says was given.
+pub fn given(k: &Key, mark: &Key) -> (r: bool)
+    ensures
+        r <==> !key_lt(*mark, *k),
+{
+    !merge_lt(mark, k)
+}
+
+/// LG15: the mark once an entry at `k` was given: the greater of the two. It never goes back, so an entry
+/// given late (a line that ended after later ones were read) gives nothing back.
+pub fn mark_advance(mark: Key, k: Key) -> (r: Key)
+    ensures
+        r == mark || r == k,
+        !key_lt(r, mark),
+        !key_lt(r, k),
+{
+    if cfg!(feature = "mut_mark_follows_last") {
+        return k;
+    }
+    if merge_lt(&mark, &k) { k } else { mark }
+}
+
+pub open spec fn omits(sealed: bool, next: Option<Key>, mark: Key) -> bool {
+    sealed && match next {
+        Some(k) => key_lt(mark, k),
+        None => true,
+    }
+}
+
+/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), and the first entry
+/// of it not yet given (`next`, or none) is past the mark.
+pub fn may_omit(sealed: bool, next: Option<Key>, mark: Key) -> (r: bool)
+    ensures
+        r <==> omits(sealed, next, mark),
+{
+    if cfg!(feature = "mut_cursor_omits_unsealed") {
+        return match next {
+            Some(k) => merge_lt(&mark, &k),
+            None => true,
+        };
+    }
+    if cfg!(feature = "mut_cursor_omits_pending") {
+        return sealed;
+    }
+    sealed && match next {
+        Some(k) => merge_lt(&mark, &k),
+        None => true,
+    }
+}
+
+/// LG16: a run a cursor leaves out resumes exactly. `items` are the keys of its entries in the run's own
+/// order, `given_set` those the reader was given, `next` the first it was not. All given are at or before the
+/// mark and the run may be omitted, so "given" and "at or before the mark" are the same entries: the next read
+/// gives each of the others once and none of these again.
+pub proof fn lemma_omitted_run_resumes_exactly(items: Seq<Key>, given_set: Set<int>, next: int, mark: Key)
+    requires
+        forall|i: int, j: int| 0 <= i < j < items.len() ==> key_lt(#[trigger] items[i], #[trigger] items[j]),
+        forall|i: int| given_set.contains(i) ==> 0 <= i < items.len() && !key_lt(mark, #[trigger] items[i]),
+        0 <= next <= items.len(),
+        forall|i: int| 0 <= i < next ==> given_set.contains(i),
+        next < items.len() ==> !given_set.contains(next) && key_lt(mark, items[next]),
+    ensures
+        forall|i: int| 0 <= i < items.len() ==> (given_set.contains(i) <==> !key_lt(mark, #[trigger] items[i])),
+{
+    assert forall|i: int| 0 <= i < items.len() implies (given_set.contains(i) <==> !key_lt(mark, #[trigger] items[i])) by {
+        if i > next {
+            lemma_key_order(mark, items[next], items[i]);
+            assert(key_lt(items[next], items[i]));
+        }
+    }
+}
+
+/// The most finished runs a cursor names only to spare the next read a rescan: runs read part of the way.
+pub const HINTS: u64 = 16;
+
+pub open spec fn lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> bool {
+    !omits(sealed, next, mark) || (partial && next is Some && hints < HINTS)
+}
+
+/// LG17: whether a cursor names a run: one it may not leave out, or (at most [`HINTS`] of them) a finished run
+/// read part of the way (`partial`), whose offsets save reading its output from the start.
+pub fn cursor_lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> (r: bool)
+    ensures
+        r <==> lists(sealed, next, mark, partial, hints),
+{
+    if cfg!(feature = "mut_cursor_lists_done") {
+        return true;
+    }
+    !may_omit(sealed, next, mark) || (partial && next.is_some() && hints < HINTS)
+}
+
+/// A run as a cursor sees it: whether it is sealed, its next entry, whether it was read part of the way.
+pub struct RunAt {
+    pub sealed: bool,
+    pub next: Option<Key>,
+    pub partial: bool,
+}
+
+/// The entries a cursor holds after naming `runs` in order, and of them the hints.
+pub open spec fn listed(runs: Seq<RunAt>, mark: Key) -> (nat, nat)
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        (0, 0)
+    } else {
+        let (n, h) = listed(runs.drop_last(), mark);
+        let r = runs.last();
+        if !omits(r.sealed, r.next, mark) {
+            (n + 1, h)
+        } else if lists(r.sealed, r.next, mark, r.partial, h as u64) {
+            (n + 1, h + 1)
+        } else {
+            (n, h)
+        }
+    }
+}
+
+/// The runs a cursor may not leave out: still writing, or with an entry at or before the mark still to give.
+pub open spec fn open_runs(runs: Seq<RunAt>, mark: Key) -> nat
+    decreases runs.len(),
+{
+    if runs.len() == 0 {
+        0
+    } else {
+        let r = runs.last();
+        open_runs(runs.drop_last(), mark) + if omits(r.sealed, r.next, mark) { 0nat } else { 1nat }
+    }
+}
+
+/// LG17: a cursor's size is bounded by the runs still open, not by the runs there have been.
+pub proof fn lemma_cursor_bounded(runs: Seq<RunAt>, mark: Key)
+    ensures
+        listed(runs, mark).0 <= open_runs(runs, mark) + HINTS,
+        listed(runs, mark).0 == open_runs(runs, mark) + listed(runs, mark).1,
+        listed(runs, mark).1 <= HINTS,
+    decreases runs.len(),
+{
+    if runs.len() > 0 {
+        lemma_cursor_bounded(runs.drop_last(), mark);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tail: where a read of the newest lines starts.
+// ---------------------------------------------------------------------------------------------
+
+/// The most line text a tail answers, in bytes. Far above a part of a long line, so the newest line is always
+/// kept.
 pub const TAIL_BYTES: u64 = 4194304;
 
-/// LG12, LG12-live: whether a tail of `n` keeps a line that `after` newer lines of the merge follow, `bytes`
-/// being its text and theirs. It does exactly when fewer than `n` lines are newer and the text is within
-/// [`TAIL_BYTES`]: the read keeps the newest `n`, or as many of the newest as fit, and of fewer every one.
+/// LG12, LG12-live: whether a tail of `n` holds a line that `after` newer lines follow, `bytes` being its text
+/// and theirs: fewer than `n` lines are newer and the text is within [`TAIL_BYTES`].
 pub fn tail_holds(after: u64, bytes: u64, n: u64) -> (r: bool)
     ensures
         r <==> (after < n && bytes <= TAIL_BYTES),
@@ -637,17 +589,43 @@ pub fn tail_holds(after: u64, bytes: u64, n: u64) -> (r: bool)
     after < n && bytes <= TAIL_BYTES
 }
 
-/// LG12: whether a tail of `n` tells a gap. `at` is the merge's number of the first line after it, `oldest` the
-/// number of the oldest line kept (how many were dropped), `len` how many are kept. The read reaches the gap
-/// when a line it keeps is older than it, or when it kept every line and asked for more.
-pub fn tail_gap(at: u64, oldest: u64, len: u64, n: u64) -> (r: bool)
+/// LG18, LG18-live: whether a tail still reads a run whose unread lines are all below `bound`: it does while it
+/// has room (`!full`), and after that only when such a line could be newer than the oldest one it holds.
+pub fn tail_reads(full: bool, oldest: Key, bound: Key) -> (r: bool)
     ensures
-        r <==> (at > oldest || (oldest == 0 && len < n)),
+        r <==> (!full || key_lt(oldest, bound)),
 {
-    if cfg!(feature = "mut_tail_gap_always") {
-        return true;
+    if cfg!(feature = "mut_tail_stops_when_full") {
+        return !full;
     }
-    at > oldest || (oldest == 0 && len < n)
+    !full || merge_lt(&oldest, &bound)
+}
+
+/// LG19: the mark a full tail reads on from: given exactly what sorts before its oldest line.
+pub fn tail_start(oldest: Key) -> (r: Key)
+    requires
+        oldest.rank == LINE,
+    ensures
+        forall|k: Key| #[trigger] key_lt(k, oldest) <==> !key_lt(r, k),
+{
+    if cfg!(feature = "mut_tail_start_past_oldest") {
+        return oldest;
+    }
+    Key { rank: GAP, ..oldest }
+}
+
+/// The most runs a read holds a chunk of output of at once.
+pub const LOADED_MAX: usize = 32;
+
+/// LG20: whether a read about to hold one more run's output must first let another go.
+pub fn over_budget(loaded: usize) -> (r: bool)
+    ensures
+        r <==> loaded >= LOADED_MAX,
+{
+    if cfg!(feature = "mut_read_holds_every_run") {
+        return false;
+    }
+    loaded >= LOADED_MAX
 }
 
 } // verus!

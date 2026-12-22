@@ -1982,20 +1982,18 @@ async fn wait_ended(peer: &Peer<RoleClient>, scope: &str, name: &str) {
 }
 
 fn texts(page: &Value) -> Vec<String> {
-    page["lines"]
-        .as_array()
-        .unwrap()
+    events_of(page, "line")
         .iter()
         .map(|l| l["line"].as_str().unwrap().to_string())
         .collect()
 }
 
 fn events_of<'a>(page: &'a Value, kind: &str) -> Vec<&'a Value> {
-    page["events"]
+    page["entries"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|e| e["event"] == kind)
+        .filter(|e| e["type"] == kind)
         .collect()
 }
 
@@ -2058,10 +2056,7 @@ async fn job_logs_resumes_by_cursor_across_reconnects_with_no_gap_and_no_duplica
         )
         .await;
         let again = ok(&r);
-        assert!(
-            texts(again).is_empty() && again["events"].as_array().unwrap().is_empty(),
-            "{again}"
-        );
+        assert!(again["entries"].as_array().unwrap().is_empty(), "{again}");
 
         client.cancel().await.unwrap();
         server.shutdown().await;
@@ -2135,9 +2130,9 @@ async fn job_logs_tells_a_gap_with_its_byte_count_once() {
         let page = ok(&r).clone();
         let gaps = events_of(&page, "gap");
         assert_eq!(gaps.len(), 1, "{page}");
-        let first = &page["lines"][0];
-        assert!(first["offset"].as_u64().unwrap() > 0, "{first}");
-        assert_eq!(gaps[0]["bytes"], first["offset"], "the gap is the distance to the first line kept");
+        let first: u64 = texts(&page)[0][6..13].parse().unwrap();
+        assert!(first > 1, "{page}");
+        assert_eq!(gaps[0]["bytes"], (first - 1) * 99, "the gap is the lines dropped");
         assert_eq!(texts(&page).len(), 7);
         assert_eq!(page["more"], true);
 
@@ -2150,11 +2145,8 @@ async fn job_logs_tells_a_gap_with_its_byte_count_once() {
         let next = ok(&r);
         assert!(events_of(next, "gap").is_empty(), "a gap is told once: {next}");
         assert_eq!(
-            next["lines"][0]["line"].as_str().unwrap()[..13],
-            format!("flood#{:07}", {
-                let last = page["lines"][6]["line"].as_str().unwrap();
-                last[6..13].parse::<u64>().unwrap() + 1
-            })
+            texts(next)[0][..13],
+            format!("flood#{:07}", texts(&page)[6][6..13].parse::<u64>().unwrap() + 1)
         );
 
         client.cancel().await.unwrap();

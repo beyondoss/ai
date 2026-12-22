@@ -112,6 +112,15 @@ pub(crate) struct Job {
     lost: u64,
     /// When it calls back.
     pub notifier: Notifier,
+    /// When the run was born, unix ns, issued by [`Map::insert`] and never shared: the run's start in the log
+    /// and its identity in a log cursor. 0 until it is in the table.
+    born: u64,
+    /// When it ended, unix ns ([`Job::stamp_end`]); 0 until then.
+    end_ns: u64,
+    /// The time of the last read of its output, and whether its time index could not be written whole, as
+    /// the output's holder last published them.
+    last_ns: u64,
+    times_lost: bool,
     /// The job's open stdin, when it was started with `stdin_open`.
     stdin: Option<Arc<JobStdin>>,
     /// Streams open on it now (an `attach`, a held start): a terminal someone watches is attached.
@@ -147,6 +156,13 @@ pub(crate) struct Argv {
 }
 
 impl Job {
+    /// The end's stamp, set once, when the job is first known ended: at or after its last read and its birth.
+    fn stamp_end(&mut self) {
+        if self.end_ns == 0 && self.k.ended() {
+            self.end_ns = kernel::logs::log_stamp(times::now_ns(), self.last_ns.max(self.born));
+        }
+    }
+
     /// The job's process group as a signal names it: the kernel's number and the spawn it is.
     fn pg(&self) -> proc::Pg {
         proc::Pg {
@@ -182,6 +198,8 @@ pub(crate) struct Map {
     /// takes a job it holds the lock of).
     named: std::collections::HashMap<(String, String), String>,
     marks: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+    /// The greatest stamp a run has been born or ended at (`execd_jobs::logs::log_stamp`).
+    clock: u64,
 }
 
 impl std::ops::Deref for Map {
@@ -201,7 +219,15 @@ impl std::ops::DerefMut for Map {
 impl Map {
     /// [`kernel::Table::insert`], and the job's place in the name index.
     fn insert(&mut self, key: Key, cell: JobCell) {
-        let name = locked(&cell).name.clone();
+        // Stamped here, under the table's lock: a reader that sees a run has seen every run born before it.
+        let name = {
+            let mut j = locked(&cell);
+            if j.born == 0 {
+                j.born = kernel::logs::log_stamp(times::now_ns(), self.clock);
+            }
+            self.clock = self.clock.max(j.born).max(j.end_ns);
+            j.name.clone()
+        };
         if let Some(name) = name {
             let run = locked(&cell).run;
             self.raise_mark(&key.0, &name, run);
@@ -362,6 +388,8 @@ impl Jobs {
                     j.notify_lost,
                     j.lost,
                 )?;
+                let mut row = row;
+                (row.born, row.end_ns) = (j.born, j.end_ns);
                 Some(
                     if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
                         row
@@ -2951,6 +2979,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 output: output::fresh(retain, ctx),
                                 spool_dir: None,
                                 k: kernel::State::new(epoch(), job.hold, pty),
+                                born: 0,
+                                end_ns: 0,
+                                last_ns: 0,
+                                times_lost: false,
                                 notify: None,
                                 notify_lost: false,
                                 lost: 0,
@@ -4091,6 +4123,8 @@ impl Tailing {
         if !j.tombstoned {
             j.out_base = out.ring.base;
             j.out_end = out.end();
+            j.last_ns = out.times.last();
+            j.times_lost = out.times.stopped();
         }
     }
 }
@@ -4255,6 +4289,7 @@ async fn supervise_after(
             },
         );
         if let Act::Ended { notify, .. } = act {
+            j.stamp_end();
             j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
@@ -4283,6 +4318,7 @@ async fn tell_end(ctx: &Arc<Ctx>, cell: &JobCell, key: &Key) {
         if notify {
             notify::change(ctx, cell, key, &mut j);
         }
+        j.stamp_end();
     }
     ctx.jobs.bump();
     ctx.save_jobs().await;
@@ -4614,7 +4650,23 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         let unread = spool.is_some()
             && (keeper.is_some() || tail.as_ref().is_some_and(|t| unsaid_loss || t.behind()));
         kernel::withhold_end(&mut state, unread);
+        let last_ns = times.last();
+        // A row from before the stamps has only its seconds.
+        let born = match e.born {
+            0 => e.started.saturating_mul(1_000_000_000),
+            born => born,
+        };
+        let end_ns = match (e.end_ns, state.ended()) {
+            (0, true) => (state.ended_at().saturating_mul(1_000_000_000))
+                .max(last_ns)
+                .max(born),
+            (end, _) => end,
+        };
         let cell: JobCell = Arc::new(Mutex::new(Job {
+            born,
+            end_ns,
+            last_ns,
+            times_lost: false,
             mark: e.mark.clone(),
             fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),
@@ -4927,6 +4979,7 @@ async fn supervise_adopted(
             },
         );
         if let Act::Ended { notify, .. } = act {
+            j.stamp_end();
             j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
@@ -5336,6 +5389,10 @@ mod retention_policy_tests {
             .shared(),
             spool_dir: None,
             k,
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             notify: None,
             notify_lost: false,
             lost: 0,
@@ -5752,6 +5809,10 @@ mod answer_tests {
             .shared(),
             spool_dir: None,
             k,
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             notify: None,
             notify_lost: false,
             lost: 0,
