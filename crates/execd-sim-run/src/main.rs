@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use execd_sim::coverage::Coverage;
-use execd_sim::generate::generate;
 use execd_sim::history::History;
 use execd_sim::oracle::judge;
 use execd_sim::plan::Plan;
@@ -54,6 +53,9 @@ struct Where {
     /// Run execd where it can make no cgroup.
     #[arg(long)]
     unfenced: bool,
+    /// Plans of file operations only.
+    #[arg(long)]
+    files: bool,
     /// Plans at once. Default: four for each CPU.
     #[arg(long)]
     jobs: Option<usize>,
@@ -177,6 +179,7 @@ fn campaign(at: Where) -> std::io::Result<Campaign> {
         jobs: at.jobs.unwrap_or(4 * cpus),
         out: at.out,
         runs: Arc::new(AtomicU64::new(0)),
+        files: at.files,
     })
 }
 
@@ -255,7 +258,7 @@ async fn go(command: Command) -> std::io::Result<i32> {
                         (next < seed.saturating_add(count)).then(|| {
                             next += 1;
                             let n = next - 1;
-                            (format!("seed-{n}"), generate(n, &points, &reach, tried))
+                            (format!("seed-{n}"), c.generate(n, &points, &reach, tried))
                         })
                     },
                     |ran| {

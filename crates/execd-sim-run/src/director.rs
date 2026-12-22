@@ -1705,6 +1705,24 @@ impl Director<'_> {
                 .filter(|f| !(f.contains("/keeper-") && f.ends_with(".sock")))
                 .map(Leftover::File),
         );
+        // A death of execd leaves the temporary file of a write under way: that is a known limit.
+        let died = self.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Fault(Fault::KillExecd | Fault::PowerLoss | Fault::RestartExecd)
+                    | Event::Injected {
+                        fault: PointFault::Die,
+                        ..
+                    }
+            )
+        });
+        if !died {
+            found.extend(
+                machine::strays(&self.machine.disk())
+                    .into_iter()
+                    .map(Leftover::File),
+            );
+        }
         found
     }
 }

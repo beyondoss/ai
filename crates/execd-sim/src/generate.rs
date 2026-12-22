@@ -233,20 +233,24 @@ impl World {
 }
 
 /// The candidate with the lowest `count`, of a few drawn.
-fn least<'a, T>(rng: &mut Rng, from: &'a [T], count: impl Fn(&T) -> u64) -> Option<&'a T> {
+pub(crate) fn least<'a, T>(
+    rng: &mut Rng,
+    from: &'a [T],
+    count: impl Fn(&T) -> u64,
+) -> Option<&'a T> {
     if from.is_empty() {
         return None;
     }
     (0..DRAWS).map(|_| rng.pick(from)).min_by_key(|c| count(c))
 }
 
-struct Struck {
-    call: u32,
-    client: u32,
-    strike: Strike,
+pub(crate) struct Struck {
+    pub(crate) call: u32,
+    pub(crate) client: u32,
+    pub(crate) strike: Strike,
 }
 
-fn apply(b: &mut Build, s: &Struck) {
+pub(crate) fn apply(b: &mut Build, s: &Struck) {
     let Struck {
         call,
         client,
@@ -470,7 +474,7 @@ pub fn generate(seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) 
 }
 
 /// Drop job scripts, then the third client's fault, past the third fault.
-fn trim(mut plan: Plan) -> Plan {
+pub(crate) fn trim(mut plan: Plan) -> Plan {
     use crate::plan::Act;
     while plan.faults() > MAX_FAULTS {
         let spare = plan

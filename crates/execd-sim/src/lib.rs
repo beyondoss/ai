@@ -4,6 +4,7 @@
 //! execd's internals would be a wrong promise.
 
 pub mod coverage;
+pub mod files;
 pub mod generate;
 pub mod history;
 pub mod ops;

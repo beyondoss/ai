@@ -447,7 +447,7 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
         Ok(steps) => {
             fault::point(At::UploadStaged, Who::Path(&target)).await;
             // From the commit on, the upload is its own task: a client that leaves does not cut the apply short.
-            tokio::spawn(commit(ctx, up, steps))
+            tokio::spawn(crate::fault::context::carried(commit(ctx, up, steps)))
                 .await
                 .map_err(internal)??;
             Ok(no_content())
