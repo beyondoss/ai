@@ -295,3 +295,73 @@ async fn a_restart_adopts_the_job_cgroup_and_kills_one_nobody_names() {
         third.log()
     );
 }
+
+/// A streamed command's descendants that leave its group (`timeout` makes one of its own; `setsid
+/// env -i` leaves the session and clears the mark) end with the exchange: at its deadline, and when
+/// its client leaves. Red under `mut_stream_unfenced`.
+#[tokio::test]
+async fn a_streams_escapees_die_at_its_deadline_and_when_its_client_leaves() {
+    let _reap = Reap(vec!["/bin/sleep 781", "/bin/sleep 782"]);
+    let e = root(&[]);
+    let addr = SocketAddr::V4(e.addr);
+    let script = |n: u32| {
+        json!({
+            "command": "sh",
+            "args": ["-c", format!("setsid env -i /bin/sleep {n} & timeout 700 sleep 700 & wait")],
+            "stream": true,
+        })
+    };
+    let mut body = script(781);
+    body["timeout_ms"] = json!(500);
+    let a = post(addr, &[], &body).await;
+    assert!(
+        String::from_utf8_lossy(&a.body).contains("timed_out"),
+        "{}",
+        String::from_utf8_lossy(&a.body)
+    );
+    until("the escapee of a timed out stream to die", || {
+        running("/bin/sleep 781").is_empty() && running("sleep 700").is_empty()
+    })
+    .await;
+
+    let stream = support::stream::Stream::open(addr, &[], &script(782)).await;
+    until("the second escapee", || {
+        !running("/bin/sleep 782").is_empty()
+    })
+    .await;
+    drop(stream);
+    until("the escapee of an abandoned stream to die", || {
+        running("/bin/sleep 782").is_empty()
+    })
+    .await;
+}
+
+/// A stream that finishes stops what left its group and names it, as a one-shot does; what stayed
+/// in the group still holds the stream open (`shell_exit`) and ends by itself.
+#[tokio::test]
+async fn a_finished_stream_stops_what_left_its_group_and_waits_for_what_did_not() {
+    let _reap = Reap(vec!["/bin/sleep 783"]);
+    let e = root(&[]);
+    let a = post(
+        SocketAddr::V4(e.addr),
+        &[],
+        &json!({
+            "command": "sh",
+            "args": ["-c", "setsid env -i /bin/sleep 783 & sleep 0.3 & exit 3"],
+            "stream": true,
+        }),
+    )
+    .await;
+    let frames = a.frames();
+    let text = String::from_utf8_lossy(&a.body);
+    assert!(frames.iter().any(|f| f["shell_exit"] == 3), "{text}");
+    let last = frames.last().unwrap();
+    assert_eq!(last["exit_code"], 3, "{text}");
+    assert!(
+        last["background"]
+            .as_array()
+            .is_some_and(|b| b.iter().any(|p| p["argv0"] == "/bin/sleep")),
+        "{text}"
+    );
+    assert!(running("/bin/sleep 783").is_empty(), "{text}");
+}

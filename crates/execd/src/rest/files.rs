@@ -26,6 +26,7 @@ use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
 use crate::file_kernel::{Conditions, parse_tags};
 use crate::http::{Body, Resp};
+use crate::proc;
 
 /// `limit`'s ceiling (`fs.rs` `HARD_CAP`) and the context window's (`fs.rs` `MAX_CONTEXT`).
 const MAX_LIMIT: usize = 10_000;
@@ -355,7 +356,7 @@ fn launch(ctx: &std::sync::Arc<Ctx>, req: Req, guard: Option<PathGuard>) -> Link
             });
         }
         Some(run_as) => {
-            let mut cmd = tokio::process::Command::from(run_as.fs_command());
+            let mut cmd = run_as.fs_command();
             for name in &ctx.scrub {
                 // The helper runs no user code; a debug build lets it read the fault file, so a test can
                 // slow and watch a search that runs in it (`fault.rs`; a release build has no such knob).
@@ -367,10 +368,14 @@ fn launch(ctx: &std::sync::Arc<Ctx>, req: Req, guard: Option<PathGuard>) -> Link
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            let spawned = ctx
+                .cgroups
+                .join(None)
+                .and_then(|join| proc::spawn(&mut cmd, join));
             tokio::spawn(async move {
                 let _guard = guard;
                 let _held = held;
-                helper(cmd, req, rx, head_tx, out_tx).await;
+                helper(spawned, req, rx, head_tx, out_tx).await;
             });
         }
     }
@@ -438,7 +443,7 @@ impl Out for ChanOut {
 /// Serve an operation in the run-as helper: send the request line and the body frames, read the head line,
 /// forward the body bytes. The helper's death before it answered is a `500 io_error` naming how it ended.
 async fn helper(
-    mut cmd: tokio::process::Command,
+    spawned: io::Result<proc::Proc>,
     req: Req,
     mut rx: mpsc::Receiver<In>,
     head_tx: oneshot::Sender<Head>,
@@ -447,7 +452,7 @@ async fn helper(
     let fail = |why: String| Head::Err(FsErr::Io(why));
     let cancellable = matches!(req, Req::Search { .. });
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    let mut child = match cmd.spawn() {
+    let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
             let _ = head_tx.send(fail(format!("cannot start the file helper: {e}")));
@@ -525,7 +530,7 @@ async fn helper(
     };
     let (_, unanswered) = tokio::join!(feed, drain);
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = child.start_kill();
+        proc::kill_group(child.pg());
     }
     let mut err = String::new();
     let _ = stderr.read_to_string(&mut err).await;

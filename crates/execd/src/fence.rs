@@ -6,14 +6,18 @@
 //! process does: the child is born in it ([`execd_cgroup::enter_on_spawn`]), and its descendants
 //! stay in it.
 //!
-//! **Layout.** Each job gets `<base>/job-<owner>-<mark>`, with `<base>` execd's own cgroup (read
-//! from `/proc/self/cgroup`) and `<owner>` the server's ledger (so a restart finds its own, and no
+//! **Layout.** Each job gets `<base>/job-<owner>-<mark>`, with `<base>` the cgroup execd was told to
+//! start everything under (`Options::cgroup_parent`), else its own (`/proc/self/cgroup`), and `<owner>` the server's ledger (so a restart finds its own, and no
 //! other execd's). No controller is enabled on these children: membership, `cgroup.kill` and
 //! `cgroup.events` are core files, and the no-internal-processes rule does not apply, so the memory
 //! limits of the cgroup above (the sandbox's workload cgroup) still cover every job.
 //!
 //! **What decides** is `job_kernel::fence` (Verus, F1 to F5); this module reads and writes the
 //! files and reports what it saw.
+//!
+//! **Everything execd starts** takes a [`Join`] from [`Base::join`]: its job's cgroup, else the
+//! named parent. A terminal's keeper belongs in its job's cgroup: the job's kill must reach it and
+//! the session it starts, and it is the job's work, not execd's.
 //!
 //! **Not fenced.** Where a cgroup cannot be made (a read-only or missing cgroupfs, no delegation,
 //! a kernel without `cgroup.kill`), the job is unfenced, says so (`fenced: false`), and keeps the
@@ -52,22 +56,132 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<Fence>>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// execd's own cgroup directory, read once: the parent of every job's.
-fn base() -> Result<&'static Path, &'static str> {
-    static B: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    B.get_or_init(|| {
-        let text = fs::read_to_string("/proc/self/cgroup")
-            .map_err(|e| format!("cannot read /proc/self/cgroup: {e}"))?;
-        let rel = text
-            .lines()
-            .find_map(|l| l.strip_prefix("0::"))
-            .ok_or_else(|| "no cgroup v2 hierarchy".to_string())?;
-        let rel = rel.trim_end_matches(" (deleted)").trim_start_matches('/');
-        Ok(Path::new(ROOT).join(rel))
+/// The `cgroup2` filesystem's magic (`statfs`).
+const CGROUP2: i64 = 0x6367_7270;
+
+/// Where a server puts everything it starts: the cgroup it was told to
+/// ([`crate::Options::cgroup_parent`]), else its own. Jobs' cgroups are made under it, and what has
+/// none of its own joins the named one. The only maker of a [`Join`], which every spawn takes
+/// (`crate::proc`), so no process execd starts can be left out.
+pub(crate) struct Base {
+    dir: Result<PathBuf, String>,
+    named: bool,
+    /// execd's `oom_score_adj` is below 0 (its deployment protects it): every child's goes back to 0.
+    reset_oom: bool,
+    /// Empty cgroups of finished one-shot commands, kept to be lent again: making and removing a
+    /// cgroup per command costs more than the command (`mkdir` and `rmdir` of a cgroup are the slow
+    /// calls).
+    pool: Mutex<Vec<Arc<Fence>>>,
+}
+
+/// What a child does before it execs: write itself into a `cgroup.procs`, and give up the OOM
+/// protection it inherited. Made by [`Base::join`], and by the probe of a named parent.
+pub(crate) struct Join {
+    pub(crate) procs: Option<fs::File>,
+    pub(crate) reset_oom: bool,
+}
+
+impl Base {
+    /// `named`: the cgroup everything is started under. It must be a `cgroup2` directory that this
+    /// process can move a child into and make cgroups under, or this is an error: execd never runs a
+    /// command outside a cgroup it was told to use. `None`: execd's own, read from
+    /// `/proc/self/cgroup`, where a failure leaves jobs unfenced.
+    pub fn open(named: Option<&Path>) -> io::Result<Self> {
+        let dir = match named {
+            Some(d) => {
+                probe(d).map_err(|why| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cannot use the cgroup {}: {why}", d.display()),
+                    )
+                })?;
+                Ok(d.to_path_buf())
+            }
+            None => own(),
+        };
+        let reset_oom = !cfg!(feature = "mut_oom_score_inherited")
+            && fs::read_to_string("/proc/self/oom_score_adj")
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+                .is_some_and(|v| v < 0);
+        Ok(Self {
+            dir,
+            named: named.is_some(),
+            reset_oom,
+            pool: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// What a child is to join: `fence`'s cgroup, else the named parent, else nothing. An error is a
+    /// spawn that must not happen.
+    pub fn join(&self, fence: Option<&Fence>) -> io::Result<Join> {
+        let procs = match (fence, &self.dir) {
+            (Some(f), _) => Some(procs_of(&f.dir)?),
+            (None, Ok(dir)) if self.named && !cfg!(feature = "mut_unfenced_left_outside") => {
+                Some(procs_of(dir)?)
+            }
+            _ => None,
+        };
+        Ok(Join {
+            procs,
+            reset_oom: self.reset_oom,
+        })
+    }
+}
+
+/// `cgroup.procs` of `dir`, open for a child to write itself into.
+fn procs_of(dir: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.procs"))
+}
+
+/// execd's own cgroup directory.
+fn own() -> Result<PathBuf, String> {
+    let text = fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| format!("cannot read /proc/self/cgroup: {e}"))?;
+    let rel = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or_else(|| "no cgroup v2 hierarchy".to_string())?;
+    let rel = rel.trim_end_matches(" (deleted)").trim_start_matches('/');
+    Ok(Path::new(ROOT).join(rel))
+}
+
+/// Whether the named parent can be used: a `cgroup2` directory, where a cgroup with the files a
+/// fence needs can be made and a child can move in.
+fn probe(dir: &Path) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err("not an absolute path".into());
+    }
+    let kind = nix::sys::statfs::statfs(dir)
+        .map_err(|e| format!("statfs: {e}"))?
+        .filesystem_type();
+    #[allow(clippy::unnecessary_cast)] // `f_type`'s width differs by target and libc.
+    if kind.0 as i64 != CGROUP2 {
+        return Err("not on a cgroup2 filesystem".into());
+    }
+    let child = dir.join(format!("execd-probe-{}", std::process::id()));
+    match fs::create_dir(&child) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot make a cgroup under it: {e}")),
+    }
+    let missing = ["cgroup.procs", "cgroup.kill", "cgroup.events"]
+        .into_iter()
+        .find(|f| !child.join(f).exists());
+    if let Err(e) = fs::remove_dir(&child) {
+        return Err(format!("cannot remove a cgroup under it: {e}"));
+    }
+    if let Some(f) = missing {
+        return Err(format!("{f} is missing from a cgroup under it"));
+    }
+    let procs = procs_of(dir).map_err(|e| format!("cannot open cgroup.procs: {e}"))?;
+    crate::proc::probe_join(&Join {
+        procs: Some(procs),
+        reset_oom: false,
     })
-    .as_ref()
-    .map(PathBuf::as_path)
-    .map_err(String::as_str)
+    .map_err(|e| format!("a process cannot move into it: {e}"))
 }
 
 /// Who a server's job cgroups belong to: a hash of its state directory, so a restarted execd finds
@@ -105,82 +219,79 @@ fn io_why(what: &str, e: &io::Error) -> String {
     format!("{what}: {e}")
 }
 
-/// Make the cgroup of the job `mark` and register it. `Err`: why there is none, and the job runs
-/// unfenced.
-pub(crate) fn create(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
-    let made = (|| {
-        let base = base().map_err(str::to_string)?;
-        let dir = base.join(name(owner, mark));
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            // A retry of a start whose cgroup is there: the same job's.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(io_why(&format!("cannot make {}", dir.display()), &e)),
-        }
-        for f in ["cgroup.procs", "cgroup.kill", "cgroup.events"] {
-            if !dir.join(f).exists() {
-                let _ = fs::remove_dir(&dir);
-                return Err(format!("{f} is missing from {}", dir.display()));
+impl Base {
+    /// Make the cgroup of the job `mark` and register it. `Err`: why there is none, and the job runs
+    /// unfenced.
+    pub fn create(&self, owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
+        let made = (|| {
+            let base = self.dir.as_ref().map_err(String::clone)?;
+            let dir = base.join(name(owner, mark));
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                // A retry of a start whose cgroup is there: the same job's.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io_why(&format!("cannot make {}", dir.display()), &e)),
+            }
+            for f in ["cgroup.procs", "cgroup.kill", "cgroup.events"] {
+                if !dir.join(f).exists() {
+                    let _ = fs::remove_dir(&dir);
+                    return Err(format!("{f} is missing from {}", dir.display()));
+                }
+            }
+            Ok(Arc::new(Fence {
+                dir,
+                changed: Arc::new(Wake::default()),
+                keeper: std::sync::atomic::AtomicI32::new(0),
+            }))
+        })();
+        match made {
+            Ok(f) => {
+                locked(registry()).insert(mark.to_string(), f.clone());
+                Ok(f)
+            }
+            Err(why) => {
+                note_unfenced(&why);
+                Err(why)
             }
         }
-        Ok(Arc::new(Fence {
-            dir,
-            changed: Arc::new(Wake::default()),
-            keeper: std::sync::atomic::AtomicI32::new(0),
-        }))
-    })();
-    match made {
-        Ok(f) => {
-            locked(registry()).insert(mark.to_string(), f.clone());
-            Ok(f)
-        }
-        Err(why) => {
-            note_unfenced(&why);
-            Err(why)
+    }
+
+    /// A cgroup for the one-shot command `mark`: a kept empty one, else a new one ([`create`]).
+    pub fn lease(&self, owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
+        let kept = locked(&self.pool).pop();
+        match kept {
+            Some(f) => {
+                locked(registry()).insert(mark.to_string(), f.clone());
+                Ok(f)
+            }
+            None => self.create(owner, mark),
         }
     }
-}
 
-/// Empty cgroups of finished one-shot commands, kept to be lent again: making and removing a cgroup
-/// per command costs more than the command (`mkdir` and `rmdir` of a cgroup are the slow calls).
-fn pool() -> &'static Mutex<Vec<Arc<Fence>>> {
-    static POOL: OnceLock<Mutex<Vec<Arc<Fence>>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(Vec::new()))
+    /// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool;
+    /// one that is not has its members killed and is removed, so nothing a command left is ever lent on.
+    pub fn give_back(&self, mark: &str) {
+        let f = locked(registry()).remove(mark);
+        let Some(f) = f else { return };
+        let mut pool = locked(&self.pool);
+        if f.empty() && pool.len() < POOL_MAX {
+            pool.push(f);
+        } else {
+            drop(pool);
+            f.kill_and_remove(mark);
+        }
+    }
 }
 
 /// How many empty cgroups a server keeps: the commands it runs at once, in the common case.
 const POOL_MAX: usize = 16;
 
-/// A cgroup for the one-shot command `mark`: a kept empty one, else a new one ([`create`]).
-pub(crate) fn lease(owner: &str, mark: &str) -> Result<Arc<Fence>, String> {
-    let kept = locked(pool()).pop();
-    match kept {
-        Some(f) => {
-            locked(registry()).insert(mark.to_string(), f.clone());
-            Ok(f)
-        }
-        None => create(owner, mark),
-    }
-}
-
-/// The one-shot command `mark` is over. A cgroup the kernel says is empty goes back to the pool;
-/// one that is not has its members killed and is removed, so nothing a command left is ever lent on.
-pub(crate) fn give_back(mark: &str) {
-    let f = locked(registry()).remove(mark);
-    let Some(f) = f else { return };
-    if f.empty() && locked(pool()).len() < POOL_MAX {
-        locked(pool()).push(f);
-    } else {
-        f.kill_and_remove(mark);
-    }
-}
-
 /// Guards a one-shot's lease: given back on every way out.
-pub(crate) struct Lease<'a>(pub &'a str);
+pub(crate) struct Lease<'a>(pub &'a Base, pub &'a str);
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        give_back(self.0);
+        self.0.give_back(self.1);
     }
 }
 
@@ -189,51 +300,57 @@ pub(crate) fn of(mark: &str) -> Option<Arc<Fence>> {
     locked(registry()).get(mark).cloned()
 }
 
-/// Take hold of the cgroup a previous execd made for `mark` (a restart's adoption): `path` is what
-/// the ledger recorded. `None`: it is gone, or not one of ours, and the job is unfenced from here.
-pub(crate) fn adopt(mark: &str, path: &str) -> Option<Arc<Fence>> {
-    let dir = PathBuf::from(path);
-    let ours = base().ok().is_some_and(|b| dir.parent() == Some(b))
-        && dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("job-") && n.ends_with(mark));
-    if !ours || !dir.join("cgroup.procs").exists() {
-        return None;
-    }
-    let f = Arc::new(Fence {
-        dir,
-        changed: Arc::new(Wake::default()),
-        keeper: std::sync::atomic::AtomicI32::new(0),
-    });
-    locked(registry()).insert(mark.to_string(), f.clone());
-    Some(f)
-}
-
-/// F5: at a restart, every job cgroup of this owner that the ledger did not give back (`adopted`:
-/// the marks that did come back) belongs to a job nobody can find. Its processes are killed and the
-/// directory removed.
-pub(crate) fn sweep_orphans(owner: &str, adopted: &dyn Fn(&str) -> bool) -> usize {
-    let Ok(base) = base() else { return 0 };
-    let Ok(rd) = fs::read_dir(base) else { return 0 };
-    let prefix = format!("job-{owner}-");
-    let mut killed = 0;
-    for e in rd.flatten() {
-        let fname = e.file_name();
-        let Some(mark) = fname.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
-            continue;
-        };
-        if kernel::orphan_action(adopted(mark)) == kernel::Orphan::Kill {
-            let f = Fence {
-                dir: e.path(),
-                changed: Arc::new(Wake::default()),
-                keeper: std::sync::atomic::AtomicI32::new(0),
-            };
-            f.kill_and_remove(mark);
-            killed += 1;
+impl Base {
+    /// Take hold of the cgroup a previous execd made for `mark` (a restart's adoption): `path` is what
+    /// the ledger recorded. `None`: it is gone, or not one of ours, and the job is unfenced from here.
+    pub fn adopt(&self, mark: &str, path: &str) -> Option<Arc<Fence>> {
+        let dir = PathBuf::from(path);
+        let ours = self
+            .dir
+            .as_ref()
+            .ok()
+            .is_some_and(|b| dir.parent() == Some(b.as_path()))
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("job-") && n.ends_with(mark));
+        if !ours || !dir.join("cgroup.procs").exists() {
+            return None;
         }
+        let f = Arc::new(Fence {
+            dir,
+            changed: Arc::new(Wake::default()),
+            keeper: std::sync::atomic::AtomicI32::new(0),
+        });
+        locked(registry()).insert(mark.to_string(), f.clone());
+        Some(f)
     }
-    killed
+
+    /// F5: at a restart, every job cgroup of this owner that the ledger did not give back (`adopted`:
+    /// the marks that did come back) belongs to a job nobody can find. Its processes are killed and the
+    /// directory removed.
+    pub fn sweep_orphans(&self, owner: &str, adopted: &dyn Fn(&str) -> bool) -> usize {
+        let Ok(base) = &self.dir else { return 0 };
+        let Ok(rd) = fs::read_dir(base) else { return 0 };
+        let prefix = format!("job-{owner}-");
+        let mut killed = 0;
+        for e in rd.flatten() {
+            let fname = e.file_name();
+            let Some(mark) = fname.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+                continue;
+            };
+            if kernel::orphan_action(adopted(mark)) == kernel::Orphan::Kill {
+                let f = Fence {
+                    dir: e.path(),
+                    changed: Arc::new(Wake::default()),
+                    keeper: std::sync::atomic::AtomicI32::new(0),
+                };
+                f.kill_and_remove(mark);
+                killed += 1;
+            }
+        }
+        killed
+    }
 }
 
 impl Fence {
@@ -251,13 +368,6 @@ impl Fence {
 
     pub fn path(&self) -> String {
         self.dir.to_string_lossy().into_owned()
-    }
-
-    /// `cgroup.procs`, open for the child to write itself into.
-    pub fn procs_for_child(&self) -> io::Result<fs::File> {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(self.dir.join("cgroup.procs"))
     }
 
     /// The pids in the cgroup now: zombies are not (a process leaves at its exit).
@@ -444,8 +554,9 @@ mod tests {
                 keeper: std::sync::atomic::AtomicI32::new(0),
             }),
         );
+        let base = Base::open(None).unwrap();
         let t = std::time::Instant::now();
-        drop(Lease("busy"));
+        drop(Lease(&base, "busy"));
         let held = t.elapsed();
         assert!(held < Duration::from_millis(500), "the drop took {held:?}");
         // It is still being removed: once it can go, it goes.

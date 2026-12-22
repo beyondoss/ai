@@ -346,26 +346,27 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
 
 /// Start the one-shot `cmd`. Fenced (`cg` is its cgroup), its child writes itself in before it runs
 /// anything, and a failed write fails the start, as a job's does; unlike a job's it costs no `fork`
-/// (`execd_cgroup::spawn_joined`). Where `cgroup.procs` cannot be opened, or no cgroup could be
-/// made, it runs unfenced.
+/// (`proc::spawn_oneshot`). Where `cgroup.procs` cannot be opened, or no cgroup could be made, it runs
+/// unfenced, still under the named parent if there is one.
 fn spawn_oneshot(
+    ctx: &Ctx,
     cmd: &mut std::process::Command,
     mark: &str,
     cg: Option<&fence::Fence>,
     stdin_piped: bool,
 ) -> std::io::Result<proc::Proc> {
     if let Some(f) = cg {
-        match f.procs_for_child() {
-            Ok(procs) => return proc::spawn_joined(cmd, &procs, stdin_piped),
+        match ctx.cgroups.join(Some(f)) {
+            Ok(join) => return proc::spawn_oneshot(cmd, join, stdin_piped),
             Err(e) => {
                 crate::log_warn!(
                     "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
                 );
-                fence::give_back(mark);
+                ctx.cgroups.give_back(mark);
             }
         }
     }
-    proc::spawn(cmd)
+    proc::spawn_oneshot(cmd, ctx.cgroups.join(None)?, stdin_piped)
 }
 
 /// A refusal the run itself makes: the RPC's `{"error":"sentence"}`, or REST's error object.
@@ -402,9 +403,12 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // Where none can be made (`crate::fence`, "Not fenced") only its group is found: no `EXECD_*`
     // reaches a command, so there is no mark to find the rest by.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
-    let _fence = fence::Lease(&mark);
-    let leased = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark).ok();
-    let spawned = spawn_oneshot(&mut cmd, &mark, leased.as_deref(), stdin.is_some());
+    let _fence = fence::Lease(&ctx.cgroups, &mark);
+    let leased = ctx
+        .cgroups
+        .lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
+        .ok();
+    let spawned = spawn_oneshot(ctx, &mut cmd, &mark, leased.as_deref(), stdin.is_some());
     let mut proc = match spawned {
         Ok(p) => p,
         // `Argument list too long` lands here: an ordinary result, as a shell reports it.
@@ -540,7 +544,7 @@ fn with_background(mut payload: Value, stopped: &[Stopped]) -> Value {
 /// bounds a process stuck in the kernel (uninterruptible sleep), which is then named all the same.
 const STOP_WAIT: Duration = Duration::from_millis(500);
 
-/// A one-shot command is one-shot: when it has ended, every process it started that is still alive
+/// A one-shot or streamed command ends with its exchange: when it has ended, every process it started that is still alive
 /// (in its group, or gone from it by `setsid`, `timeout` or a double fork) is `SIGKILL`ed, and the
 /// answer names each. A server is a job's work (`POST /jobs`), not a one-shot's. Nothing is left
 /// running, so none of its output can be lost to the closed pipes.
@@ -576,7 +580,7 @@ async fn stop_background(pg: proc::Pg, mark: &str) -> Vec<Stopped> {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     crate::log_warn!(
-        "one-shot: {} process(es) of the command did not leave {} ms after SIGKILL",
+        "{} process(es) of an ended command did not leave {} ms after SIGKILL",
         stopped.len(),
         STOP_WAIT.as_millis()
     );
@@ -709,12 +713,13 @@ pub(crate) async fn settle(
     }
 }
 
-fn final_frame(s: ExitStatus) -> Bytes {
-    match (s.code(), s.signal()) {
-        (Some(code), _) => frame::json(&json!({ "exit_code": code })),
-        (None, Some(sig)) => frame::json(&json!({ "signal": sig })),
-        (None, None) => frame::json(&json!({ "exit_code": -1 })),
-    }
+fn final_frame(s: ExitStatus, stopped: &[Stopped]) -> Bytes {
+    let payload = match (s.code(), s.signal()) {
+        (Some(code), _) => json!({ "exit_code": code }),
+        (None, Some(sig)) => json!({ "signal": sig }),
+        (None, None) => json!({ "exit_code": -1 }),
+    };
+    frame::json(&with_background(payload, stopped))
 }
 
 /// streaming: frames as the command produces them; the process group dies with the connection.
@@ -729,7 +734,19 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     let mut sink = Sink::new(out, req.beat, req.timeout_ms.map(Duration::from_millis));
     let mut cmd = command_for(&ctx, &req, crate::job_kernel::Kind::Command);
     cmd.stdin(Stdio::null());
-    let mut proc = match proc::spawn(&mut cmd) {
+    // Born in a cgroup of its own, as a one-shot is, so nothing the command starts outlives its
+    // exchange by leaving its group. `command_for` pipes stdout and stderr, as `spawn_oneshot` asks.
+    let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
+    let _fence = fence::Lease(&ctx.cgroups, &mark);
+    let leased = if cfg!(feature = "mut_stream_unfenced") {
+        None
+    } else {
+        ctx.cgroups
+            .lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark)
+            .ok()
+    };
+    let spawned = spawn_oneshot(&ctx, &mut cmd, &mark, leased.as_deref(), false);
+    let mut proc = match spawned {
         Ok(p) => p,
         Err(e) => {
             // A command that cannot be spawned is an ordinary result, as a shell reports it.
@@ -776,6 +793,12 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     let ran = drive(&mut proc, &mut rx, &mut sink, cap).await;
     let end = match ran {
         Ok(status) => {
+            // The group is empty (a live member of it keeps the stream open: `shell_exit`). What left
+            // it, by `setsid`, `timeout` or a double fork, is stopped and named, as a one-shot's is.
+            let stopped = match leased {
+                Some(_) => stop_background(proc.pg(), &mark).await,
+                None => Vec::new(),
+            };
             // Everything the pipes still hold, then the final frame. The pumps end when their pipe
             // closes; a descendant that outlived the group and keeps one open is let go after the
             // grace (`AfterExit`), which closes the channel.
@@ -788,15 +811,15 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
                 }
             }
             match result {
-                Ok(()) => match sink.put_final(final_frame(status)).await {
+                Ok(()) => match sink.put_final(final_frame(status, &stopped)).await {
                     Ok(()) => StreamEnd::Finished,
                     Err(_) => StreamEnd::Disconnected { killed: true },
                 },
-                Err(Cut::TimedOut) => timed_out(&mut proc, &mut sink, &mut readers).await,
+                Err(Cut::TimedOut) => timed_out(&mut proc, &mark, &mut sink, &mut readers).await,
                 Err(Cut::Gone) => StreamEnd::Disconnected { killed: true },
             }
         }
-        Err(Cut::TimedOut) => timed_out(&mut proc, &mut sink, &mut readers).await,
+        Err(Cut::TimedOut) => timed_out(&mut proc, &mark, &mut sink, &mut readers).await,
         Err(Cut::Gone) => StreamEnd::Disconnected { killed: true },
     };
     for r in &readers {
@@ -805,7 +828,7 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     // Whatever the end, nothing of the command outlives its exchange. A clean finish left the group
     // empty already, and a dropped slot kills only a group that still exists.
     if !matches!(end, StreamEnd::Finished) {
-        proc::kill_group(proc.pg());
+        kill_command(proc.pg(), &mark);
         let _ = proc.wait().await;
     }
     drop(slot);
@@ -822,13 +845,23 @@ async fn run_stream(ctx: Arc<Ctx>, req: Request, out: mpsc::Sender<Bytes>) {
     );
 }
 
-/// The deadline passed: kill the group, say so.
+/// `SIGKILL` everything the command started: its group, and its cgroup when it has one, which holds
+/// what left the group.
+fn kill_command(pg: proc::Pg, mark: &str) {
+    if let Some(f) = fence::of(mark) {
+        f.kill();
+    }
+    proc::kill_group(pg);
+}
+
+/// The deadline passed: kill the command, say so.
 async fn timed_out(
     proc: &mut Proc,
+    mark: &str,
     sink: &mut Sink,
     readers: &mut [tokio::task::JoinHandle<()>],
 ) -> StreamEnd {
-    proc::kill_group(proc.pg());
+    kill_command(proc.pg(), mark);
     let _ = proc.wait().await;
     for r in readers.iter() {
         r.abort();
