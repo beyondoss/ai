@@ -257,6 +257,11 @@ enum Claimed {
 }
 
 impl Sim {
+    /// The world's fact that the job's processes are gone and execd has seen it: told, or withheld.
+    fn over(&self) -> bool {
+        self.snap.is_some() || self.unread.is_some()
+    }
+
     fn alive(&self) -> bool {
         self.shell || self.desc || self.fg
     }
@@ -633,7 +638,7 @@ const KEYED: Jobs = Jobs {
     term: false,
     marks: false,
     keys: 2,
-    specs: 1,
+    specs: 2,
     restart: true,
     leaves: false,
     rest_delete: false,
@@ -686,6 +691,7 @@ const DRAIN: Jobs = Jobs {
     specs: 0,
     restart: true,
     drain: true,
+    kills: 2,
     ..LEAVES
 };
 
@@ -880,7 +886,7 @@ impl St {
         let mut stopping = Vec::new();
         for (_, h) in &named {
             self.resolved(scope, *h);
-            let ended = self.sims[*h].snap.is_some();
+            let ended = self.sims[*h].over();
             let spawning = self.sims[*h].sup == Sup::Idle;
             let act = kernel::step(&mut self.sims[*h].k, Ev::Stop { mark_ok: true });
             // PT3: a stop of a job that has not ended stops it; of one that has, says `ended`; of one whose
@@ -914,6 +920,9 @@ impl St {
             sim.desc = false;
             // `stop_jobs` signals the marked processes that left the group as well.
             sim.fg = false;
+            if !sim.alive() {
+                kernel::step(&mut sim.k, Ev::Stopped);
+            }
         }
         if remove {
             let named = self.table.in_scope(&scope_name(scope), pick);
@@ -949,7 +958,8 @@ impl St {
     /// execd has no step left to take: what F (see the module doc) leads to.
     fn execd_idle(&self) -> bool {
         let jobs = self.sims.iter().all(|x| {
-            (x.k.removed || x.k.phase != Phase::Spawning)
+            x.unread.is_none()
+                && (x.k.removed || x.k.phase != Phase::Spawning)
                 && match x.sup {
                     Sup::Unstarted => x.start_dropped,
                     Sup::Wait => x.shell,
@@ -1587,6 +1597,8 @@ impl Model for Jobs {
                 for &h in &k.targets {
                     if s.sims[h].alive() {
                         s.sims[h].survivor = true;
+                    } else {
+                        kernel::step(&mut s.sims[h].k, Ev::Stopped);
                     }
                 }
                 for &h in &k.owed {
@@ -1747,7 +1759,7 @@ impl Model for Jobs {
                 let h = s.table.get(&key(scope, id))?;
                 s.resolved(scope, h);
                 let sim = &mut s.sims[h];
-                let ended = sim.snap.is_some();
+                let ended = sim.over();
                 let spawned = sim.sup != Sup::Idle;
                 let act = kernel::step(&mut sim.k, Ev::Signal);
                 if act == Act::Signal && sim.k.ended() {
@@ -1797,7 +1809,7 @@ impl Model for Jobs {
                 s.resolved(scope, h);
                 // One decision: this job's mark against the mark named, then the stop of this job's group.
                 let ok = kernel::mark_ok(&want, &s.sims[h].mark);
-                let ended = s.sims[h].snap.is_some();
+                let ended = s.sims[h].over();
                 match kernel::step(&mut s.sims[h].k, Ev::Stop { mark_ok: ok }) {
                     Act::Mismatch => {
                         // PT2, live: the incarnation named is never refused for its own mark.
@@ -2574,6 +2586,7 @@ fn ended_is_final() {
             Ev::Spawned { pgid: 9 },
             Ev::Drained,
             Ev::Resume,
+            Ev::Stopped,
             Ev::ShellExit {
                 code: 1,
                 signal: None,
@@ -3007,6 +3020,7 @@ fn production_calls_the_kernel() {
         "Ev::GroupEmpty {",
         "Ev::Drained",
         "Ev::Resume",
+        "Ev::Stopped",
         "kernel::withhold_end(",
         "Ev::Patch {",
         "Ev::Taken",
@@ -3132,7 +3146,7 @@ fn production_calls_the_kernel() {
     // The only insert is the kernel table's, after `admit` said fresh, under the same lock.
     let at = prod.find("map.insert(").expect("the table insert");
     assert!(
-        prod[..at].rfind(".begin(").is_some_and(|a| at - a < 2800),
+        prod[..at].rfind(".begin(").is_some_and(|a| at - a < 3200),
         "the insert is no longer behind `begin` (admit, with the key's replay)"
     );
 }

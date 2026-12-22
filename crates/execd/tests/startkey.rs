@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::Execd;
-use support::http::{post, request};
+use support::http::{post, request, try_post};
 use support::points::Points;
 use tokio::io::AsyncWriteExt as _;
 
@@ -593,4 +593,29 @@ async fn an_unfenced_unkeyed_start_cut_off_after_the_spawn_is_killed_at_the_rest
     // It was never answered: the id is free.
     let (s, v) = start(SocketAddr::V4(e.addr), "j", None, "true", json!({})).await;
     assert_eq!(s, 200, "{v}");
+}
+
+/// K9: a job a restart answers as lost has no group, and a stop that removes takes it all the same. Red under
+/// `mut_lost_job_not_removable` (it stays listed for good: its key keeps the retention off it).
+#[tokio::test]
+async fn a_lost_keyed_job_is_taken_by_a_stop_that_removes() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    std::fs::create_dir_all(&ledger).unwrap();
+    let points = Points::new();
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap()), points.env()];
+    {
+        let e = Execd::start(&settings, &[]);
+        let a = SocketAddr::V4(e.addr);
+        points.die("start.before_spawn");
+        let job = json!({ "op": "start", "scope": "s", "id": "j", "hold": false, "idempotency_key": "k" });
+        let body = json!({ "command": "true", "job": job });
+        assert!(try_post(a, &[], &body).await.is_none(), "execd did not die");
+    }
+    points.clear();
+    let e = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(e.addr);
+    assert_eq!(ids(a).await, vec!["j".to_string()]);
+    kill(a, &["j"]).await;
+    assert_eq!(ids(a).await, Vec::<String>::new());
 }

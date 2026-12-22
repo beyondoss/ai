@@ -2174,6 +2174,15 @@ async fn serve_op(
                     survivors.push(json!({ "id": id, "pids": left }));
                 }
             }
+            // A stop carried out is owed no longer; one that left a survivor still is (S2).
+            for (k, c) in &stopped {
+                if !survivors
+                    .iter()
+                    .any(|v| v["id"].as_str() == Some(k.1.as_str()))
+                {
+                    kernel::step(&mut locked(c).k, Ev::Stopped);
+                }
+            }
             if wipe || job.remove {
                 // Every named job whose group is empty goes, the ended ones included.
                 let mut gone = Vec::new();
@@ -2655,6 +2664,7 @@ async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Dura
                 ctx.jobs.bump();
                 return Deleted::Survivors(left);
             }
+            kernel::step(&mut locked(&cell).k, Ev::Stopped);
         }
         // Ended: nothing to stop; the removal below counts an ended job.
         Act::Refused { why: Unsent::Ended } => {}

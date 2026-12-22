@@ -697,6 +697,8 @@ pub enum Ev {
     Spawned { pgid: i32 },
     /// A withheld end's output is all read, or declared lost: tell the end.
     Drained,
+    /// The processes an accepted stop was to end are gone, none surviving: nothing is owed it.
+    Stopped,
     /// A restart adopted the job: a stop accepted before it, and not carried out, is owed still.
     Resume,
     /// The shell exited and its group is not empty.
@@ -829,6 +831,8 @@ pub open spec fn removable(old: State, ev: Ev) -> bool {
     ev is Remove && ((ev->Remove_ended_counts && old.phase is Ended)
         // D3: a withheld end's processes are gone, whatever its group's number names now.
         || old.phase is Draining
+        // K9: an end with no group (a start a restart answered as lost) has no process to observe.
+        || (old.phase is Ended && pgid_s(old) == 0)
         || (pgid_s(old) != 0 && ev->Remove_empty))
 }
 
@@ -875,9 +879,12 @@ pub fn withhold_end(s: &mut State, unread: bool)
 pub open spec fn post_life(old: State, ev: Ev, s: State) -> bool {
     // J4: ended is final (code, signal, time and shell_told included).
     &&& (old.phase is Ended ==> s.phase == old.phase)
-    // S1, S2: an accepted stop stays owed until the job's end is seen: the spawn of a spawning job answers it,
-    // and a restart that adopts the job carries it out again. Only an accepted stop owes one.
-    &&& (s.stop_owed == ((old.stop_owed && !(ev is GroupEmpty && (old.phase is Running || old.phase is Exited)))
+    // S1, S2: an accepted stop stays owed until it is carried out or the job's end is seen: the spawn of a
+    // spawning job answers it, and a restart that adopts the job carries it out again. Only an accepted stop
+    // owes one.
+    &&& (s.stop_owed == ((old.stop_owed
+        && !(ev is GroupEmpty && (old.phase is Running || old.phase is Exited))
+        && !(ev is Stopped && !(old.phase is Spawning)))
         || (ev is Stop && ev->Stop_mark_ok && !over(old.phase))))
     &&& phase_rank(old.phase) <= phase_rank(s.phase)
     &&& (s.phase != old.phase ==> (ev is Spawned || ev is ShellExit || ev is GroupEmpty || ev is Drained))
@@ -1093,6 +1100,13 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
                 Act::Nothing
             }
         },
+        Ev::Stopped => {
+            if let Phase::Spawning = s.phase {
+            } else {
+                s.stop_owed = false;
+            }
+            Act::Nothing
+        },
         Ev::Resume => {
             let adopted = match s.phase {
                 Phase::Running { .. } | Phase::Exited { .. } => true,
@@ -1197,7 +1211,8 @@ pub fn step(s: &mut State, ev: Ev) -> (act: Act)
         },
         Ev::Remove { empty, ended_counts } => {
             let ended = ended_counts && s.ended() && !cfg!(feature = "mut_ended_not_removable");
-            if ended || s.draining() || (s.pgid() != 0 && empty) || cfg!(feature = "mut_remove_live") {
+            let lost = s.ended() && s.pgid() == 0 && !cfg!(feature = "mut_lost_job_not_removable");
+            if ended || lost || s.draining() || (s.pgid() != 0 && empty) || cfg!(feature = "mut_remove_live") {
                 Act::Take
             } else {
                 Act::Nothing

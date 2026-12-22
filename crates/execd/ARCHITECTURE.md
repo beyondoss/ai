@@ -946,7 +946,10 @@ with the old process: recovery sends it the same `Disconnect` any client leaving
 
 **An accepted stop outlives execd (S2).** `Ev::Stop` marks the job (`stop_owed`), and `kill`, `wipe` and `DELETE` save the table
 before they signal. A restart that adopts the group asks `Ev::Resume` and carries the stop out again: `SIGTERM`, the default grace,
-`SIGKILL`. A removal the stop asked for is not saved.
+`SIGKILL`. A removal the stop asked for is not saved. A stop that left no survivor is carried out (`Ev::Stopped`): nothing is owed.
+
+A job a restart answered as lost (K9) has no group: a stop that removes and `DELETE` take it, as `remove` does, though no group
+can be observed empty.
 
 What does not survive: a `notify` target (the row says it was lost, above) and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
 (below): its ledger entry names its spool directory.
