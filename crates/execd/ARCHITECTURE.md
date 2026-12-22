@@ -863,9 +863,10 @@ output. So an end a caller has seen:
 
 - survives a crash or restart of execd with its status and output: the next execd ends the job with the row's status
   (the page cache of this boot still holds the output), and syncs before saving it ended;
-- can, after a **machine** crash before the row is durable (the output's sync and the ledger's: about 16 ms at p50 and
-  25 ms at p95 on a sandbox's disk, n=150; as long as the disk takes on a slow one), come back as ended `-1` (lost)
-  with whatever of the output reached the disk. A start has the same window. A job whose shell had exited before its
+- can, after a **machine** crash before the row is durable, come back as ended `-1` (lost). The window is the output's
+  sync and then the ledger's: the first is about 16 ms at p50 and 24 ms at p95 on a sandbox's disk (what waiting for it
+  added to an end, n=150) and about 5 ms on an EC2 gp3 root volume, and as long as the disk takes on a slow one. It comes
+  back with whatever of the output reached the disk. A start has the same window. A job whose shell had exited before its
   group did, and whose row already said so durably, comes back with the shell's status instead, its output best effort
   like a running job's.
 
