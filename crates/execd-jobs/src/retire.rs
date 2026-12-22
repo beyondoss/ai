@@ -94,7 +94,7 @@ pub open spec fn expired(g: Gate, now: u64) -> bool {
 /// The retirement lease's clock. A lease is time a host has to come back, and a sleeping machine's
 /// monotonic clock can stand still for all of it, so this one runs as fast as the faster of the
 /// monotonic and the wall clock between two looks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Clock {
     /// Milliseconds this clock has run.
     pub now: u64,
