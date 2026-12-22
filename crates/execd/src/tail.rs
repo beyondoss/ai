@@ -390,6 +390,7 @@ impl Tail {
 }
 
 /// One read of a spool file, and where a test makes it fail (`fault.rs`).
+#[allow(clippy::panic)] // a test's injected panic; a release build has no fault file
 fn read_spool(file: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
     match crate::fault::at("spool_read").as_deref() {
         Some("panic") => panic!("injected spool read panic"),
