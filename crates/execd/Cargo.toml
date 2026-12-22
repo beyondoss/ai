@@ -125,7 +125,10 @@ mut_scope_ignored = [
 mut_remove_keeps_entry = [
   "beyond-execd-jobs/mut_remove_keeps_entry",
 ] # a removed job stays in the table (J3)
-mut_lost_job_not_removable = ["beyond-execd-jobs/mut_lost_job_not_removable"] # K9
+mut_lost_job_not_removable = [
+  "beyond-execd-jobs/mut_lost_job_not_removable",
+] # K9
+mut_stop_waits_for_ledger = [] # a stop signals only once its row is saved, however long the disk takes (`tests/faults.rs`)
 mut_stop_forgotten_on_restart = [
   "beyond-execd-jobs/mut_stop_forgotten_on_restart",
 ] # S2

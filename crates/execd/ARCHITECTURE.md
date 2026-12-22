@@ -945,7 +945,8 @@ R5: recovering what recovery returned changes nothing, so a restart during a res
 with the old process: recovery sends it the same `Disconnect` any client leaving does.
 
 **An accepted stop outlives execd (S2).** `Ev::Stop` marks the job (`stop_owed`), and `kill`, `wipe` and `DELETE` save the table
-before they signal. A restart that adopts the group asks `Ev::Resume` and carries the stop out again: `SIGTERM`, the default grace,
+before they signal, waiting at most 250 ms for it (`STOP_SAVE_WAIT`): a hung disk never holds a stop back, and only then may
+a restart forget one. A restart that adopts the group asks `Ev::Resume` and carries the stop out again: `SIGTERM`, the default grace,
 `SIGKILL`. A removal the stop asked for is not saved. A stop that left no survivor is carried out (`Ev::Stopped`): nothing is owed.
 
 A job a restart answered as lost (K9) has no group: a stop that removes and `DELETE` take it, as `remove` does, though no group

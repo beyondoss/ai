@@ -1248,6 +1248,22 @@ async fn read_job(
     Some(read_answer(status, window))
 }
 
+/// How long a stop waits for its row to be saved before it signals: an append takes milliseconds, so this is
+/// room for a busy disk, and under a `kill`'s own 300 ms grace for a stuck one.
+const STOP_SAVE_WAIT: Duration = Duration::from_millis(250);
+
+/// Save that a stop is accepted (S2), without letting the disk hold the signals back: past [`STOP_SAVE_WAIT`]
+/// the save goes on alone and the stop goes ahead.
+async fn save_stop(ctx: &Arc<Ctx>) {
+    let theirs = ctx.clone();
+    let save = tokio::spawn(async move { theirs.save_jobs().await });
+    if cfg!(feature = "mut_stop_waits_for_ledger") {
+        let _ = save.await;
+    } else {
+        let _ = tokio::time::timeout(STOP_SAVE_WAIT, save).await;
+    }
+}
+
 /// `SIGTERM` the jobs (each `(pgid, mark)`), wait up to `grace` for them to empty, `SIGKILL` what is
 /// left, wait up to a second more (jobs `kill`).
 async fn stop_jobs(jobs: &[(proc::Pg, String)], grace: Duration) {
@@ -2158,7 +2174,7 @@ async fn serve_op(
             );
             // Saved before anything is signalled: a restart from here on carries the stop out (S2).
             if !stopping.is_empty() {
-                ctx.save_jobs().await;
+                save_stop(ctx).await;
             }
             stop_jobs(&stopping, grace).await;
             let mut survivors = Vec::new();
@@ -2656,7 +2672,7 @@ async fn delete_one(ctx: &Arc<Ctx>, key: &Key, mark: Option<String>, grace: Dura
             }
         }
         Act::Stop => {
-            ctx.save_jobs().await;
+            save_stop(ctx).await;
             let one = [(pg, jmark.clone())];
             stop_jobs(&one, grace).await;
             let left = proc::job_members_async(pg.id, &jmark).await;
