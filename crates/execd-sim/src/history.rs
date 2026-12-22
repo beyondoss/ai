@@ -177,6 +177,8 @@ pub enum Op {
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Ok,
+    /// A change to a job that the jobs ledger does not hold yet: a restart may lose it.
+    Unsaved,
     /// A start: the run of the job it names (the first one's, on a replay).
     Started {
         run: String,
@@ -311,7 +313,9 @@ pub enum Witness {
     Processes { run: String, alive: Vec<u32> },
     /// The callback for `run`'s end arrived.
     Called { run: String },
-    /// A request that waits on nothing (`/livez`, a stat) and how long it took; `None`: no answer.
+    /// What waits on nothing, and how long it took; `None`: not in time. A request (`/livez`, a list, a
+    /// stat), or what a stop or a signal does to its command while a disk point is held (`stop <run>`,
+    /// `signal <run>`).
     Probe { what: String, took_ms: Option<u64> },
     /// execd exited with no fault asking it to.
     ExecdDied,

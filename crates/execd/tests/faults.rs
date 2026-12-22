@@ -1560,3 +1560,22 @@ async fn a_stop_reaches_its_job_while_every_disk_turn_is_held() {
     gate.open();
     wipe(&e).await;
 }
+
+/// A `keep` the ledger does not take says so: a restart before the retry loses its callback. Red under
+/// `mut_keep_hides_unsaved`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keep_the_ledger_did_not_take_says_it_is_not_saved() {
+    let state = tempfile::tempdir().unwrap();
+    let points = Points::new();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    assert_eq!(start_job(&e, "j", "exec sleep 30").await.status, 200);
+    points.fail("ledger.append", 5);
+    let body = json!({ "command": "true", "job": {"op":"keep","scope":SCOPE,"id":"j"} });
+    let a = post(SocketAddr::V4(e.addr), &[], &body).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.json(), json!({ "saved": false }));
+    wipe(&e).await;
+}

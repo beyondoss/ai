@@ -149,6 +149,30 @@ fn own() -> Result<PathBuf, String> {
     Ok(Path::new(ROOT).join(rel))
 }
 
+/// The name of a probe's cgroup, before its execd's pid.
+const PROBE: &str = "execd-probe-";
+
+/// Remove the probes of execds that are gone: one that could not remove its own stopped there, and
+/// nothing else would.
+fn sweep_probes(dir: &Path) {
+    if cfg!(feature = "mut_probe_left_behind") {
+        return;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let gone = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.strip_prefix(PROBE)?.parse::<u32>().ok())
+            .is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists());
+        let path = entry.path();
+        if gone
+            && let Err(e) = fault::io(At::CgroupRmdir, Who::Path(&path), || fs::remove_dir(&path))
+        {
+            crate::log_warn!("cannot remove a stale cgroup {}: {e}", path.display());
+        }
+    }
+}
+
 /// Whether the named parent can be used: a `cgroup2` directory, where a cgroup with the files a
 /// fence needs can be made and a child can move in.
 fn probe(dir: &Path) -> Result<(), String> {
@@ -162,7 +186,8 @@ fn probe(dir: &Path) -> Result<(), String> {
     if kind.0 as i64 != CGROUP2 {
         return Err("not on a cgroup2 filesystem".into());
     }
-    let child = dir.join(format!("execd-probe-{}", std::process::id()));
+    sweep_probes(dir);
+    let child = dir.join(format!("{PROBE}{}", std::process::id()));
     match fault::io(At::CgroupMkdir, Who::Path(&child), || {
         fs::create_dir(&child)
     }) {

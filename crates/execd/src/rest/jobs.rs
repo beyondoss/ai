@@ -487,8 +487,8 @@ async fn patch(call: &mut Call) -> Result<Resp, ApiError> {
     };
     match jobs::rest_patch(&call.ctx, (t.scope.clone(), t.id.clone()), b.mark, patch).await {
         // The row is the patched job's own, made under the lock that patched it.
-        jobs::Patched::Done(Some(row)) => Ok(json_ok(200, &row)),
-        jobs::Patched::Done(None) | jobs::Patched::NoJob => Err(not_found()),
+        jobs::Patched::Done { row: Some(row), .. } => Ok(json_ok(200, &row)),
+        jobs::Patched::Done { row: None, .. } | jobs::Patched::NoJob => Err(not_found()),
         jobs::Patched::Mismatch => Err(mark_mismatch()),
     }
 }
