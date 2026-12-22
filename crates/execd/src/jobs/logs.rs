@@ -1065,6 +1065,7 @@ mod tests {
             groups: proc::Groups::new(false),
             client: tokio::sync::OnceCell::new(),
             epoch: std::time::Instant::now(),
+            lease_clock: Default::default(),
             next_seq: std::sync::atomic::AtomicU64::new(0),
             in_flight: crate::admit::InFlightCount::new(1),
             disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
