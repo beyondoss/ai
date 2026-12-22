@@ -937,7 +937,8 @@ A job's spool follows the table: every job `recover` brings back, running or res
 the retention drops it; only a dropped job's spool is swept (`Spool::retain`).
 
 A file that is there and **cannot be read** stops the start with an error: read as empty, every job it names would be killed as
-nobody's and its output deleted. A file that does not parse is read as empty (logged at ERROR); a log of a file that is not the one there (a fold renamed its file and died
+nobody's and its output deleted. A file or a log that names another version also stops the start and changes nothing: another execd wrote it (a change of
+either format changes its version). A file that does not parse is read as empty (logged at ERROR); a log of a file that is not the one there (a fold renamed its file and died
 before its log) is dropped, which costs nothing because the file it names already holds those records.
 
 **The job's parent outlives execd (R6).** With a ledger, execd does not start a job: it sends the output keeper the

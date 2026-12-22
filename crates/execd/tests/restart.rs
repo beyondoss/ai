@@ -995,3 +995,76 @@ async fn a_job_the_keeper_starts_gets_what_one_execd_starts_gets() {
         assert!(theirs.contains("PATH="), "{theirs}");
     }
 }
+
+/// A ledger of a version this execd does not know (a newer execd wrote it) stops the start and touches
+/// nothing: read as empty it would delete every job's output and lose the jobs.
+#[tokio::test]
+async fn a_ledger_of_another_version_stops_the_start_and_keeps_the_jobs() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    start(a1, "live", "echo out; exec sleep 300").await;
+    start(a1, "ended", "exit 7").await;
+    saved(&s, "ended", 7).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while job(a1, json!({"op":"read","scope":"s","id":"live","offset":0})).await["end"] != json!(4)
+    {
+        assert!(Instant::now() < deadline, "the output never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    crash(&mut first);
+
+    for name in ["execd-jobs.json", "execd-jobs.log"] {
+        let path = s.join(name);
+        // The first member of the file, and of the log's header line; the log's records are binary.
+        let ours = std::fs::read(&path).unwrap();
+        let v1 = b"{\"version\":1";
+        assert!(ours.starts_with(v1), "{name} names no version");
+        let newer = [b"{\"version\":2", &ours[v1.len()..]].concat();
+        std::fs::write(&path, &newer).unwrap();
+
+        let mut next = std::process::Command::new(env!("CARGO_BIN_EXE_execd"))
+            .env("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN)
+            .env("EXECD_STATE_DIR", &s)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = next.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        if status.is_none() {
+            next.kill().unwrap();
+            next.wait().unwrap();
+        }
+        assert!(
+            status.is_some_and(|s| !s.success()),
+            "{name}: execd served over a ledger it cannot read: {status:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), newer, "{name}");
+        std::fs::write(&path, ours).unwrap();
+    }
+
+    // Nothing was touched: the execd that knows the ledger still has the job and its output.
+    let again = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(again.addr);
+    assert_eq!(state_of(a, "live").await.unwrap().0, "running");
+    let read = job(a, json!({"op":"read","scope":"s","id":"live","offset":0})).await;
+    assert_eq!(read["offset"], json!(0), "{read}");
+    assert_eq!(read["end"], json!(4), "{read}");
+    job(
+        a,
+        json!({"op":"kill","scope":"s","ids":["live"],"grace_ms":200}),
+    )
+    .await;
+    until(a, "live", "ended").await;
+}
