@@ -640,6 +640,7 @@ impl Src {
         let out = {
             let j = locked(&self.cell);
             if j.removed {
+                drop(j);
                 self.lose();
                 return false;
             }
@@ -661,6 +662,7 @@ impl Src {
         let (base, end) = {
             let j = locked(&self.cell);
             if j.removed {
+                drop(j);
                 self.lose();
                 return false;
             }
