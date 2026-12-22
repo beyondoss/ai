@@ -1066,8 +1066,9 @@ pub(crate) fn start_retention(ctx: &Arc<Ctx>, stop: CancellationToken) {
         return;
     }
     let ctx = ctx.clone();
+    // Made here, not in the task: `serve` has opened every descriptor it holds idle when it returns.
+    let alarm = crate::wall::Alarm::new();
     tokio::spawn(async move {
-        let alarm = crate::wall::Alarm::new();
         loop {
             let wake = next_wake(&ctx.jobs, &ctx.opts.retention, crate::wall_ms());
             tokio::select! {

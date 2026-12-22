@@ -828,7 +828,15 @@ impl Ring {
                         }
                         side = match std::fs::read(self.chunk_bits_path(at)) {
                             Ok(bits) => Some(bits),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            // No sidecar: a chunk with no stderr. (A directory there was never one.)
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+                                ) =>
+                            {
+                                None
+                            }
                             // Bytes without their labels would read back as stdout: a gap.
                             Err(e) => {
                                 unreadable(&self.dir, &e);

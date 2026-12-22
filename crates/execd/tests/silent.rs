@@ -193,6 +193,7 @@ async fn a_start_whose_row_was_not_saved_says_so() {
     // The log cannot be opened to append, and the table cannot be written aside.
     let log = s.join("execd-jobs.log");
     let tmp = s.join("execd-jobs.json.tmp");
+    let _ = std::fs::remove_file(&log);
     std::fs::create_dir(&log).unwrap();
     std::fs::create_dir_all(tmp.join("in-the-way")).unwrap();
     assert_eq!(start(&e, "rpc", "true").await["saved"], false);
