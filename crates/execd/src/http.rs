@@ -697,40 +697,6 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod counted_tests {
-    use super::*;
-
-    /// A download lifts the user timeout at its first write; the next request's first write puts it back.
-    #[tokio::test]
-    async fn the_user_timeout_follows_the_answer_being_written() {
-        let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let (_peer, accepted) = tokio::join!(
-            tokio::net::TcpStream::connect(l.local_addr().unwrap()),
-            l.accept()
-        );
-        let patient = Arc::new(AtomicBool::new(false));
-        let mut sock = Counted {
-            sock: accepted.unwrap().0,
-            accepted: Arc::new(AtomicU64::new(0)),
-            patient: patient.clone(),
-            lifted: false,
-            user_timeout: 7000,
-        };
-        user_timeout(&sock.sock, 7000);
-        for (want, now) in [(false, 7000), (true, 0), (false, 7000)] {
-            patient.store(want, Ordering::Release);
-            sock.write_all(b"x").await.unwrap();
-            let got =
-                nix::sys::socket::getsockopt(&sock.sock, nix::sys::socket::sockopt::TcpUserTimeout);
-            assert_eq!(got.unwrap(), now);
-        }
-    }
-}
-
 /// The one unauthenticated answer's paths, read with GET or HEAD: `/livez` and its common name.
 fn is_health<B>(req: &HttpRequest<B>) -> bool {
     matches!(req.uri().path(), "/livez" | "/healthz")
@@ -1064,5 +1030,39 @@ mod tests {
         assert!(!ct_eq(b"toke", b"token"));
         assert!(!ct_eq(b"token\0", b"token"));
         assert!(!ct_eq(b"", b"x"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod counted_tests {
+    use super::*;
+
+    /// A download lifts the user timeout at its first write; the next request's first write puts it back.
+    #[tokio::test]
+    async fn the_user_timeout_follows_the_answer_being_written() {
+        let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let (_peer, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(l.local_addr().unwrap()),
+            l.accept()
+        );
+        let patient = Arc::new(AtomicBool::new(false));
+        let mut sock = Counted {
+            sock: accepted.unwrap().0,
+            accepted: Arc::new(AtomicU64::new(0)),
+            patient: patient.clone(),
+            lifted: false,
+            user_timeout: 7000,
+        };
+        user_timeout(&sock.sock, 7000);
+        for (want, now) in [(false, 7000), (true, 0), (false, 7000)] {
+            patient.store(want, Ordering::Release);
+            sock.write_all(b"x").await.unwrap();
+            let got =
+                nix::sys::socket::getsockopt(&sock.sock, nix::sys::socket::sockopt::TcpUserTimeout);
+            assert_eq!(got.unwrap(), now);
+        }
     }
 }
