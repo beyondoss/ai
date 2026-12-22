@@ -1,0 +1,109 @@
+//! A plan: a partial order of steps. Data only; a director runs it.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::history::{Fault, Op, PointFault};
+use crate::{LoadError, VERSION};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub version: u32,
+    /// What the generator made this from.
+    pub seed: u64,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub id: u32,
+    /// What must have happened first. Each names an earlier step, so the order has no cycle.
+    #[serde(default)]
+    pub after: Vec<After>,
+    pub act: Act,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum After {
+    /// The step's request was sent.
+    Sent(u32),
+    /// The step is over: answered, or applied.
+    Done(u32),
+    /// The request of `step` reached the point.
+    Reached { point: String, step: u32 },
+}
+
+impl After {
+    pub fn step(&self) -> u32 {
+        match self {
+            Self::Sent(s) | Self::Done(s) | Self::Reached { step: s, .. } => *s,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Act {
+    /// A client sends `op` in `scope`.
+    Call {
+        client: u32,
+        scope: String,
+        op: Op,
+    },
+    /// The client goes away, whatever it is waiting for.
+    Leave {
+        client: u32,
+    },
+    /// One fault, at one point, of the operation step `step` sent. A sweep is one of these per
+    /// operation, point and fault, and what it has covered is counted by the three.
+    Inject {
+        step: u32,
+        point: String,
+        fault: PointFault,
+    },
+    /// Let go of what [`PointFault::Hold`] holds.
+    Release {
+        step: u32,
+        point: String,
+    },
+    Fault(Fault),
+}
+
+impl Plan {
+    pub fn from_json(json: &str) -> Result<Self, LoadError> {
+        let plan: Self = crate::load(json)?;
+        let (mut before, mut calls) = (BTreeSet::new(), BTreeSet::new());
+        for step in &plan.steps {
+            let target = match step.act {
+                Act::Inject { step, .. } | Act::Release { step, .. } => Some(step),
+                _ => None,
+            };
+            if step.after.iter().any(|a| !before.contains(&a.step()))
+                || target.is_some_and(|t| !calls.contains(&t))
+                || !before.insert(step.id)
+            {
+                return Err(LoadError::Order(step.id));
+            }
+            if matches!(step.act, Act::Call { .. }) {
+                calls.insert(step.id);
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn to_json(&self) -> Result<String, LoadError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn new(seed: u64, steps: Vec<Step>) -> Self {
+        Self {
+            version: VERSION,
+            seed,
+            steps,
+        }
+    }
+}
