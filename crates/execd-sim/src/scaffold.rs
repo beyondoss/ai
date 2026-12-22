@@ -339,7 +339,8 @@ impl Build {
 
     /// Once `call` is over, end execd as `then` says and start it again. A command the call started,
     /// or waits for, is ended first: it has then written all it will, past every point of its output.
-    pub fn after_the_call(&mut self, call: u32, then: Then) {
+    /// `writes`: the fault is at output its command writes, so that command is ended too.
+    pub fn after_the_call(&mut self, call: u32, then: Then, writes: bool) {
         let Some(Act::Call { op, .. }) = self.steps.get(call as usize - 1).map(|s| &s.act) else {
             return;
         };
@@ -347,7 +348,7 @@ impl Build {
         let command = if starts {
             Some(call)
         } else {
-            let run = op.run().filter(|_| lasts);
+            let run = op.run().filter(|_| lasts || writes);
             run.and_then(|r| self.jobs.iter().find(|j| j.run == r))
                 .map(|j| j.start)
         };

@@ -4,7 +4,8 @@
 pub mod universe;
 
 use execd_sim::history::{
-    Answer, Chunk, Event, Fault, GRANTED, History, Leftover, Op, QUEUED, Row, SYNCED, Witness,
+    Answer, Chunk, Event, Fault, GRANTED, History, Leftover, Op, QUEUED, Row, SYNCED, SYNCING,
+    Witness,
 };
 use execd_sim::oracle::{Promise, Verdict, judge};
 
@@ -56,7 +57,12 @@ impl H {
     pub fn granted(&mut self, id: u32) {
         self.point(GRANTED, Some(id));
     }
+    pub fn syncing(&mut self) {
+        self.point(SYNCING, None);
+    }
+    /// A pass that began here and ended here.
     pub fn synced(&mut self) {
+        self.syncing();
         self.point(SYNCED, None);
     }
     pub fn power_loss(&mut self) {

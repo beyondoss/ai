@@ -195,7 +195,8 @@ fn write_status(code: i32, signal: Option<i32>) {
 /// `keep <spool dir> <cols> <rows> <chown uid|-> <chown gid|-> <cwd|-> <program> <args...>`. Never
 /// returns on success until the keeper's end.
 pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
-    match keeper(args) {
+    // Its points are its job's, whose mark is in the command's environment and not in its own.
+    match fault::context::of_job(job_mark, || keeper(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("execd keeper: {e}");
@@ -209,6 +210,17 @@ pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
             )
         }
     }
+}
+
+fn job_mark() -> String {
+    std::env::var(TERM_ENV)
+        .ok()
+        .and_then(|hex| crate::runas::decode_env(&hex))
+        .into_iter()
+        .flatten()
+        .find(|(name, _)| name == crate::proc::JOB_MARK_ENV)
+        .map(|(_, mark)| mark)
+        .unwrap_or_default()
 }
 
 /// What a keeper that found no pseudo-terminal to open says (its exit status is 124, which the start

@@ -235,10 +235,10 @@ A test tool decays silently: it stays green because it stopped looking. Each def
    through the model's transitions, and a real order the model calls impossible is a wrong model. `job_model` had exactly
    that defect: it could not express a spawned job without a supervisor. `job_model` first; the rest only if it pays.
 
-| When                                            | What                                                                                                                                                                                                                   |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Merge queue, a change to execd or the simulator | The committed plans, the sweep, fixed seeds, then new seeds for the time left; under 20 minutes. A new seed's failure blocks only where main's execd does not have it. It reports without blocking until main is clean |
-| Before a release                                | The bug catalogue, by command (`execd-sim hunt`), and layer 4                                                                                                                                                          |
+| When                                            | What                                                                                                                                                                                                                                                                                                              |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Merge queue, a change to execd or the simulator | The committed plans, the sweep, fixed seeds, then new seeds for the time left; under 20 minutes. The committed plans and the sweep block; a bound on time (P7, a stop's) never does, as a loaded runner breaks it. Fixed and new seeds report only, with their plans kept, until they have been clean for a while |
+| Before a release                                | The bug catalogue, by command (`execd-sim hunt`), and layer 4                                                                                                                                                                                                                                                     |
 
 ## Build order
 

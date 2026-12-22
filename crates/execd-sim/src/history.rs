@@ -22,7 +22,9 @@ pub struct History {
 /// The point where a change to files has asked for its paths' lock, and where it was given it.
 pub const QUEUED: &str = "path.queued";
 pub const GRANTED: &str = "path.granted";
-/// The point where the ledger's changes so far are on the disk.
+/// The point where a pass that syncs the ledger begins, and where it has ended with what there was when
+/// it began on the disk.
+pub const SYNCING: &str = "ledger.sync";
 pub const SYNCED: &str = "ledger.synced";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
