@@ -614,3 +614,45 @@ async fn a_failed_ledger_sync_is_made_again_without_another_change() {
         kill_group(live);
     }
 }
+
+/// An upload that is over stays over across a power loss: where its stage could not be renamed away, the removal
+/// of its journal record is synced before the answer, or the record would come back with the stage and the next
+/// start would apply an upload already answered. Red under `mut_archive_retire_trusts_unsynced`.
+#[tokio::test]
+async fn a_power_loss_does_not_bring_back_the_record_of_an_upload_that_is_over() {
+    let m = Machine::new();
+    m.points.hold("upload.journaled");
+    let execd = m.boot("boot-a");
+    let a = SocketAddr::V4(execd.addr);
+    let src = m.ctl.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f"), "uploaded").unwrap();
+    let tar = std::process::Command::new("tar")
+        .args(["-C", src.to_str().unwrap(), "-cf", "-", "f"])
+        .output()
+        .unwrap();
+    assert!(tar.status.success());
+    let url = format!(
+        "/v1/files/archive?path={}",
+        m.ctl.path().join("target").display()
+    );
+    let rest = support::rest::Rest::new(a, None);
+    let upload = tokio::spawn(async move { rest.call("PUT", &url, &[], &tar.stdout).await.status });
+    m.points.reached("upload.journaled", 1).await;
+    let records = || {
+        let disk = m.survivors();
+        fs::read_dir(disk.path().join("state/archive")).map_or(0, |d| {
+            d.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .count()
+        })
+    };
+    // The ledger's first change syncs the state directory, which names the journals'.
+    let other = start(a, "other", "sleep 30").await;
+    eventually("the record is durable", || records() == 1).await;
+    m.points.fail("upload.stage.rename", nix::libc::EIO);
+    m.points.release("upload.journaled");
+    assert_eq!(upload.await.unwrap(), 204);
+    assert_eq!(records(), 0, "a power loss brings the record back");
+    kill_group(other);
+}

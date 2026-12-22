@@ -107,6 +107,7 @@ mut_fence_kill_group_only = []
 mut_file_commit_ignores_if_match = []
 mut_lock_ignores_descendants = []
 # `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
+mut_archive_retire_trusts_unsynced = [] # an upload is over once its stage or record is gone, synced or not (`tests/file_commit_model.rs`)
 mut_archive_replay_ignores_stage = []
 # A later request passes an earlier waiter it conflicts with (K5c; `tests/file_commit_model.rs`).
 mut_lock_overtakes = []

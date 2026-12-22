@@ -113,6 +113,29 @@ pub fn archive_replays(has_steps: bool, stage_present: bool) -> bool {
     has_steps && stage_present
 }
 
+/// Whether an upload's record removal is synced before it is over: where no synced rename says the stage is gone.
+#[must_use]
+pub fn archive_syncs_removal(renamed: bool, rename_synced: bool) -> bool {
+    !(renamed && rename_synced) && !cfg!(feature = "mut_archive_retire_trusts_unsynced")
+}
+
+/// Whether an upload is over for good, so its path's lock may go: a restart, after a death of execd or of the
+/// machine, finds its record or its stage gone. Either the stage was renamed away and that rename synced, or the
+/// record was removed and that removal synced. A rename or a removal that was not synced comes back with a power
+/// loss, and then [`archive_replays`] runs an upload already answered.
+#[must_use]
+pub fn archive_over(
+    renamed: bool,
+    rename_synced: bool,
+    record_gone: bool,
+    removal_synced: bool,
+) -> bool {
+    if cfg!(feature = "mut_archive_retire_trusts_unsynced") {
+        return renamed || record_gone;
+    }
+    (renamed && rename_synced) || (record_gone && removal_synced)
+}
+
 /// The path lock's table: who holds a path, and who waits for one, in the order they asked. `rest/pathlock.rs`
 /// keeps one and only adds the waking; `tests/file_commit_model.rs` drives the same one.
 ///

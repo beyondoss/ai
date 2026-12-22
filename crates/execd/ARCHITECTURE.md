@@ -230,14 +230,16 @@ killed and an HTTP/1.1 connection closed. On any other exit the held tail is dro
    twice is the same as once), stopping at the first that fails.
 
 **An upload ends once** (`journal::finish`), applied or failed: the stage is renamed to `<stage>.done` (its parent fsynced), removed,
-and then the record removed; only then is the client answered and the lock released. A failed apply (`507 disk_full`, `500`, `403`)
+and then the record removed; only then is the client answered and the lock released. Where the rename or its sync failed, the
+record's removal is synced instead (`file_kernel::archive_over`): otherwise a power loss brings back both, and the next start would
+run an upload already answered. Until one of the two is on disk the path stays locked. A failed apply (`507 disk_full`, `500`, `403`)
 is over: there is no rollback (a `mv -T` replace cannot be undone) and nothing applies the rest later. Its error carries `applied` and
 `not_applied`, the target paths in step order, read from the disk before the stage goes (a directory stands for everything under it;
 the first of `not_applied` failed, and on another filesystem it may be partly written).
 
 **Only a crash leaves an apply for the next start.** `archive::recover` (before the first request) takes each record's lock and runs
 its steps only if it has them **and its stage is still there** (`file_kernel::archive_replays`; `tests/file_commit_model.rs` models
-the end of an upload against crashes and a record that cannot be removed). So:
+the end of an upload against deaths of execd, power losses and failed renames, removals and syncs). So:
 
 | execd dies or a step fails                                                                                                   | a restart                                                                                  |
 | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
