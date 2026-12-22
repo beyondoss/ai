@@ -19,14 +19,30 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-mut_read_gives_up_running = ["beyond-execd-jobs/mut_read_gives_up_running"] # a running job's unread output is declared lost (TR4)
-mut_read_never_gives_up = ["beyond-execd-jobs/mut_read_never_gives_up"] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
-mut_read_error_is_eof = ["beyond-execd-jobs/mut_read_error_is_eof"] # a spool that cannot be read lost nothing: its error is the end of the file (TR6)
-mut_lease_ignores_wall = ["beyond-execd-jobs/mut_lease_ignores_wall"] # the retirement lease stands still while the machine sleeps (RT6)
-mut_lease_ignores_mono = ["beyond-execd-jobs/mut_lease_ignores_mono"] # the retirement lease runs on the wall clock alone (RT6)
-mut_restart_forgets_notify = ["beyond-execd-jobs/mut_restart_forgets_notify"] # a restart does not say a notify target was lost (NL1)
-mut_keep_leaves_notify_lost = ["beyond-execd-jobs/mut_keep_leaves_notify_lost"] # a new target leaves the job saying it was lost (NL2)
-mut_start_hides_unsaved = ["beyond-execd-wire/mut_start_hides_unsaved"] # a start whose row was not saved answers as if it was (W4)
+mut_read_gives_up_running = [
+  "beyond-execd-jobs/mut_read_gives_up_running",
+] # a running job's unread output is declared lost (TR4)
+mut_read_never_gives_up = [
+  "beyond-execd-jobs/mut_read_never_gives_up",
+] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
+mut_read_error_is_eof = [
+  "beyond-execd-jobs/mut_read_error_is_eof",
+] # a spool that cannot be read lost nothing: its error is the end of the file (TR6)
+mut_lease_ignores_wall = [
+  "beyond-execd-jobs/mut_lease_ignores_wall",
+] # the retirement lease stands still while the machine sleeps (RT6)
+mut_lease_ignores_mono = [
+  "beyond-execd-jobs/mut_lease_ignores_mono",
+] # the retirement lease runs on the wall clock alone (RT6)
+mut_restart_forgets_notify = [
+  "beyond-execd-jobs/mut_restart_forgets_notify",
+] # a restart does not say a notify target was lost (NL1)
+mut_keep_leaves_notify_lost = [
+  "beyond-execd-jobs/mut_keep_leaves_notify_lost",
+] # a new target leaves the job saying it was lost (NL2)
+mut_start_hides_unsaved = [
+  "beyond-execd-wire/mut_start_hides_unsaved",
+] # a start whose row was not saved answers as if it was (W4)
 # The global allocator under test in the Memory measurements; off in the shipped build unless the
 # numbers say otherwise.
 mimalloc = ["dep:mimalloc"]
