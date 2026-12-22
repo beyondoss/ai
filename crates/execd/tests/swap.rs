@@ -522,10 +522,45 @@ async fn measure_the_wait_of_a_new_connection_during_a_swap() {
                 .unwrap(),
         );
     }
+    // Refusals: a request the drain waits for, then a stdin it does not.
+    let go = host.path("go");
+    let body = json!({"command":"sh","args":["-c",format!("while [ ! -e {} ]; do sleep 0.02; done", go.display())]});
+    let held = tokio::spawn(async move { try_post(a, &[], &body).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut refused = Vec::new();
+    for name in ["refused by a request", "refused by a stdin"] {
+        let mut worst = Vec::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let from = Instant::now();
+            host.refused().await;
+            let to = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            worst.push(
+                waits
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(at, took)| *at <= to && *at + *took >= from)
+                    .map(|w| w.1)
+                    .max()
+                    .unwrap(),
+            );
+        }
+        refused.push((name, worst));
+        std::fs::write(&go, b"").unwrap();
+        if name == "refused by a request" {
+            start(a, "in", "cat", json!({"stdin_open": true})).await;
+        }
+    }
+    held.await.unwrap().expect("the one-shot's answer was cut");
     over.store(true, Ordering::Relaxed);
     client.join().unwrap();
     std::fs::write(&stop, b"").unwrap();
-    for (name, mut v) in [("longest wait", worst), ("whole swap", whole)] {
+    for (name, mut v) in [("longest wait", worst), ("whole swap", whole)]
+        .into_iter()
+        .chain(refused)
+    {
         v.sort();
         println!(
             "MEASURE {name}: n={} p50={:?} p95={:?} max={:?}",

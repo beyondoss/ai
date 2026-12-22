@@ -23,8 +23,10 @@ use crate::{Ctx, Handle, Options};
 
 /// The name a supervisor gives the listener it passes (`Supervisor::with_listener`).
 pub const LISTENER: &str = "execd";
-/// The longest a drain waits for requests a swap would cut.
-const DRAIN: Duration = Duration::from_secs(2);
+/// The longest a drain waits for requests a swap would cut. Every new connection waits this long for a swap
+/// that is refused, so it is no more than a short request needs to end (a swap that commits is 36 ms at
+/// most), and more than [`FRESH_GRACE`].
+const DRAIN: Duration = Duration::from_millis(250);
 /// How long a connection that has sent no request yet is waited for before a drain closes it.
 pub(crate) const FRESH_GRACE: Duration = Duration::from_millis(100);
 /// How long a successor waits for the execd it replaces to exit.
@@ -255,11 +257,19 @@ impl Swap {
 impl Drainable for Swap {
     /// Stop accepting, close connections as their requests end, and shut intake once nothing would be
     /// lost with this process. A server that stays busy is left unsealed, and [`Self::seal`] refuses.
+    /// One with an open piped stdin or an owed callback is left alone: neither ends in the time a drain
+    /// waits, so no client pays for that refusal.
     fn drain(&self, deadline: Instant) -> handoff::Result<DrainReport> {
         let until = deadline.min(Instant::now() + DRAIN);
         let Some(d) = &self.ctx.drain else {
             return Err(handoff::Error::Protocol("not supervised".into()));
         };
+        if self.ctx.jobs.held_in_memory() > 0 {
+            return Ok(DrainReport {
+                open_conns_remaining: 0,
+                accept_closed: false,
+            });
+        }
         d.paused.store(false, Ordering::Release);
         d.on.send_replace(true);
         while Instant::now() < until {
@@ -282,9 +292,12 @@ impl Drainable for Swap {
 
     fn seal(&self) -> handoff::Result<SealReport> {
         if self.token().is_none() {
-            return Err(handoff::Error::Protocol(
-                "busy: a request, an open stdin or a callback would be lost".into(),
-            ));
+            // The supervisor's `abort_reason`: what it is waiting out.
+            return Err(handoff::Error::Protocol(format!(
+                "busy: {} requests a swap would cut, {} open stdins or owed callbacks",
+                self.ctx.in_flight.uncuttable(),
+                self.ctx.jobs.held_in_memory()
+            )));
         }
         // The successor reads the table from this file.
         if !self.ctx.jobs.save_whole() {

@@ -48,6 +48,11 @@ impl InFlightCount {
         self.with(Intake::leave);
     }
 
+    /// The requests in flight that a swap would cut, for its refusal to say.
+    pub fn uncuttable(&self) -> u64 {
+        self.with(|i| i.in_flight.saturating_sub(i.resumable))
+    }
+
     /// An admitted request is one its client resumes by cursor, until its [`Self::leave_resumable`].
     pub fn mark_resumable(&self) {
         self.with(Intake::mark_resumable);

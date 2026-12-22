@@ -662,7 +662,7 @@ dependencies = [
 [[package]]
 name = "beyond-handoff"
 version = "0.2.2"
-source = "git+https://github.com/beyondoss/handoff?branch=spawn-command#b126e7cd3eaf6ce60ca235315869383138b890dc"
+source = "git+https://github.com/beyondoss/handoff?rev=572871f6c199e9af5ea09be9ed3ce2e6df871134#572871f6c199e9af5ea09be9ed3ce2e6df871134"
 dependencies = [
  "libc",
  "nix 0.30.1",
