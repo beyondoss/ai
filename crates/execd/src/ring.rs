@@ -140,6 +140,8 @@ pub(crate) struct Ring {
     bits: Vec<u8>,
     /// The punch failure was reported once.
     warned_punch: bool,
+    /// A refused chunk write has been said.
+    warned_refused: bool,
     /// [`ENDS`], open while the ring writes to it (a running job); `None` at rest.
     ends_file: Option<File>,
     /// A refused write to [`ENDS`] was reported once (the chunk reads back as ending mid-line after a restart).
@@ -171,6 +173,7 @@ impl Ring {
             pack: None,
             bits: Vec::new(),
             warned_punch: false,
+            warned_refused: false,
             ends_file: None,
             warned_ends: false,
             keep: false,
@@ -632,6 +635,13 @@ impl Ring {
                 self.record_ends(at / FRAME_MAX as u64, ends);
             }
             self.tail.drain(..FRAME_MAX);
+            if !wrote && !self.warned_refused {
+                self.warned_refused = true;
+                crate::log_error!(
+                    "cannot keep a chunk of a job's output; readers see a gap dir={}",
+                    self.dir.display()
+                );
+            }
             if !wrote {
                 // The disk refused it: what was held and this chunk read back as a gap.
                 self.forget_files();
@@ -708,7 +718,12 @@ impl Ring {
                     // and a half-written stride must never be counted as a chunk: the file goes
                     // back to where it started, so its length names no chunk of its own. What the
                     // ring writes next lands beyond it, and the hole between is the same gap.
-                    let _ = pack.set_len(self.slot(self.base));
+                    if let Err(e) = pack.set_len(self.slot(self.base)) {
+                        crate::log_error!(
+                            "cannot cut a refused chunk off a job's output; a restart may read it dir={} error={e}",
+                            self.dir.display()
+                        );
+                    }
                 }
                 self.bits.clear();
             }
@@ -760,7 +775,9 @@ impl Ring {
         // An ended job holds no descriptor: one open serves the whole read, not one a chunk.
         let idle: Option<File> = match self.layout {
             Layout::Pack if self.pack.is_none() && !self.in_memory(offset, max) => {
-                spool::open_pack_ro(&self.dir.join(PACK)).ok()
+                spool::open_pack_ro(&self.dir.join(PACK))
+                    .map_err(|e| unreadable(&self.dir, &e))
+                    .ok()
             }
             _ => None,
         };
@@ -782,7 +799,8 @@ impl Ring {
                 match self.layout {
                     Layout::Pack => {
                         let Some(p) = pack else { break };
-                        let n = spool::read_at(p, self.slot(at) + seg.pos as u64, dst).unwrap_or(0);
+                        let n = spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
+                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
                         if n == 0 {
                             break;
                         }
@@ -796,20 +814,37 @@ impl Ring {
                                 {
                                     Ok(labels) => labels,
                                     // Bytes without their labels would read back as stdout: a gap.
-                                    Err(_) => break,
+                                    Err(e) => {
+                                        unreadable(&self.dir, &e);
+                                        break;
+                                    }
                                 };
                             (n, Some(&buf[..labels]))
                         }
                     }
                     Layout::PerChunk => {
-                        let Ok(n) = spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
-                        else {
-                            break;
-                        };
+                        let n = spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
+                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
                         if n == 0 {
                             break;
                         }
-                        side = std::fs::read(self.chunk_bits_path(at)).ok();
+                        side = match std::fs::read(self.chunk_bits_path(at)) {
+                            Ok(bits) => Some(bits),
+                            // No sidecar: a chunk with no stderr. (A directory there was never one.)
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+                                ) =>
+                            {
+                                None
+                            }
+                            // Bytes without their labels would read back as stdout: a gap.
+                            Err(e) => {
+                                unreadable(&self.dir, &e);
+                                break;
+                            }
+                        };
                         (n, side.as_deref())
                     }
                 }
@@ -930,6 +965,15 @@ impl Drop for RemoveOnDrop {
 
 fn scopeguard_remove(p: PathBuf) -> RemoveOnDrop {
     RemoveOnDrop(p)
+}
+
+/// A chunk the disk would not give back: said, and answered as no bytes, which a reader sees as a gap.
+fn unreadable(dir: &std::path::Path, e: &std::io::Error) -> usize {
+    crate::log_error!(
+        "cannot read a chunk of a job's output dir={} error={e}",
+        dir.display()
+    );
+    0
 }
 
 #[cfg(test)]

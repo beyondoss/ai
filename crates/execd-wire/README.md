@@ -10,6 +10,7 @@ execd re-exports it as `execd::wire_kernel`; `exec.rs` and `proc.rs` call it and
 | W1b a request's beat is the client's `Keepalive-Ping-Interval` when it is 1 to 240 s, else the default (never off); 240 s is below the gateway's 295 s, the edge's 300 s and the load balancer's 350 s | `beat_ms`, `lemma_interval_is_in_range_or_default`, `lemma_interval_below_idle`                     |
 | W2 a one-shot still running at the first beat is committed (`200` headers); one that has ended answers as ever                                                                                         | `oneshot_mode`, `lemma_committed_is_200`                                                            |
 | W3 every process of a job, in its group or marked and gone (`setsid`, a double fork), hears the job's signal                                                                                           | `is_member`, `group_reaches`, `lemma_every_member_is_signalled`                                     |
+| W4 a start's answer says `saved: false` exactly when a jobs ledger is kept and the write holding the job's row did not reach it. `saved` is additive: absent means saved, or no ledger                 | `unsaved_start`                                                                                     |
 
 ## Mutations
 
@@ -23,3 +24,4 @@ Each removes one guard; the proof (`mise run verify:kernels -- --features <mut>`
 | `mut_interval_off`          | `a_clients_interval_is_taken_from_one_to_240_seconds_and_nothing_else` (this crate); `interval::an_interval_that_is_not_one_to_240_seconds_is_the_default` (`beyond-execd`) |
 | `mut_oneshot_never_commits` | `a_one_shot_still_running_at_the_first_beat_is_committed` (this crate); `oneshot_headers::a_long_command_gets_its_headers_before_it_ends` (`beyond-execd`)                  |
 | `mut_stray_not_signalled`   | `a_marked_process_outside_the_group_is_signalled` (this crate); `job_escape::a_wipe_kills_what_timeout_and_setsid_took_out_of_the_group` (`beyond-execd`)                   |
+| `mut_start_hides_unsaved`   | `silent::a_start_whose_row_was_not_saved_says_so` (`beyond-execd`)                                                                                                          |
