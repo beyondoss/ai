@@ -32,7 +32,8 @@ Daytona, Fargate, docker, Kubernetes or your own.
   ([`exec_mock`](../test-support/src/exec_mock.rs)) runs execd for its conforming configuration, so those suites exercise what
   ships.
 - **Disconnect kills the whole tree.** The verifier starts a grandchild that writes a marker file, drops the connection, and
-  checks the marker stops.
+  checks the marker stops. A disconnect is a client that closed, or is gone without saying so; one that is alive and has
+  paused its reading is neither ([`tests/slow_peer.rs`](tests/slow_peer.rs)).
 - **Nothing grows.** Every buffer names its bound and what frees it
   ([the table](ARCHITECTURE.md#bounds)). A client that stops reading stalls the command; memory stays flat. A test
   ([`tests/endpoint.rs`](tests/endpoint.rs)) runs a command that writes 256 MiB against a client that never reads and asserts

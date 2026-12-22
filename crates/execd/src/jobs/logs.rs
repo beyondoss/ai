@@ -1075,6 +1075,7 @@ mod tests {
             pipes: std::sync::Mutex::new(None),
             pipes_starting: tokio::sync::Mutex::new(()),
             activity,
+            sockets: Default::default(),
         })
     }
 

@@ -104,6 +104,7 @@ points! {
     RecoverJob "recover.job" STEP Blocking "jobs.rs: one saved job is about to be recovered";
     RecoverSaved "recover.saved" STEP Blocking "jobs.rs: the recovered table is saved";
     BodyIdle "body.idle" KNOB Blocking "rest/files.rs: how long a body may make no progress, in ms";
+    PeerIdle "peer.idle" KNOB Blocking "http.rs: how long a peer may take nothing of its answers, in ms";
     SearchBudget "search.budget" KNOB Blocking "rest/fsops.rs: `<bytes>:<entries>`, or `off`";
     LedgerForceFold "ledger.force_fold" KNOB Blocking "ledger.rs: fold at this write, whatever the log's size";
     UploadChunk "upload.chunk_steps" KNOB Blocking "rest/archive/journal.rs: how many apply steps a run takes";
