@@ -162,6 +162,53 @@ impl Proc {
     }
 }
 
+/// The child `pid`, leading group `pgid`, is execd's: its status goes down the returned channel, and
+/// its group is held. Called with [`SPAWNING`] held shared.
+fn register(pid: u32, pgid: i32) -> (oneshot::Receiver<ExitStatus>, u64) {
+    let (tx, exit) = oneshot::channel();
+    children().as_mut().map(|m| m.insert(pid, tx));
+    let sp = SPAWNS.fetch_add(1, Ordering::Relaxed);
+    if let Some(h) = held_groups().as_mut() {
+        h.insert(pgid, sp);
+    }
+    (exit, sp)
+}
+
+/// Spawn `cmd`'s program as a one-shot's child, in the cgroup whose open `cgroup.procs` is `procs`
+/// before it runs anything ([`execd_cgroup::spawn_joined`]), leading a new process group. The same
+/// registration as [`spawn`].
+pub(crate) fn spawn_joined(
+    cmd: &std::process::Command,
+    procs: &std::fs::File,
+    stdin_piped: bool,
+) -> io::Result<Proc> {
+    let _spawning = SPAWNING
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let c = execd_cgroup::spawn_joined(cmd, procs, stdin_piped)?;
+    // Pids are below 2^22: this holds. If it did not, the child is in a cgroup that is killed
+    // when the lease is given back, and the caller is told.
+    let Ok(pgid) = i32::try_from(c.pid) else {
+        return Err(io::Error::other(format!("pid {} is out of range", c.pid)));
+    };
+    let (exit, sp) = register(c.pid, pgid);
+    // A failure here leaves a registered child, which the reaper collects once the lease's kill
+    // has ended it.
+    let stdin = c
+        .stdin
+        .map(tokio::process::ChildStdin::from_std)
+        .transpose()?;
+    Ok(Proc {
+        stdin,
+        stdout: Some(tokio::process::ChildStdout::from_std(c.stdout)?),
+        stderr: Some(tokio::process::ChildStderr::from_std(c.stderr)?),
+        pgid,
+        sp,
+        exit,
+        done: None,
+    })
+}
+
 /// Spawn `cmd` as the leader of a new process group.
 ///
 /// [`SPAWNING`] is held shared across the spawn, so the reaper cannot collect the child before it
@@ -182,12 +229,7 @@ pub(crate) fn spawn(cmd: &mut std::process::Command) -> io::Result<Proc> {
         let _ = child.wait();
         return Err(io::Error::other(format!("pid {pid} is out of range")));
     };
-    let (tx, exit) = oneshot::channel();
-    children().as_mut().map(|m| m.insert(pid, tx));
-    let sp = SPAWNS.fetch_add(1, Ordering::Relaxed);
-    if let Some(h) = held_groups().as_mut() {
-        h.insert(pgid, sp);
-    }
+    let (exit, sp) = register(pid, pgid);
     let pipes = (|| -> io::Result<_> {
         Ok((
             child

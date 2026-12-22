@@ -4,7 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "The one unsafe step of execd's job fence: a child writes its own pid into its cgroup between fork and exec"
+description = "The unsafe steps of execd's fence: a child writes itself into its cgroup before it execs"
+
+[dependencies]
+libc = "0.2"
 
 [lib]
 name = "execd_cgroup"
@@ -12,7 +15,7 @@ path = "src/lib.rs"
 
 # `Command::pre_exec` is `unsafe`, which the workspace's `unsafe_code = "forbid"` refuses and a crate
 # cannot lower. So this crate repeats the workspace lints with that one change, and holds nothing
-# but that call (no decision: `execd-jobs`' `fence` module decides, `execd` performs).
+# but those spawns (no decision: `execd-jobs`' `fence` module decides, `execd` performs).
 [lints.rust]
 unsafe_code = "deny"
 unused_must_use = "deny"

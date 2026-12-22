@@ -344,6 +344,30 @@ pub(crate) async fn envelope(ctx: &Arc<Ctx>, req: Request) -> Resp {
     resp
 }
 
+/// Start the one-shot `cmd`. Fenced (`cg` is its cgroup), its child writes itself in before it runs
+/// anything, and a failed write fails the start, as a job's does; unlike a job's it costs no `fork`
+/// (`execd_cgroup::spawn_joined`). Where `cgroup.procs` cannot be opened, or no cgroup could be
+/// made, it runs unfenced.
+fn spawn_oneshot(
+    cmd: &mut std::process::Command,
+    mark: &str,
+    cg: Option<&fence::Fence>,
+    stdin_piped: bool,
+) -> std::io::Result<proc::Proc> {
+    if let Some(f) = cg {
+        match f.procs_for_child() {
+            Ok(procs) => return proc::spawn_joined(cmd, &procs, stdin_piped),
+            Err(e) => {
+                crate::log_warn!(
+                    "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
+                );
+                fence::give_back(mark);
+            }
+        }
+    }
+    proc::spawn(cmd)
+}
+
 /// A refusal the run itself makes: the RPC's `{"error":"sentence"}`, or REST's error object.
 fn refuse(req: &Request, status: u16, code: &'static str, msg: &str) -> Resp {
     if req.rest {
@@ -379,18 +403,9 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     // reaches a command, so there is no mark to find the rest by.
     let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
     let _fence = fence::Lease(&mark);
-    if let Ok(f) = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark) {
-        match f.procs_for_child() {
-            Ok(p) => execd_cgroup::enter_on_spawn(&mut cmd, p),
-            Err(e) => {
-                crate::log_warn!(
-                    "a command is not fenced by a cgroup: cannot open cgroup.procs: {e}"
-                );
-                fence::give_back(&mark);
-            }
-        }
-    }
-    let mut proc = match proc::spawn(&mut cmd) {
+    let leased = fence::lease(&fence::owner(ctx.opts.state_dir.as_deref()), &mark).ok();
+    let spawned = spawn_oneshot(&mut cmd, &mark, leased.as_deref(), stdin.is_some());
+    let mut proc = match spawned {
         Ok(p) => p,
         // `Argument list too long` lands here: an ordinary result, as a shell reports it.
         Err(e) => {
