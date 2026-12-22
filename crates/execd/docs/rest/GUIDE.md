@@ -139,6 +139,10 @@ HTTP/1.1 201 Created
 {"fenced":true,"mark":"b93d8ac45df1adb11","started":2594146}
 ```
 
+A job keeps the last 8 MiB of its output; `"retain_bytes"` in the start asks for more. It is accepted when it fits beside
+the other running jobs at that moment, else `409 retain_over_budget` says the most that would. It is not a reservation:
+if many programs run later a job can keep less, and what is dropped shows as a `gap`.
+
 `mark` names this run: reuse the id later and the mark changes. `started` here is the process group id.
 
 Follow the output from the start. Frames are the same as a stream, with an `attached` frame first and the end last:
@@ -673,6 +677,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | 404    | `job_not_found`                    | no such job (also a `mark` mismatch on read or follow)                                                                           | list the jobs; it may have been reaped                          |
 | 405    | `method_not_allowed`               | the route does not take this method                                                                                              | read the `Allow` header                                         |
 | 409    | `job_exists`                       | the id is taken                                                                                                                  | pick another id, or use an `Idempotency-Key` if this is a retry |
+| 409    | `retain_over_budget`               | `retain_bytes` does not fit beside the running jobs (the `message` says the most that would)                                     | ask for that or less, or for nothing                            |
 | 409    | `key_conflict`                     | the key was used for a different command or id                                                                                   | use a new key                                                   |
 | 409    | `job_ended`                        | signal or resize on an ended job                                                                                                 | read its output instead                                         |
 | 409    | `no_stdin`                         | the job was not started with `stdin_open`                                                                                        | start it with `stdin_open`                                      |

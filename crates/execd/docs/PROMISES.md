@@ -195,6 +195,8 @@ The output kept on disk, running jobs and ended together, is at most 576 MiB, pl
 what the jobs have written and execd has not read yet (the arithmetic:
 [ARCHITECTURE.md](../ARCHITECTURE.md#running-jobs-one-total)).
 
+**Not bounded:** output a job has written and execd has not yet read (97 MB on disk at the peak with 32 writers of 8 MiB).
+
 | Assumes                                             | Enforced by                                                           | Shown false by                                                                 |
 | --------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | What running jobs keep is within their total        | `running::water_level` (Verus)                                        | `execd-jobs` `running` tests (`mut_running_share_over`)                        |
