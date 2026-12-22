@@ -385,6 +385,14 @@ class Flow:
         v = self.violations()
         self.say(not v, "violations.log is empty (every client-side MUST the server checks)",
                  "; ".join(sorted({f"{x['rule']}: {x['detail']}"[:110] for x in v})[:5]) + (f" (+{len(v)} total)" if v else ""))
+        checked = self.st().get("stats", {}).get("schema_checked", 0)
+        drift = [f"{x['method']}: {x['detail']}" for x in v if x["rule"] == "request-valid-for-published-schema"]
+        if self.subs and "--no-events-capability" not in self.server_flags:
+            # A flow with no subscription, or a server that did not advertise the extension, sends no
+            # events/* request for the schema to judge.
+            self.say(checked > 0 and not drift,
+                     f"every events/* request validates against the extension's published JSON Schema ({checked} checked)",
+                     "no events/* request was validated" if not checked else "; ".join(drift[:2]))
 
 
 # ------------------------------------------------------------------------------------ scenarios
