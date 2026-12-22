@@ -682,7 +682,7 @@ pub fn time_floor(since: u64) -> (r: Key)
     if cfg!(feature = "mut_since_excludes_its_time") {
         return Key { time: since, job: u64::MAX, pos: u64::MAX, rank: u8::MAX };
     }
-    Key { time: (since - 1) as u64, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
+    Key { time: since - 1, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
 }
 
 /// LG24: the key a read `until` a time stops at: it gives what sorts before it, so the time itself is excluded.

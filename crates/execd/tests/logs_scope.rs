@@ -264,3 +264,32 @@ async fn a_follower_is_not_activity_and_still_gets_the_next_line() {
     until("idle", || server.activity() == execd::Activity::default()).await;
     server.shutdown().await;
 }
+
+/// L5 over REST: a `follow=true` that has caught up gives its count back too.
+#[tokio::test]
+async fn a_rest_follower_is_not_activity() {
+    let (server, _dir) = start(|o| o.idle_timeout = Some(Duration::from_millis(300))).await;
+    job_start(&server, "s", "one", "echo first").await;
+    until("the job to end", || {
+        server.activity() == execd::Activity::default()
+    })
+    .await;
+    let rest = Rest::new(server.local_addr(), None);
+    let mut f = rest
+        .open("GET", "/v1/logs?scope=s&follow=true", &[], b"")
+        .await;
+    assert_eq!(f.status, 200);
+    while !f
+        .next(Duration::from_secs(10))
+        .await
+        .expect("open")
+        .get("cursor")
+        .is_some_and(Value::is_string)
+    {}
+    until("idle with the follower attached", || {
+        server.activity() == execd::Activity::default()
+    })
+    .await;
+    drop(f);
+    server.shutdown().await;
+}
