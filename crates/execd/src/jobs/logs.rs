@@ -3185,7 +3185,7 @@ mod tests {
             let mut map = locked(&ctx.jobs.map);
             let cell = map.get(&("s".into(), name.into())).expect("there");
             assert_eq!(map.take(&[(("s".into(), name.into()), cell.clone())]).len(), 1);
-            locked(&cell).removed = true;
+            locked(&cell).k.removed = true;
         }
         let (next, cursor) = read_once(&ctx, Some(cursor), None, None).await;
         assert_eq!(next.len(), 1, "{next:?}");
