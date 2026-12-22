@@ -13,6 +13,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 fn addr(e: &Execd) -> SocketAddr {
     SocketAddr::V4(e.addr)
@@ -77,7 +78,7 @@ async fn ended(e: &Execd, id: &str) {
 /// A server whose faults a test sets, and the gate its job waits at before it writes.
 struct Faulted {
     execd: Execd,
-    fault: PathBuf,
+    points: Points,
     gate: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -85,15 +86,12 @@ struct Faulted {
 impl Faulted {
     fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let fault = dir.path().join("fault");
-        let execd = Execd::start(
-            &[("EXECD_LOG", "warn")],
-            &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
-        );
+        let points = Points::new();
+        let execd = Execd::start(&[("EXECD_LOG", "warn")], &[points.env()]);
         Self {
             execd,
             gate: dir.path().join("gate"),
-            fault,
+            points,
             _dir: dir,
         }
     }
@@ -110,21 +108,17 @@ impl Faulted {
             .to_string()
     }
 
-    fn fail(&self, what: &str) {
-        std::fs::write(&self.fault, format!("{what}\n")).unwrap();
-    }
-
     fn open(&self) {
         std::fs::write(&self.gate, b"").unwrap();
     }
 }
 
 /// Output that could not be read by the job's end is a gap to every reader, and the log names the job.
-async fn lost_output_is_a_gap(fault: &str) {
+async fn lost_output_is_a_gap(fault: impl Fn(&Points)) {
     let f = Faulted::start();
     let e = &f.execd;
     let mark = f.gated("j", "true").await;
-    f.fail(fault);
+    fault(&f.points);
     f.open();
     ended(e, "j").await;
     assert_eq!(
@@ -147,12 +141,12 @@ async fn lost_output_is_a_gap(fault: &str) {
 /// Red under `mut_read_error_is_eof`.
 #[tokio::test]
 async fn a_spool_that_cannot_be_read_at_the_end_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap("spool_read=eio").await;
+    lost_output_is_a_gap(|p| p.fail("spool.read", nix::libc::EIO)).await;
 }
 
 #[tokio::test]
 async fn a_tail_batch_that_panics_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap("spool_read=panic").await;
+    lost_output_is_a_gap(|p| p.panic("spool.read")).await;
 }
 
 #[tokio::test]
@@ -160,7 +154,7 @@ async fn a_spool_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
     let f = Faulted::start();
     let e = &f.execd;
     let mark = f.gated("j", "exec sleep 300").await;
-    f.fail("spool_read=eio");
+    f.points.fail("spool.read", nix::libc::EIO);
     f.open();
     until("the failure in the log", async || {
         e.log()
@@ -168,7 +162,7 @@ async fn a_spool_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
     })
     .await;
     assert_eq!(read(e, "j", 0).await.1, 0);
-    f.fail("");
+    f.points.clear();
     until("the retried read", async || {
         read(e, "j", 0).await.2 == b"hello\n"
     })

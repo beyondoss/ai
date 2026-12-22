@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 /// A job that appends a line to `mark` each time it runs, then sleeps.
 fn script(mark: &std::path::Path) -> String {
@@ -424,24 +425,24 @@ async fn a_keyed_start_claimed_and_never_saved_is_lost_and_its_retry_never_spawn
 
 /// B1, K10, K16: a keyed start whose claim cannot be made durable spawns nothing (`507` for a full disk, else
 /// `500`), and the same key started again once the fault clears runs. Red on a build whose launch spawns without
-/// the claim (`mut_spawn_without_claim`). The fault is the test knob `EXECD_TEST_FAULT`, read in `fault.rs` only.
+/// the claim (`mut_spawn_without_claim`).
 #[tokio::test]
 async fn a_claim_that_cannot_be_saved_refuses_the_start_and_its_retry_runs() {
     let state = tempfile::tempdir().unwrap();
     let ledger = state.path().join("ledger");
     std::fs::create_dir_all(&ledger).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let fault = dir.path().join("fault");
+    let points = Points::new();
     let mark = dir.path().join("mark");
     let sc = script(&mark);
-    let settings = [
-        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
-        ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
-    ];
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap()), points.env()];
     let e = Execd::start(&settings, &[]);
     let a = SocketAddr::V4(e.addr);
-    for (what, want) in [("full", 507), ("eio", 500)] {
-        std::fs::write(&fault, format!("claim_save={what}\n")).unwrap();
+    for (what, errno, want) in [
+        ("full", nix::libc::ENOSPC, 507),
+        ("eio", nix::libc::EIO, 500),
+    ] {
+        points.fail("ledger.claim", errno);
         let (s, v) = start(a, "j", Some("k"), &sc, json!({})).await;
         assert_eq!(s, want, "{what}: {v}");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -451,7 +452,7 @@ async fn a_claim_that_cannot_be_saved_refuses_the_start_and_its_retry_runs() {
             "{what}: the refused start left no job"
         );
     }
-    std::fs::remove_file(&fault).unwrap();
+    points.clear();
     let (s, v) = start(a, "j", Some("k"), &sc, json!({})).await;
     assert_eq!(s, 200, "the retry, once the fault clears: {v}");
     until("the retry ran", async || runs(&mark) == 1).await;
@@ -468,16 +469,13 @@ async fn an_orphan_of_a_crash_between_the_spawn_and_the_save_is_killed_and_the_r
     let ledger = state.path().join("ledger");
     std::fs::create_dir_all(&ledger).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let fault = dir.path().join("fault");
+    let points = Points::new();
     let mark = dir.path().join("mark");
     let pidfile = dir.path().join("pid");
     let sc = format!("echo $$ > {}; {}", pidfile.display(), script(&mark));
     let sc = sc.as_str();
-    std::fs::write(&fault, "after_spawn=exit\n").unwrap();
-    let settings = [
-        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
-        ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
-    ];
+    points.die("start.spawned");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap()), points.env()];
     {
         let e = Execd::start(&settings, &[]);
         let a = SocketAddr::V4(e.addr);
@@ -498,7 +496,7 @@ async fn an_orphan_of_a_crash_between_the_spawn_and_the_save_is_killed_and_the_r
             .is_ok_and(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
     };
     assert!(alive(pid), "the orphan outlived execd");
-    std::fs::remove_file(&fault).unwrap();
+    points.clear();
     let e = Execd::start(&settings, &[]);
     let a = SocketAddr::V4(e.addr);
     until("the restart killed the orphan", async || !alive(pid)).await;

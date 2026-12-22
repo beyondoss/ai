@@ -8,47 +8,41 @@ use std::time::Duration;
 use beyond_test_support::ports;
 use serde_json::json;
 use support::http::post;
+use support::points::Points;
+
+/// Run the test `name` again in a process of its own whose execd has a director, and say whether this is that
+/// process: its director's socket if so, else the child's outcome is asserted here.
+fn in_a_process_with_points(name: &str) -> Option<Points> {
+    if let Some(socket) = std::env::var_os(execd::__points::ENV) {
+        return Some(Points::at(socket.into()));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(execd::__points::ENV, dir.path().join("points"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    None
+}
 
 /// The supervisor of an ended job is parked before it leaves the group set (the order a loaded host
 /// produces by chance), so the shutdown sees the job's group both ended by `stop_all` and still
 /// registered: it must count one group, not two.
 #[tokio::test]
 async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
-    let dir = tempfile::tempdir().unwrap();
-    let hold = dir.path().join("hold");
-    if std::env::var_os("EXECD_TEST_FAULT").is_none() {
-        // The fault file is read once per process, from the environment: run this test again in a
-        // child that has it.
-        std::fs::write(&hold, "").unwrap();
-        let fault = dir.path().join("fault");
-        std::fs::write(
-            &fault,
-            format!("supervise_before_release={}\n", hold.display()),
-        )
-        .unwrap();
-        let me = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(me)
-            .args([
-                "--exact",
-                "shutdown_counts_a_job_group_once_when_its_supervisor_is_late",
-            ])
-            .env("EXECD_TEST_FAULT", &fault)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let Some(points) =
+        in_a_process_with_points("shutdown_counts_a_job_group_once_when_its_supervisor_is_late")
+    else {
         return;
-    }
-    let hold = std::fs::read_to_string(std::env::var_os("EXECD_TEST_FAULT").unwrap())
-        .unwrap()
-        .trim()
-        .split_once('=')
-        .map(|(_, p)| std::path::PathBuf::from(p))
-        .unwrap();
+    };
+    points.hold("end.release");
+    let dir = tempfile::tempdir().unwrap();
     let server = execd::serve(
         ports::tokio_listener().await,
         execd::Options::new(dir.path()),
@@ -64,7 +58,7 @@ async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(server.shutdown().await, 1);
-    std::fs::remove_file(&hold).unwrap();
+    points.release("end.release");
 }
 
 /// A job still spawning when the server stops owes a stop (S1), and the connections that held its start are
@@ -72,35 +66,13 @@ async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
 /// it (a shutdown that waited out the owed stop's bound would be a hang), and nothing of it runs.
 #[tokio::test]
 async fn a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn() {
-    let dir = tempfile::tempdir().unwrap();
-    let hold = dir.path().join("hold");
-    if std::env::var_os("EXECD_TEST_FAULT").is_none() {
-        std::fs::write(&hold, "").unwrap();
-        let fault = dir.path().join("fault");
-        std::fs::write(&fault, format!("start_before_spawn={}\n", hold.display())).unwrap();
-        let me = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(me)
-            .args([
-                "--exact",
-                "a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn",
-            ])
-            .env("EXECD_TEST_FAULT", &fault)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let Some(points) =
+        in_a_process_with_points("a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn")
+    else {
         return;
-    }
-    let hold = std::fs::read_to_string(std::env::var_os("EXECD_TEST_FAULT").unwrap())
-        .unwrap()
-        .trim()
-        .split_once('=')
-        .map(|(_, p)| std::path::PathBuf::from(p))
-        .unwrap();
+    };
+    points.hold("start.before_spawn");
+    let dir = tempfile::tempdir().unwrap();
     let server = execd::serve(
         ports::tokio_listener().await,
         execd::Options::new(dir.path()),
@@ -111,14 +83,11 @@ async fn a_shutdown_does_not_wait_for_a_start_that_can_no_longer_spawn() {
         json!({ "command": "sh", "args": ["-c", "exec sleep 31415"], "timeout_ms": 30_000 });
     req["job"] = json!({ "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "t" });
     let starting = tokio::spawn(async move { post(addr, &[], &req).await });
-    let parked = hold.with_extension("parked");
-    while !parked.exists() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    points.reached("start.before_spawn", 1).await;
     tokio::time::timeout(Duration::from_secs(5), server.shutdown())
         .await
         .expect("the shutdown waited for a start that can no longer spawn");
-    std::fs::remove_file(&hold).unwrap();
+    points.release("start.before_spawn");
     let _ = starting.await;
     // No process of the job is left: nothing on the host runs `sleep 31415`.
     let live = || {

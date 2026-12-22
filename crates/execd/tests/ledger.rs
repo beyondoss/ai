@@ -27,23 +27,26 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::{post, send, try_post};
+use support::points::{Points, assert_died};
 
 fn addr(e: &Execd) -> SocketAddr {
     SocketAddr::V4(e.addr)
 }
 
-/// A fault file with these lines (`fault.rs`), for a debug build.
-fn fault(dir: &Path, lines: &str) -> String {
-    let f = dir.join("fault");
-    std::fs::write(&f, lines).unwrap();
-    f.to_str().unwrap().to_string()
+/// A director of a slow disk: every write of the jobs ledger costs `ms`.
+fn slow_ledger(ms: u64) -> Points {
+    let points = Points::new();
+    for point in ["ledger.append", "ledger.write"] {
+        points.slow(point, Duration::from_millis(ms));
+    }
+    points
 }
 
-/// Settings with a state directory that survives a restart, and a fault when one is asked for.
+/// Settings with a state directory that survives a restart, and a director when one is asked for.
 fn settings<'a>(
     state: &'a Path,
     jobs: &'a Path,
-    fault: Option<&'a str>,
+    points: Option<&'a Points>,
 ) -> Vec<(&'a str, &'a str)> {
     let mut s = vec![
         ("EXECD_STATE_DIR", state.to_str().unwrap()),
@@ -53,8 +56,8 @@ fn settings<'a>(
         ("EXECD_JOBS_ENDED_BYTES", "0"),
         ("EXECD_JOBS_ENDED_MAX", "0"),
     ];
-    if let Some(f) = fault {
-        s.push(("EXECD_TEST_FAULT", f));
+    if let Some(p) = points {
+        s.push(p.env());
     }
     s
 }
@@ -110,13 +113,13 @@ async fn until_state(a: SocketAddr, id: &str, state: &str) {
 
 /// Wait for the execd under test to exit on its own, with the request that kills it polled alongside: a
 /// blocking `wait` would hold the very runtime that request needs.
-async fn died(e: &mut Execd, req: impl std::future::Future) -> Option<i32> {
+async fn died(e: &mut Execd, req: impl std::future::Future) -> std::process::ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut req = Box::pin(req);
     let mut done = false;
     loop {
         if let Some(s) = e.child.try_wait().unwrap() {
-            return s.code();
+            return s;
         }
         assert!(Instant::now() < deadline, "execd never exited");
         if done {
@@ -164,8 +167,8 @@ async fn a_life_changes_ledger_write_holds_nobody_else() {
     let state = root.path().join("state");
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault(root.path(), "ledger_slow=400\n");
-    let e = Execd::start(&settings(&state, &jobs, Some(&fault)), &[]);
+    let points = slow_ledger(400);
+    let e = Execd::start(&settings(&state, &jobs, Some(&points)), &[]);
     let a = addr(&e);
     start(a, "j", "sleep 30").await;
     until_state(a, "j", "running").await;
@@ -211,8 +214,8 @@ async fn a_life_change_is_on_disk_when_its_answer_arrives() {
     let state = root.path().join("state");
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault(root.path(), "ledger_slow=250\n");
-    let settings = settings(&state, &jobs, Some(&fault));
+    let points = slow_ledger(250);
+    let settings = settings(&state, &jobs, Some(&points));
     let mut e = Execd::start(&settings, &[]);
     let a = addr(&e);
     start(a, "j", "true").await;
@@ -247,8 +250,8 @@ async fn a_write_that_overlaps_a_sweep_loses_nothing() {
     let state = root.path().join("state");
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault(root.path(), "ledger_slow=300\n");
-    let mut settings = settings(&state, &jobs, Some(&fault));
+    let points = slow_ledger(300);
+    let mut settings = settings(&state, &jobs, Some(&points));
     settings.retain(|(k, _)| *k != "EXECD_JOB_OUTPUT_MS");
     settings.push(("EXECD_JOB_OUTPUT_MS", "1"));
     let e = Execd::start(&settings, &[]);
@@ -295,18 +298,17 @@ async fn a_record_cut_short_is_dropped_and_the_log_folded() {
     let state = root.path().join("state");
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault(root.path(), "");
-    let settings = settings(&state, &jobs, Some(&fault));
+    let points = Points::new();
+    let settings = settings(&state, &jobs, Some(&points));
     let mut e = Execd::start(&settings, &[]);
     let a = addr(&e);
     start(a, "a", "sleep 20").await;
     until_state(a, "a", "running").await;
-    std::fs::write(&fault, "ledger_append_crash=24\n").unwrap();
+    points.torn("ledger.append", 24);
     let body = json!({ "command": "sh", "args": ["-c", "sleep 20"],
                        "job": { "op": "start", "scope": "s", "id": "b", "hold": false } });
-    let code = died(&mut e, try_post(a, &[], &body)).await;
-    assert_eq!(code, Some(87), "the append never reached its fault");
-    std::fs::remove_file(&fault).unwrap();
+    assert_died(died(&mut e, try_post(a, &[], &body)).await);
+    points.clear();
 
     let mut e = Execd::start(&settings, &[]);
     let a = addr(&e);
@@ -382,20 +384,20 @@ async fn a_crash_between_the_fold_and_its_log_leaves_the_new_table() {
     let state = root.path().join("state");
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault(root.path(), "");
-    let settings = settings(&state, &jobs, Some(&fault));
+    let points = Points::new();
+    let settings = settings(&state, &jobs, Some(&points));
     let mut e = Execd::start(&settings, &[]);
     let a = addr(&e);
     start(a, "f", "sleep 20").await;
     until_state(a, "f", "running").await;
     // The keep folds — the log's one record goes into the table — and the crash comes between the two files.
-    std::fs::write(&fault, "ledger_fold=1\nledger_fold_crash=exit\n").unwrap();
+    points.set("ledger.force_fold", 1);
+    points.die("ledger.folding");
     let body = json!({ "command": "true",
                        "job": { "op": "keep", "scope": "s", "id": "f", "num": 1,
                                 "kind": "background", "seen": 1 } });
-    let code = died(&mut e, try_post(a, &[], &body)).await;
-    assert_eq!(code, Some(88), "the fold never reached its fault");
-    std::fs::remove_file(&fault).unwrap();
+    assert_died(died(&mut e, try_post(a, &[], &body)).await);
+    points.clear();
 
     let e = Execd::start(&settings, &[]);
     let row = listed(addr(&e), "f").await;
