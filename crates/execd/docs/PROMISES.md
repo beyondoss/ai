@@ -156,10 +156,10 @@ that leaves its group.
 
 Jobs only: files are one filesystem. The embedder's grant is the one way to read another scope's logs.
 
-| Assumes                                   | Enforced by                                 | Shown false by                                                                                                                       |
-| ----------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Every lookup is within the caller's scope | `Table::{get, in_scope}`, `visible` (Verus) | `job_model` J2 (`mut_scope_ignored`); `tests/jobtable.rs`; `tests/logs_scope.rs` `without_a_grant_a_request_sees_only_its_own_scope` |
-| The caller's scope is its own             | the embedder's authorizer                   | `tests/auth_matrix.rs` (that it runs first, not what it grants)                                                                      |
+| Assumes                                   | Enforced by                                 | Shown false by                                                                                                                                                                       |
+| ----------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Every lookup is within the caller's scope | `Table::{get, in_scope}`, `visible` (Verus) | `job_model` J2 (`mut_scope_ignored`); `tests/jobtable.rs`; `tests/logs_scope.rs` `without_a_grant_a_request_sees_only_its_own_scope`, `rest_reads_another_scope_only_with_the_grant` |
+| The caller's scope is its own             | the embedder's authorizer                   | `tests/auth_matrix.rs` (that it runs first, not what it grants)                                                                                                                      |
 
 ## P10: a loss is said
 

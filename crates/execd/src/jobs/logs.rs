@@ -36,6 +36,17 @@
 //! `exited`: once, after the run's last line, with `code` (and `signal` when a signal killed it); the cursor says
 //! it was told, so a resume never repeats it.
 //!
+//! **Tail** (`tail: N`, never with a cursor or a `limit`): the newest `N` lines of the same merge, then a cursor
+//! that continues after them. The reader runs the merge from each ring's first byte to where the job's output
+//! ended when the job was found (so a job that keeps writing cannot keep it reading), keeping the last `N` lines
+//! that passed the filters, and at most [`execd_jobs::logs::TAIL_BYTES`] of their text
+//! ([`execd_jobs::logs::tail_holds`]); nothing is written until the scan is done, and
+//! one cursor frame ends the whole answer, so a reader cut off before it has been given nothing. `started` and
+//! `exited` are said of a job with a line in the tail; a job with none says neither, and an end it had already
+//! reached is never said (what happens after the cursor is, as in any resume). A gap is told only when the tail
+//! reaches it ([`execd_jobs::logs::tail_gap`]).
+//! A ring that evicted past the scan's position is a gap even if no line was read after it: the cursor moves on.
+//!
 //! **Follow** waits on the table's change signal (the tail bumps it when it has written, the same wake-up
 //! `attach` waits on): no polling. A follower is not activity (L5): once it has caught up it gives its request's
 //! count back ([`crate::http::Hold::release`]), so it neither keeps the server awake nor holds its connection
@@ -48,7 +59,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Weak;
 
 use bytes::Buf;
-use execd_jobs::logs::{Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick};
+use execd_jobs::logs::{
+    Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick, tail_gap, tail_holds,
+};
 use memchr::memmem;
 use serde::Serialize;
 use serde_json::Map;
@@ -63,6 +76,9 @@ pub(crate) const PART_MAX: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
 /// A batch of frames is handed to the connection once it is this big (and ends with a cursor frame).
 const BATCH: usize = 32 * 1024;
+/// The most `tail` may ask: the most lines one REST document holds (`limit`). The text of what a tail keeps is
+/// bounded too ([`execd_jobs::logs::TAIL_BYTES`]).
+pub(crate) const TAIL_MAX: u64 = 10_000;
 
 const OUT: usize = 0;
 const ERR: usize = 1;
@@ -86,7 +102,8 @@ struct Open {
 /// What a frame other than a line says.
 enum Ev2 {
     Started,
-    Gap(u64),
+    /// The bytes lost, and the offset of what was first read after them.
+    Gap(u64, u64),
     Exited(i32, Option<i32>),
 }
 
@@ -100,6 +117,11 @@ struct Want {
 }
 
 impl Want {
+    /// Whether the lines this keeps may be few among those read.
+    fn sparse(&self) -> bool {
+        self.needle.is_some() || !self.wh.is_empty() || self.stream != [true, true]
+    }
+
     fn keep(&self, line: &[u8]) -> bool {
         if let Some(n) = &self.needle {
             let hit = if memchr::memchr(0x1b, line).is_none() {
@@ -179,6 +201,8 @@ struct Src {
     run: u64,
     /// The next byte to read from the ring.
     at: u64,
+    /// Where a tail's scan stops: the job's end when it was found. `u64::MAX` for every other read.
+    until: u64,
     /// Each stream's resume offset from the cursor: its bytes below are already given.
     below: [u64; 2],
     ready: [VecDeque<Ln>; 2],
@@ -234,7 +258,7 @@ impl Src {
         let Some(from) = self.gap_from.take() else {
             return;
         };
-        self.events.push(Ev2::Gap(upto.saturating_sub(from)));
+        self.events.push(Ev2::Gap(upto.saturating_sub(from), upto));
         if !cfg!(feature = "mut_logs_gap_repeats") {
             for s in 0..2 {
                 if self.skip[s] {
@@ -311,6 +335,9 @@ impl Src {
                 self.caught_up();
                 return false;
             }
+            if !behind && self.at >= self.until && self.at < j.out_end {
+                return false;
+            }
             j.output.clone()
         };
         let out = out.lock_owned().await;
@@ -330,8 +357,10 @@ impl Src {
             Cursor::Ahead => self.evict(w, base, Self::line_starts(&out, base)),
         }
         let mut progressed = false;
-        let out = if self.at < end {
-            let Some((out, (from, data, ranges))) = output::read(out, self.at, CHUNK).await else {
+        let stop = end.min(self.until);
+        let out = if self.at < stop {
+            let max = usize_of(stop - self.at).min(CHUNK);
+            let Some((out, (from, data, ranges))) = output::read(out, self.at, max).await else {
                 crate::log_warn!("logs: cannot read the output of job {}", self.name);
                 self.evict(w, end, [false; 2]);
                 return true;
@@ -661,6 +690,68 @@ struct EventFrame<'a> {
     scope: Option<&'a str>,
 }
 
+fn write_event(
+    out: &mut Vec<u8>,
+    src: &Src,
+    all: bool,
+    event: &'static str,
+    code: Option<i32>,
+    signal: Option<i32>,
+    bytes: Option<u64>,
+) {
+    let f = EventFrame {
+        event,
+        name: &src.name,
+        run: src.run,
+        code,
+        signal,
+        bytes,
+        scope: all.then_some(src.scope.as_str()),
+    };
+    let _ = serde_json::to_writer(&mut *out, &f);
+    out.push(b'\n');
+}
+
+/// A tail being collected: the newest lines so far, and the gaps met on the way.
+struct Tail {
+    n: u64,
+    /// Lines merged so far.
+    seen: u64,
+    /// The newest of them, each with its job.
+    lines: VecDeque<(usize, Ln)>,
+    /// The text of `lines`.
+    bytes: u64,
+    gaps: Vec<TailGap>,
+}
+
+struct TailGap {
+    src: usize,
+    bytes: u64,
+    /// Where what was read after the gap begins.
+    upto: u64,
+    /// The merge's number of the job's first line after it, once one is merged.
+    at: Option<u64>,
+}
+
+impl Tail {
+    fn keep(&mut self, src: usize, l: Ln) {
+        for g in &mut self.gaps {
+            if g.at.is_none() && g.src == src && l.start >= g.upto {
+                g.at = Some(self.seen);
+            }
+        }
+        self.seen += 1;
+        self.bytes += l.text.len() as u64;
+        self.lines.push_back((src, l));
+        while !self.lines.is_empty() && !tail_holds(self.lines.len() as u64 - 1, self.bytes, self.n)
+        {
+            if let Some((_, old)) = self.lines.pop_front() {
+                self.bytes -= old.text.len() as u64;
+            }
+        }
+    }
+}
+
 /// A query in progress.
 struct Reader {
     ctx: Arc<Ctx>,
@@ -669,6 +760,8 @@ struct Reader {
     want: Want,
     limit: Option<u64>,
     sent: u64,
+    /// `Some` while a tail is collected.
+    tail: Option<Tail>,
     srcs: Vec<Src>,
     cin: HashMap<String, Given>,
     /// Something was written since the last cursor frame.
@@ -719,6 +812,7 @@ impl Reader {
                     ));
                 }
             }
+            let until = if self.tail.is_some() { end } else { u64::MAX };
             let at = (0..2)
                 .filter(|&s| self.want.stream[s])
                 .map(|s| below[s])
@@ -731,6 +825,7 @@ impl Reader {
                 name: name.to_string(),
                 run: j.run,
                 at,
+                until,
                 below,
                 ready: [VecDeque::new(), VecDeque::new()],
                 open: [None, None],
@@ -756,23 +851,27 @@ impl Reader {
     fn write_events(&mut self, i: usize, out: &mut Vec<u8>) {
         let all = self.scope.is_none();
         let src = &mut self.srcs[i];
-        for ev in src.events.drain(..) {
+        for ev in std::mem::take(&mut src.events) {
             let (event, code, signal, bytes) = match ev {
+                // A tail says it with the job's lines ([`Reader::write_tail`]), if it keeps any.
+                Ev2::Started if self.tail.is_some() => continue,
                 Ev2::Started => ("started", None, None, None),
-                Ev2::Gap(n) => ("gap", None, None, Some(n)),
+                // A tail tells a gap with its lines, or not at all.
+                Ev2::Gap(bytes, upto) => match &mut self.tail {
+                    Some(t) => {
+                        t.gaps.push(TailGap {
+                            src: i,
+                            bytes,
+                            upto,
+                            at: None,
+                        });
+                        continue;
+                    }
+                    None => ("gap", None, None, Some(bytes)),
+                },
                 Ev2::Exited(c, s) => ("exited", Some(c), s, None),
             };
-            let f = EventFrame {
-                event,
-                name: &src.name,
-                run: src.run,
-                code,
-                signal,
-                bytes,
-                scope: all.then_some(src.scope.as_str()),
-            };
-            let _ = serde_json::to_writer(&mut *out, &f);
-            out.push(b'\n');
+            write_event(out, src, all, event, code, signal, bytes);
         }
         self.dirty = true;
     }
@@ -796,6 +895,10 @@ impl Reader {
                 while self.srcs[i].wants_more(&self.want) && self.srcs[i].fill(&self.want).await {
                     if !self.srcs[i].events.is_empty() {
                         self.write_events(i, out);
+                    }
+                    // A tail writes nothing while it scans, so nothing else makes it let other tasks run.
+                    if self.tail.is_some() {
+                        tokio::task::yield_now().await;
                     }
                 }
                 if !self.srcs[i].events.is_empty() {
@@ -826,6 +929,20 @@ impl Reader {
             let Some(l) = self.srcs[i].ready[st].pop_front() else {
                 break;
             };
+            if let Some(tail) = &mut self.tail {
+                // A kept line is a slice of the chunk it was read in. Where a filter passes a few lines of each
+                // chunk, copy them: the tail holds its lines, not the ring.
+                let l = if self.want.sparse() {
+                    Ln {
+                        text: Bytes::copy_from_slice(&l.text),
+                        ..l
+                    }
+                } else {
+                    l
+                };
+                tail.keep(i, l);
+                continue;
+            }
             // Lines of one read share its time: the text is made once for a run of them.
             if tbuf.0 != l.ns || tbuf.1.is_empty() {
                 tbuf.0 = l.ns;
@@ -847,7 +964,15 @@ impl Reader {
                 return Round::Full;
             }
         }
-        // Drained: a job that ended with every line given says how it ended, once.
+        // A tail's lines are still to be written ([`Reader::write_tail`]).
+        if self.tail.is_none() {
+            self.tell_exits(out);
+        }
+        Round::Drained
+    }
+
+    /// A job that ended with every line given says how it ended, once.
+    fn tell_exits(&mut self, out: &mut Vec<u8>) {
         for i in 0..self.srcs.len() {
             let s = &mut self.srcs[i];
             if let Some((c, sig)) = s.fin
@@ -859,7 +984,104 @@ impl Reader {
                 self.write_events(i, out);
             }
         }
-        Round::Drained
+    }
+
+    /// Collect the tail and send it: the lines, each gap the tail reaches before the line it came before, how the
+    /// ended jobs ended, and the one cursor frame that names all of it. The reader goes on as any other after it.
+    async fn write_tail(&mut self, out: &mut Vec<u8>, sink: &mut Sink) -> Result<(), Cut> {
+        // With no limit, and nothing written per line, one round reads to the end.
+        let _ = self.round(out).await;
+        // A ring that evicted past the scan leaves its gap untold (no line was read after it): tell it here,
+        // or the cursor would pass over the loss.
+        for i in 0..self.srcs.len() {
+            let src = &mut self.srcs[i];
+            if src.gap_from.is_some() && !cfg!(feature = "mut_tail_lap_silent") {
+                src.announce_gap(src.gap_next);
+                self.write_events(i, out);
+            }
+        }
+        let Some(tail) = self.tail.take() else {
+            return Ok(());
+        };
+        let all = self.scope.is_none();
+        let heads: Vec<[Vec<u8>; 2]> = self
+            .srcs
+            .iter()
+            .map(|s| [OUT, ERR].map(|st| line_head(&s.name, s.run, STREAMS[st])))
+            .collect();
+        let tails: Vec<Vec<u8>> = self.srcs.iter().map(|s| scope_tail(&s.scope)).collect();
+        let Tail {
+            n,
+            seen,
+            lines,
+            mut gaps,
+            ..
+        } = tail;
+        let len = lines.len() as u64;
+        // A gap with no line after it is as new as anything read.
+        gaps.retain(|g| tail_gap(g.at.unwrap_or(seen), seen - len, len, n));
+        gaps.sort_by_key(|g| g.at.unwrap_or(u64::MAX));
+        // `started` and `exited` are said of the jobs with a line in the tail. An end that has no line there is
+        // older than the tail: the cursor records it as told.
+        let mut has = vec![false; self.srcs.len()];
+        for &(i, _) in &lines {
+            has[i] = true;
+        }
+        for (s, &has) in self.srcs.iter_mut().zip(&has) {
+            if has {
+                write_event(out, s, all, "started", None, None, None);
+            } else if s.fin.is_some() && !cfg!(feature = "mut_tail_tells_every_job") {
+                s.exited = true;
+            }
+        }
+        let mut gaps = gaps.into_iter().peekable();
+        let mut number = seen - lines.len() as u64;
+        let mut tbuf: (u64, String) = (0, String::new());
+        for (i, l) in lines {
+            while let Some(g) = gaps.next_if(|g| g.at.is_some_and(|at| at <= number)) {
+                write_event(
+                    out,
+                    &self.srcs[g.src],
+                    all,
+                    "gap",
+                    None,
+                    None,
+                    Some(g.bytes),
+                );
+            }
+            number += 1;
+            if tbuf.0 != l.ns || tbuf.1.is_empty() {
+                tbuf = (l.ns, times::rfc3339(l.ns));
+            }
+            write_line(
+                out,
+                &tbuf.1,
+                &heads[i][l.stream],
+                &l,
+                all.then_some(tails[i].as_slice()),
+            );
+            if out.len() >= BATCH {
+                sink.put(take(out)).await?;
+            }
+        }
+        for g in gaps {
+            write_event(
+                out,
+                &self.srcs[g.src],
+                all,
+                "gap",
+                None,
+                None,
+                Some(g.bytes),
+            );
+        }
+        self.tell_exits(out);
+        for s in &mut self.srcs {
+            s.until = u64::MAX;
+        }
+        self.sweep_gone();
+        self.cursor_frame(out, true);
+        Ok(())
     }
 
     /// End a batch: the cursor frame that names what it gave.
@@ -902,6 +1124,7 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
         follow,
         cursor: job.cursor,
         limit: job.limit,
+        tail: job.tail,
     };
     let reader = match open(ctx, query) {
         Ok(r) => r,
@@ -961,6 +1184,17 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError>
         .as_deref()
         .filter(|m| !m.is_empty())
         .map(|m| memmem::Finder::new(m.as_bytes()).into_owned());
+    if let Some(n) = q.tail {
+        if !(1..=TAIL_MAX).contains(&n) {
+            return Err(bad(400, &format!("tail is 1 to {TAIL_MAX}")));
+        }
+        if !cin.is_empty() || q.cursor.as_deref().is_some_and(|c| !c.is_empty()) {
+            return Err(bad(400, "tail does not take a cursor: it gives one"));
+        }
+        if q.limit.is_some_and(|l| l > 0) {
+            return Err(bad(400, "tail does not take a limit"));
+        }
+    }
     let mut reader = Reader {
         ctx: ctx.clone(),
         scope: q.scope,
@@ -973,6 +1207,13 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError>
         },
         limit: q.limit.filter(|&n| n > 0),
         sent: 0,
+        tail: q.tail.map(|n| Tail {
+            n,
+            seen: 0,
+            lines: VecDeque::new(),
+            bytes: 0,
+            gaps: Vec::new(),
+        }),
         srcs: Vec::new(),
         cin,
         dirty: false,
@@ -1004,6 +1245,16 @@ async fn run(
                     .await?;
             }
             return Ok(());
+        }
+        if r.tail.is_some() {
+            r.write_tail(&mut out, sink).await?;
+            if !follow {
+                sink.put_final(take(&mut out)).await?;
+                return Ok(());
+            }
+            sink.put(take(&mut out)).await?;
+            // Then on from there, as any read: what was written during the scan is next.
+            continue;
         }
         loop {
             match r.round(&mut out).await {
@@ -1152,6 +1403,51 @@ mod tests {
         }
     }
 
+    /// A tail whose job's ring evicts past the scan says the loss: its cursor is past it, so no later read would.
+    #[tokio::test]
+    async fn a_tail_lapped_by_its_job_says_the_gap() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = named_job("m");
+        let ring = Ring::new(
+            64 * 1024,
+            dir.path().join("job"),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        job.push(b"first\n", false);
+        let cell: JobCell = Arc::new(Mutex::new(job));
+        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            tail: Some(5),
+            ..Default::default()
+        };
+        // Found here: the scan is to stop where the job's output ends now.
+        let mut r = open(&ctx, query).unwrap();
+        for _ in 0..4096 {
+            locked(&cell).push(&[b'x'; 63], false);
+            locked(&cell).push(b"\n", false);
+        }
+        let base = locked(&cell).out_base;
+        assert!(base > 6, "the ring did not lap the scan: base {base}");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let _ = run(&mut r, false, None, &mut sink).await;
+        drop(sink);
+        let mut got = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            got.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(got).unwrap();
+        let gap = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v["event"] == "gap");
+        assert_eq!(gap.expect(&text)["bytes"], base, "{text}");
+    }
+
     fn named_job(mark: &str) -> Job {
         let mut k = kernel::State::new(0, false, None);
         k.phase = kernel::Phase::Running { pgid: 7 };
@@ -1212,6 +1508,7 @@ mod tests {
             },
             limit: None,
             sent: 0,
+            tail: None,
             srcs: Vec::new(),
             cin: HashMap::from([("m".to_string(), (1000, 1000, false, [false; 2]))]),
             dirty: false,

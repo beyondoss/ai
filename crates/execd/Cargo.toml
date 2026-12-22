@@ -467,6 +467,21 @@ mut_attach_registers_late = [] # an attach counts its stream after deciding to s
 mut_attach_ignores_removed = [] # an attach of a job taken after its lookup streams it anyway
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
+mut_tail_keeps_one_more = [
+  "beyond-execd-jobs/mut_tail_keeps_one_more",
+] # a tail of n answers n+1 lines (LG12)
+mut_tail_keeps_one_less = [
+  "beyond-execd-jobs/mut_tail_keeps_one_less",
+] # a tail of n answers n-1 lines (LG12)
+mut_tail_ignores_bytes = [
+  "beyond-execd-jobs/mut_tail_ignores_bytes",
+] # a tail answers n lines whatever their size (LG12)
+mut_tail_gap_always = [
+  "beyond-execd-jobs/mut_tail_gap_always",
+] # a tail says a gap older than all its lines (LG12)
+mut_tail_lap_silent = [] # a tail whose job evicted past the scan says no gap
+mut_tail_tells_every_job = [] # a tail says the end of a job it keeps no line of
+mut_rest_logs_grants_all = [] # GET /v1/logs reads every scope without asking `log_grant` (L4)
 mut_logs_ignores_scope = [] # the op reads every scope's jobs whatever the request names (L4)
 mut_gap_drops_line_at_base = [
   "beyond-execd-jobs/mut_gap_drops_line_at_base",

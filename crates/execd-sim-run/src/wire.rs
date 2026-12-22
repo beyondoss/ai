@@ -341,7 +341,10 @@ impl Wire {
                 "GET",
                 format!("{}&offset={from}&follow=true", job(run, "/output")),
             ),
-            Op::Logs => Request::new("GET", format!("/v1/logs?scope={s}&limit=10000")),
+            Op::Logs { tail } => {
+                let cut = tail.map_or_else(|| "limit=10000".into(), |n| format!("tail={n}"));
+                Request::new("GET", format!("/v1/logs?scope={s}&{cut}"))
+            }
             Op::Write {
                 path: p,
                 value,
@@ -508,7 +511,7 @@ impl Wire {
             }
             Op::Output { .. } => output(&doc),
             Op::Keep { .. } | Op::Seen { .. } if doc["saved"] == json!(false) => Answer::Unsaved,
-            Op::Logs => Answer::Lines(
+            Op::Logs { .. } => Answer::Lines(
                 doc["lines"]
                     .as_array()
                     .into_iter()

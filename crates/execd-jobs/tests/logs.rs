@@ -5,9 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, cursor_resume, demoted_by, gap_cuts, index_cover,
-    index_load, index_push, mark_raise, mark_restore, mark_take, merge_lt, merge_pick, name_start,
-    retain_admit,
+    Cursor, INDEX_GAP_NS, Key, NameStart, TAIL_BYTES, cursor_resume, demoted_by, gap_cuts,
+    index_cover, index_load, index_push, mark_raise, mark_restore, mark_take, merge_lt, merge_pick,
+    name_start, retain_admit, tail_gap, tail_holds,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -282,4 +282,40 @@ fn a_run_is_demoted_only_by_a_later_run_that_started() {
     assert!(demoted_by(1, 2, true));
     assert!(!demoted_by(2, 2, true));
     assert!(!demoted_by(3, 2, true));
+}
+
+/// LG12, `mut_tail_keeps_one_more`, `mut_tail_keeps_one_less`: of a merge, pushed through a queue that drops
+/// its oldest while the kernel does not hold it, exactly the newest `n` are left (all of fewer).
+#[test]
+fn a_tail_keeps_exactly_the_newest_n() {
+    for n in 1..6u64 {
+        for total in 0..12u64 {
+            let mut q = std::collections::VecDeque::new();
+            for i in 0..total {
+                q.push_back(i);
+                while !q.is_empty() && !tail_holds(q.len() as u64 - 1, 0, n) {
+                    q.pop_front();
+                }
+            }
+            let want: Vec<u64> = (total.saturating_sub(n)..total).collect();
+            assert_eq!(Vec::from(q), want, "n={n} total={total}");
+        }
+    }
+    assert!(tail_holds(0, 0, u64::MAX));
+    assert!(!tail_holds(u64::MAX, 0, u64::MAX));
+}
+
+/// LG12, `mut_tail_ignores_bytes`, `mut_tail_gap_always`: the byte bound, and a gap told only when reached.
+#[test]
+fn a_tail_is_bounded_in_bytes_and_tells_only_a_gap_it_reaches() {
+    assert!(tail_holds(3, TAIL_BYTES, 10));
+    assert!(!tail_holds(3, TAIL_BYTES + 1, 10));
+    // Kept lines 5..8 of 8: a gap before line 6 is between them; one before line 5 or earlier is older.
+    assert!(tail_gap(6, 5, 3, 3));
+    assert!(!tail_gap(5, 5, 3, 3));
+    assert!(!tail_gap(0, 5, 3, 3));
+    // Every line kept: reached only if more were asked for.
+    assert!(tail_gap(0, 0, 3, 4));
+    assert!(!tail_gap(0, 0, 3, 3));
+    assert!(tail_gap(0, 0, 0, 1));
 }
