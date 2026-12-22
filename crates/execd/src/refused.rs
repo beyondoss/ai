@@ -25,6 +25,10 @@ pub(crate) enum Refused {
         floor: u64,
         cap: u64,
     },
+    /// `retain_bytes` does not fit beside the running jobs; `fits` is the most that would.
+    RetainOver {
+        fits: u64,
+    },
     /// A running job of the scope already has the name.
     NameTaken,
     BadSignal,
@@ -81,6 +85,7 @@ impl Refused {
             | Self::BadData
             | Self::NoEnd => 400,
             Self::KeyConflict
+            | Self::RetainOver { .. }
             | Self::NameTaken
             | Self::Exists
             | Self::Gap { .. }
@@ -107,6 +112,7 @@ impl Refused {
             Self::BadKey => "invalid_idempotency_key",
             Self::BadName => "invalid_job_name",
             Self::BadRetain { .. } => "invalid_retain_bytes",
+            Self::RetainOver { .. } => "retain_over_budget",
             Self::NameTaken => "name_taken",
             Self::BadSignal => "unsupported_signal",
             Self::BadNotify(_) => "invalid_notify",
@@ -141,6 +147,9 @@ impl Refused {
             Self::BadName => "bad job name: 1 to 64 characters of [0-9a-z_-]".into(),
             Self::BadRetain { floor, cap } => {
                 format!("retain_bytes: an integer from {floor} to {cap}")
+            }
+            Self::RetainOver { fits } => {
+                format!("retain_bytes: the running jobs' output leaves room for at most {fits}")
             }
             Self::NameTaken => "a running job has the name".into(),
             Self::BadSignal => "unsupported signal".into(),
@@ -274,6 +283,11 @@ mod tests {
                 },
                 400,
                 r#"{"error":"retain_bytes: an integer from 8388608 to 268435456"}"#,
+            ),
+            (
+                Refused::RetainOver { fits: 100 },
+                409,
+                r#"{"error":"retain_bytes: the running jobs' output leaves room for at most 100"}"#,
             ),
             (
                 Refused::NameTaken,

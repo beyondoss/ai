@@ -71,6 +71,12 @@ mut_retain_below_floor = [
 mut_retain_over_cap = [
   "beyond-execd-jobs/mut_retain_over_cap",
 ] # a retention over the budget is taken (LG3)
+mut_running_share_over = [
+  "beyond-execd-jobs/mut_running_share_over",
+] # what the running jobs keep passes the total (P23)
+mut_running_claim_ignores_others = [
+  "beyond-execd-jobs/mut_running_claim_ignores_others",
+] # a claim that does not fit is taken (P23)
 mut_last_demoted_unstarted = [
   "beyond-execd-jobs/mut_last_demoted_unstarted",
 ] # a run is demoted by a run that never started (LG10)
