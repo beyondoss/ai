@@ -449,6 +449,7 @@ mut_op_in_handler = [] # a job operation runs in its request's handler and is dr
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
 mut_journal_after_let_go = [] # the tail batch lets go of the job before it writes the journal (the order #810 removed; `tests/retention.rs` `a_removal_waits_for_the_journal_write_of_a_batch_in_flight`)
+mut_resume_needs_room = [] # a restart on a full disk declares a job's output lost
 mut_journal_appends_behind_fragment = [] # after a failed journal write the next record is appended behind the fragment (`tests/restart.rs`)
 mut_journal_punches_while_broken = [] # the spool's bytes are returned although the journal does not hold them (`tests/restart.rs`)
 mut_ring_read_inline = [] # a read of a chunk on disk runs on the runtime's thread (`tests/faults.rs`)

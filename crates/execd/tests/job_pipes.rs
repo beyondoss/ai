@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
-use support::http::post;
+use support::http::{post, send};
 
 async fn job(addr: SocketAddr, op: Value) -> Value {
     let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
@@ -423,4 +423,311 @@ async fn a_job_that_ends_on_a_full_disk_says_what_is_lost() {
     let r = ended(a, "f").await;
     assert!(lost(a, "f").await, "{r}");
     assert!(execd.log().contains("output is lost"), "{}", execd.log());
+}
+
+/// The keeper of an execd that runs as root: found and looked at through `sudo`.
+fn sudo(script: &str) -> String {
+    let out = Command::new("sudo")
+        .args(["-n", "sh", "-c", script])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The keeper holds nothing of a job once it is over and no process holds its pipes: the job that
+/// ended before its pipes read end of file, and the one whose stray held them past its end.
+#[tokio::test]
+async fn the_keeper_holds_nothing_of_jobs_that_are_over() {
+    let execd = Execd::start_unfenced(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    run(a, "warm", "echo warm").await;
+    let log = execd.dir.path().join("execd.log");
+    let keeper = sudo(&format!(
+        "for p in /proc/[0-9]*; do grep -qa keep-pipes $p/cmdline 2>/dev/null && \
+         [ \"$(readlink $p/fd/2)\" = '{}' ] && echo ${{p#/proc/}}; done",
+        log.display()
+    ));
+    let keeper = keeper.trim();
+    assert!(!keeper.is_empty(), "no output keeper");
+    let fds = || {
+        sudo(&format!("ls /proc/{keeper}/fd | wc -l"))
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = fds();
+    for i in 0..300 {
+        let script = if i % 6 == 0 {
+            "setsid env -i /bin/sleep 2 & echo stray"
+        } else {
+            "echo x"
+        };
+        start(a, &format!("j{i}"), script).await;
+    }
+    for i in 0..300 {
+        ended(a, &format!("j{i}")).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while fds() > before {
+        assert!(
+            Instant::now() < deadline,
+            "the keeper holds {} descriptors, {before} before the jobs",
+            fds()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// How long execd takes to answer its first request.
+async fn answers(addr: SocketAddr) -> Duration {
+    let t = Instant::now();
+    assert_eq!(send(addr, "GET", "/livez", &[], b"").await.status, 200);
+    t.elapsed()
+}
+
+/// A restart on a full disk does not wait for the disk: it answers at once, with several jobs' output
+/// waiting, and they finish whole once there is room.
+#[tokio::test]
+async fn a_restart_on_a_full_disk_answers_at_once_and_loses_nothing() {
+    let disk = Disk::mount(16 * 1024);
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let go = state.path().join("go");
+    let settings = [
+        ("EXECD_JOBS_DIR", disk.0.path().to_str().unwrap()),
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+    ];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    for i in 0..4 {
+        start(
+            a1,
+            &format!("f{i}"),
+            &format!(
+                "{}; head -c 262144 /dev/zero | tr '\\0' y; echo end; exec sleep 300",
+                wait_for(&go)
+            ),
+        )
+        .await;
+    }
+    let fill = disk.fill();
+    std::fs::write(&go, b"").unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+
+    let t = Instant::now();
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    answers(a2).await;
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "startup took {:?}",
+        t.elapsed()
+    );
+    std::fs::remove_file(fill).unwrap();
+    for i in 0..4 {
+        let id = format!("f{i}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while row(a2, &id).await["outputEnd"].as_u64().unwrap() < 262_148 {
+            assert!(
+                Instant::now() < deadline,
+                "{id}: {}\n{}",
+                row(a2, &id).await,
+                second.log()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(output(a2, &id).await.ends_with(b"yend\n"), "{id}");
+        assert!(!lost(a2, &id).await, "{id}");
+    }
+}
+
+/// A keeper that does not run (stopped) costs a restart one bound, not one a job, and loses nothing.
+#[tokio::test]
+async fn a_restart_with_a_stopped_keeper_is_bounded_and_loses_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    for i in 0..6 {
+        start(a1, &format!("s{i}"), "echo one; exec sleep 300").await;
+    }
+    let keeper = keeper_of(&first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    signal(keeper, nix::sys::signal::Signal::SIGSTOP);
+    let t = Instant::now();
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let answered = tokio::time::timeout(Duration::from_secs(20), answers(a2)).await;
+    let took = t.elapsed();
+    signal(keeper, nix::sys::signal::Signal::SIGCONT);
+    assert!(
+        answered.is_ok() && took < Duration::from_secs(3),
+        "startup took {took:?}"
+    );
+    for i in 0..6 {
+        let id = format!("s{i}");
+        job(
+            a2,
+            json!({"op":"kill","scope":"s","ids":[id.as_str()],"grace_ms":0}),
+        )
+        .await;
+        ended(a2, &id).await;
+        assert_eq!(output(a2, &id).await, b"one\n", "{id}");
+        assert!(!lost(a2, &id).await, "{id}");
+    }
+}
+
+/// The start of a replacement keeper holds up neither the server nor another caller.
+#[tokio::test]
+async fn a_slow_keeper_start_does_not_stall_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fault, hold) = (dir.path().join("fault"), dir.path().join("hold"));
+    let execd = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let a = SocketAddr::V4(execd.addr);
+    run(a, "warm", "echo warm").await;
+    signal(keeper_of(&execd), nix::sys::signal::Signal::SIGKILL);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !execd.log().contains("the output keeper ended") {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    std::fs::write(&hold, b"").unwrap();
+    std::fs::write(&fault, format!("keeper_start={}\n", hold.display())).unwrap();
+    let starts: Vec<_> = (0..3)
+        .map(|i| tokio::spawn(async move { run(a, &format!("n{i}"), "echo ok").await }))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let listed = tokio::time::timeout(Duration::from_secs(1), row(a, "warm")).await;
+    std::fs::remove_file(&hold).unwrap();
+    assert!(listed.is_ok(), "the server stalled behind a keeper's start");
+    for s in starts {
+        assert_eq!(s.await.unwrap(), "ok\n");
+    }
+}
+
+/// A log line nobody reads costs the keeper nothing: execd's stderr is a pipe whose reader is gone,
+/// and the keeper logs (a full disk).
+#[tokio::test]
+async fn a_keeper_whose_log_has_no_reader_lives() {
+    let disk = Disk::mount(8 * 1024);
+    let flags = tempfile::tempdir().unwrap();
+    let go = flags.path().join("go");
+    let mut child = Command::new(support::BIN)
+        .env("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN)
+        .env("EXECD_ROOT", flags.path())
+        .env("EXECD_JOBS_DIR", disk.0.path())
+        .env_remove("EXECD_BEARER")
+        .env_remove("EXECD_BEARER_FILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _watchdog = support::Watchdog::new(&child.id().to_string(), false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let a = loop {
+        if let Some(a) = beyond_test_support::ports::listening_on(child.id()).first() {
+            break SocketAddr::V4(*a);
+        }
+        assert!(Instant::now() < deadline, "execd never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(child.stderr.take());
+    start(
+        a,
+        "f",
+        &format!("{}; echo one; sleep 1; echo two", wait_for(&go)),
+    )
+    .await;
+    let fill = disk.fill();
+    std::fs::write(&go, b"").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_file(fill).unwrap();
+    let r = ended(a, "f").await;
+    let out = output(a, "f").await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(r["code"], json!(0), "{r}");
+    assert_eq!(out, b"one\ntwo\n");
+}
+
+/// The keeper is in a session of its own: a supervisor that signals execd's process group does not
+/// take every job's output with it.
+#[tokio::test]
+async fn a_signal_to_execds_process_group_spares_the_keeper() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let go = state.path().join("go");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut first = Execd::start_launched_with("exec setsid \"$0\"", &settings);
+    let a1 = SocketAddr::V4(first.addr);
+    start(a1, "g", &format!("echo one; {}; echo two", wait_for(&go))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(i32::try_from(first.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    first.child.wait().unwrap();
+    std::fs::write(&go, b"").unwrap();
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    ended(a2, "g").await;
+    assert_eq!(output(a2, "g").await, b"one\ntwo\n");
+    assert!(!lost(a2, "g").await);
+}
+
+/// A keeper that cannot take a job's descriptors (its limit) fails the start: the job never runs with
+/// no reader for its output.
+#[tokio::test]
+async fn a_keeper_at_its_descriptor_limit_fails_the_start() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    run(a, "warm", "echo warm").await;
+    let keeper = keeper_of(&execd);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let highest = std::fs::read_dir(format!("/proc/{keeper}/fd"))
+        .unwrap()
+        .map(|e| {
+            e.unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .max()
+        .unwrap();
+    let limit = |n: u64| {
+        rustix::process::prlimit(
+            rustix::process::Pid::from_raw(keeper),
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(n),
+                maximum: Some(1024),
+            },
+        )
+        .unwrap();
+    };
+    limit(highest + 3);
+    let body = json!({
+        "command": "sh", "args": ["-c", "echo x"],
+        "job": { "op": "start", "scope": "s", "id": "full", "hold": false },
+    });
+    let answer = post(a, &[], &body).await;
+    limit(1024);
+    assert_eq!(
+        answer.status,
+        500,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(row(a, "full").await, Value::Null);
+    assert_eq!(run(a, "after", "echo ok").await, "ok\n");
 }

@@ -593,6 +593,8 @@ pub(crate) struct Ctx {
     pub hot_lanes: AtomicUsize,
     /// The keeper of the jobs' pipes (`pipes.rs`), started with the server and again if it ends.
     pub pipes: std::sync::Mutex<Option<Arc<pipes::Keeper>>>,
+    /// Held across a replacement keeper's start, so the starts that need one share it.
+    pub pipes_starting: tokio::sync::Mutex<()>,
     /// Bumped whenever [`Handle::activity`] may have changed (shared with `jobs`).
     pub activity: Arc<tokio::sync::watch::Sender<u64>>,
 }
@@ -901,6 +903,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         sync_slots: tokio::sync::Semaphore::new(OUTPUT_SYNCS),
         hot_lanes: AtomicUsize::new(0),
         pipes: std::sync::Mutex::new(None),
+        pipes_starting: tokio::sync::Mutex::new(()),
         activity,
     });
     // The reaper collects every command's exit (see `proc`); it runs before the first can start.
@@ -909,7 +912,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     // The jobs a previous execd started, before the first request can name one.
     jobs::recover(&ctx)?;
     // The keeper of the jobs' pipes, before the first command can run: it is then nobody's child here.
-    if let Err(e) = jobs::pipe_keeper(&ctx, true) {
+    if let Err(e) = jobs::start_keeper(&ctx) {
         log_warn!("cannot start the jobs' output keeper; a job's start tries again: {e}");
     }
     // The archive uploads a crash left half applied, before the first request can name their paths.

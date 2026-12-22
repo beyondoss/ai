@@ -822,20 +822,14 @@ impl Groups {
 /// Run `f`, which starts a process and waits for that one to end, while this process adopts no
 /// orphan, so what the process left is adopted by whoever is above. Only before any command has been
 /// started: an orphan of one would be lost to execd.
-pub(crate) fn without_subreaping(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn without_subreaping(f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if !SUBREAPER.load(Ordering::Relaxed) {
         return f();
     }
     nix::sys::prctl::set_child_subreaper(false).map_err(io::Error::from)?;
-    let r = unreaped(&mut f);
+    let r = f();
     let back = nix::sys::prctl::set_child_subreaper(true).map_err(io::Error::from);
     r.and(back)
-}
-
-/// Run `f`, which starts a process and waits for it, with the reaper kept from collecting it first.
-pub(crate) fn unreaped(f: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
-    let _no_reaping = no_reaping();
-    f()
 }
 
 /// Make this process the subreaper of its descendants: a process that loses its parent is adopted

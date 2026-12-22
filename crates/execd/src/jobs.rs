@@ -3363,13 +3363,11 @@ fn started_json(
     body
 }
 
-/// The keeper of the jobs' pipes, started if there is none or the last one ended. `detach`: no command
-/// has run yet (the server's start).
-pub(crate) fn pipe_keeper(ctx: &Arc<Ctx>, detach: bool) -> std::io::Result<Arc<pipes::Keeper>> {
-    let mut held = locked(&ctx.pipes);
-    if let Some(k) = held.as_ref().filter(|k| !k.dead()) {
-        return Ok(k.clone());
-    }
+/// What starting a keeper takes: the binary (`None`: a thread here), the spool base, and whether there is a
+/// ledger.
+fn keeper_start(
+    ctx: &Arc<Ctx>,
+) -> std::io::Result<(Option<std::path::PathBuf>, Arc<std::os::fd::OwnedFd>, bool)> {
     let durable = ctx.jobs.ledger.enabled();
     let exe = ctx
         .opts
@@ -3382,15 +3380,55 @@ pub(crate) fn pipe_keeper(ctx: &Arc<Ctx>, detach: bool) -> std::io::Result<Arc<p
             "a ledger's jobs need a keeper process: call `helper_main` or set `Options::helper_exe`",
         ));
     }
-    let base = spool_base(ctx).guard();
+    Ok((exe, spool_base(ctx).guard(), durable))
+}
+
+/// Hold a launched keeper as the server's.
+fn hold_keeper(ctx: &Arc<Ctx>, made: pipes::Launched) -> std::io::Result<Arc<pipes::Keeper>> {
     let weak = Arc::downgrade(ctx);
-    let k = pipes::Keeper::start(exe.as_deref(), &base, durable, detach, move |name| {
+    let k = pipes::Keeper::attach(made, move |name| {
         if let Some(ctx) = weak.upgrade() {
             keeper_gone(&ctx, name);
         }
     })?;
-    *held = Some(k.clone());
+    *locked(&ctx.pipes) = Some(k.clone());
     Ok(k)
+}
+
+/// The server's first keeper, started before the first command can run: it is then nobody's child here.
+/// Blocking: nothing is served yet.
+pub(crate) fn start_keeper(ctx: &Arc<Ctx>) -> std::io::Result<()> {
+    let (exe, base, durable) = keeper_start(ctx)?;
+    let made = pipes::Keeper::launch(exe.as_deref(), &base, durable, true)?;
+    hold_keeper(ctx, made).map(drop)
+}
+
+/// The keeper the server holds, if it has not ended.
+fn live_keeper(ctx: &Ctx) -> Option<Arc<pipes::Keeper>> {
+    locked(&ctx.pipes).clone().filter(|k| !k.dead())
+}
+
+/// The keeper of the jobs' pipes, started off the runtime if there is none or the last one ended; the
+/// starts that find none share one.
+async fn pipe_keeper(ctx: &Arc<Ctx>) -> std::io::Result<Arc<pipes::Keeper>> {
+    if let Some(k) = live_keeper(ctx) {
+        return Ok(k);
+    }
+    let _one = ctx.pipes_starting.lock().await;
+    if let Some(k) = live_keeper(ctx) {
+        return Ok(k);
+    }
+    let (exe, base, durable) = keeper_start(ctx)?;
+    let made = proc::off_runtime(move || {
+        Some(pipes::Keeper::launch(exe.as_deref(), &base, durable, false))
+    })
+    .await
+    .unwrap_or_else(|| {
+        Err(std::io::Error::other(
+            "the start of the output keeper panicked",
+        ))
+    })?;
+    hold_keeper(ctx, made)
 }
 
 /// The job's two pipes, held by the keeper: what it is to have as stdout and stderr.
@@ -3401,7 +3439,7 @@ async fn pipe_output(
     out: &std::fs::File,
     err: &std::fs::File,
 ) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    let keeper = pipe_keeper(ctx, false)?;
+    let keeper = pipe_keeper(ctx).await?;
     let dir = spool_base(ctx)
         .open_dir(mark)
         .map_err(std::io::Error::from)?;
@@ -3455,7 +3493,7 @@ async fn drain_pipes(ctx: &Arc<Ctx>, cell: &JobCell) {
         None => {
             let base = spool_base(ctx).guard();
             proc::off_runtime(move || {
-                pipes::sync_blocking(&base, &name, &mark);
+                pipes::ask_foreign(&base, &name, b'S', &mark, Some(SYNC_WAIT));
             })
             .await;
         }
@@ -4202,6 +4240,8 @@ const SWEEP_PASSES: usize = 5;
 pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     let base = spool_base(ctx);
     let mut adopted: Vec<std::path::PathBuf> = Vec::new();
+    // The one bound on everything this start waits for from the keepers it finds: never the disk.
+    let asked_by = std::time::Instant::now() + pipes::STARTUP_ASK;
     let saved = ctx.jobs.ledger.load()?;
     // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
     {
@@ -4333,14 +4373,18 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             .as_deref()
             .filter(|n| may_be_alive(e.phase) && !n.contains('/'))
             .map(Arc::from);
-        let mut pipes_lost = false;
+        let (mut keeper, mut pipes_lost) = (keeper, false);
         if let (Some(name), Some(sp)) = (&keeper, &spool) {
             let (fd, dir) = (base.guard(), sp.access());
-            pipes_lost = if how == Recovery::Adopt {
-                !pipes::sync_blocking(&fd, name, &e.mark) && pipes::lost(None, &dir)
-            } else {
-                pipes::finish_blocking(&fd, &dir, name, &e.mark)
-            };
+            let op = if how == Recovery::Adopt { b'S' } else { b'C' };
+            let left = asked_by.saturating_duration_since(std::time::Instant::now());
+            let said =
+                pipes::said_lost(pipes::ask_foreign(&fd, name, op, &e.mark, Some(left)), &dir);
+            pipes_lost = said.unwrap_or(false);
+            // An ended job's keeper has answered: it is not asked again.
+            if how != Recovery::Adopt && said.is_some() {
+                keeper = None;
+            }
         }
         let rebuilt = spool
             .as_ref()
@@ -4515,6 +4559,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
             let ctx = ctx.clone();
             tokio::spawn(async move {
+                // A keeper that did not answer at the start: asked for as long as it takes, before the
+                // last read and the sync.
+                finish_output(&ctx, &cell).await;
                 if let Some((t, task)) = tail {
                     finish_tail((t, task)).await;
                     let out = locked(&cell).output.clone();
@@ -4602,7 +4649,7 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
     if ring.end() != r.end {
         return None;
     }
-    let journal = Journal::create(
+    let journal = Journal::resume(
         &sp.access(),
         sp.guard(),
         [start[0] + skipped[0], start[1] + skipped[1]],

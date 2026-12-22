@@ -474,6 +474,45 @@ impl Journal {
         pieces: Vec<(bool, Vec<u8>)>,
         ring_tail: usize,
     ) -> io::Result<Self> {
+        let mut j = Self::held(dir, hold, start, pieces, ring_tail)?;
+        j.rewrite()?;
+        Ok(j)
+    }
+
+    /// [`Self::create`] for a journal a restart continues. A disk with no room for the rewrite is not a
+    /// journal that cannot be continued: the old file stays as it is (a rewrite is aside and renamed),
+    /// this one is broken until a write succeeds, and meanwhile the spool gives no byte back.
+    pub fn resume(
+        dir: &Path,
+        hold: Arc<std::os::fd::OwnedFd>,
+        start: [u64; 2],
+        pieces: Vec<(bool, Vec<u8>)>,
+        ring_tail: usize,
+    ) -> io::Result<Self> {
+        let mut j = Self::held(dir, hold, start, pieces, ring_tail)?;
+        match j.rewrite() {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                ) && !cfg!(feature = "mut_resume_needs_room") =>
+            {
+                j.broken = true;
+                crate::log_warn!("no room to rewrite a job's journal; the old one is kept: {e}");
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(j)
+    }
+
+    fn held(
+        dir: &Path,
+        hold: Arc<std::os::fd::OwnedFd>,
+        start: [u64; 2],
+        pieces: Vec<(bool, Vec<u8>)>,
+        ring_tail: usize,
+    ) -> io::Result<Self> {
         let held = pieces.iter().map(|p| p.1.len()).sum();
         let mut j = Self {
             dir: dir.to_path_buf(),
@@ -488,7 +527,6 @@ impl Journal {
             buf: Vec::new(),
         };
         j.trim_to(ring_tail);
-        j.rewrite()?;
         Ok(j)
     }
 

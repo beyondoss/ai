@@ -927,6 +927,13 @@ user can reopen them. It is single-threaded over `epoll`, holds 64 KiB of buffer
   seen before the last byte, and a process that left the job and still holds a pipe does not keep the job running: what it
   writes later is read and dropped, not `SIGPIPE`. `shell_exit` with a live group is preceded by the same read without the
   verdict (`S`).
+- **Start.** The keeper answers each assignment before the job is spawned: one it cannot take (its descriptor limit) fails the
+  start. A replacement for a keeper that ended starts off the runtime, one for all the starts that wait. It runs in a session of
+  its own, so a signal to execd's process group does not reach it, and it logs with a write whose failure is ignored.
+- **A restart never waits for the disk.** `S` is answered at once (`b`: held, not lost). Everything the server's start asks of
+  old keepers shares one bound of 1 s; an ended job whose keeper has not answered is finished once the server serves, before
+  its last read and sync. A journal that cannot be rewritten for want of room is kept as it is and rewritten later
+  (`Journal::resume`; red under `mut_resume_needs_room`).
 - **When it ends.** No execd connected (it stopped or restarted: the connection is closed) and every job it holds has its
   verdict. A job that outlives execd keeps its keeper; the next execd reaches it through the socket the job's ledger row
   names (`pipes`; in the spool base, peer uid checked), and starts its own keeper for new jobs. A job that ended meanwhile has
