@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -170,7 +171,7 @@ pub(crate) fn give_back(mark: &str) {
     if f.empty() && locked(pool()).len() < POOL_MAX {
         locked(pool()).push(f);
     } else {
-        f.kill_and_remove();
+        f.kill_and_remove(mark);
     }
 }
 
@@ -228,7 +229,7 @@ pub(crate) fn sweep_orphans(owner: &str, adopted: &dyn Fn(&str) -> bool) -> usiz
                 changed: Arc::new(Wake::default()),
                 keeper: std::sync::atomic::AtomicI32::new(0),
             };
-            f.kill_and_remove();
+            f.kill_and_remove(mark);
             killed += 1;
         }
     }
@@ -281,16 +282,74 @@ impl Fence {
         let _ = fs::write(self.dir.join("cgroup.kill"), b"1");
     }
 
-    fn kill_and_remove(&self) {
+    /// Kill what is in the cgroup and remove it. Never waits on the caller's thread: a one-shot's
+    /// lease is dropped on the runtime's only thread, where a wait would stop every request.
+    fn kill_and_remove(&self, mark: &str) {
         self.kill();
-        // The kill is asynchronous: a directory with a dying member is busy for a moment.
-        for _ in 0..200 {
-            match fs::remove_dir(&self.dir) {
-                Ok(()) => return,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
+        // Gone at once, the usual case.
+        if remove(&self.dir).is_ok() {
+            return;
         }
+        // The kill is asynchronous: a directory with a dying member is busy for a moment.
+        let (dir, owned) = (self.dir.clone(), mark.to_string());
+        if cfg!(feature = "mut_rmdir_on_caller") {
+            return wait_removed(&dir, &owned);
+        }
+        REMOVING.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
+            .name("execd-rmdir".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                wait_removed(&dir, &owned);
+                REMOVING.fetch_sub(1, Ordering::SeqCst);
+            });
+        if let Err(e) = spawned {
+            REMOVING.fetch_sub(1, Ordering::SeqCst);
+            crate::log_warn!(
+                "a job's cgroup is left for the next start: no thread to remove it mark={mark} dir={}: {e}",
+                self.dir.display()
+            );
+        }
+    }
+}
+
+/// Removals still waiting on their own threads.
+static REMOVING: AtomicUsize = AtomicUsize::new(0);
+
+/// How often, and how many times, a busy cgroup is retried: a second in all.
+const REMOVE_EVERY: Duration = Duration::from_millis(5);
+const REMOVE_TRIES: u32 = 200;
+
+/// `rmdir`; a directory that is gone is removed.
+fn remove(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Retry until the cgroup is gone, or give up and say so. What is left is found again by the next
+/// start's [`sweep_orphans`].
+fn wait_removed(dir: &Path, mark: &str) {
+    let mut tries = 0;
+    while let Err(e) = remove(dir) {
+        tries += 1;
+        if tries == REMOVE_TRIES {
+            crate::log_warn!(
+                "cannot remove a job's cgroup; left for the next start mark={mark} dir={}: {e}",
+                dir.display()
+            );
+            return;
+        }
+        std::thread::sleep(REMOVE_EVERY);
+    }
+}
+
+/// Until no removal is waiting (each ends within about a second): a stop of execd, whose threads
+/// would otherwise die with the process and leave their cgroups.
+pub(crate) async fn removed() {
+    while REMOVING.load(Ordering::SeqCst) > 0 {
+        tokio::time::sleep(REMOVE_EVERY).await;
     }
 }
 
@@ -338,7 +397,7 @@ impl Drop for Watch {
 pub(crate) fn release(mark: &str) {
     let f = locked(registry()).remove(mark);
     if let Some(f) = f {
-        f.kill_and_remove();
+        f.kill_and_remove(mark);
     }
 }
 
@@ -364,8 +423,39 @@ impl Drop for Guard<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A one-shot's lease over a cgroup that stays busy (a file in the directory stands for a
+    /// member that will not leave): the drop, which runs on the runtime's only thread, returns at
+    /// once, and the removal goes on without it. Red under `mut_rmdir_on_caller`.
+    #[test]
+    fn dropping_a_lease_on_a_busy_cgroup_does_not_wait_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("job-x-busy");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
+        locked(registry()).insert(
+            "busy".to_string(),
+            Arc::new(Fence {
+                dir: dir.clone(),
+                changed: Arc::new(Wake::default()),
+                keeper: std::sync::atomic::AtomicI32::new(0),
+            }),
+        );
+        let t = std::time::Instant::now();
+        drop(Lease("busy"));
+        let held = t.elapsed();
+        assert!(held < Duration::from_millis(500), "the drop took {held:?}");
+        // It is still being removed: once it can go, it goes.
+        fs::remove_file(dir.join("cgroup.events")).unwrap();
+        fs::remove_file(dir.join("cgroup.kill")).unwrap();
+        while dir.exists() {
+            assert!(t.elapsed() < Duration::from_secs(1), "never removed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn a_name_carries_the_owner_and_the_mark() {

@@ -494,6 +494,11 @@ Each of the three costs that scales with the table is answered here:
 
 - **`list` is bounded** (`LIST_ENDED_MAX`, below), and a first sweep after a restart reaps a full table in 64 passes
   (`SWEEP_ACTIONS_MAX`), which leaves the ledger and the table empty and every reaped id answering `gone`/`404`.
+- **A ledger write that fails is retried** (`jobs::start_ledger_retry`), 100 ms later and then doubling to every 5 s, until
+  one succeeds, and is logged at ERROR each time. Without it the row waited for the next change of some job's life, and a
+  restart before that killed the job as unknown. What this does not cover: the start (or other change) still answers
+  as it did, so its caller is not told, and a restart while every retry still fails loses the change (`tests/cleanup.rs`,
+  red under `mut_ledger_no_retry`).
 - **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on a thread
   of its own (`proc::off_runtime`), one write per change of a job's life, and the change's own answer awaits it. What that keeps is
   the promise the inline write made — when a `start` answers, the file names the job; when a `remove` answers, it does not — and
@@ -819,20 +824,26 @@ holds one, so one pass runs and at most one is pending and any number of changes
 answers after it, and no lock is held across it.
 
 **An ended job's output** is synced by its supervisor after the last read of the spool and before the kernel's
-`GroupEmpty` step, off the runtime on a disk turn and under no lock: every file with bytes, the spool's directories, then
+`GroupEmpty` step, off the runtime, on a sync turn of its own (`OUTPUT_SYNCS`, 8: never a disk writer's, so an `fsync`
+a disk hangs stops no start) and under no lock: every file with bytes, the spool's directories, then
 the directories that name the spool, up to eight `fsync`s at once so they share journal commits. So no row, `list` or stream says ended before the output is on disk, and the log,
 which the kernel may write back at any moment, never holds an ended row ahead of its output. The cost is on the job's end
-alone (about 6 ms for a small job on the bench's NVMe), and `kill` and whatever else answers on the end waits with it. Two rows are outside this: a job
-a restarted execd finds already over is saved ended at once and its output synced after (a machine crash within
-milliseconds of that restart can cost output), and a sync that failed.
+alone (about 6 ms for a small job on the bench's NVMe), and `kill` and whatever else answers on the end waits with it.
 
-**A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`), never retried on the
-same pages (Linux may drop what a failed `fsync` could not write): the next change rewrites the whole table. A job whose
-output could not be synced still ends.
+**A job a restart finds over** (its processes died while no execd watched them) has output no one synced. The server
+answers that it ended at once, and the ledger keeps the row it had (`Job::unsynced`) until the output is synced, so the
+order is the same as above.
+
+**A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`). The ledger's is retried
+by the one retry that retries a failed write ("A ledger write that fails is retried"): the next attempt rewrites the whole table,
+never syncs the same pages again (Linux may drop what a failed `fsync` could not write), and the ledger is unsaved until
+a pass over the rewrite succeeds. A pass that panics is a pass that failed, and a sync thread that is gone is said at
+every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends.
 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
-execd starts (`crash_shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`
-and `mut_end_before_output_synced`.
+execd starts (`crash_shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
+`mut_end_before_output_synced`,
+`mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
 
 ### A job's output is a file; a shutdown leaves its groups (S1-S5)
 
@@ -1306,6 +1317,12 @@ each and a job's `trap` running on each.
   instance (`tail::Hub`), with the 5 s tick as the backstop for a watch that cannot be made, so an idle fenced job costs no
   wake-ups and an end follows the last exit by the kernel's notification, not a scan. `fenced` reads the job's own record, so
   a job adopted after a restart whose cgroup is gone reports `false` from then on and falls back to the scan.
+  **Removal never waits on the caller's thread** (`Fence::kill_and_remove`): one `rmdir` is tried at once, and a cgroup
+  that is still busy (a dying member) is retried for about a second on a thread of its own. This matters because a
+  one-shot's lease is dropped on the runtime's only thread. A give-up is logged with the job's mark, and the next
+  start's orphan sweep finds the cgroup (with a ledger). A stop of execd waits for the removals in flight.
+  **A spool that cannot be removed** is logged with its mark and stays under it, where the next start's sweep
+  (`Spool::retain`) tries again (`tests/cleanup.rs`).
 - **The end of a job.** (An unfenced job; a fenced job's end is its cgroup's, above.) A job ends when its group is gone _and_ no live process carries its mark (`proc::job_gone`, and
   `job_gone_owned` for a job this server spawned). The mark is read from `/proc/<pid>/environ`, one `openat` and one read per
   process on the box: measured at 679 file opens of a 13.0 ms cycle over 329 processes, 1 483 and 28.7 ms over 731, while

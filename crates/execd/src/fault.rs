@@ -24,7 +24,8 @@
 //! `kill`'s processes are gone, and the answer is not yet made: the id can be removed and started again meanwhile) and
 //! `journal_before_record=<file>` ([`park_blocking`]: a tail's batch that has pushed a chunk's bytes into the ring waits before it
 //! writes the job's journal), `output_sync=<file>` ([`park_blocking`]: an ended job's output sync waits before it starts),
-//! `sync=eio` (every `fsync` of the ledger and of a job's output fails) and `crash_shadow=<dir>` ([`synced`]: what each `fsync`
+//! `sync=eio` (every `fsync` of the ledger and of a job's output fails), `ledger_sync=eio` or `ledger_sync=panic` (only the
+//! ledger's sync thread's pass does) and `crash_shadow=<dir>` ([`synced`]: what each `fsync`
 //! made durable is copied to `<dir>`, so a test can rebuild what a power loss would leave; a process kill keeps the page cache,
 //! so it cannot show that).
 
@@ -50,6 +51,16 @@ pub(crate) fn at(point: &str) -> Option<String> {
 pub(crate) fn sync_fails() -> std::io::Result<()> {
     match at("sync") {
         Some(_) => Err(std::io::Error::other("injected sync fault")),
+        None => Ok(()),
+    }
+}
+
+/// The `ledger_sync=eio` and `ledger_sync=panic` faults: the sync thread's pass fails, and no other sync does.
+#[allow(clippy::panic)] // the fault is the panic
+pub(crate) fn ledger_sync_fails() -> std::io::Result<()> {
+    match at("ledger_sync").as_deref() {
+        Some("panic") => panic!("injected sync panic"),
+        Some(_) => Err(std::io::Error::other("injected ledger sync fault")),
         None => Ok(()),
     }
 }
@@ -137,6 +148,10 @@ pub(crate) fn park_blocking(point: &str) {
     let Some(hold) = at(point) else { return };
     crate::log_debug!("fault parked point={point}");
     if std::path::Path::new(&hold).exists() {
+        // Each one that waits, for a test that needs a number of them.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::write(format!("{hold}.parked-{n}"), b"");
         let _ = std::fs::write(format!("{hold}.parked"), b"");
     }
     let until = std::time::Instant::now() + PARK_MAX;

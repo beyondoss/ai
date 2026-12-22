@@ -283,3 +283,105 @@ async fn a_failed_sync_is_loud() {
     })
     .await;
 }
+
+/// A job a restart finds over has output no one synced: the server answers for it at once, and no row that
+/// says so is durable until the output is. Red under `mut_recover_saves_before_output_synced`.
+#[tokio::test]
+async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
+    let m = Machine::new();
+    let mut first = m.boot("boot-a");
+    let a = SocketAddr::V4(first.addr);
+    let pgid = start(a, "done", "printf hello; exec sleep 30").await;
+    while output(a, "done").await != b"hello" {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eventually("the running row is durable", || {
+        m.surviving_rows().get("done").is_some_and(|p| p == "running")
+    })
+    .await;
+    // execd dies and then the job: the page cache is kept, the output is not synced.
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    kill_group(pgid);
+    eventually("the job is gone", || {
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid), None).is_err()
+    })
+    .await;
+
+    let hold: PathBuf = m.ctl.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    m.faults(&format!("output_sync={}\n", hold.display()));
+    let second = m.boot("boot-a");
+    let a = SocketAddr::V4(second.addr);
+    assert_eq!(listed(a, "done").await.unwrap().0, "ended");
+    let parked = m.ctl.path().join("hold.parked");
+    eventually("the output sync is held", || parked.exists()).await;
+    let other = start(a, "other", "sleep 30").await;
+    eventually("the other job is durable", || {
+        m.surviving_rows().contains_key("other")
+    })
+    .await;
+    assert_eq!(m.surviving_rows()["done"], "running");
+
+    fs::remove_file(&hold).unwrap();
+    eventually("the end is durable", || {
+        m.surviving_rows()["done"] == "ended"
+    })
+    .await;
+    m.crash(second);
+    kill_group(other);
+    let third = m.boot("boot-b");
+    let a = SocketAddr::V4(third.addr);
+    assert_eq!(output(a, "done").await, b"hello");
+    assert_eq!(listed(a, "done").await.unwrap().0, "ended");
+}
+
+/// Output syncs that hang, as many as run at once, do not hold up a start. Red under
+/// `mut_output_sync_holds_disk_turn`.
+#[tokio::test]
+async fn hung_output_syncs_do_not_hold_up_a_start() {
+    let m = Machine::new();
+    let hold: PathBuf = m.ctl.path().join("hold");
+    fs::write(&hold, b"").unwrap();
+    m.faults(&format!("output_sync={}\n", hold.display()));
+    let execd = m.boot("boot-a");
+    let a = SocketAddr::V4(execd.addr);
+    for i in 0..8 {
+        start(a, &format!("e{i}"), "sleep 1; printf x").await;
+    }
+    eventually("eight output syncs are held", || {
+        (0..8).all(|n| m.ctl.path().join(format!("hold.parked-{n}")).exists())
+    })
+    .await;
+    // Less than the longest the fault holds a sync (5 s).
+    let late = tokio::time::timeout(Duration::from_secs(2), start(a, "late", "true")).await;
+    fs::remove_file(&hold).unwrap();
+    late.expect("the start waited for a hung sync");
+}
+
+/// The ledger's sync failing, or panicking, is logged and made good with no other change to wait for. Red
+/// under `mut_ledger_no_retry`.
+#[tokio::test]
+async fn a_failed_ledger_sync_is_made_again_without_another_change() {
+    for fault in ["eio", "panic"] {
+        let m = Machine::new();
+        m.faults(&format!("ledger_sync={fault}\n"));
+        let execd = m.boot("boot-a");
+        let a = SocketAddr::V4(execd.addr);
+        let live = start(a, "live", "exec sleep 30").await;
+        let log = execd.dir.path().join("execd.log");
+        eventually("the failed sync is logged", || {
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("cannot sync the jobs ledger")
+        })
+        .await;
+        assert!(!m.surviving_rows().contains_key("live"));
+        m.faults("");
+        eventually("the row is durable", || {
+            m.surviving_rows().get("live").is_some_and(|p| p == "running")
+        })
+        .await;
+        kill_group(live);
+    }
+}
