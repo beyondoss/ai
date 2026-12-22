@@ -1,6 +1,6 @@
 # Simulating execd
 
-Status: design, not built. This is the reference for how execd is tested against orderings and failures nobody
+Status: the pure half is built (`crates/execd-sim`); the director is not. This is the reference for how execd is tested against orderings and failures nobody
 wrote a test for: what each layer owns, how they fit, and what keeps them honest as execd changes.
 
 ## The problem

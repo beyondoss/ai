@@ -4,7 +4,7 @@
 mod support;
 
 use execd_sim::history::{
-    Answer, Event, Fault, FileKind, Leftover, Meta, Op, PointFault, Row, Witness,
+    Answer, Chunk, Event, Fault, FileKind, Leftover, Line, Meta, Op, PointFault, Row, Witness,
 };
 use execd_sim::oracle::Promise::{P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12};
 use support::*;
@@ -631,4 +631,250 @@ fn p10_across_a_power_loss() {
     // On the disk: a change the sync covered, and a keyed start's claim.
     assert!(gone(None, true, true).broke(P10));
     assert!(gone(Some("k"), false, true).broke(P10));
+}
+
+#[test]
+fn p2_a_wipe_stops_every_job_of_its_scope() {
+    for (alive, holds) in [(&[][..], true), (&[10][..], false)] {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.ran("r1", 10);
+        h.call(Op::Wipe, stopped(&[]));
+        h.settle(&[("r1", alive)], &[]);
+        if holds { h.holds() } else { h.breaks(P2) }
+    }
+}
+
+fn exec(h: &mut H, run: &str, data: &str, code: Option<i32>) {
+    h.call(
+        Op::Exec {
+            run: run.into(),
+            stream: false,
+        },
+        Answer::Ran {
+            code,
+            chunks: vec![Chunk {
+                stderr: false,
+                data: data.into(),
+            }],
+        },
+    );
+}
+
+fn command(data: &str, code: Option<i32>) -> H {
+    let mut h = H::default();
+    h.ran("x", 10);
+    h.wrote("x", "out\n");
+    h.exited("x", 0);
+    exec(&mut h, "x", data, code);
+    h.settle(&[], &[]);
+    h
+}
+
+#[test]
+fn p3_and_p11_a_command_answers_its_own_output_and_status() {
+    command("out\n", Some(0)).holds();
+    command("ou", None).holds();
+    command("ou", Some(0)).breaks(P3);
+    command("other", None).breaks(P3);
+    command("out\n", Some(1)).breaks(P11);
+}
+
+#[test]
+fn p4_a_command_runs_once() {
+    let mut h = command("out\n", Some(0));
+    h.ran("x", 11);
+    h.breaks(P4);
+}
+
+fn logged(lines: &[&str]) -> H {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.wrote("r1", "one\ntwo\nthree\n");
+    let lines = lines
+        .iter()
+        .map(|text| Line {
+            run: "r1".into(),
+            stderr: false,
+            text: (*text).into(),
+        })
+        .collect();
+    h.call(Op::Logs, Answer::Lines(lines));
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h
+}
+
+#[test]
+fn p3_logs_are_lines_the_job_wrote_in_order() {
+    logged(&["ne", "three"]).holds();
+    logged(&["two", "one"]).breaks(P3);
+    logged(&["one", "one"]).breaks(P3);
+    logged(&["onetwo"]).breaks(P3);
+}
+
+fn after_two_writes(op: Op, answer: Answer) -> H {
+    let mut h = H::default();
+    h.write("d/f", "old;");
+    h.write("d/f", "newer;");
+    h.call(op, answer);
+    h.settle(&[], &[]);
+    h
+}
+
+#[test]
+fn p5_a_stat_a_list_a_search_and_an_archive_are_reads() {
+    let stat = || Op::Stat { path: "d/f".into() };
+    after_two_writes(stat(), Answer::Size(Some(6))).holds();
+    after_two_writes(stat(), Answer::Size(Some(4))).breaks(P5);
+    after_two_writes(stat(), Answer::Size(None)).breaks(P5);
+
+    let list = || Op::ListDir { path: "d".into() };
+    after_two_writes(list(), Answer::Paths(vec!["d/f".into(), "d/other".into()])).holds();
+    after_two_writes(list(), Answer::Paths(Vec::new())).breaks(P5);
+
+    let search = || Op::Search {
+        path: "d".into(),
+        query: "old;".into(),
+    };
+    after_two_writes(search(), Answer::Paths(Vec::new())).holds();
+    after_two_writes(search(), Answer::Paths(vec!["d/f".into()])).breaks(P5);
+
+    let archive = || Op::ReadArchive { path: "d".into() };
+    let files = |v: &str| Answer::Files(vec![("d/f".into(), v.into())]);
+    after_two_writes(archive(), files("newer;")).holds();
+    after_two_writes(archive(), files("old;")).breaks(P5);
+}
+
+fn refused(code: u16) -> Answer {
+    Answer::Error {
+        code,
+        changed: Vec::new(),
+        later: Vec::new(),
+    }
+}
+
+#[test]
+fn p7_and_p11_a_retired_server_is_shut_until_it_is_reopened() {
+    let idle = Answer::Retired { idle: true };
+    let mut h = H::default();
+    h.call(Op::Retire, idle.clone());
+    h.call(Op::List, refused(503));
+    h.call(Op::Reopen, Answer::Ok);
+    h.call(Op::List, Answer::Rows(Vec::new()));
+    h.settle(&[], &[]);
+    h.holds();
+
+    // Served while shut.
+    let mut h = H::default();
+    h.call(Op::Retire, idle.clone());
+    h.call(Op::List, Answer::Rows(Vec::new()));
+    h.settle(&[], &[]);
+    h.breaks(P11);
+
+    // Still shut after a reopen, and after calm with no commit.
+    let mut h = H::default();
+    h.call(Op::Retire, idle.clone());
+    h.call(Op::Reopen, Answer::Ok);
+    h.call(Op::List, refused(503));
+    h.settle(&[], &[]);
+    h.breaks(P7);
+    let mut h = H::default();
+    h.call(Op::Retire, idle.clone());
+    h.settle(&[], &[]);
+    h.call(Op::List, refused(503));
+    h.breaks(P7);
+
+    // Idle with a command under way.
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.call(Op::Retire, idle);
+    h.settle(&[("r1", &[10])], &[("r1", None)]);
+    h.breaks(P11);
+}
+
+#[test]
+fn p9_no_operation_reaches_another_scopes_job() {
+    let ops = [
+        Op::Get { run: "r1".into() },
+        Op::Signal {
+            run: "r1".into(),
+            signal: "SIGHUP".into(),
+        },
+        Op::CloseInput { run: "r1".into() },
+    ];
+    for op in ops {
+        let answer = match op {
+            Op::Get { .. } => Answer::Rows(Vec::new()),
+            _ => Answer::Ok,
+        };
+        for (scope, holds) in [("a", true), ("b", false)] {
+            let mut h = H::default();
+            h.start("r1", None);
+            h.call_as(scope, op.clone(), answer.clone());
+            h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+            if holds { h.holds() } else { h.breaks(P9) }
+        }
+    }
+}
+
+fn signalled(signal: &str, caught: &str, alive: &[u32]) -> H {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.ran("r1", 10);
+    h.call(
+        Op::Signal {
+            run: "r1".into(),
+            signal: signal.into(),
+        },
+        Answer::Ok,
+    );
+    if !caught.is_empty() {
+        h.saw(Witness::Caught {
+            run: "r1".into(),
+            signal: caught.into(),
+        });
+    }
+    h.settle(
+        &[("r1", alive)],
+        &[("r1", alive.is_empty().then_some(0).or(None))],
+    );
+    h
+}
+
+#[test]
+fn p11_a_signal_lands_and_no_other() {
+    signalled("SIGHUP", "SIGHUP", &[10]).holds();
+    signalled("SIGHUP", "SIGINT", &[10]).breaks(P11);
+    signalled("SIGKILL", "", &[]).holds();
+    signalled("SIGKILL", "", &[10]).breaks(P11);
+}
+
+fn input(close: bool, received: &str) -> H {
+    let mut h = H::default();
+    h.start("r1", None);
+    h.call(
+        Op::Input {
+            run: "r1".into(),
+            data: "abc".into(),
+        },
+        Answer::Ok,
+    );
+    if close {
+        h.call(Op::CloseInput { run: "r1".into() }, Answer::Ok);
+    }
+    h.saw(Witness::Received {
+        run: "r1".into(),
+        data: received.into(),
+    });
+    h.saw(Witness::InputEnded { run: "r1".into() });
+    h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+    h
+}
+
+#[test]
+fn p11_input_ends_only_when_closed_and_after_what_was_accepted() {
+    input(true, "abc").holds();
+    input(true, "ab").breaks(P11);
+    input(false, "abc").breaks(P11);
 }

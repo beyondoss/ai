@@ -1,0 +1,169 @@
+//! One thing goes wrong: every operation, every point it reaches, every fault that point allows, and
+//! every fault from outside, one plan each.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::history::{Fault, PointFault};
+use crate::ops::OpKind;
+use crate::plan::{After, ClientFault, Plan};
+use crate::scaffold::{Build, CLOCK_STEP_SECS, PAUSE_MS};
+
+/// Every point execd has, and the words each allows.
+pub type PointTable = BTreeMap<String, BTreeSet<PointFault>>;
+
+/// The points each operation was seen to reach, as a first run records them.
+pub type Reach = BTreeMap<OpKind, BTreeSet<String>>;
+
+/// A fault at no point of execd, timed by an operation's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Outside {
+    ClientLeaves,
+    SlowReader,
+    KillExecd,
+    RestartExecd,
+    PauseExecd,
+    PowerLoss,
+    StepClock,
+}
+
+impl Outside {
+    pub const ALL: [Self; 7] = [
+        Self::ClientLeaves,
+        Self::SlowReader,
+        Self::KillExecd,
+        Self::RestartExecd,
+        Self::PauseExecd,
+        Self::PowerLoss,
+        Self::StepClock,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ClientLeaves => "client_leaves",
+            Self::SlowReader => "slow_reader",
+            Self::KillExecd => "kill_execd",
+            Self::RestartExecd => "restart_execd",
+            Self::PauseExecd => "pause_execd",
+            Self::PowerLoss => "power_loss",
+            Self::StepClock => "step_clock",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strike {
+    At { point: String, fault: PointFault },
+    Outside(Outside),
+}
+
+/// One operation and the one thing that goes wrong with it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Combo {
+    pub op: OpKind,
+    pub strike: Strike,
+}
+
+pub(crate) fn word(fault: PointFault) -> &'static str {
+    match fault {
+        PointFault::Hold => "hold",
+        PointFault::Fail => "fail",
+        PointFault::Full => "full",
+        PointFault::Partial => "partial",
+        PointFault::Die => "die",
+        PointFault::Leave => "leave",
+    }
+}
+
+impl fmt::Display for Combo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.strike {
+            Strike::At { point, fault } => {
+                write!(f, "{}@{point}:{}", self.op.name(), word(*fault))
+            }
+            Strike::Outside(o) => write!(f, "{}!{}", self.op.name(), o.name()),
+        }
+    }
+}
+
+/// Every combination, in an order that depends on the two inputs alone. A point the table does not
+/// name adds nothing: see [`unswept`].
+pub fn combos(table: &PointTable, reach: &Reach) -> Vec<Combo> {
+    let mut all = Vec::new();
+    for &op in OpKind::ALL {
+        for point in reach.get(&op).into_iter().flatten() {
+            for &fault in table.get(point).into_iter().flatten() {
+                let strike = Strike::At {
+                    point: point.clone(),
+                    fault,
+                };
+                all.push(Combo { op, strike });
+            }
+        }
+        all.extend(Outside::ALL.map(|o| Combo {
+            op,
+            strike: Strike::Outside(o),
+        }));
+    }
+    all
+}
+
+/// Where the two inputs do not meet: points no operation reached, and points reached that the table
+/// does not name. Either is a gap in the sweep.
+pub fn unswept(table: &PointTable, reach: &Reach) -> (Vec<String>, Vec<String>) {
+    let reached: BTreeSet<&String> = reach.values().flatten().collect();
+    let never = table.keys().filter(|p| !reached.contains(p)).cloned();
+    let unknown = reached.iter().filter(|p| !table.contains_key(**p));
+    (never.collect(), unknown.map(|p| (**p).clone()).collect())
+}
+
+/// The combinations whose name is not in `ran`.
+pub fn missing<'c>(combos: &'c [Combo], ran: &BTreeSet<String>) -> Vec<&'c Combo> {
+    combos
+        .iter()
+        .filter(|c| !ran.contains(&c.to_string()))
+        .collect()
+}
+
+/// The client of the operation under test, and of the one asked while it is held.
+const TESTED: u32 = 1;
+const BYSTANDER: u32 = 2;
+
+/// The plan that strikes `combo` once.
+pub fn plan(combo: &Combo) -> Plan {
+    let mut b = Build::default();
+    let op = b.op(combo.op);
+    if combo.strike == Strike::Outside(Outside::SlowReader) {
+        b.client(TESTED, ClientFault::ReadsSlowly);
+    }
+    let call = b.call(TESTED, Vec::new(), op);
+    match &combo.strike {
+        Strike::At { point, fault } => {
+            b.inject(call, point, *fault);
+            if *fault == PointFault::Hold {
+                // Something that shares nothing with it must still be answered.
+                let after = vec![After::Reached {
+                    point: point.clone(),
+                    step: call,
+                }];
+                let other = b.call(BYSTANDER, after, crate::history::Op::List);
+                b.release(call, point, &[other]);
+            }
+        }
+        Strike::Outside(o) => match o {
+            Outside::SlowReader => {}
+            Outside::ClientLeaves => b.leave(call, TESTED),
+            Outside::KillExecd => b.outside(call, Fault::KillExecd),
+            Outside::RestartExecd => b.outside(call, Fault::RestartExecd),
+            Outside::PauseExecd => b.outside(call, Fault::PauseExecd { ms: PAUSE_MS }),
+            Outside::PowerLoss => b.outside(call, Fault::PowerLoss),
+            Outside::StepClock => b.outside(
+                call,
+                Fault::StepClock {
+                    secs: CLOCK_STEP_SECS,
+                },
+            ),
+        },
+    }
+    b.finish(0)
+}
