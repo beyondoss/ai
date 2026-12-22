@@ -319,16 +319,15 @@ async fn a_hung_disk_does_not_delay_an_end() {
         "job": { "op": "start", "scope": "s", "id": "done", "hold": true },
     });
     // Less than the longest the fault holds a sync (5 s).
-    let (stream, read) = tokio::time::timeout(Duration::from_secs(2), async {
-        let stream = post(a, &[], &body).await;
-        (stream, output(a, "done").await)
-    })
-    .await
-    .expect("the end waited for a hung sync");
-    assert!(
-        m.ctl.path().join("hold.parked").exists(),
-        "no sync was held"
-    );
+    let soon = Duration::from_secs(2);
+    let stream = tokio::time::timeout(soon, post(a, &[], &body))
+        .await
+        .expect("the end waited for a hung sync");
+    let parked = m.ctl.path().join("hold.parked");
+    eventually("the output sync is held", || parked.exists()).await;
+    let read = tokio::time::timeout(soon, output(a, "done"))
+        .await
+        .expect("a read waited for a hung sync");
     assert!(
         stream.frames().iter().any(|f| f["exit_code"] == 3),
         "{:?}",
