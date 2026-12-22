@@ -707,6 +707,7 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
             run: "r1".into(),
             stderr: false,
             text: (*text).into(),
+            after_exit: false,
         })
         .collect();
     h.call(Op::Logs { tail }, Answer::Lines(lines));

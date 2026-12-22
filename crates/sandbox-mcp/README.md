@@ -41,12 +41,13 @@ session, with 3 scenarios reported `unsupported` (those that need frames, or a s
 | `job_list`    | jobs and their state: `running`, `exited`, `ended`, `lost`; `code`, and `signal` when a signal killed the job                                                                                                                                                                              |
 | `job_output`  | a job's output from an offset; follow it by passing back `next_offset`; `encoding` as for `read_file`                                                                                                                                                                                      |
 | `job_attach`  | wait for a job to end and return its output from an offset; `mark` (from `job_start` or `job_list`) makes a job that reused the id not found; `output: false` only reports how it ended                                                                                                    |
-| `job_logs`    | the named jobs' output as lines merged by time, with a `cursor` to resume with no gap or repeat; `gap` events say how many bytes the sandbox no longer held; `follow_ms` waits for new lines                                                                                               |
+| `job_logs`    | the jobs' output as one list in time order, with a `cursor` to resume with no gap or repeat; `gap` events say how many bytes the sandbox no longer held; `follow_ms` waits for new lines                                                                                                   |
 | `job_remove`  | delete ended jobs; `marks` (`{id: mark}`) leaves a job of another mark alone and reports `running` and `mismatch`                                                                                                                                                                          |
 | `job_kill`    | SIGTERM, a grace, SIGKILL; `remove` also deletes the job                                                                                                                                                                                                                                   |
 
-`job_logs` reads lines, not bytes: its sources are the scope's named jobs (`job_start` with `name`; each start of a name is the
-next `run`). A call returns `lines`, `events` (`started`, `gap` with `bytes`, `exited`), `cursor` and `more`. Pass `cursor` back to
+`job_logs` reads lines, not bytes: its sources are the scope's jobs (`job_start` with `name`; each start of a name is the
+next `run`; an unnamed job is listed under its id). A call returns `entries` (`line`, `started`, `gap` with `bytes`,
+`exited`), `cursor` and `more`. Pass `cursor` back to
 continue: the answer only counts what a cursor frame covered, so a dropped connection repeats nothing and skips nothing. A call is
 bounded (`limit` lines, default 200, at most 1000, and about 128 KiB of text); `follow_ms` (at most 120000) keeps waiting for new
 lines once caught up. It reads only the `scope` it is given: another scope's jobs are never returned, and a cursor from another

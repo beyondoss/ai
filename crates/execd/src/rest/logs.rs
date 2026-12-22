@@ -2,20 +2,21 @@
 //!
 //! There is one reader: [`crate::jobs`]'s `logs` op (`jobs/logs.rs`). This handler turns the query into the
 //! request the RPC would have read, runs it through [`crate::jobs::serve`], and gathers the frames it streams
-//! into `{lines, events, cursor, more}`. The merge, the filters, the cursor, the gap and the `exited` event are
-//! the RPC's; nothing is decided here beyond the bounds of one document.
+//! into `{entries, cursor, more}`, `entries` being the frames in the order they came. The order, the filters, the
+//! cursor and what an entry says are the RPC's; nothing is decided here beyond the bounds of one document.
 //!
-//! **The cursor** is the RPC's: the cursor frame after a batch names exactly what the batch gave, so a line or
-//! event that arrived after the last cursor frame is dropped, never returned, and the next read from `cursor`
-//! gives it (no gap, no duplicate). `follow_ms` is a long poll: the read waits up to that long for the first
-//! batch that has a line or an event, and answers at once with it; with nothing it answers empty, with the
-//! cursor it was given. `more` is true when the answer stopped at `limit` or at [`MAX_BYTES`]: read again from `cursor`.
+//! **The cursor** is the RPC's: the cursor frame after a batch names exactly what the batch gave, so an entry
+//! that arrived after the last cursor frame is dropped, never returned, and the next read from `cursor` gives it
+//! (no gap, no duplicate). `follow_ms` is a long poll: the read waits up to that long for the first batch that
+//! has an entry, and answers at once with it; with nothing it answers empty, with the cursor it was given. `more`
+//! is true when the answer stopped at `limit` or at [`MAX_BYTES`]: read again from `cursor`.
 //!
-//! `tail=N` answers the newest N lines and a cursor after them, in one document whatever its size (`more` is
-//! false); it takes neither `cursor` nor `limit`, and `follow_ms` waits only if the tail is empty.
+//! `tail=N` answers the newest N lines, the entries among them, and a cursor after them, in one document; it
+//! takes neither `cursor` nor `limit`, and `follow_ms` waits only if the tail is empty. A tail cut by its byte
+//! cap says `more: true` and `before`, where it begins. No parameter takes `before` yet.
 //!
-//! The request's scope is its own (`scope`, default `""`). `all_scopes=true` reads every scope's named jobs, each
-//! line and event carrying its `scope`: the one read of another scope there is, allowed only by the embedder's
+//! The request's scope is its own (`scope`, default `""`). `all_scopes=true` reads every scope's jobs, each
+//! entry carrying its `scope`: the one read of another scope there is, allowed only by the embedder's
 //! [`crate::Options::log_grant`] for this request's headers (else `403`), and not with `scope`.
 
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ const DEFAULT_LIMIT: u64 = 1000;
 const MAX_LIMIT: u64 = 10_000;
 /// The longest `follow_ms`: under every idle limit of a connection (`execd_wire::HEARTBEAT_MS` is its beat).
 const MAX_FOLLOW_MS: u64 = 60_000;
-/// A document stops at the first cursor frame past this many bytes of lines and events.
+/// A document stops at the first cursor frame past this many bytes of entries.
 const MAX_BYTES: usize = 4 << 20;
 
 pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
@@ -69,27 +70,20 @@ fn refusal(status: u16, doc: &Value) -> ApiError {
     }
 }
 
-/// The frames a read has committed (a cursor frame followed them) and those still waiting for theirs.
+/// The frames a read has committed (a cursor frame followed them), or still waiting for theirs.
 #[derive(Default)]
 struct Frames {
-    lines: Vec<Value>,
-    events: Vec<Value>,
+    entries: Vec<Value>,
     bytes: usize,
 }
 
-impl Frames {
-    fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.events.is_empty()
-    }
-}
-
 async fn run(call: &Call) -> Result<Resp, ApiError> {
-    let q = Query::parse(
+    let (q, jobs) = Query::parse_repeating(
         call.parts.uri.query(),
         &[
             "scope",
             "all_scopes",
-            "name",
+            "job",
             "run",
             "stream",
             "contains",
@@ -98,6 +92,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "tail",
             "follow_ms",
         ],
+        "job",
     )?;
     let limit = number(&q, "limit")?.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 || limit > MAX_LIMIT {
@@ -148,8 +143,8 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     if let Some(n) = tail {
         job["tail"] = json!(n);
     }
-    if let Some(n) = q.get("name") {
-        job["names"] = json!([n]);
+    if !jobs.is_empty() {
+        job["names"] = json!(jobs);
     }
     for (key, member) in [
         ("run", None),
@@ -176,6 +171,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     let (mut done, mut pending) = (Frames::default(), Frames::default());
     let mut cursor = q.get("cursor").map(str::to_owned);
     let mut more = false;
+    let mut before = None;
     // Until a tail's one cursor frame: the tail is whole in one document, and the wait does not cut its scan.
     let mut tailing = tail.is_some();
     let mut buf: Vec<u8> = Vec::new();
@@ -204,8 +200,11 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             }
             if let Some(c) = frame.get("cursor").and_then(Value::as_str) {
                 cursor = Some(c.to_owned());
-                done.lines.append(&mut pending.lines);
-                done.events.append(&mut pending.events);
+                if let Some(b) = frame.get("before").and_then(Value::as_str) {
+                    before = Some(b.to_owned());
+                    more = true;
+                }
+                done.entries.append(&mut pending.entries);
                 done.bytes += pending.bytes;
                 pending.bytes = 0;
                 if !std::mem::take(&mut tailing) && done.bytes >= MAX_BYTES {
@@ -213,35 +212,33 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                     break 'read;
                 }
                 // A long poll answers with the first batch that has something.
-                if deadline.is_some() && !done.is_empty() {
+                if deadline.is_some() && !done.entries.is_empty() {
                     break 'read;
                 }
-            } else if frame.get("line").is_some() {
+            } else if frame.get("type").is_some() {
                 pending.bytes += raw.len();
-                pending.lines.push(frame);
-            } else if frame.get("event").is_some() {
-                pending.bytes += raw.len();
-                pending.events.push(frame);
+                pending.entries.push(frame);
             }
             // `{}` is the heartbeat.
         }
     }
     // The stream ended (not a wait that ran out) with frames no cursor followed: the op broke its contract.
-    if deadline.is_none() && !pending.is_empty() {
+    if deadline.is_none() && !pending.entries.is_empty() {
         return Err(ApiError::new(
             500,
             "internal_error",
             "the logs op ended without a cursor for its last frames",
         ));
     }
-    more |= tail.is_none() && done.lines.len() as u64 >= limit;
-    Ok(json_ok(
-        200,
-        &json!({
-            "lines": done.lines,
-            "events": done.events,
-            "cursor": cursor,
-            "more": more,
-        }),
-    ))
+    let lines = done.entries.iter().filter(|e| e["type"] == "line").count() as u64;
+    more |= tail.is_none() && lines >= limit;
+    let mut page = json!({
+        "entries": done.entries,
+        "cursor": cursor,
+        "more": more,
+    });
+    if let Some(b) = before {
+        page["before"] = json!(b);
+    }
+    Ok(json_ok(200, &page))
 }

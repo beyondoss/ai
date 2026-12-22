@@ -429,34 +429,49 @@ HTTP/1.1 400 Bad Request
 
 ## Read a scope's logs
 
-`GET /v1/logs` reads the output of the scope's named jobs (`name` at start) as lines, merged by time. Resume with the answer's `cursor`:
-every line comes once, none twice, none skipped.
+`GET /v1/logs` reads the output of the scope's jobs as one list of `entries` in time order. Resume with the answer's
+`cursor`: every entry comes once, none twice, none skipped.
 
 ```sh
-c "$H/v1/logs?scope=s&name=web&limit=100"
+c "$H/v1/logs?scope=s&job=web&limit=100"
 ```
 
 ```
-{"cursor":"eyJ2IjoyLCJqIjp7...","events":[{"event":"started","name":"web","run":1}],"lines":[{"t":"2026-12-21T17:00:00.000000000Z","name":"web","run":1,"stream":"stdout","offset":0,"line":"listening"}],"more":false}
+{"cursor":"eyJ2IjozLCJrIjpb...","entries":[
+  {"type":"started","t":"2026-12-22T17:00:00.000000000Z","job":"web","run":1},
+  {"type":"line","t":"2026-12-22T17:00:00.104000000Z","job":"web","run":1,"stream":"stdout","offset":0,"line":"listening"},
+  {"type":"exited","t":"2026-12-22T17:00:02.311000000Z","job":"web","run":1,"code":1}],"more":false}
 ```
 
-`name`, `run`, `stream` (`stdout`, `stderr`, `both`) and `contains` select. `limit` is 1000 by default and at most 10000; `more:true` means the
-answer stopped at it, so read again from `cursor`. `follow_ms=N` waits up to N ms (at most 60000) for the next line or event and answers at
-once with it; with nothing it answers empty and the cursor you sent. A `gap` event says how many bytes the ring dropped before the first
-line you were given, once. A `cursor` that is not a position of these jobs is `409 conflict` (or `400` if it is not one this route gave).
+`type` is `line`, `started`, `exited` (with `code`, and `signal` when one killed it) or `gap` (with `bytes`, how much
+was dropped before the next line). A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
+identifies the line. A line over 64 KiB comes as parts, each with its own `offset`, all but the last with
+`"partial":true`. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
+not kept, so it is not here.
 
-`tail=N` (1 to 10000) answers the newest N lines and a cursor after them: the first read of a log view. It never
-holds more than 4 MiB of line text, so very long lines can make it fewer than N. Read on from
-`cursor` for what came after. It takes neither `cursor` nor `limit`, and the whole tail is one document (`more` is
-false). `name`, `run`, `stream` and `contains` apply first, so N counts lines that pass them. `started` and `exited` are said
-only of a job with a line in the tail (an end already reached by another is never said); a `gap` is said only if the tail reaches it.
+`job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `contains` select. `limit` counts lines,
+1000 by default and at most 10000; `more:true` means the answer stopped early, so read again from `cursor`. `follow_ms=N`
+waits up to N ms (at most 60000) for the next entry; with nothing it answers empty and the cursor you sent. A `cursor` belongs to its
+query: send it with the same `scope` or `all_scopes`, `job`s (in any order), `run`, `stream` and `contains` (`limit` and
+`follow_ms` may differ). With other filters it is `400 cursor_query_mismatch`: start again without it. One that is not a
+position of these jobs is `409 conflict` (or `400` if it is not one this route gave).
+
+Entries are in time order, with one exception: a line that ends after later entries were already given (a prompt with no
+newline, completed late) comes when it ends, with its own earlier `t`. One case repeats entries: if execd could not
+write a job's times to disk (a full disk) and was then restarted, a cursor may give that job's output again. It never
+skips it.
+
+`tail=N` (1 to 10000) answers the newest N lines, the entries among them (up to now), and a cursor after them: the first
+read of a log view. With fewer than N lines it is everything kept. It gives at most 4 MiB of line text; when that cuts
+it short, `more` is true and `before` says where the answer begins (no parameter takes it yet). It takes neither `cursor`
+nor `limit`.
 
 ```sh
-c "$H/v1/logs?scope=s&name=web&tail=200"
+c "$H/v1/logs?scope=s&job=web&tail=200"
 ```
 
-`all_scopes=true` (no `scope`) reads every scope's named jobs, each line and event carrying its `scope`. It is `403`
-unless the embedder's `log_grant` allows this request.
+`all_scopes=true` (no `scope`) reads every scope's jobs, each entry carrying its `scope`. It is `403` unless the
+embedder's `log_grant` allows this request.
 
 ## Files
 

@@ -130,7 +130,7 @@ points! {
     TimesCreate "times.create" EFFECT Blocking "times.rs: a time index made";
     TimesWrite "times.write" WRITE Blocking "times.rs: its bytes, whole";
     TimesRename "times.rename" EFFECT Blocking "times.rs: renamed over";
-    TimesUnlink "times.unlink" EFFECT Blocking "times.rs: a temporary removed";
+    TimesUnlink "times.unlink" EFFECT Blocking "times.rs: a temporary removed, or an index the disk refused";
     TimesAppend "times.append" WRITE Blocking "times.rs: a record appended";
     SpoolMkdir "spool.mkdir" EFFECT Blocking "spool.rs: a directory of the spool";
     SpoolCreate "spool.create" EFFECT Blocking "spool.rs: a job's output file";

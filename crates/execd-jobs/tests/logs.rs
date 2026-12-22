@@ -5,9 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, INDEX_GAP_NS, Key, NameStart, TAIL_BYTES, cursor_resume, demoted_by, gap_cuts,
-    index_cover, index_load, index_push, mark_raise, mark_restore, mark_take, merge_lt, merge_pick,
-    name_start, retain_admit, tail_gap, tail_holds,
+    Cursor, EXITED, GAP, HINTS, INDEX_GAP_NS, Key, LINE, LOADED_MAX, NameStart, STARTED,
+    TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, index_cover,
+    index_load, index_push, item_time, log_stamp, mark_advance, mark_raise, mark_restore,
+    mark_take, may_omit, merge_lt, name_start, over_budget, retain_admit, tail_holds, tail_reads,
+    tail_start,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -199,79 +201,94 @@ fn a_cursor_resumes_at_its_byte_or_says_what_was_lost() {
     assert_eq!(lost, base);
 }
 
-fn key<'a>(time: u64, name: &'a str, run: u64, offset: u64) -> Key<'a> {
+fn key(time: u64, job: u64, pos: u64, rank: u8) -> Key {
     Key {
         time,
-        name: name.as_bytes(),
-        run,
-        offset,
+        job,
+        pos,
+        rank,
     }
 }
 
 /// `mut_merge_time_descending`, `mut_merge_ignores_run`.
 #[test]
-fn the_merge_orders_by_time_then_name_then_run_then_offset() {
-    assert!(merge_lt(&key(1, "z", 9, 9), &key(2, "a", 1, 1)));
-    assert!(!merge_lt(&key(2, "a", 1, 1), &key(1, "z", 9, 9)));
-    assert!(merge_lt(&key(5, "api", 1, 9), &key(5, "web", 1, 0)));
-    assert!(merge_lt(&key(5, "ap", 1, 9), &key(5, "api", 1, 0)));
-    assert!(merge_lt(&key(5, "api", 1, 9), &key(5, "api", 2, 0)));
-    assert!(!merge_lt(&key(5, "api", 2, 0), &key(5, "api", 1, 9)));
-    assert!(merge_lt(&key(5, "api", 2, 0), &key(5, "api", 2, 1)));
-    let k = key(5, "api", 2, 3);
+fn the_order_is_by_time_then_run_then_place_then_rank() {
+    assert!(merge_lt(&key(1, 9, 9, EXITED), &key(2, 1, 1, STARTED)));
+    assert!(!merge_lt(&key(2, 1, 1, STARTED), &key(1, 9, 9, EXITED)));
+    assert!(merge_lt(&key(5, 1, 9, LINE), &key(5, 2, 0, LINE)));
+    assert!(!merge_lt(&key(5, 2, 0, LINE), &key(5, 1, 9, LINE)));
+    assert!(merge_lt(&key(5, 2, 0, LINE), &key(5, 2, 1, LINE)));
+    assert!(merge_lt(&key(5, 2, 1, GAP), &key(5, 2, 1, LINE)));
+    let k = key(5, 2, 3, LINE);
     assert!(!merge_lt(&k, &k));
 }
 
-/// `mut_merge_pick_last`: a merge of four jobs' sorted lines emits all of them once, in the order, and
-/// each job's own lines in its own order.
+/// LG13, LG14, `mut_log_stamp_follows_clock`, `mut_item_time_before_start`: stamps only rise whatever the clock
+/// does, and no line is timed before its run was born.
 #[test]
-fn a_merge_emits_every_line_once_in_order() {
-    let names = ["api", "web", "api2", "db"];
-    // Each job: lines at offsets 0, 10, 20... with non-decreasing times.
-    let mut lines: Vec<Vec<(u64, u64)>> = Vec::new();
-    let mut x = 12345u64;
-    for _ in 0..names.len() {
-        let mut t = 0;
-        let mut v = Vec::new();
-        for i in 0..50u64 {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            t += (x >> 33) % 3;
-            v.push((t, i * 10));
-        }
-        lines.push(v);
-    }
-    let mut at = vec![0usize; names.len()];
-    let mut out: Vec<(u64, usize, u64)> = Vec::new();
-    loop {
-        let live: Vec<usize> = (0..names.len())
-            .filter(|&i| at[i] < lines[i].len())
-            .collect();
-        if live.is_empty() {
-            break;
-        }
-        let heads: Vec<Key> = live
-            .iter()
-            .map(|&i| key(lines[i][at[i]].0, names[i], 1, lines[i][at[i]].1))
-            .collect();
-        let pick = live[merge_pick(&heads)];
-        out.push((lines[pick][at[pick]].0, pick, lines[pick][at[pick]].1));
-        at[pick] += 1;
-    }
-    assert_eq!(out.len(), names.len() * 50);
-    // Sorted by (time, name): the order is the kernel's.
-    for w in out.windows(2) {
-        let a = key(w[0].0, names[w[0].1], 1, w[0].2);
-        let b = key(w[1].0, names[w[1].1], 1, w[1].2);
-        assert!(!merge_lt(&b, &a), "{w:?}");
-    }
-    // Each job's lines kept their own order.
-    for (i, l) in lines.iter().enumerate() {
-        let mine: Vec<u64> = out.iter().filter(|o| o.1 == i).map(|o| o.2).collect();
-        let want: Vec<u64> = l.iter().map(|x| x.1).collect();
-        assert_eq!(mine, want);
-    }
+fn stamps_only_rise_and_no_line_precedes_its_run() {
+    assert_eq!(log_stamp(100, 0), 100);
+    assert_eq!(log_stamp(100, 100), 101);
+    assert_eq!(log_stamp(50, 100), 101);
+    assert_eq!(item_time(7, 10), 10);
+    assert_eq!(item_time(12, 10), 12);
+}
+
+/// LG15, LG16, `mut_mark_follows_last`, `mut_cursor_omits_unsealed`, `mut_cursor_omits_pending`: a run left out
+/// of a cursor resumes exactly, so "given" and "at or before the mark" are the same entries.
+#[test]
+fn p1_a_cursor_leaves_out_only_what_the_mark_answers_for() {
+    let mark = key(10, 2, 40, LINE);
+    assert!(given(&key(10, 2, 40, LINE), &mark));
+    assert!(!given(&key(10, 2, 41, LINE), &mark));
+    // A late entry does not take the mark back.
+    assert_eq!(mark_advance(mark, key(9, 1, 0, LINE)), mark);
+    assert_eq!(mark_advance(mark, key(11, 1, 0, LINE)), key(11, 1, 0, LINE));
+    let (past, before) = (key(11, 1, 0, LINE), key(9, 1, 0, LINE));
+    assert!(may_omit(true, true, None, mark));
+    assert!(may_omit(true, true, Some(past), mark));
+    assert!(!may_omit(true, true, Some(before), mark));
+    assert!(!may_omit(false, true, None, mark));
+    assert!(!may_omit(false, true, Some(past), mark));
+}
+
+/// LG17, `mut_cursor_lists_done`: of a thousand finished runs read to the end none is named, and of a thousand
+/// read part of the way at most `HINTS`.
+#[test]
+fn p11_a_cursor_names_a_bounded_number_of_finished_runs() {
+    let mark = key(10, 0, 0, LINE);
+    let named = |next: Option<Key>, partial: bool| {
+        let mut hints = 0;
+        (0..1000)
+            .filter(|_| {
+                let l = cursor_lists(true, true, next, mark, partial, hints);
+                hints += u64::from(l);
+                l
+            })
+            .count() as u64
+    };
+    assert_eq!(named(None, true), 0);
+    assert_eq!(named(Some(key(11, 1, 0, LINE)), false), 0);
+    assert_eq!(named(Some(key(11, 1, 0, LINE)), true), HINTS);
+}
+
+/// LG18, LG19, `mut_tail_stops_when_full`, `mut_tail_start_past_oldest`.
+#[test]
+fn p4_a_tail_reads_every_run_that_could_be_newer_and_starts_at_its_oldest_line() {
+    let oldest = key(10, 2, 40, LINE);
+    assert!(tail_reads(false, oldest, key(1, 1, 0, LINE)));
+    assert!(tail_reads(true, oldest, key(11, 1, 0, LINE)));
+    assert!(!tail_reads(true, oldest, key(9, 1, 0, LINE)));
+    let mark = tail_start(oldest);
+    assert!(!given(&oldest, &mark));
+    assert!(given(&key(10, 2, 39, LINE), &mark));
+}
+
+/// LG20, `mut_read_holds_every_run`.
+#[test]
+fn p23_a_read_holds_a_bounded_number_of_runs() {
+    assert!(!over_budget(LOADED_MAX - 1));
+    assert!(over_budget(LOADED_MAX));
 }
 
 /// LG10, `mut_last_demoted_unstarted`: a later run that never started demotes nothing; one that did demotes
@@ -305,17 +322,21 @@ fn a_tail_keeps_exactly_the_newest_n() {
     assert!(!tail_holds(u64::MAX, 0, u64::MAX));
 }
 
-/// LG12, `mut_tail_ignores_bytes`, `mut_tail_gap_always`: the byte bound, and a gap told only when reached.
+/// LG12, `mut_tail_ignores_bytes`: the byte bound.
 #[test]
-fn a_tail_is_bounded_in_bytes_and_tells_only_a_gap_it_reaches() {
+fn a_tail_is_bounded_in_bytes() {
     assert!(tail_holds(3, TAIL_BYTES, 10));
     assert!(!tail_holds(3, TAIL_BYTES + 1, 10));
-    // Kept lines 5..8 of 8: a gap before line 6 is between them; one before line 5 or earlier is older.
-    assert!(tail_gap(6, 5, 3, 3));
-    assert!(!tail_gap(5, 5, 3, 3));
-    assert!(!tail_gap(0, 5, 3, 3));
-    // Every line kept: reached only if more were asked for.
-    assert!(tail_gap(0, 0, 3, 4));
-    assert!(!tail_gap(0, 0, 3, 3));
-    assert!(tail_gap(0, 0, 0, 1));
+}
+
+/// LG21, `mut_cursor_trusts_lost_times`: a run whose time index was refused is neither left out of a cursor nor
+/// resumed by the mark when a cursor does not name it.
+#[test]
+fn p1_a_run_with_no_trusted_times_is_never_resumed_by_time() {
+    let mark = key(10, 2, 40, LINE);
+    assert!(by_mark(5, 5, true));
+    assert!(!by_mark(6, 5, true));
+    assert!(!by_mark(5, 5, false));
+    assert!(!may_omit(true, false, None, mark));
+    assert!(!may_omit(true, false, Some(key(11, 1, 0, LINE)), mark));
 }
