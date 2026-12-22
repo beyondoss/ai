@@ -6,6 +6,7 @@
 //! judge and no such sight of it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::history::{
     Answer, Event, Fault, GRANTED, History, Leftover, Meta, Op, QUEUED, Row, SYNCED, Witness,
@@ -27,6 +28,9 @@ pub enum Promise {
     P11,
     P12,
 }
+
+/// A lease longer than any settle bound.
+const LONG_LEASE_MS: u64 = 60_000;
 
 /// A broken promise, with the places in the history that show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,25 +220,52 @@ impl<'h> Index<'h> {
         self.calls.iter().any(|r| {
             let shut = matches!(r.op, Op::Retire)
                 && r.sent < at
-                && !matches!(r.answer, Some((a, Answer::Retired { idle: false })) if a < c.sent);
-            let committed = self
-                .calls
-                .iter()
-                .any(|k| matches!(k.op, Op::Commit) && k.sent > r.sent && k.sent < at && k.ok());
+                && !matches!(r.answer, Some((a, Answer::Retired { idle: false, .. })) if a < c.sent);
+            // A commit with no answer may have landed.
+            let committed = self.calls.iter().any(|k| {
+                matches!(k.op, Op::Commit)
+                    && k.sent > r.sent
+                    && k.sent < at
+                    && !matches!(k.answer, Some((_, Answer::Error { .. })))
+            });
             let reopened = self.calls.iter().any(|o| {
                 matches!(o.op, Op::Reopen)
                     && o.sent > r.sent
                     && o.ok()
                     && o.answer.is_some_and(|a| a.0 < c.sent)
             });
-            shut && !reopened && (committed || self.settled.is_none_or(|s| c.sent < s))
+            // A lease longer than the settle bound runs out only when the wall clock is stepped past it.
+            let lease = match r.answer {
+                Some((_, Answer::Retired { lease_ms, .. })) => *lease_ms,
+                _ => 0,
+            };
+            let expired = if lease > LONG_LEASE_MS {
+                // Only a step after the retire was answered is surely after the lease began.
+                let from = r.answer.map_or(c.sent, |a| a.0.min(c.sent));
+                let stepped: i64 = self.h.events[from..c.sent]
+                    .iter()
+                    .map(|e| match e {
+                        Event::Fault(Fault::StepClock { secs }) => *secs,
+                        _ => 0,
+                    })
+                    .sum();
+                u64::try_from(stepped).is_ok_and(|s| s.saturating_mul(1000) >= lease)
+            } else {
+                self.settled.is_some_and(|s| c.sent >= s)
+            };
+            shut && !reopened && (committed || !expired)
         })
     }
 
     /// What `run`'s command recorded writing to one stream.
     fn wrote(&self, run: &str, stderr: bool) -> Vec<u8> {
+        self.wrote_in(run, stderr, 0..usize::MAX)
+    }
+
+    /// [`Index::wrote`], between two events.
+    fn wrote_in(&self, run: &str, stderr: bool, span: Range<usize>) -> Vec<u8> {
         let mut out = Vec::new();
-        for (_, w) in &self.seen {
+        for (_, w) in self.seen.iter().filter(|s| span.contains(&s.0)) {
             if let Witness::Wrote {
                 run: r,
                 stderr: s,
@@ -247,6 +278,25 @@ impl<'h> Index<'h> {
             }
         }
         out
+    }
+
+    /// The events each run of the command owns: a removal frees a key, and the retry that follows is
+    /// another run, with output of its own from offset 0.
+    fn incarnations(&self, run: &str) -> Vec<Range<usize>> {
+        let mut pids = BTreeSet::new();
+        let mut from = vec![0];
+        for (at, w) in &self.seen {
+            if let Witness::Ran { run: r, pid } = w
+                && r == run
+                && pids.insert(*pid)
+                && pids.len() > 1
+                && self.removal_asked(run)
+            {
+                from.push(*at);
+            }
+        }
+        let to = from.iter().skip(1).copied().chain([usize::MAX]);
+        from.iter().copied().zip(to).map(|(a, b)| a..b).collect()
     }
 
     /// The scope that started `run`, and where.
@@ -453,7 +503,25 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
                 v.not_judged.insert(Promise::P2);
             }
             Some((seen, alive)) => {
-                if alive.iter().any(|p| !named.contains(p)) {
+                // A start sent after the stop (a retry, its key freed) may have run the command again: that
+                // one was not this stop's.
+                let again = ix.calls.iter().any(|s| {
+                    s.sent > c.sent && matches!(s.op, Op::Start { run: r, .. } if r == run)
+                });
+                let later: Vec<u32> = ix
+                    .seen
+                    .iter()
+                    .filter_map(|(at, w)| match w {
+                        Witness::Ran { run: r, pid } if again && r == run && *at > accepted => {
+                            Some(*pid)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if alive
+                    .iter()
+                    .any(|p| !named.contains(p) && !later.contains(p))
+                {
                     v.accuse(
                         Promise::P2,
                         vec![c.sent, accepted, seen],
@@ -467,16 +535,25 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
 
 /// P3: every byte served is the byte the job wrote at that offset; what is missing is a declared gap.
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
-    for run in ix.runs() {
+    let spans: Vec<(&str, Range<usize>)> = ix
+        .runs()
+        .into_iter()
+        .flat_map(|run| ix.incarnations(run).into_iter().map(move |s| (run, s)))
+        .collect();
+    for (run, span) in spans {
         // The record, per stream; the command's own, never execd's.
-        let wrote = [ix.wrote(run, false), ix.wrote(run, true)];
+        let wrote = [
+            ix.wrote_in(run, false, span.clone()),
+            ix.wrote_in(run, true, span.clone()),
+        ];
         let total = (wrote[0].len() + wrote[1].len()) as u64;
         let finished = ix.seen.iter().find_map(|(at, w)| {
-            matches!(w, Witness::Exited { run: r, .. } if r == run).then_some(*at)
+            (span.contains(at) && matches!(w, Witness::Exited { run: r, .. } if r == run))
+                .then_some(*at)
         });
         // Every byte served, by offset, with the answer that first served it.
         let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
-        for c in &ix.calls {
+        for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
             let (
                 Op::Output {
                     run: r,
@@ -517,7 +594,9 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
                 }
             }
             // A finished command's output ends where its record does: short is a loss no gap names.
+            // An answer that starts past what was asked and holds nothing is a gap, declared.
             if *done
+                && !(from > asked && chunks.is_empty())
                 && let Some(exit) = finished
                 && offset != total
                 && !(offset < total && ix.tail_may_be_lost(run, at))
@@ -1027,7 +1106,7 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
         }
         match c.answer {
             Some((_, Answer::Rows(rows))) => about.extend(rows.iter().map(|r| r.run.as_str())),
-            Some((_, Answer::Started { run })) => about.push(run),
+            Some((_, Answer::Started { run, .. })) => about.push(run),
             Some((_, Answer::Lines(lines))) => about.extend(lines.iter().map(|l| l.run.as_str())),
             _ => {}
         }
@@ -1053,7 +1132,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         };
         // Where it was first accepted, and whether by a claim.
         let accepted = ix.calls.iter().find_map(|c| match c.answer {
-            Some((at, Answer::Started { run: r })) if r == run && c.scope == scope => {
+            Some((at, Answer::Started { run: r, .. })) if r == run && c.scope == scope => {
                 Some((at, matches!(c.op, Op::Start { key: Some(_), .. })))
             }
             _ => None,
@@ -1066,7 +1145,11 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         if let Some((at, claim)) = accepted
             && !ix.removal_asked(run)
         {
-            let kept = ix.kept_through_loss(at, claim);
+            // A start that said its job is not on disk yet allows its loss to a restart.
+            let unsaved = ix.calls.iter().any(|c| {
+                matches!(c.answer, Some((_, Answer::Started { run: r, unsaved: true })) if r == run)
+            }) && ix.faulted.is_some();
+            let kept = ix.kept_through_loss(at, claim) && !unsaved;
             match ix.list(scope) {
                 None => {
                     v.not_judged.insert(Promise::P10);
@@ -1097,6 +1180,11 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
         for c in &ix.calls {
             let asked = matches!(c.op, Op::Keep { run: r, notify: true } if r == run) && c.ok();
             let lost = c.answer.is_some_and(|a| !ix.kept_through_loss(a.0, false));
+            // A loss that is said is not a silent one: the caller asks again.
+            let said = ix.calls.iter().any(|l| {
+                matches!(l.answer, Some((_, Answer::Rows(rows))) if rows.iter().any(|r| r.run == run && r.notify_lost))
+            });
+            let lost = lost || said;
             if !asked || lost || ix.removal_asked(run) {
                 continue;
             }
@@ -1328,7 +1416,8 @@ fn input_ended(ix: &Index<'_>, v: &mut Verdict, run: &str, at: usize, calm: bool
 /// P11, retire: idle means no command is running, and intake then stays shut until it is reopened.
 fn p11_retire(ix: &Index<'_>, v: &mut Verdict) {
     for r in &ix.calls {
-        let (Op::Retire, Some((idle, Answer::Retired { idle: true }))) = (r.op, r.answer) else {
+        let (Op::Retire, Some((idle, Answer::Retired { idle: true, .. }))) = (r.op, r.answer)
+        else {
             continue;
         };
         for run in ix.runs() {

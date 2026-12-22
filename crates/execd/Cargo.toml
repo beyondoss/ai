@@ -464,6 +464,9 @@ mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including on
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",
 ] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
+mut_job_holds_spool = [] # a job's output goes straight to its spool files, which it can truncate (`crates/execd-sim-run`, catalogue R3)
+mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
+mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)
 mut_ledger_never_folds = [] # the log is never folded back into the table: it grows without bound
 mut_ledger_trusts_checksum = [] # a record is applied whether or not its checksum matches

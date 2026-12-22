@@ -379,6 +379,12 @@ pub fn generate(seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) 
         });
     }
 
+    // One operation many times over: what one of them holds up, several hold up longer.
+    let extra: Vec<OpKind> = if rng.one_in(8) {
+        std::iter::repeat_n(first.op, 3).chain(extra).collect()
+    } else {
+        extra
+    };
     let mut last = other;
     for kind in extra {
         // Client 3 is the one that may stall; the faulted clients are left to their faults.

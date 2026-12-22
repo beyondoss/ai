@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "seed": 0,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": { "call": { "client": 0, "scope": "a", "op": "retire" } }
+    },
+    {
+      "id": 2,
+      "after": [{ "done": 1 }],
+      "act": { "fault": { "step_clock": { "secs": 3600 } } }
+    },
+    {
+      "id": 3,
+      "after": [{ "done": 2 }],
+      "act": { "call": { "client": 1, "scope": "a", "op": "list" } }
+    }
+  ]
+}

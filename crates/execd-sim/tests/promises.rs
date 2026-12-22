@@ -289,6 +289,7 @@ fn p9_a_scope_reaches_only_its_own_jobs() {
         "b",
         Op::List,
         Answer::Rows(vec![Row {
+            notify_lost: false,
             run: "r1".into(),
             ended: Some(0),
         }]),
@@ -755,7 +756,10 @@ fn refused(code: u16) -> Answer {
 
 #[test]
 fn p7_and_p11_a_retired_server_is_shut_until_it_is_reopened() {
-    let idle = Answer::Retired { idle: true };
+    let idle = Answer::Retired {
+        idle: true,
+        lease_ms: 0,
+    };
     let mut h = H::default();
     h.call(Op::Retire, idle.clone());
     h.call(Op::List, refused(503));

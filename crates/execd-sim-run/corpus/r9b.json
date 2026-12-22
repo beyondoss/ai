@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "seed": 0,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": { "job": "j-r1", "run": "r1", "key": null, "pty": false }
+          }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "after": [],
+      "act": {
+        "inject": { "step": 1, "point": "ledger.append", "fault": "fail_stays" }
+      }
+    },
+    { "id": 3, "after": [{ "done": 1 }], "act": { "fault": "kill_execd" } },
+    { "id": 4, "after": [{ "done": 3 }], "act": { "fault": "restart_execd" } },
+    {
+      "id": 5,
+      "after": [{ "done": 4 }],
+      "act": { "call": { "client": 0, "scope": "a", "op": "list" } }
+    }
+  ]
+}

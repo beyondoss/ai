@@ -316,7 +316,16 @@ impl Build {
 
     /// A fault from outside once `call` is sent. A death is followed by a restart.
     pub fn outside(&mut self, call: u32, fault: Fault) {
-        self.down(vec![After::Sent(call)], fault);
+        // A clock step takes no time: one while a request is on its way is one before it began, so it
+        // comes once the request is answered, where that does not wait for the command.
+        let answered = matches!(fault, Fault::StepClock { .. })
+            && matches!(&self.steps[call as usize - 1].act, Act::Call { op, .. } if !op.lasts());
+        let when = if answered {
+            After::Done(call)
+        } else {
+            After::Sent(call)
+        };
+        self.down(vec![when], fault);
     }
 
     fn down(&mut self, after: Vec<After>, fault: Fault) {
@@ -496,7 +505,17 @@ impl Build {
             }
         }
         // A client whose answer was lost asks again.
-        for (scope, op) in retries {
+        for (scope, mut op) in retries {
+            // A job's id is the caller's to choose again: a key names the command, not the id. Every
+            // other retry takes a new one.
+            if let Op::Start { job, run, .. } = &mut op
+                && run
+                    .trim_start_matches('r')
+                    .parse::<u32>()
+                    .is_ok_and(|n| n % 4 >= 2)
+            {
+                job.push_str("-again");
+            }
             observe(&mut self, &settled, &scope, op);
         }
         let mut finished = settled.clone();

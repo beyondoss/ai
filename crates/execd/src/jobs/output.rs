@@ -111,6 +111,7 @@ pub(crate) async fn try_thread<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<Option<T>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let f = crate::fault::context::carried_fn(f);
     fault::io(At::OutputThread, Who::Execd, || {
         std::thread::Builder::new()
             .name("execd-output".into())

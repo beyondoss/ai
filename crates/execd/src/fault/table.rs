@@ -97,6 +97,7 @@ points! {
     PathWaiting "path.waiting" STEP Async "rest/pathlock.rs: it has to wait for it";
     PathGranted "path.granted" STEP Async "rest/pathlock.rs: it has the lock";
     SearchVisit "search.visit" STEP Blocking "rest/fsops.rs: a walk has visited an entry";
+    WallClock "wall.offset" KNOB Blocking "lib.rs: what the wall clock reads is this many ms from the machine's";
     KeeperStart "keeper.start" STEP Blocking "pipes.rs: the jobs' output keeper is about to start";
     RingBeforeWrite "ring.chunk.before_write" STEP Blocking "ring.rs: a chunk is about to be written; `who` is the ring's directory";
     RingBeforeRead "ring.chunk.before_read" STEP Blocking "ring.rs: a chunk on disk is about to be read";

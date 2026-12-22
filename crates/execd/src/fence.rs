@@ -462,6 +462,9 @@ fn wait_removed(dir: &Path, mark: &str) {
     while let Err(e) = remove(dir) {
         tries += 1;
         if tries == REMOVE_TRIES {
+            if cfg!(feature = "mut_cgroup_leak_silent") {
+                return;
+            }
             crate::log_warn!(
                 "cannot remove a job's cgroup; left for the next start mark={mark} dir={}: {e}",
                 dir.display()

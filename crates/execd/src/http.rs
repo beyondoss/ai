@@ -1013,7 +1013,25 @@ impl HttpBody for Tracked {
 
 /// `retiring`: admission refused the request because intake is shut; only a `commit` or `reopen`
 /// job op is served, anything else is `503 the server is retiring`.
+#[cfg(debug_assertions)]
 async fn route(
+    ctx: Arc<Ctx>,
+    req: HttpRequest<Incoming>,
+    checked: bool,
+    retiring: bool,
+    hold: Option<std::sync::Weak<Hold>>,
+) -> Resp {
+    let call = req
+        .headers()
+        .get("x-execd-sim-call")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    crate::fault::context::of_call(call, routed(ctx, req, checked, retiring, hold)).await
+}
+#[cfg(not(debug_assertions))]
+use routed as route;
+
+async fn routed(
     ctx: Arc<Ctx>,
     req: HttpRequest<Incoming>,
     checked: bool,

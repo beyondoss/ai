@@ -1,0 +1,1710 @@
+//! Run one plan against a real execd and write what happened.
+//!
+//! One loop takes every message (a point reached, a job's record, an answer, a process's end) in the
+//! order it arrives, which is the history's order. No step waits for a duration: each waits for its
+//! `after`s. The only waits for time are a plan's own pause, the settle bound, and a guard against a run
+//! that can no longer move.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::net::SocketAddrV4;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
+
+use execd::__points::{SHORT, TABLE};
+use execd_sim::history::{Answer, Event, Fault, History, Leftover, Op, PointFault, Witness};
+use execd_sim::plan::{Act, After, ClientFault, JobFault, Plan, Thing};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinSet};
+
+use crate::http::{Manner, Request, send};
+use crate::job::{Go, RUN};
+use crate::machine::{self, Held, Machine};
+use crate::serve::{self, Arrival, Msg, Tx};
+use crate::target::Target;
+use crate::wire::{Book, LEASE_MS, LONG_LEASE_MS, Partial, Wire};
+
+/// How long a request that waits on nothing may take (P7).
+pub const PROBE_BOUND_MS: u64 = 2_000;
+/// The settle bound: longer than the retire lease and a stop's grace.
+pub const SETTLE: Duration = Duration::from_millis(1_500);
+const SETTLE_UNFENCED: Duration = Duration::from_secs(6);
+/// A storm is over by this: a broken point execd retries for a job's life never goes quiet.
+const STORM_MOST: Duration = Duration::from_secs(20);
+/// A loaded host is slow: past the bound, execd is waited for while it still reaches points, this long.
+const SETTLE_MOST: Duration = Duration::from_secs(6);
+/// A broken point is not lifted while execd still comes back to it: a retry's longest wait, and the
+/// most that is waited.
+const RETRY_GAP: Duration = Duration::from_millis(1_500);
+const RETRY_MOST: Duration = Duration::from_secs(5);
+/// With nothing heard for this long, a point a step waits for is not going to be reached.
+const QUIET: Duration = Duration::from_millis(300);
+/// With nothing heard for this long, a run that has steps left can no longer move.
+const STALL: Duration = Duration::from_secs(8);
+/// How long a client that left is given to be noticed, where the point's task cannot say.
+const NOTICE: Duration = Duration::from_millis(100);
+/// How long what a stopped or wiped server still holds is given to go.
+const DRAIN: Duration = Duration::from_secs(3);
+
+pub struct Config {
+    pub target: Arc<dyn Target>,
+    /// The program a command runs: this binary.
+    pub job_bin: String,
+    /// Where each run makes its directory. Short: it holds Unix sockets.
+    pub work: PathBuf,
+}
+
+/// What a run gave besides its history.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Notes {
+    /// The points each step's request was seen at, or could have been.
+    pub reach: BTreeSet<(u32, String)>,
+    /// Faults the plan asks for at a point that was never reached.
+    pub unreached: Vec<(u32, String)>,
+    /// Faults applied where the arrival could have been another request's.
+    pub ambiguous: Vec<(u32, String)>,
+    /// What the director could not do.
+    pub not_applied: Vec<String>,
+    /// Steps that never started when the run could no longer move.
+    pub stalled: Vec<u32>,
+    pub fenced: bool,
+}
+
+pub struct Outcome {
+    pub history: History,
+    pub notes: Notes,
+    /// execd's log.
+    pub log: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Waiting,
+    Running,
+    Over,
+}
+
+struct Call {
+    client: u32,
+    scope: String,
+    op: Op,
+    abort: Option<AbortHandle>,
+    partial: Partial,
+    manner: Manner,
+    open: bool,
+    answer: Option<Answer>,
+}
+
+#[derive(Default)]
+struct JobSeen {
+    /// Its connections that are open, the daemon's among them.
+    conns: BTreeMap<u64, mpsc::UnboundedSender<String>>,
+    connected: bool,
+    ran: bool,
+    /// The Finish steps waiting for it to exit.
+    finishing: Vec<u32>,
+    told: bool,
+}
+
+struct Life {
+    number: u32,
+    pid: u32,
+    up: bool,
+    /// Its end was asked for.
+    expected: bool,
+}
+
+struct Hold {
+    step: u32,
+    point: String,
+    word: oneshot::Sender<String>,
+}
+
+struct Director<'p> {
+    plan: &'p Plan,
+    cfg: &'p Config,
+    machine: Arc<Machine>,
+    wire: Arc<Wire>,
+    tx: Tx,
+    rx: mpsc::UnboundedReceiver<Msg>,
+    events: Vec<Event>,
+    notes: Notes,
+    states: BTreeMap<u32, State>,
+    sent: BTreeSet<u32>,
+    reached: BTreeSet<(String, u32)>,
+    /// The arrivals that could be one request's only.
+    seen_exact: BTreeSet<(String, u32)>,
+    calls: BTreeMap<u32, Call>,
+    jobs: BTreeMap<String, JobSeen>,
+    /// The step that starts each run.
+    starts: BTreeMap<String, u32>,
+    /// The run of each mark.
+    marks: BTreeMap<String, String>,
+    held: Vec<Hold>,
+    /// Inject steps not yet applied.
+    armed: BTreeMap<u32, (u32, String, PointFault)>,
+    manners: BTreeMap<u32, ClientFault>,
+    /// Runs a stop, a kill or a left client should have ended: the director does not end them.
+    doomed: BTreeSet<String>,
+    placed: Vec<(String, Thing)>,
+    life: Life,
+    addr: SocketAddrV4,
+    idle: Held,
+    idle_cgroups: BTreeSet<String>,
+    power_losses: u32,
+    probes: u32,
+    paused: bool,
+    calm: bool,
+    /// The history is closed: what the commands say from here on is of the director's own teardown.
+    closed: bool,
+    /// What execd's wall clock is from the machine's, in ms.
+    clock: Arc<AtomicI64>,
+    /// The points that stay broken, and the word each arrival at them gets.
+    broken: BTreeMap<String, String>,
+    /// When a broken point was last reached.
+    broke_at: Instant,
+    /// When a stop of each run was lost with its client or with execd.
+    lost_stops: BTreeMap<String, Instant>,
+    next_id: u32,
+    tasks: JoinSet<()>,
+    /// Paths a step of the plan writes.
+    written: BTreeSet<String>,
+}
+
+/// The runtime threads execd gets. A held `Blocking` point occupies one by design, so a plan that holds
+/// gives it a second, and only then is execd asked to answer meanwhile (P7).
+fn threads(plan: &Plan) -> usize {
+    let holds = plan.steps.iter().any(|s| {
+        matches!(
+            s.act,
+            Act::Inject {
+                fault: PointFault::Hold,
+                ..
+            }
+        )
+    });
+    if holds { 2 } else { 1 }
+}
+
+pub(crate) fn op_paths(op: &Op) -> Vec<&str> {
+    match op {
+        Op::Write { path, .. }
+        | Op::Delete { path }
+        | Op::Read { path }
+        | Op::Stat { path }
+        | Op::ListDir { path }
+        | Op::Search { path, .. }
+        | Op::ReadArchive { path } => vec![path],
+        Op::Upload { files } => files.iter().map(|(p, _)| p.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn writes(op: &Op) -> Vec<&str> {
+    match op {
+        Op::Write { .. } | Op::Delete { .. } | Op::Upload { .. } => op_paths(op),
+        _ => Vec::new(),
+    }
+}
+
+/// Run `plan`. An error is the director's own: nothing is judged.
+pub async fn run(plan: &Plan, cfg: &Config, sim: &str) -> std::io::Result<Outcome> {
+    let machine = Arc::new(Machine::new(&cfg.work, sim, cfg.target.fences())?);
+    let out = drive(plan, cfg, machine.clone()).await.map(|mut o| {
+        o.log = std::fs::read_to_string(machine.log()).unwrap_or_default();
+        o
+    });
+    // Whatever happened, nothing of the run is left.
+    let _ = tokio::task::spawn_blocking(move || machine.remove()).await;
+    out
+}
+
+async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Result<Outcome> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut tasks = JoinSet::new();
+    let points = machine.dir.join("points");
+    let jobs = machine.dir.join("jobs.sock");
+    let loses_power = plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.act, Act::Fault(Fault::PowerLoss)));
+    let shadow = loses_power.then(|| machine.shadow().display().to_string());
+    let clock = Arc::new(AtomicI64::new(0));
+    serve::points(&mut tasks, &points, tx.clone(), shadow, clock.clone())?;
+    serve::jobs(&mut tasks, &jobs, tx.clone())?;
+    let callback = tokio::net::TcpListener::bind(beyond_test_support::ports::CHILD_LISTEN).await?;
+    let callback_at = format!("http://{}", callback.local_addr()?);
+    serve::callbacks(&mut tasks, callback, tx.clone());
+    machine.record()?;
+
+    let mut book = Book::default();
+    let (mut starts, mut written, mut states) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
+    let mut armed = BTreeMap::new();
+    for step in &plan.steps {
+        states.insert(step.id, State::Waiting);
+        match &step.act {
+            Act::Call { op, scope, .. } => {
+                if let Some(run) = op.run() {
+                    if op.starts() {
+                        starts.entry(run.to_string()).or_insert(step.id);
+                    }
+                    if matches!(op, Op::Input { .. } | Op::CloseInput { .. }) {
+                        book.inputs.insert(run.to_string());
+                    }
+                }
+                if let Op::Start { job, run, .. } = op {
+                    // A retry may name another id; a key replays the first try's job.
+                    book.ids
+                        .entry((scope.clone(), run.clone()))
+                        .or_insert_with(|| job.clone());
+                    book.runs.insert((scope.clone(), job.clone()), run.clone());
+                }
+                written.extend(writes(op).into_iter().map(str::to_string));
+            }
+            Act::Inject {
+                step: of,
+                point,
+                fault,
+            } => {
+                armed.insert(step.id, (*of, point.clone(), *fault));
+            }
+            _ => {}
+        }
+    }
+    let steps_clock = plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.act, Act::Fault(Fault::StepClock { .. })));
+    let wire = Arc::new(Wire {
+        lease_ms: if steps_clock { LONG_LEASE_MS } else { LEASE_MS },
+        book: std::sync::Mutex::new(book),
+        sim: machine.sim.clone(),
+        job_bin: cfg.job_bin.clone(),
+        job_sock: jobs.display().to_string(),
+        callback: callback_at,
+    });
+    let next_id = plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    let fenced = machine.cgroup().is_some();
+    let mut d = Director {
+        plan,
+        cfg,
+        machine,
+        wire,
+        tx,
+        rx,
+        events: Vec::new(),
+        notes: Notes {
+            fenced,
+            ..Notes::default()
+        },
+        states,
+        sent: BTreeSet::new(),
+        reached: BTreeSet::new(),
+        seen_exact: BTreeSet::new(),
+        calls: BTreeMap::new(),
+        jobs: BTreeMap::new(),
+        starts,
+        marks: BTreeMap::new(),
+        held: Vec::new(),
+        armed,
+        manners: BTreeMap::new(),
+        doomed: BTreeSet::new(),
+        placed: Vec::new(),
+        life: Life {
+            number: 0,
+            pid: 0,
+            up: false,
+            expected: false,
+        },
+        addr: SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+        idle: Held::default(),
+        idle_cgroups: BTreeSet::new(),
+        power_losses: 0,
+        probes: 0,
+        paused: false,
+        calm: false,
+        closed: false,
+        clock,
+        broken: BTreeMap::new(),
+        broke_at: Instant::now(),
+        lost_stops: BTreeMap::new(),
+        next_id,
+        tasks,
+        written,
+    };
+    d.boot().await?;
+    d.existing();
+    d.storm().await?;
+    d.calm().await?;
+    d.judged().await?;
+    d.tasks.abort_all();
+    let history = History::new(PROBE_BOUND_MS, d.events);
+    Ok(Outcome {
+        history,
+        notes: d.notes,
+        log: String::new(),
+    })
+}
+
+fn failed(what: &str) -> std::io::Error {
+    std::io::Error::other(what.to_string())
+}
+
+impl Director<'_> {
+    fn saw(&mut self, w: Witness) {
+        self.events.push(Event::Witness(w));
+    }
+
+    /// Start execd and wait, serving its points, until it listens.
+    async fn boot(&mut self) -> std::io::Result<()> {
+        let mut number = self.spawn()?;
+        let mut died = false;
+        let began = Instant::now();
+        while !(self.life.up && self.life.number == number) {
+            if !self.turn(STALL).await? || began.elapsed() > STORM_MOST {
+                return Err(failed("execd never listened"));
+            }
+            if self.life.number == number && !self.life.up && self.life.pid == 0 {
+                // It refused to start on a broken disk, which is right: the disk is mended.
+                if !self.broken.is_empty() {
+                    self.broken.clear();
+                    self.armed.retain(|_, (_, _, f)| {
+                        !matches!(f, PointFault::FailStays | PointFault::FullStays)
+                    });
+                    number = self.spawn()?;
+                    continue;
+                }
+                // A fault that struck as it started, or a death of its own, which the history holds:
+                // it is started again.
+                if self.life.expected || !died {
+                    died |= !self.life.expected;
+                    number = self.spawn()?;
+                    continue;
+                }
+                let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
+                let last = log.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+                return Err(failed(&format!("execd exited as it started: {last}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start execd; a [`Msg::Up`] says when it listens.
+    fn spawn(&mut self) -> std::io::Result<u32> {
+        let mut command = self.cfg.target.command(&self.machine);
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.machine.log())?;
+        command
+            .env("EXECD_WORKER_THREADS", threads(self.plan).to_string())
+            .env("EXECD_POINTS", self.machine.dir.join("points"))
+            .env("EXECD_BOOT_ID", format!("boot-{}", self.power_losses))
+            .env(RUN, &self.machine.sim)
+            .stderr(log);
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        let mut child = command.spawn()?;
+        let pid = child.id().ok_or_else(|| failed("execd has no pid"))?;
+        let number = self.life.number + 1;
+        self.life = Life {
+            number,
+            pid,
+            up: false,
+            expected: false,
+        };
+        let tx = self.tx.clone();
+        let log = self.machine.log();
+        self.tasks.spawn(async move {
+            let listening = async {
+                loop {
+                    let found = beyond_test_support::ports::listening_on(pid);
+                    // The line says its start-up scan is over: it is idle from then on.
+                    if let Some(addr) = found.first()
+                        && std::fs::read_to_string(&log)
+                            .is_ok_and(|l| l.contains("stale jobs directories scanned"))
+                    {
+                        return *addr;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            let serving = async {
+                let addr = listening.await;
+                // The port is bound before the saved jobs are back: a restart is over once execd answers.
+                let request = Request::new("GET", "/livez");
+                while send(addr, &request, Manner::Prompt, || {}).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                addr
+            };
+            tokio::select! {
+                addr = serving => {
+                    let _ = tx.send(Msg::Up { life: number, pid, addr });
+                    let _ = child.wait().await;
+                }
+                _ = child.wait() => {}
+            }
+            let _ = tx.send(Msg::Exited(number));
+        });
+        Ok(number)
+    }
+
+    fn signal(&mut self, signal: nix::sys::signal::Signal) {
+        if let Ok(pid) = i32::try_from(self.life.pid)
+            && pid > 0
+        {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+        }
+    }
+
+    /// End execd with `signal` and wait until it has gone.
+    async fn end(&mut self, signal: nix::sys::signal::Signal) -> std::io::Result<()> {
+        if self.life.pid == 0 {
+            return Ok(());
+        }
+        self.life.expected = true;
+        self.signal(signal);
+        let began = Instant::now();
+        while self.life.pid != 0 {
+            // Heard from or not: a server that retries for ever is as stuck as a silent one.
+            if !self.turn(STALL).await? || began.elapsed() > STALL {
+                // A stop that cannot finish, behind a held point or not at all.
+                self.release_all();
+                self.signal(nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+        Ok(())
+    }
+
+    /// Take one message, or nothing within `wait`.
+    async fn turn(&mut self, wait: Duration) -> std::io::Result<bool> {
+        match tokio::time::timeout(wait, self.rx.recv()).await {
+            Err(_) => Ok(false),
+            Ok(None) => Err(failed("the director's channel closed")),
+            Ok(Some(msg)) => {
+                self.take(msg)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn take(&mut self, msg: Msg) -> std::io::Result<()> {
+        match msg {
+            Msg::Arrived(a) => self.arrived(a),
+            Msg::Job {
+                run,
+                mark,
+                daemon,
+                control,
+                conn,
+            } => self.job_connected(run, mark, daemon, control, conn),
+            Msg::JobGone { run, conn } => {
+                let job = self.jobs.entry(run).or_default();
+                job.conns.remove(&conn);
+                if job.conns.is_empty() {
+                    for step in std::mem::take(&mut job.finishing) {
+                        self.states.insert(step, State::Over);
+                    }
+                }
+            }
+            Msg::Record { what, ack } => {
+                match &what {
+                    Witness::Ran { run, .. } => {
+                        self.jobs.entry(run.clone()).or_default().ran = true;
+                    }
+                    Witness::Signalled { run } => {
+                        self.doomed.insert(run.clone());
+                    }
+                    _ => {}
+                }
+                if !self.closed {
+                    self.saw(what);
+                }
+                let _ = ack.send(());
+            }
+            Msg::Sent(id) => {
+                self.sent.insert(id);
+            }
+            Msg::Done(id, answer) => self.done(id, answer),
+            Msg::Called(run) => {
+                // A callback while the command lives is the one that proves the target.
+                if !self.closed && self.machine.of_run(&run).is_empty() {
+                    self.saw(Witness::Called { run });
+                }
+            }
+            Msg::Probed {
+                what,
+                took_ms,
+                faults,
+            } => {
+                self.probes -= 1;
+                // A server killed, stopped or restarted meanwhile was not asked while it ran.
+                if faults == self.faults() {
+                    self.saw(Witness::Probe { what, took_ms });
+                }
+            }
+            Msg::Up { life, pid, addr } => {
+                if life == self.life.number {
+                    self.addr = addr;
+                    self.life.up = true;
+                    if life == 1 {
+                        self.idle = machine::held(pid);
+                        self.idle_cgroups = self.machine.cgroups();
+                    }
+                }
+            }
+            Msg::Exited(life) => {
+                if life == self.life.number && self.life.pid != 0 {
+                    let was_up = self.life.up;
+                    self.life.pid = 0;
+                    self.life.up = false;
+                    // Refusing to start on a disk that is broken is no death of its own.
+                    if !self.life.expected && (self.broken.is_empty() || was_up) {
+                        self.saw(Witness::ExecdDied);
+                    }
+                }
+            }
+            Msg::Applied(step) => {
+                self.paused = false;
+                self.states.insert(step, State::Over);
+            }
+        }
+        Ok(())
+    }
+
+    fn job_connected(
+        &mut self,
+        run: String,
+        mark: String,
+        daemon: bool,
+        control: mpsc::UnboundedSender<String>,
+        conn: u64,
+    ) {
+        if !mark.is_empty() {
+            self.marks.insert(mark.clone(), run.clone());
+            let mut book = self.wire.book.lock().unwrap_or_else(|e| e.into_inner());
+            book.marks.entry(mark).or_insert_with(|| run.clone());
+        }
+        let step = self.starts.get(&run).copied();
+        let input = self.plan.steps.iter().any(|s| {
+            matches!(&s.act, Act::Call { op: Op::Input { run: r, .. } | Op::CloseInput { run: r }, .. } if *r == run)
+        }) && matches!(
+            step.and_then(|s| self.plan.call(s)),
+            Some((_, Op::Start { .. }))
+        );
+        let mut go = Go {
+            input,
+            ..Go::default()
+        };
+        for s in &self.plan.steps {
+            if let Act::Job { step: of, does } = s.act
+                && Some(of) == step
+            {
+                match does {
+                    JobFault::RewritesOutput => go.rewrites = true,
+                    JobFault::IgnoresSigterm => go.ignores_term = true,
+                    JobFault::DoubleForks => go.forks = true,
+                    JobFault::Floods => go.floods = true,
+                    JobFault::EndsWhileExecdIsDown => {}
+                }
+            }
+        }
+        let job = self.jobs.entry(run).or_default();
+        job.connected = true;
+        if !daemon {
+            let _ = control.send(serde_json::to_string(&go).unwrap_or_default());
+        }
+        if job.told {
+            let _ = control.send("finish".into());
+        }
+        job.conns.insert(conn, control);
+    }
+
+    /// The calls under way that could be the one at a point, by what execd says about who is there.
+    fn candidates(&mut self, a: &Arrival) -> BTreeSet<u32> {
+        let open = || self.calls.iter().filter(|(_, c)| c.open);
+        let of_run = |run: &str| {
+            let mut all: BTreeSet<u32> = open()
+                .filter(|(_, c)| c.op.run() == Some(run))
+                .map(|(id, _)| *id)
+                .collect();
+            all.extend(self.starts.get(run));
+            all
+        };
+        match a.kind.as_str() {
+            "mark" => {
+                if let Some(run) = self.marks.get(&a.who) {
+                    return of_run(run);
+                }
+                // Not yet told to anyone: the start under way with no mark, if there is one only.
+                let marked: BTreeSet<&String> = self.marks.values().collect();
+                let new: BTreeSet<u32> = open()
+                    .filter(|(_, c)| {
+                        c.op.starts()
+                            && c.op.run().is_some_and(|r| !marked.contains(&r.to_string()))
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                if let [only] = new.iter().copied().collect::<Vec<_>>()[..]
+                    && let Some(run) = self.calls.get(&only).and_then(|c| c.op.run())
+                {
+                    let run = run.to_string();
+                    self.marks.insert(a.who.clone(), run);
+                }
+                new
+            }
+            "path" => {
+                let root = self.machine.root();
+                if let Some((_, run)) = self.marks.iter().find(|(m, _)| a.who.contains(m.as_str()))
+                {
+                    return of_run(run);
+                }
+                let at = PathBuf::from(&a.who);
+                let exact: BTreeSet<u32> = open()
+                    .filter(|(_, c)| op_paths(&c.op).iter().any(|p| machine::on(&root, p) == at))
+                    .map(|(id, _)| *id)
+                    .collect();
+                if !exact.is_empty() {
+                    return exact;
+                }
+                let near: BTreeSet<u32> = open()
+                    .filter(|(_, c)| {
+                        op_paths(&c.op)
+                            .iter()
+                            .any(|p| machine::on(&root, p).parent() == at.parent())
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                if near.is_empty() {
+                    open().map(|(id, _)| *id).collect()
+                } else {
+                    near
+                }
+            }
+            "scope" => open()
+                .filter(|(_, c)| c.scope == a.who)
+                .map(|(id, _)| *id)
+                .collect(),
+            _ => open().map(|(id, _)| *id).collect(),
+        }
+    }
+
+    /// The job whose work is at a point, where execd or the process there says.
+    fn job_of(&self, a: &Arrival) -> Option<String> {
+        a.job.clone().or_else(|| {
+            // A keeper's own process: its environment names its job.
+            (a.pid != self.life.pid && a.kind == "execd")
+                .then(|| machine::environ(a.pid, "EXECD_JOB_MARK"))
+                .flatten()
+        })
+    }
+
+    /// The command whose job the point names, by its mark: as the point's `who`, in its path, or as the
+    /// job execd says is at work.
+    fn run_at(&self, a: &Arrival) -> Option<String> {
+        let by_who = self
+            .marks
+            .iter()
+            .find(|(mark, _)| a.who.contains(mark.as_str()))
+            .map(|(_, run)| run.clone());
+        by_who.or_else(|| self.job_of(a).and_then(|m| self.marks.get(&m).cloned()))
+    }
+
+    fn arrived(&mut self, a: Arrival) {
+        let marked = self.job_of(&a).and_then(|m| self.marks.get(&m).cloned());
+        let mut candidates = match (a.call.filter(|c| self.calls.contains_key(c)), marked) {
+            // The request execd says it is, and the start of the job it names.
+            (Some(call), _) => {
+                let mut all = BTreeSet::from([call]);
+                if a.kind == "mark"
+                    && let Some(start) = self.marks.get(&a.who).and_then(|r| self.starts.get(r))
+                {
+                    all.insert(*start);
+                }
+                if a.kind == "mark"
+                    && !self.marks.contains_key(&a.who)
+                    && let Some(run) = self.calls.get(&call).and_then(|c| c.op.run())
+                {
+                    let run = run.to_string();
+                    self.marks.insert(a.who.clone(), run);
+                }
+                all
+            }
+            (None, Some(run)) if a.kind != "mark" => {
+                let mut all: BTreeSet<u32> = self
+                    .calls
+                    .iter()
+                    .filter(|(_, c)| c.open && c.op.run() == Some(run.as_str()))
+                    .map(|(id, _)| *id)
+                    .collect();
+                all.extend(self.starts.get(&run));
+                all
+            }
+            _ => self.candidates(&a),
+        };
+        // A change asks for its lock once and is given it once, after it asked: that rules some out.
+        if a.point == "path.queued" || a.point == "path.granted" {
+            let at = |p: &str, id: u32| self.reached.contains(&(p.to_string(), id));
+            let exact: BTreeSet<u32> = self
+                .seen_exact
+                .iter()
+                .filter(|(p, _)| *p == a.point)
+                .map(|(_, id)| *id)
+                .collect();
+            candidates.retain(|id| {
+                !exact.contains(id) && (a.point != "path.granted" || at("path.queued", *id))
+            });
+        }
+        let exact = a.call.filter(|c| candidates.contains(c)).or_else(|| {
+            (candidates.len() == 1)
+                .then(|| candidates.first().copied())
+                .flatten()
+        });
+        self.events.push(Event::Point {
+            name: a.point.clone(),
+            id: exact,
+        });
+        if let Some(id) = exact {
+            self.seen_exact.insert((a.point.clone(), id));
+        }
+        for id in &candidates {
+            self.reached.insert((a.point.clone(), *id));
+            self.notes.reach.insert((*id, a.point.clone()));
+        }
+        let hit = (!self.calm)
+            .then(|| {
+                // The request at the point, or the command it names: its end comes after its answer.
+                let whose = self.run_at(&a);
+                let about = |of: &u32| {
+                    candidates.contains(of)
+                        || (self.sent.contains(of)
+                            && whose.is_some()
+                            && self.calls.get(of).and_then(|c| c.op.run()) == whose.as_deref())
+                };
+                self.armed
+                    .iter()
+                    .find(|(_, (of, point, _))| *point == a.point && about(of))
+                    .map(|(k, v)| (*k, v.clone()))
+            })
+            .flatten();
+        let Some((inject, (of, point, fault))) = hit else {
+            let word = self.broken.get(&a.point).filter(|_| !self.calm);
+            if word.is_some() {
+                self.broke_at = Instant::now();
+            }
+            let _ = a.word.send(word.cloned().unwrap_or_else(|| "go".into()));
+            return;
+        };
+        self.armed.remove(&inject);
+        if exact != Some(of) {
+            self.notes.ambiguous.push((of, point.clone()));
+        }
+        self.events.push(Event::Injected {
+            id: of,
+            point: point.clone(),
+            fault,
+        });
+        let row = TABLE.iter().find(|r| r.name == point);
+        let word = match fault {
+            PointFault::Hold => {
+                self.held.push(Hold {
+                    step: of,
+                    point,
+                    word: a.word,
+                });
+                // Is execd still answering with this stalled?
+                self.probe();
+                return;
+            }
+            PointFault::Fail => format!("fail {}", nix::libc::EIO),
+            PointFault::FailStays | PointFault::FullStays => {
+                let errno = if fault == PointFault::FailStays {
+                    nix::libc::EIO
+                } else {
+                    nix::libc::ENOSPC
+                };
+                let word = format!("fail {errno}");
+                self.broken.insert(point, word.clone());
+                self.broke_at = Instant::now();
+                let _ = a.word.send(word);
+                // Is execd still answering while this stays broken?
+                self.probe();
+                return;
+            }
+            PointFault::Full => format!("fail {}", nix::libc::ENOSPC),
+            PointFault::Partial => {
+                if row.is_some_and(|r| r.words & SHORT != 0) {
+                    format!("short {}", a.len / 2)
+                } else {
+                    format!("fail {}", nix::libc::EIO)
+                }
+            }
+            PointFault::Die => {
+                self.life.expected = true;
+                "die".into()
+            }
+            PointFault::Leave => {
+                if let Some(client) = self.calls.get(&of).map(|c| c.client) {
+                    self.leave(client);
+                }
+                let (word, mut gone) = (a.word, a.gone);
+                // A task that can be dropped is, and says so by hanging up. One that cannot goes on.
+                self.tasks.spawn(async move {
+                    if tokio::time::timeout(NOTICE, &mut gone).await.is_err() {
+                        let _ = word.send("go".into());
+                    }
+                });
+                return;
+            }
+        };
+        let _ = a.word.send(word);
+    }
+
+    fn release_all(&mut self) {
+        for held in self.held.drain(..) {
+            let _ = held.word.send("go".into());
+        }
+    }
+
+    fn faults(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, Event::Fault(_)))
+            .count()
+    }
+
+    /// `/livez` and a stat of nothing, each timed.
+    fn probe(&mut self) {
+        // Holds may be on every thread there is: that stall would be the director's own.
+        if !self.life.up || self.paused || self.held.len() >= threads(self.plan) {
+            return;
+        }
+        for (what, target) in [
+            ("livez", "/livez"),
+            ("stat", "/v1/files/stat?path=probe-none"),
+        ] {
+            self.probes += 1;
+            let (tx, addr, faults) = (self.tx.clone(), self.addr, self.faults());
+            self.tasks.spawn(async move {
+                let started = Instant::now();
+                let answered =
+                    tokio::time::timeout(Duration::from_millis(PROBE_BOUND_MS * 2), async {
+                        let request = Request::new("GET", target);
+                        let mut r = send(addr, &request, Manner::Prompt, || {}).await?;
+                        r.body().await
+                    })
+                    .await;
+                let took_ms = match answered {
+                    Ok(Ok(_)) => {
+                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+                    }
+                    // Refused because execd is going: not a probe of a running server.
+                    Ok(Err(_)) => Some(0),
+                    Err(_) => None,
+                };
+                let _ = tx.send(Msg::Probed {
+                    what: what.into(),
+                    took_ms,
+                    faults,
+                });
+            });
+        }
+    }
+
+    fn send_call(&mut self, id: u32, client: u32, scope: &str, op: &Op) {
+        // Where a path sent names another file, and what a write finds there.
+        let root = self.machine.root();
+        for path in op_paths(op) {
+            if let Some(file) = machine::resolve(&root, path) {
+                self.saw(Witness::Resolved {
+                    id,
+                    path: path.to_string(),
+                    file,
+                });
+            }
+        }
+        if let Op::Write { path, .. } = op
+            && let Some(meta) = machine::meta(&machine::on(&root, path))
+        {
+            let file = machine::resolve(&root, path).unwrap_or_else(|| path.clone());
+            self.saw(Witness::Meta { file, meta });
+        }
+        let manner = match self.manners.get(&client) {
+            Some(ClientFault::ReadsSlowly) => Manner::Slow,
+            Some(ClientFault::ReadsNothing) if op.lasts() => Manner::Deaf,
+            Some(ClientFault::StallsBody)
+                if matches!(op, Op::Write { .. } | Op::Upload { .. } | Op::Input { .. }) =>
+            {
+                Manner::Stalls
+            }
+            _ => Manner::Prompt,
+        };
+        self.events.push(Event::Sent {
+            id,
+            scope: scope.to_string(),
+            op: op.clone(),
+        });
+        let partial = Partial::default();
+        let (wire, tx, addr) = (self.wire.clone(), self.tx.clone(), self.addr);
+        let (scope_, op_, partial_) = (scope.to_string(), op.clone(), partial.clone());
+        let abort = self.tasks.spawn(async move {
+            let sent = tx.clone();
+            let answer = wire
+                .call(addr, &scope_, &op_, manner, &partial_, id, move || {
+                    let _ = sent.send(Msg::Sent(id));
+                })
+                .await;
+            let _ = tx.send(Msg::Done(id, answer.ok()));
+        });
+        self.calls.insert(
+            id,
+            Call {
+                client,
+                scope: scope.to_string(),
+                op: op.clone(),
+                abort: Some(abort),
+                partial,
+                manner,
+                open: true,
+                answer: None,
+            },
+        );
+    }
+
+    fn done(&mut self, id: u32, answer: Option<Answer>) {
+        let Some(call) = self.calls.get_mut(&id) else {
+            return;
+        };
+        // Already gone: its client left.
+        if !call.open {
+            return;
+        }
+        call.open = false;
+        call.answer.clone_from(&answer);
+        let op = call.op.clone();
+        self.sent.insert(id);
+        self.states.insert(id, State::Over);
+        match answer {
+            // The kernel gives a file of /proc no size: a stat of one says nothing about what it holds.
+            Some(_) if matches!(&op, Op::Stat { path } if path.starts_with("/proc/")) => {
+                self.events.push(Event::Left { id });
+            }
+            Some(answer) => {
+                let ok = !matches!(answer, Answer::Error { .. });
+                if ok {
+                    self.accepted(&op, id);
+                }
+                self.events.push(Event::Answered { id, answer });
+                let root = self.machine.root();
+                if let Op::Write { path, .. } = &op
+                    && ok
+                    && let Some(meta) = machine::meta(&machine::on(&root, path))
+                {
+                    let file = machine::resolve(&root, path).unwrap_or_else(|| path.clone());
+                    self.saw(Witness::Meta { file, meta });
+                }
+                if let Op::Read { path } = &op
+                    && !self.written.contains(path)
+                {
+                    self.sight(path);
+                }
+            }
+            None => {
+                self.lost(&op);
+                self.events.push(Event::Left { id });
+            }
+        }
+    }
+
+    /// A stop or a kill that was answered should have ended the command.
+    fn accepted(&mut self, op: &Op, id: u32) {
+        match op {
+            Op::Stop { run, .. } => {
+                self.doomed.insert(run.clone());
+            }
+            Op::Signal { run, signal } if signal == "SIGKILL" => {
+                self.doomed.insert(run.clone());
+            }
+            Op::Wipe => {
+                let scope = self.calls.get(&id).map(|c| c.scope.clone());
+                let runs: Vec<String> = self
+                    .calls
+                    .iter()
+                    .filter(|(start, c)| {
+                        **start < id
+                            && Some(&c.scope) == scope.as_ref()
+                            && matches!(c.answer, Some(Answer::Started { .. }))
+                    })
+                    .filter_map(|(_, c)| c.op.run().map(str::to_string))
+                    .collect();
+                self.doomed.extend(runs);
+            }
+            _ => {}
+        }
+    }
+
+    /// A stop with no answer may still signal its command: that is waited for a moment.
+    fn lost(&mut self, op: &Op) {
+        if let Op::Stop { run, .. } = op {
+            self.lost_stops.insert(run.clone(), Instant::now());
+        }
+    }
+
+    /// What a plain read of `path` gives now.
+    fn sight(&mut self, path: &str) {
+        let at = machine::on(&self.machine.root(), path);
+        let value = machine::read(&at);
+        let path = machine::resolve(&self.machine.root(), path).unwrap_or_else(|| path.to_string());
+        self.saw(Witness::File { path, value });
+    }
+
+    /// Client `client` goes away: whatever it waits for is never answered to it.
+    fn leave(&mut self, client: u32) {
+        let gone: Vec<u32> = self
+            .calls
+            .iter()
+            .filter(|(_, c)| c.client == client && c.open)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            let Some(call) = self.calls.get_mut(&id) else {
+                continue;
+            };
+            call.open = false;
+            if let Some(abort) = call.abort.take() {
+                abort.abort();
+            }
+            let got = call
+                .partial
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let lasting = match &call.op {
+                // A command that lives with its request ends with it.
+                Op::Exec { run, .. } => Some(run.clone()),
+                _ => None,
+            };
+            let streamed = matches!(call.op, Op::Attach { .. } | Op::Exec { stream: true, .. });
+            self.doomed.extend(lasting);
+            if streamed && let Some(answer) = got {
+                self.events.push(Event::Answered { id, answer });
+            }
+            let op = call.op.clone();
+            self.events.push(Event::Left { id });
+            self.lost(&op);
+            self.sent.insert(id);
+            self.states.insert(id, State::Over);
+        }
+    }
+
+    fn ready(&self, id: u32, after: &[After], act: &Act) -> bool {
+        let waited = after.iter().all(|a| match a {
+            After::Sent(s) => self.sent.contains(s),
+            After::Done(s) => self.states.get(s) == Some(&State::Over),
+            After::Reached { point, step } => {
+                self.reached.contains(&(point.clone(), *step))
+                    || self.states.get(step) == Some(&State::Over)
+            }
+        });
+        if !waited {
+            return false;
+        }
+        // An operation on a command whose start was answered waits for the command to be there.
+        if let Act::Call { op, .. } = act
+            && !op.starts()
+            && let Some(run) = op.run()
+            && let Some(start) = self.starts.get(run)
+            && *start != id
+            && matches!(
+                self.calls.get(start).and_then(|c| c.answer.as_ref()),
+                Some(Answer::Started { .. })
+            )
+            && self.life.up
+            && !self.jobs.get(run).is_some_and(|j| j.ran)
+            && !self.machine.of_run(run).is_empty()
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Start every step that may start. True if any did.
+    async fn advance(&mut self) -> std::io::Result<bool> {
+        let mut any = false;
+        let plan = self.plan;
+        for step in &plan.steps {
+            if self.states.get(&step.id) != Some(&State::Waiting)
+                || !self.ready(step.id, &step.after, &step.act)
+            {
+                continue;
+            }
+            any = true;
+            self.states.insert(step.id, State::Running);
+            let over = match &step.act {
+                Act::Call { client, scope, op } => {
+                    self.send_call(step.id, *client, scope, op);
+                    false
+                }
+                _ => {
+                    self.sent.insert(step.id);
+                    self.apply(step.id, &step.act).await?
+                }
+            };
+            if over {
+                self.states.insert(step.id, State::Over);
+            }
+        }
+        Ok(any)
+    }
+
+    /// Carry out a step that is not a request. True if it is over.
+    async fn apply(&mut self, id: u32, act: &Act) -> std::io::Result<bool> {
+        use nix::sys::signal::Signal;
+        match act {
+            Act::Call { .. } => Ok(false),
+            // Both hold from before their call is sent.
+            Act::Inject { .. } | Act::Job { .. } => Ok(true),
+            Act::Leave { client } => {
+                self.leave(*client);
+                Ok(true)
+            }
+            Act::Release { step, point } => {
+                let (let_go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+                    .into_iter()
+                    .partition(|h| h.step == *step && h.point == *point);
+                self.held = keep;
+                for held in let_go {
+                    let _ = held.word.send("go".into());
+                }
+                Ok(true)
+            }
+            Act::Client { client, does } => {
+                self.manners.insert(*client, *does);
+                Ok(true)
+            }
+            Act::Finish { step } => Ok(self.finish(id, *step)),
+            Act::Place { path, what } => {
+                self.machine.place(path, what)?;
+                self.placed.push((path.clone(), what.clone()));
+                if matches!(what, Thing::Owned { .. }) {
+                    // It holds nothing, and the history must say that something made it.
+                    self.made(path.clone(), String::new());
+                }
+                Ok(true)
+            }
+            Act::Fault(fault) => {
+                match fault {
+                    Fault::KillExecd => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.end(Signal::SIGKILL).await?;
+                    }
+                    Fault::RestartExecd => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        // What is held would keep the server from stopping.
+                        self.end(Signal::SIGHUP).await?;
+                        self.boot().await?;
+                    }
+                    Fault::PowerLoss => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.life.expected = true;
+                        let machine = self.machine.clone();
+                        tokio::task::spawn_blocking(move || machine.kill_all())
+                            .await
+                            .map_err(std::io::Error::other)?;
+                        self.end(Signal::SIGKILL).await?;
+                        self.held.clear();
+                        self.machine.power_loss()?;
+                        for (path, what) in &self.placed {
+                            if std::fs::symlink_metadata(machine::on(&self.machine.root(), path))
+                                .is_err()
+                            {
+                                self.machine.place(path, what)?;
+                            }
+                        }
+                        self.power_losses += 1;
+                    }
+                    Fault::PauseExecd { ms } => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.signal(Signal::SIGSTOP);
+                        self.paused = true;
+                        let (tx, pid, ms) = (self.tx.clone(), self.life.pid, *ms);
+                        self.tasks.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            if let Ok(pid) = i32::try_from(pid)
+                                && pid > 0
+                            {
+                                let _ = nix::sys::signal::kill(
+                                    nix::unistd::Pid::from_raw(pid),
+                                    Signal::SIGCONT,
+                                );
+                            }
+                            let _ = tx.send(Msg::Applied(id));
+                        });
+                        return Ok(false);
+                    }
+                    Fault::StepClock { secs } => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.clock
+                            .fetch_add(secs.saturating_mul(1000), Ordering::Relaxed);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Whether every start of `run` is over with no answer. The director does not end such a command:
+    /// whether execd still holds it is what P1 asks.
+    fn unanswered(&self, run: &str) -> bool {
+        let mut starts = self
+            .calls
+            .values()
+            .filter(|c| matches!(&c.op, Op::Start { run: r, .. } if r == run))
+            .peekable();
+        starts.peek().is_some() && starts.all(|c| !c.open && c.answer.is_none())
+    }
+
+    /// Tell the command `start` started to end. True if there is nothing to wait for.
+    fn finish(&mut self, id: u32, start: u32) -> bool {
+        let Some(run) = self
+            .plan
+            .call(start)
+            .and_then(|(_, op)| op.run().map(str::to_string))
+        else {
+            return true;
+        };
+        // What a stop, a kill or a left client should have ended is not ended for it.
+        if self.doomed.contains(&run) || self.unanswered(&run) {
+            return true;
+        }
+        let call_over = self.calls.get(&start).is_some_and(|c| !c.open);
+        let stopping = self
+            .lost_stops
+            .get(&run)
+            .is_some_and(|at| at.elapsed() < NOTICE);
+        let job = self.jobs.entry(run.clone()).or_default();
+        if stopping {
+            job.finishing.push(id);
+            return false;
+        }
+        job.told = true;
+        for control in job.conns.values() {
+            let _ = control.send("finish".into());
+        }
+        if job.connected && job.conns.is_empty() {
+            return true;
+        }
+        if !job.connected && call_over && self.machine.of_run(&run).is_empty() {
+            return true;
+        }
+        job.finishing.push(id);
+        false
+    }
+
+    fn fresh(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn over(&self) -> bool {
+        self.states.values().all(|s| *s == State::Over)
+    }
+
+    /// A file outside the run's root that a step writes was there before it: the history says what it held.
+    fn existing(&mut self) {
+        let found: Vec<(String, String)> = self
+            .written
+            .iter()
+            .filter(|p| p.starts_with('/'))
+            .filter_map(|p| Some((p.clone(), machine::read(std::path::Path::new(p))?)))
+            .collect();
+        for (path, value) in found {
+            self.made(path, value);
+        }
+    }
+
+    /// Something the director put there, or found: a write the history must hold.
+    fn made(&mut self, path: String, value: String) {
+        let id = self.fresh();
+        self.events.push(Event::Sent {
+            id,
+            scope: "a".into(),
+            op: Op::Write {
+                path,
+                value,
+                over: None,
+            },
+        });
+        self.events.push(Event::Answered {
+            id,
+            answer: Answer::Ok,
+        });
+    }
+
+    /// The plan's steps, faults on.
+    async fn storm(&mut self) -> std::io::Result<()> {
+        let (began, mut quiet) = (Instant::now(), Instant::now());
+        loop {
+            while self.advance().await? {}
+            if self.over() || self.only_silent_clients_left() {
+                break;
+            }
+            if began.elapsed() > STORM_MOST {
+                self.notes.stalled = self.unfinished();
+                break;
+            }
+            // Short turns: a step may wait for a process's end, which no message says.
+            if self.turn(Duration::from_millis(20)).await? {
+                quiet = Instant::now();
+            } else {
+                self.settle_finishes();
+                if quiet.elapsed() > QUIET && self.give_up_points() {
+                    quiet = Instant::now();
+                } else if quiet.elapsed() > STALL {
+                    self.notes.stalled = self.unfinished();
+                    break;
+                }
+            }
+        }
+        // What a broken point provoked runs its course: retries given up, losses declared.
+        let until = Instant::now() + RETRY_MOST;
+        while !self.broken.is_empty()
+            && self.broke_at.elapsed() < RETRY_GAP
+            && Instant::now() < until
+        {
+            self.turn(Duration::from_millis(20)).await?;
+        }
+        // Everything that can happen has: is execd still answering?
+        self.probe();
+        self.drain_probes().await
+    }
+
+    fn unfinished(&self) -> Vec<u32> {
+        self.states
+            .iter()
+            .filter(|(_, s)| **s != State::Over)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Whether all that is left waits on a client that will never read or send.
+    fn only_silent_clients_left(&self) -> bool {
+        self.states
+            .iter()
+            .filter(|(_, s)| **s != State::Over)
+            .all(|(id, _)| {
+                self.calls
+                    .get(id)
+                    .is_some_and(|c| matches!(c.manner, Manner::Deaf | Manner::Stalls))
+            })
+    }
+
+    /// A step whose point is never reached does not wait for it: the plan goes on. True if one was
+    /// waiting.
+    fn give_up_points(&mut self) -> bool {
+        let waited: Vec<(String, u32)> = self
+            .plan
+            .steps
+            .iter()
+            .filter(|s| self.states.get(&s.id) == Some(&State::Waiting))
+            .flat_map(|s| &s.after)
+            .filter_map(|a| match a {
+                After::Reached { point, step } if self.sent.contains(step) => {
+                    Some((point.clone(), *step))
+                }
+                _ => None,
+            })
+            .filter(|w| !self.reached.contains(w))
+            .collect();
+        for (point, step) in &waited {
+            self.notes.unreached.push((*step, point.clone()));
+        }
+        let any = !waited.is_empty();
+        self.reached.extend(waited);
+        any
+    }
+
+    /// The Finish steps that wait for something no message says.
+    fn settle_finishes(&mut self) {
+        let waiting: Vec<(String, u32)> = self
+            .jobs
+            .iter()
+            .flat_map(|(r, j)| j.finishing.iter().map(|s| (r.clone(), *s)))
+            .collect();
+        for (run, step) in waiting {
+            let Some(Act::Finish { step: start }) = self
+                .plan
+                .steps
+                .iter()
+                .find(|s| s.id == step)
+                .map(|s| &s.act)
+            else {
+                continue;
+            };
+            if let Some(job) = self.jobs.get_mut(&run) {
+                job.finishing.retain(|s| *s != step);
+            }
+            if self.finish(step, *start) {
+                self.states.insert(step, State::Over);
+            }
+        }
+    }
+
+    async fn drain_probes(&mut self) -> std::io::Result<()> {
+        while self.probes > 0 {
+            if !self.turn(STALL).await? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Faults released, clients gone, commands ended.
+    async fn calm(&mut self) -> std::io::Result<()> {
+        self.events.push(Event::Calm);
+        self.calm = true;
+        self.broken.clear();
+        self.notes
+            .unreached
+            .extend(self.armed.values().map(|(s, p, _)| (*s, p.clone())));
+        self.notes.unreached.sort();
+        self.notes.unreached.dedup();
+        self.release_all();
+        let faulty: BTreeSet<u32> = self
+            .calls
+            .values()
+            .filter(|c| c.open && c.manner != Manner::Prompt)
+            .map(|c| c.client)
+            .collect();
+        for client in faulty {
+            self.leave(client);
+        }
+        if self.life.pid == 0 {
+            self.boot().await?;
+        }
+        let runs: Vec<String> = self.jobs.keys().cloned().collect();
+        for run in runs {
+            if self.doomed.contains(&run) || self.unanswered(&run) {
+                continue;
+            }
+            if let Some(job) = self.jobs.get_mut(&run) {
+                job.told = true;
+                for control in job.conns.values() {
+                    let _ = control.send("finish".into());
+                }
+            }
+        }
+        let started = Instant::now();
+        loop {
+            let waiting = self.calls.values().any(|c| {
+                c.open && !(c.op.lasts() && c.op.run().is_some_and(|r| self.doomed.contains(r)))
+            });
+            let running = self.jobs.iter().any(|(r, j)| {
+                !self.doomed.contains(r) && !self.unanswered(r) && !j.conns.is_empty()
+            });
+            if !waiting && !running {
+                break;
+            }
+            if started.elapsed() > STALL {
+                // A request that waits on nothing left to happen.
+                let hung: Vec<String> = self
+                    .calls
+                    .values()
+                    .filter(|c| c.open && !c.op.lasts())
+                    .map(|c| format!("{:?}", c.op.kind()))
+                    .collect();
+                for what in hung {
+                    self.saw(Witness::Probe {
+                        what,
+                        took_ms: None,
+                    });
+                }
+                break;
+            }
+            self.turn(Duration::from_millis(20)).await?;
+        }
+        Ok(())
+    }
+
+    /// One request of the director's own, to its answer.
+    async fn ask(&mut self, scope: &str, op: Op) -> std::io::Result<()> {
+        let id = self.fresh();
+        self.send_call(id, 0, scope, &op);
+        let began = Instant::now();
+        while self.calls.get(&id).is_some_and(|c| c.open) {
+            if !self.turn(STALL).await? || began.elapsed() > STALL {
+                self.leave(0);
+                self.saw(Witness::Probe {
+                    what: format!("{:?}", op.kind()),
+                    took_ms: None,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn pump(&mut self, wait: Duration) -> std::io::Result<()> {
+        let until = Instant::now() + wait;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            self.turn(left).await?;
+        }
+        Ok(())
+    }
+
+    /// Settle, then look: what the promises that hold after calm are judged by.
+    async fn judged(&mut self) -> std::io::Result<()> {
+        // Without a cgroup, an adopted job's end is noticed by execd's backstop, every 5 s.
+        let settle = if self.machine.cgroup().is_some() {
+            SETTLE
+        } else {
+            SETTLE_UNFENCED
+        };
+        self.pump(settle).await?;
+        let until = Instant::now() + (SETTLE_MOST - SETTLE);
+        while Instant::now() < until && self.turn(QUIET).await? {}
+        self.events.push(Event::Settled);
+        let mut runs: BTreeSet<String> = self.starts.keys().cloned().collect();
+        runs.extend(self.jobs.keys().cloned());
+        for run in &runs {
+            let alive = self.machine.of_run(run);
+            self.saw(Witness::Processes {
+                run: run.clone(),
+                alive,
+            });
+        }
+        let scopes: BTreeSet<String> = self.calls.values().map(|c| c.scope.clone()).collect();
+        for scope in &scopes {
+            self.ask(scope, Op::List).await?;
+        }
+        // What a fault made execd give up on stays given up: read each command's output again.
+        let started: Vec<(String, String)> = self
+            .calls
+            .values()
+            .filter(|c| matches!(c.op, Op::Start { .. }))
+            .filter(|c| matches!(c.answer, Some(Answer::Started { .. })))
+            .filter_map(|c| Some((c.scope.clone(), c.op.run()?.to_string())))
+            .collect();
+        for (scope, run) in started {
+            self.ask(&scope, Op::Output { run, from: 0 }).await?;
+        }
+        for path in self.written.clone() {
+            // A name too long for one call is a tree no plain read reaches.
+            if path.len() < 1000 {
+                self.sight(&path);
+            }
+        }
+        self.probe();
+        self.drain_probes().await?;
+        self.leftovers(&scopes).await?;
+        Ok(())
+    }
+
+    /// Take every job away, and see what execd still holds; then stop it, and see what outlives it.
+    async fn leftovers(&mut self, scopes: &BTreeSet<String>) -> std::io::Result<()> {
+        // Off the record: a removal in the history would excuse a lost job.
+        self.closed = true;
+        for scope in scopes {
+            let (addr, tx) = (self.addr, self.tx.clone());
+            let target = format!("/v1/jobs?scope={}&grace_ms=100", crate::http::encode(scope));
+            let done = self.fresh();
+            self.states.insert(done, State::Running);
+            self.tasks.spawn(async move {
+                let request = Request::new("DELETE", target);
+                let _ = tokio::time::timeout(DRAIN, async {
+                    let mut r = send(addr, &request, Manner::Prompt, || {}).await?;
+                    r.body().await
+                })
+                .await;
+                let _ = tx.send(Msg::Applied(done));
+            });
+            while self.states.get(&done) != Some(&State::Over) {
+                if !self.turn(STALL).await? {
+                    break;
+                }
+            }
+        }
+        let started = Instant::now();
+        let found = loop {
+            let found = self.held_over();
+            if found.is_empty() || started.elapsed() > DRAIN {
+                break found;
+            }
+            self.turn(Duration::from_millis(20)).await?;
+        };
+        let found = self.unsaid(found);
+        self.saw(Witness::Leftovers(found));
+        self.end(nix::sys::signal::Signal::SIGTERM).await?;
+        let started = Instant::now();
+        let outlived = loop {
+            let left = self.machine.processes();
+            if left.is_empty() || started.elapsed() > DRAIN {
+                break left;
+            }
+            self.turn(Duration::from_millis(20)).await?;
+        };
+        if !outlived.is_empty() {
+            let contained = self.machine.cgroup().is_some();
+            self.saw(Witness::Leftovers(
+                outlived
+                    .into_iter()
+                    .map(|(pid, _)| Leftover::Process { pid, contained })
+                    .collect(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Without what execd has logged that it could not remove: that is said, and the next start sweeps it.
+    fn unsaid(&self, mut found: Vec<Leftover>) -> Vec<Leftover> {
+        let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
+        let said = |path: &str| {
+            let mark = path.rsplit('/').next().unwrap_or(path);
+            log.lines()
+                .any(|l| (l.contains(" WARN ") || l.contains(" ERROR ")) && l.contains(mark))
+        };
+        found.retain(|l| !matches!(l, Leftover::File(p) | Leftover::Cgroup(p) if said(p)));
+        found
+    }
+
+    fn held_over(&self) -> Vec<Leftover> {
+        let pid = self.life.pid;
+        let contained = self.machine.cgroup().is_some();
+        let mut found: Vec<Leftover> = self
+            .machine
+            .processes()
+            .into_iter()
+            // execd, and the processes of its own that outlive a job (the output's and the terminals' keepers).
+            .filter(|(p, env)| *p != pid && env.contains_key(crate::job::LABEL))
+            .map(|(pid, _)| Leftover::Process { pid, contained })
+            .collect();
+        if pid != 0 {
+            found.extend(self.idle.grown(&machine::held(pid)));
+            found.extend(machine::stuck_threads(pid));
+        }
+        // execd keeps a command's empty cgroup for the next command: as many as commands ran, at most.
+        let mut pooled = self
+            .calls
+            .values()
+            .filter(|c| matches!(c.op, Op::Exec { .. }))
+            .count();
+        for c in self.machine.cgroups().difference(&self.idle_cgroups) {
+            if pooled > 0 && self.machine.empty(c) {
+                pooled -= 1;
+            } else {
+                found.push(Leftover::Cgroup(c.clone()));
+            }
+        }
+        found.extend(
+            self.machine
+                .job_files()
+                .into_iter()
+                // The output keeper's, which lives as long as execd does.
+                .filter(|f| !(f.contains("/keeper-") && f.ends_with(".sock")))
+                .map(Leftover::File),
+        );
+        found
+    }
+}

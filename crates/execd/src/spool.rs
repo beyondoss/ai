@@ -155,6 +155,9 @@ pub(crate) fn remove_tree(path: &Path, whose: &str) -> bool {
         crate::rmtree::remove_dir_all(path)
     }) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            if cfg!(feature = "mut_spool_leak_silent") {
+                return false;
+            }
             crate::log_warn!(
                 "cannot remove job output mark={whose} path={}: {e}",
                 path.display()

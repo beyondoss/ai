@@ -123,7 +123,9 @@ fn query_path(call: &Call) -> Result<PathBuf, ApiError> {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApiError> {
-    tokio::task::spawn_blocking(f).await.map_err(internal)
+    tokio::task::spawn_blocking(crate::fault::context::carried_fn(f))
+        .await
+        .map_err(internal)
 }
 
 /// [`split_existing`], off the runtime thread.
@@ -362,7 +364,9 @@ impl Drop for Upload {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return; // the runtime is gone: the journal (if any) is for the next start
         };
-        rt.spawn_blocking(move || abandon(stage, journal, lock, held));
+        rt.spawn_blocking(crate::fault::context::carried_fn(move || {
+            abandon(stage, journal, lock, held)
+        }));
     }
 }
 
@@ -571,8 +575,8 @@ async fn decide(
 ) -> Result<Vec<Step>, ApiError> {
     let (stage_p, target_p, absent) = (stage.to_path_buf(), target.to_path_buf(), !rest.is_empty());
     let (anchor_p, rest_p) = (anchor.to_path_buf(), rest.to_vec());
-    let planned =
-        tokio::task::spawn_blocking(move || -> Result<(Planned, BTreeSet<String>), ApiError> {
+    let planned = tokio::task::spawn_blocking(crate::fault::context::carried_fn(
+        move || -> Result<(Planned, BTreeSet<String>), ApiError> {
             let mut steps = Vec::new();
             let mut dirs = BTreeSet::new();
             if absent {
@@ -604,9 +608,10 @@ async fn decide(
                 }
             }
             Ok((Planned::Steps(steps), dirs))
-        })
-        .await
-        .map_err(internal)??;
+        },
+    ))
+    .await
+    .map_err(internal)??;
     let (planned, dirs) = planned;
     let steps = match planned {
         Planned::Conflict(at) => {

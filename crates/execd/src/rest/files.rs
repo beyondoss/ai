@@ -420,13 +420,13 @@ fn launch(
                 });
             }
             req => {
-                tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
                     let _guard = guard;
                     let _held = held;
                     if let Err(e) = fsops::run(req, &mut io::empty(), &mut out) {
                         crate::log_warn!("files kind=out error={e}");
                     }
-                });
+                }));
             }
         },
         Some(run_as) => {
@@ -484,14 +484,14 @@ async fn write_job(mut upload: Upload, mut rx: mpsc::Receiver<In>, mut out: Chan
         let chunks = std::mem::take(&mut batch);
         held = 0;
         // The path is given up only after this returns, the temporary file gone with it.
-        let step = tokio::task::spawn_blocking(move || {
+        let step = tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
             let next = if aborted {
                 upload.abort(&mut out).map(|()| None)
             } else {
                 upload.step(&chunks, last, &mut out)
             };
             (next, out)
-        })
+        }))
         .await;
         match step {
             Ok((Ok(Some(next)), o)) => (upload, out) = (next, o),
@@ -548,9 +548,13 @@ impl Sink {
                 return Some(done);
             }
             let seen = match self.conn.clone() {
-                Some(conn) => tokio::task::spawn_blocking(move || conn.delivered())
+                Some(conn) => {
+                    tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
+                        conn.delivered()
+                    }))
                     .await
-                    .ok(),
+                    .ok()
+                }
                 None => None,
             };
             if seen > most {
@@ -583,12 +587,12 @@ fn read_job(
     conn: Option<Transport>,
 ) -> impl Future<Output = ()> + Send {
     let sink = Sink::new(out.tx.clone(), conn);
-    let mut left = tokio::task::spawn_blocking(move || {
+    let mut left = tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
         let (head, download) = fsops::begin_read(&path, range.as_deref(), &if_none_match, &out);
         // The head first, so it is on its way while the first piece is read.
         out.head(&head).ok()?;
         pump(download, &out.tx)
-    });
+    }));
     async move {
         loop {
             let (download, chunk) = match left.await {
@@ -600,7 +604,9 @@ fn read_job(
                 return;
             }
             let tx = sink.tx.clone();
-            left = tokio::task::spawn_blocking(move || pump(download, &tx));
+            left = tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
+                pump(download, &tx)
+            }));
         }
         sink.finish().await;
     }

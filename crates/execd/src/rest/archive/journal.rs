@@ -273,13 +273,13 @@ pub(super) async fn finish(
         fault::point(At::UploadFailed, Who::Path(&stage)).await;
     }
     let broke = failed.is_some();
-    let ended = tokio::task::spawn_blocking(move || {
+    let ended = tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
         // Read while the stage is there: it is the evidence.
         let report = broke.then(|| report(&steps));
         let r = retire(&stage, record.as_deref());
         release(lock, &r, stage, record);
         (report.unwrap_or_default(), r)
-    })
+    }))
     .await;
     // A cleanup that panicked: nothing is known to be retired.
     let (report, retired) = ended.unwrap_or_else(|e| {
@@ -313,7 +313,10 @@ pub(super) fn release(lock: PathGuard, r: &Retired, stage: PathBuf, record: Opti
             tokio::time::sleep(wait).await;
             let (stage, record) = (stage.clone(), record.clone());
             let retired =
-                tokio::task::spawn_blocking(move || retire(&stage, record.as_deref())).await;
+                tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
+                    retire(&stage, record.as_deref())
+                }))
+                .await;
             if retired.is_ok_and(|r| !r.replayable) {
                 break;
             }
@@ -474,7 +477,10 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let probe = record.stage.clone();
-            let present = tokio::task::spawn_blocking(move || !gone(&probe))
+            let present =
+                tokio::task::spawn_blocking(crate::fault::context::carried_fn(move || {
+                    !gone(&probe)
+                }))
                 .await
                 .unwrap_or(true);
             let steps = record.steps.unwrap_or_default();
