@@ -2,14 +2,14 @@
 //! back, replay and shrinking.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use execd::__points::{DIE, FAIL, SHORT, TABLE};
 use execd_sim::coverage::Coverage;
-use execd_sim::generate::generate;
+use execd_sim::generate::{Rng, generate};
 use execd_sim::history::{Event, History, PointFault};
 use execd_sim::ops::OpKind;
 use execd_sim::oracle::{Verdict, judge};
@@ -406,61 +406,165 @@ pub fn never_reached(reach: &Reach) -> Vec<String> {
 
 /// What a hunt looks for and how long for.
 pub struct Hunt {
-    /// Signatures seen without the bug: not evidence of it.
-    pub known: BTreeSet<String>,
+    /// The execd without the bug: what it breaks too is not evidence.
+    pub control: Arc<Config>,
+    /// Promises to find; with none, the first of any.
+    pub want: BTreeSet<String>,
     pub budget: Duration,
     pub seed: u64,
+    /// Replays on each side before a finding is believed.
+    pub times: u64,
 }
 
-/// First the sweep, then random seeds, until something new breaks or the budget is spent. Returns the
-/// name of the plan that found it, the plans it took and the plan.
-pub async fn hunt(c: &Campaign, h: &Hunt, tally: &mut Tally) -> Option<(String, u64, Plan)> {
+pub struct Found {
+    pub promise: String,
+    pub signature: String,
+    pub name: String,
+    /// Plans run when it was found.
+    pub plans: u64,
+    pub seconds: u64,
+    pub hits: u64,
+    pub control_hits: u64,
+    pub plan: Plan,
+}
+
+/// Plans between two looks at what broke.
+const BATCH: usize = 64;
+
+/// A signature without what went wrong around it.
+fn shape(signature: &str) -> &str {
+    signature.split(" [").next().unwrap_or(signature)
+}
+
+fn promise(signature: &str) -> &str {
+    signature.split(' ').next().unwrap_or(signature)
+}
+
+/// How many of `times` runs of `plan` broke `wanted`.
+async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, wanted: &str) -> u64 {
+    let other = Campaign {
+        cfg: cfg.clone(),
+        jobs: c.jobs,
+        out: c.out.clone(),
+        runs: c.runs.clone(),
+    };
+    let (mut i, mut hits) = (0, 0);
+    other
+        .each(
+            |_| {
+                (i < times).then(|| {
+                    i += 1;
+                    ("again".into(), plan.clone())
+                })
+            },
+            |ran| {
+                hits += u64::from(ran.result.is_ok_and(|(o, v)| {
+                    signatures(&o.history, &v)
+                        .iter()
+                        .any(|s| shape(s) == wanted)
+                }));
+                false
+            },
+        )
+        .await;
+    hits
+}
+
+/// First the sweep, in an order drawn from the seed, then random seeds, until what is wanted is found
+/// or the budget is spent. A finding is a plan that breaks a promise here and never on the control.
+pub async fn hunt(c: &Campaign, h: &Hunt, tally: &mut Tally) -> Vec<Found> {
     let started = Instant::now();
     let reach = reach(c, tally).await;
-    let fresh = |t: &Tally| t.broken.keys().any(|k| !h.known.contains(k));
-    let found: std::cell::RefCell<Option<(String, u64, Plan)>> = std::cell::RefCell::new(None);
-    if fresh(tally) {
-        let (_, dir, _) = tally.broken.iter().find(|(k, _)| !h.known.contains(*k))?.1;
-        let plan = Plan::from_json(&std::fs::read_to_string(dir.join("plan.json")).ok()?).ok()?;
-        return Some(("reach".into(), tally.plans, plan));
-    }
-    let mut sweep = sweep_plans(&reach, (0, 1)).into_iter();
+    let mut sweep = sweep_plans(&reach, (0, 1));
     println!("sweep: {} plans", sweep.len());
-    let mut seed = h.seed;
+    let mut rng = Rng::new(h.seed);
+    for i in (1..sweep.len()).rev() {
+        sweep.swap(i, rng.below(i + 1));
+    }
+    let mut sweep = sweep.into_iter();
     let points = table();
-    let mut look = |ran: Ran| {
-        let new = tally.take(c, &ran).iter().any(|s| !h.known.contains(s));
-        if new && found.borrow().is_none() {
-            *found.borrow_mut() = Some((ran.name.clone(), tally.plans, ran.plan.clone()));
+    let mut seed = h.seed;
+    let mut found: Vec<Found> = Vec::new();
+    // Per signature, how often it turned out to be the control's too: after a few, it is left.
+    let mut theirs: BTreeMap<String, u32> = BTreeMap::new();
+    let mut tried = Coverage::default();
+    let done = |found: &[Found]| {
+        if h.want.is_empty() {
+            !found.is_empty()
+        } else {
+            h.want.iter().all(|w| found.iter().any(|f| f.promise == *w))
         }
-        found.borrow().is_some() || started.elapsed() > h.budget
     };
-    c.each(
-        |tried| {
-            if started.elapsed() > h.budget || found.borrow().is_some() {
-                return None;
-            }
-            sweep.next().or_else(|| {
+    while !done(&found) && started.elapsed() < h.budget {
+        let mut batch = Vec::new();
+        while batch.len() < BATCH {
+            batch.push(sweep.next().unwrap_or_else(|| {
                 seed += 1;
-                Some((
+                (
                     format!("seed-{seed}"),
-                    generate(seed, &points, &reach, tried),
-                ))
-            })
-        },
-        &mut look,
-    )
-    .await;
-    found.into_inner()
+                    generate(seed, &points, &reach, &tried),
+                )
+            }));
+        }
+        let mut batch = batch.into_iter();
+        let mut candidates: Vec<(String, String, u64, Plan)> = Vec::new();
+        let before = tally.plans;
+        let seen = c
+            .each(
+                |_| batch.next(),
+                |ran| {
+                    for s in tally.take(c, &ran) {
+                        let wanted = (h.want.is_empty() || h.want.contains(promise(&s)))
+                            && !found.iter().any(|f| f.promise == promise(&s));
+                        if wanted && !candidates.iter().any(|x| x.0 == s) {
+                            candidates.push((s, ran.name.clone(), tally.plans, ran.plan.clone()));
+                        }
+                    }
+                    false
+                },
+            )
+            .await;
+        tried.merge(&seen);
+        if tally.plans == before {
+            break;
+        }
+        for (signature, name, plans, plan) in candidates {
+            if found.iter().any(|f| f.promise == promise(&signature))
+                || theirs.get(&signature).is_some_and(|n| *n >= 3)
+            {
+                continue;
+            }
+            let wanted = shape(&signature);
+            let control_hits = hits(c, &h.control, &plan, h.times, wanted).await;
+            if control_hits > 0 {
+                *theirs.entry(signature).or_default() += 1;
+                continue;
+            }
+            let mine = hits(c, &c.cfg, &plan, h.times, wanted).await;
+            println!(
+                "FOUND {} by {name} after {plans} plans, {} s: replays {mine}/{}, control 0/{}",
+                signature,
+                started.elapsed().as_secs(),
+                h.times,
+                h.times
+            );
+            found.push(Found {
+                promise: promise(&signature).to_string(),
+                signature,
+                name,
+                plans,
+                seconds: started.elapsed().as_secs(),
+                hits: mine,
+                control_hits,
+                plan,
+            });
+        }
+    }
+    found
 }
 
 /// How many of `times` runs of `plan` broke something not in `known`.
-pub async fn replay(
-    c: &Campaign,
-    plan: &Plan,
-    times: u64,
-    known: &BTreeSet<String>,
-) -> (u64, Tally) {
+pub async fn replay(c: &Campaign, plan: &Plan, times: u64) -> (u64, Tally) {
     let mut tally = Tally::default();
     let (mut i, mut hits) = (0, 0);
     c.each(
@@ -471,7 +575,7 @@ pub async fn replay(
             })
         },
         |ran| {
-            hits += u64::from(tally.take(c, &ran).iter().any(|s| !known.contains(s)));
+            hits += u64::from(!tally.take(c, &ran).is_empty());
             false
         },
     )
@@ -486,10 +590,4 @@ pub fn summary(events: &[Event]) -> String {
         .enumerate()
         .map(|(i, e)| format!("{i:4} {}\n", serde_json::to_string(e).unwrap_or_default()))
         .collect()
-}
-
-pub fn read_known(path: Option<&Path>) -> BTreeSet<String> {
-    path.and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.lines().map(str::to_string).collect())
-        .unwrap_or_default()
 }

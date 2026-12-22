@@ -76,18 +76,21 @@ enum Command {
         #[arg(long)]
         count: u64,
     },
-    /// The sweep, then random seeds, until something breaks or the time is spent.
+    /// The sweep, then random seeds, until a bug the control has not is found or the time is spent.
     Hunt {
         #[command(flatten)]
         at: Where,
+        /// The execd without the bug.
+        #[arg(long)]
+        control: PathBuf,
+        /// Promises to find (`P1,P2`); with none, the first of any.
+        #[arg(long, value_delimiter = ',')]
+        want: Vec<String>,
         #[arg(long, default_value_t = 1)]
         seed: u64,
         #[arg(long)]
         seconds: u64,
-        /// Signatures to pass over, one to a line.
-        #[arg(long)]
-        known: Option<PathBuf>,
-        /// Replays of what is found, for its rate.
+        /// Replays on each side of a finding.
         #[arg(long, default_value_t = 20)]
         times: u64,
     },
@@ -253,53 +256,53 @@ async fn go(command: Command) -> std::io::Result<i32> {
         }
         Command::Hunt {
             at,
+            control,
+            want,
             seed,
             seconds,
-            known,
             times,
         } => {
             let c = campaign(at)?;
+            let control = std::fs::canonicalize(control)?;
             let h = Hunt {
-                known: campaign::read_known(known.as_deref()),
+                control: Arc::new(Config {
+                    target: Arc::new(target::Plain { bin: control }),
+                    job_bin: c.cfg.job_bin.clone(),
+                    work: c.cfg.work.clone(),
+                }),
+                want: want.into_iter().collect(),
                 budget: Duration::from_secs(seconds),
                 seed,
+                times,
             };
             let mut tally = Tally::default();
             let found = campaign::hunt(&c, &h, &mut tally).await;
-            let took = started.elapsed();
-            tally.report(took);
-            std::fs::create_dir_all(&c.out)?;
-            let signatures: Vec<&str> = tally.broken.keys().map(String::as_str).collect();
-            std::fs::write(c.out.join("signatures.txt"), signatures.join("\n"))?;
-            match found {
-                Some((name, plans, plan)) => {
-                    let (hits, _) = campaign::replay(&c, &plan, times, &h.known).await;
-                    let dir = c.out.join("found");
-                    std::fs::create_dir_all(&dir)?;
-                    std::fs::write(
-                        dir.join("plan.json"),
-                        plan.to_json().map_err(std::io::Error::other)?,
-                    )?;
-                    println!(
-                        "FOUND by {name} after {plans} plans, {:.0} s; replays {hits}/{times}",
-                        took.as_secs_f64()
-                    );
-                    Ok(BROKEN)
-                }
-                None => {
-                    println!(
-                        "NOT FOUND in {} plans, {:.0} s",
-                        tally.plans,
-                        took.as_secs_f64()
-                    );
-                    Ok(0)
-                }
+            tally.report(started.elapsed());
+            for f in &found {
+                let dir = c.out.join(format!("found-{}", f.promise));
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(
+                    dir.join("plan.json"),
+                    f.plan.to_json().map_err(std::io::Error::other)?,
+                )?;
+                println!(
+                    "RESULT {} by={} plans={} s={} replay={}/{times} control={}/{times} :: {}",
+                    f.promise, f.name, f.plans, f.seconds, f.hits, f.control_hits, f.signature
+                );
             }
+            if found.is_empty() {
+                println!(
+                    "RESULT none plans={} s={}",
+                    tally.plans,
+                    started.elapsed().as_secs()
+                );
+            }
+            Ok(if found.is_empty() { 0 } else { BROKEN })
         }
         Command::Replay { at, plan, times } => {
             let c = campaign(at)?;
             let plan = load(&plan)?;
-            let (hits, tally) = campaign::replay(&c, &plan, times, &Default::default()).await;
+            let (hits, tally) = campaign::replay(&c, &plan, times).await;
             tally.report(started.elapsed());
             println!("broke {hits} of {times} times");
             Ok(tally.code())
