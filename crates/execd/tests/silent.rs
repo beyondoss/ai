@@ -257,7 +257,7 @@ async fn a_ledger_that_cannot_be_read_stops_the_start() {
         let (status, log) = Execd::run_to_exit(
             &[
                 ("EXECD_STATE_DIR", state.path().to_str().unwrap()),
-                ("EXECD_LISTEN", "127.0.0.1:0"),
+                ("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN),
             ],
             &[],
             false,
@@ -311,14 +311,14 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
 /// would serve every local caller.
 #[test]
 fn a_bearer_that_cannot_be_read_stops_the_start() {
-    let listen = ("EXECD_LISTEN", "127.0.0.1:0");
+    let listen = ("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN);
     let (status, log) = Execd::run_to_exit(&[listen, ("EXECD_BEARER_FD", "999")], &[], false);
     assert!(!status.success(), "{log}");
     assert!(log.contains("cannot read the bearer"), "{log}");
 
     use std::os::unix::ffi::OsStrExt as _;
     let mut child = std::process::Command::new(support::test_bin())
-        .env("EXECD_LISTEN", "127.0.0.1:0")
+        .env("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN)
         .env("EXECD_BEARER", std::ffi::OsStr::from_bytes(b"\xff"))
         .stderr(std::process::Stdio::null())
         .spawn()
