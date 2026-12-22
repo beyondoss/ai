@@ -85,6 +85,12 @@ fn unstarted(code: Option<i64>, stderr: &str) -> bool {
     matches!(code, Some(126 | 127)) && stderr.starts_with("execd: ")
 }
 
+fn on_job_wire(run: &str) -> bool {
+    run.trim_start_matches('r')
+        .parse::<u32>()
+        .is_ok_and(|n| n % 2 == 0)
+}
+
 fn text(v: &Value) -> String {
     v.as_str()
         .and_then(|s| B64.decode(s).ok())
@@ -210,6 +216,33 @@ impl Wire {
         let rpc = |op: Value| Request::json("POST", "/", &json!({ "command": "true", "job": op }));
         let path = |route: &str, path: &str| format!("/v1/files{route}?path={}", encode(path));
         match op {
+            // Every second command is started on the job wire, the others through REST; a retry goes as the
+            // first try did, the run being its own.
+            Op::Start {
+                run,
+                key,
+                pty,
+                job: id,
+            } if on_job_wire(run) => {
+                let mut job = json!({
+                    "op": "start", "scope": scope, "id": id, "hold": false,
+                    "stdin_open": lock(&self.book).inputs.contains(run),
+                });
+                if *pty {
+                    job["pty"] = json!({ "cols": 80, "rows": 24 });
+                }
+                if let Some(key) = key {
+                    job["idempotency_key"] = json!(key);
+                }
+                Request::json(
+                    "POST",
+                    "/",
+                    &json!({
+                        "command": self.job_bin, "args": self.job_args(),
+                        "env": self.env(run), "job": job,
+                    }),
+                )
+            }
             Op::Start {
                 run,
                 key,
