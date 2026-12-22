@@ -5,7 +5,7 @@
 //! cell (or the map) takes an output's lock, and no I/O happens under a cell's lock: the runtime thread takes
 //! every cell's lock ([`super::Jobs::alive`], `list`), so a disk that stops answering under one would stop the
 //! server. The output's lock is async: the runtime only ever *awaits* it, and a thread blocks on it
-//! ([`on_thread`]). Whoever holds it is the only one that reads or changes the ring, and publishes the
+//! ([`try_thread`]). Whoever holds it is the only one that reads or changes the ring, and publishes the
 //! ring's `base` and `end` to the cell before letting go, so under this lock the cell's numbers are the
 //! ring's.
 //!
@@ -52,6 +52,14 @@ impl Output {
         Arc::new(Mutex::new(self))
     }
 
+    /// Drop what is held, in memory and as handles: the files and the spool to delete are handed back.
+    fn let_go(&mut self) -> (Vec<std::path::PathBuf>, Option<Spool>) {
+        let files = self.ring.evict_all();
+        self.times.drop_all();
+        self.journal = None;
+        (files, self.spool.take())
+    }
+
     /// The job ended and its output is all read: an ended job holds no descriptor.
     pub fn close(&mut self) {
         self.ring.close_pack();
@@ -65,38 +73,41 @@ pub(crate) fn fresh(retain: usize, ctx: &crate::Ctx) -> Shared {
     Output::new(Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout())).shared()
 }
 
-/// Run `f`, which takes an output's lock, on a thread of its own, and never on the runtime's: unlike
-/// [`proc::off_runtime`] there is no inline way out. A released lock is handed to its next waiter, and a reader
-/// on the runtime lets go only once the runtime runs it, so the runtime blocking on that lock would never
-/// wake. Where no thread can be made this waits and asks again, logged once a call. `None`: `f` panicked.
-pub(crate) async fn on_thread<T: Send + 'static>(
+/// Run `f`, which may block on an output's lock, on a thread of its own. `None`: no thread could be made, and
+/// `f` did **not** run. It must not run on the runtime as [`proc::off_runtime`]'s does: a released lock is handed
+/// to its next waiter, and a reader on the runtime lets go only once the runtime runs it, so the runtime blocking
+/// on that lock would never wake. The caller's way out awaits the lock and then works with it held.
+/// `Some(None)`: `f` panicked.
+pub(crate) async fn try_thread<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let slot = Arc::new(std::sync::Mutex::new(Some(f)));
-    let mut warned = false;
-    loop {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let theirs = slot.clone();
-        // A test's process limit (`EXECD_TEST_FAULT`).
-        let spawned = crate::fault::at("output_thread").is_none()
-            && std::thread::Builder::new()
-                .name("execd-output".into())
-                .stack_size(256 << 10)
-                .spawn(move || {
-                    let f = proc::locked(&theirs).take();
-                    if let Some(f) = f {
-                        let _ = tx.send(f());
-                    }
-                })
-                .is_ok();
-        if spawned {
-            return rx.await.ok();
+) -> Option<Option<T>> {
+    // A test's process limit (`EXECD_TEST_FAULT`).
+    if crate::fault::at("output_thread").is_some() {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("execd-output".into())
+        .stack_size(256 << 10)
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    Some(rx.await.ok())
+}
+
+/// [`delete`] each output, off the runtime; where no thread can be made, here, each lock awaited (a process at its
+/// limit still removes its jobs). `false`: the deletion panicked.
+pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
+    let theirs = outputs.clone();
+    match try_thread(move || theirs.iter().for_each(|out| delete(out))).await {
+        Some(ran) => ran.is_some(),
+        None => {
+            for out in &outputs {
+                delete_held(&mut *out.lock().await);
+            }
+            true
         }
-        if !warned {
-            warned = true;
-            crate::log_warn!("cannot make a thread to write a job's output; waiting for one");
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
 
@@ -134,16 +145,20 @@ impl super::Job {
 }
 
 /// Delete what the output holds on disk: a removal, or the retention dropping it. The cell is already marked
-/// (`removed`, or `tombstoned`), so a batch that takes the lock afterwards writes nothing. Blocking, for
-/// [`on_thread`] only, and idempotent.
-pub(crate) fn delete(out: &Mutex<Output>) {
-    let (files, spool) = {
-        let mut o = out.blocking_lock();
-        let files = o.ring.evict_all();
-        o.times.drop_all();
-        o.journal = None;
-        (files, o.spool.take())
-    };
+/// (`removed`, or `tombstoned`), so a batch that takes the lock afterwards writes nothing. Blocking, for a thread
+/// of its own ([`delete_all`]), and idempotent.
+fn delete(out: &Mutex<Output>) {
+    let (files, spool) = out.blocking_lock().let_go();
+    unlink(files, spool);
+}
+
+/// [`delete`] for a caller that holds the lock already.
+fn delete_held(out: &mut Output) {
+    let (files, spool) = out.let_go();
+    unlink(files, spool);
+}
+
+fn unlink(files: Vec<std::path::PathBuf>, spool: Option<Spool>) {
     if let Some(sp) = spool {
         sp.remove();
     }

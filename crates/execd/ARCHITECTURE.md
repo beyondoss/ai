@@ -828,8 +828,9 @@ exact byte it stopped at (X1-X3, below), so what the job wrote while execd was d
 **A job's output has its own lock, and no I/O happens under a cell's** (`jobs/output.rs`). The ring, the time index, the journal and the spool
 are one `Output` behind an async mutex. The job's cell keeps only memory: the kernel state, the streams, and the output's `out_base` and `out_end` as
 last published. **Lock order: map, then cell; output, then cell; a cell's lock is a leaf** (nothing holding a cell or the map takes an output).
-The runtime thread only ever *awaits* an output lock; only a thread of its own blocks on it (`output::on_thread`, which has no
-inline way out: where no thread can be made the batch waits for one, logged). This matters because the one runtime
+The runtime thread only ever *awaits* an output lock; only a thread of its own blocks on it (`output::try_thread`). Where no
+thread can be made (a process at its limit) the runtime does the work itself so that a job can still end, with the lock awaited
+first and the tail's only tried: it never blocks on a lock a waiting reader needs the runtime to release. This matters because the one runtime
 thread takes every cell's lock (`Jobs::alive`, `list`): a write that never returned under a cell would stop the whole server.
 
 - The tail takes the output, asks the kernel's `Push` of the cell, lets the cell go, writes times, ring and journal, then publishes `out_base` and

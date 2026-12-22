@@ -856,34 +856,20 @@ async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
     wipe(&e).await;
 }
 
-/// Where no thread can be made for a job's output (a process limit), the batch waits for one and the runtime
-/// never writes it itself, which could block it for good on the output's lock: the server answers, and the
-/// output arrives once a thread can be made.
+/// Where no thread can be made for a job's output (a process limit), the runtime writes it itself: the output
+/// arrives, the job can be removed, and the server answers.
 #[tokio::test]
-async fn output_with_no_thread_to_write_it_waits_and_the_server_answers() {
+async fn with_no_thread_for_output_a_job_still_writes_ends_and_is_removed() {
     let hold = Hold::new();
     let e = Execd::start(&[], &[hold.env()]);
-    other_job(&e).await;
     std::fs::write(&hold.fault, "output_thread=fail\n").unwrap();
-    assert_eq!(
-        start_job(&e, "slow", "echo slow; exec sleep 30")
-            .await
-            .status,
-        200
-    );
-    until("the wait", || async {
-        e.log().contains("cannot make a thread to write")
-    })
-    .await;
-    assert_eq!(livez_within(&e, Duration::from_secs(2)).await, Some(200));
+    other_job(&e).await;
     assert_eq!(read(&e, "other", 0).await.data, b"other\n");
-    assert_eq!(read(&e, "slow", 0).await.end, 0);
-    hold.release();
-    until("the job's output", || async {
-        read(&e, "slow", 0).await.data == b"slow\n"
-    })
-    .await;
-    wipe(&e).await;
+    let a = call(&e, job_op(json!({ "op": "remove", "ids": ["other"] }))).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(read(&e, "other", 0).await.state, "gone");
+    assert_eq!(livez_within(&e, Duration::from_secs(2)).await, Some(200));
+    assert_no_panic(&e);
 }
 
 /// A job with a reader attached drains on a hot lane (a thread of its own, holding a disk-writer permit).
@@ -1347,8 +1333,8 @@ async fn a_job_whose_leftover_closed_its_pipes_still_ends() {
 }
 
 /// A job's tail goes to a hot lane only where the kernel says so, and keeps it as the kernel says: a
-/// source-text check (the shell is the tail's task and a thread, with no other seam). Nothing in production
-/// drains a tail on the runtime but the retired path kept for its red run.
+/// source-text check (the shell is the tail's task and a thread, with no other seam). A tail is drained on the
+/// runtime only where no thread can be made, and by the retired path kept for its red run.
 #[test]
 fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
     let src = include_str!("../src/jobs.rs");
@@ -1364,8 +1350,8 @@ fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
         );
     }
     assert_eq!(
-        prod.matches("self.drain_batch(1)").count(),
-        1,
+        prod.matches("self.drain_here(1)").count(),
+        2,
         "another batch runs on the runtime"
     );
 }

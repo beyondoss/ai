@@ -438,17 +438,16 @@ impl Jobs {
         // so a handler dropped here still deletes them, counted as work in flight until it has (RT5).
         let deleted = (!outputs.is_empty()).then(|| {
             let held = ctx.hold();
-            tokio::spawn(output::on_thread(move || {
-                for out in &outputs {
-                    output::delete(out);
-                }
+            tokio::spawn(async move {
+                let deleted = output::delete_all(outputs).await;
                 drop(held);
-            }))
+                deleted
+            })
         });
         self.bump();
         ctx.save_jobs().await;
         if let Some(task) = deleted
-            && !matches!(task.await, Ok(Some(())))
+            && !matches!(task.await, Ok(true))
         {
             crate::log_warn!("cannot delete a removed job's output: the deletion panicked");
         }
@@ -938,20 +937,19 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
         // ledger that names no file, which the next start's `retain` finishes, never a file no
         // ledger names (`a_crash_after_the_ledger_write_leaves_no_spool_behind`).
         let turn = ctx.disk_turn().await;
-        let ctx = ctx.clone();
-        let swept = output::on_thread(move || {
-            ctx.jobs.save_whole();
-            if crate::fault::at("sweep_after_save").as_deref() == Some("exit") {
-                // A test's crash between the durable marker and the unlinks.
-                std::process::exit(86);
+        let save = {
+            let ctx = ctx.clone();
+            move || {
+                ctx.jobs.save_whole();
+                if crate::fault::at("sweep_after_save").as_deref() == Some("exit") {
+                    // A test's crash between the durable marker and the unlinks.
+                    std::process::exit(86);
+                }
             }
-            for out in &outputs {
-                output::delete(out);
-            }
-        })
-        .await;
-        if swept.is_none() {
-            crate::log_warn!("a retention sweep panicked before its files were deleted");
+        };
+        proc::off_runtime(save).await;
+        if !output::delete_all(outputs).await {
+            crate::log_warn!("a retention sweep panicked while deleting a job's output");
         }
         drop(turn);
         crate::log_info!(
@@ -3245,6 +3243,12 @@ fn spool_base(ctx: &Ctx) -> &crate::spool::Base {
     }
 }
 
+/// What a push left for the journal: the ring's unfinished chunk, and whether it wrote a chunk out.
+struct Pushed {
+    tail_len: usize,
+    flushed: bool,
+}
+
 /// A job's tail: its two spool files read into its ring, by a task that wakes when they are
 /// written ([`crate::tail`]).
 struct Tailing {
@@ -3400,7 +3404,7 @@ impl Tailing {
                 // The path this replaced, kept only so its red run survives: the batch on the
                 // runtime, one round at a time (`tests/faults.rs`
                 // `a_stuck_output_write_does_not_stall_an_unrelated_caller`).
-                self.drain_batch(1)
+                self.drain_here(1).await
             } else {
                 let slot = match self.ctx.disk_slots.try_acquire() {
                     Ok(slot) => slot,
@@ -3417,26 +3421,25 @@ impl Tailing {
                     }
                 };
                 let this = self.clone();
-                // A panicked batch counts as refused ([`Drained`]'s default).
-                let drained = output::on_thread(move || this.drain_batch(tail::ROUNDS))
-                    .await
-                    .unwrap_or_default();
+                let ran = output::try_thread(move || this.drain_batch(tail::ROUNDS)).await;
+                let drained = match ran {
+                    // A panicked batch counts as refused ([`Drained`]'s default).
+                    Some(drained) => drained.unwrap_or_default(),
+                    // No thread can be made: a job must still be able to end.
+                    None => self.drain_here(1).await,
+                };
                 drop(slot);
                 drained
             };
             match step_after(drained) {
-                TailStep::Again => {
-                    if cfg!(feature = "mut_tail_write_inline") {
-                        // That path gave the runtime a turn between rounds; the mutant keeps it so
-                        // the red run shows the old behaviour and not a harsher variant of it.
-                        tokio::task::yield_now().await;
-                    }
-                }
+                // A batch run on the runtime ([`Self::drain_here`]) gives it a turn between rounds.
+                TailStep::Again => tokio::task::yield_now().await,
                 TailStep::Stop(kept) => return kept,
             }
         }
     }
 
+    /// A batch on a thread that may block: it takes the output's lock a piece at a time.
     fn drain_batch(&self, rounds: usize) -> Drained {
         let mut tail = locked(&self.tail);
         let mut gated = false;
@@ -3446,29 +3449,14 @@ impl Tailing {
                 tail_gate();
             }
             // The output stays locked from the kernel's `Push` to the journal's write: a removal marks the cell
-            // and then deletes under this lock ([`output::delete`]), so it lands before this batch's step (the
+            // and then deletes under this lock ([`output::delete_all`]), so it lands before this batch's step (the
             // step answers `Discard`, nothing is written) or waits for its journal write. A journal write that
             // ran after the unlinks could re-create `journal` in a directory `remove_dir_all` had already listed,
-            // and leave it behind. The cell itself is locked only to ask and, below, to publish.
+            // and leave it behind. The cell itself is locked only to ask and, in the end, to publish.
             let mut out = self.out.blocking_lock();
-            {
-                let mut j = locked(&self.cell);
-                // A tombstoned job's output was dropped: nothing more of it is kept.
-                if kernel::step(&mut j.k, Ev::Push) == Act::Discard || j.tombstoned {
-                    return Took::Gone;
-                }
-            }
-            let o = &mut *out;
-            let before = o.ring.chunks_flushed();
-            // The read's time first (LG4): every byte on disk anywhere has its entry on disk, or the one before
-            // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
-            let (at, base) = (o.ring.end(), o.ring.base);
-            o.times.record(at, times::now_ns());
-            o.ring.push(data, stderr);
-            if o.ring.base != base {
-                o.times.trim(o.ring.base);
-            }
-            let (tail_len, flushed) = (o.ring.tail_len(), o.ring.chunks_flushed() > before);
+            let Some(pushed) = self.push(&mut out, data, stderr) else {
+                return Took::Gone;
+            };
             if cfg!(feature = "mut_journal_after_let_go") {
                 // The order #810 removed: the output is let go of before the journal is written.
                 self.publish(&out);
@@ -3479,27 +3467,79 @@ impl Tailing {
                 // A test's hold between the ring's push and the journal's write (`EXECD_TEST_FAULT`).
                 crate::fault::park_blocking("journal_before_record");
             }
-            // Before the spool's bytes are returned (the batch punches after this returns), and only if the
-            // journal took them.
-            let held = out
-                .journal
-                .as_mut()
-                .is_none_or(|journal| journal.record(stderr, data, tail_len));
-            // A test's crash with the journal's advance on disk and the chunk it names not
-            // (`EXECD_TEST_FAULT`, debug builds only; nothing in a shipped build). Only after a
-            // flush: a record that followed no flush has advanced nothing.
-            if flushed
-                && cfg!(debug_assertions)
-                && crate::fault::at("pack_torn_after_journal").is_some()
-            {
-                out.ring.lose_pack_tail();
-            }
-            // After the journal: no client is told of a byte a restart could put at another offset.
-            self.publish(&out);
-            drop(out);
-            self.ctx.jobs.bump();
-            if held { Took::Held } else { Took::Unheld }
+            self.journal(&mut out, data, stderr, pushed)
         })
+    }
+
+    /// [`Self::drain_batch`] on the runtime, where no thread can be made. It never blocks on a lock: the output's
+    /// is awaited and held over the whole batch, and the tail's is only tried (a thread that holds it may be
+    /// waiting for this output).
+    async fn drain_here(&self, rounds: usize) -> Drained {
+        loop {
+            let mut out = self.out.lock().await;
+            if let Ok(mut tail) = self.tail.try_lock() {
+                let mut gated = false;
+                return tail.drain_batch(rounds, |data, stderr| {
+                    if !gated {
+                        gated = true;
+                        tail_gate();
+                    }
+                    match self.push(&mut out, data, stderr) {
+                        Some(pushed) => self.journal(&mut out, data, stderr, pushed),
+                        None => Took::Gone,
+                    }
+                });
+            }
+            drop(out);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A piece into the time index and the ring, if the kernel's `Push` takes it. `None`: the job is gone.
+    fn push(&self, out: &mut Output, data: &[u8], stderr: bool) -> Option<Pushed> {
+        {
+            let mut j = locked(&self.cell);
+            // A tombstoned job's output was dropped: nothing more of it is kept.
+            if kernel::step(&mut j.k, Ev::Push) == Act::Discard || j.tombstoned {
+                return None;
+            }
+        }
+        let before = out.ring.chunks_flushed();
+        // The read's time first (LG4): every byte on disk anywhere has its entry on disk, or the one before
+        // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
+        let (at, base) = (out.ring.end(), out.ring.base);
+        out.times.record(at, times::now_ns());
+        out.ring.push(data, stderr);
+        if out.ring.base != base {
+            out.times.trim(out.ring.base);
+        }
+        Some(Pushed {
+            tail_len: out.ring.tail_len(),
+            flushed: out.ring.chunks_flushed() > before,
+        })
+    }
+
+    /// The piece into the journal, and the ring's new offsets to the cell.
+    fn journal(&self, out: &mut Output, data: &[u8], stderr: bool, pushed: Pushed) -> Took {
+        // Before the spool's bytes are returned (the batch punches after this returns), and only if the
+        // journal took them.
+        let held = out
+            .journal
+            .as_mut()
+            .is_none_or(|journal| journal.record(stderr, data, pushed.tail_len));
+        // A test's crash with the journal's advance on disk and the chunk it names not
+        // (`EXECD_TEST_FAULT`, debug builds only; nothing in a shipped build). Only after a
+        // flush: a record that followed no flush has advanced nothing.
+        if pushed.flushed
+            && cfg!(debug_assertions)
+            && crate::fault::at("pack_torn_after_journal").is_some()
+        {
+            out.ring.lose_pack_tail();
+        }
+        // After the journal: no client is told of a byte a restart could put at another offset.
+        self.publish(out);
+        self.ctx.jobs.bump();
+        if held { Took::Held } else { Took::Unheld }
     }
 
     /// Tell the cell what the ring holds. The caller holds the output's lock.
