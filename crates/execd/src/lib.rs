@@ -320,6 +320,14 @@ pub struct Options {
     /// `None`: nothing is kept, as before. Use a directory that dies with the machine the jobs run
     /// on (tmpfs): a ledger that outlives its processes only names groups that are gone.
     pub state_dir: Option<PathBuf>,
+    /// The cgroup (a `cgroup2` directory, absolute) that everything execd starts for a caller is born
+    /// under: each job's and command's own cgroup is made inside it, and what has none (file and
+    /// archive helpers, an unfenced job) joins it. Its limits then cover all of it and none of execd.
+    /// [`serve`] fails if it cannot be used, and a start whose child cannot move into it fails: nothing
+    /// runs outside it. Do not enable controllers for its children (`cgroup.subtree_control`): a
+    /// process could not join it. `None` (the default): execd's own cgroup, and jobs where it can make
+    /// none run unfenced.
+    pub cgroup_parent: Option<PathBuf>,
     /// The most output a one-shot answer carries; see [`MAX_RESPONSE_BYTES`].
     pub max_response_bytes: usize,
     /// The most a request may carry; see [`MAX_REQUEST_BYTES`].
@@ -401,6 +409,7 @@ impl Options {
             retention: Retention::default(),
             jobs_dir: None,
             state_dir: None,
+            cgroup_parent: None,
             max_response_bytes: MAX_RESPONSE_BYTES,
             max_request_bytes: MAX_REQUEST_BYTES,
             observer: None,
@@ -434,6 +443,7 @@ impl std::fmt::Debug for Options {
             .field("retention", &self.retention)
             .field("jobs_dir", &self.jobs_dir)
             .field("state_dir", &self.state_dir)
+            .field("cgroup_parent", &self.cgroup_parent)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_request_bytes", &self.max_request_bytes)
             .field("observer", &self.observer.is_some())
@@ -551,6 +561,8 @@ pub(crate) struct Ctx {
     pub jobs: jobs::Jobs,
     /// Where kept jobs' output is held.
     pub spool: spool::JobsDir,
+    /// Where everything started here is born (`Options::cgroup_parent`).
+    pub cgroups: fence::Base,
     /// Wakes a job's tail when its spool file is written (`tail.rs`).
     pub tails: Arc<tail::Hub>,
     /// Set when a shutdown begins: a held job's client leaving with it is not a client leaving.
@@ -837,12 +849,15 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         .as_deref()
         .map_or_else(ledger::Ledger::disabled, ledger::Ledger::at);
     let ledger_on = ledger.enabled();
+    // Fail closed: a named cgroup that cannot be used stops the start, before anything runs.
+    let cgroups = fence::Base::open(opts.cgroup_parent.as_deref())?;
     let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
     let ctx = Arc::new(Ctx {
         opts,
         scrub,
         jobs: jobs::Jobs::new(activity.clone(), ledger),
         spool,
+        cgroups,
         tails: tail::Hub::new()?,
         stopping: std::sync::atomic::AtomicBool::new(false),
         restarting: std::sync::atomic::AtomicBool::new(false),

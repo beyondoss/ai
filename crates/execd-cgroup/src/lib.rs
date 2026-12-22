@@ -45,13 +45,52 @@ use std::os::unix::process::CommandExt as _;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// Make `cmd`'s child enter the cgroup whose open `cgroup.procs` is `procs` before it execs.
-pub fn enter_on_spawn(cmd: &mut Command, procs: File) {
-    // SAFETY: the closure makes one `write` on an open descriptor and returns; it allocates
+/// Make `cmd`'s child enter the cgroup whose open `cgroup.procs` is `procs` (if any) before it
+/// execs and, with `reset_oom`, put its `oom_score_adj` back to 0: a protected parent's children
+/// must not inherit its protection from the OOM killer. Either step failing fails the spawn.
+pub fn enter_on_spawn(cmd: &mut Command, procs: Option<File>, reset_oom: bool) {
+    // SAFETY: the closure makes `write`, `open` and `close` system calls and returns; it allocates
     // nothing and takes no lock, as `pre_exec` requires of code run between fork and exec.
     unsafe {
-        cmd.pre_exec(move || (&procs).write_all(b"0"));
+        cmd.pre_exec(move || {
+            if let Some(mut p) = procs.as_ref() {
+                p.write_all(b"0")?;
+            }
+            if reset_oom {
+                reset_oom_score()?;
+            }
+            Ok(())
+        });
     }
+}
+
+/// This process's `oom_score_adj` back to 0, by system calls alone. Allowed without privilege: it
+/// only raises the score. With privilege it also raises the floor a later write may lower it to.
+///
+/// Safe in a `CLONE_VFORK` child: the kernel spreads a write to the other processes sharing the
+/// memory only for a `CLONE_VM` clone without `CLONE_VFORK` (`copy_oom_score_adj`), so the parent
+/// keeps its own (a test reads it).
+///
+/// # Safety
+/// Async-signal-safe.
+unsafe fn reset_oom_score() -> io::Result<()> {
+    // SAFETY: a constant NUL-terminated path and a one byte buffer.
+    unsafe {
+        let fd = libc::open(
+            c"/proc/self/oom_score_adj".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = libc::write(fd, c"0".as_ptr().cast(), 1);
+        let e = io::Error::last_os_error();
+        libc::close(fd);
+        if n != 1 {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// A child made by [`spawn_joined`], with the parent's ends of its pipes.
@@ -233,6 +272,8 @@ unsafe fn default_handlers(rtmin: libc::c_int) {
 struct Plan {
     /// The cgroup's `cgroup.procs`, open.
     procs: RawFd,
+    /// Put the child's `oom_score_adj` back to 0 (see [`enter_on_spawn`]).
+    reset_oom: bool,
     stdin: RawFd,
     stdout: RawFd,
     stderr: RawFd,
@@ -278,6 +319,9 @@ extern "C" fn child(plan: *mut libc::c_void) -> libc::c_int {
         if libc::syscall(libc::SYS_write, plan.procs, c"0".as_ptr(), 1usize) != 1 {
             fail(plan, errno());
         }
+        if plan.reset_oom && reset_oom_score().is_err() {
+            fail(plan, errno());
+        }
         #[cfg(test)]
         tests::in_child();
         // Before the mask is lifted: a handler must never run here, on execd's memory.
@@ -311,14 +355,20 @@ extern "C" fn child(plan: *mut libc::c_void) -> libc::c_int {
 }
 
 /// Start `cmd`'s program as a one-shot command's child, in the cgroup whose open `cgroup.procs` is
-/// `procs` before it runs anything: standard input is `/dev/null` or a pipe (`stdin_piped`),
+/// `procs` before it runs anything (and, with `reset_oom`, its `oom_score_adj` back to 0):
+/// standard input is `/dev/null` or a pipe (`stdin_piped`),
 /// standard output and error are pipes, the child leads a process group of its own, and the
 /// environment is the parent's with `cmd`'s changes. Everything else of `cmd` that `Command` could
 /// hold (`uid`, `pre_exec`, `env_clear`, `arg0`) is not honoured: a one-shot's command is built
 /// without them.
 ///
 /// Like `Command::spawn` it returns once the child has exec'd, or with why it did not.
-pub fn spawn_joined(cmd: &Command, procs: &File, stdin_piped: bool) -> io::Result<Spawned> {
+pub fn spawn_joined(
+    cmd: &Command,
+    procs: &File,
+    reset_oom: bool,
+    stdin_piped: bool,
+) -> io::Result<Spawned> {
     let program = cmd.get_program();
     let mut env: HashMap<OsString, OsString> = std::env::vars_os().collect();
     for (k, v) in cmd.get_envs() {
@@ -356,6 +406,7 @@ pub fn spawn_joined(cmd: &Command, procs: &File, stdin_piped: bool) -> io::Resul
     let (err_r, err_w) = pipe()?;
     let plan = Plan {
         procs: procs.as_raw_fd(),
+        reset_oom,
         stdin: in_r.as_raw_fd(),
         stdout: out_w.as_raw_fd(),
         stderr: err_w.as_raw_fd(),
@@ -492,7 +543,7 @@ mod tests {
     }
 
     fn output(cmd: &Command) -> String {
-        let mut c = spawn_joined(cmd, &procs("/dev/null"), false).unwrap();
+        let mut c = spawn_joined(cmd, &procs("/dev/null"), false, false).unwrap();
         let mut out = String::new();
         c.stdout.read_to_string(&mut out).unwrap();
         assert!(wait(c.pid).success(), "{out}");
@@ -507,7 +558,7 @@ mod tests {
         // SAFETY: a handler that only stores to an atomic.
         unsafe { libc::signal(libc::SIGUSR1, handler as *const () as libc::sighandler_t) };
         SIGNAL_IN_CHILD.set(true);
-        let c = spawn_joined(&Command::new("true"), &procs("/dev/null"), false);
+        let c = spawn_joined(&Command::new("true"), &procs("/dev/null"), false, false);
         SIGNAL_IN_CHILD.set(false);
         let status = wait(c.unwrap().pid);
         assert!(!RAN.load(Ordering::SeqCst), "the handler ran in the child");
@@ -530,7 +581,7 @@ mod tests {
     /// A write to `cgroup.procs` that fails fails the spawn: nothing runs outside its cgroup.
     #[test]
     fn a_failed_join_starts_nothing() {
-        let e = spawn_joined(&Command::new("true"), &procs("/dev/full"), false)
+        let e = spawn_joined(&Command::new("true"), &procs("/dev/full"), false, false)
             .err()
             .unwrap();
         assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
@@ -541,6 +592,7 @@ mod tests {
         let e = spawn_joined(
             &Command::new("no-such-program-joined"),
             &procs("/dev/null"),
+            false,
             false,
         )
         .err()

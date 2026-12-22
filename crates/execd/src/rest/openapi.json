@@ -3320,6 +3320,19 @@
             "type": "integer",
             "description": "The shell exited but its process group still has a live member."
           },
+          "background": {
+            "type": "array",
+            "description": "On a streamed command's final frame, present only when it left processes outside its group running: they were killed, as a one-shot's are.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "pid": { "type": "integer" },
+                "argv0": { "type": "string" }
+              },
+              "required": ["pid", "argv0"],
+              "additionalProperties": false
+            }
+          },
           "exit_code": {
             "type": "integer",
             "description": "Final frame: the command exited."

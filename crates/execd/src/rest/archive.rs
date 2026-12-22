@@ -214,7 +214,12 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = proc::spawn(&mut cmd).map_err(|e| io_error(&e))?;
+    let mut child = call
+        .ctx
+        .cgroups
+        .join(None)
+        .and_then(|join| proc::spawn(&mut cmd, join))
+        .map_err(|e| io_error(&e))?;
     let kill = Kill(child.pg());
     let (Some(mut out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(internal("tar has no pipes"));
@@ -364,8 +369,8 @@ impl Drop for Upload {
     }
 }
 
-async fn run(cmd: std::process::Command) -> Result<(), ApiError> {
-    match run_cmd(cmd).await {
+async fn run(ctx: &Ctx, cmd: std::process::Command) -> Result<(), ApiError> {
+    match run_cmd(ctx, cmd).await {
         Ok((st, _)) if st.success() => Ok(()),
         Ok((_, stderr)) => Err(stderr_error(&stderr)),
         Err(e) => Err(io_error(&e)),
@@ -421,12 +426,10 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     .await?
     .map_err(unjournaled)?;
     // The stage is made by the run-as identity: that is also the check that it may write here.
-    if let Err(e) = run(command(
+    if let Err(e) = run(
         &ctx,
-        "mkdir",
-        &["--".into(), utf8(&stage)?],
-        Path::new("/"),
-    ))
+        command(&ctx, "mkdir", &["--".into(), utf8(&stage)?], Path::new("/")),
+    )
     .await
     {
         up.discard().await;
@@ -468,7 +471,11 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut child = proc::spawn(&mut cmd).map_err(|e| io_error(&e))?;
+    let mut child = ctx
+        .cgroups
+        .join(None)
+        .and_then(|join| proc::spawn(&mut cmd, join))
+        .map_err(|e| io_error(&e))?;
     let kill = Kill(child.pg());
     let (Some(mut stdin), Some(err)) = (child.stdin.take(), child.stderr.take()) else {
         return Err(internal("tar has no pipes"));
@@ -612,7 +619,7 @@ async fn decide(
             "sh".to_string(),
         ];
         args.extend(dirs);
-        run(command(ctx, "sh", &args, Path::new("/"))).await?;
+        run(ctx, command(ctx, "sh", &args, Path::new("/"))).await?;
     }
     Ok(steps)
 }
@@ -722,7 +729,7 @@ async fn commit(
     if crate::fault::at("archive_apply").is_some_and(|v| v == "exit")
         && let Some(first) = steps.first()
     {
-        run(apply_command(&ctx, std::slice::from_ref(first))).await?;
+        run(&ctx, apply_command(&ctx, std::slice::from_ref(first))).await?;
         crate::log_error!("fault archive_apply=exit: exiting after the first step");
         std::process::exit(86);
     }

@@ -86,6 +86,8 @@ c -X POST $H/v1/exec -d '{"command":"sh","args":["-c","sleep 100 & echo launched
 {"background":[{"argv0":"sleep","pid":4242}],"exit_code":0,"stderr":"","stdout":"bGF1bmNoZWQK"}
 ```
 
+A streamed command (`stream: true`) is the same: a process still in its group keeps the stream open (`shell_exit`), and what left the group is killed when the command ends, times out or you hang up; the final frame lists it in `background`.
+
 To run a server, use a job (`POST /v1/jobs`): it keeps running after the request, and its output is kept.
 
 A command that cannot be found is exit code 127 with a message on stderr, still `200`. A typo in the request is not:

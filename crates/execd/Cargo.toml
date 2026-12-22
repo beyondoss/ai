@@ -308,6 +308,10 @@ mut_stdin_apply_off_start = [
   "beyond-execd-jobs/mut_stdin_apply_off_start",
 ] # an apply skips one byte more than was applied, so it starts past `written` (W2c)
 mut_resize_ended = ["beyond-execd-jobs/mut_resize_ended"] # T1
+# Mutations of the cgroup placement (`src/fence.rs`, `Base::join`), each red in `tests/cgroup_parent.rs`.
+mut_unfenced_left_outside = [] # what has no cgroup of its own stays in execd's
+mut_oom_score_inherited = [] # a child keeps execd's lowered oom_score_adj
+mut_stream_unfenced = [] # a streamed command has no cgroup of its own (red in `tests/job_fence.rs`)
 mut_resize_lost_while_spawning = [
   "beyond-execd-jobs/mut_resize_lost_while_spawning",
 ] # T1-live

@@ -248,6 +248,7 @@ async fn run(
     opts.max_response_bytes = cli.max_response_bytes;
     opts.jobs_dir = cli.jobs_dir.clone();
     opts.state_dir = cli.state_dir.clone();
+    opts.cgroup_parent = cli.cgroup_parent.clone();
     opts.terminals_max = cli.terminals_max;
     opts.retention = cli.retention;
     opts.max_in_flight = match cli.max_streams {
