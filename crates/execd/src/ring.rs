@@ -775,7 +775,9 @@ impl Ring {
         // An ended job holds no descriptor: one open serves the whole read, not one a chunk.
         let idle: Option<File> = match self.layout {
             Layout::Pack if self.pack.is_none() && !self.in_memory(offset, max) => {
-                spool::open_pack_ro(&self.dir.join(PACK)).ok()
+                spool::open_pack_ro(&self.dir.join(PACK))
+                    .map_err(|e| unreadable(&self.dir, &e))
+                    .ok()
             }
             _ => None,
         };
