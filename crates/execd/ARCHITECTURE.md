@@ -631,8 +631,9 @@ Each of the three costs that scales with the table is answered here:
   one succeeds, and is logged at ERROR each time. Without it the row waited for the next change of some job's life, and a
   restart before that killed the job as unknown. A start whose row did not reach the files
   answers `"saved": false` (RPC and REST; the first frame of a held start too; a replayed keyed start asks the ledger again),
-  decided by `execd_wire::unsaved_start`. Absent otherwise, and always with no ledger. Other changes (`keep`, `remove`) still
-  answer as they did, and a restart while every retry still fails loses the change (`tests/cleanup.rs`, red under
+  decided by `execd_wire::unsaved_start`. Absent otherwise, and always with no ledger. A change to a job (`keep`, `PATCH`)
+  answers `"saved": false` the same way (`tests/faults.rs`, red under `mut_keep_hides_unsaved`); `remove` still answers as
+  it did. A restart while every retry still fails loses the change (`tests/cleanup.rs`, red under
   `mut_ledger_no_retry`; `tests/silent.rs`, red under `mut_start_hides_unsaved`).
 - **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on a thread
   of its own (`proc::off_runtime`), one write per change of a job's life, and the change's own answer awaits it. What that keeps is
@@ -1007,7 +1008,7 @@ says it ended** (`persist::found_over_unvouched`): the dead execd may have seen 
 its row carried, with the output the sync could put down.
 
 **Its end is told with its final offset (D1, D2).** Recovery reads no output file, to keep startup bounded. Where a keeper has not
-answered or a file holds bytes past what was read, `withhold_end` puts the job in `Phase::Draining`: listed, read, attached to and
+answered, or says output is lost and no read has recorded it, or a file holds bytes past what was read, `withhold_end` puts the job in `Phase::Draining`: listed, read, attached to and
 followed as not ended (no signal reaches it; a stop finds nothing to stop; a removal takes it). The task that finishes its output
 then steps `Ev::Drained`, which tells the end, with the saved status and time, and owes the callback. The ledger's row is the
 end itself throughout. With nothing unread the end is told at once. Then the output is synced.

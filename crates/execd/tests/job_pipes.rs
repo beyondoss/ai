@@ -724,3 +724,55 @@ async fn a_keeper_at_its_descriptor_limit_fails_the_start() {
     assert_eq!(row(a, "full").await, Value::Null);
     assert_eq!(run(a, "after", "echo ok").await, "ok\n");
 }
+
+/// The keeper died and the job ended while no execd ran: the next one tells the end only with the loss in
+/// the output. Red under `mut_end_told_before_loss` (ended while the last read is held).
+#[tokio::test]
+async fn an_end_found_with_a_lost_keeper_is_told_only_with_the_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("ledger");
+    let go = dir.path().join("go");
+    let shell = dir.path().join("shell");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    start(
+        a1,
+        "w",
+        &format!(
+            "echo $$ > {}; echo first; {}; echo again",
+            shell.display(),
+            wait_for(&go)
+        ),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while output(a1, "w").await != b"first\n" {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid: i32 = std::fs::read_to_string(&shell)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let keeper = keeper_of(&first);
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    signal(keeper, nix::sys::signal::Signal::SIGKILL);
+    std::fs::write(&go, b"").unwrap();
+    let group = nix::unistd::Pid::from_raw(pid);
+    while nix::sys::signal::killpg(group, None).is_ok() {
+        assert!(Instant::now() < deadline, "the job never ended");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let points = Points::new();
+    points.hold("spool.read");
+    let second = Execd::start(&settings, &[points.env()]);
+    let a2 = SocketAddr::V4(second.addr);
+    points.reached("spool.read", 1).await;
+    assert_ne!(row(a2, "w").await["state"], "ended");
+    points.release("spool.read");
+    ended(a2, "w").await;
+    assert!(lost(a2, "w").await);
+}

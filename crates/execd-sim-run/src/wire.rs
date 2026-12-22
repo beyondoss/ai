@@ -507,6 +507,7 @@ impl Wire {
                 }
             }
             Op::Output { .. } => output(&doc),
+            Op::Keep { .. } | Op::Seen { .. } if doc["saved"] == json!(false) => Answer::Unsaved,
             Op::Logs => Answer::Lines(
                 doc["lines"]
                     .as_array()

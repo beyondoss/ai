@@ -2498,13 +2498,21 @@ pub(crate) async fn patch_job(
         (row, act == (Act::Patched { feed: true }))
     };
     let (row, fed) = row;
+    let mut row = row;
+    let mut unsaved = false;
     if kept || fed {
         ctx.jobs.bump_activity();
-        ctx.save_jobs().await;
+        let written = ctx.save_jobs().await;
+        // W4, for a change: a restart before the retried save succeeds loses it, the callback with it.
+        unsaved = !cfg!(feature = "mut_keep_hides_unsaved")
+            && crate::wire_kernel::unsaved_start(ctx.jobs.ledger.enabled(), written);
+    }
+    if unsaved && let Some(row) = &mut row {
+        row["saved"] = json!(false);
     }
     // The patch is applied, the answer not yet made (`tests/rest_markguard.rs`).
     fault::point(At::PatchAnswer, Who::Scope(&key.0)).await;
-    Patched::Done(row)
+    Patched::Done { row, unsaved }
 }
 
 /// REST's `PATCH`: [`patch_job`] on a task of its own ([`owned`]), so the ledger has it whoever stays to hear.
@@ -2524,8 +2532,9 @@ pub(crate) async fn rest_patch(
 /// What a `keep`, `seen` or `PATCH` of one job came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Patched {
-    /// Done; with the patched job's row when the caller asked for it.
-    Done(Option<Value>),
+    /// Done; with the patched job's row when the caller asked for it. `unsaved`: the change is not in the
+    /// jobs ledger yet, and the answer says `saved: false`.
+    Done { row: Option<Value>, unsaved: bool },
     /// The table has no such job.
     NoJob,
     /// The mark named another incarnation: nothing changed.
@@ -2579,7 +2588,8 @@ async fn keep_or_seen(ctx: &Arc<Ctx>, job: &JobReq) -> Resp {
     )
     .await
     {
-        Patched::Done(_) => http::json_response(200, &json!({})),
+        Patched::Done { unsaved: false, .. } => http::json_response(200, &json!({})),
+        Patched::Done { unsaved: true, .. } => http::json_response(200, &json!({ "saved": false })),
         // Another incarnation's mark names no job here (M1).
         Patched::NoJob | Patched::Mismatch => Refused::NoJob.resp(),
     }
@@ -4596,8 +4606,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // The end is told only with its final offset. A keeper that has not answered, or bytes in the files
         // past what was read, leave it open: it is withheld until the last read below. Never read here: the
         // server is not up yet.
-        let unread =
-            spool.is_some() && (keeper.is_some() || tail.as_ref().is_some_and(Tail::behind));
+        // A keeper's loss that no read has recorded yet is output not yet read too: the gap is part of what
+        // the end is told with.
+        let unsaid_loss = pipes_lost && !cfg!(feature = "mut_end_told_before_loss");
+        let unread = spool.is_some()
+            && (keeper.is_some() || tail.as_ref().is_some_and(|t| unsaid_loss || t.behind()));
         kernel::withhold_end(&mut state, unread);
         let cell: JobCell = Arc::new(Mutex::new(Job {
             mark: e.mark.clone(),
