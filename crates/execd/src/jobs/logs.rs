@@ -402,6 +402,8 @@ struct Src {
     span: Span,
     /// The read is `since` a time and nothing of the run is read: find where to begin first.
     seek: Option<u64>,
+    /// The key of a line still open that began before the read's end: it is read on for, whatever came after it.
+    late: Option<Key>,
     /// The run went away with entries of it still to give.
     owes: bool,
     ready: [VecDeque<Ln>; 2],
@@ -449,6 +451,7 @@ impl Src {
             span: Span::default(),
             seek: None,
             owes: false,
+            late: None,
             ready: [VecDeque::new(), VecDeque::new()],
             open: [None, None],
             skip: [false; 2],
@@ -497,7 +500,7 @@ impl Src {
             return best;
         }
         match self.fin {
-            None if !self.dry => Some((self.bound, Step::Load)),
+            None if !self.dry => Some((self.late.unwrap_or(self.bound), Step::Load)),
             Some(f) if !self.exited => Some((exit_key(self.born, f.end_ns), Step::Exited)),
             _ => None,
         }
@@ -585,6 +588,7 @@ impl Src {
             .unwrap_or(self.at);
         self.ready = [VecDeque::new(), VecDeque::new()];
         self.open = [None, None];
+        self.late = None;
         self.fin = None;
         self.dry = false;
     }
@@ -858,6 +862,14 @@ impl Src {
             self.close(t, w, s, start, text, partial);
         });
         self.open[s] = open;
+        self.late = self.span.ceil.and_then(|c| {
+            self.open
+                .iter()
+                .flatten()
+                .map(|o| line_key(t, self.born, o.start))
+                .filter(|k| merge_lt(k, &c))
+                .min_by_key(|k| (k.time, k.pos))
+        });
     }
 
     /// One line (or part) is whole: time it, drop it if the cursor says it was given, apply the filters, queue it.
@@ -873,9 +885,7 @@ impl Src {
         };
         let key = self.line_key(&l);
         self.bound = mark_advance(self.bound, key);
-        if self.after.is_some_and(|m| given(&key, &m))
-            || !in_span(&key, &self.span.floor, None)
-            || !w.keep(&l.text)
+        if self.after.is_some_and(|m| given(&key, &m)) || !self.span.holds(&key) || !w.keep(&l.text)
         {
             return;
         }
@@ -1934,11 +1944,6 @@ impl Reader {
                 (src.below, src.at, src.after, src.gone) = ([0; 2], 0, Some(mark), false);
             }
         }
-        for src in &self.srcs {
-            if std::env::var_os("DBG").is_some() && src.job == "j0" {
-                eprintln!("  j0 below {:?} at {} failed/bottom {:?} mark {:?}", src.below, src.at, bottomed, self.mark);
-            }
-        }
         self.queue();
     }
 
@@ -2701,16 +2706,6 @@ mod tests {
             assert!(lines <= n, "a page of {n} holds {lines}");
             // A page back has no cursor: what comes next is the first answer's.
             assert_eq!(a.cursor.is_none(), query.before.is_some());
-            if n == 9 && range.since.is_none() {
-                eprintln!(
-                    "PAGE place={:?} -> {:?}",
-                    query.before.as_deref().and_then(decode_place).map(|p| p.1),
-                    a.entries
-                        .iter()
-                        .map(|e| format!("{}@{}/{}", e["job"], e["offset"], e["stream"]))
-                        .collect::<Vec<_>>()
-                );
-            }
             got.splice(0..0, a.entries);
             match a.before.as_str() {
                 Some(b) => query.before = Some(b.to_string()),
@@ -3220,6 +3215,43 @@ mod tests {
         assert_eq!(next[0].get("bytes"), None);
         let (again, _) = read_once(&ctx, Some(cursor), None, None).await;
         assert!(again.is_empty(), "told once: {again:?}");
+    }
+
+    /// P5, P6: a line that ends after lines past the end of a range or a page is still in it.
+    #[tokio::test]
+    async fn p6_a_line_that_ends_late_is_in_its_range_and_its_page() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = start(&ctx, 0, 1_000, dir.path());
+        job.write("open ", true, 2_000_000_000);
+        job.write("later\n", false, 3_000_000_000);
+        job.write("done\n", true, 4_000_000_000);
+        let early = crate::LogsQuery {
+            until: Some(times::rfc3339(2_500_000_000)),
+            ..Default::default()
+        };
+        let got = ask(&ctx, early).await.entries;
+        let lines: Vec<&str> = got.iter().filter_map(|e| e["line"].as_str()).collect();
+        assert_eq!(lines, ["open done"], "{got:?}");
+        let newest = ask(
+            &ctx,
+            crate::LogsQuery {
+                tail: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let older = ask(
+            &ctx,
+            crate::LogsQuery {
+                before: newest.before.as_str().map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await
+        .entries;
+        let lines: Vec<&str> = older.iter().filter_map(|e| e["line"].as_str()).collect();
+        assert_eq!(lines, ["open done"], "{older:?}");
     }
 
     /// P3: of a run read halfway, output dropped by the retention is a gap of exactly the bytes not read; the
