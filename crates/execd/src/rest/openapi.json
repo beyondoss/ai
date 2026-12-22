@@ -3521,6 +3521,11 @@
             },
             "description": "As in `ExecRequest`."
           },
+          "name": {
+            "type": "string",
+            "description": "The name the job's output goes by in `GET /v1/logs`, where each start under it is a new `run`. One running job of the scope at a time: `409 name_taken`.",
+            "pattern": "^[0-9a-z_-]{1,64}$"
+          },
           "label": {
             "type": "string",
             "description": "Free text, echoed in the job row.",
