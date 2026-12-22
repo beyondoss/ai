@@ -32,6 +32,8 @@ pub enum Promise {
 
 /// The status of a terminal whose output could no longer be kept.
 const SPOOL_FAILED: i32 = 74;
+/// The status of a job whose own was seen by no one.
+const LOST: i32 = -1;
 
 /// A lease longer than any settle bound.
 const LONG_LEASE_MS: u64 = 60_000;
@@ -226,18 +228,24 @@ impl<'h> Index<'h> {
         })
     }
 
-    /// Whether `run`'s terminal is one execd said it gave up on: its spool could not be written, so the
-    /// command was killed, what it had left was dropped, and [`SPOOL_FAILED`] is its status (Q6).
-    fn spool_failed(&self, run: &str) -> bool {
-        let failed = self.h.events.iter().any(|e| {
-            matches!(e, Event::Injected { point, fault, .. }
-                if point == "term.output.write" && *fault != PointFault::Hold)
-        });
-        failed
-            && self.calls.iter().any(|c| {
+    /// Whether `run`'s terminal is one execd said it gave up on, so that output it had not yet kept was
+    /// dropped. Its spool could not be written: the command was killed and its status is
+    /// [`SPOOL_FAILED`] (Q6). Or its keeper died at that write, and the status is the lost one.
+    fn output_dropped(&self, run: &str) -> bool {
+        let listed = |code| {
+            self.calls.iter().any(|c| {
                 matches!(c.answer, Some((_, Answer::Rows(rows)))
-                    if rows.iter().any(|r| r.run == run && r.ended == Some(SPOOL_FAILED)))
+                    if rows.iter().any(|r| r.run == run && r.ended == Some(code)))
             })
+        };
+        self.h.events.iter().any(|e| match e {
+            Event::Injected { point, fault, .. } if point == "term.output.write" => match fault {
+                PointFault::Hold => false,
+                PointFault::Die => listed(LOST),
+                _ => listed(SPOOL_FAILED),
+            },
+            _ => false,
+        })
     }
 
     /// Whether an answer at `now` may lack the end of `run`'s output: the power was lost, and execd had
@@ -678,7 +686,7 @@ fn served_right(
             && !(offset < total
                 && (ix.tail_may_be_lost(run, at)
                     || ix.lost_unsaved(run, at)
-                    || ix.spool_failed(run)))
+                    || ix.output_dropped(run)))
         {
             v.accuse(
                 Promise::P3,
@@ -1326,7 +1334,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
                             && code != own
                             && code != -1
                             && !killed(code)
-                            && !(code == SPOOL_FAILED && ix.spool_failed(run))
+                            && !(code == SPOOL_FAILED && ix.output_dropped(run))
                         {
                             v.accuse(
                                 Promise::P10,

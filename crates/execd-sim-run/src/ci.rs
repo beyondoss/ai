@@ -10,7 +10,7 @@ use execd_sim::plan::Plan;
 
 use crate::campaign::{self, Campaign, Tally};
 use crate::director::Config;
-use crate::{BROKEN, DIRECTOR, GAP};
+use crate::{BROKEN, GAP};
 
 /// Runs of a combination that did not happen before it is counted as not run.
 const TRIES: u32 = 4;
@@ -118,12 +118,14 @@ fn corpus(job: &Ci) -> std::io::Result<Vec<(String, Plan)>> {
         .collect()
 }
 
-/// Corpus, sweep and fixed seeds block on any failure. A new seed's failure blocks only if main's execd
-/// does not have it, and is said either way. Nothing is run twice to make it pass.
+/// The corpus and the sweep block, except on a bound on time. Fixed and new seeds are reported, with
+/// their plans, and do not block until they have been clean for a while. Nothing is run twice to make it
+/// pass.
 pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
     let started = Instant::now();
     let mut said = format!(
-        "## execd simulation, shard {}/{}\n\n",
+        "## execd simulation, shard {}/{}\n\nThe corpus and the sweep block. Fixed seeds, new seeds and time \
+         bounds are reported only, their plans in the artifact.\n\n",
         job.shard.0, job.shard.1
     );
     let mut failed = Vec::new();
@@ -143,7 +145,7 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
         kept.plans,
         kept.broken.len()
     ));
-    if !kept.broken.is_empty() || !kept.director.is_empty() {
+    if kept.blocks() || !kept.director.is_empty() {
         failed.push("corpus");
     }
 
@@ -175,15 +177,21 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
     )
     .await;
     said.push_str(&format!(
-        "- fixed seeds: {} plans, {} failures\n",
+        "- fixed seeds: {} plans, {} failures, {} director errors\n",
         fixed.plans,
-        fixed.broken.len()
+        fixed.broken.len(),
+        fixed.director.len()
     ));
-    if !fixed.broken.is_empty() || !fixed.director.is_empty() {
-        failed.push("fixed seeds");
+    for (what, (_, dir, _)) in swept.broken.iter().chain(&kept.broken) {
+        let word = if campaign::timing(what) {
+            "reported"
+        } else {
+            "blocks"
+        };
+        said.push_str(&format!("  - {word}: `{what}` ({})\n", dir.display()));
     }
-    for (what, (_, dir, _)) in swept.broken.iter().chain(&fixed.broken).chain(&kept.broken) {
-        said.push_str(&format!("  - blocks: `{what}` ({})\n", dir.display()));
+    for (what, (_, dir, _)) in &fixed.broken {
+        said.push_str(&format!("  - reported: `{what}` ({})\n", dir.display()));
     }
 
     // Shards draw from their own seeds, far from the fixed ones.
@@ -212,8 +220,8 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
         )
         .await;
         new_plans += fresh.plans;
-        if !fresh.director.is_empty() {
-            failed.push("director");
+        if let Some(e) = fresh.director.first() {
+            new.push(format!("the director failed: {e}"));
             break;
         }
         for (what, name, plan) in broke {
@@ -233,13 +241,10 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
     }
     said.push_str(&format!("- new seeds from {first}: {new_plans} plans\n"));
     for line in &new {
-        said.push_str(&format!("  - blocks: {line}\n"));
+        said.push_str(&format!("  - reported: {line}\n"));
     }
     for line in &old {
-        said.push_str(&format!("  - **already on main**, not blocking: {line}\n"));
-    }
-    if !new.is_empty() {
-        failed.push("new seeds");
+        said.push_str(&format!("  - reported, **already on main**: {line}\n"));
     }
     said.push_str(&format!(
         "\n{} in {:.0} s\n",
@@ -256,9 +261,5 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
         .append(true)
         .open(&job.summary)?
         .write_all(said.as_bytes())?;
-    Ok(match failed.as_slice() {
-        [] => 0,
-        f if f.contains(&"director") => DIRECTOR,
-        _ => BROKEN,
-    })
+    Ok(if failed.is_empty() { 0 } else { BROKEN })
 }

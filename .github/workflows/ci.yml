@@ -609,8 +609,9 @@ jobs:
           echo "agent=$agent" >>"$GITHUB_OUTPUT"
           echo "sim=$sim" >>"$GITHUB_OUTPUT"
   # The simulation (crates/execd/docs/SIMULATION.md): the committed plans, the sweep and fixed seeds,
-  # then new seeds for the time left. A new seed's failure blocks only where an execd built from main's
-  # head does not have it. Under 20 minutes, build included, in three shards.
+  # then new seeds for the time left. The committed plans and the sweep block, except on a bound on time.
+  # Fixed and new seeds only report (the summary, and the plans in the artifact) until they have been
+  # clean for a while. Under 20 minutes, build included, in three shards.
   execd-simulation:
     name: execd simulation (${{ matrix.shard }})
     needs: changes

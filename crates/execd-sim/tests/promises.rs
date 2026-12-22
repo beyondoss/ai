@@ -894,24 +894,28 @@ fn p11_input_ends_only_when_closed_and_after_what_was_accepted() {
 
 #[test]
 fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
-    let ended = |failed: bool, code: i32| {
+    let ended = |fault: Option<PointFault>, code: i32| {
         let mut h = H::default();
         h.start("r1", None);
         h.wrote("r1", "1\n2\n");
         h.exited("r1", 3);
-        if failed {
+        if let Some(fault) = fault {
             h.events.push(Event::Injected {
                 id: 1,
                 point: "term.output.write".into(),
-                fault: PointFault::Fail,
+                fault,
             });
         }
         h.output("r1", 0, 0, "1\n", true);
         h.settle(&[("r1", &[])], &[("r1", Some(code))]);
         execd_sim::oracle::judge(&h.history())
     };
-    assert!(ended(true, 74).passed());
+    assert!(ended(Some(PointFault::Fail), 74).passed());
+    // A keeper that died there: the status is the lost one.
+    assert!(ended(Some(PointFault::Die), -1).passed());
     // Neither the status alone nor the fault alone says anything was dropped.
-    assert!(ended(false, 74).broke(P3));
-    assert!(ended(true, 3).broke(P3));
+    assert!(ended(None, 74).broke(P3));
+    assert!(ended(None, -1).broke(P3));
+    assert!(ended(Some(PointFault::Fail), 3).broke(P3));
+    assert!(ended(Some(PointFault::Die), 74).broke(P3));
 }

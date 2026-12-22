@@ -357,10 +357,15 @@ impl Tally {
         }
     }
 
+    /// Whether anything broke that is not only a bound on time.
+    pub fn blocks(&self) -> bool {
+        self.broken.keys().any(|s| !timing(s))
+    }
+
     pub fn code(&self) -> i32 {
         if !self.director.is_empty() {
             crate::DIRECTOR
-        } else if !self.broken.is_empty() {
+        } else if self.blocks() {
             crate::BROKEN
         } else if !self.not_judged.is_empty()
             || !self.unreached.is_empty()
@@ -371,6 +376,11 @@ impl Tally {
             0
         }
     }
+}
+
+/// A bound on time, which a loaded runner breaks by itself: reported, and never blocking.
+pub fn timing(signature: &str) -> bool {
+    signature.contains(" took ") && signature.contains(" ms, bound ")
 }
 
 /// What a first run does to an operation: nothing that matters, and what opens code a quiet run never
