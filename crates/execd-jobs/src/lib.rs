@@ -1723,14 +1723,15 @@ pub enum Kind {
 pub enum Sink {
     /// A pipe execd reads: it dies with execd's end of it, and a write after that is `SIGPIPE`.
     Pipe,
-    /// An `O_APPEND` file execd opened and the process inherits: it outlives execd, and execd
-    /// reads it from an offset.
+    /// A spool file that outlives execd and that execd reads from an offset. A process that is not a
+    /// terminal reaches it through a pipe the job's keeper copies (`execd::pipes`); it never holds the
+    /// file, which a `>` through `/proc` would truncate.
     Spool,
 }
 
-/// S1, S2: where a group's output goes. A job's is the spool file, never a pipe (a pipe's reader is
-/// execd, and a job that writes after execd restarted would die of `SIGPIPE`); a command's is a
-/// pipe, which ends with its client.
+/// S1, S2: where a group's output goes. A job's is its spool file, never a pipe whose reader is
+/// execd (a job that writes after execd restarted would die of `SIGPIPE`); a command's is a pipe,
+/// which ends with its client.
 pub fn output_sink(kind: Kind) -> (s: Sink)
     ensures
         kind is Job ==> s is Spool,

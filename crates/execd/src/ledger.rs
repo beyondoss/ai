@@ -112,6 +112,9 @@ pub(crate) struct Entry {
     /// so a row without one costs no bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<u64>,
+    /// Bytes the job wrote are not in its output: the keeper of its pipes ended holding them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
     /// A terminal's: its size, its keeper's pid and whether it was open. The keeper's socket is in the spool.
     #[serde(default)]
     pub term: Option<SavedTerm>,
@@ -311,6 +314,7 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        lost: bool,
     ) -> Option<Self> {
         if k.removed {
             return None;
@@ -356,6 +360,7 @@ impl Entry {
             command: argv.command.clone(),
             args: argv.args.clone(),
             mark: mark.to_string(),
+            lost,
             fence: fence.map(str::to_string),
             phase,
             pgid,

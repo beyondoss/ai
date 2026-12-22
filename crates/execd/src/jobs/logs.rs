@@ -1069,6 +1069,7 @@ mod tests {
             in_flight: crate::admit::InFlightCount::new(1),
             disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             hot_lanes: AtomicUsize::new(0),
+            pipes: std::sync::Mutex::new(None),
             activity,
         })
     }
@@ -1175,6 +1176,8 @@ mod tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            keeper: None,
+            output_lost: false,
         };
         job.push(b"abc\n", false);
         job

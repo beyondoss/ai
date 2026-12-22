@@ -50,6 +50,7 @@ mod jobs;
 mod ledger;
 pub mod log;
 mod notify;
+mod pipes;
 mod proc;
 mod refused;
 mod rest;
@@ -328,7 +329,9 @@ pub struct Options {
     /// hard kill of the server), read by `retire` after intake is shut: `Err` answers `500` and
     /// reopens. `None` counts none.
     pub foreign_work: Option<ForeignWork>,
-    /// The binary a terminal's keeper is started from: execd's own, run in keeper mode. Default
+    /// The binary the keepers are started from (a terminal's, and the jobs' output keeper): execd's own,
+    /// run in keeper mode. A host with neither this nor [`helper_main`] keeps its jobs' pipes on a thread,
+    /// unless it has a `state_dir`, where a job's start then fails. Default
     /// `/proc/self/exe`; a host that embeds execd in a process that does not call [`helper_main`]
     /// first (a test binary) names the `execd` binary here.
     pub helper_exe: Option<PathBuf>,
@@ -558,6 +561,8 @@ pub(crate) struct Ctx {
     pub disk_slots: Arc<tokio::sync::Semaphore>,
     /// Hot lanes held now (`execd_jobs::tail::lane_take`).
     pub hot_lanes: AtomicUsize,
+    /// The keeper of the jobs' pipes (`pipes.rs`), started with the server and again if it ends.
+    pub pipes: std::sync::Mutex<Option<Arc<pipes::Keeper>>>,
     /// Bumped whenever [`Handle::activity`] may have changed (shared with `jobs`).
     pub activity: Arc<tokio::sync::watch::Sender<u64>>,
 }
@@ -837,6 +842,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         ),
         disk_slots,
         hot_lanes: AtomicUsize::new(0),
+        pipes: std::sync::Mutex::new(None),
         activity,
     });
     // The reaper collects every command's exit (see `proc`); it runs before the first can start.
@@ -844,6 +850,10 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     proc::start_reaper(reaper.clone())?;
     // The jobs a previous execd started, before the first request can name one.
     jobs::recover(&ctx);
+    // The keeper of the jobs' pipes, before the first command can run: it is then nobody's child here.
+    if let Err(e) = jobs::pipe_keeper(&ctx, true) {
+        log_warn!("cannot start the jobs' output keeper; a job's start tries again: {e}");
+    }
     // The archive uploads a crash left half applied, before the first request can name their paths.
     rest::archive::recover(&ctx);
     let stop = CancellationToken::new();

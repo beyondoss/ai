@@ -1,11 +1,11 @@
-//! A job's output spool: where its standard output and error go, and how execd reads them.
+//! A job's output spool: the files its standard output and error are kept in, and how execd reads them.
 //!
-//! A job's stdout and stderr are two files, `out` and `err`, opened by execd with `O_APPEND` and
-//! inherited by the job's processes ([`execd_jobs::output_sink`], S1). There is no pipe, so there
-//! is no reader whose death turns the job's next write into `SIGPIPE`: execd can be stopped,
-//! restarted or replaced and the job writes on. execd reads each file from its own offset
-//! ([`Tail`]) into the job's ring, which is where the offsets, the stderr labels and the retention
-//! still live (`ring.rs`); a restarted execd opens the same files again and reads what they hold.
+//! Two files, `out` and `err`, opened by execd with `O_APPEND` ([`execd_jobs::output_sink`], S1). The
+//! job never holds them: it writes to two pipes, which the keeper (`pipes.rs`) copies into them, so
+//! nothing it does to fd 1 or 2 can erase a byte, and execd can be stopped, restarted or replaced
+//! while the job writes on. (A terminal's keeper writes `out` itself.) execd reads each file from its
+//! own offset ([`Tail`]) into the job's ring, which is where the offsets, the stderr labels and the
+//! retention live (`ring.rs`); a restarted execd opens the same files again and reads what they hold.
 //!
 //! **Wakeups.** A file gives no readiness, so one `inotify` instance ([`Hub`]) watches every job's
 //! files for `IN_MODIFY` and wakes the job's tail: a write reaches the ring as fast as it reached

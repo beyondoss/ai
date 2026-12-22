@@ -338,6 +338,17 @@ mut_keeper_answer_unchecked = [
 mut_resize_not_idempotent = [
   "beyond-execd-jobs/mut_resize_not_idempotent",
 ] # T14
+mut_pipe_done_before_copied = [
+  "beyond-execd-jobs/mut_pipe_done_before_copied",
+] # K6-K9
+mut_pipe_loss_silent = ["beyond-execd-jobs/mut_pipe_loss_silent"] # K6-K9
+mut_pipe_done_while_blocked = [
+  "beyond-execd-jobs/mut_pipe_done_while_blocked",
+] # K6-K9
+mut_pipe_never_done = ["beyond-execd-jobs/mut_pipe_never_done"] # K6-K9
+mut_pipe_keeper_death_silent = [
+  "beyond-execd-jobs/mut_pipe_keeper_death_silent",
+] # K6-K9
 mut_spool_failure_silent = ["beyond-execd-jobs/mut_spool_failure_silent"] # Q6
 mut_spool_failure_keeps_code = [
   "beyond-execd-jobs/mut_spool_failure_keeps_code",
@@ -510,7 +521,7 @@ openssl-probe = "0.1"
 # client is built (`rustls-no-provider` has no default).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # `FIONREAD`: how many bytes a pipe holds, as a safe call.
-rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "process", "event", "stdio", "net", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "process", "event", "stdio", "net", "fs", "pipe"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true

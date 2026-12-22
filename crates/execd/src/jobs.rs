@@ -49,9 +49,11 @@ use crate::job_kernel::{
 };
 use crate::ledger::{Entry, Idem, Ledger, Saved};
 use crate::notify::{self, Notifier, NotifyTarget};
+use crate::pipes;
 use crate::proc::{self, locked};
 use crate::refused::Refused;
 use crate::ring::Ring;
+use crate::runas;
 use crate::tail::{self, Drained, Journal, Spool, Start, Tail, Took};
 use crate::term;
 use crate::times::{self, Times};
@@ -116,6 +118,11 @@ pub(crate) struct Job {
     /// ring holds nothing at the end offset, the spool is gone, and the ledger says so
     /// ([`crate::ledger::Entry::out`]), so a restart answers from the same offset. Never unset.
     tombstoned: bool,
+    /// The keeper of the job's pipes (`pipes.rs`); `None` for a job whose stdout is its spool file (a
+    /// terminal, or one an execd without pipes started).
+    keeper: Option<Arc<str>>,
+    /// Bytes the job wrote are not in its output: said in every answer about it.
+    output_lost: bool,
 }
 
 /// A job's command and arguments (never its environment), kept with it and in the ledger.
@@ -336,6 +343,7 @@ impl Jobs {
                     j.tombstoned.then_some(j.out_end),
                     keeper,
                     j.idem.as_ref(),
+                    j.output_lost,
                 )
             })
             .collect()
@@ -1115,6 +1123,7 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         name: j.name.as_deref(),
         num: j.k.num(),
         output_end: j.out_end,
+        output_lost: j.output_lost,
         output_start: j.out_base,
         pty: pty_of(j),
         run: j.run,
@@ -1129,6 +1138,7 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
 struct Status {
     code: Option<i32>,
     end: u64,
+    lost: bool,
     pty: Option<answer::Pty>,
     signal: Option<i32>,
     state: &'static str,
@@ -1139,6 +1149,7 @@ fn status_of(j: &Job) -> Status {
     Status {
         code,
         end: j.out_end,
+        lost: j.output_lost,
         pty: pty_of(j),
         signal: j.k.signal(),
         state,
@@ -1155,6 +1166,7 @@ fn read_answer(
         data: answer::B64(&data),
         end: s.end,
         offset: from,
+        output_lost: s.lost,
         pty: s.pty,
         signal: s.signal,
         state: s.state,
@@ -2798,6 +2810,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             streams: 0,
                             idem: idem.clone(),
                             tombstoned: false,
+                            keeper: None,
+                            output_lost: false,
                         }));
                         map.insert(key.clone(), cell.clone());
                         // The key's record goes in with the entry, under the same lock: no other start sees the id
@@ -2885,6 +2899,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     // stream: its keeper writes `out` and nothing writes `err` (`kernel::sinks`).
     let mut tail = None;
     let mut keeper_out = None;
+    let mut spool_writers = None;
     let mut spool_dir = None;
     if kernel::output_sink(Kind::Job) == Dest::Spool {
         let made = Spool::create(spool_base(ctx), &mark).and_then(|(sp, w)| {
@@ -2902,7 +2917,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         match made {
             Ok((sp, w, t, journal, x)) => {
                 if kernel::sinks(locked(&cell).k.term).err {
-                    cmd.stdout(Stdio::from(w.out)).stderr(Stdio::from(w.err));
+                    spool_writers = Some((w.out, w.err));
                 } else {
                     keeper_out = Some(w.out);
                 }
@@ -2936,6 +2951,21 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     crate::fault::park("start_before_spawn").await;
     // From here the start runs to its end: a process nobody supervises would be "running" for ever.
     committed.store(true, Ordering::Relaxed);
+    // The job holds pipes, never its spool files, which a `>` through `/proc` would truncate.
+    let mut piped = false;
+    if let Some((out, err)) = spool_writers.take() {
+        match pipe_output(ctx, &cell, &mark, &out, &err).await {
+            Ok((w_out, w_err)) => {
+                cmd.stdout(Stdio::from(w_out)).stderr(Stdio::from(w_err));
+                piped = true;
+            }
+            Err(e) => {
+                ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+                crate::log_warn!("cannot give a job's output to its keeper: {e}");
+                return spool_failure(&e).resp();
+            }
+        }
+    }
     let lead = match (pty, keeper_out, &spool_dir) {
         (Some(size), Some(out), Some(dir)) => {
             match launch_term(ctx, req, &mut cmd, size, out, dir, procs).await {
@@ -2954,8 +2984,13 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         _ => match spawn_fenced(&mut cmd, procs) {
             Ok(p) => Lead::Proc(p),
             Err(e) => {
-                ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
                 let (_, why) = exec::spawn_failure(ctx, req, &e);
+                // The keeper lets go of pipes no process will ever hold.
+                drop(cmd);
+                if piped {
+                    finish_output(ctx, &cell).await;
+                }
+                ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
                 return Refused::StartFailed(why.trim_end().to_string()).resp();
             }
         },
@@ -3254,6 +3289,136 @@ fn started_json(
         body["key"] = json!(k);
     }
     body
+}
+
+/// The keeper of the jobs' pipes, started if there is none or the last one ended. `detach`: no command
+/// has run yet (the server's start).
+pub(crate) fn pipe_keeper(ctx: &Arc<Ctx>, detach: bool) -> std::io::Result<Arc<pipes::Keeper>> {
+    let mut held = locked(&ctx.pipes);
+    if let Some(k) = held.as_ref().filter(|k| !k.dead()) {
+        return Ok(k.clone());
+    }
+    let durable = ctx.jobs.ledger.enabled();
+    let exe = ctx
+        .opts
+        .helper_exe
+        .clone()
+        .or_else(|| runas::hosted().then(|| std::path::PathBuf::from("/proc/self/exe")));
+    // A ledger's jobs outlive this process, so their keeper must too: never a thread that dies with it.
+    if exe.is_none() && durable {
+        return Err(std::io::Error::other(
+            "a ledger's jobs need a keeper process: call `helper_main` or set `Options::helper_exe`",
+        ));
+    }
+    let base = spool_base(ctx).guard();
+    let weak = Arc::downgrade(ctx);
+    let k = pipes::Keeper::start(exe.as_deref(), &base, durable, detach, move |name| {
+        if let Some(ctx) = weak.upgrade() {
+            keeper_gone(&ctx, name);
+        }
+    })?;
+    *held = Some(k.clone());
+    Ok(k)
+}
+
+/// The job's two pipes, held by the keeper: what it is to have as stdout and stderr.
+async fn pipe_output(
+    ctx: &Arc<Ctx>,
+    cell: &JobCell,
+    mark: &str,
+    out: &std::fs::File,
+    err: &std::fs::File,
+) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    let keeper = pipe_keeper(ctx, false)?;
+    let dir = spool_base(ctx)
+        .open_dir(mark)
+        .map_err(std::io::Error::from)?;
+    let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
+    locked(cell).keeper = Some(keeper.name.clone());
+    keeper.assign(mark, &dir, out, err, run_as).await
+}
+
+/// The keeper `name` ended: every job it held that has not ended has lost what its pipes held, and
+/// gets `SIGPIPE` at its next write. Said on each.
+fn keeper_gone(ctx: &Arc<Ctx>, name: &str) {
+    let cells = locked(&ctx.jobs.map).all();
+    for (_, cell) in cells {
+        let mut j = locked(&cell);
+        if j.keeper.as_deref() == Some(name) && !j.removed && !j.k.ended() {
+            j.output_lost = true;
+            crate::log_error!("a job's output is lost: its keeper ended mark={}", j.mark);
+        }
+    }
+    ctx.jobs.bump();
+}
+
+/// What asking a job's keeper needs: its name, the job's mark, and the handle if this execd started it.
+fn asked(ctx: &Arc<Ctx>, cell: &JobCell) -> Option<(Arc<str>, String, Option<Arc<pipes::Keeper>>)> {
+    let (name, mark) = {
+        let j = locked(cell);
+        (j.keeper.clone()?, j.mark.clone())
+    };
+    let own = locked(&ctx.pipes).clone().filter(|k| k.name == name);
+    Some((name, mark, own))
+}
+
+/// The longest a live job's supervisor waits for what its pipes hold: a disk that takes nothing holds
+/// the job, not its supervision.
+const SYNC_WAIT: Duration = Duration::from_secs(5);
+
+/// Put what the job's pipes hold now into its files (before `shell_exit` is said).
+async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
+    let Some((name, mark, own)) = asked(ctx, cell) else {
+        return;
+    };
+    match own {
+        Some(k) => {
+            if tokio::time::timeout(SYNC_WAIT, k.ask(b'S', &mark))
+                .await
+                .is_err()
+            {
+                crate::log_warn!("a job's output is waiting for the disk mark={mark}");
+            }
+        }
+        None => {
+            let base = spool_base(ctx).guard();
+            proc::off_runtime(move || {
+                pipes::sync_blocking(&base, &name, &mark);
+            })
+            .await;
+        }
+    }
+}
+
+/// The job's processes are gone: everything it wrote is in its files before this returns, or the job
+/// says it is not. Its end is recorded only after.
+async fn finish_output(ctx: &Arc<Ctx>, cell: &JobCell) {
+    let Some((name, mark, own)) = asked(ctx, cell) else {
+        return;
+    };
+    let base = spool_base(ctx);
+    let (fd, dir) = (base.guard(), base.access().join(&mark));
+    let answer = match &own {
+        Some(k) => k.ask(b'C', &mark).await.and_then(pipes::verdict),
+        None => None,
+    };
+    let lost = match answer {
+        Some(lost) => lost,
+        // An option: the default a panicked thread leaves must not read as "nothing lost".
+        None => proc::off_runtime(move || {
+            Some(match own {
+                Some(_) => pipes::lost(None, &dir),
+                None => pipes::finish_blocking(&fd, &dir, &name, &mark),
+            })
+        })
+        .await
+        .unwrap_or(true),
+    };
+    if lost {
+        let mut j = locked(cell);
+        j.output_lost = true;
+        crate::log_error!("a job's output is lost mark={}", j.mark);
+    }
 }
 
 /// What a start answers when its output spool cannot be made: `507` with a plain reason when the
@@ -3721,6 +3886,7 @@ async fn supervise_after(
         // What the shell printed goes before `shell_exit`: it is in the files already, so read to
         // their ends. The tail goes on, the group lives.
         if let Some((t, _)) = &tail {
+            sync_output(ctx, cell).await;
             t.flush().await;
         }
         // The moment a held stream would send `shell_exit`: notify calls back.
@@ -3739,7 +3905,9 @@ async fn supervise_after(
             }
         }
     }
-    // The group is empty, so nothing writes the files any more: the tail reads them to their ends.
+    // The group is empty: what its pipes still held goes to the files, and then the tail reads them to
+    // their ends.
+    finish_output(ctx, cell).await;
     if let Some((t, task)) = tail {
         t.done.cancel();
         let _ = task.await;
@@ -3923,6 +4091,21 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
         } else {
             e.retain
         };
+        // A job with a keeper: one that ended while no execd ran has its output finished before it is
+        // read; a running one whose keeper is gone says so now.
+        let keeper = spool
+            .as_ref()
+            .filter(|_| may_be_alive(e.phase))
+            .and_then(|sp| pipes::keeper_of_spool(&sp.access()));
+        let mut output_lost = e.lost;
+        if let (Some(name), Some(sp)) = (&keeper, &spool) {
+            let (fd, dir) = (base.guard(), sp.access());
+            output_lost |= if how == Recovery::Adopt {
+                !pipes::sync_blocking(&fd, name, &e.mark) && pipes::lost(None, &dir)
+            } else {
+                pipes::finish_blocking(&fd, &dir, name, &e.mark)
+            };
+        }
         let rebuilt = spool
             .as_ref()
             .and_then(|sp| rebuild(ctx, sp, retain).or_else(|| restart_cold(ctx, sp, retain)));
@@ -3981,6 +4164,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             streams: 0,
             idem: e.idem.clone(),
             tombstoned,
+            keeper,
+            output_lost,
         }));
         {
             let mut map = locked(&ctx.jobs.map);
@@ -4215,6 +4400,7 @@ async fn supervise_adopted(
     }
     drop(exits);
     fence::release(&mark);
+    finish_output(&ctx, &cell).await;
     if let Some((t, task)) = tail {
         t.done.cancel();
         let _ = task.await;
@@ -4416,7 +4602,8 @@ async fn follow(
             /// would hold up the job's writer, and with it one of the few turns at the disk.
             Data(u64, Option<output::Guard>),
             Frame(Bytes),
-            End(i32, Option<i32>, u64),
+            /// The code, the signal, when, and whether output was lost.
+            End(i32, Option<i32>, u64, bool),
             Wait,
             Missing,
         }
@@ -4450,7 +4637,7 @@ async fn follow(
                             }
                             // The end time is the one `info` and `list` report: one read of the kernel's phase.
                             (Follow::End(c, signal), _) => {
-                                break Next::End(c, signal, j.k.ended_at());
+                                break Next::End(c, signal, j.k.ended_at(), j.output_lost);
                             }
                             (Follow::Wait, _) => {
                                 sent = at;
@@ -4510,7 +4697,7 @@ async fn follow(
             // Made a frame above.
             Next::Data(..) => {}
             Next::Frame(f) => sink.put(f).await?,
-            Next::End(c, signal, ended) => {
+            Next::End(c, signal, ended, lost) => {
                 // As a stream reports it: `signal` in place of `exit_code` for a death by signal, and
                 // `ended`, the epoch second `info` and `list` give, once the job has one.
                 let mut last = match signal {
@@ -4519,6 +4706,9 @@ async fn follow(
                 };
                 if ended > 0 {
                     last["ended"] = json!(ended);
+                }
+                if lost {
+                    last["output_lost"] = json!(true);
                 }
                 sink.put_final(frame::json(&last)).await?;
                 return Ok(StreamEnd::Finished);
@@ -4650,6 +4840,8 @@ mod retention_policy_tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            keeper: None,
+            output_lost: false,
         }
     }
 
@@ -5059,6 +5251,8 @@ mod answer_tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            keeper: None,
+            output_lost: false,
         }
     }
 

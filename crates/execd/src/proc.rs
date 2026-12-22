@@ -796,6 +796,21 @@ impl Groups {
     }
 }
 
+/// Run `f`, which starts a process and waits for that one to end, while this process adopts no
+/// orphan, so what the process left is adopted by whoever is above. Only before any command has been
+/// started: an orphan of one would be lost to execd.
+pub(crate) fn without_subreaping(f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if !SUBREAPER.load(Ordering::Relaxed) {
+        return f();
+    }
+    // The reaper must not collect what `f` waits for.
+    let _no_reaping = no_reaping();
+    nix::sys::prctl::set_child_subreaper(false).map_err(io::Error::from)?;
+    let r = f();
+    let back = nix::sys::prctl::set_child_subreaper(true).map_err(io::Error::from);
+    r.and(back)
+}
+
 /// Make this process the subreaper of its descendants: a process that loses its parent is adopted
 /// by execd rather than by the host's init, and the reaper collects it. Meant for the binary; an
 /// embedding test harness has no business changing its process's reaping.

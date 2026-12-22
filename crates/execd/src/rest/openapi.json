@@ -3272,6 +3272,10 @@
             "type": "integer",
             "description": "Final job frame: epoch second the job ended."
           },
+          "output_lost": {
+            "type": "boolean",
+            "description": "Final job frame: present and true when bytes the job wrote are not in its output."
+          },
           "error": {
             "type": "string",
             "description": "Final job frame: `the job is gone` (removed while followed)."
@@ -3532,6 +3536,10 @@
             "type": "integer",
             "description": "First retained output byte."
           },
+          "outputLost": {
+            "type": "boolean",
+            "description": "Present and true when bytes the job wrote are not in its output: the process that held its pipes ended, or the disk took nothing."
+          },
           "outputEnd": {
             "type": "integer",
             "description": "Next output byte."
@@ -3675,6 +3683,10 @@
           "end": {
             "type": "integer",
             "description": "The end of the job's output so far (its total length in bytes), not the end of this window: a read bounded by `max` continues from `offset` plus the length of `data`."
+          },
+          "outputLost": {
+            "type": "boolean",
+            "description": "Present and true when bytes the job wrote are not in its output."
           },
           "data": {
             "type": "string",

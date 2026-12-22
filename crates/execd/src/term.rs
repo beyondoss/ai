@@ -703,6 +703,7 @@ pub(crate) fn helper(mode: &OsString, rest: &[OsString]) -> Option<ExitCode> {
     match mode.to_str() {
         Some(KEEP) => Some(keeper_main(rest)),
         Some(SESSION) => Some(session_main(rest)),
+        Some(crate::pipes::KEEP_PIPES) => Some(crate::pipes::keeper_main(rest)),
         _ => None,
     }
 }
