@@ -103,6 +103,10 @@ pub(crate) struct Job {
     k: kernel::State,
     /// The latest `keep`'s `notify` (notify), if it carried one.
     pub notify: Option<NotifyTarget>,
+    /// A restart dropped the target this job had, and no `keep` has answered that since.
+    notify_lost: bool,
+    /// Bytes at the end of the output that could not be read (`Output::lost`), as last published.
+    lost: u64,
     /// When it calls back.
     pub notifier: Notifier,
     /// The job's open stdin, when it was started with `stdin_open`.
@@ -290,11 +294,11 @@ impl Jobs {
     /// removal); a no-op without [`crate::Options::state_dir`]. Blocking, and each change appends the
     /// rows that differ (`ledger.rs`): every caller runs it off the runtime thread, holding a disk turn
     /// ([`crate::Ctx::save_jobs`]).
-    pub fn save(&self) {
+    pub fn save(&self) -> bool {
         if !self.ledger.enabled() {
-            return;
+            return true;
         }
-        self.ledger.save(|| self.entries());
+        self.ledger.save(|| self.entries())
     }
 
     /// [`Self::save`] whole: the table as one file, its log folded. For the writes that must leave
@@ -343,6 +347,8 @@ impl Jobs {
                     j.tombstoned.then_some(j.out_end),
                     keeper,
                     j.idem.as_ref(),
+                    j.notify_lost,
+                    j.lost,
                 )
             })
             .collect()
@@ -985,7 +991,10 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
 /// When the retention must look at the table again, or `None` when no ended job has a deadline
 /// ahead and no ceiling is over. Only jobs no veto blocks: a vetoed job is woken by its veto's own
 /// release (the stream closing, the callback settling), so nothing is polled.
-fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Instant> {
+///
+/// The answer is a moment on the wall clock in ms: what a job's age is measured on ([`decide`]), so a
+/// machine that slept past a deadline acts on it as it wakes.
+fn next_wake(jobs: &Jobs, ret: &Retention, now_ms: u64) -> Option<u64> {
     if !ret.enabled() {
         return None;
     }
@@ -1000,7 +1009,6 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Inst
         let Ok(at) = candidate(&j) else {
             continue;
         };
-        let age_ms = now.saturating_sub(at).saturating_mul(1000);
         if j.last && j.name.is_some() {
             // Kept until the next run of its name: no deadline of its own (`decide`).
             continue;
@@ -1014,11 +1022,14 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Inst
             deadlines.push(ret.entry_ms);
         }
         for deadline in deadlines {
-            let left = deadline.saturating_sub(age_ms);
-            best = Some(best.map_or(left, |b: u64| b.min(left)));
+            // Ages are whole seconds, so the first moment one reaches the deadline is one too.
+            let due = at
+                .saturating_add(deadline.div_ceil(1000))
+                .saturating_mul(1000);
+            best = Some(best.map_or(due, |b: u64| b.min(due)));
         }
     }
-    best.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(SWEEP_MIN_SLEEP_MS)))
+    best.map(|due| due.max(now_ms.saturating_add(SWEEP_MIN_SLEEP_MS)))
 }
 
 /// The retry of a ledger write that failed. A change of a job's life is saved once, when it happens,
@@ -1062,16 +1073,18 @@ pub(crate) fn start_retention(ctx: &Arc<Ctx>, stop: CancellationToken) {
         return;
     }
     let ctx = ctx.clone();
+    // Made here, not in the task: `serve` has opened every descriptor it holds idle when it returns.
+    let alarm = crate::wall::Alarm::new();
     tokio::spawn(async move {
         loop {
-            let wake = next_wake(&ctx.jobs, &ctx.opts.retention, epoch());
+            let wake = next_wake(&ctx.jobs, &ctx.opts.retention, crate::wall_ms());
             tokio::select! {
                 _ = stop.cancelled() => return,
                 // A job ended, a stream closed, a callback settled: look now.
                 _ = ctx.jobs.retention.notified() => {}
                 _ = async {
                     match wake {
-                        Some(at) => tokio::time::sleep_until(at).await,
+                        Some(at) => alarm.at(at).await,
                         None => std::future::pending().await,
                     }
                 } => {}
@@ -1120,6 +1133,7 @@ pub(crate) fn row_of<'a>(id: &'a str, j: &'a Job) -> answer::Row<'a> {
         fenced: j.fence.is_some(),
         mark: &j.mark,
         name: j.name.as_deref(),
+        notify_lost: j.notify_lost,
         num: j.k.num(),
         output_end: j.out_end,
         output_start: j.out_base,
@@ -2365,6 +2379,7 @@ pub(crate) async fn patch_job(
             NotifyPatch::Set(t) => (kernel::Notify::Set, Some(t)),
             NotifyPatch::Clear => (kernel::Notify::Clear, None),
         };
+        j.notify_lost = kernel::notify_lost_after(j.notify_lost, &notify);
         let act = kernel::step(
             &mut j.k,
             Ev::Patch {
@@ -2386,9 +2401,12 @@ pub(crate) async fn patch_job(
             let event = exec_notify::Event::Keep { notify: j.k.notify };
             notify::feed(ctx, &cell, &key, &mut j, event);
         }
-        answer.then(|| row_with_notify(&key.1, &j)).flatten()
+        let row = answer.then(|| row_with_notify(&key.1, &j)).flatten();
+        // A target given or taken is part of the saved row, with or without a `keep`.
+        (row, act == (Act::Patched { feed: true }))
     };
-    if kept {
+    let (row, fed) = row;
+    if kept || fed {
         ctx.jobs.bump_activity();
         ctx.save_jobs().await;
     }
@@ -2798,14 +2816,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 Gate::Replay(replayed, cell)
             }
             Begin::Start => {
-                // A name's decision (LG1, LG2), made with the id's: under the table's lock, so two starts of one
-                // name cannot both be admitted.
+                // LG1, LG2: under the table's lock, so two starts of one name are not both admitted.
                 let run = admit_name(&map, &key.0, job.name.as_deref());
                 match run {
                     Err(refused) => Gate::Answer(refused.resp()),
                     Ok(run) => {
-                        // Placeholder until the spawn gives the group: the entry is the claim on the id, so two
-                        // starts of one id cannot both run.
+                        // Until the spawn gives the group, the entry is the claim on the id.
                         let cell = Arc::new(Mutex::new(Job {
                             mark: proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed)),
                             fence: None,
@@ -2825,6 +2841,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             spool_dir: None,
                             k: kernel::State::new(epoch(), job.hold, pty),
                             notify: None,
+                            notify_lost: false,
+                            lost: 0,
                             notifier: Notifier::default(),
                             stdin: None,
                             streams: 0,
@@ -2965,6 +2983,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                         times: x,
                         journal: Some(journal),
                         spool: Some(sp),
+                        lost: 0,
                     }
                     .shared();
                 }
@@ -3049,7 +3068,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         link.send(&term::resize_frame(*size)).await;
     }
     ctx.jobs.bump_activity();
-    ctx.save_jobs().await;
+    let written = ctx.save_jobs().await;
+    let unsaved = crate::wire_kernel::unsaved_start(ctx.jobs.ledger.enabled(), written);
 
     let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
     match lead {
@@ -3108,6 +3128,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         pty,
         job.idempotency_key.as_deref(),
         named.as_ref().map(|(n, r)| (n.as_str(), *r)),
+        unsaved,
     );
     if job.hold {
         let (resp, out) = http::stream_response();
@@ -3236,6 +3257,8 @@ async fn replay_job(
         let j = locked(&cell);
         j.name.clone().map(|n| (n, j.run))
     };
+    // The original start's write may still be failing: asked again, never assumed.
+    let written = ctx.save_jobs().await;
     let first = started_json(
         pgid,
         &mark,
@@ -3244,6 +3267,7 @@ async fn replay_job(
         pty,
         job.idempotency_key.as_deref(),
         named.as_ref().map(|(n, r)| (n.as_str(), *r)),
+        crate::wire_kernel::unsaved_start(ctx.jobs.ledger.enabled(), written),
     );
     if job.hold {
         let (resp, out) = http::stream_response();
@@ -3274,7 +3298,9 @@ async fn replay_job(
 
 /// What a start answers: the job's process group, its incarnation's mark, `stdin` when its stdin was opened, the
 /// terminal's size when it has one, and the start's key when it had one: the echo that tells a client its key was
-/// kept (an execd that ignores keys says nothing). A held start's first frame is the same value.
+/// kept (an execd that ignores keys says nothing), and `saved: false` when the jobs ledger does not yet hold the
+/// job (W4). A held start's first frame is the same value.
+#[allow(clippy::too_many_arguments)] // one answer, each member from a different owner
 fn started_json(
     pgid: i32,
     mark: &str,
@@ -3283,6 +3309,7 @@ fn started_json(
     pty: Option<Size>,
     key: Option<&str>,
     named: Option<(&str, u64)>,
+    unsaved: bool,
 ) -> Value {
     let mut body = json!({ "started": pgid, "mark": mark, "fenced": fenced });
     if let Some((name, run)) = named {
@@ -3297,6 +3324,9 @@ fn started_json(
     }
     if let Some(k) = key {
         body["key"] = json!(k);
+    }
+    if unsaved {
+        body["saved"] = json!(false);
     }
     body
 }
@@ -3321,6 +3351,31 @@ fn spool_base(ctx: &Ctx) -> &crate::spool::Base {
     }
 }
 
+/// How a [`Tailing::flush`] ended.
+enum Flushed {
+    /// The job was removed: nothing is kept.
+    Gone,
+    /// Both files are read to their ends.
+    Read,
+    /// A read was refused.
+    Unread,
+}
+
+/// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
+fn read_backoff(failed: u32) -> Duration {
+    Duration::from_millis((10u64 << failed.min(7)).min(1000))
+}
+
+/// The end of a job's tail: told that nothing writes the files any more, and waited for. A task that
+/// panicked read nobody knows how far, which is a loss like any other.
+async fn finish_tail((t, task): (Arc<Tailing>, tokio::task::JoinHandle<()>)) {
+    t.done.cancel();
+    if task.await.is_err() {
+        t.torn.store(true, Ordering::Release);
+        t.lose().await;
+    }
+}
+
 /// What a push left for the journal: the ring's unfinished chunk, and whether it wrote a chunk out.
 struct Pushed {
     tail_len: usize,
@@ -3336,6 +3391,8 @@ struct Tailing {
     /// The job's output, which this writes.
     out: output::Shared,
     done: tokio_util::sync::CancellationToken,
+    /// A batch panicked: what it had taken from the files may be nowhere.
+    torn: AtomicBool,
     /// What a write to the job's files wakes (the task, or its hot lane's thread).
     wake: Arc<tail::Wake>,
 }
@@ -3353,25 +3410,37 @@ impl Tailing {
             tail: Mutex::new(tail),
             out: locked(cell).output.clone(),
             done: tokio_util::sync::CancellationToken::new(),
+            torn: AtomicBool::new(false),
             wake: wake.clone(),
         });
         let task = t.clone();
         let handle = tokio::spawn(async move {
+            let mut failed = 0u32;
             loop {
-                if !task.flush().await {
-                    return;
+                match task.flush().await {
+                    Flushed::Gone => return,
+                    Flushed::Read => failed = 0,
+                    Flushed::Unread => {
+                        if failed == 0 {
+                            task.say_unread();
+                        }
+                        failed = failed.saturating_add(1);
+                    }
                 }
                 // A reader is waiting for this job's bytes: the next ones go through a lane of its own.
-                match task.hot().await {
-                    Some(true) => continue,
-                    Some(false) => return,
-                    None => {}
+                if failed == 0 {
+                    match task.hot().await {
+                        Some(true) => continue,
+                        Some(false) => return,
+                        None => {}
+                    }
                 }
                 tokio::select! {
                     () = wake.notified() => {}
+                    () = tokio::time::sleep(read_backoff(failed)), if failed > 0 => {}
                     () = task.done.cancelled() => {
                         // The last read, after the group emptied: nothing is written after it.
-                        task.flush().await;
+                        task.last_read().await;
                         return;
                     }
                 }
@@ -3452,6 +3521,8 @@ impl Tailing {
                 match step_after(self.drain_batch(tail::ROUNDS)) {
                     TailStep::Again => {}
                     TailStep::Stop(kept) => break kept,
+                    // The task retries, with no lane held over a wait.
+                    TailStep::Unread => return None,
                 }
             };
             if !kept {
@@ -3468,7 +3539,69 @@ impl Tailing {
         }
     }
 
-    /// Read what the files hold into the ring. `false`: the job was removed, so nothing is kept.
+    fn say_unread(&self) {
+        let mark = locked(&self.cell).mark.clone();
+        let why = locked(&self.tail).take_error();
+        crate::log_error!(
+            "cannot read a job's output mark={mark}: {}; retrying",
+            why.map_or_else(|| "the batch panicked".to_string(), |e| e.to_string())
+        );
+    }
+
+    /// The last read of a job that has ended: retried while the kernel says (TR4, TR5), and what
+    /// still cannot be read then is declared lost.
+    async fn last_read(self: &Arc<Self>) {
+        let mut failed = 0u32;
+        loop {
+            match self.flush().await {
+                Flushed::Gone => return,
+                Flushed::Read => break,
+                Flushed::Unread => {
+                    if failed == 0 {
+                        self.say_unread();
+                    }
+                    failed = failed.saturating_add(1);
+                    if kernel::tail::read_gives_up(true, failed) {
+                        return self.lose().await;
+                    }
+                    tokio::time::sleep(read_backoff(failed)).await;
+                }
+            }
+        }
+        if self.torn.load(Ordering::Acquire) {
+            self.lose().await;
+        }
+    }
+
+    /// End the output past what was read: readers are shown a gap, the log an error.
+    async fn lose(self: &Arc<Self>) {
+        let torn = self.torn.load(Ordering::Acquire);
+        let me = self.clone();
+        let unread = proc::off_runtime(move || locked(&me.tail).unread(torn)).await;
+        // A batch that panicked may have taken bytes no file offset shows: a loss of unknown size.
+        let lost = unread.max(u64::from(torn));
+        if lost == 0 {
+            return;
+        }
+        {
+            let mut out = self.out.lock().await;
+            out.lost = lost;
+            let mut j = locked(&self.cell);
+            if j.k.removed || j.tombstoned {
+                return;
+            }
+            j.lost = lost;
+            j.out_end = out.end();
+            crate::log_error!(
+                "a job's output is incomplete mark={} lost_bytes={lost}: readers see a gap",
+                j.mark
+            );
+        }
+        self.ctx.jobs.bump();
+        self.ctx.save_jobs().await;
+    }
+
+    /// Read what the files hold into the ring.
     ///
     /// The reads and every disk write behind them (chunks, journal, punching) run off the runtime, a
     /// batch of [`tail::ROUNDS`] rounds at a time, each batch holding one of [`crate::DISK_WRITERS`]
@@ -3476,7 +3609,7 @@ impl Tailing {
     /// however many jobs write. A batch that finds no permit waits for one (logged at debug). A job with a
     /// reader attached has a hot lane instead ([`Self::hot`]): the same reads and writes, on a thread that
     /// is already awake and already holds its permit.
-    async fn flush(self: &Arc<Self>) -> bool {
+    async fn flush(self: &Arc<Self>) -> Flushed {
         loop {
             let drained = if cfg!(feature = "mut_tail_write_inline") {
                 // The path this replaced, kept only so its red run survives: the batch on the
@@ -3494,15 +3627,18 @@ impl Tailing {
                         match self.ctx.disk_slots.acquire().await {
                             Ok(slot) => slot,
                             // Closed only with the server, which never happens.
-                            Err(_) => return false,
+                            Err(_) => return Flushed::Gone,
                         }
                     }
                 };
                 let this = self.clone();
                 let ran = output::try_thread(move || this.drain_batch(tail::ROUNDS)).await;
                 let drained = match ran {
-                    // A panicked batch counts as refused ([`Drained`]'s default).
-                    Some(drained) => drained.unwrap_or_default(),
+                    Some(Some(drained)) => drained,
+                    Some(None) => {
+                        self.torn.store(true, Ordering::Release);
+                        Drained::Unread
+                    }
                     // No thread can be made: a job must still be able to end.
                     None => self.drain_here(1).await,
                 };
@@ -3512,7 +3648,9 @@ impl Tailing {
             match step_after(drained) {
                 // A batch run on the runtime ([`Self::drain_here`]) gives it a turn between rounds.
                 TailStep::Again => tokio::task::yield_now().await,
-                TailStep::Stop(kept) => return kept,
+                TailStep::Stop(true) => return Flushed::Read,
+                TailStep::Stop(false) => return Flushed::Gone,
+                TailStep::Unread => return Flushed::Unread,
             }
         }
     }
@@ -3625,7 +3763,7 @@ impl Tailing {
         let mut j = locked(&self.cell);
         if !j.tombstoned {
             j.out_base = out.ring.base;
-            j.out_end = out.ring.end();
+            j.out_end = out.end();
         }
     }
 }
@@ -3665,6 +3803,8 @@ enum TailStep {
     Again,
     /// Stop; `true` keeps the job's output, `false` means the job was removed mid-batch.
     Stop(bool),
+    /// A read was refused: try again later.
+    Unread,
 }
 
 /// [`TailStep`] for a batch that ended [`Drained`]. A batch that filled its rounds with more to read is
@@ -3677,6 +3817,7 @@ fn step_after(drained: Drained) -> TailStep {
         Drained::More => TailStep::Again,
         Drained::Idle => TailStep::Stop(true),
         Drained::Stopped => TailStep::Stop(false),
+        Drained::Unread => TailStep::Unread,
     }
 }
 
@@ -3786,8 +3927,7 @@ async fn supervise_after(
     }
     // The group is empty, so nothing writes the files any more: the tail reads them to their ends.
     if let Some((t, task)) = tail {
-        t.done.cancel();
-        let _ = task.await;
+        finish_tail((t, task)).await;
         // Nothing writes the ring again, so its handle on the chunks goes: an ended job holds no
         // descriptor (ARCHITECTURE.md, Bounds), and a read opens the file once a read.
         let out = locked(cell).output.clone();
@@ -3893,10 +4033,10 @@ const SWEEP_PASSES: usize = 5;
 /// killed as any disconnect kills it; the rest come back as they ended or not at all. The output
 /// of a recovered job is empty. Idempotent: the ledger's record of what recovery changed is written back as the table
 /// now is ([`Jobs::save`]: an append of the rows that differ, or a fold when a crash left the log torn).
-pub(crate) fn recover(ctx: &Arc<Ctx>) {
+pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     let base = spool_base(ctx);
     let mut adopted: Vec<std::path::PathBuf> = Vec::new();
-    let saved = ctx.jobs.ledger.load();
+    let saved = ctx.jobs.ledger.load()?;
     // Every name's mark comes back first, the marks of removed jobs and of rows dropped below included.
     {
         let mut map = locked(&ctx.jobs.map);
@@ -4054,6 +4194,22 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             Some((t, j)) => (Some(t), Some(j)),
             None => (None, None),
         };
+        // Output the ledger names and nothing can open is output lost, not a job that printed
+        // nothing. A loss already recorded is kept, and its files are not read again.
+        let unopened =
+            !tombstoned && e.spool.is_some() && kernel::keeps_spool(how) && tail.is_none();
+        let lost = match (tombstoned, unopened) {
+            (true, _) => 0,
+            (false, true) => {
+                crate::log_error!(
+                    "a job's output cannot be opened mark={}: readers see a gap",
+                    e.mark
+                );
+                e.lost.max(kernel::tail::lost_bytes(None, 0))
+            }
+            (false, false) => e.lost,
+        };
+        let tail = tail.filter(|_| lost == 0);
         let spool_dir = spool.as_ref().map(|s| s.dir().to_path_buf());
         let cell: JobCell = Arc::new(Mutex::new(Job {
             mark: e.mark.clone(),
@@ -4069,17 +4225,20 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
                 args: e.args.clone(),
             },
             out_base: out.base,
-            out_end: out.end(),
+            out_end: out.end().saturating_add(lost),
             output: Output {
                 ring: out,
                 times,
                 journal,
                 spool,
+                lost,
             }
             .shared(),
             spool_dir,
             k: state,
             notify: None,
+            notify_lost: e.notify,
+            lost,
             notifier: Notifier::default(),
             stdin: None,
             streams: 0,
@@ -4173,8 +4332,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
             let ctx = ctx.clone();
             tokio::spawn(async move {
                 if let Some((t, task)) = tail {
-                    t.done.cancel();
-                    let _ = task.await;
+                    finish_tail((t, task)).await;
                     let out = locked(&cell).output.clone();
                     out.lock().await.close();
                 }
@@ -4211,6 +4369,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) {
     ctx.jobs.save();
     // A recovered ended job is a candidate for the retention at once: its deadline may be long past.
     ctx.jobs.wake_retention();
+    Ok(())
 }
 
 /// A recovered job's ring and tail, from the spool the ledger names: the chunk files, then the
@@ -4332,8 +4491,7 @@ async fn supervise_adopted(
     drop(exits);
     fence::release(&mark);
     if let Some((t, task)) = tail {
-        t.done.cancel();
-        let _ = task.await;
+        finish_tail((t, task)).await;
         // An ended job holds no descriptor: the chunks' handle goes with the last write.
         let out = locked(&cell).output.clone();
         out.lock().await.close();
@@ -4762,6 +4920,8 @@ mod retention_policy_tests {
             spool_dir: None,
             k,
             notify: None,
+            notify_lost: false,
+            lost: 0,
             notifier: Notifier::default(),
             stdin: None,
             streams: 0,
@@ -5172,6 +5332,8 @@ mod answer_tests {
             spool_dir: None,
             k,
             notify: None,
+            notify_lost: false,
+            lost: 0,
             notifier: Notifier::default(),
             stdin: None,
             streams: 0,

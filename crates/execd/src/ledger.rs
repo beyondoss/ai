@@ -140,6 +140,13 @@ pub(crate) struct Entry {
     /// unreadable is never the same boot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
+    /// The job wants a callback (`execd_jobs::notify_record`). Never its target: the URL and the
+    /// token are written nowhere, so a restart can only say the target is gone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notify: bool,
+    /// Bytes at the end of the output that could not be read from the spool; 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lost: u64,
 }
 
 /// The kernel's id of this boot (`/proc/sys/kernel/random/boot_id`), read once; `EXECD_BOOT_ID` stands in for
@@ -161,6 +168,10 @@ pub(crate) fn boot_id() -> Option<&'static str> {
         }
     })
     .as_deref()
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -322,6 +333,9 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        // A restart already dropped the job's notify target, and no `keep` has given another.
+        notify_lost: bool,
+        lost: u64,
     ) -> Option<Self> {
         if k.removed {
             return None;
@@ -396,6 +410,8 @@ impl Entry {
             },
             idem: idem.cloned(),
             boot: boot_id().map(str::to_string),
+            notify: crate::job_kernel::notify_record(k.notify, notify_lost),
+            lost,
         })
     }
 
@@ -685,11 +701,14 @@ impl Ledger {
     ///
     /// A write that fails is logged and retried until it succeeds ([`Self::lost`]); the next write
     /// folds the log, so a record cut short is never appended past.
-    pub fn save(&self, snapshot: impl FnOnce() -> Vec<Entry>) {
-        let Some(dir) = &self.dir else { return };
+    ///
+    /// `true`: the files hold the table as it was read here. A ledger that keeps nothing has nothing
+    /// to hold.
+    pub fn save(&self, snapshot: impl FnOnce() -> Vec<Entry>) -> bool {
+        let Some(dir) = &self.dir else { return true };
         let mut st = crate::proc::locked(&self.state);
         if st.forgotten {
-            return;
+            return false;
         }
         let rows = snapshot();
         st.marks.note(&rows);
@@ -721,11 +740,10 @@ impl Ledger {
             && st.bytes + buf.len() as u64 > LOG_MIN.max(st.table);
         st.repair |= self.syncs.repair.swap(false, Ordering::AcqRel);
         if !framed || forced || st.repair || full {
-            self.whole(dir, &mut st, false, &rows);
-            return;
+            return self.whole(dir, &mut st, false, &rows);
         }
         if buf.is_empty() || cfg!(feature = "mut_ledger_append_skipped") {
-            return;
+            return true;
         }
         match append(dir, &mut st, &buf) {
             Ok(false) => {}
@@ -733,7 +751,7 @@ impl Ledger {
             Err(e) => {
                 self.syncs.count("cannot append to the jobs ledger", &e);
                 self.lost(&mut st);
-                return;
+                return false;
             }
         }
         self.request_sync();
@@ -742,6 +760,7 @@ impl Ledger {
             .into_iter()
             .map(|e| ((e.scope.clone(), e.id.clone()), e))
             .collect();
+        true
     }
 
     /// [`Self::save`] for a write that must leave the table whole in [`FILE`]: a retention sweep's (one
@@ -812,11 +831,24 @@ impl Ledger {
     /// The saved jobs: none if there is no file, or it is not one of ours. The rows of [`FILE`] with the
     /// records of [`LOG`] applied over them, in the order the table had them — which is the order `list`
     /// answers in, so a restart never reorders a client's answer.
-    pub fn load(&self) -> Vec<Entry> {
+    /// A file that is there and cannot be read is an error, not an empty ledger: read as empty, every
+    /// job it names would be ended as nobody's and its output deleted.
+    pub fn load(&self) -> std::io::Result<Vec<Entry>> {
         let Some(dir) = &self.dir else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let bytes = fs::read(dir.join(FILE)).unwrap_or_default();
+        let read = |name: &str| match fs::read(dir.join(name)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot read the jobs ledger {}: {e}",
+                    dir.join(name).display()
+                ),
+            )),
+        };
+        let bytes = read(FILE)?.unwrap_or_default();
         // A file that is absent or unreadable is not a table a log can sit on: the next write folds
         // instead. (A directory nothing has written yet takes its first change as a fold of a one-row
         // table, so from then on a log always sits on a file.)
@@ -832,7 +864,7 @@ impl Ledger {
             }
             _ if bytes.is_empty() => Vec::new(),
             _ => {
-                crate::log_warn!("the jobs ledger is not readable; starting with none");
+                crate::log_error!("the jobs ledger does not parse; starting with none");
                 unreadable = true;
                 Vec::new()
             }
@@ -847,7 +879,7 @@ impl Ledger {
         let mut rows = Rows::of(rows, saved);
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
-        if let Ok(raw) = fs::read(dir.join(LOG)) {
+        if let Some(raw) = read(LOG)? {
             st.bytes = replay(&raw, (st.len, st.crc), &mut rows);
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
@@ -872,7 +904,7 @@ impl Ledger {
             .map(|e| ((e.scope.clone(), e.id.clone()), e.clone()))
             .collect();
         *crate::proc::locked(&self.state) = st;
-        rows
+        Ok(rows)
     }
 
     /// The marks of names' runs [`Self::load`] read: `(scope, name, run)`, the greatest run each name ever had
@@ -887,12 +919,16 @@ impl Ledger {
     }
 
     /// [`Self::fold`], best effort: a failure is logged and the previous state stands.
-    fn whole(&self, dir: &Path, st: &mut Log, durable: bool, rows: &[Entry]) {
+    fn whole(&self, dir: &Path, st: &mut Log, durable: bool, rows: &[Entry]) -> bool {
         match self.fold(dir, st, durable, rows) {
-            Ok(()) => self.request_sync(),
+            Ok(()) => {
+                self.request_sync();
+                true
+            }
             Err(e) => {
                 self.syncs.count("cannot save the jobs ledger", &e);
                 self.lost(st);
+                false
             }
         }
     }
@@ -1230,12 +1266,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::at(dir.path());
         ledger.save(|| vec![row("a")]);
-        assert_eq!(ledger.load().len(), 1);
+        assert_eq!(ledger.load().unwrap().len(), 1);
         ledger.forget();
         ledger.save(|| vec![row("a")]);
         ledger.save_whole(|| vec![row("a")]);
         assert_eq!(ledger.claim(|| vec![row("a")]), Persist::Failed);
-        assert!(Ledger::at(dir.path()).load().is_empty());
+        assert!(Ledger::at(dir.path()).load().unwrap().is_empty());
     }
 
     fn named(id: &str, name: &str, run: u64) -> Entry {
@@ -1256,13 +1292,13 @@ mod tests {
         // Run 2 was only ever a record of the log; its row is removed too.
         ledger.save(Vec::new);
         let l = Ledger::at(dir.path());
-        assert!(l.load().is_empty());
+        assert!(l.load().unwrap().is_empty());
         assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
         // A fold writes the marks into the file; the stop keeps them.
         l.save_whole(Vec::new);
         l.forget();
         let l = Ledger::at(dir.path());
-        assert!(l.load().is_empty());
+        assert!(l.load().unwrap().is_empty());
         assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
     }
 

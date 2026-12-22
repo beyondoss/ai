@@ -60,6 +60,7 @@ mod spool;
 mod tail;
 mod term;
 mod times;
+mod wall;
 
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
@@ -567,6 +568,8 @@ pub(crate) struct Ctx {
     pub client: tokio::sync::OnceCell<Result<reqwest::Client, String>>,
     /// The kernel's clock starts here.
     pub epoch: Instant,
+    /// [`Self::now_ms`]'s state.
+    pub lease_clock: std::sync::Mutex<job_kernel::retire::Clock>,
     pub next_seq: AtomicU64,
     /// Requests in flight, server-wide: the sum of every connection's own count.
     pub in_flight: admit::InFlightCount,
@@ -599,9 +602,13 @@ impl Ctx {
         }
     }
 
-    /// The server's clock in ms (from [`Self::epoch`]), for the retirement lease.
+    /// The retirement lease's clock in ms (`execd_jobs::retire::Clock`): it runs across a sleep the
+    /// monotonic clock does not see.
     pub fn now_ms(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let mono = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut clock = proc::locked(&self.lease_clock);
+        *clock = clock.tick(mono, wall_ms());
+        clock.now
     }
 
     pub fn activity_changed(&self) {
@@ -629,18 +636,20 @@ impl Ctx {
     /// ledger's: `Ledger::save` takes the file's writer lock and only then snapshots the table, so
     /// writes are serialized and the last file written is the last state snapshotted, whichever
     /// thread wrote it. A write that was asked for earlier can never land over a newer one.
-    pub(crate) async fn save_jobs(self: &Arc<Self>) {
+    ///
+    /// `false`: the write did not reach the files (it is retried, `jobs::start_ledger_retry`).
+    pub(crate) async fn save_jobs(self: &Arc<Self>) -> bool {
         if !self.jobs.ledger().enabled() {
-            return;
+            return true;
         }
         if cfg!(feature = "mut_ledger_write_inline") {
-            self.jobs.save();
-            return;
+            return self.jobs.save();
         }
         let turn = self.disk_turn().await;
         let me = self.clone();
-        proc::off_runtime(move || me.jobs.save()).await;
+        let written = proc::off_runtime(move || me.jobs.save()).await;
         drop(turn);
+        written
     }
 
     /// [`Self::save_jobs`] for a keyed start's claim (K10): written, synced, renamed and its directory
@@ -803,6 +812,13 @@ impl Handle {
     }
 }
 
+/// The wall clock, in ms since the epoch.
+pub(crate) fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Serve on `listener`, which the server holds until [`Handle::shutdown`]. Must be called inside a
 /// tokio runtime.
 pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Result<Handle> {
@@ -855,6 +871,11 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         groups: proc::Groups::new(ledger_on),
         client: tokio::sync::OnceCell::new(),
         epoch: Instant::now(),
+        lease_clock: std::sync::Mutex::new(job_kernel::retire::Clock {
+            now: 0,
+            mono: 0,
+            wall: wall_ms(),
+        }),
         next_seq: AtomicU64::new(0),
         // A fresh first token per start: a token from before a restart never names a gate after it.
         in_flight: admit::InFlightCount::new(
@@ -871,7 +892,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     let reaper = CancellationToken::new();
     proc::start_reaper(reaper.clone())?;
     // The jobs a previous execd started, before the first request can name one.
-    jobs::recover(&ctx);
+    jobs::recover(&ctx)?;
     // The archive uploads a crash left half applied, before the first request can name their paths.
     rest::archive::recover(&ctx);
     let stop = CancellationToken::new();

@@ -65,6 +65,9 @@ pub(crate) struct Row<'a> {
     /// The job's name (ADR 0005); absent for an unnamed job.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<&'a str>,
+    /// A restart dropped the job's notify target and none has been given since; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notify_lost: bool,
     /// The `keep`'s number; `null` for a held start.
     pub num: Option<u64>,
     #[serde(rename = "outputEnd")]

@@ -57,6 +57,22 @@ pub const FRONT_STALL_MS: u64 = 45_000;
 /// Nanoseconds in a millisecond.
 pub const NS_PER_MS: u64 = 1_000_000;
 
+/// W4: whether a start's answer says `saved: false`. `kept` is whether this server keeps a jobs
+/// ledger at all, `written` whether the write that holds the job's row reached it.
+///
+/// An answer says so exactly when a ledger is kept and the row is not in it: a restart before the
+/// retried save succeeds ends the job as unknown. With no ledger nothing is promised, and nothing is
+/// said.
+pub fn unsaved_start(kept: bool, written: bool) -> (says: bool)
+    ensures
+        says == (kept && !written),
+{
+    if cfg!(feature = "mut_start_hides_unsaved") {
+        return false;
+    }
+    kept && !written
+}
+
 // ---------------------------------------------------------------------------------------------
 // W1: the heartbeat.
 // ---------------------------------------------------------------------------------------------
