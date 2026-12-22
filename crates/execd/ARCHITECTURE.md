@@ -48,6 +48,7 @@ variables alone ([Configuration](#configuration)).
 | `crates/execd-sim`             | the simulator's pure half (not published): plan, history, and the oracle of `docs/PROMISES.md`                                                                                                                                                                                              |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
+| `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
 | `crates/execd-cgroup`          | the `unsafe` steps of the fence: a child writes itself into its cgroup before it execs, a job's in a `pre_exec` closure, a one-shot's as the first step of a `CLONE_VM \| CLONE_VFORK` clone (`spawn_joined`)                                                                               |
 | `src/spool.rs`                 | the jobs directory: where a kept job's retained output lives, the hole-punch probe and punch, and stale-directory cleanup                                                                                                                                                                   |
@@ -484,6 +485,13 @@ verified, 30 s at most) and feeds back what happened. A job's latest `keep` gove
 and a removed job's timers are dropped with it. The token is held in the job and in the request header, and appears in no log,
 no answer, no argument and no environment; `Debug` for it prints `<redacted>`.
 
+**A restart drops the target, and says so.** The target is held in memory only: the token is a secret, and writing it beside the
+ledger would be a new place a secret lives (and a URL can carry one too). The saved row says only that a callback was wanted
+(`notify`, `execd_jobs::notify_record`), and a job recovered from such a row answers `"notify_lost": true` in `list` and `GET
+/v1/jobs/{id}`, across later restarts, until a `keep` or `PATCH` gives a target or clears it (`notify_lost_after`). Its end is not
+called back; the caller that polls learns it has to set the target again. Red under `mut_restart_forgets_notify`,
+`mut_keep_leaves_notify_lost`.
+
 The notifier lives in the job's cell and is tied to the cell, never to its `(scope, id)`: an attempt and a timer hold the cell, and
 the key only names the callback's body, so a later job of the same id is never settled by an old job's answer. When the table lets a
 job go, `Jobs::remove` leaves its notifier as the kernel's removed job (`Notifier::removed`, `exec_notify::Event::Removed`), which
@@ -537,6 +545,11 @@ A client frees a job with `remove`, `kill` with `remove` or `wipe`; a job no cli
 An ended job a client never removes used to stay until execd exited: up to its 8 MiB of output (plus stderr labels and the unfinished
 chunk in memory) and one table entry, forever. `Options::retention` bounds both, in two tiers, with **no protocol change**:
 
+**Ages and waits are on the wall clock.** A job's age is wall-clock seconds since its end, so the sweeper's wait for the next
+deadline is a `CLOCK_REALTIME` `timerfd` with an absolute time (`src/wall.rs`), which the kernel re-arms when the clock is set. A
+monotonic sleep would not do: a machine that slept wakes with its wall clock set forward and its monotonic clock possibly where
+it was, so output would outlive its time and then vanish when another job ended.
+
 | knob                     | default             | tier  | what it does                                                                       |
 | ------------------------ | ------------------- | ----- | ---------------------------------------------------------------------------------- |
 | `EXECD_JOB_OUTPUT_MS`    | 900000 (15 min)     | 1, on | drop an ended job's output this long after its end; keep its entry                 |
@@ -565,9 +578,11 @@ Each of the three costs that scales with the table is answered here:
   (`SWEEP_ACTIONS_MAX`), which leaves the ledger and the table empty and every reaped id answering `gone`/`404`.
 - **A ledger write that fails is retried** (`jobs::start_ledger_retry`), 100 ms later and then doubling to every 5 s, until
   one succeeds, and is logged at ERROR each time. Without it the row waited for the next change of some job's life, and a
-  restart before that killed the job as unknown. What this does not cover: the start (or other change) still answers
-  as it did, so its caller is not told, and a restart while every retry still fails loses the change (`tests/cleanup.rs`,
-  red under `mut_ledger_no_retry`).
+  restart before that killed the job as unknown. A start whose row did not reach the files
+  answers `"saved": false` (RPC and REST; the first frame of a held start too; a replayed keyed start asks the ledger again),
+  decided by `execd_wire::unsaved_start`. Absent otherwise, and always with no ledger. Other changes (`keep`, `remove`) still
+  answer as they did, and a restart while every retry still fails loses the change (`tests/cleanup.rs`, red under
+  `mut_ledger_no_retry`; `tests/silent.rs`, red under `mut_start_hides_unsaved`).
 - **The ledger write is off the runtime** (`Ctx::save_jobs`): one of the `DISK_WRITERS` turns, the write and the rename on a thread
   of its own (`proc::off_runtime`), one write per change of a job's life, and the change's own answer awaits it. What that keeps is
   the promise the inline write made — when a `start` answers, the file names the job; when a `remove` answers, it does not — and
@@ -865,7 +880,8 @@ A job's spool follows the table: every job `recover` brings back, running or res
 `-1`, included), keeps it (`keeps_spool`; red under `mut_lost_job_drops_output`), so its output is read like any ended job's until
 the retention drops it; only a dropped job's spool is swept (`Spool::retain`).
 
-A file that does not parse is read as empty; a log of a file that is not the one there (a fold renamed its file and died
+A file that is there and **cannot be read** stops the start with an error: read as empty, every job it names would be killed as
+nobody's and its output deleted. A file that does not parse is read as empty (logged at ERROR); a log of a file that is not the one there (a fold renamed its file and died
 before its log) is dropped, which costs nothing because the file it names already holds those records.
 
 R5: recovering what recovery returned changes nothing, so a restart during a restart is safe. Proven in Verus
@@ -874,7 +890,7 @@ R5: recovering what recovery returned changes nothing, so a restart during a res
 `mut_recover_forgets_shell_status`) are red in both. A held start no one kept dies with its client, whose connection went
 with the old process: recovery sends it the same `Disconnect` any client leaving does.
 
-What does not survive: a `notify` target and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
+What does not survive: a `notify` target (the row says it was lost, above) and a job's open stdin (a pipe: a job that reads stdin sees EOF). A job's output does
 (below): its ledger entry names its spool directory.
 
 ### What a machine crash keeps
@@ -943,6 +959,14 @@ no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's
 as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
 wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
 (`FALLOC_FL_PUNCH_HOLE`), so a spool holds what execd has not read plus under 64 KiB per stream.
+**A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
+tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
+`READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
+bytes past what was read (the file's length less the offset; 1 when even that cannot be asked), a read, a stream and `logs`
+answer it as a **gap**, an ERROR names the job, and the ledger row keeps the count (`lost`) so a restart does not answer a
+complete output. A batch that panics is the same loss. So is a recovered job whose named spool cannot be opened. Red under
+`mut_read_error_is_eof` (`tests/silent.rs`).
+
 The settle of a pipe (read until it closes, go quiet 100 ms, or one pipe's worth of late bytes) is gone for jobs: when the shell
 exits or the group empties, everything written is already in the files, so execd reads to their ends and is done; a descendant
 that holds the output open past its job's end costs nothing. A restarted execd opens a recovered job's files and reads from the
@@ -1305,7 +1329,7 @@ TLS or a private network); and a holder of the bearer doing what the bearer allo
 change it. So a bearer delivered in `EXECD_BEARER` would sit in execd's `environ` for any command that runs as execd's uid to
 read, however carefully execd keeps it from the commands' own environment. execd therefore starts by writing the token to a
 memfd and re-executing itself without the variable (`EXECD_BEARER_FD` names the descriptor, which the new image reads and closes
-before it spawns anything). The new image's `environ` never held the token. If the memfd cannot be created or the re-exec fails, execd exits before it listens, because serving would leave the token in `/proc/<pid>/environ`. Delivery by environment is still
+before it spawns anything). The new image's `environ` never held the token. A descriptor that is named and gives no token, and an `EXECD_*` variable that is not UTF-8, stop the start too: either would read as "no bearer". If the memfd cannot be created or the re-exec fails, execd exits before it listens, because serving would leave the token in `/proc/<pid>/environ`. Delivery by environment is still
 the weaker choice: the launcher's own environment, `docker inspect`, a process supervisor's unit file and the first instants
 before the re-execution all hold it. **Prefer `EXECD_BEARER_FILE`** (mode 0600; execd warns when others can read it), and **use
 `EXECD_RUN_AS`** when the commands are not trusted: without it a command is the same uid as execd and can read the token from execd's
@@ -2244,7 +2268,9 @@ Idle answers `{"idle": true, "token": T, "lease_ms": L}` and keeps intake shut: 
 health paths and a route hook's claim is `503 the server is retiring`. Busy answers `{"idle": false,
 "work": N}` and reopens. `commit` (with `T`) is `200` only while `T` still holds the gate inside its lease,
 and then the gate never reopens: the host deletes the server. `reopen` (with `T`) opens the gate `T` holds
-and nothing else. A lease that runs out (default 10 min, at most 1 h) reopens at the next arrival; a reopen
+and nothing else. A lease that runs out (default 10 min, at most 1 h) reopens at the next arrival; it is timed on
+`execd_jobs::retire::Clock` (RT6), which runs as fast as the faster of the monotonic and the wall clock, so a retire answered,
+never committed, and followed by a sleep does not leave the woken server refusing requests; a reopen
 by any path drops the token, so its commit is `409`. The decisions are `execd_jobs::retire`'s (RT1-RT5,
 proven in Verus); `tests/inflight_model.rs` checks that the count is true: against each operation's real lifetime (handler,
 job, effect), idle is never answered under an effect that has not landed; a restart starts a fresh open gate with a fresh first token.

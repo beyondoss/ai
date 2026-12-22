@@ -5,7 +5,6 @@
 //! `false`. The binary takes no arguments (ARCHITECTURE.md, "Configuration"): a flag parser was
 //! about 284 KiB of the resident memory of a process whose floor is under a megabyte.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -67,32 +66,6 @@ execd takes no arguments; it is configured by environment variables:
   EXECD_JOB_ENTRY_MS              reap an ended job's entry, status included, this long after its end (default 86400000 = 24 h; 0 never)
 ";
 
-/// Every variable execd reads from its operator.
-const NAMES: [&str; 22] = [
-    "EXECD_CGROUP_PARENT",
-    "EXECD_LISTEN",
-    "EXECD_ROOT",
-    "EXECD_HOME",
-    "EXECD_BEARER_FILE",
-    "EXECD_BEARER",
-    "EXECD_INSECURE_NO_AUTH",
-    "EXECD_RUN_AS",
-    "EXECD_MAX_RESPONSE_BYTES",
-    "EXECD_JOBS_DIR",
-    "EXECD_STATE_DIR",
-    "EXECD_TERMINALS_MAX",
-    "EXECD_LOG",
-    "EXECD_WORKER_THREADS",
-    "EXECD_MAX_STREAMS",
-    "EXECD_RAISE_NOFILE",
-    "EXECD_SHED_WHEN_OUT_OF_FDS",
-    "EXECD_IDLE_TIMEOUT_MS",
-    "EXECD_JOB_OUTPUT_MS",
-    "EXECD_JOBS_ENDED_BYTES",
-    "EXECD_JOBS_ENDED_MAX",
-    "EXECD_JOB_ENTRY_MS",
-];
-
 fn number<T: std::str::FromStr>(name: &str, v: Option<String>) -> Result<Option<T>, String> {
     v.map(|s| {
         s.parse::<T>()
@@ -110,20 +83,9 @@ fn boolean(name: &str, v: Option<String>) -> Result<bool, String> {
 }
 
 /// Read every setting through `env`.
-pub fn parse<E: Fn(&str) -> Option<OsString>>(env: E) -> Result<Config, String> {
-    // A value that is not UTF-8 is refused, not read as unset. The message never quotes it: one of these is the
-    // bearer token.
-    for name in NAMES {
-        if env(name).is_some_and(|v| v.to_str().is_none()) {
-            return Err(format!("{name} is not valid UTF-8"));
-        }
-    }
+pub fn parse<E: Fn(&str) -> Option<String>>(env: E) -> Result<Config, String> {
     // An empty variable is unset.
-    let get = |k: &str| {
-        env(k)
-            .and_then(|v| v.into_string().ok())
-            .filter(|v| !v.is_empty())
-    };
+    let get = |k: &str| env(k).filter(|v| !v.is_empty());
     Ok(Config {
         listen: get("EXECD_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".to_string()),
         root: get("EXECD_ROOT").map(PathBuf::from),
@@ -177,7 +139,7 @@ mod tests {
         parse(|k| {
             env.iter()
                 .find(|(n, _)| *n == k)
-                .map(|(_, v)| OsString::from(v))
+                .map(|(_, v)| (*v).to_string())
         })
     }
 
@@ -319,17 +281,6 @@ mod tests {
         .unwrap();
         assert!(c.root.is_none() && c.run_as.is_none() && !c.insecure_no_auth);
         assert_eq!(c.listen, "127.0.0.1:8080");
-    }
-
-    /// Every variable refuses a value that is not UTF-8, and says nothing of what it held.
-    #[test]
-    fn a_value_that_is_not_utf8_is_refused_not_ignored() {
-        use std::os::unix::ffi::OsStringExt as _;
-        for name in NAMES {
-            let e = parse(|k| (k == name).then(|| OsString::from_vec(b"s3cret\xff".to_vec())))
-                .unwrap_err();
-            assert_eq!(e, format!("{name} is not valid UTF-8"));
-        }
     }
 
     #[test]

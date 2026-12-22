@@ -786,8 +786,14 @@ struct Temp {
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+        if self.armed
+            && let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::log_warn!(
+                "a temporary file is left behind path={}: {e}",
+                self.path.display()
+            );
         }
     }
 }

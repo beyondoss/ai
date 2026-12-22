@@ -24,6 +24,7 @@ vstd = "=0.0.0-2026-11-01-0251"
 verify = true
 
 [features]
+mut_start_hides_unsaved = [] # a start whose row was not saved answers as if it was (W4)
 # Mutations of the kernel's decisions, each removing one guard. `execd` forwards them: its tests
 # (named in the README) and the proof (`mise run verify:kernels -- --features <mut>`) both go red.
 mut_beat_late = [] # the heartbeat waits a whole interval more than it should: a stream goes silent for two

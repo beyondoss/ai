@@ -66,3 +66,12 @@ fn the_decisions_are_in_the_verified_block() {
         assert!(!verified.contains(banned), "{banned} inside verus!");
     }
 }
+
+/// W4: said exactly when a ledger is kept and the row is not in it.
+#[test]
+fn a_start_says_its_row_is_unsaved_only_when_it_is() {
+    use execd_wire::unsaved_start;
+    assert!(unsaved_start(true, false));
+    assert!(!unsaved_start(true, true));
+    assert!(!unsaved_start(false, false));
+}

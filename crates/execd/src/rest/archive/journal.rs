@@ -400,14 +400,20 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
     let Some(state) = ctx.opts.state_dir.as_deref() else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(dir(state)) else {
-        return;
+    let entries = match std::fs::read_dir(dir(state)) {
+        Ok(entries) => entries,
+        // No upload was ever journalled.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            crate::log_error!("archive journals unreadable; unfinished uploads stay so: {e}");
+            return;
+        }
     };
     for e in entries.flatten() {
         let file = e.path();
         match file.extension().and_then(|x| x.to_str()) {
             Some("tmp") => {
-                let _ = std::fs::remove_file(&file);
+                forget(&file);
                 continue;
             }
             Some("json") => {}
@@ -453,6 +459,18 @@ pub(crate) fn recover(ctx: &std::sync::Arc<Ctx>) {
                 );
             }
         });
+    }
+}
+
+/// Remove a journal's file. One that stays is read again at every start, so it is said.
+fn forget(file: &Path) {
+    match std::fs::remove_file(file) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => crate::log_error!(
+            "archive journal could not be removed file={}: {e}",
+            file.display()
+        ),
     }
 }
 
