@@ -281,6 +281,83 @@ async fn a_failed_sync_is_loud() {
     .await;
 }
 
+/// A restart writes the table whole before it appends anything: the log it read may have lost pages to a sync
+/// that failed, which the dead execd had not yet answered with a rewrite. Red under
+/// `mut_ledger_appends_after_restart`.
+#[tokio::test]
+async fn a_restart_writes_the_ledger_whole_before_appending() {
+    let m = Machine::new();
+    let mut first = m.boot("boot-a");
+    let a = SocketAddr::V4(first.addr);
+    let one = start(a, "one", "sleep 30").await;
+    let two = start(a, "two", "sleep 30").await;
+    let table = |m: &Machine| {
+        let disk = m.survivors();
+        fs::read_to_string(disk.path().join("state/execd-jobs.json")).unwrap_or_default()
+    };
+    eventually("both rows are durable", || m.surviving_rows().len() == 2).await;
+    assert!(!table(&m).contains("\"two\""), "{}", table(&m));
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    let _second = m.boot("boot-a");
+    eventually("the table is written whole", || {
+        table(&m).contains("\"two\"")
+    })
+    .await;
+    kill_group(one);
+    kill_group(two);
+}
+
+/// An output whose sync failed is never vouched for again: the job's row does not say ended, so after a power
+/// loss the job is lost and says so, not ended with its status over output that is gone. A restart of execd in
+/// between keeps the status, and does not take a second `fsync` (which succeeds and writes nothing) for proof.
+/// Red with the row saved as ended.
+#[tokio::test]
+async fn an_output_whose_sync_failed_is_said_lost_after_a_power_loss() {
+    let m = Machine::new();
+    let first = m.boot("boot-a");
+    let a = SocketAddr::V4(first.addr);
+    ended_unsynced(&m, a).await;
+    m.points.fail("fsync", nix::libc::EIO);
+    m.points.release("output.sync.begin");
+    let log = first.dir.path().join("execd.log");
+    eventually("the failure is logged", || {
+        let text = fs::read_to_string(&log).unwrap();
+        text.contains("cannot sync an ended job's output")
+    })
+    .await;
+    m.reset();
+    // Whatever was saved of the job reaches the disk with another job's change.
+    let other = start(a, "other", "sleep 30").await;
+    eventually("the other job is durable", || {
+        m.surviving_rows().contains_key("other")
+    })
+    .await;
+
+    let mut execd = first;
+    execd.child.kill().unwrap();
+    execd.child.wait().unwrap();
+    let second = m.boot("boot-a");
+    let a = SocketAddr::V4(second.addr);
+    assert_eq!(listed(a, "done").await.unwrap().1, json!(3));
+    // The restart's own save, made durable the same way.
+    let third = start(a, "third", "sleep 30").await;
+    eventually("the third job is durable", || {
+        m.surviving_rows().contains_key("third")
+    })
+    .await;
+    m.crash(second);
+    kill_group(other);
+    kill_group(third);
+
+    let last = m.boot("boot-b");
+    let a = SocketAddr::V4(last.addr);
+    assert_eq!(
+        listed(a, "done").await,
+        Some(("ended".into(), json!(-1), json!("done")))
+    );
+}
+
 /// Starts a job whose output sync is held, and waits for its end to be announced and its unended row, status
 /// included, to be durable.
 async fn ended_unsynced(m: &Machine, addr: SocketAddr) {
@@ -344,10 +421,6 @@ async fn an_execd_restart_before_the_sync_keeps_the_announced_status() {
     let (state, code, _) = listed(a, "done").await.unwrap();
     assert_eq!((state.as_str(), code), ("ended", json!(3)));
     assert_eq!(output(a, "done").await, b"hello");
-    eventually("the end is durable", || {
-        m.surviving_rows()["done"] == "ended"
-    })
-    .await;
 }
 
 /// A machine crash in that window brings the job back as lost (-1), not as the status over output the disk may
@@ -365,10 +438,11 @@ async fn a_machine_crash_before_the_sync_ends_the_job_as_lost() {
     assert_eq!((state.as_str(), code), ("ended", json!(-1)));
 }
 
-/// A job a restart finds over has output no one synced: the server answers for it at once, and no row that
-/// says so is durable until the output is. Red under `mut_recover_saves_before_output_synced`.
+/// A job a restart finds over has output no one synced: the server answers for it at once and syncs it, but
+/// no row says it ended, since the dead execd may have seen a sync of it fail. A machine crash keeps the
+/// output and says the status is lost. Red under `mut_recover_vouches_found_over`.
 #[tokio::test]
-async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
+async fn a_job_a_restart_finds_over_is_synced_and_never_saved_as_ended() {
     let m = Machine::new();
     let mut first = m.boot("boot-a");
     let a = SocketAddr::V4(first.addr);
@@ -404,16 +478,21 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
     assert_eq!(m.surviving_rows()["done"], "running");
 
     m.points.release("output.sync.begin");
-    eventually("the end is durable", || {
-        m.surviving_rows()["done"] == "ended"
+    m.points.reached("end.saved", 1).await;
+    // The settle's save, made durable with another job's change.
+    let third = start(a, "third", "sleep 30").await;
+    eventually("the third job is durable", || {
+        m.surviving_rows().contains_key("third")
     })
     .await;
+    assert_eq!(m.surviving_rows()["done"], "running");
     m.crash(second);
     kill_group(other);
-    let third = m.boot("boot-b");
-    let a = SocketAddr::V4(third.addr);
+    kill_group(third);
+    let last = m.boot("boot-b");
+    let a = SocketAddr::V4(last.addr);
     assert_eq!(output(a, "done").await, b"hello");
-    assert_eq!(listed(a, "done").await.unwrap().0, "ended");
+    assert_eq!(listed(a, "done").await.unwrap().1, json!(-1));
 }
 
 /// A job that outlives an execd restart and ends under the next one is settled like any other: its output is
@@ -534,4 +613,46 @@ async fn a_failed_ledger_sync_is_made_again_without_another_change() {
         .await;
         kill_group(live);
     }
+}
+
+/// An upload that is over stays over across a power loss: where its stage could not be renamed away, the removal
+/// of its journal record is synced before the answer, or the record would come back with the stage and the next
+/// start would apply an upload already answered. Red under `mut_archive_retire_trusts_unsynced`.
+#[tokio::test]
+async fn a_power_loss_does_not_bring_back_the_record_of_an_upload_that_is_over() {
+    let m = Machine::new();
+    m.points.hold("upload.journaled");
+    let execd = m.boot("boot-a");
+    let a = SocketAddr::V4(execd.addr);
+    let src = m.ctl.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("f"), "uploaded").unwrap();
+    let tar = std::process::Command::new("tar")
+        .args(["-C", src.to_str().unwrap(), "-cf", "-", "f"])
+        .output()
+        .unwrap();
+    assert!(tar.status.success());
+    let url = format!(
+        "/v1/files/archive?path={}",
+        m.ctl.path().join("target").display()
+    );
+    let rest = support::rest::Rest::new(a, None);
+    let upload = tokio::spawn(async move { rest.call("PUT", &url, &[], &tar.stdout).await.status });
+    m.points.reached("upload.journaled", 1).await;
+    let records = || {
+        let disk = m.survivors();
+        fs::read_dir(disk.path().join("state/archive")).map_or(0, |d| {
+            d.flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .count()
+        })
+    };
+    // The ledger's first change syncs the state directory, which names the journals'.
+    let other = start(a, "other", "sleep 30").await;
+    eventually("the record is durable", || records() == 1).await;
+    m.points.fail("upload.stage.rename", nix::libc::EIO);
+    m.points.release("upload.journaled");
+    assert_eq!(upload.await.unwrap(), 204);
+    assert_eq!(records(), 0, "a power loss brings the record back");
+    kill_group(other);
 }

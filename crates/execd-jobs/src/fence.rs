@@ -1,7 +1,7 @@
 //! A job's cgroup fence: which processes are the job's, how a kill reaches them, when the job has
 //! ended, and what a restart does with a job's cgroup. `execd` (`fence.rs`, `proc.rs`) performs
 //! what these decide and calls these very functions; what the properties say is in `README.md` (F1
-//! to F5).
+//! to F6).
 //!
 //! A job is *fenced* when execd made a cgroup for it and its first process was born in it: every
 //! process the job starts is in that cgroup whatever it does to its group, its session or its
@@ -96,6 +96,19 @@ pub fn job_ended(fenced: bool, leader_exited: bool, members_empty: bool) -> (r: 
     } else {
         members_empty
     }
+}
+
+/// F6. Whether a start with no key writes an intent row before it spawns: exactly where no cgroup could be made
+/// for it. A fenced job cut off before its group is saved is found by its cgroup ([`orphan_action`]); an unfenced
+/// one only by the mark its row holds (K11). A keyed start has its claim already.
+pub fn unnamed_intent(keyed: bool, fenced: bool) -> (r: bool)
+    ensures
+        r == (!keyed && !fenced),
+{
+    if cfg!(feature = "mut_unfenced_start_unnamed") {
+        return false;
+    }
+    !keyed && !fenced
 }
 
 /// What a restart does with a job cgroup it found under its base.

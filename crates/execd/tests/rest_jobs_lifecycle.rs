@@ -878,7 +878,7 @@ async fn a_held_start_streams_the_started_object_first_then_the_job_frames() {
 }
 
 /// The hang-up case through the REST route or the RPC: (leader alive?, grandchild alive?, the row).
-async fn hangup_unkept(f: &Fix, via_rest: bool, id: &str) -> Value {
+async fn hangup_unvouched(f: &Fix, via_rest: bool, id: &str) -> Value {
     let pidfile = f.execd.dir.path().join(format!("pid-{id}"));
     let script = grandchild(&pidfile);
     let mut s = if via_rest {
@@ -901,8 +901,8 @@ async fn hangup_unkept(f: &Fix, via_rest: bool, id: &str) -> Value {
 #[tokio::test]
 async fn hanging_up_a_held_start_kills_the_whole_group() {
     let f = start().await;
-    let r = hangup_unkept(&f, true, "k1").await;
-    let p = hangup_unkept(&f, false, "k2").await;
+    let r = hangup_unvouched(&f, true, "k1").await;
+    let p = hangup_unvouched(&f, false, "k2").await;
     // Killed by SIGKILL, as the RPC's is; and still in the table, ended.
     assert_eq!(r["signal"], 9, "{r}");
     assert_eq!(r["code"], 137, "{r}");

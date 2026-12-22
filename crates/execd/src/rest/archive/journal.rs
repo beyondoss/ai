@@ -108,8 +108,9 @@ impl Journal {
             std::fs::rename(&tmp, &self.file)
         })?;
         if durable && let Some(parent) = self.file.parent() {
-            let d = std::fs::File::open(parent)?;
-            fault::sync(At::Fsync, Who::Path(parent), &d, || d.sync_all())?;
+            // The record's name, and the journals' directory's own in the state directory.
+            crate::durable::dir(parent)?;
+            parent.parent().map_or(Ok(()), crate::durable::dir)?;
         }
         Ok(())
     }
@@ -135,64 +136,73 @@ fn gone(p: &Path) -> bool {
 
 /// What [`retire`] could not do.
 pub(super) struct Retired {
-    /// The journal is still there **and so is its stage**: a restart would run it, so the path's lock must not be
+    /// A restart, after a death of execd or of the machine, could still run it, so the path's lock must not be
     /// released (nothing may be written that the replay would undo).
     pub replayable: bool,
 }
 
 /// End an upload, however it went: rename its stage away (from here its record replays nothing), remove it, and
-/// remove the record. A crash at any point leaves nothing a restart would run, and what is left it cleans. If the
-/// rename fails, the record goes first and the stage only after it. Blocks.
+/// remove the record. A crash at any point leaves nothing a restart would run, and what is left it cleans. Where the
+/// rename failed, or could not be synced, the record's removal is synced instead
+/// ([`crate::file_kernel::archive_over`]); where the rename failed the record also goes before the stage. Blocks.
 pub(super) fn retire(stage: &Path, record: Option<&Path>) -> Retired {
     use std::io::ErrorKind::NotFound;
     let done = retired(stage);
-    let renamed = match fault::io(At::UploadStageRename, Who::Path(stage), || {
+    // `renamed`: by this call. A stage already gone proves nothing of the earlier rename's sync.
+    let (renamed, gone_now) = match fault::io(At::UploadStageRename, Who::Path(stage), || {
         std::fs::rename(stage, &done)
     }) {
-        Ok(()) => true,
-        Err(e) if e.kind() == NotFound => true,
+        Ok(()) => (true, true),
+        Err(e) if e.kind() == NotFound => (false, true),
         Err(e) => {
             crate::log_error!(
                 "archive stage cannot be renamed stage={}: {e}",
                 stage.display()
             );
-            false
+            (false, false)
         }
     };
-    if renamed {
-        // Durable before the answer goes out: the record must not outlive a stage that comes back.
-        if let Some(parent) = stage.parent()
-            && let Err(e) = std::fs::File::open(parent)
-                .and_then(|d| fault::sync(At::Fsync, Who::Path(parent), &d, || d.sync_all()))
-        {
-            crate::log_error!("archive stage parent cannot be synced: {e}");
-        }
+    // Durable before the answer goes out: the record must not outlive a stage that comes back.
+    let rename_synced = renamed
+        && stage.parent().is_some_and(|parent| {
+            crate::durable::dir(parent)
+                .map_err(|e| crate::log_error!("archive stage parent cannot be synced: {e}"))
+                .is_ok()
+        });
+    if gone_now {
         fault::point_blocking(At::UploadStageRetired, Who::Path(stage));
         remove_stage(&done);
     }
-    let record_left = record.is_some_and(|file| {
+    let record_gone = record.is_none_or(|file| {
         let removed = fault::io(At::UploadRecordRemove, Who::Path(file), || {
             std::fs::remove_file(file)
         });
         match removed {
-            Ok(()) => false,
-            Err(e) if e.kind() == NotFound => false,
+            Ok(()) => true,
+            Err(e) if e.kind() == NotFound => true,
             Err(e) => {
                 crate::log_error!(
                     "archive journal cannot be removed file={}: {e}",
                     file.display()
                 );
-                true
+                false
             }
         }
     });
-    if !renamed && !record_left {
+    let removal_synced = record_gone
+        && crate::file_kernel::archive_syncs_removal(renamed, rename_synced)
+        && record.and_then(Path::parent).is_none_or(|dir| {
+            crate::durable::dir(dir)
+                .map_err(|e| crate::log_error!("archive journals cannot be synced: {e}"))
+                .is_ok()
+        });
+    let over = record.is_none()
+        || crate::file_kernel::archive_over(renamed, rename_synced, record_gone, removal_synced);
+    if !gone_now && record_gone {
         remove_stage(stage);
     }
     fault::point_blocking(At::UploadRetired, Who::Path(stage));
-    Retired {
-        replayable: record_left && !renamed,
-    }
+    Retired { replayable: !over }
 }
 
 /// Where in the target a step writes.

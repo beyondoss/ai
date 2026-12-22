@@ -132,6 +132,11 @@ pub(crate) struct Job {
     /// The job ended and its output is not yet on disk ([`settle`]): the ledger keeps it as running
     /// ([`Entry::unended`]), so no durable row says ended ahead of the output, and the retention leaves it.
     unsynced: bool,
+    /// The ledger never vouches for its output: a sync of it failed, or a restart found it over
+    /// (`persist::found_over_unvouched`).
+    unvouched: bool,
+    /// An unkeyed start with no cgroup, whose row is saved before its spawn (`kernel::fence::unnamed_intent`).
+    intent: bool,
 }
 
 /// A job's command and arguments (never its environment), kept with it and in the ledger.
@@ -352,16 +357,18 @@ impl Jobs {
                     j.tombstoned.then_some(j.out_end),
                     keeper,
                     j.idem.as_ref(),
+                    j.intent,
                     j.keeper.as_deref(),
                     j.notify_lost,
                     j.lost,
                 )?;
-                // A tombstone holds no output to protect.
-                Some(if j.unsynced && !j.tombstoned {
-                    row.unended()
-                } else {
-                    row
-                })
+                Some(
+                    if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
+                        row
+                    } else {
+                        row.unended()
+                    },
+                )
             })
             .collect()
     }
@@ -1053,7 +1060,7 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now_ms: u64) -> Option<u64> {
 /// and a restart in that time kills it as unknown. Asleep until a write fails, then saves again,
 /// from [`LEDGER_RETRY_FIRST`] doubling to [`LEDGER_RETRY_MAX`] apart, until one succeeds.
 pub(crate) fn start_ledger_retry(ctx: &Arc<Ctx>, stop: CancellationToken) {
-    if !ctx.jobs.ledger.enabled() || cfg!(feature = "mut_ledger_no_retry") {
+    if !ctx.jobs.ledger.enabled() {
         return;
     }
     let ctx = ctx.clone();
@@ -2900,6 +2907,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             keeper: None,
                             pipes_lost: false,
                             unsynced: false,
+                            unvouched: false,
+                            intent: false,
                         }));
                         map.insert(key.clone(), cell.clone());
                         // The key's record goes in with the entry, under the same lock: no other start sees the id
@@ -2983,7 +2992,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         }
     }
     // F1: the job is fenced exactly when a cgroup was made and its first process will be born in it.
-    if kernel::fence::is_fenced(fenced.is_some()) {
+    let is_fenced = kernel::fence::is_fenced(fenced.is_some());
+    if is_fenced {
         locked(&cell).fence = fence_path;
     }
     // Unfenced, it is still born under the named parent if there is one, or it does not start.
@@ -3049,6 +3059,12 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 return spool_failure(&e).resp();
             }
         }
+    }
+    // With no cgroup and no key, nothing would name the process if execd died between the spawn and the group's
+    // save: the row that does is written first (K11). Not synced: a machine crash kills the process too.
+    if kernel::fence::unnamed_intent(idem.is_some(), is_fenced) {
+        locked(&cell).intent = true;
+        ctx.save_jobs().await;
     }
     // The row exists, the process does not.
     fault::point(At::StartBeforeSpawn, Who::Mark(&mark)).await;
@@ -4156,7 +4172,7 @@ async fn supervise_after(
     // Nothing is left in the job's cgroup: it goes.
     fence::release(&mark);
     if cfg!(feature = "mut_end_waits_for_output_sync") {
-        sync_output(ctx, cell).await;
+        let _ = sync_output(ctx, cell).await;
     }
     // The end is observable from here on: notify calls back. The disk is not waited for ([`settle`]).
     {
@@ -4170,7 +4186,7 @@ async fn supervise_after(
             },
         );
         if let Act::Ended { notify, .. } = act {
-            j.unsynced = unsynced_at_end(ctx);
+            j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
             }
@@ -4197,17 +4213,17 @@ fn point_mark(cell: &JobCell) -> String {
     }
 }
 
-/// Whether a job that just ended is saved as running until [`settle`] has synced its output.
-fn unsynced_at_end(ctx: &Ctx) -> bool {
-    ctx.jobs.ledger.enabled() && !cfg!(feature = "mut_end_before_output_synced")
-}
-
 /// What is owed after a job's end is announced, in this order: its output is synced, and only then does
-/// the ledger say it ended. A failed sync is loud ([`sync_output`]) and the row says ended all the same.
+/// the ledger say it ended. A failed sync is loud ([`sync_output`]) and the row never says ended: a machine
+/// crash then loses the job and says so, rather than ending it over output that is gone.
 async fn settle(ctx: &Arc<Ctx>, cell: &JobCell) {
-    sync_output(ctx, cell).await;
+    let kept = sync_output(ctx, cell).await;
     fault::point_blocking(At::EndOutputSynced, Who::Mark(&point_mark(cell)));
-    let held = std::mem::take(&mut locked(cell).unsynced);
+    let held = {
+        let mut j = locked(cell);
+        j.unvouched |= !kept;
+        std::mem::take(&mut j.unsynced)
+    };
     if held {
         ctx.save_jobs().await;
     }
@@ -4224,9 +4240,9 @@ async fn settle(ctx: &Arc<Ctx>, cell: &JobCell) {
 /// A job's output is not synced while it runs, so this is what an ended job's history survives a machine
 /// crash by. A failure is logged and counted, and the job still ends; so is finding no thread to sync on (the
 /// runtime never runs an `fsync`). A no-op without a ledger, which no restart reads a spool without.
-async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
+async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) -> bool {
     if !ctx.jobs.ledger.enabled() {
-        return;
+        return true;
     }
     // Closed only with the server: the sync then goes on without a turn rather than not at all. Taken before the
     // files, so a job waiting for a turn holds up no removal.
@@ -4239,7 +4255,7 @@ async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
     let out = out.lock_owned().await;
     // Removed, or its output dropped: nothing left to keep.
     let Some((spool, hold)) = out.spool.as_ref().map(|s| (s.access(), s.guard())) else {
-        return;
+        return true;
     };
     // Taken under the output's lock, so no removal is between letting the spool go and unlinking it.
     let files = if cfg!(feature = "mut_output_sync_unlocked") {
@@ -4266,7 +4282,9 @@ async fn sync_output(ctx: &Arc<Ctx>, cell: &JobCell) {
         && !locked(cell).removed
     {
         ctx.jobs.ledger.output_unsynced(&e);
+        return false;
     }
+    true
 }
 
 /// How many times a restart's sweep of a lost claim's marked processes looks again after a kill.
@@ -4339,20 +4357,17 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // A row saved as running with a status is an end announced before its output was synced
         // ([`Entry::unended`]). This boot's page cache still holds that output, so the status is the job's;
         // after a machine crash it is not, and the job is lost.
-        if matches!(e.phase, Saved::Running)
-            && (same_boot || cfg!(feature = "mut_recover_trusts_unsynced_status"))
-            && !cfg!(feature = "mut_recover_drops_announced_status")
-            && let Some(code) = e.code
-        {
+        let stands = kernel::persist::status_stands(
+            matches!(e.phase, Saved::Running),
+            same_boot,
+            e.code.is_some(),
+        );
+        if stands && let Some(code) = e.code {
             let signal = e.signal;
             kernel::step(&mut was, Ev::ShellExit { code, signal });
         }
         let (mut state, how, sweep) =
             kernel::recover(was, alive, keeper, epoch(), e.idem.is_some());
-        if how == Recovery::Drop {
-            fence::release(&e.mark);
-            continue;
-        }
         // The shell's status a keeper left, for a group that outlived the shell.
         if let (
             Recovery::Adopt,
@@ -4384,6 +4399,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     }
                 }
             }
+        }
+        // An unfenced start's intent is dropped here: it was never answered.
+        if how == Recovery::Drop {
+            fence::release(&e.mark);
+            continue;
         }
         let key = (e.scope.clone(), e.id.clone());
         let pgid = state.pgid();
@@ -4450,10 +4470,12 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // starts empty (S2).
         let tombstoned = e.out.is_some();
         // A job this restart found over, whose output no one has synced ([`Job::unsynced`]).
-        let unsynced = e.phase != Saved::Ended
-            && state.ended()
-            && spool.is_some()
-            && !cfg!(feature = "mut_recover_saves_before_output_synced");
+        // Its output is synced all the same (the task below), and it is vetoed from retention until then.
+        let unvouched = kernel::persist::found_over_unvouched(
+            matches!(e.phase, Saved::Ended),
+            state.ended(),
+            spool.is_some(),
+        );
         let (out, tail, times) = match (rebuilt, e.out) {
             (Some((ring, tail, journal, times)), None) => (ring, Some((tail, journal)), times),
             (_, Some(end)) => (
@@ -4527,7 +4549,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             tombstoned,
             keeper,
             pipes_lost,
-            unsynced,
+            unsynced: unvouched,
+            unvouched,
+            intent: false,
         }));
         {
             let mut map = locked(&ctx.jobs.map);
@@ -4610,7 +4634,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         } else if tail.is_some() || locked(&cell).spool_dir.is_some() {
             // Restored ended: nothing writes the files now. One last read puts what the old execd had not yet
             // consumed into the ring, then the chunks' handle closes, as an ended job's does. Then the output is
-            // synced, and only then is a row this restart ended saved so. The server answers meanwhile.
+            // synced. The server answers meanwhile.
             let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
             let ctx = ctx.clone();
             tokio::spawn(async move {
@@ -4781,7 +4805,7 @@ async fn supervise_adopted(
         out.lock().await.close();
     }
     if cfg!(feature = "mut_end_waits_for_output_sync") {
-        sync_output(&ctx, &cell).await;
+        let _ = sync_output(&ctx, &cell).await;
     }
     {
         let mut j = locked(&cell);
@@ -4798,7 +4822,7 @@ async fn supervise_adopted(
             },
         );
         if let Act::Ended { notify, .. } = act {
-            j.unsynced = unsynced_at_end(&ctx);
+            j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
             }
@@ -4891,7 +4915,7 @@ async fn stream_job(
     }
     // The connection is gone before the job's end: a held job nobody kept dies with it. Not when it
     // went because execd is stopping and the kernel leaves this job's group alone (S3): the next
-    // execd finds the unkept held start in the ledger and ends it as any disconnect does.
+    // execd finds the unvouched held start in the ledger and ends it as any disconnect does.
     let stopping = ctx.restarting.load(Ordering::Acquire)
         && !ctx.groups.at_shutdown(Kind::Job, kernel::Stop::Hup).signal;
     if hold
@@ -5218,6 +5242,8 @@ mod retention_policy_tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
+            unvouched: false,
+            intent: false,
         }
     }
 
@@ -5632,6 +5658,8 @@ mod answer_tests {
             keeper: None,
             pipes_lost: false,
             unsynced: false,
+            unvouched: false,
+            intent: false,
         }
     }
 

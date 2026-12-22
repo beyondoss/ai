@@ -466,46 +466,68 @@ fn an_upload_and_the_writes_under_it_never_hold_the_lock_together() {
     }
 }
 
-// ---- K5: an apply that is over is never replayed ----------------------------------------------------------------
+// ---- K5: an upload that is over is never run again --------------------------------------------------------------
 
 mod replay {
     use super::{Checker, Model, Property};
-    use execd::file_kernel::archive_replays;
+    use execd::file_kernel::{archive_over, archive_replays, archive_syncs_removal};
 
-    /// The disk and execd around one committed upload (`archive/journal.rs`: `finish`, `retire`, `recover`).
-    /// Each step is one the code takes, in its order; the record's removal may fail, and execd may die between any
-    /// two. The lock is held from the commit until the answer, and again by `recover` before the first request.
+    /// Where `archive/journal.rs` `retire` is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum At {
+        Rename,
+        Remove,
+        SyncRemoval,
+        Decide,
+        Released,
+    }
+
+    /// The disk and execd around one committed upload (`archive/journal.rs`: `finish`, `retire`, `recover`). Each step
+    /// is one the code takes, in its order; the rename, the removal and either sync may fail, and execd or the machine
+    /// may die between any two. The lock is held from the commit until the answer, and again by `recover` before the
+    /// first request. The world is apart from what execd saw: what a power loss leaves of the record and the stage is
+    /// only what was synced, or what the kernel happened to write back.
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub struct S {
-        pub record: bool,
-        pub stage: bool,
-        /// The lock is held: no later write can run.
-        pub locked: bool,
-        pub alive: bool,
+        record: bool,
+        stage: bool,
+        /// Whether each is still there after a power loss. The record was synced before the apply began.
+        record_disk: bool,
+        stage_disk: bool,
+        alive: bool,
+        at: At,
+        renamed: bool,
+        /// The stage is gone from its name: renamed now or before.
+        gone: bool,
+        rename_synced: bool,
+        record_gone: bool,
+        removal_synced: bool,
+        /// The upload was answered and its lock released.
+        over: bool,
         /// A later write to the path (a new file, or the deletion of a directory the apply made) has been
-        /// acknowledged.
-        pub newer: bool,
-        /// The stage's rename failed: the record goes first.
-        pub rename_failed: bool,
-        /// The replay undid it: a `Move` lands the upload's bytes while the stage is there, and a `Mkdir` remakes
-        /// a deleted directory whether or not it is.
-        pub overwritten: bool,
+        /// acknowledged and is there.
+        newer: bool,
+        /// The upload ran again after it was over.
+        ran_again: bool,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum A {
-        /// The apply ends, applied or in an error: the stage is renamed away, or (after a failed rename, once
-        /// the record is gone) removed in place.
-        Retire,
+        /// The stage is renamed away (and its parent's sync works or not), or the rename fails.
+        Rename {
+            synced: bool,
+        },
         RenameFails,
-        /// The background task tries to retire a stuck upload again (`journal::release`).
-        Retry,
-        /// The record is removed, or cannot be.
         Remove(bool),
-        /// The answer goes out and the lock is released.
-        Release,
+        SyncRemoval(bool),
+        /// The kernel says whether the upload is over: the lock is released, or the retirement is tried again.
+        Decide,
         Write,
+        Writeback,
         Crash,
+        PowerLoss {
+            keeps_newer: bool,
+        },
         /// A new execd: `recover`.
         Start,
     }
@@ -520,58 +542,109 @@ mod replay {
             vec![S {
                 record: true,
                 stage: true,
-                locked: true,
+                record_disk: true,
+                stage_disk: true,
                 alive: true,
+                at: At::Rename,
+                renamed: false,
+                gone: false,
+                rename_synced: false,
+                record_gone: false,
+                removal_synced: false,
+                over: false,
                 newer: false,
-                rename_failed: false,
-                overwritten: false,
+                ran_again: false,
             }]
         }
 
         fn actions(&self, s: &S, out: &mut Vec<A>) {
+            out.push(A::Writeback);
+            for keeps_newer in [false, true] {
+                out.push(A::PowerLoss { keeps_newer });
+            }
             if !s.alive {
                 out.push(A::Start);
                 return;
             }
             out.push(A::Crash);
-            if s.locked {
-                if s.stage && !s.rename_failed {
-                    out.extend([A::Retire, A::RenameFails]);
-                } else {
-                    if s.record {
-                        out.extend([A::Remove(true), A::Remove(false)]);
-                    } else if s.stage {
-                        out.push(A::Retire);
-                    }
-                    // With its record and its stage both left, the lock is held and the retirement tried again.
-                    if s.record && s.stage {
-                        out.push(A::Retry);
-                    } else {
-                        out.push(A::Release);
-                    }
-                }
-            } else if !s.newer {
-                out.push(A::Write);
+            match s.at {
+                At::Rename => out.extend([
+                    A::Rename { synced: true },
+                    A::Rename { synced: false },
+                    A::RenameFails,
+                ]),
+                At::Remove => out.extend([A::Remove(true), A::Remove(false)]),
+                At::SyncRemoval => out.extend([A::SyncRemoval(true), A::SyncRemoval(false)]),
+                At::Decide => out.push(A::Decide),
+                At::Released => out.push(A::Write),
             }
         }
 
         fn next_state(&self, s: &S, a: A) -> Option<S> {
             let mut n = s.clone();
             match a {
-                A::Retire => n.stage = false,
-                A::RenameFails => n.rename_failed = true,
-                A::Retry => n.rename_failed = false,
-                A::Remove(ok) => n.record = !ok,
-                A::Release => n.locked = false,
+                A::Rename { synced } => {
+                    n.renamed = n.stage;
+                    n.gone = true;
+                    n.stage = false;
+                    n.rename_synced = n.renamed && synced;
+                    n.stage_disk &= !n.rename_synced;
+                    n.at = At::Remove;
+                }
+                A::RenameFails => {
+                    n.renamed = false;
+                    n.gone = !n.stage;
+                    n.rename_synced = false;
+                    n.at = At::Remove;
+                }
+                A::Remove(ok) => {
+                    n.record &= !ok;
+                    n.record_gone = !n.record;
+                    n.at = if n.record_gone && archive_syncs_removal(n.renamed, n.rename_synced) {
+                        At::SyncRemoval
+                    } else {
+                        At::Decide
+                    };
+                }
+                A::SyncRemoval(ok) => {
+                    n.removal_synced = ok;
+                    n.record_disk &= !ok;
+                    n.at = At::Decide;
+                }
+                A::Decide => {
+                    if !n.gone && n.record_gone {
+                        n.stage = false;
+                    }
+                    if archive_over(n.renamed, n.rename_synced, n.record_gone, n.removal_synced) {
+                        n.over = true;
+                        n.at = At::Released;
+                    } else {
+                        n.at = At::Rename;
+                        n.removal_synced = false;
+                    }
+                }
                 A::Write => n.newer = true,
+                A::Writeback => {
+                    n.record_disk = n.record;
+                    n.stage_disk = n.stage;
+                }
                 A::Crash => n.alive = false,
+                A::PowerLoss { keeps_newer } => {
+                    n.alive = false;
+                    n.record = n.record_disk;
+                    n.stage = n.stage_disk;
+                    n.newer &= keeps_newer;
+                }
                 A::Start => {
                     n.alive = true;
-                    n.rename_failed = false;
-                    n.locked = n.record;
+                    n.renamed = false;
+                    n.rename_synced = false;
+                    n.record_gone = false;
+                    n.removal_synced = false;
+                    n.at = if n.record { At::Rename } else { At::Released };
+                    // The roll-forward, then it is retired like any apply.
                     if n.record && archive_replays(true, n.stage) {
-                        // The roll-forward, then it is retired like any apply.
-                        n.overwritten |= n.newer;
+                        n.ran_again |= n.over;
                     }
                 }
             }
@@ -580,35 +653,46 @@ mod replay {
 
         fn properties(&self) -> Vec<Property<Self>> {
             vec![
+                // P5 and P6 at once: a later write is never replayed over, and an upload answered in an error never
+                // changes anything afterwards.
                 Property::always(
-                    "K5c a later acknowledged write is never replayed over",
-                    |_, s: &S| !s.overwritten,
+                    "K5c an upload that is over is never run again",
+                    |_, s: &S| !s.ran_again,
                 ),
                 Property::sometimes("a record outlives its answer", |_, s: &S| {
                     s.record && s.newer
                 }),
+                Property::sometimes(
+                    "an upload is over with its stage never renamed",
+                    |_, s: &S| s.over && !s.renamed,
+                ),
             ]
         }
     }
 
     pub fn red() -> (bool, bool) {
         let c = M.checker().spawn_bfs().join();
+        println!("{} states", c.unique_state_count());
         (
-            c.discovery("K5c a later acknowledged write is never replayed over")
+            c.discovery("K5c an upload that is over is never run again")
                 .is_some(),
-            c.discovery("a record outlives its answer").is_some(),
+            c.discovery("a record outlives its answer").is_some()
+                && c.discovery("an upload is over with its stage never renamed")
+                    .is_some(),
         )
     }
 }
 
-/// K5: whatever fails and wherever execd dies, a restart replays nothing over a write acknowledged after the upload
-/// was over, because `archive_replays` (the function `recover` calls) needs the stage.
+/// K5: whatever fails and wherever execd or the machine dies, no restart runs an upload that was over: `recover`'s
+/// `archive_replays` needs the stage, and `retire`'s `archive_over` holds the path until a power loss cannot bring
+/// both the record and the stage back.
 #[test]
-fn an_apply_that_is_over_is_never_replayed() {
-    let (overwritten, reached) = replay::red();
-    assert!(reached, "the model never leaves a record behind");
+fn an_upload_that_is_over_is_never_run_again() {
+    let (ran_again, reached) = replay::red();
+    assert!(reached, "the model never gets there");
     assert_eq!(
-        overwritten,
+        ran_again,
         cfg!(feature = "mut_archive_replay_ignores_stage")
+            || cfg!(feature = "mut_archive_retire_trusts_unsynced")
     );
 }

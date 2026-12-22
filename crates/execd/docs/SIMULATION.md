@@ -83,13 +83,15 @@ is the models' fairness assumption, made concrete: liveness is only promised whe
 
 Small, one question each. `KEYED` alone is 6.7 million states, and one attempted split of it was 16 million, past what CI allows.
 
-| Model                         | Question                                                                                                               | Needs first                                         |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| `upload_model`                | Upload, apply, failure, crash, recovery and a later write: can old data return? (P5, P6)                               | The archive's steps as a kernel (`archive_kernel`)  |
-| `persist_model`               | A save that fails, is retried, and a crash at any point: is any job, status or end offset lost silently? (P1, P3, P10) | The ledger's save, retry and sync order as a kernel |
-| `job_model` `CRASHES`         | execd dies while an owned operation is still finishing; two stops of one job at once (P1, P2, P4)                      | Nothing                                             |
-| `file_commit_model`, extended | First come, first served among conflicting paths; a waiter that leaves (P5, P7)                                        | In `fix/execd-files`                                |
-| `keeper_model`, extended      | Two pipes, the job's end against its last byte, the keeper's death (P3)                                                | In `fix/execd-job-pipes`                            |
+Built: `tests/persist_model.rs` (what a save, a sync and a restart keep of a job, through failed writes and syncs and
+deaths of execd and of the machine; `execd_jobs::persist`), and the upload model in `tests/file_commit_model.rs` (upload,
+apply, failure, crash, power loss, recovery and a later write; `file_kernel`).
+
+| Model                         | Question                                                                                          | Needs first              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------ |
+| `job_model` `CRASHES`         | execd dies while an owned operation is still finishing; two stops of one job at once (P1, P2, P4) | Nothing                  |
+| `file_commit_model`, extended | First come, first served among conflicting paths; a waiter that leaves (P5, P7)                   | In `fix/execd-files`     |
+| `keeper_model`, extended      | Two pipes, the job's end against its last byte, the keeper's death (P3)                           | In `fix/execd-job-pipes` |
 
 Not modelled, by the rule above: the output lock and the disk permits.
 
