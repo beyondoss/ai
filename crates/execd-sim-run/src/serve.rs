@@ -103,7 +103,9 @@ pub fn points(
             };
             let point = said["point"].as_str().unwrap_or_default().to_string();
             if point == "sync.shadow" {
-                let word = shadow.map_or_else(|| "go".to_string(), |s| format!("set {s}"));
+                let word = shadow
+                    .as_ref()
+                    .map_or_else(|| "go".to_string(), |s| format!("set {s}"));
                 let _ = write.write_all(format!("{word}\n").as_bytes()).await;
                 continue;
             }
