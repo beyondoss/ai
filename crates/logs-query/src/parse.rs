@@ -314,6 +314,8 @@ impl<'a> Parser<'a> {
         let mut name = String::new();
         while let Some((i, c)) = chars.next() {
             match c {
+                // `scheme://...` is an address to search for, not a field.
+                ':' if self.rest()[i + 1..].starts_with("//") => return None,
                 ':' => {
                     self.pos += i + 1;
                     return Some(name);
