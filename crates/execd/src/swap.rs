@@ -123,12 +123,17 @@ impl Supervised {
                 // The old execd drains and seals while this waits.
                 let mut s = s.wait_for_begin().map_err(io::Error::other)?;
                 fault::point_blocking(At::SwapBegun, Who::Execd);
-                check(&opts, &state)?;
-                let listener = s
-                    .take_listener(LISTENER)
-                    .ok_or_else(|| io::Error::other("the supervisor passed no `execd` listener"))?;
-                check_auth(&listener.local_addr()?, &opts)?;
-                let lock = DataDirLock::acquire(&state).map_err(io::Error::other)?;
+                // Said here, while the control socket is open: once the supervisor reads its end it kills this process.
+                let (listener, lock) = (|| {
+                    check(&opts, &state)?;
+                    let listener = s.take_listener(LISTENER).ok_or_else(|| {
+                        io::Error::other("the supervisor passed no `execd` listener")
+                    })?;
+                    crate::refuse_open(&listener.local_addr()?, &opts)?;
+                    let lock = DataDirLock::acquire(&state).map_err(io::Error::other)?;
+                    Ok::<_, io::Error>((listener, lock))
+                })()
+                .inspect_err(|e| crate::log_error!("this execd cannot take over: {e}"))?;
                 fault::point_blocking(At::SwapReady, Who::Execd);
                 let ready = ReadinessSnapshot {
                     listening_on: vec![listener.local_addr()?.to_string()],
@@ -226,10 +231,6 @@ fn check(opts: &Options, state: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn check_auth(addr: &std::net::SocketAddr, opts: &Options) -> io::Result<()> {
-    crate::refuse_open(addr, opts)
 }
 
 /// The serving execd's side of a handoff.
