@@ -638,6 +638,7 @@ const LATE: &[&str] = &[
     "times.append",
     "tree.unlink",
     "lane.thread",
+    "path.waiting",
 ];
 
 /// Whether the combination named (`op@point:fault`) is at a point of [`LATE`], or turns on when a client
@@ -686,7 +687,7 @@ pub struct Found {
 const BATCH: usize = 64;
 
 /// A signature without what went wrong around it.
-fn shape(signature: &str) -> &str {
+pub fn shape(signature: &str) -> &str {
     signature.split(" [").next().unwrap_or(signature)
 }
 
@@ -695,7 +696,7 @@ fn promise(signature: &str) -> &str {
 }
 
 /// How many of `times` runs of `plan` broke `wanted`.
-async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, wanted: &str) -> u64 {
+pub async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, wanted: &str) -> u64 {
     let other = Campaign {
         cfg: cfg.clone(),
         jobs: c.jobs,

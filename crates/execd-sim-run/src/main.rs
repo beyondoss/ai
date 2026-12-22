@@ -1,6 +1,7 @@
 //! `execd-sim`: the director of execd's simulator. `--help` says the commands.
 
 mod campaign;
+mod ci;
 mod director;
 mod http;
 mod job;
@@ -32,8 +33,6 @@ pub const BROKEN: i32 = 1;
 pub const GAP: i32 = 3;
 /// The director failed: nothing is to be trusted.
 pub const DIRECTOR: i32 = 4;
-/// Runs of a combination that did not happen before it is counted as not run.
-const TRIES: u32 = 4;
 
 #[derive(Parser)]
 struct Cli {
@@ -98,6 +97,29 @@ enum Command {
         /// Replays on each side of a finding.
         #[arg(long, default_value_t = 20)]
         times: u64,
+    },
+    /// What the merge queue runs: the committed plans, the sweep, fixed seeds, then new seeds for the
+    /// time left, whose failures count only where main's execd does not have them too.
+    Ci {
+        #[command(flatten)]
+        at: Where,
+        #[arg(long, default_value = "0/1")]
+        shard: String,
+        /// The committed plans.
+        #[arg(long)]
+        corpus: PathBuf,
+        /// An execd built from main's head.
+        #[arg(long)]
+        baseline: PathBuf,
+        /// What the new seeds come from: the run's id.
+        #[arg(long)]
+        run_id: u64,
+        /// The whole run's time, after which no new seed is started.
+        #[arg(long)]
+        seconds: u64,
+        /// Where the summary is appended, as markdown.
+        #[arg(long)]
+        summary: PathBuf,
     },
     /// One plan, many times: how often it breaks.
     Replay {
@@ -189,65 +211,35 @@ async fn go(command: Command) -> std::io::Result<i32> {
             })
         }
         Command::Sweep { at, shard } => {
-            let shard = shard
-                .split_once('/')
-                .and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?)))
-                .filter(|(i, n): &(usize, usize)| i < n)
-                .ok_or_else(|| std::io::Error::other("--shard is i/n with i < n"))?;
+            let shard = ci::shard(&shard)?;
             let c = campaign(at)?;
-            let mut first = Tally::default();
-            let reach = campaign::reach(&c, &mut first).await;
-            let plans = campaign::sweep_plans(&reach, shard);
-            let total = plans.len();
-            println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
-            let mut tally = Tally::default();
-            let swept = Instant::now();
-            let mut left = plans;
-            // A point of work that goes on after the answer is there on one run and not the next: a
-            // combination that was not run is tried again.
-            for _ in 0..TRIES {
-                let mut plans = left.into_iter();
-                let mut again = Vec::new();
-                c.each(
-                    |_| plans.next(),
-                    |ran| {
-                        let missed = ran.result.is_err()
-                            || ran.result.as_ref().is_ok_and(|(o, _)| {
-                                !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
-                            });
-                        if missed {
-                            again.push((ran.name.clone(), ran.plan.clone()));
-                        }
-                        tally.take(&c, &ran);
-                        false
-                    },
-                )
-                .await;
-                left = again;
-            }
-            let mut not_run: Vec<String> = left.into_iter().map(|(name, _)| name).collect();
-            tally.report(swept.elapsed());
-            let never = campaign::never_reached(&reach);
-            not_run.sort();
-            std::fs::create_dir_all(&c.out)?;
-            std::fs::write(c.out.join("not-run.txt"), not_run.join("\n"))?;
-            let unlisted: Vec<&String> = not_run.iter().filter(|n| !campaign::late(n)).collect();
-            println!(
-                "combinations not run: {} of {total} (not-run.txt)",
-                not_run.len()
-            );
-            println!("not run and at no listed point: {unlisted:?}");
-            println!(
-                "points no operation reaches ({}): {}",
-                never.len(),
-                never.join(" ")
-            );
-            // A combination listed as late is not a gap; an unlisted one is.
-            tally.unreached.clear();
-            Ok(match tally.code().max(first.code()) {
-                0 if !never.is_empty() || !unlisted.is_empty() => GAP,
-                code => code,
-            })
+            Ok(ci::sweep(&c, shard).await?.0)
+        }
+        Command::Ci {
+            at,
+            shard,
+            corpus,
+            baseline,
+            run_id,
+            seconds,
+            summary,
+        } => {
+            let shard = ci::shard(&shard)?;
+            let unfenced = at.unfenced;
+            let c = campaign(at)?;
+            let job = ci::Ci {
+                baseline: Arc::new(Config {
+                    target: target_of(std::fs::canonicalize(baseline)?, unfenced),
+                    job_bin: c.cfg.job_bin.clone(),
+                    work: c.cfg.work.clone(),
+                }),
+                corpus,
+                shard,
+                run_id,
+                budget: Duration::from_secs(seconds),
+                summary,
+            };
+            ci::run(&c, &job).await
         }
         Command::Run { at, seed, count } => {
             let c = campaign(at)?;

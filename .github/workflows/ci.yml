@@ -547,6 +547,7 @@ jobs:
       clients: ${{ steps.diff.outputs.clients }}
       mcpapps: ${{ steps.diff.outputs.mcpapps }}
       agent: ${{ steps.diff.outputs.agent }}
+      sim: ${{ steps.diff.outputs.sim }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -562,6 +563,7 @@ jobs:
           clients=false
           mcpapps=false
           agent=false
+          sim=false
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = workflow_dispatch ] || [ "$EVENT" = merge_group ]; then
             base=${BASE_SHA:-$(git rev-parse origin/main)}
             if git diff --no-renames --name-only "$base"...HEAD | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/(audit\.toml|config(\.toml)?)$|(^|/)rust-toolchain(\.toml)?$|(^|/)Dockerfile[^/]*$'; then
@@ -578,6 +580,10 @@ jobs:
               clients=true
             fi
           fi
+          # execd, its kernels and its simulator, and this workflow.
+          if [ -n "${base:-}" ] && git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/execd[^/]*/|^crates/exec-notify/|^\.github/workflows/ci\.yml$'; then
+            sim=true
+          fi
           # The agent's MCP client and its apps bridge, the interop check itself, and this workflow.
           if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_apps_interop/|^\.github/workflows/ci\.yml$'; then
             mcpapps=true
@@ -592,7 +598,7 @@ jobs:
           # is code. fmt (dprint, module tables) and `changes` still run.
           if [ -n "${base:-}" ]; then
             code=$(git diff --no-renames --name-only "$base"...HEAD | python3 -I .github/scripts/docs-only.py | sed 's/^code=//')
-            if [ "$code" = false ]; then deps=false execd=false clients=false mcpapps=false agent=false; fi
+            if [ "$code" = false ]; then deps=false execd=false clients=false mcpapps=false agent=false sim=false; fi
             [ "$code" = false ] || code=true
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
@@ -601,6 +607,55 @@ jobs:
           echo "clients=$clients" >>"$GITHUB_OUTPUT"
           echo "mcpapps=$mcpapps" >>"$GITHUB_OUTPUT"
           echo "agent=$agent" >>"$GITHUB_OUTPUT"
+          echo "sim=$sim" >>"$GITHUB_OUTPUT"
+  # The simulation (crates/execd/docs/SIMULATION.md): the committed plans, the sweep and fixed seeds,
+  # then new seeds for the time left. A new seed's failure blocks only where an execd built from main's
+  # head does not have it. Under 20 minutes, build included, in two shards. Not in `Check`'s `needs`
+  # yet: the sweep and the fixed seeds are not clean on main.
+  execd-simulation:
+    name: execd simulation (${{ matrix.shard }})
+    needs: changes
+    if: github.event_name == 'merge_group' && needs.changes.outputs.sim == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/2", "1/2"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v4
+      # Restore-only: the test jobs' dependencies are these.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: false
+      # main's execd first, in the same target directory: the second build then compiles only what differs.
+      - name: build main's execd
+        run: |
+          git worktree add "$RUNNER_TEMP/main" origin/main
+          CARGO_TARGET_DIR="$PWD/target" cargo build --locked -p beyond-execd --manifest-path "$RUNNER_TEMP/main/Cargo.toml"
+          cp target/debug/execd "$RUNNER_TEMP/execd-main"
+        timeout-minutes: 10
+      - name: build
+        run: cargo build --locked -p beyond-execd -p beyond-execd-sim-run
+        timeout-minutes: 10
+      # As root, so that jobs are fenced by cgroups.
+      - name: simulate
+        run: |
+          sudo target/debug/execd-sim ci --shard '${{ matrix.shard }}' \
+            --corpus crates/execd-sim-run/corpus --baseline "$RUNNER_TEMP/execd-main" \
+            --run-id '${{ github.run_id }}' --seconds 480 --summary "$GITHUB_STEP_SUMMARY" --out sim-failures
+        timeout-minutes: 14
+      - name: upload failing plans
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: execd-simulation-${{ strategy.job-index }}
+          path: sim-failures
+          if-no-files-found: ignore
   # execd on a native arm64 machine. execd ships for arm64 (release-execd.yml) and is Linux-syscall
   # code (subreaper, process groups, /proc, waits) whose struct layouts and syscall numbers differ
   # per arch, so x86 green says nothing about it. The suite runs here as on amd64, including the

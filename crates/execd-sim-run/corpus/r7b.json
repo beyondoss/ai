@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "seed": 0,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": { "job": "j-r1", "run": "r1", "key": null, "pty": false }
+          }
+        }
+      }
+    },
+    { "id": 2, "after": [{ "done": 1 }], "act": { "finish": { "step": 1 } } },
+    {
+      "id": 3,
+      "after": [{ "done": 2 }],
+      "act": {
+        "call": {
+          "client": 1,
+          "scope": "a",
+          "op": { "stop": { "run": "r1", "remove": true } }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "after": [],
+      "act": {
+        "inject": { "step": 3, "point": "cgroup.rmdir", "fault": "fail_stays" }
+      }
+    },
+    {
+      "id": 5,
+      "after": [{ "done": 3 }],
+      "act": { "call": { "client": 0, "scope": "a", "op": "list" } }
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "seed": 0,
+  "steps": [
+    {
+      "id": 1,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 1,
+          "scope": "a",
+          "op": { "exec": { "run": "r1", "stream": false } }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 2,
+          "scope": "a",
+          "op": { "exec": { "run": "r2", "stream": false } }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "after": [],
+      "act": {
+        "call": {
+          "client": 3,
+          "scope": "a",
+          "op": { "exec": { "run": "r3", "stream": false } }
+        }
+      }
+    },
+    {
+      "id": 4,
+      "after": [{ "sent": 1 }, { "sent": 2 }, { "sent": 3 }],
+      "act": {
+        "call": {
+          "client": 0,
+          "scope": "a",
+          "op": {
+            "start": { "job": "j-r4", "run": "r4", "key": null, "pty": false }
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "after": [],
+      "act": {
+        "inject": { "step": 1, "point": "cgroup.rmdir", "fault": "fail_stays" }
+      }
+    },
+    { "id": 6, "after": [{ "done": 4 }], "act": { "leave": { "client": 1 } } },
+    { "id": 7, "after": [{ "done": 4 }], "act": { "leave": { "client": 2 } } },
+    { "id": 8, "after": [{ "done": 4 }], "act": { "leave": { "client": 3 } } },
+    {
+      "id": 9,
+      "after": [{ "done": 6 }, { "done": 7 }, { "done": 8 }],
+      "act": { "call": { "client": 0, "scope": "a", "op": "list" } }
+    }
+  ]
+}

@@ -1,0 +1,261 @@
+//! What the merge queue runs, and the sweep it shares with the command line.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use execd_sim::generate::generate;
+use execd_sim::plan::Plan;
+
+use crate::campaign::{self, Campaign, Tally};
+use crate::director::Config;
+use crate::{BROKEN, DIRECTOR, GAP};
+
+/// Runs of a combination that did not happen before it is counted as not run.
+const TRIES: u32 = 4;
+/// The seeds every run has: a change to what they give is a change to the generator.
+const FIXED: std::ops::Range<u64> = 1..401;
+/// Runs on main's execd of a plan that broke a new seed: one failure there says main has it.
+const AGAIN: u64 = 20;
+/// New seeds run between two looks at what broke.
+const BATCH: u64 = 64;
+
+pub fn shard(text: &str) -> std::io::Result<(usize, usize)> {
+    text.split_once('/')
+        .and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?)))
+        .filter(|(i, n): &(usize, usize)| i < n)
+        .ok_or_else(|| std::io::Error::other("--shard is i/n with i < n"))
+}
+
+/// One shard of the sweep, and what of it was not run. The exit code with it.
+pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32, Tally)> {
+    let mut tally = Tally::default();
+    let reach = campaign::reach(c, &mut tally).await;
+    let plans = campaign::sweep_plans(&reach, shard);
+    let total = plans.len();
+    println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
+    let swept = Instant::now();
+    let mut left = plans;
+    // A point of work that goes on after the answer is there on one run and not the next: a
+    // combination that was not run is tried again.
+    for _ in 0..TRIES {
+        let mut plans = left.into_iter();
+        let mut again = Vec::new();
+        c.each(
+            |_| plans.next(),
+            |ran| {
+                let missed = ran.result.is_err()
+                    || ran.result.as_ref().is_ok_and(|(o, _)| {
+                        !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
+                    });
+                if missed {
+                    again.push((ran.name.clone(), ran.plan.clone()));
+                }
+                tally.take(c, &ran);
+                false
+            },
+        )
+        .await;
+        left = again;
+    }
+    let mut not_run: Vec<String> = left.into_iter().map(|(name, _)| name).collect();
+    tally.report(swept.elapsed());
+    let never = campaign::never_reached(&reach);
+    not_run.sort();
+    std::fs::create_dir_all(&c.out)?;
+    std::fs::write(c.out.join("not-run.txt"), not_run.join("\n"))?;
+    let unlisted: Vec<&String> = not_run.iter().filter(|n| !campaign::late(n)).collect();
+    println!(
+        "combinations not run: {} of {total} (not-run.txt)",
+        not_run.len()
+    );
+    println!("not run and at no listed point: {unlisted:?}");
+    println!(
+        "points no operation reaches ({}): {}",
+        never.len(),
+        never.join(" ")
+    );
+    // A combination listed as late is not a gap; an unlisted one is.
+    tally.unreached.clear();
+    let code = match tally.code() {
+        0 if !never.is_empty() || !unlisted.is_empty() => GAP,
+        code => code,
+    };
+    Ok((code, tally))
+}
+
+pub struct Ci {
+    pub baseline: Arc<Config>,
+    pub corpus: PathBuf,
+    pub shard: (usize, usize),
+    pub run_id: u64,
+    pub budget: Duration,
+    pub summary: PathBuf,
+}
+
+fn corpus(job: &Ci) -> std::io::Result<Vec<(String, Plan)>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&job.corpus)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    files.retain(|f| f.extension().is_some_and(|x| x == "json"));
+    files.sort();
+    if files.is_empty() {
+        return Err(std::io::Error::other("the corpus is empty"));
+    }
+    files
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| i % job.shard.1 == job.shard.0)
+        .map(|(_, f)| {
+            let plan =
+                Plan::from_json(&std::fs::read_to_string(&f)?).map_err(std::io::Error::other)?;
+            let name = f.file_stem().unwrap_or_default().to_string_lossy();
+            Ok((format!("corpus-{name}"), plan))
+        })
+        .collect()
+}
+
+/// Corpus, sweep and fixed seeds block on any failure. A new seed's failure blocks only if main's execd
+/// does not have it, and is said either way. Nothing is run twice to make it pass.
+pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
+    let started = Instant::now();
+    let mut said = format!(
+        "## execd simulation, shard {}/{}\n\n",
+        job.shard.0, job.shard.1
+    );
+    let mut failed = Vec::new();
+
+    let mut kept = Tally::default();
+    let mut plans = corpus(job)?.into_iter();
+    c.each(
+        |_| plans.next(),
+        |ran| {
+            kept.take(c, &ran);
+            false
+        },
+    )
+    .await;
+    said.push_str(&format!(
+        "- corpus: {} plans, {} failures\n",
+        kept.plans,
+        kept.broken.len()
+    ));
+    if !kept.broken.is_empty() || !kept.director.is_empty() {
+        failed.push("corpus");
+    }
+
+    let (code, swept) = sweep(c, job.shard).await?;
+    said.push_str(&format!(
+        "- sweep: {} runs, {} failures\n",
+        swept.plans,
+        swept.broken.len()
+    ));
+    if code != 0 {
+        failed.push("sweep");
+    }
+
+    let points = campaign::table();
+    let mut reach_tally = Tally::default();
+    let reach = campaign::reach(c, &mut reach_tally).await;
+    let mut fixed = Tally::default();
+    let mut seeds = FIXED.filter(|s| (*s as usize) % job.shard.1 == job.shard.0);
+    c.each(
+        |tried| {
+            seeds
+                .next()
+                .map(|n| (format!("seed-{n}"), generate(n, &points, &reach, tried)))
+        },
+        |ran| {
+            fixed.take(c, &ran);
+            false
+        },
+    )
+    .await;
+    said.push_str(&format!(
+        "- fixed seeds: {} plans, {} failures\n",
+        fixed.plans,
+        fixed.broken.len()
+    ));
+    if !fixed.broken.is_empty() || !fixed.director.is_empty() {
+        failed.push("fixed seeds");
+    }
+    for (what, (_, dir, _)) in swept.broken.iter().chain(&fixed.broken).chain(&kept.broken) {
+        said.push_str(&format!("  - blocks: `{what}` ({})\n", dir.display()));
+    }
+
+    // Shards draw from their own seeds, far from the fixed ones.
+    let first = job.run_id.wrapping_mul(1_000_000) + job.shard.0 as u64 * 100_000 + 1_000;
+    println!("new seeds from {first}");
+    let (mut next, mut new_plans, mut old, mut new) = (first, 0, Vec::new(), Vec::new());
+    let mut seen = std::collections::BTreeSet::new();
+    while started.elapsed() < job.budget {
+        let mut batch = next..next + BATCH;
+        next += BATCH;
+        let mut fresh = Tally::default();
+        let mut broke: Vec<(String, String, Plan)> = Vec::new();
+        c.each(
+            |tried| {
+                batch
+                    .next()
+                    .map(|n| (format!("seed-{n}"), generate(n, &points, &reach, tried)))
+            },
+            |ran| {
+                for what in fresh.take(c, &ran) {
+                    broke.push((what, ran.name.clone(), ran.plan.clone()));
+                }
+                false
+            },
+        )
+        .await;
+        new_plans += fresh.plans;
+        if !fresh.director.is_empty() {
+            failed.push("director");
+            break;
+        }
+        for (what, name, plan) in broke {
+            if !seen.insert(what.clone()) {
+                continue;
+            }
+            let there =
+                campaign::hits(c, &job.baseline, &plan, AGAIN, campaign::shape(&what)).await;
+            if there > 0 {
+                old.push(format!(
+                    "`{what}`, {name}: main's execd too, {there}/{AGAIN}"
+                ));
+            } else {
+                new.push(format!("`{what}`, {name}: not on main's execd"));
+            }
+        }
+    }
+    said.push_str(&format!("- new seeds from {first}: {new_plans} plans\n"));
+    for line in &new {
+        said.push_str(&format!("  - blocks: {line}\n"));
+    }
+    for line in &old {
+        said.push_str(&format!("  - **already on main**, not blocking: {line}\n"));
+    }
+    if !new.is_empty() {
+        failed.push("new seeds");
+    }
+    said.push_str(&format!(
+        "\n{} in {:.0} s\n",
+        if failed.is_empty() {
+            "Passed".to_string()
+        } else {
+            format!("Failed: {}", failed.join(", "))
+        },
+        started.elapsed().as_secs_f64()
+    ));
+    print!("{said}");
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&job.summary)?
+        .write_all(said.as_bytes())?;
+    Ok(match failed.as_slice() {
+        [] => 0,
+        f if f.contains(&"director") => DIRECTOR,
+        _ => BROKEN,
+    })
+}
