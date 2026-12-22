@@ -41,6 +41,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -451,6 +452,10 @@ pub(crate) struct Ledger {
     /// one job are appended in the order their states were read, and a fold replaces the file and the
     /// log as one step no append can land inside.
     state: std::sync::Mutex<Log>,
+    /// The last write failed and none has succeeded since: the files lack something the table has.
+    unsaved: AtomicBool,
+    /// Signalled by a failed write ([`Ledger::failed`]).
+    failed: tokio::sync::Notify,
 }
 
 /// What the ledger knows of its two files.
@@ -497,10 +502,36 @@ impl Log {
 
 impl Ledger {
     pub fn disabled() -> Self {
+        Self::over(None)
+    }
+
+    fn over(dir: Option<PathBuf>) -> Self {
         Self {
-            dir: None,
+            dir,
             state: std::sync::Mutex::new(Log::none()),
+            unsaved: AtomicBool::new(false),
+            failed: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Whether the files lack what the last failed write held.
+    pub fn unsaved(&self) -> bool {
+        self.unsaved.load(Ordering::Acquire)
+    }
+
+    /// Until a write fails: the retry's wake (`jobs::start_ledger_retry`). A failure before this
+    /// call keeps its permit.
+    pub async fn failed(&self) {
+        self.failed.notified().await;
+    }
+
+    /// A write did not reach the files: the log is not appended to until a fold rewrites it (a fold
+    /// that failed half way leaves a log that names another table), and the write is retried.
+    fn lost(&self, st: &mut Log) {
+        st.file = None;
+        st.repair = true;
+        self.unsaved.store(true, Ordering::Release);
+        self.failed.notify_one();
     }
 
     /// The ledger in `dir`, made (`0700`) if need be. A directory that cannot be made disables it,
@@ -511,10 +542,7 @@ impl Ledger {
             .mode(0o700)
             .create(dir)
         {
-            Ok(()) => Self {
-                dir: Some(dir.to_path_buf()),
-                state: std::sync::Mutex::new(Log::none()),
-            },
+            Ok(()) => Self::over(Some(dir.to_path_buf())),
             Err(e) => {
                 crate::log_warn!(
                     "no state directory: jobs are not remembered across a restart dir={} error={e}",
@@ -535,8 +563,8 @@ impl Ledger {
     /// guarantee the whole-file write gave, which is why two writers (a life change, a retention sweep)
     /// cannot lose each other's fact.
     ///
-    /// Best effort, as the whole-file write was: a write that fails is logged and the previous state
-    /// stands, and the next write folds the log, so a record cut short is never appended past.
+    /// A write that fails is logged and retried until it succeeds ([`Self::lost`]); the next write
+    /// folds the log, so a record cut short is never appended past.
     pub fn save(&self, snapshot: impl FnOnce() -> Vec<Entry>) {
         let Some(dir) = &self.dir else { return };
         let mut st = crate::proc::locked(&self.state);
@@ -579,11 +607,11 @@ impl Ledger {
             return;
         }
         if let Err(e) = append(dir, &mut st, &buf) {
-            crate::log_warn!(
-                "cannot append to the jobs ledger dir={} error={e}",
+            crate::log_error!(
+                "cannot append to the jobs ledger; retrying, and a restart before it succeeds loses the change dir={} error={e}",
                 dir.display()
             );
-            st.repair = true;
+            self.lost(&mut st);
             return;
         }
         st.bytes += buf.len() as u64;
@@ -615,6 +643,8 @@ impl Ledger {
         let mut st = crate::proc::locked(&self.state);
         st.forgotten = true;
         self.whole(dir, &mut st, false, &[]);
+        // Nothing writes the ledger again, so there is nothing to retry.
+        self.unsaved.store(false, Ordering::Release);
     }
 
     /// [`Self::save`] for a keyed start's claim (K10): the file is written, synced, renamed and its directory synced,
@@ -645,6 +675,7 @@ impl Ledger {
                     "cannot save a start's claim dir={} error={e}",
                     dir.display()
                 );
+                self.lost(&mut st);
                 if e.kind() == std::io::ErrorKind::StorageFull {
                     Persist::DiskFull
                 } else {
@@ -734,12 +765,11 @@ impl Ledger {
     /// [`Self::fold`], best effort: a failure is logged and the previous state stands.
     fn whole(&self, dir: &Path, st: &mut Log, durable: bool, rows: &[Entry]) {
         if let Err(e) = self.fold(dir, st, durable, rows) {
-            crate::log_warn!(
-                "cannot save the jobs ledger dir={} error={e}",
+            crate::log_error!(
+                "cannot save the jobs ledger; retrying, and a restart before it succeeds loses the change dir={} error={e}",
                 dir.display()
             );
-            st.file = None;
-            st.repair = true;
+            self.lost(st);
         }
     }
 
@@ -786,7 +816,9 @@ impl Ledger {
             .iter()
             .map(|e| ((e.scope.clone(), e.id.clone()), e.clone()))
             .collect();
-        replace(dir, LOG, &header(st.len, crc)?, durable, durable)
+        replace(dir, LOG, &header(st.len, crc)?, durable, durable)?;
+        self.unsaved.store(false, Ordering::Release);
+        Ok(())
     }
 }
 

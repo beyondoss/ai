@@ -997,6 +997,38 @@ fn next_wake(jobs: &Jobs, ret: &Retention, now: u64) -> Option<tokio::time::Inst
     best.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(SWEEP_MIN_SLEEP_MS)))
 }
 
+/// The retry of a ledger write that failed. A change of a job's life is saved once, when it happens,
+/// so without this a job whose one save failed stays out of the ledger until some other job changes,
+/// and a restart in that time kills it as unknown. Asleep until a write fails, then saves again,
+/// from [`LEDGER_RETRY_FIRST`] doubling to [`LEDGER_RETRY_MAX`] apart, until one succeeds.
+pub(crate) fn start_ledger_retry(ctx: &Arc<Ctx>, stop: CancellationToken) {
+    if !ctx.jobs.ledger.enabled() || cfg!(feature = "mut_ledger_no_retry") {
+        return;
+    }
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let retry = async {
+            loop {
+                ctx.jobs.ledger.failed().await;
+                let mut wait = LEDGER_RETRY_FIRST;
+                while ctx.jobs.ledger.unsaved() {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(LEDGER_RETRY_MAX);
+                    ctx.save_jobs().await;
+                }
+                crate::log_info!("the jobs ledger is saved again");
+            }
+        };
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = retry => {}
+        }
+    });
+}
+
+const LEDGER_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+const LEDGER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The retention's one task: asleep until a job ends, a vetoed job's veto lifts, or a deadline
 /// arrives, and then one [`sweep`]. Started by [`crate::serve`] only when one of the four knobs is
 /// on, and cancelled with the server, so a deployment with today's configuration pays no wakeup and
@@ -1233,6 +1265,7 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
     }
     // The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here).
     fence::release_all(targets.iter().map(|(_, m)| m.as_str()));
+    fence::removed().await;
     targets.len()
 }
 
@@ -4022,7 +4055,8 @@ fn restart_cold(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail
         "a job's journal is missing or does not agree with its chunks; its output restarts with a gap dir={}",
         sp.dir().display()
     );
-    let _ = std::fs::remove_dir_all(sp.ring_dir());
+    let mark = sp.dir().file_name().and_then(|n| n.to_str());
+    crate::spool::remove_tree(&sp.ring_dir(), mark.unwrap_or("-"));
     let tail = Tail::open(&ctx.tails, sp, Start::Data).ok()?;
     let journal = Journal::create(&sp.access(), sp.guard(), tail.offsets(), Vec::new(), 0).ok()?;
     let ring = Ring::new(retain, sp.ring_dir(), ctx.ring_layout())
