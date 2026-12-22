@@ -58,8 +58,27 @@
 //!   same id between the decision and the take is neither stopped nor taken.
 //! - PT3 a `signal` or `stop` that reaches nothing says why, and says what the world was: sent to a running
 //!   job, `ended` for an ended one, `absent` for a signal to a job with no group yet (judged against the supervisor's facts).
+//! - O1 every spawned job gets a supervisor, and O2 an accepted `kill` ends its job or reports a survivor,
+//!   whenever the client leaves (`LEAVES`). Both are liveness under F, weak fairness on execd's own tasks: a
+//!   step execd owns is taken while it stays enabled; the world may take none of its own. Every execd step
+//!   uses up work (a spawn, a supervisor, a kill's escalation and answer, a reap), so F is checked as: in every
+//!   state where execd has no step left (`St::execd_idle`), the property holds. A process stuck in the kernel
+//!   outlives `SIGKILL` (`A::Stuck`).
 //! - S1 a stop of a job whose process is not spawned yet is owed, never lost: the spawn kills the group at once, so the
 //!   job never runs (judged against the model's own record of which stops reached a job before its spawn).
+//!
+//! A client that leaves (`A::LeaveStart`, `A::LeaveKill`), where a job operation's handler waits: a start
+//! before its spawn (the claim's write: `ClaimGuard` takes the row) and after it (the save, before the
+//! supervisor); a `kill`/`wipe` between `SIGTERM` and `SIGKILL` and before its removal. execd runs these on
+//! tasks of their own (`jobs::owned_op`), so only a start before its spawn is called off; under
+//! `mut_op_in_handler` the operation is dropped where it waits.
+//!
+//! Not covered of a leaving client: a REST `DELETE` still runs in its handler, and O2 is red for it
+//! (`finding_a_rest_delete_is_still_handler_owned`); a REST `PATCH` is too, and what it loses is a ledger write,
+//! which this model has no ledger to lose; a retire's count of an operation whose client left (`inflight_model`
+//! owns the gate); a `resize`, which stays with its client (its one frame to the keeper can be dropped, and
+//! T1-live here assumes it lands); two kills in flight at once; a client that leaves during `await_ended`, `remove`'s own wait
+//! or a `write` (none changes a job after the wait in a way the model has); execd stopping while an owned task runs.
 //!
 //! Not modelled: bytes (the ring is two counters: its content is the fuzz target `ring`'s), stdin (its decisions, `stdin_plan` and
 //! `admit_waiter`, are the kernel's and proven in Verus; this model only checks production calls them),
@@ -78,7 +97,7 @@ use execd::job_kernel::{
     Notify, Persist, Phase, Pick, Rec, Recovery, Removal, Resizable, Size, State, Sweep, Term,
     Unsent,
 };
-use stateright::{Checker, Model, Property};
+use stateright::{Checker, Expectation, Model, Property};
 
 const V_J1: u32 = 1;
 const V_J2: u32 = 2;
@@ -134,6 +153,8 @@ fn scope_name(scope: u8) -> String {
 enum Sup {
     /// Not spawned yet.
     Idle,
+    /// Spawned, and its start still owes it a supervisor and a tail (the save is awaited between).
+    Unstarted,
     /// Waiting for the shell.
     Wait,
     /// Said the shell exited; waiting for the group to empty.
@@ -188,6 +209,30 @@ struct Sim {
     /// A stop of this job reached it while its process was not spawned yet (S1): the model's own record,
     /// from the environment's fact (the supervisor is idle), never from the kernel.
     stop_asked: bool,
+    /// Its start was dropped with its client after the spawn: nothing will supervise it.
+    start_dropped: bool,
+    /// A process of it is stuck in the kernel: `SIGKILL` does not end it.
+    stuck: bool,
+    /// A `kill` of it was accepted (the model's record: the stop acted or is owed).
+    kill_accepted: bool,
+    /// A `kill`'s answer named it as a survivor.
+    survivor: bool,
+}
+
+/// A `kill`, `wipe` or `DELETE` between its `SIGTERM` and its answer (`stop_jobs`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Killing {
+    /// Signalled.
+    targets: Vec<usize>,
+    /// Still spawning when asked: their spawn kills them (S1), and the answer waits for that.
+    owed: Vec<usize>,
+    /// What its removal looks at, when it removes.
+    named: Vec<(Key, usize)>,
+    remove: bool,
+    /// `SIGKILL` has been sent.
+    escalated: bool,
+    /// A REST `DELETE`, which runs in its request's handler.
+    rest_delete: bool,
 }
 
 /// A keyed start's claim step, as the environment saw it.
@@ -238,6 +283,7 @@ struct St {
     /// A `remove`/`wipe` that decided (`removable`) and has not yet taken: the shell awaits the
     /// group between the two, and other clients' operations run then.
     pending: Vec<(Key, usize)>,
+    killing: Option<Killing>,
     bad: u32,
     /// Restarts of execd so far.
     restarts: u8,
@@ -260,6 +306,7 @@ impl std::hash::Hash for St {
             &self.sims,
             &self.clients,
             &self.pending,
+            &self.killing,
             self.bad,
             self.restarts,
         )
@@ -326,6 +373,26 @@ enum A {
     },
     /// The take of the slow operation in flight.
     TakePending,
+    /// The handler's step after the spawn: the job gets its supervisor and its tail.
+    Supervise(usize),
+    /// The start's client leaves while its handler waits.
+    LeaveStart(usize),
+    /// A `kill` (`wipe`: all, and removes) up to its `SIGTERM`.
+    TermKill {
+        id: u8,
+        remove: bool,
+        wipe: bool,
+    },
+    /// A REST `DELETE` up to its `SIGTERM`.
+    TermDelete(u8),
+    /// The grace is over: `SIGKILL`.
+    Escalate,
+    /// The kill's answer: its survivors, and its removal.
+    Answer,
+    /// The kill's client leaves while it waits.
+    LeaveKill,
+    /// A process of the job enters uninterruptible sleep.
+    Stuck(usize),
     Attach {
         client: usize,
         scope: u8,
@@ -373,6 +440,12 @@ struct Jobs {
     specs: u8,
     /// execd may restart.
     restart: bool,
+    /// A client may leave, and `kill` and `wipe` are their steps (else one: nobody moves during the grace).
+    leaves: bool,
+    /// REST `DELETE`s run too.
+    rest_delete: bool,
+    /// The spawn and the supervisor are two steps, as in `start_job` (else one).
+    split_spawn: bool,
 }
 
 /// One scope, one id, two jobs: a key is reused after a removal.
@@ -388,6 +461,9 @@ const REUSE: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 /// One scope, one id, two jobs, no streams: a `remove`/`wipe` decides, other clients remove and
 /// restart the id, then it takes (J10).
@@ -403,6 +479,9 @@ const SLOW: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 /// One scope, one id, two jobs, marks and a slow take: a `DELETE ?mark=` decides, the id is restarted, then it takes (PT2).
 const DELETE: Jobs = Jobs {
@@ -417,6 +496,9 @@ const DELETE: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 /// Two scopes that both use one id (no ring: the ring is REUSE's and STREAMS').
 const SCOPES: Jobs = Jobs {
@@ -431,6 +513,9 @@ const SCOPES: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 /// One scope, two ids: `kill` of one id leaves the other (no streams, no ring).
 const IDS: Jobs = Jobs {
@@ -445,6 +530,9 @@ const IDS: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 /// One terminal job, held and kept, two clients: resizes at any step (spawning too), a keeper that
 /// dies, a foreground command in its own group, a client that leaves, and a restart of execd.
@@ -460,6 +548,9 @@ const PTY: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 /// One job, two clients, two bytes: streams and the ring (a gap, an eviction under a reader).
 const STREAMS: Jobs = Jobs {
@@ -474,10 +565,15 @@ const STREAMS: Jobs = Jobs {
     keys: 0,
     specs: 0,
     restart: false,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: true,
 };
 
 /// Keys and specs: two keys, two specs, two ids, two jobs: a keyed start retried after a lost answer, after a
-/// restart, after a removal, with another spec, and with another key's record beside it.
+/// restart, after a removal, with another spec, and with another key's record beside it. Its spawn and supervisor
+/// are one step: split, its 6.7M unique states are 16M, past CI's kill for one test. `LEAVES` has a keyed start
+/// with the two apart.
 const KEYED: Jobs = Jobs {
     scopes: 1,
     ids: 2,
@@ -490,7 +586,38 @@ const KEYED: Jobs = Jobs {
     keys: 2,
     specs: 2,
     restart: true,
+    leaves: false,
+    rest_delete: false,
+    split_spawn: false,
 };
+
+/// One scope, one id, two jobs, keyed and unkeyed: clients that leave a start or a kill at each wait, a
+/// kill in its steps, a process that will not die.
+const LEAVES: Jobs = Jobs {
+    scopes: 1,
+    ids: 1,
+    max_jobs: 2,
+    clients: 0,
+    max_end: 0,
+    slow: false,
+    term: false,
+    marks: false,
+    keys: 1,
+    specs: 1,
+    restart: false,
+    leaves: true,
+    rest_delete: false,
+    split_spawn: true,
+};
+/// [`LEAVES`] with REST `DELETE`s.
+const LEAVES_DELETE: Jobs = Jobs {
+    rest_delete: true,
+    ..LEAVES
+};
+
+/// Whether a job operation's handler runs it itself, and so drops it when its client leaves. Production's rule
+/// is in `jobs::owned_op`, which `production_calls_the_kernel` pins.
+const HANDLER_OWNED: bool = cfg!(feature = "mut_op_in_handler");
 
 fn key_name(key: u8) -> String {
     format!("k{key}")
@@ -692,6 +819,79 @@ impl St {
         }
     }
 
+    /// Whether every job a kill owes a spawn to has ended, left, or has nothing that will ever end it (the
+    /// wait's bound, `OWED_SPAWN_WAIT`).
+    fn answerable(&self, k: &Killing) -> bool {
+        k.owed.iter().all(|&h| {
+            let x = &self.sims[h];
+            x.k.ended() || x.k.removed || x.start_dropped || x.stuck
+        })
+    }
+
+    /// execd has no step left to take: what F (see the module doc) leads to.
+    fn execd_idle(&self) -> bool {
+        let jobs = self.sims.iter().all(|x| {
+            (x.k.removed || x.k.phase != Phase::Spawning)
+                && match x.sup {
+                    Sup::Unstarted => x.start_dropped,
+                    Sup::Wait => x.shell,
+                    Sup::Reported => x.desc,
+                    Sup::Reaping => x.alive(),
+                    Sup::Idle | Sup::Done => true,
+                }
+        });
+        let kill = self
+            .killing
+            .as_ref()
+            .is_none_or(|k| k.escalated && !self.answerable(k));
+        jobs && kill && self.pending.is_empty()
+    }
+
+    /// `kill`/`wipe`/`DELETE` up to the `SIGTERM`: the kernel's stop of each job named. The processes are
+    /// the world's to end until `Escalate`.
+    fn term(&mut self, id: u8, all: bool, remove: bool, rest_delete: bool) {
+        let ids = [format!("i{id}")];
+        let pick = if all { Pick::All } else { Pick::Ids(&ids) };
+        let named = self.table.in_scope(&scope_name(0), pick);
+        let mut kill = Killing {
+            targets: Vec::new(),
+            owed: Vec::new(),
+            named: named.clone(),
+            remove,
+            escalated: false,
+            rest_delete,
+        };
+        for (_, h) in &named {
+            self.resolved(0, *h);
+            let sim = &mut self.sims[*h];
+            match kernel::step(&mut sim.k, Ev::Stop { mark_ok: true }) {
+                Act::Stop => kill.targets.push(*h),
+                Act::StopOwed => {
+                    sim.stop_asked = true;
+                    kill.owed.push(*h);
+                }
+                _ => continue,
+            }
+            sim.kill_accepted = true;
+        }
+        if !kill.targets.is_empty() || !kill.owed.is_empty() {
+            self.killing = Some(kill);
+        } else if remove {
+            self.remove_named(named);
+        }
+    }
+
+    /// A kill's removal: every named job whose group is empty.
+    fn remove_named(&mut self, named: Vec<(Key, usize)>) {
+        let mut gone = Vec::new();
+        for (k, h) in named {
+            if !self.sims[h].k.removed && self.removable(h, false) {
+                gone.push((k, h));
+            }
+        }
+        self.take(&gone);
+    }
+
     /// The job a client's stream goes on with: the table's lookup by key, through the kernel's
     /// `bound` (the shell's `bound`).
     fn bound(&self, cl: &Client) -> Option<usize> {
@@ -735,6 +935,7 @@ impl Model for Jobs {
             table: kernel::Table::default(),
             sims: Vec::new(),
             pending: Vec::new(),
+            killing: None,
             clients: vec![
                 Client {
                     st: Cl::Idle,
@@ -811,6 +1012,20 @@ impl Model for Jobs {
             if sim.desc {
                 out.push(A::DescDies(i));
             }
+            if sim.sup == Sup::Unstarted && !sim.start_dropped {
+                out.push(A::Supervise(i));
+            }
+            if self.leaves {
+                if !sim.k.removed
+                    && (sim.k.phase == Phase::Spawning
+                        || (sim.sup == Sup::Unstarted && !sim.start_dropped))
+                {
+                    out.push(A::LeaveStart(i));
+                }
+                if (sim.shell || sim.desc) && !sim.stuck {
+                    out.push(A::Stuck(i));
+                }
+            }
             match sim.sup {
                 Sup::Wait if !sim.shell => out.push(A::Notice(i)),
                 Sup::Reported if !sim.desc => out.push(A::Notice(i)),
@@ -826,19 +1041,33 @@ impl Model for Jobs {
         }
         for scope in 0..self.scopes {
             for id in 0..self.ids {
-                out.push(A::Keep(scope, id));
-                out.push(A::Seen(scope, id));
-                for v in 0..3 {
-                    out.push(A::Patch(scope, id, v));
+                // `LEAVES` holds the operations that wait; what these do is the other runs' to check.
+                if !self.leaves {
+                    out.push(A::Keep(scope, id));
+                    out.push(A::Seen(scope, id));
+                    for v in 0..3 {
+                        out.push(A::Patch(scope, id, v));
+                    }
+                    out.push(A::Read(scope, id));
                 }
-                out.push(A::Read(scope, id));
                 out.push(A::Signal(scope, id));
                 out.push(A::Remove(scope, id));
                 if self.slow && s.pending.is_empty() {
                     out.push(A::SlowRemove(scope, id));
                 }
                 for remove in [false, true] {
-                    out.push(A::Kill { scope, id, remove });
+                    if !self.leaves {
+                        out.push(A::Kill { scope, id, remove });
+                    } else if s.killing.is_none() {
+                        out.push(A::TermKill {
+                            id,
+                            remove,
+                            wipe: false,
+                        });
+                    }
+                }
+                if self.rest_delete && s.killing.is_none() {
+                    out.push(A::TermDelete(id));
                 }
                 if self.marks {
                     for target in 0..self.max_jobs {
@@ -874,13 +1103,29 @@ impl Model for Jobs {
                     }
                 }
             }
-            out.push(A::Wipe { scope });
+            if !self.leaves {
+                out.push(A::Wipe { scope });
+            } else if s.killing.is_none() {
+                out.push(A::TermKill {
+                    id: 0,
+                    remove: true,
+                    wipe: true,
+                });
+            }
             if self.slow && s.pending.is_empty() {
                 out.push(A::SlowWipe { scope });
             }
         }
         if !s.pending.is_empty() {
             out.push(A::TakePending);
+        }
+        if let Some(k) = &s.killing {
+            if !k.escalated {
+                out.push(A::Escalate);
+            } else if s.answerable(k) {
+                out.push(A::Answer);
+            }
+            out.push(A::LeaveKill);
         }
         if self.term {
             for (i, sim) in s.sims.iter().enumerate() {
@@ -975,6 +1220,10 @@ impl Model for Jobs {
                     want_notify: false,
                     want_seen: 0,
                     stop_asked: false,
+                    start_dropped: false,
+                    stuck: false,
+                    kill_accepted: false,
+                    survivor: false,
                 });
                 s.table.insert(k, h);
                 if let Some(c) = client {
@@ -1067,6 +1316,10 @@ impl Model for Jobs {
                             want_notify: false,
                             want_seen: 0,
                             stop_asked: false,
+                            start_dropped: false,
+                            stuck: false,
+                            kill_accepted: false,
+                            survivor: false,
                         });
                         if let Some(old) = s.table.get(&key(scope, id))
                             && !s.sims[old].k.removed
@@ -1138,8 +1391,12 @@ impl Model for Jobs {
                 }
                 sim.shell = true;
                 sim.desc = true;
-                sim.pumps = true;
-                sim.sup = Sup::Wait;
+                if self.split_spawn {
+                    sim.sup = Sup::Unstarted;
+                } else {
+                    sim.sup = Sup::Wait;
+                    sim.pumps = true;
+                }
                 if let Act::Kill { .. } = act {
                     // S1: the spawn answers the stop it owed: the group and everything carrying its mark die.
                     sim.shell = false;
@@ -1170,6 +1427,57 @@ impl Model for Jobs {
                     }
                 }
             }
+            A::Supervise(i) => {
+                s.sims[i].sup = Sup::Wait;
+                s.sims[i].pumps = true;
+            }
+            A::LeaveStart(i) => {
+                if s.sims[i].k.phase == Phase::Spawning {
+                    // Not spawned: `ClaimGuard` takes the row, whoever owns the operation.
+                    let k = key(s.sims[i].scope, s.sims[i].id);
+                    s.take(&[(k, i)]);
+                } else if HANDLER_OWNED {
+                    s.sims[i].start_dropped = true;
+                }
+            }
+            A::TermKill { id, remove, wipe } => s.term(id, wipe, remove, false),
+            A::TermDelete(id) => s.term(id, false, true, true),
+            A::Escalate => {
+                let mut k = s.killing.take()?;
+                for &h in &k.targets {
+                    if !s.sims[h].stuck {
+                        s.sims[h].shell = false;
+                        s.sims[h].desc = false;
+                        s.sims[h].fg = false;
+                    }
+                }
+                k.escalated = true;
+                s.killing = Some(k);
+            }
+            A::Answer => {
+                let k = s.killing.take()?;
+                for &h in &k.targets {
+                    if s.sims[h].alive() {
+                        s.sims[h].survivor = true;
+                    }
+                }
+                for &h in &k.owed {
+                    let x = &mut s.sims[h];
+                    if !x.k.ended() && !x.k.removed {
+                        x.survivor = true;
+                    }
+                }
+                if k.remove {
+                    s.remove_named(k.named);
+                }
+            }
+            A::LeaveKill => {
+                // `owned_op` runs it on; a handler's own future is dropped with the client.
+                if HANDLER_OWNED || s.killing.as_ref()?.rest_delete {
+                    s.killing = None;
+                }
+            }
+            A::Stuck(i) => s.sims[i].stuck = true,
             A::ShellDies(i) => s.sims[i].shell = false,
             A::DescDies(i) => s.sims[i].desc = false,
             A::Notice(i) => {
@@ -1585,6 +1893,10 @@ impl Model for Jobs {
                 } else if !matches!(sim.k.term, Term::Open { .. }) {
                     sim.handle = false;
                 }
+                if how == Recovery::Adopt && sim.sup == Sup::Unstarted {
+                    sim.sup = Sup::Wait;
+                    sim.pumps = true;
+                }
             }
             A::Disconnect(c) => {
                 let cl = s.clients[c].clone();
@@ -1626,7 +1938,22 @@ impl Model for Jobs {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        vec![
+        let mut all = vec![
+            Property::always("O1: every spawned job gets a supervisor", |_, s: &St| {
+                !s.execd_idle()
+                    || s.sims
+                        .iter()
+                        .all(|x| x.k.removed || x.sup != Sup::Unstarted)
+            }),
+            Property::always(
+                "O2: an accepted kill ends its job or reports a survivor",
+                |_, s: &St| {
+                    !s.execd_idle()
+                        || s.sims
+                            .iter()
+                            .all(|x| !x.kill_accepted || x.k.removed || x.k.ended() || x.survivor)
+                },
+            ),
             Property::always(
                 "J1: a start never replaces a job in the table",
                 |_, s: &St| s.bad & V_J1 == 0,
@@ -1780,7 +2107,7 @@ impl Model for Jobs {
             ),
             Property::always(
                 "K3: a retry of a keyed start whose job is in the table answers it, and a fresh key on a free id starts",
-                |m, s: &St| {
+                |m: &Jobs, s: &St| {
                     let retry = s.table.all().iter().all(|((sc, idn), h)| {
                         s.sims[*h].idem.is_none_or(|(kk, spec)| {
                             s.table.begin(sc, idn, Some(&key_name(kk)), &digest(spec))
@@ -1850,7 +2177,19 @@ impl Model for Jobs {
                         .all(|x| x.k.alive() == Alive::No || x.k.pgid() != 0)
                 },
             ),
-        ]
+        ];
+        if self.leaves {
+            // O1 and O2 judge states where execd is idle: these show such states are reached with a kill done.
+            all.push(Property::sometimes(
+                "reach: a killed job ends and execd is idle",
+                |_, s: &St| s.execd_idle() && s.sims.iter().any(|x| x.kill_accepted && x.k.ended()),
+            ));
+            all.push(Property::sometimes(
+                "reach: a kill reports a survivor",
+                |_, s: &St| s.sims.iter().any(|x| x.survivor),
+            ));
+        }
+        all
     }
 }
 
@@ -1862,10 +2201,40 @@ fn check(m: Jobs) {
         checker.unique_state_count()
     );
     for p in m.properties() {
-        if let Some(path) = checker.discovery(p.name) {
-            panic!("`{}` is red:\n{:#?}", p.name, path.into_actions());
+        match (p.expectation, checker.discovery(p.name)) {
+            (Expectation::Sometimes, None) => panic!("`{}` is never reached", p.name),
+            (Expectation::Sometimes, Some(_)) | (_, None) => {}
+            (_, Some(path)) => panic!("`{}` is red:\n{:#?}", p.name, path.into_actions()),
         }
     }
+}
+
+/// Every property holds with clients that leave: execd's job operations are not the handler's to drop.
+#[test]
+fn faithful_leaves() {
+    check(LEAVES);
+}
+
+/// A finding, not a property that holds: a REST `DELETE` still runs in its request's handler (`rest/jobs.rs`
+/// calls `jobs::delete_job` itself), so a client that leaves during its grace leaves an accepted kill undone.
+/// When `DELETE` runs on a task of its own, this test and its source check fail: move it into
+/// `faithful_leaves`.
+#[test]
+fn finding_a_rest_delete_is_still_handler_owned() {
+    assert!(
+        include_str!("../src/rest/jobs.rs").contains("jobs::delete_job(&call.ctx"),
+        "DELETE no longer calls delete_job from its handler: make the model own it too"
+    );
+    let name = "O2: an accepted kill ends its job or reports a survivor";
+    let checker = LEAVES_DELETE
+        .checker()
+        .finish_when(stateright::HasDiscoveries::AnyOf([name].into()))
+        .spawn_bfs()
+        .join();
+    let path = checker
+        .discovery(name)
+        .expect("O2 is red for a REST DELETE");
+    println!("O2 counterexample: {:?}", path.into_actions());
 }
 
 /// Every property holds over every interleaving: one scope reusing its id after a removal ...
@@ -2199,10 +2568,32 @@ fn patch_signal_and_stop_say_what_they_did() {
     feature = "mut_patch_drops_notify",
     feature = "mut_stop_ignores_mark",
     feature = "mut_refusal_reason_swapped",
-    feature = "mut_stop_owed_dropped"
+    feature = "mut_stop_owed_dropped",
+    feature = "mut_op_in_handler"
 ))]
 #[test]
 fn the_mutation_turns_its_property_red() {
+    if cfg!(feature = "mut_op_in_handler") {
+        // Two properties of one path: each must be red on its own.
+        for name in ["O1: ", "O2: "] {
+            let p = LEAVES
+                .properties()
+                .into_iter()
+                .find(|p| p.name.starts_with(name))
+                .unwrap()
+                .name;
+            let checker = LEAVES
+                .checker()
+                .finish_when(stateright::HasDiscoveries::AnyOf([p].into()))
+                .spawn_bfs()
+                .join();
+            let path = checker
+                .discovery(p)
+                .unwrap_or_else(|| panic!("`{p}` did not go red"));
+            println!("red: `{p}` {:?}", path.into_actions());
+        }
+        return;
+    }
     let property =
         if cfg!(feature = "mut_start_overwrites") || cfg!(feature = "mut_key_held_starts") {
             "J1: "
@@ -2426,6 +2817,19 @@ fn production_calls_the_kernel() {
         "the claim is given to the kernel before it is written"
     );
     assert!(intent < spawn, "the claim is saved after the spawn");
+    // LEAVES assumes: a job operation runs on a task of its own, and a start can be called off only before
+    // its spawn.
+    assert!(
+        prod.contains("owned_op(ctx, req, job).await"),
+        "job operations no longer run on tasks of their own"
+    );
+    let commit = prod
+        .find("committed.store(true")
+        .expect("a start's point of no return");
+    assert!(
+        commit > intent && commit < spawn,
+        "a start is committed somewhere other than just before its spawn"
+    );
     // The table is the kernel's verified storage, not a map of the shell's.
     assert!(!prod.contains("HashMap<Key"), "jobs.rs keeps its own map");
     // No decision of the job's life is made outside the kernel: its state is only written there.
