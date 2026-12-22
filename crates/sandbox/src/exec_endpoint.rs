@@ -412,7 +412,7 @@
 //! its docs name no kill for one command, so an adapter kills the process group itself).
 //!
 //! [`conformance::verify`] checks it: a held job's
-//! live output and end, a dropped hold killing an unkept job (measured on the far side), a kept job
+//! live output and end, a dropped hold killing an unvouched job (measured on the far side), a kept job
 //! surviving its hold and reading back from an offset (read and attach), `kill` reaching a job that
 //! ignores `SIGTERM`, a job's `signal` told from an exit of 128 + S, `list`/`wipe` staying inside
 //! their scope, a job's stderr told from its stdout (`JOBS_STREAMS`), a command's own `env` (`EXEC_ENV`),

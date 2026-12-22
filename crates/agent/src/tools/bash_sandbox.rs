@@ -193,7 +193,7 @@ pub(crate) async fn run(
 
 /// A held foreground command has run for [`exec_notify::keep_gate::KEEP_AFTER_MS`]: hand it to the
 /// sandbox so that it outlives its stream (a replica that is reaped or redeployed closes every
-/// stream it holds, and a held, unkept job dies with its stream). It has no number: it is nobody's
+/// stream it holds, and a held, unvouched job dies with its stream). It has no number: it is nobody's
 /// job, so it ends by its own exit, by an explicit kill (its call being cancelled drops the
 /// job, which runs [`kill_hook`]), or with its session (`wipe`, or the sandbox's own end); a
 /// reopen that finds it kills it ([`Reattached::stale`]). If the keep fails the command stays

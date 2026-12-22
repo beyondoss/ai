@@ -83,8 +83,8 @@
 //! `CRASHES` is `LEAVES_DELETE` with execd dying at any step (`A::RestartAll`, `A::SpawnCrash`), so also while an
 //! owned operation (`jobs::owned`) is still finishing, and with two stops of one job in flight. A stop that execd
 //! died before answering was never accepted: nothing is owed for it. The jobs are fenced: a restart kills the
-//! cgroup of a job the ledger does not give back (`orphan_action`). An unfenced host is not modelled, and P1 is
-//! false there for an unkeyed start cut between its spawn and its save (`docs/PROMISES.md`).
+//! cgroup of a job the ledger does not give back (`orphan_action`). Of an unfenced host only the cut between an
+//! unkeyed start's spawn and its save is checked (F6, its own test).
 //! Not covered of a crash: the ledger is the table (a save that is late or fails is not modelled), and a
 //! `remove` or `wipe` is one step here unless it is a kill's.
 //!
@@ -708,6 +708,18 @@ impl St {
                 }
                 continue;
             }
+            // A start with no group is in the ledger only if it wrote its intent: a keyed one's claim, or an
+            // unfenced one's row (F6).
+            let unsaved = sim.k.phase == Phase::Spawning
+                && sim.idem.is_none()
+                && !kernel::fence::unnamed_intent(false, fenced);
+            if unsaved {
+                kernel::step(&mut sim.k, Ev::Taken);
+                if fenced {
+                    sim.sweep_fence();
+                }
+                continue;
+            }
             let (mut state, how, sweep) = kernel::recover(
                 sim.k.clone(),
                 sim.alive(),
@@ -715,6 +727,13 @@ impl St {
                 0,
                 sim.idem.is_some(),
             );
+            if sweep == Sweep::KillMarked {
+                // The kernel's action: the shell kills what carries the intent's mark. Whether a process of the
+                // claim lives is the environment's fact (`SpawnCrash` left one); the kill is only what the kernel
+                // asked for.
+                sim.shell = false;
+                sim.desc = false;
+            }
             if how == Recovery::Drop {
                 // Never saved (it was spawning): the spawn died with the process. A keyed one's process may
                 // exist: the claim is gone, so the next start of its key would spawn it again.
@@ -724,13 +743,6 @@ impl St {
                     sim.sweep_fence();
                 }
                 continue;
-            }
-            if sweep == Sweep::KillMarked {
-                // The kernel's action: the shell kills what carries the intent's mark. Whether a process of the
-                // claim lives is the environment's fact (`SpawnCrash` left one); the kill is only what the kernel
-                // asked for.
-                sim.shell = false;
-                sim.desc = false;
             }
             if how == Recovery::Adopt {
                 sim.sup = if sim.shell {
@@ -2365,11 +2377,10 @@ fn the_mutation_turns_crashes_red() {
     println!("red: `{name}` {:?}", path.into_actions());
 }
 
-/// A known gap, unfixed (`docs/PROMISES.md`, P1): on a host where no cgroup can be made, execd dying between
-/// an unkeyed job's spawn and its save leaves the process running and unlisted. No row was written for it and
-/// nothing else names it. When this is fixed, this test fails: turn it into the property holding.
+/// F6, K11: on a host where no cgroup can be made, execd dying between an unkeyed job's spawn and its save kills
+/// the process at the restart: the intent row names it. Red under `mut_unfenced_start_unnamed`.
 #[test]
-fn an_unfenced_unkeyed_start_cut_off_is_left_running() {
+fn an_unfenced_unkeyed_start_cut_off_is_killed_at_the_restart() {
     let unfenced = Jobs {
         fenced: false,
         ..CRASHES
@@ -2393,8 +2404,11 @@ fn an_unfenced_unkeyed_start_cut_off_is_left_running() {
         .into_iter()
         .find(|p| p.name.starts_with("P1: "))
         .unwrap();
-    assert!(s.sims[0].alive() && s.table.all().is_empty());
-    assert!(!(p1.condition)(&unfenced, &s), "the gap is closed");
+    assert!(s.table.all().is_empty());
+    assert_eq!(
+        (p1.condition)(&unfenced, &s),
+        !cfg!(feature = "mut_unfenced_start_unnamed")
+    );
 }
 
 /// Every property holds over every interleaving: one scope reusing its id after a removal ...
@@ -2922,6 +2936,7 @@ fn production_calls_the_kernel() {
         "kernel::closes(",
         "kernel::write_gate(",
         "kernel::fence::is_fenced(",
+        "kernel::fence::unnamed_intent(",
         "kernel::resizable(",
         "kernel::size_ok(",
         "kernel::sinks(",

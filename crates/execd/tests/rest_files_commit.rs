@@ -310,8 +310,7 @@ fn body_len(raw: &[u8]) -> usize {
 }
 
 /// More downloads whose clients stop reading than the blocking pool has threads: every other file operation is
-/// still answered. Embedded, with a heartbeat long enough that the kernel does not give up on a peer that
-/// reads nothing (its user timeout is two of them).
+/// still answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn downloads_nobody_reads_hold_no_blocking_thread() {
     use std::sync::Arc;
@@ -327,8 +326,7 @@ async fn downloads_nobody_reads_hold_no_blocking_thread() {
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let mut o = execd::Options::new(dir.path());
-    o.heartbeat = Duration::from_secs(600);
+    let o = execd::Options::new(dir.path());
     let server = execd::serve(beyond_test_support::ports::tokio_listener().await, o).unwrap();
     let addr = server.local_addr();
     let big = dir.path().join("big");
@@ -436,6 +434,29 @@ async fn a_download_that_stops_being_read_is_cut_off_and_a_slow_one_is_not() {
         }
     }
     assert!(started.elapsed() > Duration::from_millis(6000));
+    assert_eq!(body_len(&all), SIZE);
+}
+
+/// A client that pauses is not a vanished one: with the window closed far past two heartbeats (here 2 s), a
+/// download still arrives whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_paused_past_the_vanished_peer_bound_arrives_whole() {
+    const SIZE: usize = 16 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = execd::Options::new(dir.path());
+    o.heartbeat = Duration::from_secs(1);
+    let server = execd::serve(beyond_test_support::ports::tokio_listener().await, o).unwrap();
+    let big = dir.path().join("big");
+    std::fs::write(&big, vec![b'd'; SIZE]).unwrap();
+    let mut s = download(server.local_addr(), &big).await;
+    let mut all = vec![0u8; 4096];
+    s.read_exact(&mut all).await.unwrap();
+    // The pause is what is tested: far past the bound, far inside the download's own idle time.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::timeout(Duration::from_secs(60), s.read_to_end(&mut all))
+        .await
+        .expect("the rest of the body")
+        .expect("reset while paused");
     assert_eq!(body_len(&all), SIZE);
 }
 

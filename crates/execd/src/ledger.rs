@@ -57,6 +57,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::durable;
 use crate::fault::{self, At, Who};
+use crate::job_kernel::persist::{self, Synced, Write};
 use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 
 /// The table, whole: the write every life change made before this crate appended, and still the form a
@@ -215,7 +216,8 @@ pub(crate) struct Kept {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Saved {
-    /// A keyed start's claim, written before its spawn (`idem` is set, `pgid` is 0).
+    /// A start's intent, written before its spawn (`pgid` is 0): a keyed one's claim (`idem` is set), or an
+    /// unfenced start's (F6).
     Spawning,
     Running,
     Exited,
@@ -338,6 +340,8 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        // An unfenced, unkeyed start wrote its intent (F6): saved while it has no group, as a keyed claim is.
+        intent: bool,
         pipes: Option<&str>,
         // A restart already dropped the job's notify target, and no `keep` has given another.
         notify_lost: bool,
@@ -348,8 +352,11 @@ impl Entry {
         }
         let (phase, pgid, code, signal, at, told) = match k.phase {
             // A keyed start's intent is saved before the spawn, so a crash before the group's save leaves a claim a
-            // restart can answer (K9). An unkeyed start with no group is not saved (R4).
-            Phase::Spawning if idem.is_some() => (Saved::Spawning, 0, None, None, None, None),
+            // restart can answer (K9); an unfenced one's too, so its process can be found (K11). Any other start
+            // with no group is not saved (R4).
+            Phase::Spawning if idem.is_some() || intent => {
+                (Saved::Spawning, 0, None, None, None, None)
+            }
             Phase::Spawning => return None,
             Phase::Running { pgid } => (Saved::Running, pgid, None, None, None, None),
             Phase::Exited { pgid, code, signal } => {
@@ -428,7 +435,7 @@ impl Entry {
     pub fn unended(mut self) -> Self {
         if self.phase == Saved::Ended {
             self.phase = Saved::Running;
-            self.code = self.code.filter(|&c| c != crate::job_kernel::LOST_CODE);
+            self.code = self.code.and_then(persist::unended_status);
             self.signal = self.signal.filter(|_| self.code.is_some());
             (self.at, self.told) = (None, None);
         }
@@ -545,7 +552,7 @@ fn sync_loop(dir: &Path, syncs: &Syncs, asked: &mpsc::Receiver<()>) {
     // The directory's own name, once: a ledger whose directory vanished is no ledger.
     let mut own_name = false;
     while asked.recv().is_ok() {
-        if cfg!(feature = "mut_ledger_sync_skipped") {
+        if !persist::sync_runs() {
             continue;
         }
         let pass = std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
@@ -566,14 +573,15 @@ fn sync_loop(dir: &Path, syncs: &Syncs, asked: &mpsc::Receiver<()>) {
         });
         let r = std::panic::catch_unwind(pass)
             .unwrap_or_else(|_| Err(std::io::Error::other("the sync panicked")));
-        match r {
-            // A failure whose rewrite has not been taken up yet is not made good by this pass.
-            Ok(()) if !syncs.repair.load(Ordering::Acquire) => {
+        // A pass after a failure whose rewrite has not been taken up yet does not make it good.
+        let repair = syncs.repair.load(Ordering::Acquire);
+        match (persist::sync_verdict(r.is_ok(), repair), r) {
+            (Synced::Durable, _) => {
                 syncs.unsynced.store(false, Ordering::Release);
                 fault::point_blocking(At::LedgerSynced, Who::Path(dir));
             }
-            Ok(()) => {}
-            Err(e) => syncs.sync_lost("cannot sync the jobs ledger", &e),
+            (_, Err(e)) => syncs.sync_lost("cannot sync the jobs ledger", &e),
+            _ => {}
         }
     }
 }
@@ -630,9 +638,12 @@ impl Ledger {
         }
     }
 
-    /// Whether the disk lacks what a failed write or sync held.
+    /// Whether the disk lacks what a failed write or sync held, so it is saved again with no change of any job.
     pub fn unsaved(&self) -> bool {
-        self.syncs.unwritten.load(Ordering::Acquire) || self.syncs.unsynced.load(Ordering::Acquire)
+        persist::retries(
+            self.syncs.unwritten.load(Ordering::Acquire),
+            self.syncs.unsynced.load(Ordering::Acquire),
+        )
     }
 
     /// Until a write or a sync fails: the retry's wake (`jobs::start_ledger_retry`). A failure before this
@@ -763,11 +774,11 @@ impl Ledger {
         let full = !cfg!(feature = "mut_ledger_never_folds")
             && st.bytes + buf.len() as u64 > LOG_MIN.max(st.table);
         st.repair |= self.syncs.repair.swap(false, Ordering::AcqRel);
-        if !framed || forced || st.repair || full {
-            return self.whole(dir, &mut st, false, &rows);
-        }
-        if buf.is_empty() || cfg!(feature = "mut_ledger_append_skipped") {
-            return true;
+        let empty = buf.is_empty() || cfg!(feature = "mut_ledger_append_skipped");
+        match persist::write_way(st.repair, framed, forced, full, empty) {
+            Write::Fold => return self.whole(dir, &mut st, false, &rows),
+            Write::Nothing => return true,
+            Write::Append => {}
         }
         match append(dir, &mut st, &buf) {
             Ok(false) => {}
@@ -906,11 +917,7 @@ impl Ledger {
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
         // appending after the fragment would leave every later record unreadable behind it.
-        st.repair = if cfg!(feature = "mut_ledger_appends_past_tail") {
-            unreadable
-        } else {
-            rows.repair || unreadable
-        };
+        st.repair = persist::load_repair(rows.repair, unreadable);
         let (rows, saved) = rows.entries();
         // What a restart continues from: at least the mark the files kept and at least the runs of the rows it holds.
         let mut held = Marks::default();

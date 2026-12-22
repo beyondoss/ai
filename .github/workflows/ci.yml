@@ -626,14 +626,14 @@ jobs:
         with:
           tool: nextest
       - name: test
-        run: cargo nextest run -p beyond-execd --locked --profile ci -E 'not binary(=job_model)'
+        run: cargo nextest run -p beyond-execd --locked --profile ci -E 'not (binary(=job_model) | binary(=persist_model))'
         timeout-minutes: 15
       # The job-table model (tests/job_model.rs) explores millions of states (faithful_keyed: 6.7M
       # unique), about ten minutes a test in a debug build: past `ci`'s 180s kill. A release build
       # checks the same model, unchanged, several times faster. It is a pure model of the job-table
       # kernel, so one architecture is enough, and this job runs exactly when that kernel changes.
-      - name: job-table model (release)
-        run: cargo nextest run -p beyond-execd --locked --release --profile ci-model -E 'binary(=job_model)'
+      - name: job-table and ledger models (release)
+        run: cargo nextest run -p beyond-execd --locked --release --profile ci-model -E 'binary(=job_model) | binary(=persist_model)'
         # A cold cache spends 18 of these minutes compiling.
         timeout-minutes: 45
       - name: report flaky model tests

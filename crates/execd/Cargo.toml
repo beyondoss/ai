@@ -107,7 +107,11 @@ mut_fence_kill_group_only = []
 mut_file_commit_ignores_if_match = []
 mut_lock_ignores_descendants = []
 # `file_kernel::archive_replays` replays a journal whose stage is gone (K5; `tests/file_commit_model.rs` goes red).
+mut_archive_retire_trusts_unsynced = [] # an upload is over once its stage or record is gone, synced or not (`tests/file_commit_model.rs`)
 mut_archive_replay_ignores_stage = []
+mut_unfenced_start_unnamed = [
+  "beyond-execd-jobs/mut_unfenced_start_unnamed",
+] # an unkeyed start with no cgroup writes nothing before its spawn
 # A later request passes an earlier waiter it conflicts with (K5c; `tests/file_commit_model.rs`).
 mut_lock_overtakes = []
 # The job ops `read`, `keep`/`seen`, `kill` and the REST routes over them skip the mark guard (a stale mark acts on the replacement).
@@ -457,7 +461,9 @@ mut_journal_punches_while_broken = [] # the spool's bytes are returned although 
 mut_ring_read_inline = [] # a read of a chunk on disk runs on the runtime's thread (`tests/faults.rs`)
 mut_tail_write_inline = [] # a job's output batch is written on the runtime, one round at a time (the path #744 removed)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
-mut_ledger_no_retry = [] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
+mut_ledger_no_retry = [
+  "beyond-execd-jobs/mut_ledger_no_retry",
+] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
 mut_job_holds_spool = [] # a job's output goes straight to its spool files, which it can truncate (`crates/execd-sim-run`, catalogue R3)
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
@@ -465,14 +471,38 @@ mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, t
 mut_ledger_never_folds = [] # the log is never folded back into the table: it grows without bound
 mut_ledger_trusts_checksum = [] # a record is applied whether or not its checksum matches
 mut_ledger_ignores_base = [] # a log is applied to whatever table is there, not the one it names
-mut_ledger_appends_past_tail = [] # a log whose last record was cut short is appended to, not folded
+mut_ledger_appends_past_tail = [
+  "beyond-execd-jobs/mut_ledger_appends_past_tail",
+] # a log whose last record was cut short is appended to, not folded
 mut_ledger_append_skipped = [] # a life change's record never reaches the log
-mut_ledger_sync_skipped = [] # a change of the ledger is never synced: a machine crash loses it
-mut_end_before_output_synced = [] # a job is saved as ended before its output is synced
+mut_ledger_appends_after_restart = [
+  "beyond-execd-jobs/mut_ledger_appends_after_restart",
+] # a restart appends to the log it read
+mut_ledger_appends_after_failure = [
+  "beyond-execd-jobs/mut_ledger_appends_after_failure",
+] # a log a write or sync failed on is appended to
+mut_ledger_sync_clears_debt = [
+  "beyond-execd-jobs/mut_ledger_sync_clears_debt",
+] # a later sync pass clears a failure nothing has rewritten
+mut_unvouched_output_ended = [
+  "beyond-execd-jobs/mut_unvouched_output_ended",
+] # an output whose sync failed is vouched for again
+mut_ledger_sync_skipped = [
+  "beyond-execd-jobs/mut_ledger_sync_skipped",
+] # a change of the ledger is never synced: a machine crash loses it
+mut_end_before_output_synced = [
+  "beyond-execd-jobs/mut_end_before_output_synced",
+] # a job is saved as ended before its output is synced
 mut_end_waits_for_output_sync = [] # a job's end is announced only once its output is synced
-mut_recover_drops_announced_status = [] # a restart before an ended job's sync loses the exit status already announced
-mut_recover_trusts_unsynced_status = [] # an end announced before a machine crash keeps its status over output that did not survive
-mut_recover_saves_before_output_synced = [] # a restart saves a job it found over before its output is synced
+mut_recover_drops_announced_status = [
+  "beyond-execd-jobs/mut_recover_drops_announced_status",
+] # a restart before an ended job's sync loses the exit status already announced
+mut_recover_trusts_unsynced_status = [
+  "beyond-execd-jobs/mut_recover_trusts_unsynced_status",
+] # an end announced before a machine crash keeps its status over output that did not survive
+mut_recover_vouches_found_over = [
+  "beyond-execd-jobs/mut_recover_vouches_found_over",
+] # a restart records as ended a job it found over
 mut_output_sync_unlocked = [] # an ended job's output sync lets go of the output, so a removal deletes the files under it (`tests/ledger_durability.rs`)
 mut_output_sync_holds_disk_turn = [] # an ended job's output sync holds a disk writer's turn, which a start waits for
 # A job whose group is gone reads as ended without the scan, whatever still carries its mark
@@ -577,6 +607,12 @@ sha2 = "0.10"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 
+# The hardware SHA-256 compression on arm64, where `sha2` 0.10 hashes in software without it (x86 detects
+# SHA-NI by itself). A read hashes the whole file for its ETag before the first byte: at 16 MiB, 44 ms
+# without and 12 ms with.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 # Permutation models of the admission counter (`src/admit.rs`); only under `--cfg beyond_loom`
 # (`mise run test:loom`).
 [target.'cfg(beyond_loom)'.dependencies]
@@ -596,6 +632,8 @@ jsonschema.workspace = true
 openapiv3 = "2"
 # `tests/points.rs` reads the source as tokens.
 proc-macro2 = "1"
+# A test drops every packet to a socket (a BPF filter): a peer gone without a FIN, with no privilege.
+socket2 = { version = "0.6", features = ["all"] }
 # The job table's model: `tests/job_model.rs` runs `job_kernel`, the function production calls.
 stateright = "0.31.0"
 tempfile = "3"

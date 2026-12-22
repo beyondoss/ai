@@ -196,6 +196,11 @@ idle time: at 60 s, about 1 KiB a second in the worst case. The measure
 is the connection's: on HTTP/2 another stream's progress keeps a stalled one waiting. Uploads need none of this: their idle time
 restarts on every read of the body (on HTTP/2, every `DATA` frame).
 
+The idle time is the only bound on a download whose client is there and takes nothing. A client that is gone is dropped
+sooner, as on any answer ("A vanished peer, and a slow one").
+
+The ETag hashes the whole file before the first byte, so a read's first byte waits for it: `sha2`'s `asm` feature on arm64.
+
 ### Archive (`rest/archive.rs`, K5)
 
 `GET /v1/files/archive?path=` runs `tar -cf -` as the run-as identity (`command` in `archive/journal.rs` wraps through `RunAs::wrap`, as
@@ -230,14 +235,16 @@ killed and an HTTP/1.1 connection closed. On any other exit the held tail is dro
    twice is the same as once), stopping at the first that fails.
 
 **An upload ends once** (`journal::finish`), applied or failed: the stage is renamed to `<stage>.done` (its parent fsynced), removed,
-and then the record removed; only then is the client answered and the lock released. A failed apply (`507 disk_full`, `500`, `403`)
+and then the record removed; only then is the client answered and the lock released. Where the rename or its sync failed, the
+record's removal is synced instead (`file_kernel::archive_over`): otherwise a power loss brings back both, and the next start would
+run an upload already answered. Until one of the two is on disk the path stays locked. A failed apply (`507 disk_full`, `500`, `403`)
 is over: there is no rollback (a `mv -T` replace cannot be undone) and nothing applies the rest later. Its error carries `applied` and
 `not_applied`, the target paths in step order, read from the disk before the stage goes (a directory stands for everything under it;
 the first of `not_applied` failed, and on another filesystem it may be partly written).
 
 **Only a crash leaves an apply for the next start.** `archive::recover` (before the first request) takes each record's lock and runs
 its steps only if it has them **and its stage is still there** (`file_kernel::archive_replays`; `tests/file_commit_model.rs` models
-the end of an upload against crashes and a record that cannot be removed). So:
+the end of an upload against deaths of execd, power losses and failed renames, removals and syncs). So:
 
 | execd dies or a step fails                                                                                                   | a restart                                                                                  |
 | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -300,9 +307,26 @@ first.
 `execd_wire::beat_ms` (W1b, proven in Verus) decides: 1 to 240 s is the client's, anything else (absent, 0, negative, not an integer,
 over 240) is `Options::heartbeat`. It rides on `Request::beat` to the one-shot envelope, the stream and a job's stream. 240 s is below the
 gateway's 295 s, the edge's 300 s and the load balancer's 350 s; the front lengthens its own stall limit for the request. A longer
-interval means a vanished client is noticed later by the heartbeat write, so the 10 s bound below holds only at the default
-(`TCP_USER_TIMEOUT` stays twice `Options::heartbeat`: it counts unacknowledged data, so a frame sent after a long interval is still
-dropped within 10 s of going unacknowledged).
+interval means a vanished client is noticed later: the heartbeat write is what gives it something not to acknowledge.
+
+**A vanished peer, and a slow one** (`http::peer_lost`, every answer, HTTP/1.1 and HTTP/2). A **disconnect** is the client
+closing or resetting the connection, or a peer that is gone without saying so: for two `Options::heartbeat`s (10 s) the
+kernel has been retransmitting to it, or probing its closed window, with nothing answered. A client that is alive and reads
+slowly, or pauses, answers the probes, and is not disconnected. `TCP_USER_TIMEOUT` is not set: Linux counts it while the
+window is closed, answered or not, so it reset live clients (10 kB/s with default buffers, after about 13 s; a paused
+`| less` killed its command). execd reads the two counters from the socket's row in `/proc/net/tcp{,6}`: `retrnsmt`, cleared
+by any new acknowledgement, and `timeout`, the probes out, cleared by any answer. It looks every half heartbeat from a write
+until everything written is acknowledged, from one read of the table shared by all connections, and closes a lost peer with a
+reset.
+
+- A peer that is there and takes none of what it is owed for an hour (`http::NOTHING_TAKEN`, by bytes acknowledged)
+  is disconnected too, logged `kind=peer_idle`; a download's idle time is shorter and cuts first. Of the whole
+  connection: an HTTP/2 client that reads its socket and never one stream is not covered.
+- A peer that vanishes with its window already closed is noticed at the next probe, then two heartbeats later. The kernel
+  doubles the probe interval up to two minutes, so after a long pause that is the delay.
+- A receiver that shrinks its window under bytes in flight is retransmitted to with nothing acknowledged while it is there,
+  and is dropped as it was before.
+- Once a finished answer's connection is closed, what is left in the socket is under the kernel's rules for orphans.
 
 **A long command's answer starts early.** A command that answers within one heartbeat (`Options::heartbeat`, 5 s) gets
 its answer as ever, status included. One still running then gets `200` headers at that first silence and one space per
@@ -403,7 +427,11 @@ _The restart (K9, K11)._ A restart that finds an intent with no group (a crash b
 returns the action `Sweep::KillMarked`, whatever the OS saw: the shell kills every process carrying the intent's mark (`proc::job_members`
 then `SIGKILL`, looking again until a pass finds none), because the spawn may have happened and nobody can find those processes by a group.
 A process between its fork and its exec carries execd's environment and not the mark yet; the repeated look catches it once it execs.
-The retry replays the lost job (`started` is `0`: there is no group), and no restart sequence runs the command twice. An unkeyed start with no group is still not saved (R4).
+The retry replays the lost job (`started` is `0`: there is no group), and no restart sequence runs the command twice. An unkeyed start with no group is not saved (R4), except where no cgroup could be made for it
+(`job_kernel::fence::unnamed_intent`, F6): there nothing else would name the process, so its row is written (not synced: a
+machine crash kills the process too) before the spawn. A restart kills what carries its mark and drops the row: the start was
+never answered. A host with cgroups writes nothing extra; its sweep finds the process (F5). A disk that refuses that row does not
+refuse the start.
 
 _The replay's wait (K14, K15)._ A replay that arrives while the original is still spawning polls for its group; what each poll answers
 (`replay_poll`: answer, wait, or refuse with `500` "the job did not start") is the kernel's, over the group, whether the job ended, whether it was removed
@@ -659,9 +687,9 @@ Each of the three costs that scales with the table is answered here:
     (`a_write_that_overlaps_a_sweep_loses_nothing`). The lock is still what a fold needs exclusively.
   - **The write that must leave the table whole still does.** A retention sweep's one pass is `save_whole` (a fold): the file
     is the table and the log is empty, so the ledger-then-unlink order of the retention and its crash test
-    (`a_crash_after_the_ledger_write_leaves_no_spool_behind`) are unchanged. A restart's write is an ordinary change — one
-    record for what recovery changed, or nothing — except into a log a crash left torn, which is folded instead of appended
-    to, so the torn tail is repaired (`a_record_cut_short_is_dropped_and_the_log_folded`).
+    (`a_crash_after_the_ledger_write_leaves_no_spool_behind`) are unchanged. A restart's write is a fold too: it never
+    appends to the log it read ("What a machine crash keeps"), which also repairs a torn tail
+    (`a_record_cut_short_is_dropped_and_the_log_folded`).
   - **No version to serve.** A sandbox gets the binary it was built for, so the ledger owes no older execd anything and
     there is no compatibility flag to keep. `execd-jobs.json` keeps the version-1 shape and the log names it by length and
     checksum because those are the cheap whole-table form and the fold's identity check, not because a rollback reads them; the
@@ -959,20 +987,33 @@ Waiting for the sync before the announcement cost every job's end that much (p50
 and the agent runs each foreground command as a held job. The sync holds the output's files (`Output::files`), not its
 lock: reads go on, and a removal or the retention unlinks only after it. The retention leaves a job being synced.
 
-**A job a restart finds over** (its processes died while no execd watched them) has output no one synced. The server
-answers that it ended at once and takes the same two steps.
+**A job a restart finds over** (its processes died while no execd watched them, or the one that did died before its row
+said ended) has output nothing vouches for. The server answers that it ended at once and syncs the output, but **no row
+says it ended** (`persist::found_over_unvouched`): the dead execd may have seen a sync of it fail, and after a failed
+`fsync` another one succeeds and writes nothing. So a machine crash later brings it back as lost (`-1`), whatever status
+its row carried, with the output the sync could put down.
 
 **A failed sync is loud.** It is logged at error with a running count (`Handle::save_failures`). The ledger's is retried
 by the one retry that retries a failed write ("A ledger write that fails is retried"): the next attempt rewrites the whole table,
 never syncs the same pages again (Linux may drop what a failed `fsync` could not write), and the ledger is unsaved until
 a pass over the rewrite succeeds. A pass that panics is a pass that failed, and a sync thread that is gone is said at
-every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends.
+every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends, and its
+row never says ended (`persist::says_ended`), so a machine crash says it lost the job instead of answering its status
+over output that is gone.
+
+**A restart writes the table whole before it appends** (`persist::load_repair`): the log it read may have lost pages to a
+sync that failed, which the execd that died had not yet answered with a rewrite, and what is appended behind them never
+reaches the disk.
+
+The order of save, retry, fold, sync and "ended only after its output is synced" is `execd_jobs::persist` (Verus, PS1 to
+PS8). `tests/persist_model.rs` drives those functions through failed writes and syncs and deaths of execd and of the
+machine, and checks that whatever a caller was told reaches the disk or is said lost.
 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
 execd starts (`sync.shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
 `mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
-`mut_recover_trusts_unsynced_status`, `mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and
-`mut_ledger_no_retry`.
+`mut_recover_trusts_unsynced_status`, `mut_recover_vouches_found_over`, `mut_unvouched_output_ended`,
+`mut_ledger_appends_after_restart`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
 
 ### A job's output is kept in files; a shutdown leaves its groups (S1-S5)
 
@@ -1634,7 +1675,7 @@ cold callers. No limit here is invented: each is the spec's, the agent's own, or
 | Callback client               | one `reqwest` client, built on the first attempt, with no idle connection kept                                                                                                                                                                                            | A deployment that never keeps a job with `notify` never builds it. A token never sits on a pooled socket.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | process exit                                                                      | built once                                                                                                                                                                                        |
 | Process groups registered     | one pid per running command or job                                                                                                                                                                                                                                        | The OS bounds how many processes can run (`pids.max`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the command or job ending                                                         | N entries of 4 bytes                                                                                                                                                                              |
 | Children table                | one entry per child execd spawned and has not yet seen exit                                                                                                                                                                                                               | The OS bounds how many processes can run (`pids.max`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the reaper collecting the child                                                   | N entries (a pid and a oneshot sender)                                                                                                                                                            |
-| Connections                   | one task and one socket each, and the requests in flight capped by the next row                                                                                                                                                                                           | The soft `RLIMIT_NOFILE` is raised to the hard limit at start (logged; idempotent). When accept fails with `EMFILE`/`ENFILE` the loop releases a spare descriptor, answers up to 64 waiting connections `503` (`out of file descriptors`) and closes them, then pauses 100 ms; a connection with no complete request head for 60 s is closed (twice the agent's 30 s idle pool timeout); a peer whose data goes unacknowledged for two heartbeat intervals is dropped by the kernel (`TCP_USER_TIMEOUT`).                                                                                                          | the client closing, the head timeout, the user timeout, or a shed                 | bounded by the clients and the descriptor limit                                                                                                                                                   |
+| Connections                   | one task and one socket each, and the requests in flight capped by the next row                                                                                                                                                                                           | The soft `RLIMIT_NOFILE` is raised to the hard limit at start (logged; idempotent). When accept fails with `EMFILE`/`ENFILE` the loop releases a spare descriptor, answers up to 64 waiting connections `503` (`out of file descriptors`) and closes them, then pauses 100 ms; a connection with no complete request head for 60 s is closed (twice the agent's 30 s idle pool timeout); a peer that answers nothing for two heartbeat intervals is dropped (`http::peer_lost`).                                                                                                                                   | the client closing, the head timeout, a lost peer, or a shed                      | bounded by the clients and the descriptor limit                                                                                                                                                   |
 | Requests in flight            | `stream_limit` of the soft `RLIMIT_NOFILE`, or `EXECD_MAX_STREAMS`                                                                                                                                                                                                        | An eighth of the limit (at least 64) stays for the listener, the inotify instance, the ledger, the spare and idle connections; the rest is shared at 4 descriptors a request (measured: 3 a stream or one-shot, 4 a job start; a job that has written a full chunk holds one more, its pack's, and a running job one more for its time index's, `times`; an ended job holds none), never below 1. One past it is answered `503` with `retry-after: 1` and holds nothing; `/livez` is not counted. Admission is one lock over the count and the retirement gate (`src/admit.rs`, `execd_jobs::retire`, loom models) | the request finishing, or its connection going                                    | refused, not queued: a client acts on a 503, an unanswered socket is the bug                                                                                                                      |
 | HTTP/2 streams per connection | 200                                                                                                                                                                                                                                                                       | hyper's default; not set by execd                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | the stream ending                                                                 | as above                                                                                                                                                                                          |
 | Logs                          | one line per request, written when it finishes                                                                                                                                                                                                                            | A stream logs once, when it ends.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | the log sink                                                                      | one short line each                                                                                                                                                                               |
@@ -1642,9 +1683,10 @@ cold callers. No limit here is invented: each is the spec's, the agent's own, or
 
 ### What a stalled client costs
 
-A client that opens a stream and stops reading holds the buffers above for as long as its command lives, and no more: the
-command blocks on a full pipe and writes nothing further. The command's own `timeout_ms` ends it, as does the client closing, and
-the kernel drops a peer that stopped acknowledging after 10 s of unsent heartbeat. (At a client-chosen interval the stream is silent that long between heartbeats; the user timeout is unchanged.) `tests/endpoint.rs` runs a command that
+A client that opens a stream and stops reading holds the buffers above, plus its socket's send buffer, and no more memory: the
+command blocks on a full pipe and writes nothing further. It also holds its connection and one place among the requests in
+flight, so the host never reads execd as idle. `timeout_ms` kills the command, but the stream's last frame still waits to
+be read; after an hour with nothing taken execd closes the connection, which ends all of it as any disconnect does. `tests/endpoint.rs` runs a command that
 writes 256 MiB against a client that never reads and asserts it stalls and stays stalled.
 
 ### How it is tested against a plain process
