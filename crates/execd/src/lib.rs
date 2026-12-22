@@ -59,6 +59,7 @@ mod ring;
 mod rmtree;
 mod runas;
 mod spool;
+mod swap;
 mod tail;
 mod term;
 mod times;
@@ -109,6 +110,7 @@ pub use hyper::HeaderMap;
 pub use proc::become_subreaper;
 pub use runas::{HELPER_FLAG, Resolved, RunAs, helper_main};
 pub use spool::remove_stale_jobs_dirs;
+pub use swap::{LISTENER, Supervised};
 
 /// How long a stop (`SIGTERM`) gives a job's processes to leave after their own `SIGTERM` before
 /// `SIGKILL` (the `grace_ms` default of a job `kill`).
@@ -593,6 +595,8 @@ pub(crate) struct Ctx {
     pub next_seq: AtomicU64,
     /// Requests in flight, server-wide: the sum of every connection's own count.
     pub in_flight: admit::InFlightCount,
+    /// Set for a supervised server ([`Supervised`]): what a handoff drains it by.
+    pub drain: Option<swap::Drain>,
     /// Permits for the [`DISK_WRITERS`] blocking disk jobs at once (see [`Ctx::disk_turn`]).
     pub disk_slots: Arc<tokio::sync::Semaphore>,
     /// Permits for the [`OUTPUT_SYNCS`] ended jobs whose output is being synced (`jobs::sync_output`).
@@ -746,6 +750,8 @@ pub struct Handle {
     accept: tokio::task::JoinHandle<()>,
     reaper: CancellationToken,
     ctx: Arc<Ctx>,
+    /// Set for a supervised server: how its answering of the supervisor ended.
+    superseded: Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
 }
 
 impl Handle {
@@ -766,6 +772,18 @@ impl Handle {
         query: LogsQuery,
     ) -> Result<tokio::sync::mpsc::Receiver<bytes::Bytes>, LogsError> {
         jobs::logs::read(&self.ctx, query)
+    }
+
+    /// Resolves `Ok` once a successor has taken over from this server ([`Supervised`]): call
+    /// [`Self::restart`] and end the process. `Err`: this server can no longer be swapped or serve its
+    /// state directory, so end the process too. Never resolves for a server with no supervisor.
+    pub async fn superseded(&mut self) -> std::io::Result<()> {
+        match &mut self.superseded {
+            Some(rx) => rx
+                .await
+                .unwrap_or_else(|_| Err(std::io::Error::other("the handoff's thread panicked"))),
+            None => std::future::pending().await,
+        }
     }
 
     /// What the server is doing now.
@@ -850,17 +868,17 @@ pub(crate) fn wall_ms() -> u64 {
 /// Serve on `listener`, which the server holds until [`Handle::shutdown`]. Must be called inside a
 /// tokio runtime.
 pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Result<Handle> {
-    let addr = listener.local_addr()?;
+    serve_with(listener, opts, None)
+}
+
+/// No authentication is only for a listener that only this host can reach; two ways to authenticate are a mistake.
+fn refuse_open(addr: &SocketAddr, opts: &Options) -> std::io::Result<()> {
     if opts.bearer.is_some() && opts.authorizer.is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Options::bearer and Options::authorizer are both set: choose one way to authenticate",
         ));
     }
-    // Before any command can be spawned: see `proc::release_signals`.
-    proc::release_signals();
-    let spool = spool::JobsDir::open(opts.jobs_dir.as_deref(), opts.state_dir.as_deref())?;
-    // Fail closed: no authentication is only for a listener that only this host can reach.
     if opts.bearer.is_none()
         && opts.authorizer.is_none()
         && !opts.insecure_no_auth
@@ -874,6 +892,19 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
             ),
         ));
     }
+    Ok(())
+}
+
+fn serve_with(
+    listener: tokio::net::TcpListener,
+    opts: Options,
+    drain: Option<swap::Drain>,
+) -> std::io::Result<Handle> {
+    let addr = listener.local_addr()?;
+    refuse_open(&addr, &opts)?;
+    // Before any command can be spawned: see `proc::release_signals`.
+    proc::release_signals();
+    let spool = spool::JobsDir::open(opts.jobs_dir.as_deref(), opts.state_dir.as_deref())?;
     let scrub = std::env::vars_os()
         .map(|(k, _)| k)
         .filter(|k| k.as_encoded_bytes().starts_with(b"EXECD_"))
@@ -918,6 +949,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         pipes_starting: tokio::sync::Mutex::new(()),
         activity,
         sockets: http::Sockets::default(),
+        drain,
     });
     // The reaper collects every command's exit (see `proc`); it runs before the first can start.
     let reaper = CancellationToken::new();
@@ -950,6 +982,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         accept,
         reaper,
         ctx,
+        superseded: None,
     })
 }
 

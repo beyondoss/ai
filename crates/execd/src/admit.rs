@@ -10,7 +10,7 @@ use loom::sync::Mutex;
 #[cfg(not(beyond_loom))]
 use std::sync::Mutex;
 
-use execd_jobs::retire::{Admit, Intake, Verdict};
+use execd_jobs::retire::{Admit, Intake, Seal, Verdict};
 
 pub struct InFlightCount(Mutex<Intake>);
 
@@ -46,6 +46,21 @@ impl InFlightCount {
 
     pub fn leave(&self) {
         self.with(Intake::leave);
+    }
+
+    /// An admitted request is one its client resumes by cursor, until its [`Self::leave_resumable`].
+    pub fn mark_resumable(&self) {
+        self.with(Intake::mark_resumable);
+    }
+
+    pub fn leave_resumable(&self) {
+        self.with(Intake::leave_resumable);
+    }
+
+    /// SW1, SW2: shut intake for a successor, if nothing would be lost with this process (`held`: what
+    /// only its memory holds beyond the requests).
+    pub fn seal(&self, now: u64, held: u64) -> Seal {
+        self.with(|i| i.seal(now, held))
     }
 
     /// RT1: shut intake and read the other requests in flight, in one step: `(token, others)`.

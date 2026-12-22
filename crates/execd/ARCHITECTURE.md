@@ -16,6 +16,7 @@ variables alone ([Configuration](#configuration)).
 | `src/main.rs`                  | the binary: bearer sources and the environment scrub, fail-closed start, subreaper, signals                                                                                                                                                                                                 |
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
+| `src/swap.rs`                  | replacing the binary under a `beyond-handoff` supervisor: the drain, the seal, the successor's read-only check and its wait for the old process ("Replacing the binary")                                                                                                                    |
 | `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
 | `src/fault.rs`                 | test points (debug builds only): `point` between two steps, `io` and `write` around every effect; see "Test points"                                                                                                                                                                         |
 | `src/fault/table.rs`           | every point by name, the words it obeys and whether a task or a thread waits there                                                                                                                                                                                                          |
@@ -1034,6 +1035,36 @@ execd starts (`sync.shadow`; a process kill keeps the page cache and shows nothi
 `mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
 `mut_recover_trusts_unsynced_status`, `mut_recover_vouches_found_over`, `mut_unvouched_output_ended`,
 `mut_ledger_appends_after_restart`, `mut_output_sync_holds_disk_turn` and `mut_ledger_no_retry`.
+
+### Replacing the binary (`src/swap.rs`, `tests/swap.rs`)
+
+Whoever runs execd may be its `beyond-handoff` supervisor: it holds the listener (named `execd`), sets
+`EXECD_HANDOFF_SOCKET` (an embedder: `Supervised::detect`, `Supervised::serve`, `Handle::superseded`) and needs
+`EXECD_STATE_DIR`. With no supervisor nothing changes. A supervised execd holds handoff's `DataDirLock` on the
+state directory while it may write the ledger, and `.execd.live` there until its process exits.
+
+| Step                | The old execd                                                                                                                                                                    | The new one                                                                                                                  |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| drain (2 s at most) | stops accepting (the queue fills), closes each connection once it has nothing in flight (one with no request yet gets 100 ms), and shuts intake as soon as `Intake::seal` allows | waits                                                                                                                        |
+| seal                | writes the ledger whole, releases the data directory. Busy: refuses, the handoff aborts, it serves on                                                                            | waits                                                                                                                        |
+| begin               |                                                                                                                                                                                  | **reads only**: the ledger parses, every row's spool is where this one would look and can be opened, the cgroup parent works |
+| ready, commit       | exits as at a restart (`SIGHUP`), once the new one has bound the control socket                                                                                                  | takes the data directory, says ready, binds, then **waits for the old process to exit**                                      |
+| adopt               | gone                                                                                                                                                                             | serves: recovery as after any restart, its own output keeper, connects to the old keepers                                    |
+
+**May it seal** is `execd_jobs::retire::Intake::seal` (SW1, SW2): intake open, every request in flight one the
+client resumes by offset (an attach, a REST follow; a `logs` follow is not counted at all), no open piped stdin
+(its job would read its end) and no callback owed (it would be lost). A one-shot, a held start, a file write, an
+upload or a download therefore holds the swap back, and the supervisor tries again later. Follows and attaches end
+as at a restart; terminals and jobs run on.
+
+Any failure before the old execd exits leaves it serving: the successor dying, hanging or refusing what it reads.
+One after that is a crash like any other, and recovery covers it.
+
+What a swap loses is what a restart loses: a held notify target (`notifyLost`), and the exit status of an adopted
+job. A request sent on a connection just as it is closed gets a reset, and one that arrives after the seal
+`503 retiring`. A keeper of another `KEEPER_VERSION` is hung up at adoption, which the successor cannot see
+beforehand: a change of that version must not be swapped in. A route hook's claimed requests are the host's and are
+not waited for.
 
 ### A job's output is kept in files; a shutdown leaves its groups (S1-S5)
 

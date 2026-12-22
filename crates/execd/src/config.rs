@@ -23,6 +23,7 @@ pub struct Config {
     pub jobs_dir: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
     pub cgroup_parent: Option<PathBuf>,
+    pub handoff_socket: Option<PathBuf>,
     /// `EXECD_TERMINALS_MAX`: a cap on open terminals, for tests (see `Options::terminals_max`).
     pub terminals_max: Option<usize>,
     /// `EXECD_JOB_OUTPUT_MS`, `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX`, `EXECD_JOB_ENTRY_MS`:
@@ -54,6 +55,8 @@ execd takes no arguments; it is configured by environment variables:
   EXECD_JOBS_DIR                  where a kept job's last 8 MiB of output is spooled (default $TMPDIR, else /tmp)
   EXECD_STATE_DIR                 where the jobs ledger and each job's output files are kept, so a restart (SIGHUP) of execd leaves its jobs running and finds them; a stop (SIGTERM) always ends them (default none: a restart kills them too; use a tmpfs directory)
   EXECD_CGROUP_PARENT             a cgroup2 directory everything execd starts is born under; execd refuses to start if it cannot use it (default: execd's own cgroup)
+  EXECD_HANDOFF_SOCKET            run under a beyond-handoff supervisor, answering it on this socket, so the binary can be
+                                  replaced while jobs run; needs EXECD_STATE_DIR (default: none)
   EXECD_LOG                       off, error, warn, info, debug or trace (default info)
   EXECD_WORKER_THREADS            1 (default) one thread, 0 a worker per CPU, N workers
   EXECD_MAX_STREAMS               the most requests in flight, each over its limit answered 503: unset sizes it from the descriptor limit, 0 no cap
@@ -98,6 +101,7 @@ pub fn parse<E: Fn(&str) -> Option<String>>(env: E) -> Result<Config, String> {
         jobs_dir: get("EXECD_JOBS_DIR").map(PathBuf::from),
         state_dir: get("EXECD_STATE_DIR").map(PathBuf::from),
         cgroup_parent: get("EXECD_CGROUP_PARENT").map(PathBuf::from),
+        handoff_socket: get("EXECD_HANDOFF_SOCKET").map(PathBuf::from),
         terminals_max: number("EXECD_TERMINALS_MAX", get("EXECD_TERMINALS_MAX"))?,
         retention: execd::Retention {
             output_ms: number::<u64>("EXECD_JOB_OUTPUT_MS", get("EXECD_JOB_OUTPUT_MS"))?

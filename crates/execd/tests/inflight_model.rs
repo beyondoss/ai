@@ -90,6 +90,8 @@ impl St {
             },
             in_flight: self.in_flight,
             next: self.next,
+            // No op here follows a stream: a follow is marked only for a swap's seal.
+            resumable: 0,
         }
     }
     fn set(&mut self, i: Intake) {

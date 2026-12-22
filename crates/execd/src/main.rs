@@ -201,6 +201,15 @@ fn main() -> ExitCode {
         }
     };
     execd::log::set_level(cli.log_level);
+    // Before any other thread: the handoff reads and removes its variables.
+    let supervised = match cli.handoff_socket.as_ref().map(execd::Supervised::detect) {
+        None => None,
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => {
+            eprintln!("execd: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let soft_nofile = raise_open_file_limit(cli.raise_nofile);
     let runtime = match runtime(cli.worker_threads) {
         Ok(r) => r,
@@ -209,7 +218,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli, inherited, soft_nofile)) {
+    match runtime.block_on(run(cli, inherited, soft_nofile, supervised)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             execd::log_error!("execd failed: {e}");
@@ -234,6 +243,7 @@ async fn run(
     cli: Config,
     inherited: Option<String>,
     soft_nofile: Option<u64>,
+    supervised: Option<execd::Supervised>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bearer = bearer(&cli, inherited)?;
     let root = match &cli.root {
@@ -294,8 +304,10 @@ async fn run(
     let switched = run_as.is_some();
     opts.run_as = run_as;
 
-    let listener = tokio::net::TcpListener::bind(&cli.listen).await?;
-    let server = execd::serve(listener, opts)?;
+    let mut server = match supervised {
+        None => execd::serve(tokio::net::TcpListener::bind(&cli.listen).await?, opts)?,
+        Some(s) => s.serve(opts, || std::net::TcpListener::bind(&cli.listen))?,
+    };
     execd::log_info!(
         "execd {} listening listen={} bearer={secured} run_as={switched}",
         env!("CARGO_PKG_VERSION"),
@@ -325,7 +337,15 @@ async fn run(
         );
     }
 
-    let stop = wait_for_signal().await;
+    let stop = tokio::select! {
+        stop = wait_for_signal() => stop,
+        // A successor has the jobs now: stop as a restart does, and be gone, which it waits for.
+        taken = server.superseded() => {
+            taken?;
+            execd::log_info!("a successor has taken over");
+            execd::job_kernel::Stop::Hup
+        }
+    };
     let killed = match stop {
         execd::job_kernel::Stop::Term => server.shutdown().await,
         execd::job_kernel::Stop::Hup => server.restart().await,

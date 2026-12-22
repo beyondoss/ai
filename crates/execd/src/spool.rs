@@ -218,6 +218,7 @@ impl JobsDir {
             None => None,
             Some(state) => {
                 let dir = base.join(format!("{STABLE}{}", ledger_tag(state)));
+                debug_assert_eq!(dir, stable_dir(Some(&base), state));
                 match make_job_dir(&dir).and_then(|()| Base::open(&dir, uid)) {
                     Ok(b) => Some(b),
                     Err(e) => {
@@ -340,6 +341,11 @@ fn base_dir(base: Option<&Path>) -> PathBuf {
             .filter(|v| !v.is_empty())
             .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from),
     }
+}
+
+/// Where the spools of the ledger in `state` are ([`JobsDir::open`]).
+pub(crate) fn stable_dir(base: Option<&Path>, state: &Path) -> PathBuf {
+    base_dir(base).join(format!("{STABLE}{}", ledger_tag(state)))
 }
 
 /// Remove the jobs directories of execds that are gone (see the module doc). A binary calls this

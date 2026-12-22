@@ -62,6 +62,14 @@ const KNOB: u8 = SET;
 const PASS: u8 = FAIL | DIE | PANIC;
 
 points! {
+    SwapStarted "swap.started" STEP Blocking "swap.rs: a successor has not yet said hello";
+    SwapBegun "swap.begun" STEP Blocking "swap.rs: a successor is told to begin, and has read nothing";
+    SwapReady "swap.ready" STEP Blocking "swap.rs: a successor has judged the state, and not said ready";
+    SwapSealed "swap.sealed" STEP Blocking "swap.rs: the old execd has sealed, and not said so";
+    SwapLedger "swap.ledger" EFFECT Blocking "swap.rs: a successor reads the ledger";
+    SwapDir "swap.dir" EFFECT Blocking "swap.rs: the state directory, before its lock";
+    SwapThread "swap.thread" EFFECT Blocking "swap.rs: the thread that answers the supervisor";
+    SwapLock "swap.lock" EFFECT Blocking "swap.rs: the lock a serving execd holds until it exits";
     StartReserved "start.reserved" STEP Blocking "jobs.rs: a start's row and claim are made, nothing else";
     StartBeforeSpawn "start.before_spawn" STEP Async "jobs.rs: the row and spool exist, the process does not";
     StartSpawned "start.spawned" STEP Blocking "jobs.rs: spawned, the group not yet saved";

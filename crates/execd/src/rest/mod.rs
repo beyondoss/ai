@@ -73,6 +73,8 @@ pub(crate) struct Call {
     pub body: Incoming,
     #[allow(dead_code, reason = "the job lane reads it")]
     pub id: Option<String>,
+    /// The request's count in flight ([`crate::http::Hold`]), for an attach.
+    pub hold: Option<std::sync::Weak<crate::http::Hold>>,
 }
 
 type Table = &'static [(&'static str, Op)];
@@ -149,6 +151,7 @@ pub(crate) async fn route(
     body: Incoming,
     checked: bool,
     retiring: bool,
+    hold: Option<std::sync::Weak<crate::http::Hold>>,
 ) -> Resp {
     if !checked && !authorized(&ctx, &parts.headers) {
         crate::log_info!("request kind=auth status=401");
@@ -169,6 +172,7 @@ pub(crate) async fn route(
         id: id.map(str::to_owned),
         parts,
         body,
+        hold,
     };
     match op {
         Op::Exec => exec::serve(call, op).await,

@@ -35,6 +35,8 @@ use crate::fault::{self, At, Who};
 use crate::{Ctx, Route, RouteBody};
 use execd_jobs::retire::Admit;
 
+use crate::swap::{FRESH_GRACE, Fresh};
+
 /// A response body: one buffer, or a stream of frames fed through a bounded channel.
 pub(crate) enum Body {
     Full(Option<Bytes>),
@@ -350,12 +352,27 @@ pub(crate) async fn accept_loop(
     stop: CancellationToken,
     mut spare: Option<std::fs::File>,
 ) {
+    let mut draining = ctx.drain.as_ref().map(|d| d.on.subscribe());
     loop {
+        // A handoff's drain leaves what arrives in the queue, for the successor or for after an abort.
+        let paused = draining.as_mut().is_some_and(|d| *d.borrow_and_update());
+        if let Some(d) = &ctx.drain {
+            d.paused.store(paused, Ordering::Release);
+        }
         tokio::select! {
             () = stop.cancelled() => return,
-            accepted = listener.accept() => match accepted {
+            () = async {
+                if let Some(d) = draining.as_mut()
+                    && d.changed().await.is_ok()
+                {
+                    return;
+                }
+                std::future::pending().await
+            } => {}
+            accepted = listener.accept(), if !paused => match accepted {
                 Ok((sock, _)) => {
-                    tokio::spawn(connection(sock, ctx.clone(), stop.clone()));
+                    let fresh = Fresh::new(&ctx);
+                    tokio::spawn(connection(sock, ctx.clone(), stop.clone(), fresh));
                 }
                 Err(e) => {
                     let exhausted = matches!(
@@ -692,7 +709,12 @@ impl AsyncWrite for Counted {
     }
 }
 
-async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: CancellationToken) {
+async fn connection(
+    sock: tokio::net::TcpStream,
+    ctx: Arc<Ctx>,
+    stop: CancellationToken,
+    fresh: Option<Fresh>,
+) {
     let _ = sock.set_nodelay(true);
     let idle_timeout = ctx.opts.idle_timeout;
     let activity = Arc::new(ConnActivity::new());
@@ -705,6 +727,9 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let accepted_so_far = accepted.clone();
     let (wrote, gone) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
     let ends = sock.local_addr().ok().zip(sock.peer_addr().ok());
+    // Until its first request is counted, a drain waits for this connection.
+    let first = fresh.map(|f| Arc::new((Mutex::new(Some(f)), Notify::new())));
+    let first_request = first.clone();
     let svc = hyper::service::service_fn(move |mut req: HttpRequest<Incoming>| {
         let ctx = ctx_for_svc.clone();
         let tracked = tracked.clone();
@@ -714,6 +739,19 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             accepted: counted.clone(),
             ends,
         });
+        let first = first_request.clone();
+        let counted_in = move || {
+            if let Some(first) = &first
+                && first
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .is_some()
+            {
+                first.1.notify_one();
+            }
+        };
         async move {
             // The embedder's route hook sees a request after the authorizer and before anything
             // reads it. A claimed request is not execd's work and is never counted, so a stream
@@ -741,6 +779,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                 }
                 match hook(req) {
                     Route::Claimed(answer) => {
+                        counted_in();
                         return Ok(answer.await.map(Tracked::claimed));
                     }
                     Route::Declined(r) => req = r,
@@ -774,6 +813,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
                     }
                 }
             };
+            counted_in();
             let resp = route(ctx, req, checked, false, weak).await;
             // The guard rides the body: a stream is in flight until its last frame is written.
             Ok(resp.map(|b| Tracked::own(b, guard)))
@@ -813,6 +853,26 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
         ctx.opts.heartbeat,
     );
     tokio::pin!(lost);
+    // A drain closes the connection once it has nothing in flight: its client opens another, which waits
+    // in the queue. One that has sent nothing yet is given a moment to.
+    let drained = async {
+        let Some(d) = &ctx.drain else {
+            return std::future::pending().await;
+        };
+        if d.on.subscribe().wait_for(|on| *on).await.is_err() {
+            return std::future::pending().await;
+        }
+        if let Some(first) = &first
+            && first
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        {
+            let _ = tokio::time::timeout(FRESH_GRACE, first.1.notified()).await;
+        }
+    };
+    tokio::pin!(drained);
     let mut closing = false;
     loop {
         tokio::select! {
@@ -840,6 +900,13 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             () = &mut idle, if !closing => {
                 closing = true;
                 conn.as_mut().graceful_shutdown();
+            }
+            () = &mut drained, if !closing => {
+                closing = true;
+                conn.as_mut().graceful_shutdown();
+                if let Some(first) = &first {
+                    first.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+                }
             }
         }
     }
@@ -887,7 +954,7 @@ impl ConnActivity {
 }
 
 /// A request in flight; ends when dropped (the answer fully written, or the connection gone).
-struct InFlight(Arc<ConnActivity>, Arc<Ctx>);
+struct InFlight(Arc<ConnActivity>, Arc<Ctx>, /* resumable */ bool);
 
 impl InFlight {
     /// Counted on the connection (for its idle timeout) and on the server ([`crate::Handle::activity`]),
@@ -900,7 +967,7 @@ impl InFlight {
         }
         a.in_flight.fetch_add(1, Ordering::AcqRel);
         ctx.activity_changed();
-        Ok(Self(a.clone(), ctx.clone()))
+        Ok(Self(a.clone(), ctx.clone(), false))
     }
 }
 
@@ -934,7 +1001,11 @@ impl Drop for InFlight {
             // A permit is kept if nobody waits yet, so the wake-up cannot be lost.
             self.0.zero.notify_one();
         }
-        self.1.in_flight.leave();
+        if self.2 {
+            self.1.in_flight.leave_resumable();
+        } else {
+            self.1.in_flight.leave();
+        }
         self.1.activity_changed();
     }
 }
@@ -946,6 +1017,14 @@ pub(crate) struct Hold(Mutex<Option<InFlight>>);
 impl Hold {
     /// Stop counting this request now (the connection's idle clock and [`crate::Handle::activity`] see it
     /// end). Idempotent.
+    pub(crate) fn resumable(&self) {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(g) = held.as_mut().filter(|g| !g.2) {
+            g.2 = true;
+            g.1.in_flight.mark_resumable();
+        }
+    }
+
     pub(crate) fn release(&self) {
         let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         drop(taken);
@@ -1048,7 +1127,7 @@ async fn routed(
     }
     // The REST surface: one prefix check on the RPC's path. Everything else is the RPC, unchanged.
     if crate::rest::is_rest(parts.uri.path(), &parts.method) {
-        return crate::rest::route(ctx, parts, body, checked, retiring).await;
+        return crate::rest::route(ctx, parts, body, checked, retiring, hold).await;
     }
     if parts.method != Method::POST {
         return error_response(405, "POST an exec request");
