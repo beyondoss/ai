@@ -422,11 +422,10 @@ removal reset the notifier to its default and such a `keep` began a callback for
 (`crates/agent/tests/notify_model.rs`, properties X1 to X4) runs this table's kernel next to the notifier to hold that seam.
 
 **A client that leaves.** hyper drops a request's handler when its client goes, so an operation that changes a job (`start`, `signal`,
-`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST, except REST `DELETE`, `PATCH` and `signal`, whose handlers call the job functions themselves) runs on a task of its own (`jobs::owned_op`), which the handler
+`keep`, `seen`, `kill`, `wipe`, `remove`; RPC and REST alike, `DELETE` and `PATCH` included) runs on a task of its own (`jobs::owned`), which the handler
 only waits on. It ends whether or not anyone reads its answer: a spawned job always gets its supervisor and its tail, and an accepted
 `kill` sends the `SIGKILL` its grace promised. A `start` can still be called off until the moment it spawns, and then its row goes
-(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. Not covered: a REST `PATCH` applies all its changes in one step under
-the job's lock, but runs in its handler, so a client that leaves then can leave them out of the ledger until its next write. Red under `mut_op_in_handler`
+(`ClaimGuard`). It counts as in flight, once, until it ends, so a retire answers busy meanwhile. REST's `signal` stays in its handler: it is one step, on a thread that runs whether or not it is awaited. Red under `mut_op_in_handler`
 (`tests/faults.rs`).
 
 ### The job kernel: `job_kernel`
@@ -617,9 +616,7 @@ job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs
 outside it. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
 spawn and the supervisor are two steps, and a `kill` is `SIGTERM`, `SIGKILL` and answer. O1 every spawned job gets a
 supervisor, and O2 an accepted kill ends its job or reports a survivor, both liveness under weak fairness on execd's own
-tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. O2 is also red for a
-REST `DELETE` today (`finding_a_rest_delete_is_still_handler_owned`: `rest/jobs.rs` calls `jobs::delete_job` from its
-handler). What the model does not cover of this is in its module doc. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
+tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
 
 The kernel is a crate of its own because Verus verifies a crate whole, and execd's async stack is not Verus's to build. `mise run verify:kernels` proves it (CI's `verus` job); `mise run verify:kernels -- --features mut_x` must go red for each mutation below (the table's storage is a `Vec` inside `verus!`, so `mut_remove_keeps_entry` and `mut_scope_ignored` are proven too; the crate README names what stays outside).
 

@@ -70,12 +70,10 @@
 //! A client that leaves (`A::LeaveStart`, `A::LeaveKill`), where a job operation's handler waits: a start
 //! before its spawn (the claim's write: `ClaimGuard` takes the row) and after it (the save, before the
 //! supervisor); a `kill`/`wipe` between `SIGTERM` and `SIGKILL` and before its removal. execd runs these on
-//! tasks of their own (`jobs::owned_op`), so only a start before its spawn is called off; under
+//! tasks of their own (`jobs::owned`), so only a start before its spawn is called off; under
 //! `mut_op_in_handler` the operation is dropped where it waits.
 //!
-//! Not covered of a leaving client: a REST `DELETE` still runs in its handler, and O2 is red for it
-//! (`finding_a_rest_delete_is_still_handler_owned`); a REST `PATCH` is too, and what it loses is a ledger write,
-//! which this model has no ledger to lose; a retire's count of an operation whose client left (`inflight_model`
+//! Not covered of a leaving client: a `PATCH`'s ledger write (this model has no ledger to lose it); a retire's count of an operation whose client left (`inflight_model`
 //! owns the gate); a `resize`, which stays with its client (its one frame to the keeper can be dropped, and
 //! T1-live here assumes it lands); two kills in flight at once; a client that leaves during `await_ended`, `remove`'s own wait
 //! or a `write` (none changes a job after the wait in a way the model has); execd stopping while an owned task runs.
@@ -616,7 +614,7 @@ const LEAVES_DELETE: Jobs = Jobs {
 };
 
 /// Whether a job operation's handler runs it itself, and so drops it when its client leaves. Production's rule
-/// is in `jobs::owned_op`, which `production_calls_the_kernel` pins.
+/// is in `jobs::owned`, which `production_calls_the_kernel` pins.
 const HANDLER_OWNED: bool = cfg!(feature = "mut_op_in_handler");
 
 fn key_name(key: u8) -> String {
@@ -1472,8 +1470,8 @@ impl Model for Jobs {
                 }
             }
             A::LeaveKill => {
-                // `owned_op` runs it on; a handler's own future is dropped with the client.
-                if HANDLER_OWNED || s.killing.as_ref()?.rest_delete {
+                // `jobs::owned` runs it on; a handler's own future is dropped with the client.
+                if HANDLER_OWNED {
                     s.killing = None;
                 }
             }
@@ -2215,26 +2213,10 @@ fn faithful_leaves() {
     check(LEAVES);
 }
 
-/// A finding, not a property that holds: a REST `DELETE` still runs in its request's handler (`rest/jobs.rs`
-/// calls `jobs::delete_job` itself), so a client that leaves during its grace leaves an accepted kill undone.
-/// When `DELETE` runs on a task of its own, this test and its source check fail: move it into
-/// `faithful_leaves`.
+/// ... and with REST `DELETE`s, which ran in their handlers until O2 went red for them.
 #[test]
-fn finding_a_rest_delete_is_still_handler_owned() {
-    assert!(
-        include_str!("../src/rest/jobs.rs").contains("jobs::delete_job(&call.ctx"),
-        "DELETE no longer calls delete_job from its handler: make the model own it too"
-    );
-    let name = "O2: an accepted kill ends its job or reports a survivor";
-    let checker = LEAVES_DELETE
-        .checker()
-        .finish_when(stateright::HasDiscoveries::AnyOf([name].into()))
-        .spawn_bfs()
-        .join();
-    let path = checker
-        .discovery(name)
-        .expect("O2 is red for a REST DELETE");
-    println!("O2 counterexample: {:?}", path.into_actions());
+fn faithful_leaves_delete() {
+    check(LEAVES_DELETE);
 }
 
 /// Every property holds over every interleaving: one scope reusing its id after a removal ...
@@ -2820,7 +2802,10 @@ fn production_calls_the_kernel() {
     // LEAVES assumes: a job operation runs on a task of its own, and a start can be called off only before
     // its spawn.
     assert!(
-        prod.contains("owned_op(ctx, req, job).await"),
+        prod.contains("owned_op(ctx, req, job).await")
+            && prod.contains("delete_one(&theirs, &key, mark, grace).await")
+            && prod.contains("patch_job(&theirs, key, mark.as_deref(), patch, true).await")
+            && !include_str!("../src/rest/jobs.rs").contains("jobs::patch_job("),
         "job operations no longer run on tasks of their own"
     );
     let commit = prod

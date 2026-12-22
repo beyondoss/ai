@@ -1188,9 +1188,8 @@ fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
     );
 }
 
-/// Send `body` and hang up once `when` is true, as a client that gives up does. The answer is never read.
+/// [`send_raw_and_leave`] of an RPC.
 async fn send_and_leave(e: &Execd, body: &Value, when: impl Fn() -> bool) {
-    use tokio::io::AsyncWriteExt as _;
     let body = serde_json::to_vec(body).unwrap();
     let mut req = format!(
         "POST /exec HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -1198,8 +1197,14 @@ async fn send_and_leave(e: &Execd, body: &Value, when: impl Fn() -> bool) {
     )
     .into_bytes();
     req.extend_from_slice(&body);
+    send_raw_and_leave(e, &req, when).await;
+}
+
+/// Send `req` and hang up once `when` is true, as a client that gives up does. The answer is never read.
+async fn send_raw_and_leave(e: &Execd, req: &[u8], when: impl Fn() -> bool) {
+    use tokio::io::AsyncWriteExt as _;
     let mut s = tokio::net::TcpStream::connect(addr(e)).await.unwrap();
-    s.write_all(&req).await.unwrap();
+    s.write_all(req).await.unwrap();
     until("the moment to hang up", || async { when() }).await;
 }
 
@@ -1306,6 +1311,30 @@ async fn a_held_start_whose_client_leaves_before_its_answer_ends_the_job() {
     std::fs::write(&fault, "").unwrap();
     until("the held job's end", || async {
         read(&e, "held", 0).await.state == "ended"
+    })
+    .await;
+    assert_no_panic(&e);
+}
+
+/// REST's `DELETE` is a stop too: the client leaves during its grace, and the job still dies and its row still goes.
+/// Red under `mut_op_in_handler`.
+#[tokio::test]
+async fn a_rest_delete_whose_client_leaves_during_the_grace_still_deletes() {
+    let e = Execd::start(&[], &[]);
+    let t = tempfile::tempdir().unwrap();
+    let (ready, termed) = (t.path().join("ready"), t.path().join("termed"));
+    let script = format!(
+        "trap 'touch {}' TERM; touch {}; while :; do sleep 0.05; done",
+        termed.display(),
+        ready.display()
+    );
+    assert_eq!(start_job(&e, "stubborn", &script).await.status, 200);
+    until("the trap", || async { ready.exists() }).await;
+    let req =
+        format!("DELETE /v1/jobs/stubborn?scope={SCOPE}&grace_ms=1000 HTTP/1.1\r\nHost: x\r\n\r\n");
+    send_raw_and_leave(&e, req.as_bytes(), || termed.exists()).await;
+    until("the row to go", || async {
+        read(&e, "stubborn", 0).await.state == "gone"
     })
     .await;
     assert_no_panic(&e);
