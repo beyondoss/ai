@@ -1971,11 +1971,8 @@ mod tests {
         let ctx = ctx();
         let cell: JobCell = Arc::new(Mutex::new(named_job("m")));
         locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell);
-        let born = {
-            let cell = locked(&ctx.jobs.map).all().remove(0).1;
-            let born = locked(&cell).born;
-            born
-        };
+        let cell = locked(&ctx.jobs.map).all().remove(0).1;
+        let born = locked(&cell).born;
         let want = Want {
             names: Vec::new(),
             run: None,
