@@ -185,12 +185,13 @@ impl Drop for Kill {
 /// Run `cmd` to its end (stdin closed, stdout dropped): whether it succeeded, and the head of its stderr. Spawned
 /// the way every command is, so execd's reaper, which collects every child, gives it its status.
 pub(super) async fn run_cmd(
+    ctx: &Ctx,
     mut cmd: std::process::Command,
 ) -> std::io::Result<(std::process::ExitStatus, String)> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut p = proc::spawn(&mut cmd)?;
+    let mut p = proc::spawn(&mut cmd, ctx.cgroups.join(None)?)?;
     let _kill = Kill(p.pg());
     let err = p.stderr.take();
     let text = async {
@@ -206,7 +207,7 @@ pub(super) async fn run_cmd(
 /// Run `steps` to completion.
 pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), String> {
     for chunk in steps.chunks(CHUNK) {
-        match run_cmd(apply_command(ctx, chunk)).await {
+        match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}
             Ok((_, why)) => return Err(why.trim().to_string()),
             Err(e) => return Err(format!("cannot run the apply: {e}")),
