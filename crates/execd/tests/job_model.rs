@@ -466,7 +466,7 @@ struct Jobs {
     split_spawn: bool,
     /// Stops in their steps at once (read with `leaves`).
     kills: usize,
-    /// Jobs have a cgroup, and execd may die before an unkeyed start's save (`CRASHES`).
+    /// Jobs have a cgroup, which a restart kills when the ledger does not give its job back.
     fenced: bool,
 }
 
@@ -1070,7 +1070,7 @@ impl Model for Jobs {
                 } else {
                     out.push(A::SpawnOk(i));
                     out.push(A::SpawnFail(i));
-                    if self.restart && (self.fenced || sim.idem.is_some()) {
+                    if self.restart && (self.leaves || sim.idem.is_some()) {
                         out.push(A::SpawnCrash(i));
                     }
                 }
@@ -2363,6 +2363,38 @@ fn the_mutation_turns_crashes_red() {
         .discovery(name)
         .unwrap_or_else(|| panic!("`{name}` did not go red"));
     println!("red: `{name}` {:?}", path.into_actions());
+}
+
+/// A known gap, unfixed (`docs/PROMISES.md`, P1): on a host where no cgroup can be made, execd dying between
+/// an unkeyed job's spawn and its save leaves the process running and unlisted. No row was written for it and
+/// nothing else names it. When this is fixed, this test fails: turn it into the property holding.
+#[test]
+fn an_unfenced_unkeyed_start_cut_off_is_left_running() {
+    let unfenced = Jobs {
+        fenced: false,
+        ..CRASHES
+    };
+    let mut s = unfenced.init_states().remove(0);
+    for a in [
+        A::Start {
+            scope: 0,
+            id: 0,
+            client: None,
+        },
+        A::SpawnCrash(0),
+    ] {
+        let mut actions = Vec::new();
+        unfenced.actions(&s, &mut actions);
+        assert!(actions.contains(&a), "{a:?} is not a step the model takes");
+        s = unfenced.next_state(&s, a).unwrap();
+    }
+    let p1 = unfenced
+        .properties()
+        .into_iter()
+        .find(|p| p.name.starts_with("P1: "))
+        .unwrap();
+    assert!(s.sims[0].alive() && s.table.all().is_empty());
+    assert!(!(p1.condition)(&unfenced, &s), "the gap is closed");
 }
 
 /// Every property holds over every interleaving: one scope reusing its id after a removal ...
