@@ -15,6 +15,15 @@ pub(crate) enum Does<'a> {
         over: Option<&'a str>,
     },
     Read(Option<&'a str>),
+    /// A stat: the value's length.
+    Size(Option<u64>),
+    /// A list: whether there is a file.
+    Listed(bool),
+    /// A search: whether the value holds `query`.
+    Has {
+        query: &'a str,
+        found: bool,
+    },
     /// The power is lost: what was not synced is gone, so the file holds any value it has held.
     PowerLoss,
 }
@@ -69,11 +78,20 @@ pub(crate) fn search(acts: &[Act<'_>]) -> Found {
             }
             let after = match a.does {
                 Does::Read(read) if read == value => vec![value],
+                Does::Size(size) if value.map(|v| v.len() as u64) == size => vec![value],
+                Does::Listed(there) if value.is_some() == there => vec![value],
+                Does::Has { query, found } if value.is_some_and(|v| v.contains(query)) == found => {
+                    vec![value]
+                }
                 Does::Write {
                     value: new,
                     over: held,
                 } if held.is_none_or(|h| value == Some(h)) => vec![new],
-                Does::Read(_) | Does::Write { .. } => continue,
+                Does::Read(_)
+                | Does::Size(_)
+                | Does::Listed(_)
+                | Does::Has { .. }
+                | Does::Write { .. } => continue,
                 Does::PowerLoss => std::iter::once(None)
                     .chain(acts.iter().enumerate().filter_map(|(j, b)| match b.does {
                         Does::Write { value, .. } if done & (1 << j) != 0 => Some(value),

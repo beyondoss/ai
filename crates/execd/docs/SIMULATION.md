@@ -1,6 +1,6 @@
 # Simulating execd
 
-Status: design; points (below) are built, the simulation is not. This is the reference for how execd is tested against orderings and failures nobody
+Status: the points and the pure half (`crates/execd-sim`) are built; the director is not. This is the reference for how execd is tested against orderings and failures nobody
 wrote a test for: what each layer owns, how they fit, and what keeps them honest as execd changes.
 
 ## The problem
@@ -149,16 +149,25 @@ The tests' director is `tests/support/points.rs`.
 
 ### How much it covers
 
-|                                                 | How                                                                                            | Complete?                                             |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| **One thing goes wrong**                        | A sweep: every operation, every point it reaches, every fault that point allows, one plan each | Yes, and the build fails if a combination was not run |
-| **Two things go wrong, or two operations meet** | Pairs, the least tried first; the nightly report says what share has been run                  | No, measured                                          |
-| **Three, and longer histories**                 | Random plans                                                                                   | No                                                    |
-| **Every order of a small protocol**             | The models, not the simulation                                                                 | Yes, within the model's bounds                        |
+|                                                 | How                                                                                                  | Complete?                                             |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| **One thing goes wrong**                        | The sweep's first tier: every operation, every point it reaches, every fault there, and from outside | Yes, and the build fails if a combination was not run |
+| **A disk fault, then execd goes**               | The sweep's second tier: each disk fault again, then a kill and restart, and again a power loss      | Yes, the same way                                     |
+| **Two things go wrong, or two operations meet** | Pairs, the least tried first; the nightly report says what share has been run                        | No, measured                                          |
+| **Three, and longer histories**                 | Random plans                                                                                         | No                                                    |
+| **Every order of a small protocol**             | The models, not the simulation                                                                       | Yes, within the model's bounds                        |
 
-The sweep is finite because points are: tens of points, a handful of faults each, about twenty operations, and most operations
+The first tier is complete over operation x point x fault at that point, and operation x fault from outside (the client
+leaves or reads slowly, execd is killed, restarted or paused, the power is lost, the clock steps). The second is complete
+over operation x point x disk fault (fail, full, partial) x what follows once the call is over (kill and restart, or
+power loss and restart). The point table does not say what execd claims is durable, so every disk fault has the power
+loss. A command the call started is ended first, so it has written all it will.
+
+The sweep is finite because points are: tens of points, a handful of faults each, about thirty operations, and most operations
 reach few points. The first run records which operation reaches which point, and the sweep is generated from that, so a
-new point or operation extends it by itself. Most of the bugs in the catalogue needed one fault, so the sweep is run first.
+new point or operation extends it by itself. Of the 29 catalogue bugs a promise covers, a sweep plan has what it takes for
+16 (13 in the first tier, 3 in the second); one needs two writes at once and 12 a value, a setup or a job script the sweep
+does not choose. So the sweep is run first, and it is not enough.
 
 Complete means complete over what is named: every point, not every instant. A bug between two points, with no point there,
 is outside it. The replay rate and the catalogue are how that is noticed.

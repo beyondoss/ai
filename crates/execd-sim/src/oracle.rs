@@ -197,9 +197,10 @@ impl<'h> Index<'h> {
     fn tail_may_be_lost(&self, run: &str, now: usize) -> bool {
         self.losses.iter().filter(|l| **l < now).any(|l| {
             let told = self.calls.iter().any(|c| match (c.op, c.answer) {
-                (Op::Output { run: r, .. }, Some((at, Answer::Output { done, .. }))) => {
-                    r == run && *done && at < *l
-                }
+                (
+                    Op::Output { run: r, .. } | Op::Attach { run: r, .. },
+                    Some((at, Answer::Output { done, .. })),
+                ) => r == run && *done && at < *l,
                 (Op::List, Some((at, Answer::Rows(rows)))) => {
                     at < *l && rows.iter().any(|r| r.run == run && r.ended.is_some())
                 }
@@ -207,6 +208,45 @@ impl<'h> Index<'h> {
             });
             !(self.h.ledger_durable && told)
         })
+    }
+
+    /// Whether a retire accounts for `c` being turned away at `at`. A lease nobody commits runs out
+    /// before the run settles.
+    fn intake_may_be_shut(&self, c: &Call<'_>, at: usize) -> bool {
+        self.calls.iter().any(|r| {
+            let shut = matches!(r.op, Op::Retire)
+                && r.sent < at
+                && !matches!(r.answer, Some((a, Answer::Retired { idle: false })) if a < c.sent);
+            let committed = self
+                .calls
+                .iter()
+                .any(|k| matches!(k.op, Op::Commit) && k.sent > r.sent && k.sent < at && k.ok());
+            let reopened = self.calls.iter().any(|o| {
+                matches!(o.op, Op::Reopen)
+                    && o.sent > r.sent
+                    && o.ok()
+                    && o.answer.is_some_and(|a| a.0 < c.sent)
+            });
+            shut && !reopened && (committed || self.settled.is_none_or(|s| c.sent < s))
+        })
+    }
+
+    /// What `run`'s command recorded writing to one stream.
+    fn wrote(&self, run: &str, stderr: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (_, w) in &self.seen {
+            if let Witness::Wrote {
+                run: r,
+                stderr: s,
+                data,
+            } = w
+                && r == run
+                && *s == stderr
+            {
+                out.extend_from_slice(data.as_bytes());
+            }
+        }
+        out
     }
 
     /// The scope that started `run`, and where.
@@ -219,7 +259,7 @@ impl<'h> Index<'h> {
     /// Every run something was started or seen for.
     fn runs(&self) -> BTreeSet<&'h str> {
         let started = self.calls.iter().filter_map(|c| match c.op {
-            Op::Start { run, .. } => Some(run.as_str()),
+            Op::Start { run, .. } | Op::Exec { run, .. } => Some(run.as_str()),
             _ => None,
         });
         let ran = self.seen.iter().filter_map(|(_, w)| match w {
@@ -256,11 +296,28 @@ impl<'h> Index<'h> {
             })
     }
 
+    fn signal_sent(&self, run: &str, name: &str) -> bool {
+        self.calls
+            .iter()
+            .any(|c| matches!(c.op, Op::Signal { run: r, signal } if r == run && signal == name))
+    }
+
+    /// Whether `c` asks for `run` to be removed: by name, or with all of its scope.
+    fn removes(&self, c: &Call<'_>, run: &str) -> bool {
+        match c.op {
+            Op::Remove { run: r }
+            | Op::Stop {
+                run: r,
+                remove: true,
+            } => r == run,
+            Op::Wipe => self.started(run).is_some_and(|(_, s)| s == c.scope),
+            _ => false,
+        }
+    }
+
     /// Whether a removal of `run` was asked for, answered or not.
     fn removal_asked(&self, run: &str) -> bool {
-        self.calls.iter().any(|c| {
-            matches!(c.op, Op::Remove { run: r } | Op::Stop { run: r, remove: true } if r == run)
-        })
+        self.calls.iter().any(|c| self.removes(c, run))
     }
 }
 
@@ -272,15 +329,29 @@ fn answers(op: &Op, answer: &Answer) -> bool {
             | (Op::Start { .. }, Answer::Started { .. })
             | (Op::Stop { .. }, Answer::Stopped { .. })
             | (Op::List, Answer::Rows(_))
-            | (Op::Output { .. }, Answer::Output { .. })
+            | (Op::Output { .. } | Op::Attach { .. }, Answer::Output { .. })
             | (Op::Read { .. }, Answer::Value(_))
+            | (Op::Exec { .. }, Answer::Ran { .. })
+            | (Op::Get { .. }, Answer::Rows(_))
+            | (Op::Wipe, Answer::Stopped { .. })
+            | (Op::Logs, Answer::Lines(_))
+            | (Op::Stat { .. }, Answer::Size(_))
+            | (Op::ListDir { .. } | Op::Search { .. }, Answer::Paths(_))
+            | (Op::ReadArchive { .. }, Answer::Files(_))
+            | (Op::Retire, Answer::Retired { .. })
             | (
                 Op::Remove { .. }
                     | Op::Keep { .. }
                     | Op::Input { .. }
                     | Op::Write { .. }
                     | Op::Delete { .. }
-                    | Op::Upload { .. },
+                    | Op::Upload { .. }
+                    | Op::Seen { .. }
+                    | Op::CloseInput { .. }
+                    | Op::Signal { .. }
+                    | Op::Resize { .. }
+                    | Op::Commit
+                    | Op::Reopen,
                 Answer::Ok
             )
     )
@@ -293,6 +364,8 @@ pub fn judge(history: &History) -> Verdict {
     p1_supervised(&ix, &mut v);
     p2_stop_kills(&ix, &mut v);
     p3_output(&ix, &mut v);
+    p3_exec(&ix, &mut v);
+    p3_logs(&ix, &mut v);
     p4_runs_once(&ix, &mut v);
     p5_p6_files(&ix, &mut v);
     p6_refused_start(&ix, &mut v);
@@ -303,6 +376,8 @@ pub fn judge(history: &History) -> Verdict {
     p11_reads(&ix, &mut v);
     p11_writes(&ix, &mut v);
     p11_input(&ix, &mut v);
+    p11_signals(&ix, &mut v);
+    p11_retire(&ix, &mut v);
     p12_order(&ix, &mut v);
     v
 }
@@ -339,12 +414,31 @@ fn p1_supervised(ix: &Index<'_>, v: &mut Verdict) {
 /// P2: an accepted stop leaves alive only the survivors it named. It is accepted when it was
 /// answered, or when the job's own record shows its signal arrived, answer or none.
 fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
+    // Each stop, with the run it was for: a wipe is one of every job its scope had by then.
+    let mut stops: Vec<(&Call<'_>, &str)> = Vec::new();
     for c in &ix.calls {
-        let Op::Stop { run, .. } = c.op else { continue };
+        match c.op {
+            Op::Stop { run, .. } => stops.push((c, run)),
+            Op::Wipe => stops.extend(ix.calls.iter().filter_map(|s| match (s.op, s.answer) {
+                (Op::Start { run, .. }, Some((at, Answer::Started { .. })))
+                    if s.scope == c.scope && at < c.sent =>
+                {
+                    Some((c, run.as_str()))
+                }
+                _ => None,
+            })),
+            _ => {}
+        }
+    }
+    for (c, run) in stops {
         let (accepted, named) = match c.answer {
             Some((at, Answer::Stopped { survivors })) => (at, survivors.as_slice()),
             Some(_) => continue,
             None => {
+                // A SIGTERM sent by name is not the stop's.
+                if ix.signal_sent(run, "SIGTERM") {
+                    continue;
+                }
                 let signalled = ix.seen.iter().find(|(at, w)| {
                     *at > c.sent && matches!(w, Witness::Signalled { run: r } if r == run)
                 });
@@ -375,18 +469,7 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
     for run in ix.runs() {
         // The record, per stream; the command's own, never execd's.
-        let mut wrote = [Vec::new(), Vec::new()];
-        for (_, w) in &ix.seen {
-            if let Witness::Wrote {
-                run: r,
-                stderr,
-                data,
-            } = w
-                && r == run
-            {
-                wrote[usize::from(*stderr)].extend_from_slice(data.as_bytes());
-            }
-        }
+        let wrote = [ix.wrote(run, false), ix.wrote(run, true)];
         let total = (wrote[0].len() + wrote[1].len()) as u64;
         let finished = ix.seen.iter().find_map(|(at, w)| {
             matches!(w, Witness::Exited { run: r, .. } if r == run).then_some(*at)
@@ -396,6 +479,10 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
         for c in &ix.calls {
             let (
                 Op::Output {
+                    run: r,
+                    from: asked,
+                }
+                | Op::Attach {
                     run: r,
                     from: asked,
                 },
@@ -490,6 +577,86 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
+/// P3 and P11, for a command that lives with its request: it answers its own output, whole and with
+/// its own status once it has finished, and a start of it otherwise.
+fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
+    for c in &ix.calls {
+        let (Op::Exec { run, .. }, Some((at, Answer::Ran { code, chunks }))) = (c.op, c.answer)
+        else {
+            continue;
+        };
+        for stderr in [false, true] {
+            let got: String = chunks
+                .iter()
+                .filter(|c| c.stderr == stderr)
+                .map(|c| c.data.as_str())
+                .collect();
+            let wrote = ix.wrote(run, stderr);
+            let right = match code {
+                Some(_) => got.as_bytes() == wrote,
+                None => wrote.starts_with(got.as_bytes()),
+            };
+            if !right {
+                v.accuse(
+                    Promise::P3,
+                    vec![c.sent, at],
+                    format!("{run}: answered output is not what the command wrote"),
+                );
+            }
+        }
+        let own = ix.seen.iter().find_map(|(at, w)| match w {
+            Witness::Exited { run: r, code } if r == run => Some((*at, *code)),
+            _ => None,
+        });
+        if let (Some(code), Some((seen, own))) = (code, own)
+            && *code != own
+        {
+            v.accuse(
+                Promise::P11,
+                vec![c.sent, at, seen],
+                format!("{run} exited {own} and was answered {code}"),
+            );
+        }
+    }
+}
+
+/// P3, for logs: each line is one the job wrote, or the tail of one cut by retention, in the order
+/// it wrote them.
+fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
+    for c in &ix.calls {
+        let (Op::Logs, Some((at, Answer::Lines(lines)))) = (c.op, c.answer) else {
+            continue;
+        };
+        let mut rest: BTreeMap<(&str, bool), (Vec<u8>, usize)> = BTreeMap::new();
+        for line in lines {
+            let (record, from) = rest
+                .entry((line.run.as_str(), line.stderr))
+                .or_insert_with(|| (ix.wrote(&line.run, line.stderr), 0));
+            let found = record[*from..]
+                .split_inclusive(|b| *b == b'\n')
+                .scan(*from, |end, l| {
+                    *end += l.len();
+                    Some((*end, l.strip_suffix(b"\n").unwrap_or(l)))
+                })
+                .find(|(_, l)| l.ends_with(line.text.as_bytes()));
+            match found {
+                Some((end, _)) => *from = end,
+                None => {
+                    v.accuse(
+                        Promise::P3,
+                        vec![c.sent, at],
+                        format!(
+                            "{}: logged {:?}, which it did not write there",
+                            line.run, line.text
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// P4: a start runs its command once, however often it is retried and execd restarted. A removal
 /// frees the key, so a start sent after one may run it again.
 fn p4_runs_once(ix: &Index<'_>, v: &mut Verdict) {
@@ -508,7 +675,12 @@ fn p4_runs_once(ix: &Index<'_>, v: &mut Verdict) {
             .calls
             .iter()
             .filter(|c| matches!(c.op, Op::Start { run: r, .. } if r == run));
-        let (mut keyed, mut unkeyed) = (Vec::new(), 0);
+        let execs = ix
+            .calls
+            .iter()
+            .filter(|c| matches!(c.op, Op::Exec { run: r, .. } if r == run))
+            .count();
+        let (mut keyed, mut unkeyed) = (Vec::new(), execs);
         for c in starts {
             match c.op {
                 Op::Start { key: Some(_), .. } => keyed.push(c.sent),
@@ -518,10 +690,7 @@ fn p4_runs_once(ix: &Index<'_>, v: &mut Verdict) {
         let freed = ix
             .calls
             .iter()
-            .filter(|c| {
-                matches!(c.op, Op::Remove { run: r } | Op::Stop { run: r, remove: true } if r == run)
-                    && keyed.iter().any(|s| *s > c.sent)
-            })
+            .filter(|c| ix.removes(c, run) && keyed.iter().any(|s| *s > c.sent))
             .count();
         // A ledger in memory goes with the power, and its keys with it.
         let forgot = ix
@@ -557,7 +726,10 @@ impl<'h> FileOp<'h> {
     }
 
     fn read(&self) -> bool {
-        matches!(self.does, Does::Read(_))
+        matches!(
+            self.does,
+            Does::Read(_) | Does::Size(_) | Does::Listed(_) | Does::Has { .. }
+        )
     }
 
     /// The register's view of it as known at event `now`. `strict` reads an error as P6 does: it
@@ -619,7 +791,43 @@ fn by_file<'h>(ix: &'h Index<'h>) -> BTreeMap<&'h str, Vec<FileOp<'h>>> {
             (Op::Read { path }, Some((_, Answer::Value(value)))) => {
                 on(path, Does::Read(value.as_deref()));
             }
+            (Op::Stat { path }, Some((_, Answer::Size(size)))) => on(path, Does::Size(*size)),
             _ => {}
+        }
+    }
+    // A list, a search and an archive read every file under their path: each is a read of every file
+    // the history changes there. A path they give and nothing changes is not judged.
+    let changed: Vec<&str> = files.keys().copied().collect();
+    for c in &ix.calls {
+        let (dir, answer) = match (c.op, c.answer) {
+            (
+                Op::ListDir { path } | Op::Search { path, .. } | Op::ReadArchive { path },
+                Some((_, answer)),
+            ) => (path.as_str(), answer),
+            _ => continue,
+        };
+        for &file in &changed {
+            if !overlaps(dir, file) && !dir.is_empty() {
+                continue;
+            }
+            let listed = |paths: &[String]| paths.iter().any(|p| p == file);
+            let does = match (c.op, answer) {
+                (Op::Search { query, .. }, Answer::Paths(paths)) => Does::Has {
+                    query,
+                    found: listed(paths),
+                },
+                (_, Answer::Paths(paths)) => Does::Listed(listed(paths)),
+                (_, Answer::Files(got)) => {
+                    Does::Read(got.iter().find(|(p, _)| p == file).map(|(_, v)| v.as_str()))
+                }
+                _ => continue,
+            };
+            files.entry(file).or_default().push(FileOp {
+                sent: c.sent,
+                call: Some(c),
+                path: file,
+                does,
+            });
         }
     }
     for (at, w) in &ix.seen {
@@ -738,6 +946,7 @@ fn p7_answers(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
         if let Some((at, Answer::Error { code, .. })) = c.answer
             && *code >= 500
+            && !(*code == 503 && ix.intake_may_be_shut(c, at))
             && (ix.faulted.is_none_or(|f| f > at) || ix.settled.is_some_and(|s| at > s))
         {
             v.accuse(
@@ -806,12 +1015,20 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
             Op::Stop { run, .. }
             | Op::Remove { run }
             | Op::Keep { run, .. }
+            | Op::Seen { run, .. }
+            | Op::Get { run }
+            | Op::Input { run, .. }
+            | Op::CloseInput { run }
+            | Op::Signal { run, .. }
+            | Op::Resize { run, .. }
+            | Op::Attach { run, .. }
             | Op::Output { run, .. } => about.push(run),
             _ => {}
         }
         match c.answer {
             Some((_, Answer::Rows(rows))) => about.extend(rows.iter().map(|r| r.run.as_str())),
             Some((_, Answer::Started { run })) => about.push(run),
+            Some((_, Answer::Lines(lines))) => about.extend(lines.iter().map(|l| l.run.as_str())),
             _ => {}
         }
         for run in about {
@@ -1007,6 +1224,157 @@ fn p11_input(ix: &Index<'_>, v: &mut Verdict) {
                     Promise::P11,
                     events,
                     format!("{run} read bytes that are not what was sent to it"),
+                );
+            }
+        }
+    }
+}
+
+/// P11, signals and the end of input: a job gets only what was sent to it, and what was accepted
+/// lands.
+fn p11_signals(ix: &Index<'_>, v: &mut Verdict) {
+    for (at, w) in &ix.seen {
+        let calm = ix.faulted.is_none_or(|f| f > *at);
+        match w {
+            Witness::Caught { run, signal } if calm && !ix.signal_sent(run, signal) => {
+                v.accuse(
+                    Promise::P11,
+                    vec![*at],
+                    format!("{run} got {signal}, which nobody sent"),
+                );
+            }
+            Witness::InputEnded { run } => input_ended(ix, v, run, *at, calm),
+            _ => {}
+        }
+    }
+    // A SIGKILL that was sent leaves the command dead.
+    for c in &ix.calls {
+        let (Op::Signal { run, signal }, Some((answered, Answer::Ok))) = (c.op, c.answer) else {
+            continue;
+        };
+        if signal != "SIGKILL" {
+            continue;
+        }
+        let command = ix.seen.iter().find_map(|(_, w)| match w {
+            Witness::Ran { run: r, pid } if r == run => Some(*pid),
+            _ => None,
+        });
+        match (command, ix.processes(run)) {
+            (Some(pid), Some((seen, alive))) if alive.contains(&pid) => v.accuse(
+                Promise::P11,
+                vec![c.sent, answered, seen],
+                format!("{run} was sent SIGKILL and its command is alive"),
+            ),
+            (Some(_), None) => {
+                v.not_judged.insert(Promise::P11);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The end of `run`'s input came at `at`: someone closed it, and everything accepted before the
+/// close came first.
+fn input_ended(ix: &Index<'_>, v: &mut Verdict, run: &str, at: usize, calm: bool) {
+    let close = ix
+        .calls
+        .iter()
+        .find(|c| matches!(c.op, Op::CloseInput { run: r } if r == run));
+    // A pipe also closes when execd dies or the job is stopped.
+    let Some(close) = close else {
+        let stopped = ix
+            .calls
+            .iter()
+            .any(|c| matches!(c.op, Op::Stop { run: r, .. } if r == run));
+        if calm && !stopped && !ix.removal_asked(run) {
+            v.accuse(
+                Promise::P11,
+                vec![at],
+                format!("{run} read the end of its input, which nobody closed"),
+            );
+        }
+        return;
+    };
+    let got: Vec<u8> = ix
+        .seen
+        .iter()
+        .filter_map(|(_, w)| match w {
+            Witness::Received { run: r, data } if r == run => Some(data.as_bytes()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    for c in &ix.calls {
+        let Op::Input { run: r, data } = c.op else {
+            continue;
+        };
+        let before = c.answer.is_some_and(|a| a.0 < close.sent);
+        if r == run
+            && c.ok()
+            && before
+            && !data.is_empty()
+            && !got.windows(data.len()).any(|w| w == data.as_bytes())
+        {
+            v.accuse(
+                Promise::P11,
+                vec![c.sent, close.sent, at],
+                format!("{run}: input was accepted, and its end came without it"),
+            );
+        }
+    }
+}
+
+/// P11, retire: idle means no command is running, and intake then stays shut until it is reopened.
+fn p11_retire(ix: &Index<'_>, v: &mut Verdict) {
+    for r in &ix.calls {
+        let (Op::Retire, Some((idle, Answer::Retired { idle: true }))) = (r.op, r.answer) else {
+            continue;
+        };
+        for run in ix.runs() {
+            let ran = ix.seen.iter().find_map(|(at, w)| {
+                matches!(w, Witness::Ran { run: x, .. } if x == run).then_some(*at)
+            });
+            let over = ix.seen.iter().any(|(at, w)| {
+                *at < idle && matches!(w, Witness::Exited { run: x, .. } if x == run)
+            });
+            // Nothing else may have ended it: no stop, signal or fault before the answer.
+            let ended = ix.faulted.is_some_and(|f| f < idle)
+                || ix.calls.iter().any(|c| {
+                    c.sent < idle
+                        && (ix.removes(c, run)
+                            || matches!(c.op, Op::Stop { run: x, .. } | Op::Signal { run: x, .. } if x == run)
+                            || matches!(c.op, Op::Exec { run: x, .. } if x == run && ix.left.contains_key(&c.id)))
+                });
+            if let Some(ran) = ran
+                && ran < r.sent
+                && !over
+                && !ended
+            {
+                v.accuse(
+                    Promise::P11,
+                    vec![ran, r.sent, idle],
+                    format!("idle was answered while {run} ran"),
+                );
+            }
+        }
+        // The lease of a retire nobody commits runs out before the run settles.
+        let until = ix
+            .calls
+            .iter()
+            .find(|o| matches!(o.op, Op::Reopen) && o.sent > r.sent)
+            .map(|o| o.sent)
+            .into_iter()
+            .chain(ix.faulted.filter(|f| *f > r.sent))
+            .chain(ix.settled)
+            .min();
+        for c in &ix.calls {
+            let control = matches!(c.op, Op::Commit | Op::Reopen | Op::Retire);
+            if !control && c.sent > idle && c.ok() && until.is_none_or(|u| c.sent < u) {
+                v.accuse(
+                    Promise::P11,
+                    vec![r.sent, idle, c.sent],
+                    format!("{:?} was served while intake was shut", c.op),
                 );
             }
         }
