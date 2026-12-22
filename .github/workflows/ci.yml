@@ -615,7 +615,7 @@ jobs:
   execd-simulation:
     name: execd simulation (${{ matrix.shard }})
     needs: changes
-    if: github.event_name == 'merge_group' && needs.changes.outputs.sim == 'true'
+    if: (github.event_name == 'merge_group' || github.event_name == 'pull_request') && needs.changes.outputs.sim == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
