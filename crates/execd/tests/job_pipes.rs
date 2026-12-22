@@ -691,18 +691,12 @@ async fn a_keeper_at_its_descriptor_limit_fails_the_start() {
     run(a, "warm", "echo warm").await;
     let keeper = keeper_of(&execd);
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let highest = std::fs::read_dir(format!("/proc/{keeper}/fd"))
+    let open: std::collections::BTreeSet<u64> = std::fs::read_dir(format!("/proc/{keeper}/fd"))
         .unwrap()
-        .map(|e| {
-            e.unwrap()
-                .file_name()
-                .to_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-        })
-        .max()
-        .unwrap();
+        .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .collect();
+    // Two free, of the five a job needs. A runner's own descriptors, inherited, leave gaps: count what is free.
+    let two_free = (0..).filter(|n| !open.contains(n)).nth(1).unwrap() + 1;
     let limit = |n: u64| {
         rustix::process::prlimit(
             rustix::process::Pid::from_raw(keeper),
@@ -714,7 +708,7 @@ async fn a_keeper_at_its_descriptor_limit_fails_the_start() {
         )
         .unwrap();
     };
-    limit(highest + 3);
+    limit(two_free);
     let body = json!({
         "command": "sh", "args": ["-c", "echo x"],
         "job": { "op": "start", "scope": "s", "id": "full", "hold": false },
