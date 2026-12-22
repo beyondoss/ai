@@ -1,6 +1,8 @@
-//! Which peers execd drops: one that is gone without a FIN, within a few heartbeats; never one that is alive
-//! and does not read. Embedded, with a one-second heartbeat.
+//! Which peers execd drops: one that is gone without a FIN, within a few heartbeats; one that is there and takes
+//! nothing, at the idle bound; never one that pauses, or takes a little. Embedded, with a one-second heartbeat.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -10,6 +12,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
+use support::points::Points;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -26,9 +29,13 @@ struct Server {
 }
 
 async fn server() -> Server {
+    server_beating(HEARTBEAT).await
+}
+
+async fn server_beating(heartbeat: Duration) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let mut o = execd::Options::new(dir.path());
-    o.heartbeat = HEARTBEAT;
+    o.heartbeat = heartbeat;
     let server = execd::serve(beyond_test_support::ports::tokio_listener().await, o).unwrap();
     Server {
         addr: server.local_addr(),
@@ -436,4 +443,181 @@ async fn a_vanished_h2_reader_with_its_window_closed_is_dropped() {
         return;
     }
     h2_vanished_is_dropped(Window::Closed).await;
+}
+
+/// The bound on a peer that takes nothing, here.
+const IDLE: Duration = Duration::from_secs(3);
+
+/// Run the test `name` again in a process of its own whose execd has a director, with `peer.idle` at [`IDLE`]:
+/// the director in that process, else the child's outcome is asserted here.
+fn with_idle_bound(name: &str) -> Option<Points> {
+    if let Some(socket) = std::env::var_os(execd::__points::ENV) {
+        let points = Points::at(socket.into());
+        points.set("peer.idle", IDLE.as_millis());
+        return Some(points);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(execd::__points::ENV, dir.path().join("points"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{name} failed: {status}");
+    None
+}
+
+/// The connection is cut, and not before the bound.
+async fn cut_at_the_bound(t: &Server, peer: SocketAddr, since: Instant) {
+    assert!(held(t.addr, peer), "cut at once");
+    wait_until("still connected", Duration::from_secs(60), || {
+        !held(t.addr, peer)
+    })
+    .await;
+    assert!(since.elapsed() >= IDLE, "cut after {:?}", since.elapsed());
+}
+
+async fn command_ends(dir: &Path) {
+    let proc = Path::new("/proc").join(pid_of(dir).await);
+    wait_until("command alive", Duration::from_secs(5), || !proc.exists()).await;
+}
+
+/// The answer of a one-shot whose command has ended: cut short, never sent on for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_shot_nobody_takes_is_cut() {
+    let Some(_points) = with_idle_bound("a_one_shot_nobody_takes_is_cut") else {
+        return;
+    };
+    let t = server().await;
+    let since = Instant::now();
+    let s = exec(t.addr, big_output(t.dir.path()), false).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cut_at_the_bound(&t, s.local_addr().unwrap(), since).await;
+}
+
+/// A running one-shot says too little to fill a window by itself, so it shares a connection (HTTP/2) with an
+/// answer that does: the cut is a disconnect, and the running command ends with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_one_shot_on_a_connection_nobody_takes_is_killed() {
+    let Some(_points) =
+        with_idle_bound("a_running_one_shot_on_a_connection_nobody_takes_is_killed")
+    else {
+        return;
+    };
+    let t = server().await;
+    let sock = connect(t.addr).await;
+    let peer = sock.local_addr().unwrap();
+    let sock = sock.into_std().unwrap();
+    let running = script(t.dir.path(), "exec sleep 60");
+    let big = json!({ "command": "head", "args": ["-c", BIG.to_string(), "/dev/zero"] });
+    let since = Instant::now();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (sent, both_sent) = tokio::sync::oneshot::channel();
+    let client = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let calls = rt.block_on(async {
+            let (mut send, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(32 << 20)
+                .initial_connection_window_size(32 << 20)
+                .handshake(TokioIo::new(TcpStream::from_std(sock).unwrap()))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let calls = [running, big].map(|command| {
+                let request = hyper::Request::post("http://x/v1/exec")
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(command.to_string())))
+                    .unwrap();
+                tokio::spawn(send.send_request(request))
+            });
+            // Long enough for both requests to leave.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            (send, calls)
+        });
+        sent.send(()).unwrap();
+        // The runtime stops here: nothing reads the socket.
+        stopped.recv().ok();
+        drop(calls);
+    });
+    both_sent.await.unwrap();
+    pid_of(t.dir.path()).await;
+    cut_at_the_bound(&t, peer, since).await;
+    command_ends(t.dir.path()).await;
+    stop.send(()).unwrap();
+    client.join().unwrap();
+}
+
+/// The follow goes; its job is not the connection's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_nobody_takes_is_cut() {
+    let Some(_points) = with_idle_bound("a_follow_nobody_takes_is_cut") else {
+        return;
+    };
+    let t = server().await;
+    let since = Instant::now();
+    let s = follow(t.addr, big_then_wait(t.dir.path())).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cut_at_the_bound(&t, s.local_addr().unwrap(), since).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_h2_stream_nobody_takes_is_cut_and_its_command_ends() {
+    let Some(_points) = with_idle_bound("an_h2_stream_nobody_takes_is_cut_and_its_command_ends")
+    else {
+        return;
+    };
+    let t = server().await;
+    let sock = connect(t.addr).await;
+    let peer = sock.local_addr().unwrap();
+    let sock = sock.into_std().unwrap();
+    let command = big_then_wait(t.dir.path());
+    let since = Instant::now();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (answered, head) = tokio::sync::oneshot::channel();
+    // The client's whole runtime stops, so nothing reads its socket.
+    let client = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let body =
+            rt.block_on(async { h2_exec(TcpStream::from_std(sock).unwrap(), &command).await });
+        answered.send(()).unwrap();
+        stopped.recv().ok();
+        drop(body);
+    });
+    head.await.unwrap();
+    cut_at_the_bound(&t, peer, since).await;
+    command_ends(t.dir.path()).await;
+    stop.send(()).unwrap();
+    client.join().unwrap();
+}
+
+/// A little in each period, for several periods: not cut, and whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_that_takes_a_little_each_period_is_not_cut() {
+    let Some(_points) = with_idle_bound("a_reader_that_takes_a_little_each_period_is_not_cut")
+    else {
+        return;
+    };
+    let t = server().await;
+    let mut s = exec(t.addr, big_output(t.dir.path()), true).await;
+    let mut all = Vec::new();
+    let mut piece = vec![0u8; 256 * 1024];
+    for _ in 0..8 {
+        s.read_exact(&mut piece).await.expect("cut while taking");
+        all.extend_from_slice(&piece);
+        // Half the bound: the pace is what is tested.
+        tokio::time::sleep(IDLE / 2).await;
+    }
+    s.read_to_end(&mut all).await.expect("cut while taking");
+    let frames = frames(&body(&all));
+    assert_eq!(
+        frames.last().unwrap()["exit_code"],
+        0,
+        "{:?}",
+        frames.last()
+    );
 }

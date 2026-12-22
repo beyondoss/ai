@@ -76,10 +76,41 @@ pub enum Act {
         client: u32,
         does: ClientFault,
     },
-    /// What the job that step `step` starts does.
+    /// What the job that step `step` starts does. It holds from the command's first instruction,
+    /// wherever in the plan it is written.
     Job {
         step: u32,
         does: JobFault,
+    },
+    /// Tell the command step `step` started to end by itself. It is over when the command has
+    /// exited. Until then, or a stop, or calm, the command runs.
+    Finish {
+        step: u32,
+    },
+    /// Put something at `path` that execd's own operations cannot make.
+    Place {
+        path: String,
+        what: Thing,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Thing {
+    Fifo,
+    /// A symbolic link to `to`.
+    Link {
+        to: String,
+    },
+    /// Directories one inside another.
+    Tree {
+        depth: u32,
+    },
+    /// A file of another user's.
+    Owned {
+        owner: u32,
+        group: u32,
+        mode: u32,
     },
 }
 
@@ -107,25 +138,34 @@ pub enum JobFault {
 impl Plan {
     pub fn from_json(json: &str) -> Result<Self, LoadError> {
         let plan: Self = crate::load(json)?;
+        match plan.disorder() {
+            Some(step) => Err(LoadError::Order(step)),
+            None => Ok(plan),
+        }
+    }
+
+    /// The first step that waits for, or names, what is not before it.
+    pub(crate) fn disorder(&self) -> Option<u32> {
         let (mut before, mut calls) = (BTreeSet::new(), BTreeSet::new());
-        for step in &plan.steps {
+        for step in &self.steps {
             let target = match step.act {
-                Act::Inject { step, .. } | Act::Release { step, .. } | Act::Job { step, .. } => {
-                    Some(step)
-                }
+                Act::Inject { step, .. }
+                | Act::Release { step, .. }
+                | Act::Job { step, .. }
+                | Act::Finish { step } => Some(step),
                 _ => None,
             };
             if step.after.iter().any(|a| !before.contains(&a.step()))
                 || target.is_some_and(|t| !calls.contains(&t))
                 || !before.insert(step.id)
             {
-                return Err(LoadError::Order(step.id));
+                return Some(step.id);
             }
             if matches!(step.act, Act::Call { .. }) {
                 calls.insert(step.id);
             }
         }
-        Ok(plan)
+        None
     }
 
     pub fn to_json(&self) -> Result<String, LoadError> {

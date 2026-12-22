@@ -3,10 +3,19 @@
 //! `crates/execd/docs/PROMISES.md`). No I/O, no async, and nothing of execd: a promise that needed
 //! execd's internals would be a wrong promise.
 
+pub mod coverage;
+pub mod generate;
 pub mod history;
+pub mod ops;
 pub mod oracle;
 pub mod plan;
 mod register;
+mod scaffold;
+pub mod shrink;
+pub mod sweep;
+mod wellformed;
+
+pub use wellformed::MAX_FAULTS;
 
 /// The version of the JSON form of [`plan::Plan`] and [`history::History`]. A file of another
 /// version is refused, never read as this one.

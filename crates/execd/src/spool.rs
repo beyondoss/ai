@@ -33,6 +33,7 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
+use crate::fault::{self, At, Who};
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fstat, mkdirat};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -109,7 +110,9 @@ impl Base {
 
     /// Make the directory `name` here, `0700`, and open it. The name is never followed.
     pub fn make_dir(&self, name: &str) -> io::Result<OwnedFd> {
-        mkdirat(&self.fd, name, Mode::from_bits_truncate(0o700))?;
+        fault::io(At::SpoolMkdir, Who::Mark(name), || {
+            mkdirat(&self.fd, name, Mode::from_bits_truncate(0o700))
+        })?;
         self.open_dir(name).map_err(io::Error::from)
     }
 
@@ -148,7 +151,9 @@ impl Base {
 /// Remove `path` and all it holds. Gone already is done. Any other failure is logged under `whose`
 /// (a job's mark, `-` for a whole server's directory) and answered `false`: what is left stays.
 pub(crate) fn remove_tree(path: &Path, whose: &str) -> bool {
-    match crate::rmtree::remove_dir_all(path) {
+    match fault::io(At::SpoolRemove, Who::Path(path), || {
+        crate::rmtree::remove_dir_all(path)
+    }) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             crate::log_warn!(
                 "cannot remove job output mark={whose} path={}: {e}",
@@ -198,7 +203,9 @@ impl JobsDir {
         getrandom::fill(&mut rnd).map_err(io::Error::other)?;
         let tag: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
         let path = base.join(format!("{PREFIX}{uid}-{me}-{tag}"));
-        DirBuilder::new().mode(0o700).create(&path)?;
+        fault::io(At::SpoolMkdir, Who::Path(&path), || {
+            DirBuilder::new().mode(0o700).create(&path)
+        })?;
         let server = Base::open(&path, uid).inspect_err(|_| {
             remove_tree(&path, "-");
         })?;
@@ -381,7 +388,9 @@ fn remove_stale(base: &Path, uid: u32, me: u32) {
 
 /// Create the directory `dir` (mode `0700`) unless it exists.
 pub(crate) fn make_job_dir(dir: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(dir) {
+    match fault::io(At::SpoolMkdir, Who::Path(dir), || {
+        DirBuilder::new().mode(0o700).create(dir)
+    }) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         r => r,
     }
@@ -390,18 +399,20 @@ pub(crate) fn make_job_dir(dir: &Path) -> io::Result<()> {
 /// Write a new chunk file: `0600`, never through a link, never over an existing file.
 pub(crate) fn write_chunk(path: &Path, data: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-    let wrote = f.write_all(data);
+    let mut f = fault::io(At::RingCreate, Who::Path(path), || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(path)
+    })?;
+    let wrote = fault::write_all(At::RingWrite, Who::Path(path), data, |b| f.write_all(b));
     if wrote.is_err() {
         // A refused write (the disk is full) leaves a short or empty file; left alone, one would
         // pile up per chunk the job produces for as long as the disk stays full.
         drop(f);
-        let _ = fs::remove_file(path);
+        let _ = fault::io(At::RingUnlink, Who::Path(path), || fs::remove_file(path));
     }
     wrote
 }
@@ -418,13 +429,15 @@ pub(crate) fn read_chunk(path: &Path, pos: u64, buf: &mut [u8]) -> io::Result<us
 /// Open (or make) the one file a job's chunks live in: `0600`, never through a link, read and
 /// write (`read` is what serves a byte and `write` is what eviction punches).
 pub(crate) fn open_pack(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)
+    fault::io(At::RingCreate, Who::Path(path), || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(path)
+    })
 }
 
 /// Open a pack file a previous execd wrote, to read it: never through a link. Nothing is created:
@@ -439,7 +452,7 @@ pub(crate) fn open_pack_ro(path: &Path) -> io::Result<File> {
 /// Write `data` at `at`, all of it. A short write is an error: the caller treats a chunk it could
 /// not write whole as one the disk refused, which reads back as a gap.
 pub(crate) fn write_at(f: &File, at: u64, data: &[u8]) -> io::Result<()> {
-    f.write_all_at(data, at)
+    fault::write_all(At::RingWrite, Who::Execd, data, |b| f.write_all_at(b, at))
 }
 
 /// Read up to `buf.len()` bytes of `f` from `at`.
@@ -490,11 +503,6 @@ fn punch_probe(dir: &Path) -> bool {
         // punch, whose eviction frees nothing. `tests/pack.rs` goes red.
         return true;
     }
-    // A test's way to stand on a filesystem that cannot punch, where mounting one is not:
-    // `EXECD_TEST_FAULT` `punch_probe=unsupported`.
-    if crate::fault::at("punch_probe").as_deref() == Some("unsupported") {
-        return false;
-    }
     static N: AtomicU64 = AtomicU64::new(0);
     let path = dir.join(format!(
         ".punch-probe-{}-{}",
@@ -502,19 +510,24 @@ fn punch_probe(dir: &Path) -> bool {
         N.fetch_add(1, Ordering::Relaxed)
     ));
     let probe = || -> io::Result<()> {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(&path)?;
+        let f = fault::io(At::SpoolProbe, Who::Path(&path), || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+                .open(&path)
+        })?;
         let page = 4096;
-        f.set_len(2 * page)?;
-        punch(&f, page, page)
+        fault::io(At::SpoolProbe, Who::Path(&path), || f.set_len(2 * page))?;
+        // A test's way to stand on a filesystem that cannot punch, where mounting one is not: fail this.
+        fault::io(At::SpoolPunchProbe, Who::Path(&path), || {
+            punch(&f, page, page)
+        })
     };
     let ok = probe().is_ok();
-    let _ = fs::remove_file(&path);
+    let _ = fault::io(At::SpoolProbe, Who::Path(&path), || fs::remove_file(&path));
     ok
 }
 

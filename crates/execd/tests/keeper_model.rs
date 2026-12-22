@@ -393,3 +393,302 @@ fn the_keeper_calls_the_kernel() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The pipe keeper (`src/pipes.rs`): a job's pipes copied into the spool, with `pstep` and
+// `output_lost` the real kernel's. The model owns the environment: the job and a process that left
+// it (both may hold the pipe), the pipe, the disk, the keeper's death, and execd recording the end.
+// ---------------------------------------------------------------------------------------------
+
+mod pipes {
+    use execd::job_kernel::keeper::{P, PEv, keeps, output_lost, pstep};
+    use stateright::{Checker, Model, Property};
+
+    /// Bytes a pipe holds, and how many each writer may write.
+    const CAP: u8 = 2;
+    const WRITES: u8 = 3;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct St {
+        p: P,
+        job: bool,
+        stray: bool,
+        /// Bytes the job wrote, and the stray.
+        wrote: u8,
+        strayed: u8,
+        /// The pipe's queue: `false` a byte of the job's, `true` the stray's.
+        pipe: Vec<bool>,
+        held: Vec<bool>,
+        /// The job's bytes in the spool.
+        kept: u8,
+        /// Bytes still to read of what the pipe held at the `Cut`.
+        owed: u8,
+        full: bool,
+        keeper: bool,
+        /// execd recorded the end: whether it said lost.
+        ended: Option<bool>,
+        dropped_job_byte: bool,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum A {
+        Write,
+        StrayWrites,
+        JobExits,
+        StrayExits,
+        Read,
+        Eof(bool),
+        Disk,
+        Retry,
+        Cut,
+        GiveUp,
+        KeeperDies,
+        Record,
+    }
+
+    struct M;
+
+    impl St {
+        fn run(&mut self, ev: PEv) {
+            if pstep(&mut self.p, ev).mark.is_some() {
+                // The keeper lets go of what it held, whatever the verdict says.
+                self.dropped_job_byte |= self.held.contains(&false);
+                self.held.clear();
+            }
+        }
+
+        fn copied(&mut self) {
+            if self.p.cut && self.owed == 0 {
+                self.run(PEv::Copied);
+            }
+        }
+    }
+
+    impl Model for M {
+        type State = St;
+        type Action = A;
+
+        fn init_states(&self) -> Vec<St> {
+            vec![St {
+                p: P {
+                    eof_out: false,
+                    eof_err: false,
+                    cut: false,
+                    copied: false,
+                    blocked: false,
+                    marked: None,
+                },
+                job: true,
+                stray: true,
+                wrote: 0,
+                strayed: 0,
+                pipe: Vec::new(),
+                held: Vec::new(),
+                kept: 0,
+                owed: 0,
+                full: false,
+                keeper: true,
+                ended: None,
+                dropped_job_byte: false,
+            }]
+        }
+
+        fn actions(&self, s: &St, out: &mut Vec<A>) {
+            let room = s.pipe.len() < usize::from(CAP) && s.keeper;
+            if s.job && room && s.wrote < WRITES {
+                out.push(A::Write);
+            }
+            if s.stray && room && s.strayed < 1 {
+                out.push(A::StrayWrites);
+            }
+            if s.job {
+                out.push(A::JobExits);
+            }
+            if s.stray {
+                out.push(A::StrayExits);
+            }
+            if !s.job && s.ended.is_none() {
+                out.push(A::Record);
+            }
+            if !s.keeper {
+                return;
+            }
+            out.push(A::KeeperDies);
+            out.push(A::Disk);
+            if !s.pipe.is_empty() && s.held.is_empty() {
+                out.push(A::Read);
+            }
+            if !s.job && !s.stray && s.pipe.is_empty() {
+                if !s.p.eof_out {
+                    out.push(A::Eof(false));
+                }
+                if !s.p.eof_err {
+                    out.push(A::Eof(true));
+                }
+            }
+            if !s.held.is_empty() && !s.full {
+                out.push(A::Retry);
+            }
+            if !s.job && !s.p.cut {
+                out.push(A::Cut);
+            }
+            if s.p.cut && !s.held.is_empty() && s.full {
+                out.push(A::GiveUp);
+            }
+        }
+
+        fn next_state(&self, last: &St, a: A) -> Option<St> {
+            let mut s = last.clone();
+            match a {
+                A::Write => {
+                    s.pipe.push(false);
+                    s.wrote += 1;
+                }
+                A::StrayWrites => {
+                    s.pipe.push(true);
+                    s.strayed += 1;
+                }
+                A::JobExits => s.job = false,
+                A::StrayExits => s.stray = false,
+                A::Read => {
+                    let stray = s.pipe.remove(0);
+                    s.owed = s.owed.saturating_sub(1);
+                    if keeps(&s.p) {
+                        if s.full {
+                            s.held.push(stray);
+                            s.run(PEv::Blocked);
+                        } else if !stray {
+                            s.kept += 1;
+                        }
+                    }
+                    s.copied();
+                }
+                A::Eof(err) => {
+                    s.owed = 0;
+                    s.run(PEv::Eof { err });
+                }
+                A::Disk => s.full = !s.full,
+                A::Retry => {
+                    s.kept += u8::try_from(s.held.iter().filter(|&&b| !b).count()).unwrap();
+                    s.held.clear();
+                    s.run(PEv::Unblocked);
+                    s.copied();
+                }
+                A::Cut => {
+                    s.owed = u8::try_from(s.pipe.len()).unwrap();
+                    s.run(PEv::Cut);
+                    s.copied();
+                }
+                A::GiveUp => {
+                    s.run(PEv::GiveUp);
+                    s.owed = 0;
+                }
+                A::KeeperDies => {
+                    s.keeper = false;
+                    s.dropped_job_byte |= s.pipe.contains(&false) || s.held.contains(&false);
+                    s.pipe.clear();
+                    s.held.clear();
+                }
+                A::Record => {
+                    // execd asks a live keeper for the verdict and waits for it; a dead one left
+                    // its verdict in the spool, or none.
+                    let answer = if s.keeper { Some(s.p.marked?) } else { None };
+                    let left = if s.keeper { None } else { s.p.marked };
+                    s.ended = Some(output_lost(answer, left));
+                }
+            }
+            Some(s)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                Property::always(
+                    "P1: an end recorded as whole has every byte the job wrote in the spool",
+                    |_, s: &St| s.ended != Some(false) || s.kept == s.wrote,
+                ),
+                Property::always(
+                    "P2: a job byte that was dropped is never called whole",
+                    |_, s: &St| {
+                        !s.dropped_job_byte || (s.p.marked != Some(false) && s.ended != Some(false))
+                    },
+                ),
+                Property::always(
+                    "P3: once no more can arrive and nothing is held, the verdict is in",
+                    |_, s: &St| {
+                        let complete = (s.p.eof_out && s.p.eof_err) || (s.p.cut && s.owed == 0);
+                        !s.keeper || !complete || s.p.blocked || s.p.marked.is_some()
+                    },
+                ),
+                Property::sometimes("an end is recorded as whole", |_, s: &St| {
+                    s.ended == Some(false) && s.wrote == WRITES
+                }),
+            ]
+        }
+    }
+
+    /// The pipe keeper calls the kernel for every verdict: a source-text check (the loop is blocking I/O).
+    #[test]
+    fn the_pipe_keeper_calls_the_kernel() {
+        let prod = include_str!("../src/pipes.rs");
+        for needle in [
+            "pstep(&mut self.p, ev)",
+            "PEv::Eof",
+            "PEv::Cut",
+            "PEv::Copied",
+            "PEv::Blocked",
+            "PEv::Unblocked",
+            "PEv::GiveUp",
+            "keeps(&self.p)",
+            "output_lost(",
+            "admit_peer(",
+        ] {
+            assert!(
+                prod.contains(needle),
+                "the pipe keeper no longer uses {needle}"
+            );
+        }
+        assert!(
+            !prod.contains("p.marked ="),
+            "a verdict written outside the kernel"
+        );
+    }
+
+    #[cfg(not(any(
+        feature = "mut_pipe_done_before_copied",
+        feature = "mut_pipe_loss_silent",
+        feature = "mut_pipe_done_while_blocked",
+        feature = "mut_pipe_never_done",
+        feature = "mut_pipe_keeper_death_silent"
+    )))]
+    #[test]
+    fn faithful_pipe_keeper() {
+        let checker = M.checker().spawn_bfs().join();
+        println!("{} unique states", checker.unique_state_count());
+        checker.assert_properties();
+    }
+
+    #[cfg(any(
+        feature = "mut_pipe_done_before_copied",
+        feature = "mut_pipe_loss_silent",
+        feature = "mut_pipe_done_while_blocked",
+        feature = "mut_pipe_never_done",
+        feature = "mut_pipe_keeper_death_silent"
+    ))]
+    #[test]
+    fn the_pipe_mutation_turns_its_property_red() {
+        let property = if cfg!(feature = "mut_pipe_never_done") {
+            "P3: once no more can arrive and nothing is held, the verdict is in"
+        } else if cfg!(feature = "mut_pipe_done_before_copied") {
+            "P1: an end recorded as whole has every byte the job wrote in the spool"
+        } else {
+            "P2: a job byte that was dropped is never called whole"
+        };
+        let checker = M.checker().spawn_bfs().join();
+        let path = checker.discovery(property);
+        println!(
+            "`{property}`: {:?}",
+            path.as_ref().map(|p| p.clone().into_actions())
+        );
+        assert!(path.is_some(), "`{property}` stayed green");
+    }
+}

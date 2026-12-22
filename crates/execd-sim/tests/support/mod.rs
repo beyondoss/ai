@@ -1,6 +1,8 @@
 //! Handwritten histories: each helper appends what a director would have written.
 #![allow(dead_code)]
 
+pub mod universe;
+
 use execd_sim::history::{
     Answer, Chunk, Event, Fault, GRANTED, History, Leftover, Op, QUEUED, Row, SYNCED, Witness,
 };
@@ -173,6 +175,7 @@ pub fn start(run: &str, key: Option<&str>) -> Op {
         job: "j".into(),
         run: run.into(),
         key: key.map(Into::into),
+        pty: false,
     }
 }
 pub fn started(run: &str) -> Answer {

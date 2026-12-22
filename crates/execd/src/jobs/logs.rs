@@ -1072,6 +1072,8 @@ mod tests {
             disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             sync_slots: tokio::sync::Semaphore::new(1),
             hot_lanes: AtomicUsize::new(0),
+            pipes: std::sync::Mutex::new(None),
+            pipes_starting: tokio::sync::Mutex::new(()),
             activity,
             sockets: Default::default(),
         })
@@ -1181,6 +1183,8 @@ mod tests {
             streams: 0,
             idem: None,
             tombstoned: false,
+            keeper: None,
+            pipes_lost: false,
             unsynced: false,
         };
         job.push(b"abc\n", false);

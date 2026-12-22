@@ -17,7 +17,9 @@ variables alone ([Configuration](#configuration)).
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
 | `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
-| `src/fault.rs`                 | the test knob `EXECD_TEST_FAULT` (debug builds only): where a keyed start's claim write fails, where execd exits after the spawn, where the ledger's append is cut short or its fold is split                                                                                               |
+| `src/fault.rs`                 | test points (debug builds only): `point` between two steps, `io` and `write` around every effect; see "Test points"                                                                                                                                                                         |
+| `src/fault/table.rs`           | every point by name, the words it obeys and whether a task or a thread waits there                                                                                                                                                                                                          |
+| `src/fault/channel.rs`         | the wire to a test's director: one connection to its socket for each arrival                                                                                                                                                                                                                |
 | `src/runas.rs`                 | `EXECD_RUN_AS`: resolving the user, proving execd can switch, the switch helper                                                                                                                                                                                                             |
 | `src/admit.rs`                 | the count of requests in flight, its admission against `max_in_flight`, and the retirement gate: one `execd_jobs::retire::Intake` under one lock (RT1-RT4; loom models)                                                                                                                     |
 | `src/http.rs`                  | hyper (HTTP/1.1 and h2c), routing, `/livez`, the bearer check, the request limit, the log line                                                                                                                                                                                              |
@@ -40,6 +42,7 @@ variables alone ([Configuration](#configuration)).
 | `src/jobs.rs`                  | jobs: the table, the supervisor, job streams                                                                                                                                                                                                                                                |
 | `src/jobs/logs.rs`             | the `logs` op (ADR 0005, T1b): the named jobs' output as lines, merged by `execd_jobs::logs::merge_pick`, filtered, resumed through `cursor_resume`, followed on the table's change signal; a follower gives its request's count back (`http::Hold`)                                        |
 | `src/jobs/output.rs`           | a job's output and its lock: ring, time index, journal and spool under one owner, never locked with a cell's lock held                                                                                                                                                                      |
+| `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and copies them into the spool, and execd's side of it                                                                                                                                                                               |
 | `src/ring.rs`                  | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                                                                                                                  |
 | `src/times.rs`                 | a job's time index: for each read its tail made, the ring offset of its first byte and the unix time; a line's time is that of the read that delivered its first byte (ADR 0005, L3)                                                                                                        |
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
@@ -52,7 +55,7 @@ variables alone ([Configuration](#configuration)).
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
 | `crates/execd-cgroup`          | the `unsafe` steps of the fence: a child writes itself into its cgroup before it execs, a job's in a `pre_exec` closure, a one-shot's as the first step of a `CLONE_VM \| CLONE_VFORK` clone (`spawn_joined`)                                                                               |
 | `src/spool.rs`                 | the jobs directory: where a kept job's retained output lives, the hole-punch probe and punch, and stale-directory cleanup                                                                                                                                                                   |
-| `src/tail.rs`                  | a job's output spool: the two `O_APPEND` files its stdout and stderr go to, execd's tail of them (woken by one `inotify`), and the spool's directory                                                                                                                                        |
+| `src/tail.rs`                  | a job's output spool: the two `O_APPEND` files its stdout and stderr are kept in, execd's tail of them (woken by one `inotify`), and the spool's directory                                                                                                                                  |
 | `src/ledger.rs`                | the jobs ledger: the one typed value kept across a restart of execd — the table as one file and a log of the changes since, appended per life change and folded when it outgrows the table, and each name's run high-water mark (`marks`), which outlives the rows                          |
 | `src/frame.rs`                 | streaming frame encoding                                                                                                                                                                                                                                                                    |
 | `src/answer.rs`                | the `list` and `read` answers, serialized straight into one buffer: their shapes, and how their bytes are pinned                                                                                                                                                                            |
@@ -304,16 +307,19 @@ over 240) is `Options::heartbeat`. It rides on `Request::beat` to the one-shot e
 gateway's 295 s, the edge's 300 s and the load balancer's 350 s; the front lengthens its own stall limit for the request. A longer
 interval means a vanished client is noticed later: the heartbeat write is what gives it something not to acknowledge.
 
-**A vanished peer, and a slow one** (`http::peer_gone`, every answer, HTTP/1.1 and HTTP/2). A **disconnect** is the client
+**A vanished peer, and a slow one** (`http::peer_lost`, every answer, HTTP/1.1 and HTTP/2). A **disconnect** is the client
 closing or resetting the connection, or a peer that is gone without saying so: for two `Options::heartbeat`s (10 s) the
 kernel has been retransmitting to it, or probing its closed window, with nothing answered. A client that is alive and reads
-slowly, or not at all, answers the probes, and is not disconnected. `TCP_USER_TIMEOUT` is not set: Linux counts it while the
+slowly, or pauses, answers the probes, and is not disconnected. `TCP_USER_TIMEOUT` is not set: Linux counts it while the
 window is closed, answered or not, so it reset live clients (10 kB/s with default buffers, after about 13 s; a paused
 `| less` killed its command). execd reads the two counters from the socket's row in `/proc/net/tcp{,6}`: `retrnsmt`, cleared
 by any new acknowledgement, and `timeout`, the probes out, cleared by any answer. It looks every half heartbeat from a write
 until everything written is acknowledged, from one read of the table shared by all connections, and closes a lost peer with a
 reset.
 
+- A peer that is there and takes none of what it is owed for an hour (`http::NOTHING_TAKEN`, by bytes acknowledged)
+  is disconnected too, logged `kind=peer_idle`; a download's idle time is shorter and cuts first. Of the whole
+  connection: an HTTP/2 client that reads its socket and never one stream is not covered.
 - A peer that vanishes with its window already closed is noticed at the next probe, then two heartbeats later. The kernel
   doubles the probe interval up to two minutes, so after a long pause that is the delay.
 - A receiver that shrinks its window under bytes in flight is retransmitted to with nothing acknowledged while it is there,
@@ -425,10 +431,15 @@ _The replay's wait (K14, K15)._ A replay that arrives while the original is stil
 (`replay_poll`: answer, wait, or refuse with `500` "the job did not start") is the kernel's, over the group, whether the job ended, whether it was removed
 and how many polls were made. A job that has a group or has ended is always answered; a refusal is only for a job that never started, and the wait is bounded.
 
-_Test knob._ `EXECD_TEST_FAULT` (a debug build only) names a file whose lines `claim_save=full|eio` and `after_spawn=exit` make the claim's write fail or
-execd exit between the spawn and the group's save, `sweep_after_save=exit` and `ledger_slow=<ms>` a retention sweep's crash window and a ledger write
-that costs that long, and `ledger_append_crash=<n>`, `ledger_fold=1` and `ledger_fold_crash=exit` a ledger record cut short, a forced fold and the crash
-between a fold's two files; removing the file clears the fault. It is read in `fault.rs` alone.
+_Test points._ A debug build reads `EXECD_POINTS`, the Unix socket of a test's director. Each time execd reaches a
+point it connects, says which point and who (a job's mark, a path or a scope) and waits for one word: `go`,
+`fail <errno>`, `short <n>` or `torn <n>` (only `n` bytes are written; `torn` then dies), `die` (as by `SIGKILL`),
+`panic`, or `set <value>` for a limit or a choice. Not answering holds the point, for as long as the director likes;
+closing releases it. Without the variable a point costs one relaxed atomic load. A release build has none of it: each
+wrapper is its effect alone and no name is in the binary. Every write, sync, rename, unlink, mkdir, owner or mode
+change and spawn goes through `fault::io` or `fault::write` (`tests/points.rs` fails on a direct call), so a fault or
+a hold can be put on any of them. The two keepers and the file helper are processes of their own that reach the same
+socket, handed on to them where their environment is cleared. `src/fault/table.rs` is the list.
 
 **Output streams.** (`src/ring.rs` does the I/O; which offsets are held, where a read starts, which chunks retention drops and which bytes are stderr are the Verus-proven kernel `crates/execd-ring`, R1 to R6 in its docs, and `ring.rs`'s tests hold the whole to a plain `Vec` under random pushes, reads and refused chunks.) The ring keeps which pipe each byte came from, one bit per byte: an in-memory bitmap for the unfinished tail,
 allocated at the job's first stderr byte, and 8 KiB of bits for each full chunk — in the chunk's stride in the job's pack, or,
@@ -980,17 +991,63 @@ a pass over the rewrite succeeds. A pass that panics is a pass that failed, and 
 every change. An ended job's output is not retried, since execd has no other copy to write; the job still ends.
 
 `tests/ledger_durability.rs` records what each `fsync` made durable and rebuilds the disk from that alone before the next
-execd starts (`crash_shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
+execd starts (`sync.shadow`; a process kill keeps the page cache and shows nothing). Red under `mut_ledger_sync_skipped`,
 `mut_end_before_output_synced`, `mut_end_waits_for_output_sync`, `mut_recover_drops_announced_status`,
 `mut_recover_trusts_unsynced_status`, `mut_recover_saves_before_output_synced`, `mut_output_sync_holds_disk_turn` and
 `mut_ledger_no_retry`.
 
-### A job's output is a file; a shutdown leaves its groups (S1-S5)
+### A job's output is kept in files; a shutdown leaves its groups (S1-S5)
 
-**Output.** A job's stdout and stderr are two files, `out` and `err`, that execd opens with `O_APPEND` and the job inherits
-(`src/tail.rs`); there is no pipe. A pipe's reader is execd, so a write after execd died was `SIGPIPE`: a job could not run
-through a restart. A file has no reader to lose. `job_kernel::output_sink` decides it (S1: a job's is `Spool`, never a
-pipe; S2: a command's is a pipe, which ends with its client), and `exec::command_for` and `start_job` call it.
+**Output.** A job's stdout and stderr are two **pipes**; the job never holds the files its output is kept in. A file on fd 2
+is truncated by `> /dev/stderr` (which opens what `/proc/self/fd/2` names afresh), and nothing could tell: the file refills to
+the same length. The pipes' read ends are held by the **output keeper** (`src/pipes.rs`), which appends what it reads to the
+spool's `out` and `err`, opened by execd with `O_APPEND`. Everything from those files onwards (tail, ring, journal, recovery) is
+described below. `job_kernel::output_sink` decides where output lands (S1: a job's is `Spool`; S2: a command's is a pipe execd
+reads, which ends with its client). A terminal is unchanged: its own keeper writes `out`.
+
+**The output keeper.** execd's own binary re-exec'd (`--execd-run-as-helper keep-pipes`), one process for all of an execd's
+jobs, started at the first job and again if it ends. It is in execd's cgroup, never a job's: `cgroup.kill`, `signal`, the
+survivors a `kill` reports, `list` and the orphan sweep do not see it. A start passes it the spool directory, `out`, `err` and
+the two read ends over `SOCK_SEQPACKET` (`SCM_RIGHTS`); the job gets the write ends, chowned to the `EXECD_RUN_AS` user so that
+user can reopen them. It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs and costs no wakeups when idle.
+
+- **End of a job.** A job ends by today's rule (its cgroup, or group and mark, is empty). Before the end is recorded execd asks
+  the keeper (`C`), which reads what the pipes held at that moment (`FIONREAD`) into the files and answers. So the end is never
+  seen before the last byte, and a process that left the job and still holds a pipe does not keep the job running: what it
+  writes later is read and dropped, not `SIGPIPE`. `shell_exit` with a live group is preceded by the same read without the
+  verdict (`S`).
+- **Start.** The keeper answers each assignment before the job is spawned: one it cannot take (its descriptor limit) fails the
+  start. A replacement for a keeper that ended starts off the runtime, one for all the starts that wait. It runs in a session of
+  its own, so a signal to execd's process group does not reach it, and it logs with a write whose failure is ignored.
+- **A restart never waits for the disk.** `S` is answered at once (`b`: held, not lost). Everything the server's start asks of
+  old keepers shares one bound of 1 s; an ended job whose keeper has not answered is finished once the server serves, before
+  its last read and sync. A journal that cannot be rewritten for want of room is kept as it is and rewritten later
+  (`Journal::resume`; red under `mut_resume_needs_room`).
+- **When it ends.** No execd connected (it stopped or restarted: the connection is closed) and every job it holds has its
+  verdict. A job that outlives execd keeps its keeper; the next execd reaches it through the socket the job's ledger row
+  names (`pipes`; in the spool base, peer uid checked), and starts its own keeper for new jobs. A job that ended meanwhile has
+  its verdict in its spool: an empty file, `whole` or `lost` (no data, so the `fsync` of an ended job's output waits for
+  nothing more).
+- **Loss is said, never silent.** If the keeper dies, each job it held gets `SIGPIPE` at its next write, an ERROR names the job
+  at once, and its output ends in a **gap** past what was read, as for any output execd could not read (`lost` in the ledger
+  row; declared with the job's last read, or at the restart that finds the keeper gone). Its size is unknown: one byte.
+  `keeper::output_lost` decides it (K9: no answer and no verdict is a loss).
+- **Full disk.** The keeper holds the bytes the file refused and stops reading that pipe, so the job blocks at 64 KiB and goes
+  on when there is room (before, its own `write` failed with `ENOSPC`). A job that ends while the disk still takes nothing
+  waits 5 s, then ends with that gap.
+- **Backpressure.** A job now waits when the keeper falls behind (a slow disk, or one busy core). One keeper serves every job,
+  so a write to the spool that hangs holds them all; it is the same disk each job wrote to itself before.
+- **What a job sees.** `isatty` is false, as before. `/dev/stdout`, `/dev/stderr` and `/proc/self/fd/N` open with `>`, `>>` or
+  read-write and erase nothing. `lseek` and `pwrite` on fd 1 fail with `ESPIPE`, as for a one-shot.
+- **Order.** Each stream is in order and labelled; how the two interleave is approximate, as it was with two files.
+- **Upgrade in place.** A job started by an execd without pipes has no keeper in its row: its stdout is the spool file, the tail
+  reads it as before and no keeper is asked. No separate read path exists; the case lasts until the last such job is removed.
+- **Embedding.** The keeper is a process when the binary can be re-exec'd (the host called `helper_main`, or set
+  `Options::helper_exe`). A host with neither and no `state_dir` runs the same loop on a thread: its jobs could not be adopted
+  after it anyway. With a `state_dir` and neither, a job's start fails (500).
+
+Decisions are `execd_jobs::keeper::pstep` (K6 to K8) and `output_lost` (K9), proven in Verus and run by `tests/keeper_model.rs`;
+`tests/job_pipes.rs` drives the binary.
 
 The files are always under the jobs directory (`EXECD_JOBS_DIR`, a disk), never the state directory (S7: `job_kernel::spool_root`,
 which `spool_base` calls: with a ledger the stable directory, else the server's own, and there is no variant for the state directory). With `EXECD_STATE_DIR` they are in `<jobs>/execd-spool-<tag>/<mark>/` (`<tag>` hashes the state directory's path, so two ledgers in one jobs directory never clean up each other; `0700`, files `0600`, `O_EXCL`,
@@ -1004,7 +1061,7 @@ restart for every spool no recovered job names (`Spool::retain` over `<jobs>/exe
 **The stable directory is a trust boundary.** Its name is predictable and the jobs directory is shared (`/var/tmp` is world-writable), while execd (root) deletes inside it. `JobsDir::open` makes it non-recursively with mode `0700` and, every start, `lstat`s it: a real directory (never a link), owned by execd's uid, mode `0700`; anything else is refused and execd does not start (fail closed, logged). The directory is opened once (`O_DIRECTORY|O_NOFOLLOW`) and checked with `fstat` on the descriptor, and that descriptor is the only handle used afterwards: `Spool::create` makes a job's directory and files with `mkdirat` and `openat(O_NOFOLLOW|O_CREAT|O_EXCL)`, `Spool::at` and `Spool::retain` open and remove by name relative to it, and the opens that remain path-based (the tail, the journal, the ring) go through `/proc/self/fd/<n>` of the job's own held directory. A link swapped in at the stable directory's name after start is never followed (`a_link_swapped_in_after_start_is_not_followed`). The ledger still records the real name. A process that plants a link or a directory there gets a refusal, and nothing outside is touched.
 
 **The tail.** One task per job reads each file from its own offset into the job's ring (offsets, stderr labels and retention
-are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and does all of it (reads, chunk and journal writes, punching) on a thread off the runtime (`proc::off_runtime`), 16 rounds per batch, so a slow disk stalls that job's tail and no connection (one exception, below: a hot lane for a job with a reader attached). Backpressure is the spool file itself: the job writes to disk, never to the tail, so a tail that falls behind lets the file grow (and the job is never slowed), one batch in flight per job. A file gives
+are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and does all of it (reads, chunk and journal writes, punching) on a thread off the runtime (`proc::off_runtime`), 16 rounds per batch, so a slow disk stalls that job's tail and no connection (one exception, below: a hot lane for a job with a reader attached). The tail never slows the job: the keeper writes to disk, never to the tail, so a tail that falls behind lets the file grow, one batch in flight per job. A file gives
 no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's tail on `IN_MODIFY`: a write reaches the ring
 as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
 wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
@@ -1017,9 +1074,8 @@ answer it as a **gap**, an ERROR names the job, and the ledger row keeps the cou
 complete output. A batch that panics is the same loss. So is a recovered job whose named spool cannot be opened. Red under
 `mut_read_error_is_eof` (`tests/silent.rs`).
 
-The settle of a pipe (read until it closes, go quiet 100 ms, or one pipe's worth of late bytes) is gone for jobs: when the shell
-exits or the group empties, everything written is already in the files, so execd reads to their ends and is done; a descendant
-that holds the output open past its job's end costs nothing. A restarted execd opens a recovered job's files and reads from the
+A job needs no settle of its pipes (read until they close, go quiet 100 ms, or one pipe's worth of late bytes): when the shell
+exits or the group empties, the keeper is asked for what they hold, then execd reads the files to their ends. A restarted execd opens a recovered job's files and reads from the
 exact byte it stopped at (X1-X3, below), so what the job wrote while execd was down, on each stream and labelled, is read back.
 
 **A job's output has its own lock, and no I/O happens under a cell's** (`jobs/output.rs`). The ring, the time index, the journal and the spool
@@ -1082,8 +1138,7 @@ gap, logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`,
 `mut_resume_replays_chunked` are red); `tests/restart.rs` drives a crash mid-write and compares the answer before and after.
 
 A job's ring chunks therefore live in its spool (`<jobs>/execd-spool-<tag>/<mark>/ring/chunks` with a ledger), and the disk under it is a
-dependency: a job needs room to start (`507` when the disk is full, `500` for any other reason its spool cannot be made), and a job writing to a full disk sees `ENOSPC`, as any
-write to a file does.
+dependency: a job needs room to start (`507` when the disk is full, `500` for any other reason its spool cannot be made), and a job writing to a full disk blocks (above).
 
 **One file a job's chunks (`ring/chunks`).** A chunk file a 64 KiB means one inode per 64 KiB of output, and a create plus a close per chunk and an open plus a close per chunk read: 129 names for an 8 MiB job, and a chunk's creation measured at 36-45 us on this host, more than the 7 us it takes to copy the bytes into it (`reports/CAPY-13.md` in the crew's drive counts it). So a job's chunks are one file, at a stride of 72 KiB: chunk _k_'s bytes at `k * 72 KiB` and its 8 KiB of bits at `+ 64 KiB`. A chunk's offset is arithmetic on its index, never a table and never anything a client sends (`ring.rs`, `slot`), and:
 
@@ -1601,7 +1656,7 @@ cold callers. No limit here is invented: each is the spec's, the agent's own, or
 | Callback client               | one `reqwest` client, built on the first attempt, with no idle connection kept                                                                                                                                                                                            | A deployment that never keeps a job with `notify` never builds it. A token never sits on a pooled socket.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | process exit                                                                      | built once                                                                                                                                                                                        |
 | Process groups registered     | one pid per running command or job                                                                                                                                                                                                                                        | The OS bounds how many processes can run (`pids.max`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the command or job ending                                                         | N entries of 4 bytes                                                                                                                                                                              |
 | Children table                | one entry per child execd spawned and has not yet seen exit                                                                                                                                                                                                               | The OS bounds how many processes can run (`pids.max`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the reaper collecting the child                                                   | N entries (a pid and a oneshot sender)                                                                                                                                                            |
-| Connections                   | one task and one socket each, and the requests in flight capped by the next row                                                                                                                                                                                           | The soft `RLIMIT_NOFILE` is raised to the hard limit at start (logged; idempotent). When accept fails with `EMFILE`/`ENFILE` the loop releases a spare descriptor, answers up to 64 waiting connections `503` (`out of file descriptors`) and closes them, then pauses 100 ms; a connection with no complete request head for 60 s is closed (twice the agent's 30 s idle pool timeout); a peer that answers nothing for two heartbeat intervals is dropped (`http::peer_gone`).                                                                                                                                   | the client closing, the head timeout, a lost peer, or a shed                      | bounded by the clients and the descriptor limit                                                                                                                                                   |
+| Connections                   | one task and one socket each, and the requests in flight capped by the next row                                                                                                                                                                                           | The soft `RLIMIT_NOFILE` is raised to the hard limit at start (logged; idempotent). When accept fails with `EMFILE`/`ENFILE` the loop releases a spare descriptor, answers up to 64 waiting connections `503` (`out of file descriptors`) and closes them, then pauses 100 ms; a connection with no complete request head for 60 s is closed (twice the agent's 30 s idle pool timeout); a peer that answers nothing for two heartbeat intervals is dropped (`http::peer_lost`).                                                                                                                                   | the client closing, the head timeout, a lost peer, or a shed                      | bounded by the clients and the descriptor limit                                                                                                                                                   |
 | Requests in flight            | `stream_limit` of the soft `RLIMIT_NOFILE`, or `EXECD_MAX_STREAMS`                                                                                                                                                                                                        | An eighth of the limit (at least 64) stays for the listener, the inotify instance, the ledger, the spare and idle connections; the rest is shared at 4 descriptors a request (measured: 3 a stream or one-shot, 4 a job start; a job that has written a full chunk holds one more, its pack's, and a running job one more for its time index's, `times`; an ended job holds none), never below 1. One past it is answered `503` with `retry-after: 1` and holds nothing; `/livez` is not counted. Admission is one lock over the count and the retirement gate (`src/admit.rs`, `execd_jobs::retire`, loom models) | the request finishing, or its connection going                                    | refused, not queued: a client acts on a 503, an unanswered socket is the bug                                                                                                                      |
 | HTTP/2 streams per connection | 200                                                                                                                                                                                                                                                                       | hyper's default; not set by execd                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | the stream ending                                                                 | as above                                                                                                                                                                                          |
 | Logs                          | one line per request, written when it finishes                                                                                                                                                                                                                            | A stream logs once, when it ends.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | the log sink                                                                      | one short line each                                                                                                                                                                               |
@@ -1611,8 +1666,8 @@ cold callers. No limit here is invented: each is the spec's, the agent's own, or
 
 A client that opens a stream and stops reading holds the buffers above, plus its socket's send buffer, and no more memory: the
 command blocks on a full pipe and writes nothing further. It also holds its connection and one place among the requests in
-flight, so the host never reads execd as idle. Nothing in execd ends that while the client stays: `timeout_ms` kills the
-command, but the stream's last frame still waits to be read. `tests/endpoint.rs` runs a command that
+flight, so the host never reads execd as idle. `timeout_ms` kills the command, but the stream's last frame still waits to
+be read; after an hour with nothing taken execd closes the connection, which ends all of it as any disconnect does. `tests/endpoint.rs` runs a command that
 writes 256 MiB against a client that never reads and asserts it stalls and stays stalled.
 
 ### How it is tested against a plain process
@@ -1689,7 +1744,7 @@ punching (`tail.rs` `Tail::drain_batch`, driven from `jobs.rs` `Tailing::flush`)
 one of the eight turns of `DISK_WRITERS` (`Ctx::disk_turn`) — the same turn the retention sweep's
 ledger write and unlinks take (`jobs.rs` `sweep`), so there is one gate for all off-loop disk work
 and the threads are bounded however many jobs write and sweeps run. Nothing is queued in memory: the
-spool file is the queue, written by the job itself, so a slow disk makes the tail fall behind and the
+spool file is the queue, written by the output keeper, so a slow disk makes the tail fall behind and the
 file grow, and never blocks another connection. A tail that finds no turn waits for one (logged at
 debug).
 
@@ -1747,10 +1802,9 @@ which goes red when the journal append is removed.
 raise and the sizing are seen on a limit this machine does not have);
 `the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`;
 `with_raise_nofile_zero_the_soft_limit_is_left_as_inherited`; `stream_limit` (in `lib.rs`) and the
-`admit` loom models. The stuck-disk seam is `EXECD_TEST_FAULT` `tail_gate=<dir>` (debug builds only,
-like every fault point): a batch with output to write creates `<dir>/held-<n>`, waits while
-`<dir>/closed` exists, records the most ever held at once in `<dir>/most`, and leaves. No test sleeps
-to reach a state.
+`admit` loom models. A stuck disk is a director holding
+`tail.batch`, which also says how many batches are held and the most there ever were. No test sleeps to reach a
+state.
 
 ## Deviations from the reference mock
 

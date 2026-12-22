@@ -1,6 +1,6 @@
 # Simulating execd
 
-Status: design, not built. This is the reference for how execd is tested against orderings and failures nobody
+Status: the points and the pure half (`crates/execd-sim`) are built; the director is not. This is the reference for how execd is tested against orderings and failures nobody
 wrote a test for: what each layer owns, how they fit, and what keeps them honest as execd changes.
 
 ## The problem
@@ -121,18 +121,20 @@ without rerunning, attached to an issue, and kept as a regression.
 
 ### Points: how order is caused
 
-A **point** is a named place in execd where the director may act. Today there are about 25, each with its own
-convention in a shared file, polled, with a hold that ends after five seconds. They become one mechanism:
+A **point** is a named place in execd where the director may act. `src/fault/table.rs` lists every one, with the
+words it obeys. There is one mechanism:
 
 ```rust
-fault::point("start.spawned", job_mark).await?;      // between two steps
-fault::io("journal.append", mark, || file.write_all(buf))?;   // around an effect
+fault::point(At::EndRelease, Who::Mark(&mark)).await;                       // between two steps
+fault::write_all(At::JournalAppend, who, &buf, |b| file.write_all(b))?;     // around an effect
 ```
 
-A point reports that it was reached and by whom, then waits for one word: go, hold, fail with this error, write only
-this much, or die here. So a plan can say:
+A point reports that it was reached and by whom, over the director's Unix socket (`EXECD_POINTS`), then waits for one
+word: go, fail with this error, write only this much, or die here. Not answering is a hold, and a director that goes
+away releases what it held. A point in a task that waits (`Async` in the table) is one a request can be dropped at;
+the others hold their thread, as the code between them does. So a plan can say:
 
-> when client A's start reaches `start.spawned`, drop client A; when its journal append is reached, hold it; start
+> when client A's start reaches `start.before_spawn`, drop client A; when its journal append is reached, hold it; start
 > client B's `list`; B must be answered while the append is held.
 
 - **Effects are covered by construction.** Every write, sync, rename, unlink and spawn goes through `fault::io` or a
@@ -143,20 +145,29 @@ this much, or die here. So a plan can say:
   on a deep delete depends on the build.
 - A step whose point is never reached is recorded as unreached and the plan goes on. It is not a failure; it is coverage lost.
 
-This replaces the hooks in `fault.rs`, and the tests that use them move to it. There are not two mechanisms.
+The tests' director is `tests/support/points.rs`.
 
 ### How much it covers
 
-|                                                 | How                                                                                            | Complete?                                             |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| **One thing goes wrong**                        | A sweep: every operation, every point it reaches, every fault that point allows, one plan each | Yes, and the build fails if a combination was not run |
-| **Two things go wrong, or two operations meet** | Pairs, the least tried first; the nightly report says what share has been run                  | No, measured                                          |
-| **Three, and longer histories**                 | Random plans                                                                                   | No                                                    |
-| **Every order of a small protocol**             | The models, not the simulation                                                                 | Yes, within the model's bounds                        |
+|                                                 | How                                                                                                  | Complete?                                             |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| **One thing goes wrong**                        | The sweep's first tier: every operation, every point it reaches, every fault there, and from outside | Yes, and the build fails if a combination was not run |
+| **A disk fault, then execd goes**               | The sweep's second tier: each disk fault again, then a kill and restart, and again a power loss      | Yes, the same way                                     |
+| **Two things go wrong, or two operations meet** | Pairs, the least tried first; the nightly report says what share has been run                        | No, measured                                          |
+| **Three, and longer histories**                 | Random plans                                                                                         | No                                                    |
+| **Every order of a small protocol**             | The models, not the simulation                                                                       | Yes, within the model's bounds                        |
 
-The sweep is finite because points are: tens of points, a handful of faults each, about twenty operations, and most operations
+The first tier is complete over operation x point x fault at that point, and operation x fault from outside (the client
+leaves or reads slowly, execd is killed, restarted or paused, the power is lost, the clock steps). The second is complete
+over operation x point x disk fault (fail, full, partial) x what follows once the call is over (kill and restart, or
+power loss and restart). The point table does not say what execd claims is durable, so every disk fault has the power
+loss. A command the call started is ended first, so it has written all it will.
+
+The sweep is finite because points are: tens of points, a handful of faults each, about thirty operations, and most operations
 reach few points. The first run records which operation reaches which point, and the sweep is generated from that, so a
-new point or operation extends it by itself. Most of the bugs in the catalogue needed one fault, so the sweep is run first.
+new point or operation extends it by itself. Of the 29 catalogue bugs a promise covers, a sweep plan has what it takes for
+16 (13 in the first tier, 3 in the second); one needs two writes at once and 12 a value, a setup or a job script the sweep
+does not choose. So the sweep is run first, and it is not enough.
 
 Complete means complete over what is named: every point, not every instant. A bug between two points, with no point there,
 is outside it. The replay rate and the catalogue are how that is noticed.
@@ -178,7 +189,7 @@ exactly what to fix: some order that matters has no point in it. Add one there, 
 | Client  | leaves at a point; reads slowly or never; stalls its body; retries after a lost answer                                       |
 | Disk    | an effect stalls, fails, is full, or lands partly                                                                            |
 | execd   | killed at a point; restarted for a restore; stopped and continued (a sleeping VM); wall clock stepped                        |
-| Machine | power lost: the disk holds only what was synced (`crash_shadow`, built for `ledger_durability.rs`)                           |
+| Machine | power lost: the disk holds only what was synced (`sync.shadow`, built for `ledger_durability.rs`)                            |
 | Job     | rewrites its own stdout and stderr; ignores `SIGTERM`; double-forks; writes faster than it is read; ends while execd is down |
 
 A plan has at most three faults. Bugs so far needed one or two, and a small failure can be understood.

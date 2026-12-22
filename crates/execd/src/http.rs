@@ -1,7 +1,7 @@
 //! The HTTP surface: hyper (HTTP/1.1, plus prior-knowledge HTTP/2) in front of the exec handlers.
 //!
 //! **Bounds.** One task and one socket per open connection: freed when the client closes, when
-//! hyper's header-read timeout closes an idle or stalled one, or when its peer is gone ([`peer_gone`]). The number of connections is not capped by
+//! hyper's header-read timeout closes an idle or stalled one, or when its peer is lost ([`peer_lost`]). The number of connections is not capped by
 //! execd; the file-descriptor limit ends it. Out of descriptors, the accept loop answers the waiting
 //! connections `503` with a spare descriptor and closes them (see [`accept_loop`]), and any other
 //! accept error pauses the loop briefly instead of spinning. HTTP/2 concurrent streams per connection are hyper's default (200). One request holds
@@ -31,6 +31,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::fault::{self, At, Who};
 use crate::{Ctx, Route, RouteBody};
 use execd_jobs::retire::Admit;
 
@@ -541,19 +542,42 @@ impl Sockets {
     }
 }
 
-/// Completes once the peer is gone: for two heartbeats the kernel has been sending to it again with nothing
+/// How long a peer may take none of what it is owed before it is dropped, alive or not. A download has its own,
+/// shorter bound (`rest::files::BODY_IDLE`).
+const NOTHING_TAKEN: Duration = Duration::from_secs(60 * 60);
+
+/// [`NOTHING_TAKEN`], or what a test says (`peer.idle`, in ms).
+fn nothing_taken() -> Duration {
+    fault::knob(At::PeerIdle, Who::Execd)
+        .and_then(|v| v.parse().ok())
+        .map_or(NOTHING_TAKEN, Duration::from_millis)
+}
+
+/// Why [`peer_lost`] gave a connection up.
+enum Lost {
+    /// It answers nothing.
+    Gone,
+    /// It is there, and has taken nothing for all of this.
+    Idle(Duration),
+}
+
+/// Completes once the peer is lost. Gone: for two heartbeats the kernel has been sending to it again with nothing
 /// answered. A peer that reads slowly, or not at all, answers the probes of its window and is never gone,
 /// which is why this is not `TCP_USER_TIMEOUT`: Linux counts that while the window is closed, answered or
 /// not. Nothing is looked at until a write, and not again once all of it is acknowledged.
 ///
 /// A peer that vanishes with its window already closed is noticed at the next probe, which the kernel backs
 /// off to two minutes apart.
-async fn peer_gone(
+///
+/// Idle: bytes are owed and the peer has acknowledged none for [`NOTHING_TAKEN`]. Of the whole connection, so
+/// on HTTP/2 one stream's progress is every stream's.
+async fn peer_lost(
     sockets: &Sockets,
     ends: Option<(SocketAddr, SocketAddr)>,
     wrote: &Notify,
+    accepted: &AtomicU64,
     heartbeat: Duration,
-) {
+) -> Lost {
     let Some((local, peer)) = ends else {
         return std::future::pending().await;
     };
@@ -561,7 +585,13 @@ async fn peer_gone(
     let every = (heartbeat / 2).max(Duration::from_millis(1));
     loop {
         wrote.notified().await;
+        let bound = nothing_taken();
         let (mut queued, mut since) = (0, None);
+        // The most the peer is known to have taken, and when that last grew. Known: what the socket had
+        // accepted a look ago, less what it holds now, so a table read before the latest write cannot
+        // count that write as taken.
+        let (mut taken, mut took) = (0, Instant::now());
+        let mut sent = accepted.load(Ordering::Acquire);
         loop {
             tokio::time::sleep(every).await;
             let Some(row) = sockets.row(&ends, every / 2).await else {
@@ -570,23 +600,30 @@ async fn peer_gone(
             if row.queued == 0 {
                 break;
             }
+            let known = sent.saturating_sub(row.queued);
+            sent = accepted.load(Ordering::Acquire);
+            if known > taken {
+                (taken, took) = (known, Instant::now());
+            } else if took.elapsed() >= bound {
+                return Lost::Idle(bound);
+            }
             // A queue that shrank was acknowledged, whatever the counters say at this instant.
             if !row.unanswered || row.queued < queued {
                 since = None;
             } else if since.get_or_insert_with(Instant::now).elapsed() >= heartbeat * 2 {
-                return;
+                return Lost::Gone;
             }
             queued = row.queued;
         }
     }
 }
 
-/// A socket that counts what it accepts ([`Transport`]) and says that it was written ([`peer_gone`]).
+/// A socket that counts what it accepts ([`Transport`]) and says that it was written ([`peer_lost`]).
 struct Counted {
     sock: tokio::net::TcpStream,
     accepted: Arc<AtomicU64>,
     wrote: Arc<Notify>,
-    /// Its peer is gone: close with a reset, so the kernel holds nothing for it.
+    /// Its peer is lost: close with a reset, so the kernel holds nothing for it.
     gone: Arc<AtomicBool>,
 }
 
@@ -665,6 +702,7 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
     let cut_by_a_request = cut.clone();
     let accepted = Arc::new(AtomicU64::new(0));
     let counted = accepted.clone();
+    let accepted_so_far = accepted.clone();
     let (wrote, gone) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
     let ends = sock.local_addr().ok().zip(sock.peer_addr().ok());
     let svc = hyper::service::service_fn(move |mut req: HttpRequest<Incoming>| {
@@ -765,9 +803,15 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
         }
     };
     tokio::pin!(idle);
-    // A client that is gone without a FIN is a disconnect (streaming "Disconnect kills"): the heartbeat
+    // A client that is gone without a FIN, or has taken nothing for an hour, is a disconnect (streaming "Disconnect kills"): the heartbeat
     // keeps data in flight on an idle stream, so there is always something for it not to acknowledge.
-    let lost = peer_gone(&ctx.sockets, ends, &wrote, ctx.opts.heartbeat);
+    let lost = peer_lost(
+        &ctx.sockets,
+        ends,
+        &wrote,
+        &accepted_so_far,
+        ctx.opts.heartbeat,
+    );
     tokio::pin!(lost);
     let mut closing = false;
     loop {
@@ -781,8 +825,13 @@ async fn connection(sock: tokio::net::TcpStream, ctx: Arc<Ctx>, stop: Cancellati
             // Dropping the connection drops its in-flight handlers, whose guards kill their groups.
             () = stop.cancelled() => return,
             () = cut.cancelled() => return,
-            () = &mut lost => {
-                crate::log_info!("connection kind=peer_gone");
+            why = &mut lost => {
+                match why {
+                    Lost::Gone => crate::log_info!("connection kind=peer_gone"),
+                    Lost::Idle(bound) => {
+                        crate::log_warn!("connection kind=peer_idle seconds={}", bound.as_secs());
+                    }
+                }
                 gone.store(true, Ordering::Release);
                 return;
             }

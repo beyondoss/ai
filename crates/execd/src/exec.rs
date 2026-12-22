@@ -14,7 +14,7 @@
 //!   channels are bounded, so a client that stops reading stalls the readers, the pipes fill and the
 //!   command blocks on its own write: memory does not grow. That stall ends with the command's
 //!   `timeout_ms` or with the client's disconnect, which includes a peer that is gone without saying so
-//!   (`http::peer_gone`). A client that is alive and does not read is neither. N concurrent streams hold N times a few hundred KiB.
+//!   (`http::peer_lost`), or that has taken nothing for an hour. A client that pauses for less is neither. N concurrent streams hold N times a few hundred KiB.
 //! - The process group: killed when the exchange ends any way but a clean finish, by [`GroupSlot`].
 
 use std::os::fd::AsFd;
@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Sleep};
 
+use crate::fault::{self, At, Who};
 use crate::fence;
 use crate::frame::{self, READ_BUF};
 use crate::http::{self, Line, Request, Resp};
@@ -424,7 +425,9 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     let feed = proc.stdin.take().zip(stdin);
     let feeder = tokio::spawn(async move {
         if let Some((mut pipe, bytes)) = feed {
-            let _ = pipe.write_all(&bytes).await;
+            let _ =
+                fault::write_all_async(At::ExecStdin, Who::Execd, &bytes, |b| pipe.write_all(b))
+                    .await;
         }
     });
     let budget = Arc::new(AtomicUsize::new(ctx.opts.max_response_bytes));

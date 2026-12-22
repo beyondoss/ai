@@ -23,6 +23,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 
+use crate::fault::{self, At, Who};
 use nix::unistd::{Gid, Group, Uid, User};
 
 /// The argument that makes `execd` act as the switch helper instead of a server. It is the first
@@ -116,15 +117,16 @@ impl RunAs {
                 self.uid
             ));
         }
-        let mut child = std::process::Command::new("/proc/self/exe")
+        let mut check = std::process::Command::new("/proc/self/exe");
+        check
             .arg(HELPER_FLAG)
             .arg("check")
             .args(self.identity_args())
             .arg(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = fault::io(At::RunasSpawn, Who::Execd, || check.spawn())
             .map_err(|e| format!("EXECD_RUN_AS: cannot start the switch helper: {e}"))?;
         // The helper answers one line once it has switched, then waits for stdin to close.
         let mut line = String::new();
@@ -224,9 +226,18 @@ pub(crate) fn decode_env(hex: &str) -> Option<Vec<(String, String)>> {
     serde_json::from_slice(&bytes?).ok()
 }
 
+static HOSTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process called [`helper_main`], so `/proc/self/exe` can be a helper.
+pub(crate) fn hosted() -> bool {
+    HOSTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// If this process was started as the switch helper, do its job and say how to exit; `None` for a
 /// normal start. A successful `run` never returns: the process becomes the command.
 pub fn helper_main() -> Option<ExitCode> {
+    // This binary answers as a helper when it is re-exec'd: the keepers may be it.
+    HOSTED.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut args = std::env::args_os().skip(1);
     if args.next()? != HELPER_FLAG {
         return None;
@@ -295,11 +306,12 @@ fn helper(args: &[OsString]) -> ExitCode {
                 );
                 return ExitCode::from(127);
             }
-            let err = std::process::Command::new(command)
-                .args(argv)
-                .env_remove(ENV_BLOB)
-                .envs(env)
-                .exec();
+            let mut cmd = std::process::Command::new(command);
+            cmd.args(argv).env_remove(ENV_BLOB).envs(env);
+            // `exec` comes back only as an error.
+            let Err(err) = fault::io(At::RunasExec, Who::Execd, || {
+                Err::<std::convert::Infallible, _>(cmd.exec())
+            });
             // 127: not there; 126: there and cannot be run (see `exec::spawn_failure`).
             if err.kind() == std::io::ErrorKind::NotFound {
                 eprint!("{}", crate::exec::not_found(&command.to_string_lossy()));

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use crate::fault::{self, At, Who};
 use crate::file_kernel::{Conditions, Verdict, decide, not_modified};
 
 /// A chunk of a read or a copy.
@@ -703,7 +704,7 @@ fn make_parents(dir: &Path) -> Result<(), FsErr> {
     missing.reverse();
     let mut made: Vec<&Path> = Vec::new();
     for d in missing {
-        match std::fs::create_dir(d) {
+        match fault::io(At::FilesMkdir, Who::Path(d), || std::fs::create_dir(d)) {
             Ok(()) => made.push(d),
             // Another writer made it first: it is theirs.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
@@ -737,7 +738,7 @@ fn make_parents(dir: &Path) -> Result<(), FsErr> {
 /// concurrent writer adopted it and has put something in it) are benign: the directory is not ours to remove any
 /// more. Any other refusal is returned for the caller to make visible; the write's own error still wins.
 fn rollback_dir(d: &Path) -> Option<io::Error> {
-    match std::fs::remove_dir(d) {
+    match fault::io(At::FilesRmdir, Who::Path(d), || std::fs::remove_dir(d)) {
         Ok(()) => None,
         Err(e)
             if matches!(
@@ -763,11 +764,13 @@ fn open_tmp(
     mut make: impl FnMut() -> Result<(), FsErr>,
 ) -> Result<std::fs::File, Fail> {
     let open = || {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o666)
-            .open(tmp_path)
+        fault::io(At::FilesCreate, Who::Path(tmp_path), || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o666)
+                .open(tmp_path)
+        })
     };
     for _ in 1..OPEN_ATTEMPTS {
         match open() {
@@ -787,7 +790,9 @@ struct Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         if self.armed
-            && let Err(e) = std::fs::remove_file(&self.path)
+            && let Err(e) = fault::io(At::FilesUnlink, Who::Path(&self.path), || {
+                std::fs::remove_file(&self.path)
+            })
             && e.kind() != std::io::ErrorKind::NotFound
         {
             crate::log_warn!(
@@ -881,7 +886,9 @@ impl Staged {
 
     fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.hash.update(bytes);
-        self.file.write_all(bytes)
+        fault::write_all(At::FilesWrite, Who::Path(&self.target), bytes, |b| {
+            self.file.write_all(b)
+        })
     }
 
     fn commit(mut self, path: &Path, shown: &str, cond: &Conditions, out: &mut dyn Out) -> R {
@@ -898,7 +905,9 @@ impl Staged {
         if let Some(old) = &now {
             keep(&self.file, &self.target, old)?;
         }
-        std::fs::rename(&self.temp.path, &self.target)?;
+        fault::io(At::FilesRename, Who::Path(&self.target), || {
+            std::fs::rename(&self.temp.path, &self.target)
+        })?;
         self.temp.armed = false;
         // After the rename: its ctime is the one a later read will see.
         let m = self.file.metadata()?;
@@ -987,8 +996,10 @@ fn keep(new: &File, target: &Path, old: &Metadata) -> Result<(), FsErr> {
     let made = new.metadata().map_err(|e| fs_err(&e))?;
     // Owner before mode: a change of owner clears mode bits.
     if (made.uid(), made.gid()) != (old.uid(), old.gid()) {
-        std::os::unix::fs::fchown(new, Some(old.uid()), Some(old.gid()))
-            .map_err(|e| cannot("owner and group", e))?;
+        fault::io(At::FilesOwner, Who::Path(target), || {
+            std::os::unix::fs::fchown(new, Some(old.uid()), Some(old.gid()))
+        })
+        .map_err(|e| cannot("owner and group", e))?;
     }
     let had = xattr_names(|buf| rustix::fs::llistxattr(target, buf))
         .map_err(|e| cannot("extended attributes", e))?;
@@ -1003,21 +1014,30 @@ fn keep(new: &File, target: &Path, old: &Metadata) -> Result<(), FsErr> {
             acl = Some(value);
             continue;
         }
-        rustix::fs::fsetxattr(new, name, &value, rustix::fs::XattrFlags::empty())
-            .map_err(|e| cannot("extended attributes", e.into()))?;
+        fault::io(At::FilesOwner, Who::Path(target), || {
+            rustix::fs::fsetxattr(new, name, &value, rustix::fs::XattrFlags::empty())
+        })
+        .map_err(|e| cannot("extended attributes", e.into()))?;
     }
-    new.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o1777))
-        .map_err(|e| cannot("mode", e))?;
+    fault::io(At::FilesOwner, Who::Path(target), || {
+        new.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o1777))
+    })
+    .map_err(|e| cannot("mode", e))?;
     match acl {
         // After the mode: the ACL's mask is the mode's group bits.
-        Some(acl) => rustix::fs::fsetxattr(new, ACL, &acl, rustix::fs::XattrFlags::empty())
-            .map_err(|e| cannot("ACL", e.into()))?,
+        Some(acl) => fault::io(At::FilesOwner, Who::Path(target), || {
+            rustix::fs::fsetxattr(new, ACL, &acl, rustix::fs::XattrFlags::empty())
+        })
+        .map_err(|e| cannot("ACL", e.into()))?,
         // The directory's default ACL gave the temporary one the old file did not have.
         None => {
             let has = xattr_names(|buf| rustix::fs::flistxattr(new, buf))
                 .map_err(|e| cannot("ACL", e))?;
             if has.iter().any(|n| n.as_c_str() == ACL) {
-                rustix::fs::fremovexattr(new, ACL).map_err(|e| cannot("ACL", e.into()))?;
+                fault::io(At::FilesOwner, Who::Path(target), || {
+                    rustix::fs::fremovexattr(new, ACL)
+                })
+                .map_err(|e| cannot("ACL", e.into()))?;
             }
         }
     }
@@ -1064,12 +1084,18 @@ fn delete(path: &Path, recursive: bool, out: &mut dyn Out) -> R {
     let m = std::fs::symlink_metadata(path)?;
     if m.is_dir() {
         if recursive {
-            crate::rmtree::remove_dir_all(path)?;
+            fault::io(At::FilesDelete, Who::Path(path), || {
+                crate::rmtree::remove_dir_all(path)
+            })?;
         } else {
-            std::fs::remove_dir(path)?;
+            fault::io(At::FilesDelete, Who::Path(path), || {
+                std::fs::remove_dir(path)
+            })?;
         }
     } else {
-        std::fs::remove_file(path)?;
+        fault::io(At::FilesDelete, Who::Path(path), || {
+            std::fs::remove_file(path)
+        })?;
     }
     out.head(&Head::Ok {
         status: 204,
@@ -1281,7 +1307,7 @@ fn walk_paid(
             // Ignored: not searched, and a directory is not entered. It was paid for when read; the pause
             // here is where a test (and an operator) can see the walk move.
             spent.visited += 1;
-            visit_fault(spent.visited);
+            fault::point_blocking(At::SearchVisit, Who::Execd);
             continue;
         }
         if is_file || all {
@@ -1401,8 +1427,8 @@ fn list(
         cut: false,
         out: &*out,
     };
-    let mut visit = |p: &Path, n: u64| -> Result<bool, Fail> {
-        visit_fault(n);
+    let mut visit = |p: &Path, _: u64| -> Result<bool, Fail> {
+        fault::point_blocking(At::SearchVisit, Who::Execd);
         // Kind and size are the target's; a link to nothing is not listed.
         let Ok(m) = std::fs::metadata(p) else {
             return Ok(false);
@@ -1459,27 +1485,16 @@ fn clip(line: &str) -> String {
 pub(crate) const SEARCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const SEARCH_MAX_ENTRIES: u64 = 200_000;
 
-/// The budget of this scan (a list pays entries only): the constants, or what the debug-only fault `search_budget=<bytes>:<entries>`
-/// says (`off` lifts both), so a test reaches the end of a budget without a quarter gigabyte of files.
+/// The budget of this scan (a list pays entries only): the constants, or what a test says (`search.budget`:
+/// `<bytes>:<entries>`, `off` lifts both), so a test reaches the end of a budget without a quarter gigabyte of files.
 fn scan_budget() -> (u64, u64) {
-    match crate::fault::at("search_budget").as_deref() {
+    match fault::knob(At::SearchBudget, Who::Execd).as_deref() {
         Some("off") => (u64::MAX, u64::MAX),
         Some(v) => v
             .split_once(':')
             .and_then(|(b, e)| Some((b.parse().ok()?, e.parse().ok()?)))
             .unwrap_or((SEARCH_MAX_BYTES, SEARCH_MAX_ENTRIES)),
         None => (SEARCH_MAX_BYTES, SEARCH_MAX_ENTRIES),
-    }
-}
-
-/// Debug-only faults on the walk (`EXECD_TEST_FAULT`): `search_slow=<ms>` makes each file cost that long and
-/// `search_progress=<file>` writes the number of entries visited to the file, so a test can see a search stop.
-fn visit_fault(visited: u64) {
-    if let Some(ms) = crate::fault::at("search_slow").and_then(|v| v.parse().ok()) {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
-    if let Some(file) = crate::fault::at("search_progress") {
-        let _ = std::fs::write(file, visited.to_string());
     }
 }
 
@@ -1679,11 +1694,11 @@ fn search(root: &Path, shown: &str, s: &Search, out: &mut dyn Out) -> R {
             cut: false,
             out: &*out,
         };
-        let mut visit = |path: &Path, n: u64| -> Result<bool, Fail> {
+        let mut visit = |path: &Path, _: u64| -> Result<bool, Fail> {
             if !pat.admits(path, false) {
                 return Ok(false);
             }
-            visit_fault(n);
+            fault::point_blocking(At::SearchVisit, Who::Execd);
             scan_cut |= one(path, &rel_text(root, path), &mut found, &*out)?;
             Ok(found.truncated || scan_cut)
         };

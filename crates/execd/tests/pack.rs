@@ -12,7 +12,7 @@
 //! cargo test -p beyond-execd --test pack --features mut_pack_stride_overlap       # red
 //! ```
 //!
-//! The two crash tests force their crash through `EXECD_TEST_FAULT` (`pack_torn`,
+//! The two crash tests force their crash at a test point (`ring.chunk.written`,
 //! `pack_torn_after_journal`): a pack whose last stride the disk cut short, and one whose chunk the
 //! journal had advanced past. Neither waits on an interleaving.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -30,6 +30,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::{Points, assert_died};
 
 const FRAME: u64 = 64 * 1024;
 
@@ -111,10 +112,19 @@ async fn until_state(a: SocketAddr, id: &str, state: &str) -> Value {
     }
 }
 
-fn fault_env(dir: &Path, lines: &str) -> String {
-    let f = dir.join("fault");
-    std::fs::write(&f, lines).unwrap();
-    f.to_str().unwrap().to_string()
+/// At each arrival at `point`, the pack named there loses its last `bytes` bytes, and execd dies: a
+/// write whose tail never reached the disk, and the crash that follows.
+fn loses_pack_tail(point: &str, bytes: u64) -> Points {
+    let points = Points::new();
+    points.then_die(point, move |a| {
+        let pack = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&a.who)
+            .unwrap();
+        let len = pack.metadata().unwrap().len();
+        pack.set_len(len.saturating_sub(bytes)).unwrap();
+    });
+    points
 }
 
 /// The job's spool under `jobs`: the stable directory's, or this server's own.
@@ -148,19 +158,16 @@ fn labelled(data: &[u8], ranges: &[(u64, u64)], marker: u8) {
     assert!(!ranges.is_empty(), "no labels at all");
 }
 
-/// Wait for execd to exit on its own (a fault kill), with a deadline: a fault that never fires is a
+/// Wait for execd to die at its point, with a deadline: a point that is never reached is a
 /// failed test, not a hung one.
-fn exited(e: &mut Execd, want: i32) {
+fn exited(e: &mut Execd) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(status) = e.child.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(want), "execd exited on its own");
+            assert_died(status);
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "execd never reached the fault (expected exit {want})"
-        );
+        assert!(Instant::now() < deadline, "execd never reached the point");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -229,13 +236,14 @@ async fn a_punchless_filesystem_keeps_one_file_a_chunk() {
     let jobs = root.path().join("jobs");
     let flag = root.path().join("go");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault_env(root.path(), "punch_probe=unsupported\n");
+    let points = Points::new();
+    points.fail("spool.punch_probe", nix::libc::EOPNOTSUPP);
     let settings = [
         ("EXECD_STATE_DIR", state.to_str().unwrap()),
         ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
         ("EXECD_LOG", "debug"),
     ];
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", &fault)]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a = addr(&first);
     let chunk = 64 * 1024 - 1;
     let script = format!(
@@ -280,7 +288,7 @@ async fn a_punchless_filesystem_keeps_one_file_a_chunk() {
     )
     .unwrap();
     first.child.wait().unwrap();
-    let second = Execd::start(&settings, &[("EXECD_TEST_FAULT", &fault)]);
+    let second = Execd::start(&settings, &[points.env()]);
     let a2 = addr(&second);
     std::fs::write(&flag, b"go").unwrap();
     until_state(a2, "f", "ended").await;
@@ -315,13 +323,13 @@ async fn a_torn_pack_tail_is_recovered_from_the_journal() {
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
     // Half a chunk of the second stride never landed.
-    let fault = fault_env(root.path(), &format!("pack_torn={}\n", FRAME / 2));
+    let points = loses_pack_tail("ring.chunk.written", FRAME / 2);
     let settings = [
         ("EXECD_STATE_DIR", state.to_str().unwrap()),
         ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
         ("EXECD_LOG", "debug"),
     ];
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", &fault)]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a = addr(&first);
     let mark = start(
         a,
@@ -331,7 +339,7 @@ async fn a_torn_pack_tail_is_recovered_from_the_journal() {
         ),
     )
     .await;
-    exited(&mut first, 86);
+    exited(&mut first);
     let second = Execd::start(&settings, &[]);
     let a2 = addr(&second);
     // The job kept writing while no execd ran; the new one reads the files and the ring — and it
@@ -375,16 +383,13 @@ async fn a_pack_the_journal_outran_is_a_declared_gap() {
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
     // Everything the journal's first advance covers, and more than one stride's worth.
-    let fault = fault_env(
-        root.path(),
-        &format!("pack_torn_after_journal={}\n", 200_000),
-    );
+    let points = loses_pack_tail("journal.flushed", 200_000);
     let settings = [
         ("EXECD_STATE_DIR", state.to_str().unwrap()),
         ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
         ("EXECD_LOG", "debug"),
     ];
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", &fault)]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a = addr(&first);
     start(
         a,
@@ -394,12 +399,7 @@ async fn a_pack_the_journal_outran_is_a_declared_gap() {
         ),
     )
     .await;
-    let status = first.child.wait().unwrap();
-    assert_eq!(
-        status.code(),
-        Some(86),
-        "the fault never reached the journal"
-    );
+    exited(&mut first);
     let second = Execd::start(&settings, &[]);
     let a2 = addr(&second);
     let r = until_state(a2, "g", "ended").await;

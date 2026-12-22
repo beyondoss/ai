@@ -518,6 +518,7 @@ dependencies = [
  "nix 0.31.4",
  "openapiv3",
  "openssl-probe 0.1.6",
+ "proc-macro2",
  "reqwest",
  "rustix",
  "rustls",

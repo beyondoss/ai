@@ -1,5 +1,5 @@
 //! What a machine crash leaves of the jobs ledger and of an ended job's output. A process kill keeps the
-//! page cache, so these record what each `fsync` made durable (`EXECD_TEST_FAULT`, `crash_shadow`), rebuild
+//! page cache, so these record what each `fsync` made durable (`sync.shadow`), rebuild
 //! the disk from that alone, and start the next execd on it as another boot.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -8,20 +8,22 @@ mod support;
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 /// The machine: a disk holding the state and jobs directories, and what of it was synced.
 struct Machine {
     disk: tempfile::TempDir,
     shadow: tempfile::TempDir,
-    /// Outside the disk: the fault file and the hold files survive the crash.
+    /// Outside the disk: the files a job waits for survive the crash.
     ctl: tempfile::TempDir,
+    points: Points,
 }
 
 fn key(m: &fs::Metadata) -> String {
@@ -63,30 +65,28 @@ impl Machine {
             disk: tempfile::tempdir().unwrap(),
             shadow: tempfile::tempdir().unwrap(),
             ctl: tempfile::tempdir().unwrap(),
+            points: Points::new(),
         };
         fs::create_dir(m.disk.path().join("jobs")).unwrap();
-        m.faults("");
+        m.reset();
         m
     }
 
-    fn faults(&self, more: &str) {
-        let text = format!("crash_shadow={}\n{more}", self.shadow.path().display());
-        fs::write(self.ctl.path().join("fault"), text).unwrap();
+    /// No fault and nothing held; what each sync makes durable is recorded.
+    fn reset(&self) {
+        self.points.clear();
+        self.points.set("sync.shadow", self.shadow.path().display());
     }
 
     fn boot(&self, boot: &str) -> Execd {
         let state = self.disk.path().join("state");
         let jobs = self.disk.path().join("jobs");
-        let fault = self.ctl.path().join("fault");
         Execd::start(
             &[
                 ("EXECD_STATE_DIR", state.to_str().unwrap()),
                 ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
             ],
-            &[
-                ("EXECD_BOOT_ID", boot),
-                ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
-            ],
+            &[("EXECD_BOOT_ID", boot), self.points.env()],
         )
     }
 
@@ -233,14 +233,11 @@ async fn a_power_loss_keeps_the_jobs_and_an_ended_jobs_output() {
 #[tokio::test]
 async fn an_ended_row_is_never_durable_before_its_output() {
     let m = Machine::new();
-    let hold: PathBuf = m.ctl.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    m.faults(&format!("output_sync={}\n", hold.display()));
+    m.points.hold("output.sync.begin");
     let execd = m.boot("boot-a");
     let a = SocketAddr::V4(execd.addr);
     start(a, "done", "printf hello").await;
-    let parked = m.ctl.path().join("hold.parked");
-    eventually("the output sync is held", || parked.exists()).await;
+    m.points.reached("output.sync.begin", 1).await;
     let other = start(a, "other", "sleep 30").await;
     eventually("the other job is durable", || {
         m.surviving_rows().contains_key("other")
@@ -249,7 +246,7 @@ async fn an_ended_row_is_never_durable_before_its_output() {
     assert_eq!(listed(a, "done").await.unwrap().0, "ended");
     assert_eq!(m.surviving_rows()["done"], "running");
 
-    fs::remove_file(&hold).unwrap();
+    m.points.release("output.sync.begin");
     eventually("the end is durable", || {
         m.surviving_rows()["done"] == "ended"
     })
@@ -265,7 +262,7 @@ async fn an_ended_row_is_never_durable_before_its_output() {
 #[tokio::test]
 async fn a_failed_sync_is_loud() {
     let m = Machine::new();
-    m.faults("sync=eio\n");
+    m.points.fail("fsync", nix::libc::EIO);
     let execd = m.boot("boot-a");
     let a = SocketAddr::V4(execd.addr);
     start(a, "done", "printf hello").await;
@@ -286,10 +283,8 @@ async fn a_failed_sync_is_loud() {
 
 /// Starts a job whose output sync is held, and waits for its end to be announced and its unended row, status
 /// included, to be durable.
-async fn ended_unsynced(m: &Machine, addr: SocketAddr) -> PathBuf {
-    let hold: PathBuf = m.ctl.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    m.faults(&format!("output_sync={}\n", hold.display()));
+async fn ended_unsynced(m: &Machine, addr: SocketAddr) {
+    m.points.hold("output.sync.begin");
     start(addr, "done", "printf hello; exit 3").await;
     until_ended(addr, "done").await;
     eventually("the unended row is durable with its status", || {
@@ -301,7 +296,6 @@ async fn ended_unsynced(m: &Machine, addr: SocketAddr) -> PathBuf {
     })
     .await;
     assert_eq!(m.surviving_rows()["done"], "running");
-    hold
 }
 
 /// A disk that hangs an ended job's sync delays neither its end nor its output: the held stream finishes, and
@@ -309,9 +303,7 @@ async fn ended_unsynced(m: &Machine, addr: SocketAddr) -> PathBuf {
 #[tokio::test]
 async fn a_hung_disk_does_not_delay_an_end() {
     let m = Machine::new();
-    let hold: PathBuf = m.ctl.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    m.faults(&format!("output_sync={}\n", hold.display()));
+    m.points.hold("output.sync.begin");
     let execd = m.boot("boot-a");
     let a = SocketAddr::V4(execd.addr);
     let body = json!({
@@ -323,8 +315,7 @@ async fn a_hung_disk_does_not_delay_an_end() {
     let stream = tokio::time::timeout(soon, post(a, &[], &body))
         .await
         .expect("the end waited for a hung sync");
-    let parked = m.ctl.path().join("hold.parked");
-    eventually("the output sync is held", || parked.exists()).await;
+    m.points.reached("output.sync.begin", 1).await;
     let read = tokio::time::timeout(soon, output(a, "done"))
         .await
         .expect("a read waited for a hung sync");
@@ -334,7 +325,7 @@ async fn a_hung_disk_does_not_delay_an_end() {
         stream.frames()
     );
     assert_eq!(read, b"hello");
-    fs::remove_file(&hold).unwrap();
+    m.points.release("output.sync.begin");
 }
 
 /// execd restarting between an end's announcement and its sync loses nothing: the job is ended with the status
@@ -343,11 +334,11 @@ async fn a_hung_disk_does_not_delay_an_end() {
 async fn an_execd_restart_before_the_sync_keeps_the_announced_status() {
     let m = Machine::new();
     let mut first = m.boot("boot-a");
-    let hold = ended_unsynced(&m, SocketAddr::V4(first.addr)).await;
+    ended_unsynced(&m, SocketAddr::V4(first.addr)).await;
     first.child.kill().unwrap();
     first.child.wait().unwrap();
-    fs::remove_file(&hold).unwrap();
-    m.faults("");
+    m.points.release("output.sync.begin");
+    m.reset();
     let second = m.boot("boot-a");
     let a = SocketAddr::V4(second.addr);
     let (state, code, _) = listed(a, "done").await.unwrap();
@@ -365,10 +356,10 @@ async fn an_execd_restart_before_the_sync_keeps_the_announced_status() {
 async fn a_machine_crash_before_the_sync_ends_the_job_as_lost() {
     let m = Machine::new();
     let first = m.boot("boot-a");
-    let hold = ended_unsynced(&m, SocketAddr::V4(first.addr)).await;
+    ended_unsynced(&m, SocketAddr::V4(first.addr)).await;
     m.crash(first);
-    fs::remove_file(&hold).unwrap();
-    m.faults("");
+    m.points.release("output.sync.begin");
+    m.reset();
     let second = m.boot("boot-b");
     let (state, code, _) = listed(SocketAddr::V4(second.addr), "done").await.unwrap();
     assert_eq!((state.as_str(), code), ("ended", json!(-1)));
@@ -400,14 +391,11 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
     })
     .await;
 
-    let hold: PathBuf = m.ctl.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    m.faults(&format!("output_sync={}\n", hold.display()));
+    m.points.hold("output.sync.begin");
     let second = m.boot("boot-a");
     let a = SocketAddr::V4(second.addr);
     assert_eq!(listed(a, "done").await.unwrap().0, "ended");
-    let parked = m.ctl.path().join("hold.parked");
-    eventually("the output sync is held", || parked.exists()).await;
+    m.points.reached("output.sync.begin", 1).await;
     let other = start(a, "other", "sleep 30").await;
     eventually("the other job is durable", || {
         m.surviving_rows().contains_key("other")
@@ -415,7 +403,7 @@ async fn a_restart_saves_a_job_it_found_over_only_after_its_output_is_synced() {
     .await;
     assert_eq!(m.surviving_rows()["done"], "running");
 
-    fs::remove_file(&hold).unwrap();
+    m.points.release("output.sync.begin");
     eventually("the end is durable", || {
         m.surviving_rows()["done"] == "ended"
     })
@@ -474,14 +462,11 @@ async fn an_adopted_jobs_end_becomes_durable() {
 #[tokio::test]
 async fn a_removal_waits_for_an_output_sync_in_flight() {
     let m = Machine::new();
-    let hold: PathBuf = m.ctl.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    m.faults(&format!("output_sync={}\n", hold.display()));
+    m.points.hold("output.sync.begin");
     let execd = m.boot("boot-a");
     let a = SocketAddr::V4(execd.addr);
     start(a, "done", "printf hello").await;
-    let parked = m.ctl.path().join("hold.parked");
-    eventually("the output sync is held", || parked.exists()).await;
+    m.points.reached("output.sync.begin", 1).await;
     // The job has ended and its output is being synced; a removal takes it from the table at once.
     let removal = tokio::spawn(job(a, json!({"op":"remove","scope":"s","ids":["done"]})));
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -491,7 +476,7 @@ async fn a_removal_waits_for_an_output_sync_in_flight() {
     );
     // The held job's lock is its own: the server answers meanwhile.
     assert!(listed(a, "done").await.is_none());
-    fs::remove_file(&hold).unwrap();
+    m.points.release("output.sync.begin");
     removal.await.unwrap();
     let text = fs::read_to_string(execd.dir.path().join("execd.log")).unwrap();
     assert!(
@@ -505,21 +490,16 @@ async fn a_removal_waits_for_an_output_sync_in_flight() {
 #[tokio::test]
 async fn hung_output_syncs_do_not_hold_up_a_start() {
     let m = Machine::new();
-    let hold: PathBuf = m.ctl.path().join("hold");
-    fs::write(&hold, b"").unwrap();
-    m.faults(&format!("output_sync={}\n", hold.display()));
+    m.points.hold("output.sync.begin");
     let execd = m.boot("boot-a");
     let a = SocketAddr::V4(execd.addr);
     for i in 0..8 {
         start(a, &format!("e{i}"), "sleep 1; printf x").await;
     }
-    eventually("eight output syncs are held", || {
-        (0..8).all(|n| m.ctl.path().join(format!("hold.parked-{n}")).exists())
-    })
-    .await;
+    m.points.reached("output.sync.begin", 8).await;
     // Less than the longest the fault holds a sync (5 s).
     let late = tokio::time::timeout(Duration::from_secs(2), start(a, "late", "true")).await;
-    fs::remove_file(&hold).unwrap();
+    m.points.release("output.sync.begin");
     late.expect("the start waited for a hung sync");
 }
 
@@ -527,9 +507,13 @@ async fn hung_output_syncs_do_not_hold_up_a_start() {
 /// under `mut_ledger_no_retry`.
 #[tokio::test]
 async fn a_failed_ledger_sync_is_made_again_without_another_change() {
-    for fault in ["eio", "panic"] {
+    for panics in [false, true] {
         let m = Machine::new();
-        m.faults(&format!("ledger_sync={fault}\n"));
+        if panics {
+            m.points.panic("ledger.sync");
+        } else {
+            m.points.fail("ledger.sync", nix::libc::EIO);
+        }
         let execd = m.boot("boot-a");
         let a = SocketAddr::V4(execd.addr);
         let live = start(a, "live", "exec sleep 30").await;
@@ -541,7 +525,7 @@ async fn a_failed_ledger_sync_is_made_again_without_another_change() {
         })
         .await;
         assert!(!m.surviving_rows().contains_key("live"));
-        m.faults("");
+        m.reset();
         eventually("the row is durable", || {
             m.surviving_rows()
                 .get("live")

@@ -56,6 +56,7 @@ use std::sync::mpsc;
 use serde::{Deserialize, Serialize};
 
 use crate::durable;
+use crate::fault::{self, At, Who};
 use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 
 /// The table, whole: the write every life change made before this crate appended, and still the form a
@@ -123,6 +124,10 @@ pub(crate) struct Entry {
     /// so a row without one costs no bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<u64>,
+    /// The keeper of the job's pipes: its socket's name in the spool base. Absent for a job whose stdout
+    /// is its spool file (a terminal, or one an execd without pipes started).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipes: Option<String>,
     /// A terminal's: its size, its keeper's pid and whether it was open. The keeper's socket is in the spool.
     #[serde(default)]
     pub term: Option<SavedTerm>,
@@ -333,6 +338,7 @@ impl Entry {
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,
+        pipes: Option<&str>,
         // A restart already dropped the job's notify target, and no `keep` has given another.
         notify_lost: bool,
         lost: u64,
@@ -381,6 +387,7 @@ impl Entry {
             command: argv.command.clone(),
             args: argv.args.clone(),
             mark: mark.to_string(),
+            pipes: pipes.map(str::to_string),
             fence: fence.map(str::to_string),
             phase,
             pgid,
@@ -542,19 +549,20 @@ fn sync_loop(dir: &Path, syncs: &Syncs, asked: &mpsc::Receiver<()>) {
             continue;
         }
         let pass = std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
-            crate::fault::ledger_sync_fails()?;
-            durable::file(&fs::File::open(dir.join(LOG))?)?;
-            if syncs.renamed.swap(false, Ordering::AcqRel)
-                && let Err(e) = durable::dir(dir)
-            {
-                syncs.renamed.store(true, Ordering::Release);
-                return Err(e);
-            }
-            if !own_name {
-                dir.parent().map_or(Ok(()), durable::dir)?;
-                own_name = true;
-            }
-            Ok(())
+            fault::io(At::LedgerSync, Who::Path(dir), || {
+                durable::file(&fs::File::open(dir.join(LOG))?)?;
+                if syncs.renamed.swap(false, Ordering::AcqRel)
+                    && let Err(e) = durable::dir(dir)
+                {
+                    syncs.renamed.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                if !own_name {
+                    dir.parent().map_or(Ok(()), durable::dir)?;
+                    own_name = true;
+                }
+                Ok(())
+            })
         });
         let r = std::panic::catch_unwind(pass)
             .unwrap_or_else(|_| Err(std::io::Error::other("the sync panicked")));
@@ -562,6 +570,7 @@ fn sync_loop(dir: &Path, syncs: &Syncs, asked: &mpsc::Receiver<()>) {
             // A failure whose rewrite has not been taken up yet is not made good by this pass.
             Ok(()) if !syncs.repair.load(Ordering::Acquire) => {
                 syncs.unsynced.store(false, Ordering::Release);
+                fault::point_blocking(At::LedgerSynced, Who::Path(dir));
             }
             Ok(()) => {}
             Err(e) => syncs.sync_lost("cannot sync the jobs ledger", &e),
@@ -644,11 +653,12 @@ impl Ledger {
     /// The ledger in `dir`, made (`0700`) if need be. A directory that cannot be made disables it,
     /// said once: jobs are then not remembered across a restart.
     pub fn at(dir: &Path) -> Self {
-        match fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-        {
+        match fault::io(At::LedgerMkdir, Who::Path(dir), || {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+        }) {
             Ok(()) => {
                 let syncs = Arc::new(Syncs {
                     renamed: AtomicBool::new(true),
@@ -657,11 +667,12 @@ impl Ledger {
                 let (tx, rx) = mpsc::sync_channel(1);
                 let (theirs, at) = (syncs.clone(), dir.to_path_buf());
                 // A thread that does not start drops the receiver: every request then says so.
-                if let Err(e) = std::thread::Builder::new()
-                    .name("execd-ledger-sync".into())
-                    .stack_size(256 << 10)
-                    .spawn(move || sync_loop(&at, &theirs, &rx))
-                {
+                if let Err(e) = fault::io(At::LedgerThread, Who::Path(dir), || {
+                    std::thread::Builder::new()
+                        .name("execd-ledger-sync".into())
+                        .stack_size(256 << 10)
+                        .spawn(move || sync_loop(&at, &theirs, &rx))
+                }) {
                     syncs.count("cannot start the jobs ledger's sync thread", &e);
                 }
                 Self {
@@ -747,8 +758,8 @@ impl Ledger {
             }
         }
         drop(live);
-        // A test's fold (`fault.rs`): the same write, taken down the fold's path whatever the log's size.
-        let forced = crate::fault::at("ledger_fold").is_some();
+        // A test's fold: the same write, taken down the fold's path whatever the log's size.
+        let forced = fault::knob(At::LedgerForceFold, Who::Path(dir)).is_some();
         let full = !cfg!(feature = "mut_ledger_never_folds")
             && st.bytes + buf.len() as u64 > LOG_MIN.max(st.table);
         st.repair |= self.syncs.repair.swap(false, Ordering::AcqRel);
@@ -819,11 +830,9 @@ impl Ledger {
         }
         let rows = snapshot();
         st.marks.note(&rows);
-        let written = match crate::fault::at("claim_save").as_deref() {
-            Some("full") => Err(std::io::ErrorKind::StorageFull.into()),
-            Some(_) => Err(std::io::Error::other("injected claim fault")),
-            None => self.fold(dir, &mut st, true, &rows),
-        };
+        let written = fault::io(At::LedgerClaim, Who::Path(dir), || {
+            self.fold(dir, &mut st, true, &rows)
+        });
         match written {
             Ok(()) => Persist::Durable,
             Err(e) => {
@@ -974,11 +983,8 @@ impl Ledger {
         }
         // The table's bytes are on disk before the log that names them.
         replace(dir, FILE, &bytes, true, durable)?;
-        // A test's crash between the two files (`fault.rs`): the table is renamed and the process is
-        // gone before its log is, which is the one window the pair is not written as one step.
-        if crate::fault::at("ledger_fold_crash").as_deref() == Some("exit") {
-            std::process::exit(88);
-        }
+        // The one window the pair is not written as one step: the table is renamed, its log is not.
+        fault::point_blocking(At::LedgerFolding, Who::Path(dir));
         st.file = None;
         st.bytes = 0;
         st.len = bytes.len() as u64;
@@ -1143,9 +1149,6 @@ fn header(len: u64, crc: u32) -> std::io::Result<Vec<u8>> {
 /// `true`: the log was made, so its name is new.
 fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<bool> {
     let mut made = false;
-    if let Some(ms) = slow() {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
     if st.file.is_none() {
         // A log that is not there is made, header first: a state directory nothing has written yet
         // (a first job, or one that ran with `append` off) gets its log at its first change.
@@ -1162,20 +1165,8 @@ fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<bool> {
     let Some(f) = st.file.as_mut() else {
         return Err(std::io::Error::other("the jobs log is not open"));
     };
-    // A test's torn tail (`fault.rs`): this record's first `n` bytes reach the file and the process is
-    // gone, as a crash in the middle of the write leaves it.
-    if let Some(n) = crate::fault::at("ledger_append_crash").and_then(|v| v.parse::<usize>().ok()) {
-        let _ = f.write_all(&buf[..n.min(buf.len())]);
-        let _ = f.sync_all();
-        std::process::exit(87);
-    }
-    f.write_all(buf)?;
+    fault::write_all(At::LedgerAppend, Who::Path(dir), buf, |b| f.write_all(b))?;
     Ok(made)
-}
-
-/// A test's slow disk (`fault.rs`): every ledger write costs this long, on the thread that wrote it.
-fn slow() -> Option<u64> {
-    crate::fault::at("ledger_slow").and_then(|v| v.parse::<u64>().ok())
 }
 
 /// Replace `dir/name` with `bytes`: written aside, renamed over. `sync_file` syncs the bytes before the
@@ -1188,25 +1179,26 @@ fn replace(
     sync_file: bool,
     sync_dir: bool,
 ) -> std::io::Result<()> {
-    if let Some(ms) = slow() {
-        std::thread::sleep(std::time::Duration::from_millis(ms));
-    }
     let tmp = dir.join(format!("{name}.tmp"));
-    let _ = fs::remove_file(&tmp);
+    let _ = fault::io(At::LedgerUnlink, Who::Path(&tmp), || fs::remove_file(&tmp));
     let put = || -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
+        let mut f = fault::io(At::LedgerCreate, Who::Path(&tmp), || {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+        })?;
+        fault::write_all(At::LedgerWrite, Who::Path(&tmp), bytes, |b| f.write_all(b))?;
         // The bytes before the name: a crash leaves the old file or a whole new one, never a new name
         // over half a file.
         if sync_file {
             durable::file(&f)?;
         }
         drop(f);
-        fs::rename(&tmp, dir.join(name))?;
+        fault::io(At::LedgerRename, Who::Path(&tmp), || {
+            fs::rename(&tmp, dir.join(name))
+        })?;
         if sync_dir {
             durable::dir(dir)?;
         }
@@ -1214,7 +1206,7 @@ fn replace(
     };
     let r = put();
     if r.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = fault::io(At::LedgerUnlink, Who::Path(&tmp), || fs::remove_file(&tmp));
     }
     r
 }

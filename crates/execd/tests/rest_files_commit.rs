@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use support::Execd;
 use support::http::request;
+use support::points::Points;
 use support::rest::{Rest, assert_error};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -261,11 +262,10 @@ async fn uploads_waiting_on_their_clients_hold_no_blocking_thread() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_that_stops_arriving_is_cut_off_and_a_slow_one_is_not() {
     use tokio::io::AsyncWriteExt as _;
-    let scratch = tempfile::tempdir().unwrap();
-    let fault = scratch.path().join("fault");
+    let points = Points::new();
     // Far longer than any gap a loaded machine puts in a client that is sending.
-    std::fs::write(&fault, "body_idle=5000\n").unwrap();
-    let e = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    points.set("body.idle", 5000);
+    let e = Execd::start(&[], &[points.env()]);
     let work = e.dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     let f = work.join("f");
@@ -375,10 +375,10 @@ fn sockets(pid: u32) -> usize {
         .count()
 }
 
-fn idle_server(scratch: &Path) -> Execd {
-    let fault = scratch.join("fault");
-    std::fs::write(&fault, "body_idle=3000\n").unwrap();
-    Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())])
+fn idle_server() -> (Execd, Points) {
+    let points = Points::new();
+    points.set("body.idle", 3000);
+    (Execd::start(&[], &[points.env()]), points)
 }
 
 /// A download whose client takes nothing is cut off short of its length, and its connection closed; one that is
@@ -386,8 +386,7 @@ fn idle_server(scratch: &Path) -> Execd {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_download_that_stops_being_read_is_cut_off_and_a_slow_one_is_not() {
     const SIZE: usize = 16 << 20;
-    let scratch = tempfile::tempdir().unwrap();
-    let e = idle_server(scratch.path());
+    let (e, _points) = idle_server();
     let big = e.dir.path().join("big");
     std::fs::write(&big, vec![b'd'; SIZE]).unwrap();
 
@@ -467,8 +466,7 @@ async fn a_cut_download_over_h2_is_an_error_not_a_short_body() {
     use http_body_util::BodyExt as _;
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
-    let scratch = tempfile::tempdir().unwrap();
-    let e = idle_server(scratch.path());
+    let (e, _points) = idle_server();
     let big = e.dir.path().join("big");
     std::fs::write(&big, vec![b'd'; 16 << 20]).unwrap();
     let io = TokioIo::new(tokio::net::TcpStream::connect(e.addr).await.unwrap());

@@ -14,6 +14,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
+use crate::fault::{self, At, Who};
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, unlinkat};
 use rustix::io::Errno;
 
@@ -47,7 +48,7 @@ fn id_of(fd: &OwnedFd) -> Result<(u64, u64), Errno> {
 
 /// Remove `name` from `at`, gone already being done.
 fn remove(at: &OwnedFd, name: &CStr, flags: AtFlags) -> Result<(), Errno> {
-    match unlinkat(at, name, flags) {
+    match fault::io(At::TreeUnlink, Who::Execd, || unlinkat(at, name, flags)) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e),
     }
@@ -87,11 +88,17 @@ pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
     let path: PathBuf = path.components().collect();
     let top = match open_dir(CWD, &path) {
         Ok(fd) => fd,
-        Err(Errno::NOTDIR | Errno::LOOP) if path.is_symlink() => return std::fs::remove_file(path),
+        Err(Errno::NOTDIR | Errno::LOOP) if path.is_symlink() => {
+            return fault::io(At::TreeUnlink, Who::Path(&path), || {
+                std::fs::remove_file(&path)
+            });
+        }
         Err(e) => return Err(e.into()),
     };
     empty(top)?;
-    Ok(unlinkat(CWD, &path, AtFlags::REMOVEDIR)?)
+    Ok(fault::io(At::TreeUnlink, Who::Path(&path), || {
+        unlinkat(CWD, &path, AtFlags::REMOVEDIR)
+    })?)
 }
 
 /// Remove all the directory `fd` holds.

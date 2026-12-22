@@ -3021,7 +3021,7 @@ fn production_calls_the_kernel() {
     // The only insert is the kernel table's, after `admit` said fresh, under the same lock.
     let at = prod.find("map.insert(").expect("the table insert");
     assert!(
-        prod[..at].rfind(".begin(").is_some_and(|a| at - a < 2500),
+        prod[..at].rfind(".begin(").is_some_and(|a| at - a < 2600),
         "the insert is no longer behind `begin` (admit, with the key's replay)"
     );
 }

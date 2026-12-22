@@ -25,6 +25,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt as _;
+
+use crate::fault::{self, At, Who};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -128,7 +130,9 @@ impl Times {
         let mut rec = [0u8; RECORD];
         rec[..8].copy_from_slice(&at.to_le_bytes());
         rec[8..].copy_from_slice(&ns.to_le_bytes());
-        match d.file.write_all(&rec) {
+        match fault::write_all(At::TimesAppend, Who::Path(&d.dir), &rec, |b| {
+            d.file.write_all(b)
+        }) {
             Ok(()) => self.on_disk += 1,
             Err(e) => d.fail("append", &e),
         }
@@ -196,21 +200,25 @@ impl Disk {
 /// Replace the file with `entries`, atomically, and open it for appending.
 fn write_aside(dir: &Path, entries: &[(u64, u64)]) -> io::Result<File> {
     let tmp = dir.join("times.new");
-    let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(OFlag::O_NOFOLLOW.bits())
-        .open(&tmp)?;
+    let _ = fault::io(At::TimesUnlink, Who::Path(&tmp), || fs::remove_file(&tmp));
+    let mut f = fault::io(At::TimesCreate, Who::Path(&tmp), || {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(OFlag::O_NOFOLLOW.bits())
+            .open(&tmp)
+    })?;
     let mut out = Vec::with_capacity(entries.len() * RECORD);
     for (off, ns) in entries {
         out.extend_from_slice(&off.to_le_bytes());
         out.extend_from_slice(&ns.to_le_bytes());
     }
-    f.write_all(&out)?;
+    fault::write_all(At::TimesWrite, Who::Path(&tmp), &out, |b| f.write_all(b))?;
     drop(f);
-    fs::rename(&tmp, dir.join(FILE))?;
+    fault::io(At::TimesRename, Who::Path(&tmp), || {
+        fs::rename(&tmp, dir.join(FILE))
+    })?;
     OpenOptions::new()
         .append(true)
         .custom_flags(OFlag::O_NOFOLLOW.bits())

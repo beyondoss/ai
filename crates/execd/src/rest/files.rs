@@ -26,6 +26,7 @@ use super::fsops::{self, Download, FsErr, Head, Out, Req, Upload};
 use super::pathlock::{self, PathGuard};
 use super::{ApiError, Call, Op, Query};
 use crate::Ctx;
+use crate::fault::{self, At, Who};
 use crate::file_kernel::{Conditions, parse_tags};
 use crate::http::{Body, Resp, Transport};
 use crate::proc;
@@ -41,9 +42,9 @@ const BODY_IDLE: Duration = Duration::from_secs(60);
 /// is written and committed in one visit.
 const WRITE_BATCH: usize = 256 * 1024;
 
-/// [`BODY_IDLE`], or what the debug-only fault `body_idle=<ms>` says.
+/// [`BODY_IDLE`], or what a test says (`body.idle`, in ms).
 pub(super) fn body_idle() -> Duration {
-    crate::fault::at("body_idle")
+    fault::knob(At::BodyIdle, Who::Execd)
         .and_then(|v| v.parse().ok())
         .map_or(BODY_IDLE, Duration::from_millis)
 }
@@ -431,9 +432,9 @@ fn launch(
         Some(run_as) => {
             let mut cmd = run_as.fs_command();
             for name in &ctx.scrub {
-                // The helper runs no user code; a debug build lets it read the fault file, so a test can
-                // slow and watch a search that runs in it (`fault.rs`; a release build has no such knob).
-                if cfg!(debug_assertions) && name == "EXECD_TEST_FAULT" {
+                // The helper runs no user code; a debug build lets it reach a test's director, so a test can
+                // direct what runs in it (`fault.rs`; a release build has no points).
+                if cfg!(debug_assertions) && name == fault::ENV {
                     continue;
                 }
                 cmd.env_remove(name);
@@ -686,7 +687,10 @@ async fn helper(
     let feed = async move {
         let mut line = serde_json::to_vec(&req).unwrap_or_default();
         line.push(b'\n');
-        if stdin.write_all(&line).await.is_err() {
+        if fault::write_all_async(At::HelperWrite, Who::Execd, &line, |b| stdin.write_all(b))
+            .await
+            .is_err()
+        {
             return;
         }
         while let Some(m) = rx.recv().await {
@@ -695,14 +699,27 @@ async fn helper(
                     let Ok(len) = u32::try_from(b.len()) else {
                         return;
                     };
-                    if stdin.write_all(&len.to_be_bytes()).await.is_err()
-                        || stdin.write_all(&b).await.is_err()
+                    let len = len.to_be_bytes();
+                    if fault::write_all_async(At::HelperWrite, Who::Execd, &len, |b| {
+                        stdin.write_all(b)
+                    })
+                    .await
+                    .is_err()
+                        || fault::write_all_async(At::HelperWrite, Who::Execd, &b, |b| {
+                            stdin.write_all(b)
+                        })
+                        .await
+                        .is_err()
                     {
                         return;
                     }
                 }
                 In::End => {
-                    let _ = stdin.write_all(&0u32.to_be_bytes()).await;
+                    let end = 0u32.to_be_bytes();
+                    let _ = fault::write_all_async(At::HelperWrite, Who::Execd, &end, |b| {
+                        stdin.write_all(b)
+                    })
+                    .await;
                     break;
                 }
             }

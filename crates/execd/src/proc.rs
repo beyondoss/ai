@@ -36,6 +36,7 @@ use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use nix::unistd::Pid;
 use tokio::sync::{oneshot, watch};
 
+use crate::fault::{self, At, Who};
 use crate::fence::{self, Join};
 use crate::job_kernel;
 use crate::wire_kernel as wire;
@@ -181,7 +182,9 @@ pub(crate) fn probe_join(join: &Join) -> io::Result<()> {
         return Ok(());
     };
     let none = std::process::Command::new("/proc/self/execd-no-such-program");
-    match execd_cgroup::spawn_joined(&none, procs, false, false) {
+    match fault::io(At::ProcSpawnOneshot, Who::Execd, || {
+        execd_cgroup::spawn_joined(&none, procs, false, false)
+    }) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
         Ok(_) => Err(io::Error::other("the probe's program ran")),
@@ -203,7 +206,9 @@ pub(crate) fn spawn_oneshot(
     let _spawning = SPAWNING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let c = execd_cgroup::spawn_joined(cmd, procs, join.reset_oom, stdin_piped)?;
+    let c = fault::io(At::ProcSpawnOneshot, Who::Execd, || {
+        execd_cgroup::spawn_joined(cmd, procs, join.reset_oom, stdin_piped)
+    })?;
     // Pids are below 2^22: this holds. If it did not, the child is in a cgroup that is killed
     // when the lease is given back, and the caller is told.
     let Ok(pgid) = i32::try_from(c.pid) else {
@@ -243,7 +248,7 @@ pub(crate) fn spawn(cmd: &mut std::process::Command, join: Join) -> io::Result<P
     let _spawning = SPAWNING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut child = cmd.spawn()?;
+    let mut child = fault::io(At::ProcSpawn, Who::Execd, || cmd.spawn())?;
     let pid = child.id();
     // A pid that is not an i32 cannot name a group; 0 would mean our own. Not registered, so
     // nothing else will reap it: kill and collect it here.
@@ -479,15 +484,17 @@ pub(crate) async fn off_runtime<T: Default + Send + 'static>(
     let slot = std::sync::Arc::new(Mutex::new(Some(f)));
     let (tx, rx) = oneshot::channel();
     let theirs = slot.clone();
-    let spawned = std::thread::Builder::new()
-        .name("execd-scan".into())
-        .stack_size(256 << 10)
-        .spawn(move || {
-            let f = locked(&theirs).take();
-            if let Some(f) = f {
-                let _ = tx.send(f());
-            }
-        });
+    let spawned = fault::io(At::ProcThread, Who::Execd, || {
+        std::thread::Builder::new()
+            .name("execd-scan".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let f = locked(&theirs).take();
+                if let Some(f) = f {
+                    let _ = tx.send(f());
+                }
+            })
+    });
     if spawned.is_ok() {
         return rx.await.unwrap_or_default();
     }
@@ -817,6 +824,19 @@ impl Groups {
         }
         killed
     }
+}
+
+/// Run `f`, which starts a process and waits for that one to end, while this process adopts no
+/// orphan, so what the process left is adopted by whoever is above. Only before any command has been
+/// started: an orphan of one would be lost to execd.
+pub(crate) fn without_subreaping(f: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if !SUBREAPER.load(Ordering::Relaxed) {
+        return f();
+    }
+    nix::sys::prctl::set_child_subreaper(false).map_err(io::Error::from)?;
+    let r = f();
+    let back = nix::sys::prctl::set_child_subreaper(true).map_err(io::Error::from);
+    r.and(back)
 }
 
 /// Make this process the subreaper of its descendants: a process that loses its parent is adopted
