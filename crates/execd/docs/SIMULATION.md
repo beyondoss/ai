@@ -108,7 +108,7 @@ seed ──> Generator ──> Plan ──> Director ──> execd (real, debug 
 | Part          | Pure?                                  | Owns                                                                                              |
 | ------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | **Plan**      | data                                   | A partial order of steps: client operations, faults, crashes, and what each waits for             |
-| **Generator** | yes                                    | Seed to plan, weighted to what has been tried least                                               |
+| **Generator** | yes                                    | The sweep, then seed to plan, weighted to what has been tried least                               |
 | **Director**  | no                                     | The only part that touches the world. Runs a plan, holds and releases points, writes the history  |
 | **History**   | data                                   | One append-only sequence: sent, answered, client left, point reached, fault applied, witness seen |
 | **Oracle**    | yes                                    | History to verdict, one function per promise                                                      |
@@ -142,6 +142,22 @@ this much, or die here. So a plan can say:
 - A step whose point is never reached is recorded as unreached and the plan goes on. It is not a failure; it is coverage lost.
 
 This replaces the hooks in `fault.rs`, and the tests that use them move to it. There are not two mechanisms.
+
+### How much it covers
+
+|                                                 | How                                                                                            | Complete?                                             |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| **One thing goes wrong**                        | A sweep: every operation, every point it reaches, every fault that point allows, one plan each | Yes, and the build fails if a combination was not run |
+| **Two things go wrong, or two operations meet** | Pairs, the least tried first; the nightly report says what share has been run                  | No, measured                                          |
+| **Three, and longer histories**                 | Random plans                                                                                   | No                                                    |
+| **Every order of a small protocol**             | The models, not the simulation                                                                 | Yes, within the model's bounds                        |
+
+The sweep is finite because points are: tens of points, a handful of faults each, about twenty operations, and most operations
+reach few points. The first run records which operation reaches which point, and the sweep is generated from that, so a
+new point or operation extends it by itself. Most of the bugs in the catalogue needed one fault, so the sweep is run first.
+
+Complete means complete over what is named: every point, not every instant. A bug between two points, with no point there,
+is outside it. The replay rate and the catalogue are how that is noticed.
 
 ### How deterministic it is
 
@@ -214,14 +230,14 @@ A test tool decays silently: it stays green because it stopped looking. Each def
 
 Each stage is useful alone, and the next starts only when the last meets its condition.
 
-|   | Stage                                                                | Done when                                                                                           |
-| - | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| 1 | Rulebook; `upload_model`, `persist_model`, `CRASHES`                 | Each model is red with its bug put back                                                             |
-| 2 | Points as one mechanism; existing hooks moved to it                  | Every existing fault test passes on it, the old hooks are gone, and the release binary is unchanged |
-| 3 | Plan, history, oracle                                                | The oracle rejects every bad history. No execd involved yet                                         |
-| 4 | Director, generator, shrinker; jobs and output (P1 to P4, P7 to P10) | It finds the catalogue's job bugs unaided                                                           |
-| 5 | Files and uploads (P5, P6)                                           | It finds the catalogue's file bugs unaided; `jobtable.rs` is deleted, its checks all covered here   |
-| 6 | Nightly, corpus, coverage gate, Beyond's `sandbox-exec`              | It has run clean for the release's stated number of plans                                           |
+|   | Stage                                                                       | Done when                                                                                           |
+| - | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 1 | Rulebook; `upload_model`, `persist_model`, `CRASHES`                        | Each model is red with its bug put back                                                             |
+| 2 | Points as one mechanism; existing hooks moved to it                         | Every existing fault test passes on it, the old hooks are gone, and the release binary is unchanged |
+| 3 | Plan, history, oracle                                                       | The oracle rejects every bad history. No execd involved yet                                         |
+| 4 | Director, sweep, generator, shrinker; jobs and output (P1 to P4, P7 to P10) | The sweep is complete, and it finds the catalogue's job bugs unaided                                |
+| 5 | Files and uploads (P5, P6)                                                  | It finds the catalogue's file bugs unaided; `jobtable.rs` is deleted, its checks all covered here   |
+| 6 | Nightly, corpus, coverage gate, Beyond's `sandbox-exec`                     | It has run clean for the release's stated number of plans                                           |
 
 **Stop rule.** If stage 4 cannot find most of the catalogue's job bugs, the approach is wrong for execd. Say so and
 rethink it, rather than building stages 5 and 6 on it.
