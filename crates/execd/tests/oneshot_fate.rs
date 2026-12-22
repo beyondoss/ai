@@ -93,3 +93,73 @@ async fn a_command_that_leaves_nothing_has_no_background_field() {
     assert_eq!(body["exit_code"], 0);
     assert!(body.get("background").is_none(), "{body}");
 }
+
+fn unb64(v: &Value) -> String {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD
+        .decode(v.as_str().unwrap())
+        .unwrap();
+    String::from_utf8(b).unwrap()
+}
+
+async fn ask(e: &Execd, body: Value) -> Value {
+    let a = post(std::net::SocketAddr::V4(e.addr), &[], &body).await;
+    assert_eq!(a.status, 200);
+    a.json()
+}
+
+/// The command is born in the cgroup it was lent: `/proc/self/cgroup` of its own process names a
+/// job's.
+#[tokio::test]
+async fn a_fenced_one_shot_is_born_in_a_cgroup_of_its_own() {
+    let e = Execd::start_as_root(&[], &[]);
+    let body = ask(
+        &e,
+        json!({ "command": "cat", "args": ["/proc/self/cgroup"] }),
+    )
+    .await;
+    assert_eq!(body["exit_code"], 0, "{body}");
+    assert!(unb64(&body["stdout"]).contains("/job-"), "{body}");
+    // The one before it left its cgroup empty and lent again: the next is born in it, alone.
+    let again = ask(
+        &e,
+        json!({ "command": "cat", "args": ["/proc/self/cgroup"] }),
+    )
+    .await;
+    assert!(unb64(&again["stdout"]).contains("/job-"), "{again}");
+}
+
+/// What a command's spawn can say, fenced as it was before: the program is looked for along the
+/// request's `PATH`, the environment and the directory are the request's, a program that is not
+/// there is 127 and one that cannot run is 126.
+#[tokio::test]
+async fn a_fenced_one_shots_spawn_is_a_spawns() {
+    let e = Execd::start_as_root(&[], &[]);
+    let dir = e.dir.path().to_path_buf();
+    let nope = ask(&e, json!({ "command": "no-such-program-fate" })).await;
+    assert_eq!(nope["exit_code"], 127, "{nope}");
+    let no_path = ask(
+        &e,
+        json!({ "command": "cat", "env": { "PATH": "/nonexistent" } }),
+    )
+    .await;
+    assert_eq!(no_path["exit_code"], 127, "{no_path}");
+    let on_path = ask(
+        &e,
+        json!({ "command": "env", "env": { "PATH": "/usr/bin:/bin", "FATE_X": "1" } }),
+    )
+    .await;
+    assert!(unb64(&on_path["stdout"]).contains("FATE_X=1"), "{on_path}");
+    let no_cwd = ask(&e, json!({ "command": "true", "cwd": dir.join("missing") })).await;
+    assert_eq!(no_cwd["exit_code"], 127, "{no_cwd}");
+    assert!(unb64(&no_cwd["stderr"]).contains("cwd"), "{no_cwd}");
+    let plain = dir.join("plain");
+    std::fs::write(&plain, "x").unwrap();
+    let denied = ask(&e, json!({ "command": plain })).await;
+    assert_eq!(denied["exit_code"], 126, "{denied}");
+    let cwd = ask(&e, json!({ "command": "pwd", "cwd": "/tmp" })).await;
+    assert_eq!(unb64(&cwd["stdout"]), "/tmp\n", "{cwd}");
+    // Standard input reaches it; and a command that closes its output is not a hang.
+    let cat = ask(&e, json!({ "command": "cat", "stdin": "aGk=" })).await;
+    assert_eq!(unb64(&cat["stdout"]), "hi", "{cat}");
+}
