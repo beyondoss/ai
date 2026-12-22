@@ -14,6 +14,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::{post, send};
+use support::points::Points;
 
 async fn job(addr: SocketAddr, op: Value) -> Value {
     let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
@@ -586,9 +587,8 @@ async fn a_restart_with_a_stopped_keeper_is_bounded_and_loses_nothing() {
 /// The start of a replacement keeper holds up neither the server nor another caller.
 #[tokio::test]
 async fn a_slow_keeper_start_does_not_stall_the_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let (fault, hold) = (dir.path().join("fault"), dir.path().join("hold"));
-    let execd = Execd::start(&[], &[("EXECD_TEST_FAULT", fault.to_str().unwrap())]);
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
     let a = SocketAddr::V4(execd.addr);
     run(a, "warm", "echo warm").await;
     signal(keeper_of(&execd), nix::sys::signal::Signal::SIGKILL);
@@ -597,14 +597,13 @@ async fn a_slow_keeper_start_does_not_stall_the_server() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    std::fs::write(&hold, b"").unwrap();
-    std::fs::write(&fault, format!("keeper_start={}\n", hold.display())).unwrap();
+    points.hold("keeper.start");
     let starts: Vec<_> = (0..3)
         .map(|i| tokio::spawn(async move { run(a, &format!("n{i}"), "echo ok").await }))
         .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    points.reached("keeper.start", 1).await;
     let listed = tokio::time::timeout(Duration::from_secs(1), row(a, "warm")).await;
-    std::fs::remove_file(&hold).unwrap();
+    points.release("keeper.start");
     assert!(listed.is_ok(), "the server stalled behind a keeper's start");
     for s in starts {
         assert_eq!(s.await.unwrap(), "ok\n");

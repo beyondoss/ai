@@ -23,6 +23,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, post, send};
+use support::points::Points;
 
 const SCOPE: &str = "faults";
 
@@ -619,52 +620,44 @@ fn the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start() {
 /// answers, until [`Gate::open`]. Each batch held names itself with a `held-<n>` file.
 struct Gate {
     dir: tempfile::TempDir,
-    fault: PathBuf,
+    points: Points,
 }
 
 impl Gate {
     fn closed() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("closed"), b"").unwrap();
-        let fault = dir.path().join("fault");
-        std::fs::write(&fault, format!("tail_gate={}\n", dir.path().display())).unwrap();
-        Self { dir, fault }
+        let g = Self::answering();
+        g.close();
+        g
     }
 
     /// A gate that starts open: the disk answers until [`Self::close`].
     fn answering() -> Self {
-        let g = Self::closed();
-        g.open();
-        g
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            points: Points::new(),
+        }
     }
 
     /// The disk stops answering: a batch with output to write holds from here.
     fn close(&self) {
-        std::fs::write(self.dir.path().join("closed"), b"").unwrap();
+        self.points.hold("tail.batch");
     }
 
     fn env(&self) -> (&'static str, &str) {
-        ("EXECD_TEST_FAULT", self.fault.to_str().unwrap())
+        self.points.env()
     }
 
     fn held(&self) -> usize {
-        std::fs::read_dir(self.dir.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("held-"))
-            .count()
+        self.points.held("tail.batch")
     }
 
     /// The most batches ever held at the gate at once.
     fn most(&self) -> usize {
-        std::fs::read_to_string(self.dir.path().join("most"))
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+        self.points.most_held("tail.batch")
     }
 
     fn open(&self) {
-        let _ = std::fs::remove_file(self.dir.path().join("closed"));
+        self.points.release("tail.batch");
     }
 }
 
@@ -706,55 +699,42 @@ async fn a_stuck_output_write_does_not_stall_an_unrelated_caller() {
 
 // ---- a disk that stops answering under one job's output, and everyone else ----
 
-/// The hold seams (`EXECD_TEST_FAULT` `<point>=<file>`, `fault::park_blocking`): armed when the test says, so
-/// another job can be made first.
+/// One point held, named when the test says, so another job can be made first.
 struct Hold {
-    _dir: tempfile::TempDir,
-    fault: PathBuf,
-    held: PathBuf,
+    points: Points,
+    armed: std::sync::Mutex<&'static str>,
 }
-
-/// The longest execd holds a parked step (`fault::PARK_MAX`): everything a test asserts about a held step
-/// must be over well before it.
-const PARKS_FOR: Duration = Duration::from_secs(5);
 
 impl Hold {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let fault = dir.path().join("fault");
-        std::fs::write(&fault, "").unwrap();
-        let held = dir.path().join("hold");
         Self {
-            _dir: dir,
-            fault,
-            held,
+            points: Points::new(),
+            armed: std::sync::Mutex::new(""),
         }
     }
 
     fn env(&self) -> (&'static str, &str) {
-        ("EXECD_TEST_FAULT", self.fault.to_str().unwrap())
+        self.points.env()
     }
 
-    fn arm(&self, point: &str) {
-        std::fs::write(&self.held, b"").unwrap();
-        std::fs::write(&self.fault, format!("{point}={}\n", self.held.display())).unwrap();
+    fn arm(&self, point: &'static str) {
+        *self.armed.lock().unwrap() = point;
+        self.points.hold(point);
     }
 
-    async fn parked(&self) -> Instant {
-        let parked = self.held.with_extension("parked");
-        until("the step held on the disk", || async { parked.exists() }).await;
-        Instant::now()
+    async fn parked(&self) {
+        let point = *self.armed.lock().unwrap();
+        self.points.reached(point, 1).await;
     }
 
     fn release(&self) {
-        std::fs::write(&self.fault, "").unwrap();
-        let _ = std::fs::remove_file(&self.held);
+        self.points.release(*self.armed.lock().unwrap());
     }
 }
 
 /// With one job's disk step held: `list`, a `read` of another job and of the held one (nothing is published
 /// yet), and `/livez` are each answered promptly, while the step is still held.
-async fn the_rest_is_served(e: &Execd, since: Instant, held_reads_empty: bool) {
+async fn the_rest_is_served(e: &Execd, held_reads_empty: bool) {
     let within = Duration::from_secs(2);
     let list = try_call(e, job_op(json!({ "op": "list" })), within)
         .await
@@ -775,10 +755,6 @@ async fn the_rest_is_served(e: &Execd, since: Instant, held_reads_empty: bool) {
         );
     }
     assert_eq!(livez_within(e, within).await, Some(200));
-    assert!(
-        since.elapsed() < PARKS_FOR - Duration::from_secs(1),
-        "the hold may have expired before the answers: they prove nothing"
-    );
 }
 
 async fn other_job(e: &Execd) {
@@ -796,10 +772,10 @@ async fn a_stuck_journal_write_does_not_stall_list_or_another_jobs_read() {
     let hold = Hold::new();
     let e = Execd::start(&[], &[hold.env()]);
     other_job(&e).await;
-    hold.arm("journal_before_record");
+    hold.arm("journal.before_record");
     assert_eq!(start_job(&e, "slow", CHATTER).await.status, 200);
-    let since = hold.parked().await;
-    the_rest_is_served(&e, since, true).await;
+    hold.parked().await;
+    the_rest_is_served(&e, true).await;
     hold.release();
     until("the job's output", || async {
         read(&e, "slow", 0).await.end >= 8
@@ -814,11 +790,11 @@ async fn a_stuck_chunk_write_does_not_stall_list_or_another_jobs_read() {
     let hold = Hold::new();
     let e = Execd::start(&[], &[hold.env()]);
     other_job(&e).await;
-    hold.arm("chunk_before_write");
+    hold.arm("ring.chunk.before_write");
     let job = start_job(&e, "slow", "head -c 65536 /dev/zero; exec sleep 30").await;
     assert_eq!(job.status, 200);
-    let since = hold.parked().await;
-    the_rest_is_served(&e, since, false).await;
+    hold.parked().await;
+    the_rest_is_served(&e, false).await;
     hold.release();
     until("the job's output", || async {
         read(&e, "slow", 0).await.end == 65536
@@ -844,12 +820,12 @@ async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
         read(&e, "slow", 199_999).await.state == "ended"
     })
     .await;
-    hold.arm("chunk_before_read");
+    hold.arm("ring.chunk.before_read");
     let a = addr(&e);
     let request = job_op(json!({ "op": "read", "id": "slow", "offset": 0, "max": 100 }));
     let stuck = tokio::spawn(async move { post(a, &[], &request).await });
-    let since = hold.parked().await;
-    the_rest_is_served(&e, since, false).await;
+    hold.parked().await;
+    the_rest_is_served(&e, false).await;
     assert!(!stuck.is_finished(), "the held read answered");
     hold.release();
     assert_eq!(stuck.await.unwrap().status, 200);
@@ -862,7 +838,7 @@ async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
 async fn with_no_thread_for_output_a_job_still_writes_ends_and_is_removed() {
     let hold = Hold::new();
     let e = Execd::start(&[], &[hold.env()]);
-    std::fs::write(&hold.fault, "output_thread=fail\n").unwrap();
+    hold.points.fail("output.thread", nix::libc::EAGAIN);
     other_job(&e).await;
     assert_eq!(read(&e, "other", 0).await.data, b"other\n");
     let a = call(&e, job_op(json!({ "op": "remove", "ids": ["other"] }))).await;
@@ -1383,20 +1359,19 @@ async fn send_raw_and_leave(e: &Execd, req: &[u8], when: impl Fn() -> bool) {
 #[tokio::test]
 async fn a_start_whose_client_leaves_after_the_spawn_is_still_supervised() {
     let t = tempfile::tempdir().unwrap();
-    let (state, fault, ran) = (
-        t.path().join("ledger"),
-        t.path().join("fault"),
-        t.path().join("ran"),
-    );
-    std::fs::write(&fault, "ledger_slow=1500\n").unwrap();
+    let (state, ran) = (t.path().join("ledger"), t.path().join("ran"));
+    let points = Points::new();
+    for point in ["ledger.append", "ledger.write"] {
+        points.slow(point, Duration::from_millis(1500));
+    }
     let e = Execd::start(
         &[("EXECD_STATE_DIR", state.to_str().unwrap())],
-        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
+        &[points.env()],
     );
     let mut r = sh(&format!("echo out; touch {}", ran.display()));
     r["job"] = json!({ "op": "start", "scope": SCOPE, "id": "left", "hold": false });
     send_and_leave(&e, &r, || ran.exists()).await;
-    std::fs::write(&fault, "").unwrap();
+    points.clear();
     until("the job's end", || async {
         read(&e, "left", 0).await.state == "ended"
     })
@@ -1463,20 +1438,19 @@ async fn a_job_operation_with_its_client_attached_is_one_request_in_flight() {
 #[tokio::test]
 async fn a_held_start_whose_client_leaves_before_its_answer_ends_the_job() {
     let t = tempfile::tempdir().unwrap();
-    let (state, fault, ran) = (
-        t.path().join("ledger"),
-        t.path().join("fault"),
-        t.path().join("ran"),
-    );
-    std::fs::write(&fault, "ledger_slow=1500\n").unwrap();
+    let (state, ran) = (t.path().join("ledger"), t.path().join("ran"));
+    let points = Points::new();
+    for point in ["ledger.append", "ledger.write"] {
+        points.slow(point, Duration::from_millis(1500));
+    }
     let e = Execd::start(
         &[("EXECD_STATE_DIR", state.to_str().unwrap())],
-        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
+        &[points.env()],
     );
     let mut r = sh(&format!("touch {}; exec sleep 300", ran.display()));
     r["job"] = json!({ "op": "start", "scope": SCOPE, "id": "held", "hold": true });
     send_and_leave(&e, &r, || ran.exists()).await;
-    std::fs::write(&fault, "").unwrap();
+    points.clear();
     until("the held job's end", || async {
         read(&e, "held", 0).await.state == "ended"
     })

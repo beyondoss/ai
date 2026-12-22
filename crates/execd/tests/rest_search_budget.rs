@@ -2,10 +2,9 @@
 //! visits at most a fixed number of entries, and when that ends the walk the answer says so
 //! (`truncated: true`, `truncated_by: "scan"`) and keeps what it found. A client that leaves stops the work.
 //!
-//! The budget is the constants in `fsops.rs`; a debug build lets a test shrink it with the fault
-//! `search_budget=<bytes>:<entries>` (`EXECD_TEST_FAULT`), and slow the walk with `search_slow=<ms>` and
-//! `search_progress=<file>`, so a test reaches the end of a budget and sees a search stop without a quarter
-//! gigabyte of files or a guess about time.
+//! The budget is the constants in `fsops.rs`; a test shrinks it (`search.budget`), slows the walk at each entry and
+//! counts the entries visited (`search.visit`), so it reaches the end of a budget and sees a search stop without a
+//! quarter gigabyte of files or a guess about time.
 //!
 //! `measure_*` are `#[ignore]`d: they build a release execd and time searches over big trees, the numbers
 //! `docs/rest/DESIGN.md` states the budget from (`cargo test ... --test rest_search_budget -- --ignored`).
@@ -22,31 +21,40 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use support::Execd;
 use support::http::{Answer, request};
+use support::points::Points;
 use support::rest::Rest;
 
 struct Fx {
     e: Execd,
     rest: Rest,
     work: PathBuf,
-    /// Keeps the fault file's directory.
-    _scratch: tempfile::TempDir,
+    points: Points,
 }
 
 impl Fx {
-    /// A server whose fault file says `fault` (one `point=what` per line).
-    fn with(fault: &str) -> Self {
-        let scratch = tempfile::tempdir().unwrap();
-        let file = scratch.path().join("fault");
-        std::fs::write(&file, fault).unwrap();
-        let e = Execd::start(&[], &[("EXECD_TEST_FAULT", file.to_str().unwrap())]);
+    /// A server whose director is set up by `rules` before it starts.
+    fn with(rules: impl FnOnce(&Points)) -> Self {
+        let points = Points::new();
+        rules(&points);
+        let e = Execd::start(&[], &[points.env()]);
         let work = e.dir.path().join("work");
         std::fs::create_dir(&work).unwrap();
         Self {
             rest: Rest::new(e.addr.into(), None),
             e,
             work,
-            _scratch: scratch,
+            points,
         }
+    }
+
+    /// A server whose scans stop at `<bytes>:<entries>`.
+    fn budget(budget: &str) -> Self {
+        Self::with(|p| p.set("search.budget", budget))
+    }
+
+    /// A server whose walk takes 20 ms an entry.
+    fn slow() -> Self {
+        Self::with(|p| p.slow("search.visit", Duration::from_millis(20)))
     }
 
     async fn search(&self, params: &str) -> Answer {
@@ -99,7 +107,7 @@ fn cause(a: &Answer) -> (bool, Option<String>) {
 #[tokio::test]
 async fn a_byte_budget_that_ends_the_walk_says_scan_and_keeps_the_hits() {
     // 20 files of 1000 bytes; the budget is 5,500 bytes: five whole files and half of the sixth.
-    let fx = Fx::with("search_budget=5500:1000\n");
+    let fx = Fx::budget("5500:1000");
     filler(&fx.work, 20, 1000);
     std::fs::write(
         fx.work.join("f00.txt"),
@@ -124,12 +132,12 @@ async fn a_byte_budget_that_ends_the_walk_says_scan_and_keeps_the_hits() {
 /// row: F5
 #[tokio::test]
 async fn a_budget_equal_to_the_tree_is_not_a_cut() {
-    let exact = Fx::with("search_budget=3000:1000\n");
+    let exact = Fx::budget("3000:1000");
     filler(&exact.work, 3, 1000);
     let a = exact.search("q=needle").await;
     assert_eq!(cause(&a), (false, None), "{}", a.json());
     drop(exact);
-    let short = Fx::with("search_budget=2999:1000\n");
+    let short = Fx::budget("2999:1000");
     filler(&short.work, 3, 1000);
     let a = short.search("q=needle").await;
     assert_eq!(cause(&a), (true, Some("scan".into())));
@@ -141,7 +149,7 @@ async fn a_budget_equal_to_the_tree_is_not_a_cut() {
 /// row: F5
 #[tokio::test]
 async fn an_entry_budget_that_ends_the_walk_says_scan() {
-    let fx = Fx::with("search_budget=1000000:25\n");
+    let fx = Fx::budget("1000000:25");
     for i in 0..20 {
         let d = fx.work.join(format!("d{i:02}"));
         std::fs::create_dir(&d).unwrap();
@@ -155,7 +163,7 @@ async fn an_entry_budget_that_ends_the_walk_says_scan() {
     );
     assert_eq!(cause(&a), (true, Some("scan".into())));
     // One more entry of budget and the same walk reaches one more file; 41 is the whole tree: no cut.
-    let all = Fx::with("search_budget=1000000:41\n");
+    let all = Fx::budget("1000000:41");
     for i in 0..20 {
         let d = all.work.join(format!("d{i:02}"));
         std::fs::create_dir(&d).unwrap();
@@ -170,7 +178,7 @@ async fn an_entry_budget_that_ends_the_walk_says_scan() {
 /// row: F5
 #[tokio::test]
 async fn the_hit_limit_reports_limit_and_beats_the_scan_budget() {
-    let fx = Fx::with("search_budget=1000000:1000\n");
+    let fx = Fx::budget("1000000:1000");
     filler(&fx.work, 5, 100);
     for i in 0..5 {
         std::fs::write(fx.work.join(format!("g{i}.txt")), "needle\nneedle\n").unwrap();
@@ -183,7 +191,7 @@ async fn the_hit_limit_reports_limit_and_beats_the_scan_budget() {
     assert_eq!(cause(&a), (false, None));
     drop(fx);
     // Both could apply: the limit is reached in the first file, the budget ends inside the second.
-    let fx = Fx::with("search_budget=15:1000\n");
+    let fx = Fx::budget("15:1000");
     std::fs::write(fx.work.join("a.txt"), "needle\nneedle\n").unwrap();
     std::fs::write(fx.work.join("b.txt"), "needle\n".repeat(10)).unwrap();
     let a = fx.search("q=needle&limit=1").await;
@@ -197,7 +205,7 @@ async fn the_hit_limit_reports_limit_and_beats_the_scan_budget() {
 async fn a_cut_inside_a_multibyte_character_returns_no_half_line() {
     // "needle one\n" is 11 bytes; "needle é\n": `é` is bytes 18 and 19, the newline is 20: 19 ends after its first byte, 20 before the newline.
     for budget in [19u64, 18, 20, 21, 11, 12] {
-        let fx = Fx::with(&format!("search_budget={budget}:1000\n"));
+        let fx = Fx::budget(&format!("{budget}:1000"));
         std::fs::write(
             fx.work.join("a.txt"),
             "needle one\nneedle é\nneedle three\n",
@@ -226,7 +234,7 @@ async fn a_cut_inside_a_multibyte_character_returns_no_half_line() {
 /// row: F5
 #[tokio::test]
 async fn a_single_file_search_is_bounded_too() {
-    let fx = Fx::with("search_budget=100:1000\n");
+    let fx = Fx::budget("100:1000");
     std::fs::write(fx.work.join("big.txt"), "x\n".repeat(1000)).unwrap();
     let a = fx
         .rest
@@ -240,11 +248,9 @@ async fn a_single_file_search_is_bounded_too() {
     assert_eq!(cause(&a), (true, Some("scan".into())));
 }
 
-fn progress(file: &Path) -> u64 {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .unwrap_or(0)
+/// The entries the walks have visited.
+fn progress(points: &Points) -> usize {
+    points.count("search.visit")
 }
 
 /// Every entry the walk reads counts against the entry budget, whether or not the search would look at it:
@@ -252,7 +258,7 @@ fn progress(file: &Path) -> u64 {
 /// row: F5
 #[tokio::test]
 async fn gitignored_entries_count_against_the_entry_budget() {
-    let fx = Fx::with("search_budget=1000000:10\n");
+    let fx = Fx::budget("1000000:10");
     std::fs::write(fx.work.join(".gitignore"), "*.log\n").unwrap();
     for i in 0..40 {
         std::fs::write(fx.work.join(format!("i{i:02}.log")), "needle\n").unwrap();
@@ -267,7 +273,7 @@ async fn gitignored_entries_count_against_the_entry_budget() {
 /// row: F5
 #[tokio::test]
 async fn gitignore_still_hides_files_and_an_ignored_tree_within_budget_is_no_cut() {
-    let fx = Fx::with("search_budget=1000000:100\n");
+    let fx = Fx::budget("1000000:100");
     std::fs::write(fx.work.join(".gitignore"), "*.log\nsub/\n").unwrap();
     std::fs::create_dir(fx.work.join("sub")).unwrap();
     std::fs::write(fx.work.join("sub/in.txt"), "needle\n").unwrap();
@@ -290,17 +296,12 @@ async fn unreadable_directories_count_against_the_entry_budget() {
     );
     let keep = tempfile::tempdir_in("/var/tmp").unwrap();
     std::fs::set_permissions(keep.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let fault = keep.path().join("fault");
-    std::fs::write(&fault, "search_budget=1000000:25\n").unwrap();
-    std::fs::set_permissions(&fault, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let points = Points::new();
+    points.set("search.budget", "1000000:25");
     let top = keep.path().join("top");
     std::fs::create_dir(&top).unwrap();
     std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let e = Execd::start_as_root_in(
-        Some(&top),
-        &[("EXECD_RUN_AS", "nobody")],
-        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
-    );
+    let e = Execd::start_as_root_in(Some(&top), &[("EXECD_RUN_AS", "nobody")], &[points.env()]);
     let work = top.join("work");
     std::fs::create_dir(&work).unwrap();
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -326,10 +327,7 @@ async fn unreadable_directories_count_against_the_entry_budget() {
 /// row: F5
 #[tokio::test]
 async fn a_client_that_disconnects_stops_a_walk_over_ignored_entries() {
-    let scratch = tempfile::tempdir().unwrap();
-    let seen = scratch.path().join("seen");
-    let fault = format!("search_slow=20\nsearch_progress={}\n", seen.display());
-    let fx = Fx::with(&fault);
+    let fx = Fx::slow();
     std::fs::write(fx.work.join(".gitignore"), "*.log\n").unwrap();
     for i in 0..90 {
         std::fs::write(fx.work.join(format!("i{i:02}.log")), "needle\n").unwrap();
@@ -343,16 +341,16 @@ async fn a_client_that_disconnects_stops_a_walk_over_ignored_entries() {
     ))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while progress(&seen) < 5 {
+    while progress(&fx.points) < 5 {
         assert!(Instant::now() < deadline, "the walk never counted an entry");
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(sock);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let stopped = progress(&seen);
+    let stopped = progress(&fx.points);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
-        progress(&seen),
+        progress(&fx.points),
         stopped,
         "the walk kept going after the client left"
     );
@@ -364,10 +362,7 @@ async fn a_client_that_disconnects_stops_a_walk_over_ignored_entries() {
 /// row: F5
 #[tokio::test]
 async fn a_client_that_disconnects_stops_the_search() {
-    let scratch = tempfile::tempdir().unwrap();
-    let seen = scratch.path().join("seen");
-    let fault = format!("search_slow=20\nsearch_progress={}\n", seen.display());
-    let fx = Fx::with(&fault);
+    let fx = Fx::slow();
     filler(&fx.work, 90, 10);
     let mut sock = TcpStream::connect(fx.e.addr).unwrap();
     sock.write_all(&request(
@@ -378,16 +373,16 @@ async fn a_client_that_disconnects_stops_the_search() {
     ))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while progress(&seen) < 5 {
+    while progress(&fx.points) < 5 {
         assert!(Instant::now() < deadline, "the search never started");
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(sock);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let stopped = progress(&seen);
+    let stopped = progress(&fx.points);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
-        progress(&seen),
+        progress(&fx.points),
         stopped,
         "the search kept walking after the client left"
     );
@@ -410,24 +405,12 @@ async fn a_client_that_disconnects_stops_the_run_as_helper() {
     );
     let keep = tempfile::tempdir_in("/var/tmp").unwrap();
     std::fs::set_permissions(keep.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-    let seen = keep.path().join("seen");
-    std::fs::write(&seen, "0").unwrap();
-    std::fs::set_permissions(&seen, std::fs::Permissions::from_mode(0o666)).unwrap();
-    let fault = keep.path().join("fault");
-    std::fs::write(
-        &fault,
-        format!("search_slow=20\nsearch_progress={}\n", seen.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fault, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let points = Points::new();
+    points.slow("search.visit", Duration::from_millis(20));
     let top = keep.path().join("top");
     std::fs::create_dir(&top).unwrap();
     std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let e = Execd::start_as_root_in(
-        Some(&top),
-        &[("EXECD_RUN_AS", "nobody")],
-        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
-    );
+    let e = Execd::start_as_root_in(Some(&top), &[("EXECD_RUN_AS", "nobody")], &[points.env()]);
     let work = top.join("work");
     std::fs::create_dir(&work).unwrap();
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -448,7 +431,7 @@ async fn a_client_that_disconnects_stops_the_run_as_helper() {
     ))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while progress(&seen) < 5 {
+    while progress(&points) < 5 {
         assert!(
             Instant::now() < deadline,
             "the helper's search never started"
@@ -457,10 +440,10 @@ async fn a_client_that_disconnects_stops_the_run_as_helper() {
     }
     drop(sock);
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let stopped = progress(&seen);
+    let stopped = progress(&points);
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
-        progress(&seen),
+        progress(&points),
         stopped,
         "the helper kept walking after the client left"
     );
@@ -767,7 +750,7 @@ async fn measure_search_scan_rate() {
 /// row: F5
 #[tokio::test]
 async fn a_list_the_budget_ends_says_scan_and_keeps_what_it_read() {
-    let fx = Fx::with("search_budget=1000000:20\n");
+    let fx = Fx::budget("1000000:20");
     for d in ["d0", "d1", "d2"] {
         std::fs::create_dir(fx.work.join(d)).unwrap();
         filler(&fx.work.join(d), 10, 10);
@@ -837,7 +820,7 @@ async fn a_directory_over_the_budget_is_sampled_under_its_ignore_files() {
         "a rewrite moves nothing"
     );
 
-    let fx = Fx::with(&format!("search_budget=1000000:{}\n", n + 1));
+    let fx = Fx::budget(&format!("1000000:{}", n + 1));
     std::fs::rename(&dir, fx.work.join("flat")).unwrap();
     let mut want: Vec<String> = order[..n].to_vec();
     want.retain(|e| !e.ends_with(".log"));
@@ -867,24 +850,21 @@ async fn a_directory_over_the_budget_is_sampled_under_its_ignore_files() {
 /// row: F5
 #[tokio::test]
 async fn a_client_that_disconnects_stops_a_list() {
-    let scratch = tempfile::tempdir().unwrap();
-    let seen = scratch.path().join("seen");
-    let fault = format!("search_slow=20\nsearch_progress={}\n", seen.display());
-    let fx = Fx::with(&fault);
+    let fx = Fx::slow();
     filler(&fx.work, 90, 10);
     let mut sock = TcpStream::connect(fx.e.addr).unwrap();
     sock.write_all(&request("GET", "/v1/files/list?path=work", &[], b""))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while progress(&seen) < 5 {
+    while progress(&fx.points) < 5 {
         assert!(Instant::now() < deadline, "the walk never counted an entry");
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(sock);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let stopped = progress(&seen);
+    let stopped = progress(&fx.points);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(progress(&seen), stopped, "the list kept going");
+    assert_eq!(progress(&fx.points), stopped, "the list kept going");
     assert!(stopped < 90, "the walk had already finished");
 }
 
@@ -898,7 +878,7 @@ fn ticks(pid: u32) -> u64 {
 /// Hashing 64 GiB takes minutes: once nobody is waiting, it stops.
 #[tokio::test]
 async fn a_client_that_disconnects_stops_a_stat_and_a_read_hashing() {
-    let fx = Fx::with("");
+    let fx = Fx::with(|_| {});
     let f = fx.work.join("sparse");
     std::fs::File::create(&f)
         .unwrap()

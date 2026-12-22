@@ -33,6 +33,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::Answer;
+use support::points::Points;
 use support::rest::{Rest, Stream, assert_error};
 
 const BEARER: &str = "rest-jobs-life-bearer-Zt4";
@@ -2401,13 +2402,10 @@ async fn a_start_on_a_full_disk_is_507_disk_full() {
     let ledger = state.path().join("ledger");
     std::fs::create_dir_all(&ledger).unwrap();
     let scratch = tempfile::tempdir().unwrap();
-    let fault = scratch.path().join("fault");
-    std::fs::write(&fault, "claim_save=full\n").unwrap();
+    let points = Points::new();
+    points.fail("ledger.claim", nix::libc::ENOSPC);
     let f = probe(Execd::start(
-        &[
-            ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
-            ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
-        ],
+        &[("EXECD_STATE_DIR", ledger.to_str().unwrap()), points.env()],
         &[("EXECD_BEARER", BEARER)],
     ))
     .await;
@@ -2446,7 +2444,7 @@ async fn a_start_on_a_full_disk_is_507_disk_full() {
         json!({ "jobs": [] }),
         "the refused starts left no job"
     );
-    std::fs::remove_file(&fault).unwrap();
+    points.clear();
     let ok = f
         .post_job("", &job("d1", &script), &[("Idempotency-Key", "k1")])
         .await;
@@ -2512,36 +2510,26 @@ async fn a_terminal_start_with_none_free_is_503_no_terminal_free() {
 
 // ------------------------------------------------------------------ a stop of a job still spawning is owed
 
-/// A server whose starts park between their claim and their spawn while `hold` exists.
-async fn start_parked() -> (Fix, std::path::PathBuf) {
-    let tmp = tempfile::tempdir().unwrap().keep();
-    let hold = tmp.join("hold");
-    std::fs::write(&hold, "").unwrap();
-    let fault = tmp.join("fault");
-    std::fs::write(&fault, format!("start_before_spawn={}\n", hold.display())).unwrap();
-    let execd = Execd::start(
-        &[],
-        &[
-            ("EXECD_BEARER", BEARER),
-            ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
-        ],
-    );
-    (probe(execd).await, hold)
+/// A server whose starts are held between their claim and their spawn.
+async fn start_parked() -> (Fix, Points) {
+    let points = Points::new();
+    points.hold("start.before_spawn");
+    let execd = Execd::start(&[], &[("EXECD_BEARER", BEARER), points.env()]);
+    (probe(execd).await, points)
 }
 
 /// A start of `sleep 60` in `scope` that has claimed its row and is parked before the spawn.
 async fn park_a_start(
     f: &Fix,
-    hold: &Path,
+    points: &Points,
     scope: &str,
     id: &str,
 ) -> tokio::task::JoinHandle<Answer> {
     let rest = f.rest.clone();
     let (path, body) = (url("/v1/jobs", scope, ""), job(id, "exec sleep 60"));
+    let before = points.count("start.before_spawn");
     let starting = tokio::spawn(async move { rest.json("POST", &path, &body).await });
-    let parked = hold.with_extension("parked");
-    until("the start parked", async || parked.exists()).await;
-    let _ = std::fs::remove_file(&parked);
+    points.reached("start.before_spawn", before + 1).await;
     starting
 }
 
@@ -2570,7 +2558,7 @@ async fn an_rpc_kill_of_a_job_still_spawning_ends_it_once_it_is_spawned() {
             .await
     });
     still_waiting(&mut kill, "the kill").await;
-    std::fs::remove_file(&hold).unwrap();
+    hold.release("start.before_spawn");
     let a = kill.await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(a.json(), json!({ "survivors": [] }));
@@ -2596,7 +2584,7 @@ async fn a_rest_stop_of_a_job_still_spawning_answers_once_it_has_ended() {
             .await
     });
     still_waiting(&mut stop, "the stop").await;
-    std::fs::remove_file(&hold).unwrap();
+    hold.release("start.before_spawn");
     let a = stop.await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(a.json(), json!({ "survivors": [] }));
@@ -2618,7 +2606,7 @@ async fn a_delete_of_a_job_still_spawning_is_204_once_it_has_ended() {
             .await
     });
     still_waiting(&mut del, "the delete").await;
-    std::fs::remove_file(&hold).unwrap();
+    hold.release("start.before_spawn");
     let a = del.await;
     assert_eq!(a.status, 204, "{}", String::from_utf8_lossy(&a.body));
     assert_error(&f.row("", "sp").await, 404, "job_not_found");
@@ -2639,7 +2627,7 @@ async fn a_wipe_of_a_scope_with_a_job_still_spawning_ends_and_removes_it() {
             .await
     });
     still_waiting(&mut wipe, "the wipe").await;
-    std::fs::remove_file(&hold).unwrap();
+    hold.release("start.before_spawn");
     let a = wipe.await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(a.json(), json!({ "survivors": [] }));
@@ -2665,7 +2653,7 @@ async fn a_start_abandoned_before_its_spawn_leaves_no_row() {
         f.row("", "sp").await.status == 404
     })
     .await;
-    std::fs::remove_file(&hold).unwrap();
+    hold.release("start.before_spawn");
     assert!(f.rpc_ids("").await.is_empty());
     // The id is free again.
     f.started("", &job("sp", "true")).await;

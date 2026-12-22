@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 pub mod baseline;
 pub mod contract;
 pub mod http;
+pub mod points;
 pub mod rest;
 pub mod stream;
 

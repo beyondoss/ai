@@ -67,7 +67,7 @@ mod wall;
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
 };
-/// The table of test points (`fault.rs`), for the tests and the simulation that direct them.
+/// The table of test points (`fault/table.rs`), for the tests and the simulation that direct them.
 #[doc(hidden)]
 pub mod __points {
     pub use crate::fault::{DIE, ENV, FAIL, Form, PANIC, Row, SET, SHORT, TABLE};

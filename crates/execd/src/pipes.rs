@@ -55,6 +55,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::fault::{self, At, Who};
 use crate::proc::locked;
 
 /// The helper mode.
@@ -199,12 +200,14 @@ impl Job {
         // A verdict that cannot be left is heard by the execd that asks, and by no later one, which
         // then says lost: never the other way round.
         if self.leaves {
-            let left = rustix::fs::openat(
-                &self.dir,
-                if lost { LOST } else { WHOLE },
-                OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            );
+            let left = fault::io(At::KeeperVerdict, Who::Mark(&self.mark), || {
+                rustix::fs::openat(
+                    &self.dir,
+                    if lost { LOST } else { WHOLE },
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o600),
+                )
+            });
             if let Err(e) = left
                 && e != Errno::NOENT
             {
@@ -235,7 +238,12 @@ impl Job {
             if done == self.held[i].len() {
                 break Ok(());
             }
-            match files[i].write(&self.held[i][done..]) {
+            match fault::write(
+                At::KeeperWrite,
+                Who::Mark(&self.mark),
+                &self.held[i][done..],
+                |b| files[i].write(b),
+            ) {
                 Ok(0) => break Err(io::Error::from(io::ErrorKind::StorageFull)),
                 Ok(n) => done += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -275,7 +283,9 @@ impl Job {
             };
             let mut done = 0;
             while done < n {
-                match files[i].write(&buf[done..n]) {
+                match fault::write(At::KeeperWrite, Who::Mark(&self.mark), &buf[done..n], |b| {
+                    files[i].write(b)
+                }) {
                     Ok(w) if w > 0 => done += w,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     r => {
@@ -555,7 +565,8 @@ pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
             .arg(KEEP_PIPES)
             .args(has(LEDGER).then_some(LEDGER))
             .env_clear();
-        cmd.spawn().map(drop)
+        fault::forward(&mut cmd);
+        fault::io(At::KeeperSpawn, Who::Execd, || cmd.spawn()).map(drop)
     } else {
         keeper(has(LEDGER))
     };
@@ -589,8 +600,13 @@ fn serve(base: OwnedFd, first: OwnedFd, durable: bool) -> io::Result<()> {
     let name = format!("keeper-{}.sock", std::process::id());
     let listener = seqpacket()?;
     if durable {
-        let _ = rustix::fs::unlinkat(&base, &name, rustix::fs::AtFlags::empty());
-        rustix::net::bind(&listener, &address(base.as_fd(), &name)?)?;
+        let _ = fault::io(At::KeeperSocket, Who::Execd, || {
+            rustix::fs::unlinkat(&base, &name, rustix::fs::AtFlags::empty())
+        });
+        let at = address(base.as_fd(), &name)?;
+        fault::io(At::KeeperSocket, Who::Execd, || {
+            rustix::net::bind(&listener, &at)
+        })?;
         rustix::net::listen(&listener, 128)?;
     }
 
@@ -655,7 +671,9 @@ fn serve(base: OwnedFd, first: OwnedFd, durable: bool) -> io::Result<()> {
         }
     }
     if durable {
-        let _ = rustix::fs::unlinkat(&base, &name, rustix::fs::AtFlags::empty());
+        let _ = fault::io(At::KeeperSocket, Who::Execd, || {
+            rustix::fs::unlinkat(&base, &name, rustix::fs::AtFlags::empty())
+        });
     }
     Ok(())
 }
@@ -701,7 +719,8 @@ fn spawn_keeper(
         .stdin(Stdio::from(theirs))
         .stdout(Stdio::from(File::from(base)))
         .stderr(Stdio::inherit());
-    let run = move || match cmd.spawn()?.wait() {
+    fault::forward(&mut cmd);
+    let run = move || match fault::io(At::KeeperSpawn, Who::Execd, || cmd.spawn())?.wait() {
         // The reaper collected it first: it has ended, which is what was waited for.
         Err(e) if e.raw_os_error() == Some(Errno::CHILD.raw_os_error()) => Ok(()),
         r => r.map(drop),
@@ -750,19 +769,20 @@ impl Keeper {
             None,
         )?;
         let base = base.try_clone()?;
-        // A test's slow keeper start (`EXECD_TEST_FAULT`).
-        crate::fault::park_blocking("keeper_start");
+        fault::point_blocking(At::KeeperStart, Who::Execd);
         match exe {
             Some(exe) => spawn_keeper(exe, base, theirs, durable, at_start)?,
             None => {
-                std::thread::Builder::new()
-                    .name("execd-keeper".into())
-                    .stack_size(256 << 10)
-                    .spawn(move || {
-                        if let Err(e) = serve(base, theirs, durable) {
-                            crate::log_warn!("the output keeper failed: {e}");
-                        }
-                    })?;
+                fault::io(At::KeeperThread, Who::Execd, || {
+                    std::thread::Builder::new()
+                        .name("execd-keeper".into())
+                        .stack_size(256 << 10)
+                        .spawn(move || {
+                            if let Err(e) = serve(base, theirs, durable) {
+                                crate::log_warn!("the output keeper failed: {e}");
+                            }
+                        })
+                })?;
             }
         }
         rustix::net::sockopt::set_socket_timeout(
@@ -883,11 +903,13 @@ impl Keeper {
         // `/dev/stderr` is opened through `/proc`, with the pipe's owner and mode: the command's.
         if let Some((uid, gid)) = run_as {
             for w in [&w_out, &w_err] {
-                rustix::fs::fchown(
-                    w,
-                    Some(rustix::fs::Uid::from_raw(uid)),
-                    Some(rustix::fs::Gid::from_raw(gid)),
-                )?;
+                fault::io(At::KeeperChown, Who::Execd, || {
+                    rustix::fs::fchown(
+                        w,
+                        Some(rustix::fs::Uid::from_raw(uid)),
+                        Some(rustix::fs::Gid::from_raw(gid)),
+                    )
+                })?;
             }
         }
         let fds = [

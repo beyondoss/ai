@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use crate::fault::{self, At, Who};
 use crate::proc;
 use crate::ring::Ring;
 use crate::tail::{Journal, Spool};
@@ -109,18 +110,16 @@ pub(crate) fn fresh(retain: usize, ctx: &crate::Ctx) -> Shared {
 pub(crate) async fn try_thread<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<Option<T>> {
-    // A test's process limit (`EXECD_TEST_FAULT`).
-    if crate::fault::at("output_thread").is_some() {
-        return None;
-    }
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("execd-output".into())
-        .stack_size(256 << 10)
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .ok()?;
+    fault::io(At::OutputThread, Who::Execd, || {
+        std::thread::Builder::new()
+            .name("execd-output".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let _ = tx.send(f());
+            })
+    })
+    .ok()?;
     Some(rx.await.ok())
 }
 
@@ -205,7 +204,7 @@ impl Unlink {
             sp.remove();
         }
         for f in &self.chunks {
-            let _ = std::fs::remove_file(f);
+            let _ = fault::io(At::OutputRemove, Who::Path(f), || std::fs::remove_file(f));
         }
     }
 }

@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, Sleep};
 
+use crate::fault::{self, At, Who};
 use crate::fence;
 use crate::frame::{self, READ_BUF};
 use crate::http::{self, Line, Request, Resp};
@@ -424,7 +425,9 @@ async fn run_oneshot(ctx: Arc<Ctx>, req: Request) -> Resp {
     let feed = proc.stdin.take().zip(stdin);
     let feeder = tokio::spawn(async move {
         if let Some((mut pipe, bytes)) = feed {
-            let _ = pipe.write_all(&bytes).await;
+            let _ =
+                fault::write_all_async(At::ExecStdin, Who::Execd, &bytes, |b| pipe.write_all(b))
+                    .await;
         }
     });
     let budget = Arc::new(AtomicUsize::new(ctx.opts.max_response_bytes));

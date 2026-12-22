@@ -34,6 +34,7 @@ use std::time::Duration;
 use crate::tail::Wake;
 use nix::sys::inotify::WatchDescriptor;
 
+use crate::fault::{self, At, Who};
 use crate::job_kernel::fence as kernel;
 use crate::proc::locked;
 
@@ -162,7 +163,9 @@ fn probe(dir: &Path) -> Result<(), String> {
         return Err("not on a cgroup2 filesystem".into());
     }
     let child = dir.join(format!("execd-probe-{}", std::process::id()));
-    match fs::create_dir(&child) {
+    match fault::io(At::CgroupMkdir, Who::Path(&child), || {
+        fs::create_dir(&child)
+    }) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(format!("cannot make a cgroup under it: {e}")),
@@ -170,7 +173,9 @@ fn probe(dir: &Path) -> Result<(), String> {
     let missing = ["cgroup.procs", "cgroup.kill", "cgroup.events"]
         .into_iter()
         .find(|f| !child.join(f).exists());
-    if let Err(e) = fs::remove_dir(&child) {
+    if let Err(e) = fault::io(At::CgroupRmdir, Who::Path(&child), || {
+        fs::remove_dir(&child)
+    }) {
         return Err(format!("cannot remove a cgroup under it: {e}"));
     }
     if let Some(f) = missing {
@@ -226,7 +231,7 @@ impl Base {
         let made = (|| {
             let base = self.dir.as_ref().map_err(String::clone)?;
             let dir = base.join(name(owner, mark));
-            match fs::create_dir(&dir) {
+            match fault::io(At::CgroupMkdir, Who::Path(&dir), || fs::create_dir(&dir)) {
                 Ok(()) => {}
                 // A retry of a start whose cgroup is there: the same job's.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -234,7 +239,7 @@ impl Base {
             }
             for f in ["cgroup.procs", "cgroup.kill", "cgroup.events"] {
                 if !dir.join(f).exists() {
-                    let _ = fs::remove_dir(&dir);
+                    let _ = fault::io(At::CgroupRmdir, Who::Path(&dir), || fs::remove_dir(&dir));
                     return Err(format!("{f} is missing from {}", dir.display()));
                 }
             }
@@ -389,7 +394,9 @@ impl Fence {
 
     /// `SIGKILL` every process in the cgroup at once, and any that forks while it does.
     pub fn kill(&self) {
-        match fs::write(self.dir.join("cgroup.kill"), b"1") {
+        match fault::io(At::CgroupKill, Who::Path(&self.dir), || {
+            fs::write(self.dir.join("cgroup.kill"), b"1")
+        }) {
             Ok(()) => {}
             // A cgroup that is gone holds nothing.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -414,13 +421,15 @@ impl Fence {
             return wait_removed(&dir, &owned);
         }
         REMOVING.fetch_add(1, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new()
-            .name("execd-rmdir".into())
-            .stack_size(256 << 10)
-            .spawn(move || {
-                wait_removed(&dir, &owned);
-                REMOVING.fetch_sub(1, Ordering::SeqCst);
-            });
+        let spawned = fault::io(At::CgroupThread, Who::Mark(mark), || {
+            std::thread::Builder::new()
+                .name("execd-rmdir".into())
+                .stack_size(256 << 10)
+                .spawn(move || {
+                    wait_removed(&dir, &owned);
+                    REMOVING.fetch_sub(1, Ordering::SeqCst);
+                })
+        });
         if let Err(e) = spawned {
             REMOVING.fetch_sub(1, Ordering::SeqCst);
             crate::log_warn!(
@@ -440,7 +449,7 @@ const REMOVE_TRIES: u32 = 200;
 
 /// `rmdir`; a directory that is gone is removed.
 fn remove(dir: &Path) -> io::Result<()> {
-    match fs::remove_dir(dir) {
+    match fault::io(At::CgroupRmdir, Who::Path(dir), || fs::remove_dir(dir)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

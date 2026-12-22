@@ -9,8 +9,7 @@
 //! ```
 //!
 //! The deadlines here are 1 ms, so every job is due from the second after it ended (`Phase::Ended.at` is
-//! epoch seconds). No test waits on a hoped-for interleaving: every race is forced through a fault seam
-//! (`EXECD_TEST_FAULT`), and every "a sweep had its chance" is read from execd's own debug log.
+//! epoch seconds). No test waits on a hoped-for interleaving: every race is forced at a test point, and every "a sweep had its chance" is read from execd's own debug log.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
@@ -28,6 +27,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::{Points, assert_died};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// Every knob on, at its sharpest: output and entry due a second after the end, one byte and one entry of
@@ -248,12 +248,6 @@ fn attach_body(id: &str, offset: u64) -> Value {
             "job": { "op": "attach", "scope": "s", "id": id, "offset": offset } })
 }
 
-fn fault_env(dir: &Path, lines: &str) -> String {
-    let f = dir.join("fault");
-    std::fs::write(&f, lines).unwrap();
-    f.to_str().unwrap().to_string()
-}
-
 fn debug_settings<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     let mut s = vec![("EXECD_LOG", "debug")];
     s.extend_from_slice(extra);
@@ -323,13 +317,9 @@ async fn an_attached_stream_holds_its_job_past_every_deadline() {
 async fn an_attach_mid_decision_is_never_reaped() {
     let tmp = tempfile::tempdir().unwrap();
     let flag = tmp.path().join("go");
-    let hold = tmp.path().join("hold");
-    std::fs::write(&hold, "").unwrap();
-    let fault = fault_env(
-        tmp.path(),
-        &format!("attach_after_decide={}\n", hold.display()),
-    );
-    let e = Execd::start(&debug_settings(&SHARP), &[("EXECD_TEST_FAULT", &fault)]);
+    let points = Points::new();
+    points.hold("attach.decided");
+    let e = Execd::start(&debug_settings(&SHARP), &[points.env()]);
     let a = addr(&e);
     start(
         a,
@@ -340,18 +330,17 @@ async fn an_attach_mid_decision_is_never_reaped() {
         ),
     )
     .await;
-    let mark = e.log().len();
     let attach = tokio::spawn(async move {
         let (status, mut st) = H2Stream::open(a, &attach_body("w", 0)).await;
         (status, st.drain().await)
     });
-    until_log(&e, mark, &[&["fault parked", "attach_after_decide"]]).await;
+    points.reached("attach.decided", 1).await;
     let mark = e.log().len();
     std::fs::write(&flag, "").unwrap();
     until_state(a, "w", "ended").await;
     let line = wait_acted_or_kept(&e, mark, "w", "attached").await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    std::fs::remove_file(&hold).unwrap();
+    points.release("attach.decided");
     let (status, (out, gaps, last)) = attach.await.unwrap();
     assert_eq!(status, 200);
     assert_eq!(
@@ -374,13 +363,9 @@ async fn an_attach_mid_decision_is_never_reaped() {
 async fn an_attach_that_loses_to_a_take_is_404() {
     let tmp = tempfile::tempdir().unwrap();
     let flag = tmp.path().join("go");
-    let hold = tmp.path().join("hold");
-    std::fs::write(&hold, "").unwrap();
-    let fault = fault_env(
-        tmp.path(),
-        &format!("attach_before_decide={}\n", hold.display()),
-    );
-    let e = Execd::start(&debug_settings(&SHARP), &[("EXECD_TEST_FAULT", &fault)]);
+    let points = Points::new();
+    points.hold("attach.lookup");
+    let e = Execd::start(&debug_settings(&SHARP), &[points.env()]);
     let a = addr(&e);
     start(
         a,
@@ -391,7 +376,6 @@ async fn an_attach_that_loses_to_a_take_is_404() {
         ),
     )
     .await;
-    let mark = e.log().len();
     let attach = tokio::spawn(async move {
         let (status, mut st) = H2Stream::open(a, &attach_body("r", 0)).await;
         let frames = if status == 200 {
@@ -401,10 +385,10 @@ async fn an_attach_that_loses_to_a_take_is_404() {
         };
         (status, frames)
     });
-    until_log(&e, mark, &[&["fault parked", "attach_before_decide"]]).await;
+    points.reached("attach.lookup", 1).await;
     std::fs::write(&flag, "").unwrap();
     until_state(a, "r", "gone").await;
-    std::fs::remove_file(&hold).unwrap();
+    points.release("attach.lookup");
     let (status, frames) = attach.await.unwrap();
     assert_eq!(
         status, 404,
@@ -761,7 +745,8 @@ async fn a_crash_after_the_ledger_write_leaves_no_spool_behind() {
     let state = root.path().join("state");
     let jobs = root.path().join("jobs");
     std::fs::create_dir(&jobs).unwrap();
-    let fault = fault_env(root.path(), "sweep_after_save=exit\n");
+    let points = Points::new();
+    points.die("retention.saved");
     let settings = [
         ("EXECD_STATE_DIR", state.to_str().unwrap()),
         ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
@@ -770,7 +755,7 @@ async fn a_crash_after_the_ledger_write_leaves_no_spool_behind() {
         ("EXECD_JOBS_ENDED_BYTES", "0"),
         ("EXECD_JOBS_ENDED_MAX", "0"),
     ];
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", &fault)]);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a = addr(&first);
     let m = start(a, "c", "head -c 100000 /dev/zero | tr '\\0' 'x'").await["mark"]
         .as_str()
@@ -778,7 +763,7 @@ async fn a_crash_after_the_ledger_write_leaves_no_spool_behind() {
         .to_string();
     until_state(a, "c", "ended").await;
     let status = first.child.wait().unwrap();
-    assert_eq!(status.code(), Some(86), "the sweep never reached its fault");
+    assert_died(status);
     let has_spool = || {
         std::fs::read_dir(&jobs)
             .unwrap()
@@ -1141,8 +1126,9 @@ async fn a_restart_reaps_the_entries_the_clock_passed() {
         ("EXECD_STATE_DIR", state.to_str().unwrap()),
         ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
     ];
-    let fault = fault_env(root.path(), "ledger_fold=1\n");
-    let mut first = Execd::start(&settings, &[("EXECD_TEST_FAULT", &fault)]);
+    let points = Points::new();
+    points.set("ledger.force_fold", 1);
+    let mut first = Execd::start(&settings, &[points.env()]);
     let a = addr(&first);
     start(a, "old", "head -c 1000 /dev/zero | tr '\\0' 'x'").await;
     until_state(a, "old", "ended").await;
@@ -1252,36 +1238,18 @@ async fn a_restart_reaps_past_one_sweeps_action_cap() {
 #[tokio::test]
 async fn a_removal_waits_for_the_journal_write_of_a_batch_in_flight() {
     let root = tempfile::tempdir().unwrap();
-    let ctl = tempfile::tempdir().unwrap();
-    let hold = ctl.path().join("hold");
-    std::fs::write(&hold, b"").unwrap();
-    let fault = ctl.path().join("fault");
-    std::fs::write(
-        &fault,
-        format!("journal_before_record={}\n", hold.display()),
-    )
-    .unwrap();
+    let points = Points::new();
+    points.hold("journal.before_record");
     let e = Execd::start(
         &[
             ("EXECD_JOBS_DIR", root.path().to_str().unwrap()),
             ("EXECD_LOG", "debug"),
         ],
-        &[("EXECD_TEST_FAULT", fault.to_str().unwrap())],
+        &[points.env()],
     );
     let a = addr(&e);
     start(a, "j", "echo hello").await;
-    let parked = ctl.path().join("hold.parked");
-    // Generous: the batch arrives when the output is read, which a loaded host can delay by seconds; the
-    // assertions below, not this wait, are what the test pins.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !parked.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "no batch reached the hold\nexecd log:\n{}",
-            e.log()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    points.reached("journal.before_record", 1).await;
     let removal =
         tokio::spawn(
             async move { op(a, json!({ "op": "remove", "scope": "s", "ids": ["j"] })).await },
@@ -1291,7 +1259,7 @@ async fn a_removal_waits_for_the_journal_write_of_a_batch_in_flight() {
         !removal.is_finished(),
         "the removal answered while a batch was between its push and its journal write"
     );
-    std::fs::remove_file(&hold).unwrap();
+    points.release("journal.before_record");
     let rm = removal.await.unwrap();
     assert_eq!(rm.status, 200);
     assert_eq!(rm.json()["mismatch"], json!([]));

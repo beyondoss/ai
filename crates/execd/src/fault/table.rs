@@ -52,16 +52,16 @@ macro_rules! points {
 }
 
 const KNOB: u8 = SET;
-const LEDGER_PASS: u8 = FAIL | DIE | PANIC;
+const PASS: u8 = FAIL | DIE | PANIC;
 
 points! {
-    StartReserved "start.reserved" STEP Blocking "jobs.rs: a keyed start's claim is made, nothing spawned";
+    StartReserved "start.reserved" STEP Blocking "jobs.rs: a start's row and claim are made, nothing else";
     StartBeforeSpawn "start.before_spawn" STEP Async "jobs.rs: the row and spool exist, the process does not";
     StartSpawned "start.spawned" STEP Blocking "jobs.rs: spawned, the group not yet saved";
-    StartSupervised "start.supervised" STEP Blocking "jobs.rs: the supervisor is started, the answer not made";
-    StartSaved "start.saved" STEP Blocking "jobs.rs: the started job's first save is done";
-    StopAccepted "stop.accepted" STEP Blocking "jobs.rs: a stop is accepted, nothing signalled";
-    StopSignalled "stop.signalled" STEP Blocking "jobs.rs: a stop's SIGTERM is sent";
+    StartSupervised "start.supervised" STEP Blocking "jobs.rs: the supervisor and the output's tail are started, the answer not made";
+    StartSaved "start.saved" STEP Blocking "jobs.rs: spawned and saved, no supervisor yet";
+    StopAccepted "stop.accepted" STEP Async "jobs.rs: a stop is accepted, nothing signalled";
+    StopSignalled "stop.signalled" STEP Async "jobs.rs: a stop's SIGTERM is sent";
     StopAnswer "stop.answer" STEP Async "jobs.rs: a kill's processes are gone, the answer not made";
     PatchAnswer "patch.answer" STEP Async "jobs.rs: a patch is applied, the answer not made";
     AttachLookup "attach.lookup" STEP Async "jobs.rs: an attach has looked its job up, not locked it";
@@ -91,6 +91,8 @@ points! {
     PathGranted "path.granted" STEP Async "rest/pathlock.rs: it has the lock";
     SearchVisit "search.visit" STEP Blocking "rest/fsops.rs: a walk has visited an entry";
     KeeperStart "keeper.start" STEP Blocking "pipes.rs: the jobs' output keeper is about to start";
+    RingBeforeWrite "ring.chunk.before_write" STEP Blocking "ring.rs: a chunk is about to be written; `who` is the ring's directory";
+    RingBeforeRead "ring.chunk.before_read" STEP Blocking "ring.rs: a chunk on disk is about to be read";
     RecoverLoaded "recover.loaded" STEP Blocking "jobs.rs: the saved jobs are read";
     RecoverJob "recover.job" STEP Blocking "jobs.rs: one saved job is about to be recovered";
     RecoverSaved "recover.saved" STEP Blocking "jobs.rs: the recovered table is saved";
@@ -102,7 +104,7 @@ points! {
     Fsync "fsync" EFFECT Blocking "every fsync";
     LedgerMkdir "ledger.mkdir" EFFECT Blocking "ledger.rs: the state directory";
     LedgerThread "ledger.thread" EFFECT Blocking "ledger.rs: the sync thread";
-    LedgerSync "ledger.sync" LEDGER_PASS Blocking "ledger.rs: one pass of the sync thread";
+    LedgerSync "ledger.sync" PASS Blocking "ledger.rs: one pass of the sync thread";
     LedgerClaim "ledger.claim" EFFECT Blocking "ledger.rs: a keyed start's claim";
     LedgerCreate "ledger.create" EFFECT Blocking "ledger.rs: a file written aside";
     LedgerWrite "ledger.write" WRITE Blocking "ledger.rs: its bytes";
@@ -125,9 +127,8 @@ points! {
     SpoolRemove "spool.remove" EFFECT Blocking "spool.rs: a spool removed";
     SpoolProbe "spool.probe" EFFECT Blocking "spool.rs: the scratch file of the hole-punch probe";
     SpoolPunchProbe "spool.punch_probe" EFFECT Blocking "spool.rs: the probe's punch";
+    SpoolRead "spool.read" PASS Blocking "tail.rs: one read of a job's output file";
     TailPunch "tail.punch" EFFECT Blocking "tail.rs: what was read returned to the filesystem";
-    RingChunkWrite "ring.chunk.write" EFFECT Blocking "ring.rs: one chunk and its labels";
-    RingChunkRead "ring.chunk.read" EFFECT Blocking "ring.rs: a read of a chunk on disk";
     RingCreate "ring.create" EFFECT Blocking "spool.rs: a chunk file or the pack made";
     RingWrite "ring.write" WRITE Blocking "spool.rs: bytes of a chunk";
     RingUnlink "ring.unlink" EFFECT Blocking "ring.rs: a chunk file removed";
@@ -140,6 +141,7 @@ points! {
     CgroupThread "cgroup.thread" EFFECT Blocking "fence.rs: the thread that waits to remove one";
     ProcSpawn "proc.spawn" EFFECT Blocking "proc.rs: a command or job";
     ProcSpawnOneshot "proc.spawn_oneshot" EFFECT Blocking "proc.rs: a one-shot into its cgroup";
+    ProcThread "proc.thread" EFFECT Blocking "proc.rs: a blocking scan's thread";
     RunasSpawn "runas.spawn" EFFECT Blocking "runas.rs: the check of the switch";
     RunasExec "runas.exec" EFFECT Blocking "runas.rs: the helper becomes the command";
     KeeperSpawn "keeper.spawn" EFFECT Blocking "pipes.rs: the output keeper's process";
@@ -155,7 +157,8 @@ points! {
     TermOutput "term.output.write" WRITE Blocking "term.rs: the terminal's output written";
     TermInput "term.input.write" WRITE Blocking "term.rs: bytes typed into the terminal";
     TermTty "term.tty" EFFECT Blocking "term.rs: the terminal given to its user";
-    TermFrame "term.frame" EFFECT Blocking "term.rs: a frame between execd and the keeper";
+    TermFrame "term.frame" WRITE Blocking "term.rs: a frame from the keeper to execd";
+    TermRequest "term.request.write" WRITE Async "term.rs: a frame from execd to the keeper";
     LaneThread "lane.thread" EFFECT Blocking "jobs.rs: a tail's own thread";
     OutputThread "output.thread" EFFECT Blocking "jobs/output.rs: a thread for a job's output";
     OutputRemove "output.remove" EFFECT Blocking "jobs/output.rs: a job's file removed";
@@ -166,6 +169,7 @@ points! {
     FilesWrite "files.write" WRITE Blocking "rest/fsops.rs: its bytes";
     FilesOwner "files.owner" EFFECT Blocking "rest/fsops.rs: owner, mode, attributes";
     FilesRename "files.rename" EFFECT Blocking "rest/fsops.rs: the write becomes visible";
+    FilesUnlink "files.unlink" EFFECT Blocking "rest/fsops.rs: an uncommitted temporary removed";
     FilesDelete "files.delete" EFFECT Blocking "rest/fsops.rs: a delete";
     UploadMkdir "upload.journal.mkdir" EFFECT Blocking "rest/archive/journal.rs: the journals' directory";
     UploadCreate "upload.journal.create" EFFECT Blocking "rest/archive/journal.rs: a record written aside";

@@ -31,6 +31,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::Answer;
+use support::points::Points;
 use support::rest::{Rest, Stream, assert_error, assert_error_with};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -1569,18 +1570,9 @@ async fn unsupported_ended_and_unknown_signal_requests() {
 /// row: 11
 #[tokio::test]
 async fn a_signal_before_the_process_exists_is_409_job_starting() {
-    let tmp = tempfile::tempdir().unwrap();
-    let hold = tmp.path().join("hold");
-    std::fs::write(&hold, "").unwrap();
-    let fault = tmp.path().join("fault");
-    std::fs::write(&fault, format!("start_before_spawn={}\n", hold.display())).unwrap();
-    let execd = Execd::start(
-        &[],
-        &[
-            ("EXECD_BEARER", BEARER),
-            ("EXECD_TEST_FAULT", fault.to_str().unwrap()),
-        ],
-    );
+    let points = Points::new();
+    points.hold("start.before_spawn");
+    let execd = Execd::start(&[], &[("EXECD_BEARER", BEARER), points.env()]);
     let rest = Rest::new(execd.addr.into(), Some(BEARER));
     probe(&rest).await;
     let f = Fix {
@@ -1618,7 +1610,7 @@ async fn a_signal_before_the_process_exists_is_409_job_starting() {
     let r = send_signal(&f, Via::Rpc, "st", "SIGTERM").await;
     assert_eq!((r.status, r.json()), (200, json!({ "sent": [] })));
     // Release the start: the job runs, and now takes the signal.
-    std::fs::remove_file(&hold).unwrap();
+    points.release("start.before_spawn");
     let started = starting.await.unwrap();
     assert_eq!(started.status, 201, "{}", text(&started));
     assert_eq!(row(&f, "st", "").await["state"], "running");

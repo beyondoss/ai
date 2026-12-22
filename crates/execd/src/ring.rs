@@ -18,6 +18,7 @@ use execd_ring as kernel;
 use crate::frame::FRAME_MAX;
 use crate::spool;
 
+use crate::fault::{self, At, Who};
 pub(crate) use kernel::RANGES_MAX;
 
 // The kernel's chunk is execd's frame, and its bits are one per byte.
@@ -91,20 +92,10 @@ pub(crate) enum Layout {
     PerChunk,
 }
 
-/// The test seam for a pack write whose tail never reached the disk (`EXECD_TEST_FAULT`,
-/// `pack_torn=<bytes>`, debug builds only): after a chunk lands, the file keeps that many bytes
-/// fewer and execd exits at once, as if the journal's advance had reached the disk and the chunk it
-/// names had not. `tests/pack.rs` restarts from there and holds the answer to the bytes written.
-fn lost_pack_tail(pack: Option<&File>) {
-    let Some(bytes) = crate::fault::at("pack_torn").and_then(|v| v.parse::<u64>().ok()) else {
-        return;
-    };
-    if let Some(pack) = pack
-        && let Ok(len) = pack.metadata().map(|m| m.len())
-    {
-        let _ = pack.set_len(len.saturating_sub(bytes));
-    }
-    std::process::exit(86);
+fn unlink_chunk(path: &std::path::Path) {
+    let _ = fault::io(At::RingUnlink, Who::Path(path), || {
+        std::fs::remove_file(path)
+    });
 }
 
 /// The last bytes of a job's output, by offset from its first byte, kept as whole chunks under a
@@ -222,7 +213,10 @@ impl Ring {
             Ok(m) if m.is_file() => return Self::recover_pack(retain, dir, floor),
             // A link or a directory where the pack's name goes is not one of ours.
             Ok(_) => {
-                let _ = std::fs::remove_file(dir.join(PACK));
+                let pack = dir.join(PACK);
+                let _ = fault::io(At::RingUnlink, Who::Path(&pack), || {
+                    std::fs::remove_file(&pack)
+                });
             }
             Err(_) => {}
         }
@@ -295,7 +289,7 @@ impl Ring {
             ring.recovered();
         }
         for j in junk {
-            let _ = std::fs::remove_file(j);
+            let _ = fault::io(At::RingUnlink, Who::Path(&j), || std::fs::remove_file(&j));
         }
         // Sidecars of chunks that are not in the run.
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -309,7 +303,10 @@ impl Ring {
                         && i * (FRAME_MAX as u64) < ring.base + (ring.files * FRAME_MAX) as u64
                 });
                 if !held {
-                    let _ = std::fs::remove_file(e.path());
+                    let path = e.path();
+                    let _ = fault::io(At::RingUnlink, Who::Path(&path), || {
+                        std::fs::remove_file(&path)
+                    });
                 }
             }
         }
@@ -334,7 +331,10 @@ impl Ring {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 if e.file_name() != PACK && e.file_name() != ENDS {
-                    let _ = std::fs::remove_file(e.path());
+                    let path = e.path();
+                    let _ = fault::io(At::RingUnlink, Who::Path(&path), || {
+                        std::fs::remove_file(&path)
+                    });
                 }
             }
         }
@@ -378,7 +378,7 @@ impl Ring {
             // past and the disk did not keep. Everything in the pack is behind it, so all of it is
             // the gap it was before the crash — the same one a per-chunk file cut short leaves —
             // and the file starts again at the journal's byte, with nothing of it on disk.
-            let _ = pack.set_len(0);
+            let _ = fault::io(At::RingTruncate, Who::Path(&dir), || pack.set_len(0));
             base = floor;
         }
         let files = end.saturating_sub(base) / frame;
@@ -535,24 +535,9 @@ impl Ring {
         self.ends_file = None;
     }
 
-    /// The test seam for a journal write whose chunk's bytes never reached the disk
-    /// (`EXECD_TEST_FAULT`, `pack_torn_after_journal=<bytes>`, debug builds only): the pack keeps
-    /// that many bytes fewer and execd exits at once. Called after the journal has recorded a push,
-    /// so the journal's advance is on disk and the chunk it names is not — the ordering a machine
-    /// crash can produce and a process crash cannot. `tests/pack.rs` restarts from there.
-    pub fn lose_pack_tail(&self) {
-        let Some(bytes) =
-            crate::fault::at("pack_torn_after_journal").and_then(|v| v.parse::<u64>().ok())
-        else {
-            return;
-        };
-        let Some(pack) = self.pack.as_ref() else {
-            return;
-        };
-        if let Ok(len) = pack.metadata().map(|m| m.len()) {
-            let _ = pack.set_len(len.saturating_sub(bytes));
-        }
-        std::process::exit(86);
+    /// The pack's path, for a test to say which one.
+    pub fn pack_path(&self) -> PathBuf {
+        self.dir.join(PACK)
     }
 
     /// How many chunks this ring has written to disk (a refused one does not count).
@@ -628,8 +613,7 @@ impl Ring {
             let ends = ends_of(&self.tail[..FRAME_MAX], bits.as_deref());
             let made = self.made || spool::make_job_dir(&self.dir).is_ok();
             self.made = made;
-            // A test's disk that never answers a chunk's write (`EXECD_TEST_FAULT`).
-            crate::fault::park_blocking("chunk_before_write");
+            fault::point_blocking(At::RingBeforeWrite, Who::Path(&self.dir));
             let wrote = made && self.write_chunk(at, bits.as_deref());
             if wrote {
                 self.record_ends(at / FRAME_MAX as u64, ends);
@@ -670,7 +654,10 @@ impl Ring {
                     let ok = spool::write_chunk(&self.chunk_bits_path(at), b).is_ok();
                     if !ok {
                         // Bytes without their labels would read back as stdout: a gap instead.
-                        let _ = std::fs::remove_file(self.chunk_path(at));
+                        let path = self.chunk_path(at);
+                        let _ = fault::io(At::RingUnlink, Who::Path(&path), || {
+                            std::fs::remove_file(&path)
+                        });
                     }
                     ok
                 });
@@ -694,8 +681,9 @@ impl Ring {
         };
         if wrote {
             self.bits.push(u8::from(bits.is_some()));
-            // A test's write whose tail the kernel lost, and the crash that follows it.
-            lost_pack_tail(self.pack.as_ref());
+            if cfg!(debug_assertions) {
+                fault::point_blocking(At::RingChunkWritten, Who::Path(&self.pack_path()));
+            }
         }
         wrote
     }
@@ -708,8 +696,8 @@ impl Ring {
             Layout::PerChunk => {
                 for i in 0..self.files {
                     let at = self.base + (i * FRAME_MAX) as u64;
-                    let _ = std::fs::remove_file(self.chunk_path(at));
-                    let _ = std::fs::remove_file(self.chunk_bits_path(at));
+                    unlink_chunk(&self.chunk_path(at));
+                    unlink_chunk(&self.chunk_bits_path(at));
                 }
             }
             Layout::Pack => {
@@ -718,7 +706,9 @@ impl Ring {
                     // and a half-written stride must never be counted as a chunk: the file goes
                     // back to where it started, so its length names no chunk of its own. What the
                     // ring writes next lands beyond it, and the hole between is the same gap.
-                    if let Err(e) = pack.set_len(self.slot(self.base)) {
+                    if let Err(e) = fault::io(At::RingTruncate, Who::Path(&self.dir), || {
+                        pack.set_len(self.slot(self.base))
+                    }) {
                         crate::log_error!(
                             "cannot cut a refused chunk off a job's output; a restart may read it dir={} error={e}",
                             self.dir.display()
@@ -734,8 +724,8 @@ impl Ring {
     fn evict_front(&mut self) {
         match self.layout {
             Layout::PerChunk => {
-                let _ = std::fs::remove_file(self.chunk_path(self.base));
-                let _ = std::fs::remove_file(self.chunk_bits_path(self.base));
+                unlink_chunk(&self.chunk_path(self.base));
+                unlink_chunk(&self.chunk_bits_path(self.base));
             }
             Layout::Pack => {
                 // A punch: the stride's blocks go, its offset stays (the pack's length is the
@@ -743,7 +733,9 @@ impl Ring {
                 // the base from the first data byte and never from the length.
                 if !self.warned_punch
                     && let Some(pack) = self.pack.as_ref()
-                    && let Err(e) = spool::punch(pack, self.slot(self.base), stride())
+                    && let Err(e) = fault::io(At::RingPunch, Who::Path(&self.dir), || {
+                        spool::punch(pack, self.slot(self.base), stride())
+                    })
                 {
                     self.warned_punch = true;
                     crate::log_warn!(
@@ -793,8 +785,7 @@ impl Ring {
             #[allow(unused_assignments)]
             let mut side: Option<Vec<u8>> = None;
             let (n, bits): (usize, Option<&[u8]>) = if seg.disk {
-                // A test's disk that never answers a chunk's read.
-                crate::fault::park_blocking("chunk_before_read");
+                fault::point_blocking(At::RingBeforeRead, Who::Path(&self.dir));
                 let dst = &mut out[done..done + seg.n];
                 match self.layout {
                     Layout::Pack => {
