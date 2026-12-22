@@ -62,6 +62,11 @@ impl Output {
     }
 }
 
+/// A starting job's output, before it has a spool.
+pub(crate) fn fresh(retain: usize, ctx: &crate::Ctx) -> Shared {
+    Output::new(Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout())).shared()
+}
+
 struct Unpark(std::thread::Thread);
 
 impl Wake for Unpark {

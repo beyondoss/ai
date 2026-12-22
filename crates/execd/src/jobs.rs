@@ -2755,12 +2755,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                             },
                             out_base: 0,
                             out_end: 0,
-                            output: Output::new(Ring::new(
-                                retain,
-                                ctx.spool.new_job(),
-                                ctx.ring_layout(),
-                            ))
-                            .shared(),
+                            output: output::fresh(retain, ctx),
                             spool_dir: None,
                             k: kernel::State::new(epoch(), job.hold, pty),
                             notify: None,
