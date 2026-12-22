@@ -93,7 +93,7 @@ async fn sigterm_kills_every_running_group_and_exits_cleanly() {
 fn a_bad_terminals_max_refuses_the_start() {
     let (status, log) = Execd::run_to_exit(
         &[
-            ("EXECD_LISTEN", "127.0.0.1:0"),
+            ("EXECD_LISTEN", beyond_test_support::ports::CHILD_LISTEN),
             ("EXECD_TERMINALS_MAX", "lots"),
         ],
         &[],
