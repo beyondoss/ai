@@ -226,7 +226,9 @@ impl Disk {
             self.stopped = true;
             // A file short of the index would time later lines earlier after a restart, unsaid: it goes, and
             // its absence says so. An unlink needs no space.
-            if let Err(e) = fs::remove_file(self.dir.join(FILE)) {
+            let file = self.dir.join(FILE);
+            if let Err(e) = fault::io(At::TimesUnlink, Who::Path(&file), || fs::remove_file(&file))
+            {
                 crate::log_error!("cannot remove a job's short time index: {e}");
             }
             crate::log_warn!(
