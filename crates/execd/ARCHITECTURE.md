@@ -623,7 +623,7 @@ job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs
 outside it. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
 spawn and the supervisor are two steps, and a `kill` is `SIGTERM`, `SIGKILL` and answer. O1 every spawned job gets a
 supervisor, and O2 an accepted kill ends its job or reports a survivor, both liveness under weak fairness on execd's own
-tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
+tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. **execd dying** at any step of those, an owned operation still finishing and two stops of one job at once included, is `CRASHES`: P1 (a process that runs is a supervised job's), and the kernels' own rows across the restart. What execd promises, and what checks each promise, is [docs/PROMISES.md](docs/PROMISES.md). `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
 
 The kernel is a crate of its own because Verus verifies a crate whole, and execd's async stack is not Verus's to build. `mise run verify:kernels` proves it (CI's `verus` job); `mise run verify:kernels -- --features mut_x` must go red for each mutation below (the table's storage is a `Vec` inside `verus!`, so `mut_remove_keeps_entry` and `mut_scope_ignored` are proven too; the crate README names what stays outside).
 
@@ -647,6 +647,7 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 | `mut_refusal_reason_swapped`          | PT3 (K3; same test; Verus `post_act`)                                                 |
 | `mut_stop_owed_dropped`               | S1 (`job_model`: a stop asked before the spawn is never lost; Verus `post_act`)       |
 | `mut_op_in_handler`                   | O1, O2 (`job_model` `LEAVES`; `tests/faults.rs`)                                      |
+| `mut_fence_orphan_survives`           | P1 (`job_model` `CRASHES`: an unsaved spawn outlives a restart)                       |
 | `mut_ended_not_removable`             | L1                                                                                    |
 | `mut_stream_follows_key`              | J9                                                                                    |
 | `mut_take_by_key`                     | J10                                                                                   |

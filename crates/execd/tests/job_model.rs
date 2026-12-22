@@ -64,6 +64,8 @@
 //!   uses up work (a spawn, a supervisor, a kill's escalation and answer, a reap), so F is checked as: in every
 //!   state where execd has no step left (`St::execd_idle`), the property holds. A process stuck in the kernel
 //!   outlives `SIGKILL` (`A::Stuck`).
+//! - P1 (`CRASHES`) a process that runs belongs to a job in the table with a supervisor, and a job whose
+//!   processes are gone is ended, whatever execd was doing when it died. Liveness under F, as O1.
 //! - S1 a stop of a job whose process is not spawned yet is owed, never lost: the spawn kills the group at once, so the
 //!   job never runs (judged against the model's own record of which stops reached a job before its spawn).
 //!
@@ -75,8 +77,16 @@
 //!
 //! Not covered of a leaving client: a `PATCH`'s ledger write (this model has no ledger to lose it); a retire's count of an operation whose client left (`inflight_model`
 //! owns the gate); a `resize`, which stays with its client (its one frame to the keeper can be dropped, and
-//! T1-live here assumes it lands); two kills in flight at once; a client that leaves during `await_ended`, `remove`'s own wait
-//! or a `write` (none changes a job after the wait in a way the model has); execd stopping while an owned task runs.
+//! T1-live here assumes it lands); a client that leaves during `await_ended`, `remove`'s own wait
+//! or a `write` (none changes a job after the wait in a way the model has).
+//!
+//! `CRASHES` is `LEAVES_DELETE` with execd dying at any step (`A::RestartAll`, `A::SpawnCrash`), so also while an
+//! owned operation (`jobs::owned`) is still finishing, and with two stops of one job in flight. A stop that execd
+//! died before answering was never accepted: nothing is owed for it. The jobs are fenced: a restart kills the
+//! cgroup of a job the ledger does not give back (`orphan_action`). An unfenced host is not modelled, and P1 is
+//! false there for an unkeyed start cut between its spawn and its save (`docs/PROMISES.md`).
+//! Not covered of a crash: the ledger is the table (a save that is late or fails is not modelled), and a
+//! `remove` or `wipe` is one step here unless it is a kill's.
 //!
 //! Not modelled: bytes (the ring is two counters: its content is the fuzz target `ring`'s), stdin (its decisions, `stdin_plan` and
 //! `admit_waiter`, are the kernel's and proven in Verus; this model only checks production calls them),
@@ -218,7 +228,7 @@ struct Sim {
 }
 
 /// A `kill`, `wipe` or `DELETE` between its `SIGTERM` and its answer (`stop_jobs`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Killing {
     /// Signalled.
     targets: Vec<usize>,
@@ -247,6 +257,15 @@ enum Claimed {
 impl Sim {
     fn alive(&self) -> bool {
         self.shell || self.desc || self.fg
+    }
+
+    /// F5: a restart's sweep of the cgroup of a job the ledger did not give back.
+    fn sweep_fence(&mut self) {
+        if kernel::fence::orphan_action(false) == kernel::fence::Orphan::Kill {
+            self.shell = false;
+            self.desc = false;
+            self.fg = false;
+        }
     }
 }
 
@@ -281,7 +300,8 @@ struct St {
     /// A `remove`/`wipe` that decided (`removable`) and has not yet taken: the shell awaits the
     /// group between the two, and other clients' operations run then.
     pending: Vec<(Key, usize)>,
-    killing: Option<Killing>,
+    /// The stops in flight, sorted: which was asked first decides nothing.
+    killing: Vec<Killing>,
     bad: u32,
     /// Restarts of execd so far.
     restarts: u8,
@@ -383,12 +403,12 @@ enum A {
     },
     /// A REST `DELETE` up to its `SIGTERM`.
     TermDelete(u8),
-    /// The grace is over: `SIGKILL`.
-    Escalate,
-    /// The kill's answer: its survivors, and its removal.
-    Answer,
-    /// The kill's client leaves while it waits.
-    LeaveKill,
+    /// The grace of stop `n` is over: `SIGKILL`.
+    Escalate(usize),
+    /// Stop `n`'s answer: its survivors, and its removal.
+    Answer(usize),
+    /// Stop `n`'s client leaves while it waits.
+    LeaveKill(usize),
     /// A process of the job enters uninterruptible sleep.
     Stuck(usize),
     Attach {
@@ -444,6 +464,10 @@ struct Jobs {
     rest_delete: bool,
     /// The spawn and the supervisor are two steps, as in `start_job` (else one).
     split_spawn: bool,
+    /// Stops in their steps at once (read with `leaves`).
+    kills: usize,
+    /// Jobs have a cgroup, and execd may die before an unkeyed start's save (`CRASHES`).
+    fenced: bool,
 }
 
 /// One scope, one id, two jobs: a key is reused after a removal.
@@ -462,6 +486,8 @@ const REUSE: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// One scope, one id, two jobs, no streams: a `remove`/`wipe` decides, other clients remove and
 /// restart the id, then it takes (J10).
@@ -480,6 +506,8 @@ const SLOW: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// One scope, one id, two jobs, marks and a slow take: a `DELETE ?mark=` decides, the id is restarted, then it takes (PT2).
 const DELETE: Jobs = Jobs {
@@ -497,6 +525,8 @@ const DELETE: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// Two scopes that both use one id (no ring: the ring is REUSE's and STREAMS').
 const SCOPES: Jobs = Jobs {
@@ -514,6 +544,8 @@ const SCOPES: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// One scope, two ids: `kill` of one id leaves the other (no streams, no ring).
 const IDS: Jobs = Jobs {
@@ -531,6 +563,8 @@ const IDS: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// One terminal job, held and kept, two clients: resizes at any step (spawning too), a keeper that
 /// dies, a foreground command in its own group, a client that leaves, and a restart of execd.
@@ -549,6 +583,8 @@ const PTY: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// One job, two clients, two bytes: streams and the ring (a gap, an eviction under a reader).
 const STREAMS: Jobs = Jobs {
@@ -566,11 +602,13 @@ const STREAMS: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 
 /// Keys and specs: two keys, two specs, two ids, two jobs: a keyed start retried after a lost answer, after a
 /// restart, after a removal, with another spec, and with another key's record beside it. Its spawn and supervisor
-/// are one step: split, its 6.7M unique states are 16M, past CI's kill for one test. `LEAVES` has a keyed start
+/// are one step: split, the states more than double (16M when measured), past CI's kill for one test. `LEAVES` has a keyed start
 /// with the two apart.
 const KEYED: Jobs = Jobs {
     scopes: 1,
@@ -587,6 +625,8 @@ const KEYED: Jobs = Jobs {
     leaves: false,
     rest_delete: false,
     split_spawn: false,
+    kills: 1,
+    fenced: false,
 };
 
 /// One scope, one id, two jobs, keyed and unkeyed: clients that leave a start or a kill at each wait, a
@@ -606,11 +646,21 @@ const LEAVES: Jobs = Jobs {
     leaves: true,
     rest_delete: false,
     split_spawn: true,
+    kills: 1,
+    fenced: false,
 };
 /// [`LEAVES`] with REST `DELETE`s.
 const LEAVES_DELETE: Jobs = Jobs {
     rest_delete: true,
     ..LEAVES
+};
+
+/// [`LEAVES_DELETE`] with execd dying at any step, and two stops at once.
+const CRASHES: Jobs = Jobs {
+    restart: true,
+    kills: 2,
+    fenced: true,
+    ..LEAVES_DELETE
 };
 
 /// Whether a job operation's handler runs it itself, and so drops it when its client leaves. Production's rule
@@ -628,7 +678,18 @@ fn digest(spec: u8) -> String {
 impl St {
     /// execd restarts: its table is gone; every job the ledger saved comes back as `recover` decides
     /// (`jobs::recover`): the table is rebuilt, with each job's key record when the kernel keeps it.
-    fn restart(&mut self) {
+    fn restart(&mut self, fenced: bool) {
+        // Every task of execd dies with it: a stop it had not answered was never accepted.
+        for k in std::mem::take(&mut self.killing) {
+            for h in k.targets.into_iter().chain(k.owed) {
+                self.sims[h].kill_accepted = false;
+            }
+        }
+        for sim in &mut self.sims {
+            if sim.k.removed && sim.sup != Sup::Idle {
+                sim.sup = Sup::Done;
+            }
+        }
         let old = self.table.all();
         self.table = kernel::Table::default();
         self.pending.clear();
@@ -642,6 +703,9 @@ impl St {
                 // kernel let it) is one no restart can name. The next start of its key would spawn it again.
                 sim.orphan = sim.alive();
                 kernel::step(&mut sim.k, Ev::Taken);
+                if fenced {
+                    sim.sweep_fence();
+                }
                 continue;
             }
             let (mut state, how, sweep) = kernel::recover(
@@ -656,6 +720,9 @@ impl St {
                 // exist: the claim is gone, so the next start of its key would spawn it again.
                 sim.orphan = sim.idem.is_some() && sim.alive();
                 kernel::step(&mut sim.k, Ev::Taken);
+                if fenced {
+                    sim.sweep_fence();
+                }
                 continue;
             }
             if sweep == Sweep::KillMarked {
@@ -840,8 +907,8 @@ impl St {
         });
         let kill = self
             .killing
-            .as_ref()
-            .is_none_or(|k| k.escalated && !self.answerable(k));
+            .iter()
+            .all(|k| k.escalated && !self.answerable(k));
         jobs && kill && self.pending.is_empty()
     }
 
@@ -873,7 +940,8 @@ impl St {
             sim.kill_accepted = true;
         }
         if !kill.targets.is_empty() || !kill.owed.is_empty() {
-            self.killing = Some(kill);
+            self.killing.push(kill);
+            self.killing.sort();
         } else if remove {
             self.remove_named(named);
         }
@@ -883,7 +951,9 @@ impl St {
     fn remove_named(&mut self, named: Vec<(Key, usize)>) {
         let mut gone = Vec::new();
         for (k, h) in named {
-            if !self.sims[h].k.removed && self.removable(h, false) {
+            // A job another stop took already is asked about again, as `stop_jobs`' removal does: the take
+            // is by the job (J10), so it takes nothing.
+            if self.removable(h, false) {
                 gone.push((k, h));
             }
         }
@@ -933,7 +1003,7 @@ impl Model for Jobs {
             table: kernel::Table::default(),
             sims: Vec::new(),
             pending: Vec::new(),
-            killing: None,
+            killing: Vec::new(),
             clients: vec![
                 Client {
                     st: Cl::Idle,
@@ -990,6 +1060,7 @@ impl Model for Jobs {
         if self.restart && !s.table.all().is_empty() {
             out.push(A::RestartAll);
         }
+        let stop_free = s.killing.len() < self.kills;
         for (i, sim) in s.sims.iter().enumerate() {
             // A failed spawn took the entry: nothing spawns after it.
             if sim.k.phase == Phase::Spawning && !sim.k.removed {
@@ -999,7 +1070,7 @@ impl Model for Jobs {
                 } else {
                     out.push(A::SpawnOk(i));
                     out.push(A::SpawnFail(i));
-                    if self.restart && sim.idem.is_some() {
+                    if self.restart && (self.fenced || sim.idem.is_some()) {
                         out.push(A::SpawnCrash(i));
                     }
                 }
@@ -1056,7 +1127,7 @@ impl Model for Jobs {
                 for remove in [false, true] {
                     if !self.leaves {
                         out.push(A::Kill { scope, id, remove });
-                    } else if s.killing.is_none() {
+                    } else if stop_free {
                         out.push(A::TermKill {
                             id,
                             remove,
@@ -1064,7 +1135,7 @@ impl Model for Jobs {
                         });
                     }
                 }
-                if self.rest_delete && s.killing.is_none() {
+                if self.rest_delete && stop_free {
                     out.push(A::TermDelete(id));
                 }
                 if self.marks {
@@ -1103,7 +1174,7 @@ impl Model for Jobs {
             }
             if !self.leaves {
                 out.push(A::Wipe { scope });
-            } else if s.killing.is_none() {
+            } else if stop_free {
                 out.push(A::TermKill {
                     id: 0,
                     remove: true,
@@ -1117,13 +1188,13 @@ impl Model for Jobs {
         if !s.pending.is_empty() {
             out.push(A::TakePending);
         }
-        if let Some(k) = &s.killing {
+        for (n, k) in s.killing.iter().enumerate() {
             if !k.escalated {
-                out.push(A::Escalate);
+                out.push(A::Escalate(n));
             } else if s.answerable(k) {
-                out.push(A::Answer);
+                out.push(A::Answer(n));
             }
-            out.push(A::LeaveKill);
+            out.push(A::LeaveKill(n));
         }
         if self.term {
             for (i, sim) in s.sims.iter().enumerate() {
@@ -1334,7 +1405,7 @@ impl Model for Jobs {
                     }
                 }
             }
-            A::RestartAll => s.restart(),
+            A::RestartAll => s.restart(self.fenced),
             A::ClaimOk(i) => {
                 // `start_job`: the claim is written, then the kernel says whether to spawn.
                 if kernel::launch(Some(Persist::Durable)) == Launch::Spawn {
@@ -1364,7 +1435,7 @@ impl Model for Jobs {
                 sim.shell = true;
                 sim.desc = true;
                 sim.pumps = true;
-                s.restart();
+                s.restart(self.fenced);
             }
             A::SpawnOk(i) => {
                 if s.sims[i].idem.is_some() && s.sims[i].claimed != Claimed::Durable {
@@ -1440,8 +1511,8 @@ impl Model for Jobs {
             }
             A::TermKill { id, remove, wipe } => s.term(id, wipe, remove, false),
             A::TermDelete(id) => s.term(id, false, true, true),
-            A::Escalate => {
-                let mut k = s.killing.take()?;
+            A::Escalate(n) => {
+                let mut k = s.killing.remove(n);
                 for &h in &k.targets {
                     if !s.sims[h].stuck {
                         s.sims[h].shell = false;
@@ -1450,10 +1521,11 @@ impl Model for Jobs {
                     }
                 }
                 k.escalated = true;
-                s.killing = Some(k);
+                s.killing.push(k);
+                s.killing.sort();
             }
-            A::Answer => {
-                let k = s.killing.take()?;
+            A::Answer(n) => {
+                let k = s.killing.remove(n);
                 for &h in &k.targets {
                     if s.sims[h].alive() {
                         s.sims[h].survivor = true;
@@ -1469,10 +1541,10 @@ impl Model for Jobs {
                     s.remove_named(k.named);
                 }
             }
-            A::LeaveKill => {
+            A::LeaveKill(n) => {
                 // `jobs::owned` runs it on; a handler's own future is dropped with the client.
                 if HANDLER_OWNED {
-                    s.killing = None;
+                    s.killing.remove(n);
                 }
             }
             A::Stuck(i) => s.sims[i].stuck = true,
@@ -2187,6 +2259,37 @@ impl Model for Jobs {
                 |_, s: &St| s.sims.iter().any(|x| x.survivor),
             ));
         }
+        if self.leaves && self.restart {
+            all.push(Property::always(
+                "P1: a process that runs is a supervised job's, and a job with none has ended",
+                |_, s: &St| {
+                    !s.execd_idle()
+                        || s.sims.iter().all(|x| {
+                            let supervised =
+                                matches!(x.sup, Sup::Wait | Sup::Reported | Sup::Reaping);
+                            if x.alive() {
+                                !x.k.removed && supervised
+                            } else {
+                                x.k.removed || x.k.ended()
+                            }
+                        })
+                },
+            ));
+            // P1 is judged where execd is idle: a job adopted by a restart reaches it alive.
+            all.push(Property::sometimes(
+                "reach: a restart adopts a running job",
+                |_, s: &St| {
+                    s.execd_idle() && s.sims.iter().any(|x| x.alive() && x.sup == Sup::Wait)
+                },
+            ));
+            all.push(Property::sometimes(
+                "reach: two stops of one job are in flight",
+                |_, s: &St| {
+                    let of = |k: &Killing| k.targets.iter().chain(&k.owed).copied().next();
+                    matches!(&s.killing[..], [a, b] if of(a).is_some() && of(a) == of(b))
+                },
+            ));
+        }
         all
     }
 }
@@ -2217,6 +2320,49 @@ fn faithful_leaves() {
 #[test]
 fn faithful_leaves_delete() {
     check(LEAVES_DELETE);
+}
+
+/// ... and with execd dying at any step, an owned operation still finishing included, and two stops at once.
+#[test]
+fn faithful_crashes() {
+    check(CRASHES);
+}
+
+/// `CRASHES` is red for each of these, by the property named. P1 is its own: a cgroup the ledger does not name
+/// must die at a restart. No mutation is red only with two stops at once (`mut_take_by_key` needs any second
+/// removal); the `reach` property shows the two are visited.
+#[cfg(any(
+    feature = "mut_fence_orphan_survives",
+    feature = "mut_take_by_key",
+    feature = "mut_orphan_survives",
+    feature = "mut_intent_respawns"
+))]
+#[test]
+fn the_mutation_turns_crashes_red() {
+    let prefix = if cfg!(feature = "mut_fence_orphan_survives") {
+        "P1: "
+    } else if cfg!(feature = "mut_take_by_key") {
+        "J10: "
+    } else if cfg!(feature = "mut_orphan_survives") {
+        "K11: "
+    } else {
+        "K1: "
+    };
+    let name = CRASHES
+        .properties()
+        .into_iter()
+        .find(|p| p.name.starts_with(prefix))
+        .unwrap()
+        .name;
+    let checker = CRASHES
+        .checker()
+        .finish_when(stateright::HasDiscoveries::AnyOf([name].into()))
+        .spawn_bfs()
+        .join();
+    let path = checker
+        .discovery(name)
+        .unwrap_or_else(|| panic!("`{name}` did not go red"));
+    println!("red: `{name}` {:?}", path.into_actions());
 }
 
 /// Every property holds over every interleaving: one scope reusing its id after a removal ...
