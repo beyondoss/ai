@@ -31,6 +31,8 @@ pub const PROBE_BOUND_MS: u64 = 2_000;
 /// The settle bound: longer than the retire lease and a stop's grace.
 pub const SETTLE: Duration = Duration::from_millis(1_500);
 const SETTLE_UNFENCED: Duration = Duration::from_secs(6);
+/// A storm is over by this: a broken point execd retries for a job's life never goes quiet.
+const STORM_MOST: Duration = Duration::from_secs(20);
 /// A loaded host is slow: past the bound, execd is waited for while it still reaches points, this long.
 const SETTLE_MOST: Duration = Duration::from_secs(6);
 /// A broken point is not lifted while execd still comes back to it: a retry's longest wait, and the
@@ -359,8 +361,9 @@ impl Director<'_> {
     async fn boot(&mut self) -> std::io::Result<()> {
         let mut number = self.spawn()?;
         let mut died = false;
+        let began = Instant::now();
         while !(self.life.up && self.life.number == number) {
-            if !self.turn(STALL).await? {
+            if !self.turn(STALL).await? || began.elapsed() > STORM_MOST {
                 return Err(failed("execd never listened"));
             }
             if self.life.number == number && !self.life.up && self.life.pid == 0 {
@@ -464,8 +467,10 @@ impl Director<'_> {
         }
         self.life.expected = true;
         self.signal(signal);
+        let began = Instant::now();
         while self.life.pid != 0 {
-            if !self.turn(STALL).await? {
+            // Heard from or not: a server that retries for ever is as stuck as a silent one.
+            if !self.turn(STALL).await? || began.elapsed() > STALL {
                 // A stop that cannot finish, behind a held point or not at all.
                 self.release_all();
                 self.signal(nix::sys::signal::Signal::SIGKILL);
@@ -1341,10 +1346,14 @@ impl Director<'_> {
 
     /// The plan's steps, faults on.
     async fn storm(&mut self) -> std::io::Result<()> {
-        let mut quiet = Instant::now();
+        let (began, mut quiet) = (Instant::now(), Instant::now());
         loop {
             while self.advance().await? {}
             if self.over() || self.only_silent_clients_left() {
+                break;
+            }
+            if began.elapsed() > STORM_MOST {
+                self.notes.stalled = self.unfinished();
                 break;
             }
             // Short turns: a step may wait for a process's end, which no message says.
@@ -1355,12 +1364,7 @@ impl Director<'_> {
                 if quiet.elapsed() > QUIET && self.give_up_points() {
                     quiet = Instant::now();
                 } else if quiet.elapsed() > STALL {
-                    self.notes.stalled = self
-                        .states
-                        .iter()
-                        .filter(|(_, s)| **s != State::Over)
-                        .map(|(id, _)| *id)
-                        .collect();
+                    self.notes.stalled = self.unfinished();
                     break;
                 }
             }
@@ -1376,6 +1380,14 @@ impl Director<'_> {
         // Everything that can happen has: is execd still answering?
         self.probe();
         self.drain_probes().await
+    }
+
+    fn unfinished(&self) -> Vec<u32> {
+        self.states
+            .iter()
+            .filter(|(_, s)| **s != State::Over)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Whether all that is left waits on a client that will never read or send.
@@ -1521,8 +1533,9 @@ impl Director<'_> {
     async fn ask(&mut self, scope: &str, op: Op) -> std::io::Result<()> {
         let id = self.fresh();
         self.send_call(id, 0, scope, &op);
+        let began = Instant::now();
         while self.calls.get(&id).is_some_and(|c| c.open) {
-            if !self.turn(STALL).await? {
+            if !self.turn(STALL).await? || began.elapsed() > STALL {
                 self.leave(0);
                 self.saw(Witness::Probe {
                     what: format!("{:?}", op.kind()),

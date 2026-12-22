@@ -42,6 +42,9 @@ pub fn table() -> PointTable {
         .collect()
 }
 
+/// Longer than any run that is going to end.
+const RUN_MOST: Duration = Duration::from_secs(90);
+
 pub struct Campaign {
     pub cfg: Arc<Config>,
     /// Plans run at once.
@@ -121,7 +124,12 @@ impl Campaign {
     }
 
     pub async fn one(cfg: Arc<Config>, sim: String, name: String, plan: Plan) -> Ran {
-        let result = match run(&plan, &cfg, &sim).await {
+        // A run that does not end is the director's failure, named by its plan.
+        let ran = tokio::time::timeout(RUN_MOST, run(&plan, &cfg, &sim));
+        let ran = ran
+            .await
+            .unwrap_or_else(|_| Err(std::io::Error::other("the run did not end")));
+        let result = match ran {
             Ok(outcome) => {
                 let verdict = judge(&outcome.history);
                 Ok((outcome, verdict))
