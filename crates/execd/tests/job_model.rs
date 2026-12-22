@@ -2791,9 +2791,7 @@ fn production_calls_the_kernel() {
     let intent = prod
         .find("kernel::launch(claim)")
         .expect("the keyed start's claim goes through the kernel's launch");
-    let spawn = prod
-        .find("proc::spawn(&mut cmd, join)")
-        .expect("the spawn");
+    let spawn = prod.find("proc::spawn(&mut cmd, join)").expect("the spawn");
     assert!(
         claim < intent,
         "the claim is given to the kernel before it is written"
