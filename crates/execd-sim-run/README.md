@@ -32,6 +32,10 @@ something was not run or not judged. 4: the director failed.
 
 - **Step the clock.** One process's wall clock cannot be moved without the machine's, so `StepClock` is
   reported as not applied.
+- **Fail a point twice.** A fault hits the first arrival at its point, so a bug that needs a later or a
+  lasting failure is not found.
 - **Say which request is at every point.** execd says a job's mark, a path or a scope, and many points
   say only `execd`. Where more than one request could be there, the history's `Point` has no id and the
   run's notes count the fault as inexact.
+- **Run clean.** Runs against execd as it is break promises, most of them after a restart. `hunt` therefore
+  replays each finding against an execd without the bug under test.
