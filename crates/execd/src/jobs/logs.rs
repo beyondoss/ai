@@ -1822,6 +1822,9 @@ impl Reader {
         let mut bottomed = vec![false; self.srcs.len()];
         let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
         while let Some(Ranked(bound, i)) = unread.pop() {
+            if self.page && std::env::var_os("DBG").is_some() {
+                eprintln!("  scan {} bound {bound:?} at {:?} full {} oldest {:?}", self.srcs[i].job, at[i], newest.full(), newest.oldest());
+            }
             if !tail_reads(newest.full(), newest.oldest(), bound) {
                 break;
             }
@@ -2691,6 +2694,16 @@ mod tests {
             assert!(lines <= n, "a page of {n} holds {lines}");
             // A page back has no cursor: what comes next is the first answer's.
             assert_eq!(a.cursor.is_none(), query.before.is_some());
+            if n == 3 && range.since.is_none() {
+                eprintln!(
+                    "PAGE place={:?} -> {:?}",
+                    query.before.as_deref().and_then(decode_place).map(|p| p.1),
+                    a.entries
+                        .iter()
+                        .map(|e| format!("{}@{}", e["job"], e["offset"]))
+                        .collect::<Vec<_>>()
+                );
+            }
             got.splice(0..0, a.entries);
             match a.before.as_str() {
                 Some(b) => query.before = Some(b.to_string()),
