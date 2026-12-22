@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use crate::history::{
     Answer, Event, Fault, GRANTED, History, Leftover, Meta, Op, PointFault, QUEUED, Row, SYNCED,
-    Witness,
+    SYNCING, Witness,
 };
 use crate::register::{Act, Does, Found, MAX_STATES, search};
 
@@ -209,15 +209,17 @@ impl<'h> Index<'h> {
     }
 
     /// Whether what the ledger held at event `at` is still held after every later power loss. `claim`:
-    /// a keyed start's, which is synced before anything is spawned.
+    /// a keyed start's, which is synced before anything is spawned. Any other change is held once a sync
+    /// pass that began after it has ended: a slow pass under way at the time does not cover it.
     fn kept_through_loss(&self, at: usize, claim: bool) -> bool {
         self.losses.iter().filter(|l| **l > at).all(|l| {
+            let mut began = false;
             self.h.ledger_durable
                 && (claim
-                    || self
-                        .points
-                        .iter()
-                        .any(|(p, name, _)| *name == SYNCED && *p > at && p < l))
+                    || self.points.iter().any(|(p, name, _)| {
+                        began |= *name == SYNCING && *p > at && p < l;
+                        began && *name == SYNCED && p < l
+                    }))
         })
     }
 

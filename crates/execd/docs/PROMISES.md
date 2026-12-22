@@ -30,11 +30,11 @@ today the oracle judges only handwritten and generated ones.
 What was answered may be gone afterwards, where execd does not say it is durable. Never a value nothing wrote,
 nor a torn one.
 
-| Kept                                                                                                | Not kept                                                             |
-| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| with the ledger on a disk: a keyed start's claim; other table changes once synced (`ledger.synced`) | with the ledger in memory (`/run`): the whole table                  |
-| an ended job's output and status, once its row is saved as ended                                    | a running job's output past what the kernel wrote back               |
-|                                                                                                     | a file write, delete or upload: none is synced (`src/rest/fsops.rs`) |
+| Kept                                                                                                                                | Not kept                                                             |
+| ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| with the ledger on a disk: a keyed start's claim; other table changes once a sync pass begun after them has ended (`ledger.synced`) | with the ledger in memory (`/run`): the whole table                  |
+| an ended job's output and status, once its row is saved as ended                                                                    | a running job's output past what the kernel wrote back               |
+|                                                                                                                                     | a file write, delete or upload: none is synced (`src/rest/fsops.rs`) |
 
 `tests/ledger_durability.rs` rebuilds the disk from what was synced and is what would show the first column false.
 

@@ -18,6 +18,8 @@ const TRIES: u32 = 4;
 const FIXED: std::ops::Range<u64> = 1..401;
 /// Runs on main's execd of a plan that broke a new seed: one failure there says main has it.
 const AGAIN: u64 = 20;
+/// The least a shard gives new seeds, however long the rest took.
+const FRESH: Duration = Duration::from_secs(120);
 /// New seeds run between two looks at what broke.
 const BATCH: u64 = 64;
 
@@ -189,7 +191,8 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
     println!("new seeds from {first}");
     let (mut next, mut new_plans, mut old, mut new) = (first, 0, Vec::new(), Vec::new());
     let mut seen = std::collections::BTreeSet::new();
-    while started.elapsed() < job.budget {
+    let until = job.budget.max(started.elapsed() + FRESH);
+    while started.elapsed() < until {
         let mut batch = next..next + BATCH;
         next += BATCH;
         let mut fresh = Tally::default();

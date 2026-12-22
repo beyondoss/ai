@@ -106,6 +106,31 @@ fn killed_once_the_call_is_over(combo: &Combo, p: &Plan) {
     }
 }
 
+/// A resize writes nothing: its terminal's command is ended before the fault that follows, so that it
+/// has written past the point by then.
+#[test]
+fn a_terminals_command_has_ended_before_what_follows_a_fault_in_its_output() {
+    let p = plan(&Combo {
+        op: OpKind::Resize,
+        strike: Strike::At {
+            point: "term.output.write".into(),
+            fault: PointFault::Fail,
+        },
+        then: Some(Then::Restart),
+    });
+    p.check().unwrap();
+    let kill = p
+        .steps
+        .iter()
+        .find(|s| matches!(s.act, Act::Fault(Fault::KillExecd)))
+        .unwrap();
+    assert!(
+        kill.after.iter().any(|a| matches!(a, After::Done(f)
+            if p.steps.iter().any(|s| s.id == *f && matches!(s.act, Act::Finish { .. })))),
+        "{p:#?}"
+    );
+}
+
 #[test]
 fn what_was_not_run_is_named() {
     let (table, reach) = universe();

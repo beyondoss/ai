@@ -605,8 +605,9 @@ const UNREACHED: &[(&str, &[&str])] = &[
     ),
     (
         "needs an operation the plans lack: stdin on a one-shot, a write under another, a new \
-         directory, a failed apply",
+         directory, a failed apply, a keyed start asked again while the first is spawning",
         &[
+            "start.replay_wait",
             "exec.stdin.write",
             "files.mkdir",
             "files.rmdir",

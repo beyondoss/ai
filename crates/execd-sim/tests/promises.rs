@@ -4,7 +4,8 @@
 mod support;
 
 use execd_sim::history::{
-    Answer, Chunk, Event, Fault, FileKind, Leftover, Line, Meta, Op, PointFault, Row, Witness,
+    Answer, Chunk, Event, Fault, FileKind, Leftover, Line, Meta, Op, PointFault, Row, SYNCED,
+    Witness,
 };
 use execd_sim::oracle::Promise::{P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12};
 use support::*;
@@ -629,6 +630,14 @@ fn p10_across_a_power_loss() {
     assert!(gone(None, false, true).passed());
     assert!(gone(None, true, false).passed());
     assert!(gone(Some("k"), false, false).passed());
+    // A pass under way when the change was made does not hold it, though it ends after.
+    let mut h = H::default();
+    h.syncing();
+    h.start("r1", None);
+    h.point(SYNCED, None);
+    h.power_loss();
+    h.settle(&[("r1", &[])], &[]);
+    h.holds();
     // On the disk: a change the sync covered, and a keyed start's claim.
     assert!(gone(None, true, true).broke(P10));
     assert!(gone(Some("k"), false, true).broke(P10));
