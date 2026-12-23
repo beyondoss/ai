@@ -1,5 +1,6 @@
 //! What the merge queue runs, and the sweep it shares with the command line.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use execd_sim::generate::generate;
 use execd_sim::plan::Plan;
+use execd_sim::sweep::Reach;
 
 use crate::campaign::{self, Campaign, Tally};
 use crate::director::Config;
@@ -30,8 +32,9 @@ pub fn shard(text: &str) -> std::io::Result<(usize, usize)> {
         .ok_or_else(|| std::io::Error::other("--shard is i/n with i < n"))
 }
 
-/// One shard of the sweep, and what of it was not run. The exit code with it.
-pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32, Tally)> {
+/// One shard of the sweep, and what of it was not run. The exit code with it, and the reach it was
+/// planned from.
+pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32, Tally, Reach)> {
     let mut tally = Tally::default();
     let reach = campaign::reach(c, &mut tally).await;
     let plans = c.sweep_plans(&reach, shard);
@@ -84,7 +87,7 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32,
         0 if !never.is_empty() || !unlisted.is_empty() => GAP,
         code => code,
     };
-    Ok((code, tally))
+    Ok((code, tally, reach))
 }
 
 pub struct Ci {
@@ -149,7 +152,7 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
         failed.push("corpus");
     }
 
-    let (code, swept) = sweep(c, job.shard).await?;
+    let (code, swept, reach) = sweep(c, job.shard).await?;
     said.push_str(&format!(
         "- sweep: {} runs, {} failures\n",
         swept.plans,
@@ -160,8 +163,6 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
     }
 
     let points = campaign::table();
-    let mut reach_tally = Tally::default();
-    let reach = campaign::reach(c, &mut reach_tally).await;
     let mut fixed = Tally::default();
     let mut seeds = FIXED.filter(|s| (*s as usize) % job.shard.1 == job.shard.0);
     c.each(
@@ -224,18 +225,28 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
             new.push(format!("the director failed: {e}"));
             break;
         }
+        // One plan may break several promises: it runs on main's execd once for all of them.
+        let mut again: BTreeMap<String, (Plan, Vec<String>)> = BTreeMap::new();
         for (what, name, plan) in broke {
-            if !seen.insert(what.clone()) {
-                continue;
+            if seen.insert(what.clone()) {
+                again
+                    .entry(name)
+                    .or_insert_with(|| (plan, Vec::new()))
+                    .1
+                    .push(what);
             }
-            let there =
-                campaign::hits(c, &job.baseline, &plan, AGAIN, campaign::shape(&what)).await;
-            if there > 0 {
-                old.push(format!(
-                    "`{what}`, {name}: main's execd too, {there}/{AGAIN}"
-                ));
-            } else {
-                new.push(format!("`{what}`, {name}: not on main's execd"));
+        }
+        for (name, (plan, whats)) in again {
+            let shapes: Vec<&str> = whats.iter().map(|w| campaign::shape(w)).collect();
+            let there = campaign::hits_each(c, &job.baseline, &plan, AGAIN, &shapes).await;
+            for (what, there) in whats.iter().zip(there) {
+                if there > 0 {
+                    old.push(format!(
+                        "`{what}`, {name}: main's execd too, {there}/{AGAIN}"
+                    ));
+                } else {
+                    new.push(format!("`{what}`, {name}: not on main's execd"));
+                }
             }
         }
     }
