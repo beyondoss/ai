@@ -1584,7 +1584,9 @@ A run left out is read again from its start, and what the mark says was given is
 carries no mark, so while the line at a stream's place is still one the mark covers, the run stays
 left out and the next read goes on by the mark (`place_stands`, LG43). Every answer that ends on
 entries has moved the mark on, so the reads get past it; the cost is reading that run again once
-per answer until then. A search that has given nothing does not end while such a run is on its way.
+per answer until then. A search that has given nothing does not end while such a run is on its
+way, and a run left out counts for no progress. A run that can still write is never left out
+(LG16): it is named where it is.
 
 **Follow** waits on `Jobs::changed`, the signal the tail bumps after every write and every start (the wake-up `attach`
 waits on): `mark_unchanged` before the round, `changed()` after it, so a write between them is not lost; it polls nothing.

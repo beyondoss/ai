@@ -636,12 +636,13 @@ impl Src {
                 progressed = true;
                 let out = self.judged(w, out, parts).await?;
                 self.note_open(&out.times);
-                self.note_place(w, &out.times, end);
                 out
             }
         } else {
             out
         };
+        // After whatever moved the place: a read, an eviction, or nothing left to read.
+        self.note_place(w, &out.times, end);
         for s in 0..2 {
             if self.waiting[s].as_ref().is_some_and(|wait| wait.over) {
                 self.read_again(s);
@@ -1012,8 +1013,15 @@ impl Src {
         }
     }
 
-    /// After a read: whether the run, read again by the mark, has got past what was given. Once it has, its places
-    /// only move on.
+    /// Whether a cursor does not name the run: nothing is read of one resumed by the mark, or it can write no more
+    /// and its read by the mark is not yet past what was given ([`place_stands`]). A run that can still write is
+    /// named: left out, what of it is not yet whole would be taken for given.
+    pub(super) fn left_out(&self, ended: bool) -> bool {
+        self.after.is_some() && self.at == 0 || ended && !self.stands
+    }
+
+    /// Whether the run, read again by the mark, has got past what was given. Once it has, its places only move
+    /// on.
     fn note_place(&mut self, w: &Want, t: &Times, end: u64) {
         if self.stands {
             return;

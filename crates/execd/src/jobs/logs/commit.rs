@@ -54,7 +54,7 @@ impl Reader {
         // Finished runs read part of the way: named only as far as they fit.
         let mut spare = Vec::new();
         for s in &self.srcs {
-            let (sealed, timed) = {
+            let (ended, sealed, timed) = {
                 let j = locked(&s.cell);
                 if j.removed || s.gone {
                     let owed = if s.gone {
@@ -69,11 +69,11 @@ impl Reader {
                 }
                 // An untold gap is a place only the run's offsets keep.
                 let sealed = j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty();
-                (sealed, !j.times_lost)
+                (j.k.ended(), sealed, !j.times_lost)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
             // Nor has one still reading past what was given: offsets would name it behind that (LG43).
-            if !s.stands || s.after.is_some() && s.at == 0 {
+            if s.left_out(ended) {
                 continue;
             }
             let next = s.pending();
@@ -161,14 +161,15 @@ impl Reader {
     /// Whether this answer of a search, its budget spent, ends here ([`search_stops`]).
     pub(super) fn may_stop(&self) -> bool {
         let w = &self.want;
+        let ended = |s: &Src| locked(&s.cell).k.ended();
+        // Only what the cursor keeps: a run it leaves out has not got anywhere, however far it was read.
         let progressed = self.moved
-            || self
-                .srcs
-                .iter()
-                .any(|s| [OUT, ERR].into_iter().any(|i| s.pos(w, i) > s.from[i]));
+            || self.srcs.iter().any(|s| {
+                !s.left_out(ended(s)) && [OUT, ERR].into_iter().any(|i| s.pos(w, i) > s.from[i])
+            });
         let rescanning = self.srcs.iter().any(|s| {
             // An answer that gave nothing may not end while a run it would leave out is still on its way.
-            let found = s.fresh && (s.stands || self.moved);
+            let found = s.fresh && (self.moved || !s.left_out(ended(s)));
             s.after.is_some() && s.fin.is_none() && !s.dry && s.at > 0 && !found
         });
         search_stops(self.spent(), progressed, self.cursor_doc().1, rescanning)

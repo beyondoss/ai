@@ -1,6 +1,6 @@
 use super::answer::Answer as _;
 use super::answer::Stream;
-use super::cursor::{CursorDoc, Given, Left, Named, query_hash, to_token, wire_key};
+use super::cursor::{CursorDoc, Given, Left, Named, from_token, query_hash, to_token, wire_key};
 use super::drive::run;
 use super::entry::written_len;
 use super::lines::{ERR, Ln, OUT, PART_MAX};
@@ -13,6 +13,7 @@ use super::source::Src;
 use super::*;
 use execd_jobs::logs::AnswerEnd;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use execd_jobs::logs::item_time;
 
@@ -275,11 +276,23 @@ struct Answer {
     before: Value,
     /// The lines it says it left out.
     skipped: u64,
+    /// Whether it says there is more to read.
+    more: bool,
 }
 
-async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
+async fn ask(ctx: &Arc<Ctx>, query: crate::LogsQuery) -> Answer {
+    ask_reading(ctx, query, None).await
+}
+
+/// [`ask`], by a reader whose answers read for `budget`.
+async fn ask_reading(
+    ctx: &Arc<Ctx>,
+    mut query: crate::LogsQuery,
+    budget: Option<Duration>,
+) -> Answer {
     query.scope = Some("s".into());
     let mut r = open(ctx, query, false).unwrap();
+    r.budget = budget.unwrap_or(r.budget);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
     let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let collect = tokio::spawn(async move {
@@ -297,6 +310,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
         cursor: None,
         before: Value::Null,
         skipped: 0,
+        more: false,
     };
     for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let f: Value = serde_json::from_slice(line).unwrap();
@@ -307,6 +321,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
         if let Some(c) = f["cursor"].as_str() {
             answer.cursor = Some(c.to_string());
         }
+        answer.more |= f["more"] == true;
         answer.skipped += f["skipped_long_lines"].as_u64().unwrap_or(0);
         if let Some(b) = f.get("before") {
             answer.before = b.clone();
@@ -716,6 +731,145 @@ async fn a_run_read_again_by_the_mark_is_never_named_behind_what_was_given() {
         }
     }
     assert_eq!(got.len() as u64, 2 * AFTER, "a head was given again");
+}
+
+/// The cursor of `query` that names no run: what was at or before `mark` was given.
+fn naming_no_run(ctx: &Arc<Ctx>, query: &crate::LogsQuery, mark: (u64, u64), seen: u64) -> String {
+    let mut query = query.clone();
+    query.scope = Some("s".into());
+    let r = open(ctx, query, false).unwrap();
+    let mut doc: CursorDoc = from_token(&r.cursor()).unwrap();
+    doc.k = wire_key(execd_jobs::logs::Key {
+        time: mark.0,
+        job: mark.1,
+        pos: 0,
+        rank: execd_jobs::logs::LINE,
+    });
+    doc.s = seen;
+    doc.o = Vec::new();
+    to_token(&doc)
+}
+
+/// A search nothing matches, its answers reading for no time.
+fn absent() -> crate::LogsQuery {
+    crate::LogsQuery {
+        query: Some("absent".into()),
+        ..Default::default()
+    }
+}
+
+/// LG29, LG43: a search with context holds the last lines of a run it reads again by the mark, and so does not
+/// name the run even at its end. It may not end its answer there as if it had got somewhere.
+#[tokio::test]
+async fn a_search_with_context_that_reads_a_run_again_moves_its_cursor() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
+    for i in 0..3 {
+        j.write("x\n", false, 2_000_000_000 + i * 2_000_000);
+    }
+    j.end(3_000_000_000);
+    let query = crate::LogsQuery {
+        context: Some(3),
+        ..absent()
+    };
+    let mut cursor = naming_no_run(&ctx, &query, (2_004_000_000, j.born), j.born);
+    for _ in 0..5 {
+        let mut query = query.clone();
+        query.cursor = Some(cursor.clone());
+        let a = ask_reading(&ctx, query, Some(Duration::ZERO)).await;
+        if !a.more {
+            return;
+        }
+        let next = a.cursor.expect("a cursor");
+        assert_ne!(next, cursor, "an answer that got nowhere: {:?}", a.entries);
+        cursor = next;
+    }
+    panic!("reading on does not end");
+}
+
+// A unit test, as the two below: the cursor that leaves a run out with its mark inside the run is one the
+// server makes only when its hints do not fit, at a point no caller chooses.
+/// LG29, LG43: a run read again by the mark whose output, all of it given, was evicted since is not left out for
+/// ever: every answer that says there is more moves the cursor.
+#[tokio::test]
+async fn a_skipped_run_whose_output_was_evicted_does_not_hold_the_cursor() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
+    for i in 0..3 {
+        j.write("x\n", false, 2_000_000_000 + i * 2_000_000);
+    }
+    j.end(3_000_000_000);
+    {
+        let mut job = locked(&j.cell);
+        let output = job.output.clone();
+        let mut o = output.try_lock().expect("unshared");
+        o.ring.evict_all();
+        o.times.drop_all();
+        job.out_base = o.ring.base;
+    }
+    let mut cursor = naming_no_run(&ctx, &absent(), (2_004_000_000, j.born), j.born);
+    for _ in 0..5 {
+        let mut query = absent();
+        query.cursor = Some(cursor.clone());
+        let a = ask_reading(&ctx, query, Some(Duration::ZERO)).await;
+        if !a.more {
+            return;
+        }
+        let next = a.cursor.expect("a cursor");
+        assert_ne!(next, cursor, "an answer that got nowhere: {:?}", a.entries);
+        cursor = next;
+    }
+    panic!("reading on does not end");
+}
+
+/// LG16, LG29: a run that can still write is never left out, and a search that reads it again by the mark, with a
+/// line it holds open from before the mark and a writer that does not stop, ends its answer at its budget: not
+/// only once the ring has dropped that line.
+#[tokio::test]
+async fn a_search_of_a_running_run_read_by_the_mark_ends_its_answer() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
+    j.write("head", false, 2_000_000_000);
+    j.write("x\n", true, 3_000_000_000);
+    let asked = naming_no_run(&ctx, &absent(), (3_000_000_000, j.born), j.born);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (cell, done) = (j.cell.clone(), done.clone());
+        move || {
+            let chunk = format!("{:070}\n", 0).repeat(4096);
+            let start = std::time::Instant::now();
+            for ns in (4_000_000_000_u64..).step_by(2_000_000) {
+                if done.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(20) {
+                    break;
+                }
+                let shared = locked(&cell).output.clone();
+                let mut o = shared.blocking_lock();
+                let at = o.ring.end();
+                o.times.record(at, ns);
+                o.ring.push(chunk.as_bytes(), true);
+                let mut job = locked(&cell);
+                (job.out_base, job.out_end, job.last_ns) = (o.ring.base, o.end(), o.times.last());
+            }
+        }
+    });
+    let mut query = absent();
+    query.cursor = Some(asked.clone());
+    let began = std::time::Instant::now();
+    let a = ask_reading(&ctx, query, Some(Duration::ZERO)).await;
+    let took = began.elapsed();
+    let dropped = locked(&j.cell).out_base;
+    done.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(took < Duration::from_secs(10), "the answer took {took:?}");
+    assert_eq!(dropped, 0, "the answer came only once the ring had lapped");
+    assert!(a.more, "nothing more, with a writer writing");
+    let next = a.cursor.expect("a cursor");
+    assert_ne!(next, asked);
+    let doc: CursorDoc = from_token(&next).unwrap();
+    assert_eq!(doc.o.len(), 1, "a running run was left out");
 }
 
 #[tokio::test]
