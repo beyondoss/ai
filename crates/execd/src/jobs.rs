@@ -396,7 +396,9 @@ impl Jobs {
                     j.intent,
                     j.keeper.as_deref(),
                     j.notify_lost,
-                    (j.k.ended() && !j.tombstoned).then_some(j.out_end),
+                    // Final only: a withheld end is not.
+                    (matches!(j.k.phase, kernel::Phase::Ended { .. }) && !j.tombstoned)
+                        .then_some(j.out_end),
                 )?;
                 let mut row = row;
                 (row.born, row.end_ns) = (j.born, j.end_ns);

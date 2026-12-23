@@ -323,20 +323,9 @@ impl Job {
         Some(n)
     }
 
-    /// The pipes in the order they are to be read, `first` before the other when neither waits: a waiting one
-    /// was written first, and of two that wait the one whose wait began first.
-    fn order(&self, first: usize) -> [usize; 2] {
-        let other = 1 - first;
-        match (self.wait[first], self.wait[other]) {
-            (None, Some(_)) => [other, first],
-            (Some(mine), Some(theirs)) if theirs < mine => [other, first],
-            _ => [first, other],
-        }
-    }
-
     /// Read pipe `i`, which the loop found readable or whose wait is over, and its sibling if that one waits.
     fn read(&mut self, i: usize, buf: &mut [u8]) {
-        for k in self.order(i) {
+        for k in order(self.wait, i) {
             if (k == i || self.wait[k].is_some())
                 && let Some(n) = {
                     self.wait[k] = None;
@@ -352,7 +341,7 @@ impl Job {
     /// Read what was owed when execd asked.
     fn settle(&mut self, buf: &mut [u8]) {
         // A stop or a job's end waits for nothing, but what waited is still read first.
-        let order = self.order(0);
+        let order = order(self.wait, 0);
         self.wait = [None; 2];
         for i in order {
             while self.owed[i] > 0 {
@@ -390,6 +379,17 @@ impl Job {
         }
         self.event(PEv::GiveUp);
         self.owed = [0; 2];
+    }
+}
+
+/// The pipes in the order they are to be read, `first` before the other when neither waits: a waiting one was
+/// written first, and of two that wait the one whose wait began first.
+fn order(wait: [Option<Instant>; 2], first: usize) -> [usize; 2] {
+    let other = 1 - first;
+    match (wait[first], wait[other]) {
+        (None, Some(_)) => [other, first],
+        (Some(mine), Some(theirs)) if theirs < mine => [other, first],
+        _ => [first, other],
     }
 }
 
@@ -939,6 +939,9 @@ fn serve(
             Ok(_) | Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
+        // What the pipes hold is read before anything is asked of them: the kernel lists them in the order they
+        // became readable, which is the order they were written in, and a `C` listed first would not be.
+        events.sort_by_key(|e| e.data.u64() & PIPE == 0);
         for e in &events {
             let data = e.data.u64();
             if data == TIMER {
@@ -1557,5 +1560,31 @@ pub(crate) fn verdict(v: u8) -> Option<bool> {
         b'0' => Some(false),
         b'1' => Some(true),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Inside: whether a gather's wait is pending when the other pipe is written is a 200 us window no client
+    // can hit on purpose.
+    #[test]
+    fn a_pipe_left_to_gather_is_read_before_its_sibling() {
+        let now = Instant::now();
+        let later = now + Duration::from_micros(100);
+        for first in [0, 1] {
+            let other = 1 - first;
+            let mut wait = [None; 2];
+            assert_eq!(order(wait, first), [first, other]);
+            wait[other] = Some(now);
+            assert_eq!(order(wait, first), [other, first]);
+            wait[first] = Some(later);
+            assert_eq!(order(wait, first), [other, first]);
+            wait = [None; 2];
+            wait[first] = Some(now);
+            wait[other] = Some(later);
+            assert_eq!(order(wait, first), [first, other]);
+        }
     }
 }

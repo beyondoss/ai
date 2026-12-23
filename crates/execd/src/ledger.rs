@@ -157,7 +157,8 @@ pub(crate) struct Entry {
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify: bool,
     /// Where an ended job's output ends, what was lost of it included: its log says where it has got to, and
-    /// past that is a gap. `None`: not ended, or its end not saved yet, and the log and its keeper say.
+    /// past that is a gap. Saved once it is final, by a row that does not yet say ended too: an end once told
+    /// never moves. `None`: not final, and the log and its keeper say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u64>,
     /// A stop of it was accepted (`State::stop_owed`): a restart that finds its group alive carries it out.
@@ -479,7 +480,7 @@ impl Entry {
             self.phase = Saved::Running;
             self.code = self.code.and_then(persist::unended_status);
             self.signal = self.signal.filter(|_| self.code.is_some());
-            (self.at, self.told, self.end_ns, self.end) = (None, None, 0, None);
+            (self.at, self.told, self.end_ns) = (None, None, 0);
         }
         self
     }
