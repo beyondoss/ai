@@ -1633,8 +1633,8 @@ enum Round {
     Drained,
     /// The limit was reached.
     Limit,
-    /// The search's time budget ran out.
-    Budget,
+    /// Output was read with the search's time budget spent: the answer may end here.
+    Spent,
 }
 
 impl Reader {
@@ -1956,8 +1956,8 @@ impl Reader {
             if let Some((k, _)) = self.srcs[i].next() {
                 self.heap.push(Reverse(Ranked(k, i)));
             }
-            if matches!(step, Step::Load) && !self.tailing && self.may_stop() {
-                return Round::Budget;
+            if matches!(step, Step::Load) && !self.tailing && self.spent() {
+                return Round::Spent;
             }
             if self.limit.is_some_and(|n| self.sent >= n) {
                 return Round::Limit;
@@ -1973,11 +1973,8 @@ impl Reader {
         self.want.query.is_some() && self.since.elapsed() >= self.budget
     }
 
-    /// Whether this answer of a search ends here ([`search_stops`]).
+    /// Whether this answer of a search, its budget spent, ends here ([`search_stops`]).
     fn may_stop(&self) -> bool {
-        if !self.spent() {
-            return false;
-        }
         let w = &self.want;
         let progressed = self.moved
             || self
@@ -2658,7 +2655,9 @@ async fn run(
                     r.give(sink, take(&mut out)).await?;
                 }
                 Round::Drained => break,
-                Round::Budget => {
+                // Not yet: what is done would be done again. The limit and the batch are seen on the next turn.
+                Round::Spent if !r.may_stop() => {}
+                Round::Spent => {
                     r.cursor_frame(&mut out, true, AnswerEnd::Budget);
                     // Others waiting go before it reads on.
                     r.turn = None;
