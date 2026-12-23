@@ -41,7 +41,7 @@ impl Reader {
     }
 
     /// No run holds output in memory: what was not given is read again from its place.
-    fn let_go(&mut self) {
+    pub(super) fn let_go(&mut self) {
         if cfg!(feature = "mut_logs_stalled_reader_holds") {
             return;
         }

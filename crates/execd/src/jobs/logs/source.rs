@@ -298,26 +298,26 @@ impl Src {
 
     /// Let go of the output held: it is read again from where this reader has got to.
     pub(super) fn release(&mut self, w: &Want) {
-        // Mid-eviction state is not a place to read again from.
-        if self.gap_from.is_some() || self.skip != [false; 2] {
+        // A gap still to be told is not a place to read again from.
+        if self.gap_from.is_some() {
             return;
         }
         if let Some(k) = self.pending() {
             self.bound = k;
         }
+        // A stream skipping an evicted line's fragment holds nothing and keeps its cursor where it is: it asks
+        // for nothing to be read again. (Each stream of a lapped ring skips until its next byte.)
+        let mut again = None;
         for s in 0..2 {
-            if w.stream[s] {
+            if w.stream[s] && !self.skip[s] {
                 let owed = self.owed_at(s);
                 self.below[s] = self.pos(w, s);
                 self.ctx.cut[s] |= self.ready[s].iter().any(|l| l.cut);
                 self.ctx.restart(s, owed);
+                again = Some(again.map_or(self.below[s], |a: u64| a.min(self.below[s])));
             }
         }
-        self.at = (0..2)
-            .filter(|&s| w.stream[s])
-            .map(|s| self.below[s])
-            .min()
-            .unwrap_or(self.at);
+        self.at = again.unwrap_or(self.at);
         self.ready = [VecDeque::new(), VecDeque::new()];
         self.open = [None, None];
         self.opened = None;

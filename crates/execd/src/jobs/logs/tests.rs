@@ -1,8 +1,10 @@
+use super::answer::Answer as _;
 use super::answer::Stream;
 use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
 use super::lines::{ERR, PART_MAX};
 use super::merge::Reader;
+use super::merge::Round;
 use super::order::ZERO;
 use super::select::Want;
 use super::*;
@@ -1212,4 +1214,119 @@ async fn tail_cost() {
             );
         }
     }
+}
+
+/// Each entry is written by hand as `serde_json` writes the struct of those members, byte for byte, in both
+/// orders.
+#[test]
+fn an_entry_is_what_serde_writes() {
+    let texts = [
+        "",
+        "plain text 12345",
+        "quote \" back \\ slash",
+        "tab\tnl\nbell\u{7} del\u{7f}\u{8}\u{c}\r\u{1}",
+        "unicode \u{e9}\u{4e16}\u{1f600}",
+        "0123456789012345678901234567890\"2",
+        "0123456789012345678901234567890123456789012345678901234567890\"\u{1f}",
+    ];
+    for text in texts {
+        let full = Entry {
+            kind: "line",
+            t: text,
+            job: text,
+            run: u64::MAX,
+            stream: Some("stderr"),
+            offset: Some(0),
+            level: Some(text),
+            message: Some(text),
+            matched: true,
+            context_cut: true,
+            line: Some(text.into()),
+            partial: true,
+            code: Some(-1),
+            signal: Some(i32::MAX),
+            bytes: Some(10),
+            mark: Some(text),
+            scope: Some(text),
+        };
+        let bare = Entry {
+            kind: "gap",
+            t: text,
+            job: text,
+            ..Entry::default()
+        };
+        for e in [full, bare] {
+            // A `Value` sorts its names: the document's order.
+            let mut document = Vec::new();
+            e.write(Order::DOCUMENT, &mut document);
+            let value: Value = serde_json::from_slice(&document).unwrap();
+            assert_eq!(String::from_utf8_lossy(&document), value.to_string());
+            let mut stream = Vec::new();
+            e.write(Order::STREAM, &mut stream);
+            assert_eq!(serde_json::from_slice::<Value>(&stream).unwrap(), value);
+            assert!(stream.starts_with(b"{\"type\":"));
+            assert_eq!(stream.len(), document.len());
+        }
+    }
+}
+
+/// A reader that lets go of everything it loaded after every batch, of a ring that has lapped, gives what one
+/// that never does gives: nothing lost, repeated or told twice.
+#[tokio::test]
+async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    for j in 0..3u64 {
+        let mut job = named_job(&format!("m{j}"));
+        job.name = Some(format!("j{j}"));
+        let ring = Ring::new(
+            128 * 1024,
+            dir.path().join(format!("j{j}")),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        for i in 0..4096u64 {
+            let at = job.output.try_lock().unwrap().ring.end();
+            let ns = 2_000_000_000 + (i * 3 + j) * 2_000_000;
+            job.output.try_lock().unwrap().times.record(at, ns);
+            // Some on stderr for one job; the others' stderr skips to the end.
+            job.push(format!("{j}-{i:068}\n").as_bytes(), j == 0 && i % 7 == 0);
+        }
+        assert!(job.out_base > 0);
+        locked(&ctx.jobs.map).insert(("s".into(), format!("j{j}")), Arc::new(Mutex::new(job)));
+    }
+    let want = ask(&ctx, crate::LogsQuery::default()).await.entries;
+    let query = crate::LogsQuery {
+        scope: Some("s".into()),
+        ..Default::default()
+    };
+    let mut r = open(&ctx, query, false).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+    let (mut got, mut batches) = (Vec::new(), 0);
+    loop {
+        let drained = matches!(r.round(&mut out).await, Round::Drained);
+        let _ = out.hand(false).await;
+        for line in rx.recv().await.unwrap().split(|&b| b == b'\n') {
+            if !line.is_empty() {
+                got.push(serde_json::from_slice::<Value>(line).unwrap());
+            }
+        }
+        if drained {
+            break;
+        }
+        r.let_go();
+        assert!(!r.srcs.iter().any(|s| s.loaded() && s.gap_from.is_none()));
+        batches += 1;
+    }
+    assert!(batches > 5);
+    assert_eq!(ids(&got), ids(&want));
+    let gaps = |of: &[Value]| {
+        of.iter()
+            .filter(|e| e["type"] == "gap")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gaps(&got), gaps(&want));
 }

@@ -1,6 +1,5 @@
 //! An entry of a read, typed and borrowed from the reader, and the one place one is written as JSON.
 
-use serde::ser::{SerializeMap, Serializer as _};
 use std::borrow::Cow;
 
 /// A `line`, `started`, `exited` or `gap`. What an entry does not say is `None` or `false`.
@@ -102,43 +101,125 @@ impl Order {
 }
 
 impl Entry<'_> {
-    /// Append the entry's object to `out`.
+    /// Append the entry's object to `out`: byte for byte what `serde_json` writes for those members in that
+    /// order (a test holds it to that). By hand because a full read writes one for every line, and through
+    /// `serde_json`'s map that took half again as long.
     pub(crate) fn write(&self, order: Order, out: &mut Vec<u8>) {
-        // Writing to memory does not fail.
-        let _ = self.members(order, out);
-    }
-
-    fn members(&self, order: Order, out: &mut Vec<u8>) -> serde_json::Result<()> {
-        let mut json = serde_json::Serializer::new(out);
-        let mut map = (&mut json).serialize_map(None)?;
-        macro_rules! put {
-            ($name:literal, $value:expr) => {
-                if let Some(v) = $value {
-                    map.serialize_entry($name, &v)?;
-                }
-            };
-        }
+        out.push(b'{');
+        let from = out.len();
         for member in order.0 {
             match member {
-                M::Type => map.serialize_entry("type", self.kind)?,
-                M::T => map.serialize_entry("t", self.t)?,
-                M::Job => map.serialize_entry("job", self.job)?,
-                M::Run => map.serialize_entry("run", &self.run)?,
-                M::Stream => put!("stream", self.stream),
-                M::Offset => put!("offset", self.offset),
-                M::Level => put!("level", self.level),
-                M::Message => put!("message", self.message),
-                M::Match => put!("match", self.matched.then_some(true)),
-                M::ContextCut => put!("context_cut", self.context_cut.then_some(true)),
-                M::Line => put!("line", self.line.as_deref()),
-                M::Partial => put!("partial", self.partial.then_some(true)),
-                M::Code => put!("code", self.code),
-                M::Signal => put!("signal", self.signal),
-                M::Bytes => put!("bytes", self.bytes),
-                M::Mark => put!("mark", self.mark),
-                M::Scope => put!("scope", self.scope),
+                M::Type => text(out, from, b"\"type\":", Some(self.kind)),
+                M::T => text(out, from, b"\"t\":", Some(self.t)),
+                M::Job => text(out, from, b"\"job\":", Some(self.job)),
+                M::Run => number(out, from, b"\"run\":", Some(self.run)),
+                M::Stream => text(out, from, b"\"stream\":", self.stream),
+                M::Offset => number(out, from, b"\"offset\":", self.offset),
+                M::Level => text(out, from, b"\"level\":", self.level),
+                M::Message => text(out, from, b"\"message\":", self.message),
+                M::Match => flag(out, from, b"\"match\":true", self.matched),
+                M::ContextCut => flag(out, from, b"\"context_cut\":true", self.context_cut),
+                M::Line => text(out, from, b"\"line\":", self.line.as_deref()),
+                M::Partial => flag(out, from, b"\"partial\":true", self.partial),
+                M::Code => signed(out, from, b"\"code\":", self.code),
+                M::Signal => signed(out, from, b"\"signal\":", self.signal),
+                M::Bytes => number(out, from, b"\"bytes\":", self.bytes),
+                M::Mark => text(out, from, b"\"mark\":", self.mark),
+                M::Scope => text(out, from, b"\"scope\":", self.scope),
             }
         }
-        map.end()
+        out.push(b'}');
     }
+}
+
+/// A member's name, after a comma when it is not the object's first.
+fn name(out: &mut Vec<u8>, from: usize, name: &[u8]) {
+    if out.len() > from {
+        out.push(b',');
+    }
+    out.extend_from_slice(name);
+}
+
+fn text(out: &mut Vec<u8>, from: usize, key: &[u8], value: Option<&str>) {
+    let Some(value) = value else { return };
+    name(out, from, key);
+    out.push(b'"');
+    push_json_text(out, value);
+    out.push(b'"');
+}
+
+fn number(out: &mut Vec<u8>, from: usize, key: &[u8], value: Option<u64>) {
+    let Some(value) = value else { return };
+    name(out, from, key);
+    push_u64(out, value);
+}
+
+fn signed(out: &mut Vec<u8>, from: usize, key: &[u8], value: Option<i32>) {
+    let Some(value) = value else { return };
+    name(out, from, key);
+    if value < 0 {
+        out.push(b'-');
+    }
+    push_u64(out, u64::from(value.unsigned_abs()));
+}
+
+fn flag(out: &mut Vec<u8>, from: usize, whole: &[u8], set: bool) {
+    if set {
+        name(out, from, whole);
+    }
+}
+
+fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    let mut d = [0u8; 20];
+    let mut i = d.len();
+    loop {
+        i -= 1;
+        d[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&d[i..]);
+}
+
+/// A string's bytes as JSON string contents, as `serde_json` writes them: a byte is copied as it is unless it is
+/// `"`, `\\` or a control character, which get `serde_json`'s escapes.
+fn push_json_text(out: &mut Vec<u8>, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let needs = |b: u8| b < 0x20 || b == b'"' || b == b'\\';
+    let bytes = text.as_bytes();
+    let mut run = 0;
+    for (ci, chunk) in bytes.chunks(32).enumerate() {
+        // A branch-free pass over each 32 bytes (the compiler vectorizes it): most chunks have nothing to escape.
+        if !chunk.iter().fold(false, |bad, &b| bad | needs(b)) {
+            continue;
+        }
+        for (j, &c) in chunk.iter().enumerate() {
+            if !needs(c) {
+                continue;
+            }
+            let at = ci * 32 + j;
+            out.extend_from_slice(&bytes[run..at]);
+            run = at + 1;
+            match c {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                _ => out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(c >> 4)],
+                    HEX[usize::from(c & 15)],
+                ]),
+            }
+        }
+    }
+    out.extend_from_slice(&bytes[run..]);
 }

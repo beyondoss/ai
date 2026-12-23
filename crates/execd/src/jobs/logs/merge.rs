@@ -13,7 +13,7 @@ use execd_jobs::logs::{
     INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget, page_reads,
     vanished_owes,
 };
-use logs_query::summarize;
+use logs_query::with_summary;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
@@ -335,24 +335,30 @@ impl Reader {
         if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
-        let said = l.said.map_or_else(|| summarize(&l.text), |said| *said);
-        out.entry(&Entry {
-            kind: "line",
-            t: &self.tbuf.1,
-            job: &src.job,
-            run: src.run,
-            stream: Some(STREAMS[l.stream]),
-            offset: Some(l.start),
-            level: said.level.as_deref(),
-            message: said.message.as_deref(),
-            matched: l.matched,
-            context_cut: l.cut,
-            line: Some(String::from_utf8_lossy(&l.text)),
-            partial: l.partial,
-            mark: src.mark.as_deref(),
-            scope: self.scope.is_none().then_some(src.scope.as_str()),
-            ..Entry::default()
-        });
+        let line = String::from_utf8_lossy(&l.text);
+        let mut give = |level: Option<&str>, message: Option<&str>| {
+            out.entry(&Entry {
+                kind: "line",
+                t: &self.tbuf.1,
+                job: &src.job,
+                run: src.run,
+                stream: Some(STREAMS[l.stream]),
+                offset: Some(l.start),
+                level,
+                message,
+                matched: l.matched,
+                context_cut: l.cut,
+                line: Some(line.as_ref().into()),
+                partial: l.partial,
+                mark: src.mark.as_deref(),
+                scope: self.scope.is_none().then_some(src.scope.as_str()),
+                ..Entry::default()
+            });
+        };
+        match &l.said {
+            Some(said) => give(said.level.as_deref(), said.message.as_deref()),
+            None => with_summary(&l.text, give),
+        }
         self.sent += 1;
     }
 

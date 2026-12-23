@@ -32,8 +32,25 @@ pub struct Summary {
 
 /// The `level` and `message` of a line. A plain line has neither to show: its text is the message.
 pub fn summarize(line: &[u8]) -> Summary {
+    with_summary(line, |level, message| Summary {
+        level: level.map(str::to_owned),
+        message: message.map(str::to_owned),
+    })
+}
+
+/// [`summarize`] for a caller that only looks: `level` and `message` borrowed, and nothing allocated for a JSON
+/// line that spells them without escapes. Every entry a read gives is summarized, so this is what a plain read
+/// pays for a JSON line.
+pub fn with_summary<R>(line: &[u8], look: impl FnOnce(Option<&str>, Option<&str>) -> R) -> R {
     let text = clean(line);
-    named(&text).as_ref().map(Summary::of).unwrap_or_default()
+    let found = Found::of(&text);
+    let level = found
+        .as_ref()
+        .and_then(|f| f.first(0, &LEVEL_KEYS, level_word));
+    let message = found
+        .as_ref()
+        .and_then(|f| f.first(LEVEL_KEYS.len(), &MESSAGE_KEYS, message_word));
+    look(level.as_deref(), message.as_deref())
 }
 
 impl Summary {
@@ -115,135 +132,243 @@ pub(crate) fn object(text: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(text).ok()
 }
 
-/// [`object`] with only what a [`Summary`] can be taken from: the line is read whole, so it is an object exactly
-/// when `object` says so, and nothing else of it is kept. Every entry a read gives is summarized, so this is what
-/// a plain read pays for a JSON line.
-fn named(text: &str) -> Option<Map<String, Value>> {
-    if !looks_like_object(text) {
-        return None;
+/// A value a `level` or a `message` can be taken from.
+enum Picked<'a> {
+    Text(Cow<'a, str>),
+    Int(i128),
+    Other,
+}
+
+const SLOTS: usize = LEVEL_KEYS.len() + MESSAGE_KEYS.len();
+
+/// The key of a slot: [`LEVEL_KEYS`], then [`MESSAGE_KEYS`].
+fn key_of(slot: usize) -> &'static str {
+    match LEVEL_KEYS.get(slot) {
+        Some(key) => key,
+        None => MESSAGE_KEYS[slot - LEVEL_KEYS.len()],
     }
-    let mut json = serde_json::Deserializer::from_str(text);
-    let read = Keep::Top.deserialize(&mut json).ok()?;
-    json.end().ok()?;
-    match read {
-        Value::Object(map) => Some(map),
+}
+
+/// What a line's object holds under each key: as written, and one object down for a dotted key.
+struct Found<'a> {
+    direct: [Option<Picked<'a>>; SLOTS],
+    nested: [Option<Picked<'a>>; SLOTS],
+}
+
+impl<'de> Found<'de> {
+    /// The line is read whole, so it is an object exactly when [`object`] says so, and nothing else of it is kept.
+    fn of(text: &'de str) -> Option<Self> {
+        if !looks_like_object(text) {
+            return None;
+        }
+        let mut found = Found {
+            direct: [const { None }; SLOTS],
+            nested: [const { None }; SLOTS],
+        };
+        let mut json = serde_json::Deserializer::from_str(text);
+        json.deserialize_map(Top(&mut found)).ok()?;
+        json.end().ok()?;
+        Some(found)
+    }
+
+    /// What `pick` takes from the first of `keys`, whose slots begin at `from`, it takes anything from.
+    fn first<'s>(
+        &'s self,
+        from: usize,
+        keys: &[&str],
+        pick: fn(&'s Picked<'de>) -> Option<Cow<'s, str>>,
+    ) -> Option<Cow<'s, str>> {
+        (from..from + keys.len()).find_map(|slot| {
+            self.direct[slot]
+                .as_ref()
+                .and_then(pick)
+                .or_else(|| self.nested[slot].as_ref().and_then(pick))
+        })
+    }
+}
+
+fn level_word<'s>(v: &'s Picked<'_>) -> Option<Cow<'s, str>> {
+    match v {
+        Picked::Text(s) => Some(Level::text(decoded(s))),
+        Picked::Int(n) => Some(Level::text(Cow::Owned(n.to_string()))),
+        Picked::Other => None,
+    }
+}
+
+fn message_word<'s>(v: &'s Picked<'_>) -> Option<Cow<'s, str>> {
+    match v {
+        Picked::Text(s) => Some(decoded(s)),
         _ => None,
     }
 }
 
-/// What of a value is kept.
-#[derive(Clone, Copy)]
-enum Keep<'k> {
-    /// The line's object: its members that [`LEVEL_KEYS`] and [`MESSAGE_KEYS`] name, or begin.
-    Top,
-    /// A member they name or begin: a string or a number as it is, and of an object the members that finish a
-    /// name `member.` begins.
-    Member(&'k str),
-    /// The same, one object down: only a string or a number.
-    Scalar,
-    /// Read, and dropped.
-    Nothing,
-}
+/// The line's object.
+struct Top<'f, 'de>(&'f mut Found<'de>);
 
-impl Keep<'_> {
-    fn keys() -> impl Iterator<Item = &'static str> {
-        LEVEL_KEYS.into_iter().chain(MESSAGE_KEYS)
+impl<'de> Visitor<'de> for Top<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
     }
 
-    /// What to keep of the member `key` of an object kept this way; `None`: nothing.
-    fn member<'a>(self, key: &'a str) -> Option<Keep<'a>>
-    where
-        Self: 'a,
-    {
-        let under = |name: &str| {
-            name.strip_prefix(key)
-                .and_then(|n| n.strip_prefix('.'))
-                .is_some()
-        };
-        match self {
-            Keep::Top => Self::keys()
-                .any(|k| k == key || under(k))
-                .then_some(Keep::Member(key)),
-            Keep::Member(of) => Self::keys()
-                .any(|k| k.strip_prefix(of).and_then(|n| n.strip_prefix('.')) == Some(key))
-                .then_some(Keep::Scalar),
-            Keep::Scalar | Keep::Nothing => None,
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(Text(key)) = map.next_key()? {
+            let under = |slot: &usize| {
+                key_of(*slot)
+                    .strip_prefix(&*key)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            };
+            let named = (0..SLOTS).find(|&slot| key_of(slot) == key);
+            let begins = (0..SLOTS).any(|slot| under(&slot));
+            if named.is_none() && !begins {
+                map.next_value_seed(Skip)?;
+                continue;
+            }
+            // A repeated key's last value wins, as in `object`: and with it what was under the one before.
+            for slot in (0..SLOTS).filter(under) {
+                self.0.nested[slot] = None;
+            }
+            let value = map.next_value_seed(Member {
+                under: begins.then_some((&*key, &mut self.0.nested)),
+            })?;
+            if let Some(slot) = named {
+                self.0.direct[slot] = Some(value);
+            }
         }
-    }
-
-    fn scalar(self, v: impl Into<Value>) -> Value {
-        match self {
-            Keep::Member(_) | Keep::Scalar => v.into(),
-            Keep::Top | Keep::Nothing => Value::Null,
-        }
+        Ok(())
     }
 }
 
-impl<'de> DeserializeSeed<'de> for Keep<'_> {
-    type Value = Value;
+/// A member a key names or begins. `under`: its name and where the members of it that finish a key go.
+struct Member<'f, 'k, 'de> {
+    under: Option<(&'k str, &'f mut [Option<Picked<'de>>; SLOTS])>,
+}
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+impl<'de> DeserializeSeed<'de> for Member<'_, '_, 'de> {
+    type Value = Picked<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Picked<'de>, D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Keep<'_> {
-    type Value = Value;
+impl<'de> Visitor<'de> for Member<'_, '_, 'de> {
+    type Value = Picked<'de>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("any JSON value")
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
-        Ok(Value::Null)
+    fn visit_bool<E>(self, _: bool) -> Result<Picked<'de>, E> {
+        Ok(Picked::Other)
     }
 
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(self.scalar(v))
+    fn visit_i64<E>(self, v: i64) -> Result<Picked<'de>, E> {
+        Ok(Picked::Int(v.into()))
     }
 
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(self.scalar(v))
+    fn visit_u64<E>(self, v: u64) -> Result<Picked<'de>, E> {
+        Ok(Picked::Int(v.into()))
     }
 
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(self.scalar(v))
+    fn visit_f64<E>(self, _: f64) -> Result<Picked<'de>, E> {
+        Ok(Picked::Other)
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(match self {
-            Keep::Member(_) | Keep::Scalar => Value::String(v.to_owned()),
-            Keep::Top | Keep::Nothing => Value::Null,
-        })
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Picked<'de>, E> {
+        Ok(Picked::Text(Cow::Borrowed(v)))
     }
 
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
+    fn visit_str<E>(self, v: &str) -> Result<Picked<'de>, E> {
+        Ok(Picked::Text(Cow::Owned(v.to_owned())))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        while seq.next_element_seed(Keep::Nothing)?.is_some() {}
-        Ok(Value::Null)
+    fn visit_unit<E>(self) -> Result<Picked<'de>, E> {
+        Ok(Picked::Other)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut kept = Map::new();
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Picked<'de>, A::Error> {
+        Skip.visit_seq(seq)?;
+        Ok(Picked::Other)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Picked<'de>, A::Error> {
+        let Some((name, nested)) = self.under else {
+            Skip.visit_map(map)?;
+            return Ok(Picked::Other);
+        };
         while let Some(Text(key)) = map.next_key()? {
-            match self.member(&key) {
-                Some(keep) => {
-                    let v = map.next_value_seed(keep)?;
-                    // A repeated key's last value wins, as in `object`.
-                    kept.insert(key.into_owned(), v);
+            let slot = (0..SLOTS).find(|&slot| {
+                key_of(slot)
+                    .strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    == Some(&*key)
+            });
+            match slot {
+                Some(slot) => {
+                    nested[slot] = Some(map.next_value_seed(Member { under: None })?);
                 }
-                None => {
-                    map.next_value_seed(Keep::Nothing)?;
-                }
+                None => map.next_value_seed(Skip)?,
             }
         }
-        Ok(match self {
-            Keep::Top | Keep::Member(_) => Value::Object(kept),
-            Keep::Scalar | Keep::Nothing => Value::Null,
-        })
+        Ok(Picked::Other)
+    }
+}
+
+/// A value read and dropped. Read as `object` reads it, not skipped: the same lines are refused.
+#[derive(Clone, Copy)]
+struct Skip;
+
+impl<'de> DeserializeSeed<'de> for Skip {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Skip {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(Skip)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key_seed(Skip)?.is_some() {
+            map.next_value_seed(Skip)?;
+        }
+        Ok(())
     }
 }
 

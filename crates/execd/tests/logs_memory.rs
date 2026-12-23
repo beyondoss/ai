@@ -18,9 +18,9 @@ use tokio::io::AsyncWriteExt as _;
 
 const JOBS: usize = 16;
 const FOLLOWERS: usize = 32;
-/// What all the followers together may add. Each holds its batches and its connection, not its programs' output:
-/// 32 of them that kept a chunk per program and stream would add over 40 MiB.
-const LIMIT_KB: u64 = 16 << 10;
+/// What all the followers together may add, in the test's debug build, whose allocator keeps what was freed:
+/// about 21 MiB as it is, about 58 MiB when a stalled reader keeps what it loaded.
+const LIMIT_KB: u64 = 32 << 10;
 
 /// execd's anonymous memory, KiB.
 fn anonymous_kb(pid: u32) -> u64 {
@@ -50,10 +50,10 @@ async fn settled_kb(pid: u32) -> u64 {
 /// Followers far behind that never read their socket hold a fixed amount each, however many programs there are.
 #[tokio::test]
 async fn a_follower_that_takes_nothing_lets_go_of_what_it_loaded() {
-    let execd = Execd::start(&[], &[]);
+    let execd = Execd::start(&[("MALLOC_ARENA_MAX", "2")], &[]);
     let a = SocketAddr::V4(execd.addr);
-    // 2 MiB of 128-byte lines each.
-    let script = "awk 'BEGIN{for(i=0;i<16384;i++) printf \"%0127d\\n\", i}'";
+    // 10 MiB of 128-byte lines each, so every ring has lapped, as a busy sandbox's have.
+    let script = "awk 'BEGIN{for(i=0;i<81920;i++) printf \"%0127d\\n\", i}'";
     for i in 0..JOBS {
         let job = json!({ "op": "start", "scope": "s", "id": format!("j{i}"), "name": format!("j{i}"), "hold": false });
         let r = post(
