@@ -1526,6 +1526,12 @@ for ten search budgets, then answers what it counted with `more` and a cursor.
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
 that is not there is one: its bytes are gone.
 
+**Code layout.** A touched page of the binary brings its 64 KiB neighbourhood into memory, so code that sits between
+the functions a busy sandbox runs is paid for whether or not it is called. The code only the two counting routes call
+(`rest/insight.rs`, `logs-query`'s aggregator and field catalog) is linked into one section after the rest
+(`cold.ld`, passed by `build.rs` on Linux). The names are matched by glob: code renamed out of them costs memory, which
+the `execd memory` check measures, and nothing else.
+
 **Memory.** All reads share `LOADED_POOL` (4 MiB) to load output with: one ring read takes the reader's share over its
 runs (`read_piece`, 4 to 64 KiB), so a read alone takes 64 KiB and many at once take less. A run is read (one such
 ring read under its output lock) only when its next entry could come next, and at
