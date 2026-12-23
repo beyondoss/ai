@@ -888,8 +888,10 @@ impl Ring {
                 match self.layout {
                     Layout::Pack => {
                         let Some(p) = pack else { break };
-                        let n = spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
-                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
+                        let n = fault::io(At::RingRead, Who::Path(&self.dir), || {
+                            spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
+                        })
+                        .unwrap_or_else(|e| unreadable(&self.dir, &e));
                         if n == 0 {
                             break;
                         }
@@ -912,8 +914,10 @@ impl Ring {
                         }
                     }
                     Layout::PerChunk => {
-                        let n = spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
-                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
+                        let n = fault::io(At::RingRead, Who::Path(&self.dir), || {
+                            spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
+                        })
+                        .unwrap_or_else(|e| unreadable(&self.dir, &e));
                         if n == 0 {
                             break;
                         }
