@@ -720,6 +720,31 @@ async fn a_stuck_log_read_does_not_stall_list_or_another_jobs_read() {
     wipe(&e).await;
 }
 
+/// A job's output is written by its keeper: a write held there stalls no list and no read of what is kept.
+#[tokio::test]
+async fn a_stuck_log_write_does_not_stall_list_or_another_jobs_read() {
+    let hold = Hold::new();
+    let e = Execd::start(&[], &[hold.env()]);
+    other_job(&e).await;
+    hold.arm("log.append");
+    assert_eq!(
+        start_job(&e, "slow", "echo started; exec sleep 30")
+            .await
+            .status,
+        200
+    );
+    hold.points
+        .until("the write to be held", |p| p.held("log.append") == 1)
+        .await;
+    the_rest_is_served(&e, true).await;
+    hold.release();
+    until("the job's output", || async {
+        read(&e, "slow", 0).await.end >= 8
+    })
+    .await;
+    wipe(&e).await;
+}
+
 /// Where no thread can be made for a job's output (a process limit), the runtime writes it itself: the output
 /// arrives, the job can be removed, and the server answers.
 #[tokio::test]

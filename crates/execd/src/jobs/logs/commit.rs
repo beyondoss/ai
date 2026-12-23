@@ -54,7 +54,7 @@ impl Reader {
         // Finished runs read part of the way: named only as far as they fit.
         let mut spare = Vec::new();
         for s in &self.srcs {
-            let (sealed, timed) = {
+            let sealed = {
                 let j = locked(&s.cell);
                 if j.removed || s.gone {
                     let owed = if s.gone {
@@ -68,15 +68,14 @@ impl Reader {
                     continue;
                 }
                 // An untold gap is a place only the run's offsets keep.
-                let sealed = j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty();
-                (sealed, true)
+                j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty()
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
             if s.after.is_some() && s.at == 0 {
                 continue;
             }
             let next = s.pending();
-            if may_omit(sealed, timed, next, self.mark) {
+            if may_omit(sealed, next, self.mark) {
                 if s.gave && next.is_some() {
                     spare.push((s, next));
                 }
@@ -104,7 +103,7 @@ impl Reader {
             }
             let at = self.named(s);
             let cost = size(&serde_json::to_vec(&at).unwrap_or_default()) + 1;
-            if cursor_lists(true, true, next, self.mark, s.gave, used, cost) {
+            if cursor_lists(true, next, self.mark, s.gave, used, cost) {
                 used += cost;
                 doc.o.push(at);
             } else {

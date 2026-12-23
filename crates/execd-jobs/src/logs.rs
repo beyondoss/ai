@@ -14,7 +14,6 @@
 //! | [`merge_lt`] | one total order over `(time, run, place, rank)` for every entry, each run's own order kept |
 //! | [`log_stamp`], [`item_time`] | runs' stamps only rise; no line is timed before its run was born |
 //! | [`given`], [`mark_advance`], [`may_omit`], [`cursor_lists`] | what a cursor says was given, which runs it must name, and how many it names |
-//! | [`by_mark`] | a run whose time index was refused is never resumed by time |
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
 //! | [`page_ceil`], [`older_page`] | a page back: the entries it holds, and whether there is an older one |
 //! | [`time_floor`], [`time_ceil`], [`in_span`] | the edges of a time range |
@@ -142,10 +141,10 @@ pub fn demoted_by(old_run: u64, new_run: u64, new_started: bool) -> (r: bool)
 }
 
 // ---------------------------------------------------------------------------------------------
-// The time index: (ring offset, unix ns) for the reads the tail made.
+// Times: how close two reads are to share one.
 // ---------------------------------------------------------------------------------------------
 
-/// A read within this many ns of the last indexed one shares its entry.
+/// A read within this many ns of an earlier one may be timed as that one.
 pub const INDEX_GAP_NS: u64 = 1_000_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -349,32 +348,18 @@ pub fn mark_advance(mark: Key, k: Key) -> (r: Key)
     if merge_lt(&mark, &k) { k } else { mark }
 }
 
-/// LG21: whether a run the cursor does not name is resumed from the mark: it was born by `seen`, and its times
-/// can be trusted against the mark (`timed`). A run whose time index the disk refused is timed otherwise after a
-/// restart, so what is "at or before the mark" of it is not what was given: it is read from the start of its
-/// log, which may repeat entries and never skips one. (The read that does so names it, so it repeats once.)
-pub fn by_mark(born: u64, seen: u64, timed: bool) -> (r: bool)
-    ensures
-        r <==> (born <= seen && timed),
-{
-    if cfg!(feature = "mut_cursor_trusts_lost_times") {
-        return born <= seen;
-    }
-    born <= seen && timed
-}
-
-pub open spec fn omits(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> bool {
-    sealed && timed && match next {
+pub open spec fn omits(sealed: bool, next: Option<Key>, mark: Key) -> bool {
+    sealed && match next {
         Some(k) => key_lt(mark, k),
         None => true,
     }
 }
 
-/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), its times can be
-/// trusted (`timed`, LG21), and the first entry of it not yet given (`next`, or none) is past the mark.
-pub fn may_omit(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> (r: bool)
+/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), and the first entry
+/// of it not yet given (`next`, or none) is past the mark.
+pub fn may_omit(sealed: bool, next: Option<Key>, mark: Key) -> (r: bool)
     ensures
-        r <==> omits(sealed, timed, next, mark),
+        r <==> omits(sealed, next, mark),
 {
     if cfg!(feature = "mut_cursor_omits_unsealed") {
         return match next {
@@ -385,7 +370,7 @@ pub fn may_omit(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> (r: 
     if cfg!(feature = "mut_cursor_omits_pending") {
         return sealed;
     }
-    sealed && (timed || cfg!(feature = "mut_cursor_trusts_lost_times")) && match next {
+    sealed && match next {
         Some(k) => merge_lt(&mark, &k),
         None => true,
     }
@@ -419,22 +404,22 @@ pub const CURSOR_CHARS: u64 = 2048;
 /// The most bytes of a cursor's JSON: its base64 is under [`CURSOR_CHARS`].
 pub const CURSOR_BYTES: u64 = 1535;
 
-pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> bool {
-    !omits(sealed, timed, next, mark) || (partial && next is Some && used + cost <= CURSOR_BYTES)
+pub open spec fn lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> bool {
+    !omits(sealed, next, mark) || (partial && next is Some && used + cost <= CURSOR_BYTES)
 }
 
 /// LG17: whether a cursor names a run: one it may not leave out, or a finished run read part of the way
 /// (`partial`), whose offsets save reading its output from the start, when its entry (`cost` bytes) still fits
 /// after the `used` ones. The runs that may not be left out are counted into `used` first.
-pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> (r: bool)
+pub fn cursor_lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> (r: bool)
     ensures
-        r <==> lists(sealed, timed, next, mark, partial, used, cost),
+        r <==> lists(sealed, next, mark, partial, used, cost),
 {
     if cfg!(feature = "mut_cursor_lists_done") {
         return true;
     }
     let fits = used <= CURSOR_BYTES && cost <= CURSOR_BYTES - used;
-    !may_omit(sealed, timed, next, mark) || (partial && next.is_some()
+    !may_omit(sealed, next, mark) || (partial && next.is_some()
         && (fits || cfg!(feature = "mut_cursor_hints_unbounded")))
 }
 

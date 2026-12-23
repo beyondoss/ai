@@ -7,7 +7,7 @@
 use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
     INDEX_GAP_NS, InsightStep, Key, LINE, LINE_MAX, LOADED_MAX, LOADED_POOL, LineIs, LongPart,
-    NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES, answer_more, by_mark, context_keeps,
+    NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES, answer_more, context_keeps,
     context_step, cursor_before_loss, cursor_lists, cursor_resume, demoted_by, fragment_resume,
     gap_cuts, gap_upto, given, in_span, insight_step, item_time, line_is, log_stamp, long_part,
     mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page,
@@ -177,11 +177,11 @@ fn p1_a_cursor_leaves_out_only_what_the_mark_answers_for() {
     assert_eq!(mark_advance(mark, key(9, 1, 0, LINE)), mark);
     assert_eq!(mark_advance(mark, key(11, 1, 0, LINE)), key(11, 1, 0, LINE));
     let (past, before) = (key(11, 1, 0, LINE), key(9, 1, 0, LINE));
-    assert!(may_omit(true, true, None, mark));
-    assert!(may_omit(true, true, Some(past), mark));
-    assert!(!may_omit(true, true, Some(before), mark));
-    assert!(!may_omit(false, true, None, mark));
-    assert!(!may_omit(false, true, Some(past), mark));
+    assert!(may_omit(true, None, mark));
+    assert!(may_omit(true, Some(past), mark));
+    assert!(!may_omit(true, Some(before), mark));
+    assert!(!may_omit(false, None, mark));
+    assert!(!may_omit(false, Some(past), mark));
 }
 
 /// LG17, `mut_cursor_lists_done`: of a thousand finished runs read to the end none is named, and of a thousand
@@ -193,7 +193,7 @@ fn p11_a_cursor_names_a_bounded_number_of_finished_runs() {
         let mut used = 100;
         let n = (0..1000)
             .filter(|_| {
-                let l = cursor_lists(true, true, next, mark, partial, used, cost);
+                let l = cursor_lists(true, next, mark, partial, used, cost);
                 used += if l { cost } else { 0 };
                 l
             })
@@ -346,18 +346,6 @@ fn a_tail_keeps_exactly_the_newest_n() {
 fn a_tail_is_bounded_in_bytes() {
     assert!(tail_holds(3, TAIL_BYTES, 10));
     assert!(!tail_holds(3, TAIL_BYTES + 1, 10));
-}
-
-/// LG21, `mut_cursor_trusts_lost_times`: a run whose time index was refused is neither left out of a cursor nor
-/// resumed by the mark when a cursor does not name it.
-#[test]
-fn p1_a_run_with_no_trusted_times_is_never_resumed_by_time() {
-    let mark = key(10, 2, 40, LINE);
-    assert!(by_mark(5, 5, true));
-    assert!(!by_mark(6, 5, true));
-    assert!(!by_mark(5, 5, false));
-    assert!(!may_omit(true, false, None, mark));
-    assert!(!may_omit(true, false, Some(key(11, 1, 0, LINE)), mark));
 }
 
 #[test]

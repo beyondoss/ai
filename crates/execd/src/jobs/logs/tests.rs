@@ -1532,6 +1532,7 @@ fn numbered(i: u64) -> String {
 
 /// A follower over a job of the given retention, to be driven a round at a time.
 struct Following {
+    ctx: Arc<Ctx>,
     cell: JobCell,
     r: Reader,
     out: Stream,
@@ -1550,7 +1551,13 @@ fn following(retain: usize, query: crate::LogsQuery, write: impl FnOnce(&mut Job
     let r = open(&ctx, query, false).unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     let out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
-    Following { cell, r, out, rx }
+    Following {
+        ctx,
+        cell,
+        r,
+        out,
+        rx,
+    }
 }
 
 impl Following {
@@ -1692,4 +1699,30 @@ async fn a_tail_outrun_by_retention_still_gives_only_what_was_asked() {
         .map(|i| numbered(i).trim_end().to_owned())
         .collect();
     assert_eq!(texts(&got, None), want);
+}
+
+/// LG5, LG38: a follower that lost a stream inside a line still being written, and resumes from its cursor with
+/// none of that line held, gives the rest of it, written later, as no line.
+#[tokio::test]
+async fn a_cut_line_written_on_after_a_follower_resumed_is_not_given() {
+    let query = crate::LogsQuery::default();
+    let mut f = following(16 * 1024, query.clone(), |_| {});
+    let ctx = f.ctx.clone();
+    let first = ask(&ctx, query).await;
+    {
+        let mut j = locked(&f.cell);
+        j.push(b"a line begun", false);
+        for i in 0..1000 {
+            j.push(numbered(i).as_bytes(), true);
+        }
+    }
+    let next = |cursor| crate::LogsQuery {
+        cursor,
+        ..Default::default()
+    };
+    let lapped = ask(&ctx, next(first.cursor)).await;
+    locked(&f.cell).push(b" and ended\nafter\n", false);
+    let got = ask(&ctx, next(lapped.cursor)).await.entries;
+    assert_eq!(texts(&got, Some("stdout")), ["after"]);
+    f.drain().await;
 }

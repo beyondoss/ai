@@ -10,8 +10,7 @@ use super::select::Want;
 use super::source::{Fin, Src, Step, bounds, mid_line};
 use super::turn;
 use execd_jobs::logs::{
-    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
-    vanished_owes,
+    INDEX_GAP_NS, Key, given, item_time, mark_advance, merge_lt, over_budget, vanished_owes,
 };
 use logs_query::with_summary;
 use std::borrow::Cow;
@@ -220,7 +219,7 @@ impl Reader {
                 }
                 Some(_) => {}
                 // Not named and not new: what is at or before the mark was given.
-                None if by_mark(born, self.cin.seen, true) => {
+                None if born <= self.cin.seen => {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }

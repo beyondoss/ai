@@ -145,14 +145,14 @@ pub const ENDED_MAX: usize = 4096;
 /// a predictable lifetime ([`ENDED_MAX`] is then the backstop, not the deadline).
 pub const ENDED_ENTRY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The blocking disk jobs (job output batches, the jobs ledger, a retention sweep's unlinks) that
+/// The blocking disk jobs (the jobs ledger, a retention sweep's unlinks) that
 /// run off the runtime at once ([`Ctx::disk_turn`]). A constant, not a knob: it bounds disk queue
 /// depth — how many writes are in the queue to the disk at once — not CPU. Eight is the depth every
 /// measurement and every shipped default in this crate was taken at, and the number is about the
 /// disk, not the cores: each writer is a blocking thread that spends its time in `write`, so a
-/// deeper pool only lengthens the queue on a slow disk, and a shallower one makes a job's own tail
-/// wait behind unrelated writes. Anything past the pool waits its turn (a job's spool file holds
-/// what it wrote meanwhile), so the bound can delay a write but never drop one.
+/// deeper pool only lengthens the queue on a slow disk, and a shallower one makes a job's life change
+/// wait behind unrelated writes. Anything past the pool waits its turn, so the bound can delay a write
+/// but never drop one. A job's output takes no turn: its keeper writes it.
 pub const DISK_WRITERS: usize = 8;
 
 /// Ended jobs whose output is synced at once. A bound of its own, never a [`DISK_WRITERS`] turn: a disk that
@@ -638,7 +638,7 @@ impl Ctx {
         self.activity.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// A turn for one blocking disk job — a job's output batch, a ledger write, a retention sweep's
+    /// A turn for one blocking disk job — a ledger write, a retention sweep's
     /// unlinks — of the [`DISK_WRITERS`] allowed at once. The one gate every off-loop disk job
     /// passes, so the threads are bounded however many jobs and sweeps want one. `None` only when
     /// the semaphore is closed, which happens only with the server and so never while a job runs;
@@ -648,7 +648,7 @@ impl Ctx {
     }
 
     /// Write the jobs ledger for a change of a job's life, off the runtime thread and holding one of
-    /// the [`DISK_WRITERS`] turns — the gate a job's output batch takes. The caller awaits it before it
+    /// the [`DISK_WRITERS`] turns. The caller awaits it before it
     /// answers, so the answer still promises what it promised when the write was inline: when a
     /// `start` answers, the ledger has the job; when a `remove` answers, it does not. What it costs is
     /// one record of the change (`ledger.rs`), not the table: 1.5 MB a change at a full table was
