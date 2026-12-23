@@ -1294,6 +1294,9 @@ async fn read_job(
         status_of(&j)
     };
     Some(match output::window(out, offset, max).await? {
+        // No bytes below the end, with or without an error (a file that is short or gone): asked for again, it
+        // would answer the same. What is lost past the ring's end answers from the end, and stays a gap.
+        Ok((from, data, _)) if data.is_empty() && from < status.end => Err(Refused::Unreadable),
         Ok(window) => answered(status, window),
         Err(_) => Err(Refused::Unreadable),
     })

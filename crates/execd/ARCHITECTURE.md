@@ -1167,7 +1167,8 @@ or none known, each piece is punched as it goes, so a chunk is never refused for
 journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
 **A chunk the disk will not give back is not a gap.** A `read` or a stream answers every byte before it; one that starts
 at it is refused (`read`, `/output`: `500`, `attach`: a last frame) with `cannot read the output`, and the caller asks again
-from the offset it reached (`tests/faults.rs`).
+from the offset it reached (`tests/faults.rs`). A `read` that finds no byte below the end with no error (a short or
+missing file) is refused the same way; a stream tells those bytes as a gap.
 **A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
 tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
 `READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many

@@ -331,7 +331,11 @@ impl Tail {
             s.file.metadata().is_ok_and(|m| m.len() > s.off)
                 && match lseek(s.file.as_fd(), s.off as i64, Whence::SeekData) {
                     Ok(data) => data as u64 > s.off,
-                    Err(e) => e == nix::errno::Errno::ENXIO,
+                    Err(nix::errno::Errno::ENXIO) => true,
+                    Err(e) => {
+                        crate::log_warn!("cannot check a job's output for a hole: {e}");
+                        false
+                    }
                 }
         })
     }

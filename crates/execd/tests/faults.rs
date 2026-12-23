@@ -1696,3 +1696,46 @@ async fn the_bytes_before_a_bad_chunk_are_served_and_then_the_read_is_refused() 
     assert!(again.data == want.as_bytes()[good.len()..], "the rest");
     wipe(&e).await;
 }
+
+/// A pack shorter than the ring says gives no bytes and no error. `read` and `/output` refuse it: an empty answer
+/// below the end would be asked for again for ever.
+#[tokio::test]
+async fn a_read_the_pack_has_no_bytes_for_is_refused_not_answered_empty() {
+    let jobs = tempfile::tempdir().unwrap();
+    let e = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
+    let started = start_job(&e, "w", "seq 1 60000").await;
+    assert_eq!(started.status, 200);
+    let mark = started.json()["mark"].as_str().unwrap().to_string();
+    until("the job to end", || async {
+        read(&e, "w", 0).await.state == "ended"
+    })
+    .await;
+    let pack = std::fs::read_dir(jobs.path())
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join(&mark).join("ring/chunks"))
+        .find(|p| p.is_file())
+        .expect("the pack");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(pack)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+
+    let refused = call(
+        &e,
+        job_op(json!({ "op": "read", "id": "w", "offset": 0, "max": 100 })),
+    )
+    .await;
+    assert_eq!(refused.status, 500);
+    assert_eq!(refused.json(), json!({ "error": "cannot read the output" }));
+    let rest = Rest::new(addr(&e), None);
+    let path = format!("/v1/jobs/w/output?scope={SCOPE}&offset=0");
+    assert_error(
+        &rest.call("GET", &path, &[], b"").await,
+        500,
+        "internal_error",
+    );
+    wipe(&e).await;
+}
