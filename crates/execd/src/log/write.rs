@@ -256,26 +256,31 @@ impl Writer {
                 self.len = 0;
             }
             while at < HEADER {
-                at += self.write_some(At::LogHeader, &head[at..])?;
+                at += self.write_some(true, &head[at..])?;
                 self.head = Some((head, at));
             }
             self.head = None;
         }
         while *done < record.len() {
-            *done += self.write_some(At::LogAppend, &record[*done..])?;
+            *done += self.write_some(false, &record[*done..])?;
         }
         Ok(())
     }
 
-    /// One `write` to the open segment, which may take less than all of `buf`.
-    fn write_some(&mut self, at: At, buf: &[u8]) -> io::Result<usize> {
+    /// One `write` to the open segment, of its header or a record, which may take less than all of `buf`.
+    fn write_some(&mut self, header: bool, buf: &[u8]) -> io::Result<usize> {
         let Some(seg) = &self.seg else {
             return Err(io::Error::other("no segment is open"));
         };
         loop {
-            let wrote = fault::write(at, Who::Mark(&self.mark), buf, |b| {
+            let (who, put) = (Who::Mark(&self.mark), |b: &[u8]| {
                 rustix::io::write(seg.as_fd(), b)
             });
+            let wrote = if header {
+                fault::write(At::LogHeader, who, buf, put)
+            } else {
+                fault::write(At::LogAppend, who, buf, put)
+            };
             match wrote {
                 Ok(0) => return Err(Errno::NOSPC.into()),
                 Ok(n) => {
