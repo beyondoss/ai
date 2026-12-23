@@ -1489,7 +1489,8 @@ passed through as they are.
 A followed range ends with a cursor frame saying `end`. With no `cursor`, `limit`, `since`, `before` or `tail` it is `tail=100`. Query: `job`
 (repeatable; the op's `names`), `run`, `stream`, `query` (a `+` is a space), `context`, `cursor`, `limit` (lines; default 1000,
 at most 10000), `tail` (at most 10000), `since`, `until`, `before`, `follow` and `follow_ms` (0 to 60000). `follow_ms` is the same read, and only when that has nothing does it follow from
-its cursor until an entry comes, then reads again. The cursor is the last cursor frame the document
+its cursor until an entry comes, then reads again. The wait stops at that first entry (`Answer::full`): it reads none of what
+is behind it. The cursor is the last cursor frame the document
 took: an entry that arrived after it is dropped, never returned, so the next read from `cursor` gives it once. `more` is
 true when the answer stopped at `limit`, at 1 MiB of entries, or because the op's frame said `more`. An `error` frame is `409 conflict`; the op's `400` and
 `403` are `invalid_request` and `forbidden`.
