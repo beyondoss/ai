@@ -1215,6 +1215,11 @@ then declared lost; its files are kept.
 **The limit.** A keeper is told what its job may keep when it takes it, and again each time the running jobs' level moves
 it (`jobs::shrink`), a terminal's keeper and one from a previous execd included; a start waits until they have read it.
 
+**A newest segment that says nothing** (being made, or a name a power cut left without its data) is stepped down
+from, past any missing numbers, to the newest with a header or the start of the log; only the newest listed segment
+gone at its open makes the reader list again, a bounded number of times. Once nothing writes the log, such a segment is
+a loss, told as a gap (of unknown size unless the end was saved).
+
 **Recovery is the reader.** A restart opens each job's log, publishes what it finds before the server answers, and follows
 it. There is nothing to rebuild or make agree. A log that cannot be looked at is not an empty one: the job's reads are
 refused, and looked at again, and nothing is deleted. A spool the row names that is certainly not there is a gap to the

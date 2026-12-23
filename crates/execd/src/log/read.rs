@@ -114,6 +114,7 @@ pub struct Log<'r> {
     newest: Option<(u64, File)>,
     /// An ended job's last offset, from its ledger row.
     ended: Option<u64>,
+    torn: bool,
 }
 
 /// The segment a cursor is in.
@@ -247,31 +248,37 @@ impl LogDir {
         Ok(false)
     }
 
-    /// List, and open the newest segment listed before anything else is read: one with no header yet is
-    /// stepped down from, and one the writer deleted meanwhile has the log listed again. `None`: that happened
-    /// too often.
+    /// List, and open the newest segment listed before anything else is read. One that says nothing (no header
+    /// yet, or one a power cut left) is stepped down from, past the numbers that are not there, to the newest with
+    /// a header or the start of the log. Only the newest **listed** gone at its open is the writer outrunning the
+    /// listing: the log is listed again. `None`: that happened too often.
     fn list(&self) -> io::Result<Option<Found>> {
         let mut listed = 0;
         loop {
             listed += 1;
-            let Some((lo, mut hi)) = self.range()? else {
+            let Some((lo, top)) = self.range()? else {
                 return Ok(Some(Found::default()));
             };
+            let mut hi = top;
             loop {
                 let mut h = [0; HEADER];
-                let file = match self.open(hi) {
-                    Ok(Some(file)) => file,
-                    Ok(None) => break,
+                match self.open(hi) {
+                    Ok(Some(file)) => match self.fill(&file, &mut h, 0) {
+                        Ok(got) if format::judge_header(&h[..got], hi).is_none() => {}
+                        Ok(_) => return Ok(Some(Found::of(lo, top, hi, Some(file)))),
+                        Err(_) => return Ok(Some(Found::of(lo, top, hi, None))),
+                    },
+                    Ok(None) if hi == top => break,
+                    Ok(None) => {}
                     // The cursor that reaches it says what comes before, then the error.
-                    Err(_) => return Ok(Some(Found::of(lo, hi, None))),
-                };
-                match self.fill(&file, &mut h, 0) {
-                    Ok(got) if format::judge_header(&h[..got], hi).is_none() => {}
-                    Ok(_) => return Ok(Some(Found::of(lo, hi, Some(file)))),
-                    Err(_) => return Ok(Some(Found::of(lo, hi, None))),
+                    Err(_) => return Ok(Some(Found::of(lo, top, hi, None))),
                 }
                 if hi == lo {
-                    return Ok(Some(Found::default()));
+                    return Ok(Some(Found {
+                        range: Some((lo, top)),
+                        newest: None,
+                        torn: true,
+                    }));
                 }
                 hi -= 1;
             }
@@ -287,13 +294,16 @@ impl LogDir {
 struct Found {
     range: Option<(u64, u64)>,
     newest: Option<(u64, File)>,
+    /// Segments listed above the newest with a header say nothing.
+    torn: bool,
 }
 
 impl Found {
-    fn of(lo: u64, hi: u64, file: Option<File>) -> Self {
+    fn of(lo: u64, top: u64, at: u64, file: Option<File>) -> Self {
         Self {
-            range: Some((lo, hi)),
-            newest: file.map(|f| (hi, f)),
+            range: Some((lo, top)),
+            newest: file.map(|f| (at, f)),
+            torn: at < top,
         }
     }
 }
@@ -390,6 +400,7 @@ impl Reader {
             range: found.range,
             newest: found.newest,
             ended,
+            torn: found.torn,
         })
     }
 
@@ -420,6 +431,7 @@ impl Reader {
                         range: Some((hint.number, hint.number)),
                         newest: Some((hint.number, file)),
                         ended: None,
+                        torn: false,
                     });
                 }
             }
@@ -463,7 +475,7 @@ impl Log<'_> {
                 None => None,
             };
             if let Some(found) = found.filter(|f| f.range.is_some()) {
-                (self.range, self.newest) = (found.range, found.newest);
+                (self.range, self.newest, self.torn) = (found.range, found.newest, found.torn);
                 return Ok(());
             }
         }
@@ -535,6 +547,12 @@ impl Log<'_> {
             }
         }
         found
+    }
+
+    /// Whether the newest segments listed say nothing: one being made, or, of a log nothing writes any more,
+    /// output that was lost.
+    pub fn torn(&self) -> bool {
+        self.torn
     }
 
     /// Where a follower that has read nothing yet begins: the newest segment's first byte, so that what is

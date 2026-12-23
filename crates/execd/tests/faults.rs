@@ -649,11 +649,6 @@ impl Hold {
         self.points.hold(point);
     }
 
-    async fn parked(&self) {
-        let point = *self.armed.lock().unwrap();
-        self.points.reached(point, 1).await;
-    }
-
     fn release(&self) {
         self.points.release(*self.armed.lock().unwrap());
     }

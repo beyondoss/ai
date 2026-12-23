@@ -516,6 +516,35 @@ fn what_is_lost_in_the_middle_is_a_gap_of_its_size() {
     );
 }
 
+// A power cut can keep the newest segment's name and lose its data, and the name of the one before it: the log
+// ends at the newest segment that says something, never an error for ever, and a saved end sizes the loss.
+#[test]
+fn a_newest_segment_that_says_nothing_above_a_missing_one_ends_the_log_below() {
+    let job = thousands(45);
+    let segments = job.segments();
+    File::options()
+        .write(true)
+        .open(&segments[4].0)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    fs::remove_file(&segments[3].0).unwrap();
+    assert_eq!(job.check(0), (vec![], 27_000));
+    assert_eq!(job.check(27_000), (vec![], 27_000));
+    assert_eq!(
+        job.check_read(0, Some(45_000), false),
+        (vec![(27_000, 45_000)], 45_000)
+    );
+    // Nothing below it says anything either.
+    for (path, _) in &segments[..3] {
+        fs::remove_file(path).unwrap();
+    }
+    let mut reader = Reader::new();
+    let mut log = reader.open(&job.dir(), running).unwrap();
+    assert!(log.torn());
+    assert!(log.read(27_000).next().unwrap().is_none());
+}
+
 // Promises 16 and 24: a failure to look is an error that keeps the position, never an end or a gap.
 #[test]
 fn what_cannot_be_looked_at_is_an_error_and_never_empty() {

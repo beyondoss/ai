@@ -773,7 +773,7 @@ async fn under_run_as_a_command_cannot_list_or_read_the_jobs_dir() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert_eq!(ended["end"], 200_000, "the job did not finish: {ended}");
-    // Chunk files exist (root sees them) ...
+    // The log exists (root sees it) ...
     let listing = String::from_utf8(
         Command::new("sudo")
             .args(["-n", "find", base.path().to_str().unwrap(), "-type", "f"])
@@ -782,12 +782,12 @@ async fn under_run_as_a_command_cannot_list_or_read_the_jobs_dir() {
             .stdout,
     )
     .unwrap();
-    assert!(listing.lines().count() >= 3, "no chunk files:\n{listing}");
+    assert!(listing.contains("/log/seg."), "no log:\n{listing}");
     // ... and the command, as nobody, can reach none of it.
     let script = format!(
         "for d in {b}/execd-jobs-*; do echo \"dir $d\"; ls -A $d 2>&1; \
          for f in $d/*/*; do cat $f 2>&1 | head -c 20; done; done; \
-         ls -A {b}/execd-jobs-*/0 2>&1; cat {b}/execd-jobs-*/0/0000000000 2>&1 | head -c 20",
+         ls -A {b}/execd-jobs-*/*/log 2>&1; cat {b}/execd-jobs-*/*/log/* 2>&1 | head -c 20",
         b = base.path().display()
     );
     let answer = sh(&execd, None, &script).await;

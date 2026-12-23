@@ -317,6 +317,8 @@ struct Look {
     end: u64,
     /// The last record's time, unix microseconds.
     last: u64,
+    /// The newest segments say nothing ([`crate::log::read::Log::torn`]).
+    torn: bool,
 }
 
 impl Look {
@@ -333,6 +335,7 @@ impl Look {
         self.end = self.end.max(place.off);
         // Nothing was ever written and nothing is there: a read from 0 finds that without a claim.
         let mut log = reader.follow(&at.dir, place)?;
+        self.torn = log.torn();
         let mut cursor = log.read(place);
         loop {
             let (end, time) = match cursor.next() {
@@ -373,7 +376,6 @@ async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
 
 /// Tell the cell what a look found. Whether anything a reader sees moved.
 fn publish(j: &mut Job, look: &Look) -> bool {
-    j.unseen = false;
     if j.tombstoned || j.k.removed {
         return false;
     }
@@ -482,7 +484,11 @@ impl Follower {
             return Ok(());
         }
         let done = look_at(self.at.clone(), &mut look).await;
-        let moved = publish(&mut locked(cell), &look);
+        let moved = {
+            let mut j = locked(cell);
+            j.unseen &= done.is_err();
+            publish(&mut j, &look)
+        };
         if moved {
             ctx.jobs.bump_output();
         }
@@ -494,29 +500,56 @@ impl Follower {
     }
 }
 
-/// Publish what a job's log holds now: after its keeper was told to do something.
+/// Publish what a job's log holds now: after its keeper was told to do something, or for a reader of a job
+/// whose log has not been looked at yet.
 pub(crate) async fn catch_up(ctx: &Ctx, cell: &JobCell) {
-    let follower = locked(cell).follow.clone();
-    if let Some(f) = follower
-        && let Err(e) = f.catch_up(ctx, cell).await
-    {
+    let (follower, unseen, out) = {
+        let j = locked(cell);
+        (j.follow.clone(), j.unseen, j.output.clone())
+    };
+    let done = match follower {
+        Some(f) => f.catch_up(ctx, cell).await,
+        // An ended job, which nothing follows.
+        None if unseen => match out.lock().await.log() {
+            Some(at) => {
+                let mut look = Look::default();
+                let done = look_at(at, &mut look).await;
+                if done.is_ok() {
+                    let mut j = locked(cell);
+                    j.unseen = false;
+                    publish(&mut j, &look);
+                }
+                done
+            }
+            None => Ok(()),
+        },
+        None => Ok(()),
+    };
+    if let Err(e) = done {
         crate::log_warn!("cannot read a job's output: {e}");
     }
 }
 
-/// What a start or a restart finds of a log before the server answers for it: publish it, or mark the job as
-/// not yet looked at. `true`: looked.
-pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> bool {
+/// What a start or a restart finds of a log before the server answers for it.
+pub(crate) enum Looked {
+    /// Published. `torn`: its newest segments say nothing.
+    At { torn: bool },
+    /// It could not be looked at: the job says so until it can be.
+    Refused,
+}
+
+pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> Looked {
     let mut look = Look::default();
     match look.again(at) {
         Ok(()) => {
+            j.unseen = false;
             publish(j, &look);
-            true
+            Looked::At { torn: look.torn }
         }
         Err(e) => {
             crate::log_error!("cannot read a job's output mark={}: {e}", j.mark);
             j.unseen = true;
-            false
+            Looked::Refused
         }
     }
 }
@@ -575,7 +608,8 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
             tokio::time::sleep(read_backoff(failed)).await;
         }
     }
-    let lost = gave_up || locked(cell).pipes_lost;
+    // Nothing writes the log any more: a segment that says nothing is output that was lost.
+    let lost = gave_up || look.torn || locked(cell).pipes_lost;
     let stated = match (lost, spool) {
         (true, Some(dir)) => proc::off_runtime(move || crate::pipes::lost_left(&dir)).await,
         _ => None,
@@ -585,6 +619,7 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
         if j.k.removed || j.tombstoned {
             return;
         }
+        j.unseen = false;
         publish(&mut j, &look);
         if lost {
             tell_loss(&mut j, stated, look.end);
@@ -694,7 +729,7 @@ impl Job {
         }
         let at = o.log().unwrap();
         drop(o);
-        assert!(look_now(self, &at));
+        assert!(matches!(look_now(self, &at), Looked::At { torn: false }));
     }
 
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {

@@ -4445,7 +4445,15 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // Read before the server answers: what the job had printed is there. A log that cannot be looked at
         // says nothing, and is looked at again.
         let looked = match &log {
-            Some(at) => output::look_now(&mut job, at),
+            Some(at) => match output::look_now(&mut job, at) {
+                output::Looked::At { torn } => {
+                    // With no keeper left to write it, what says nothing is output that was lost.
+                    job.pipes_lost |=
+                        torn && saved.is_none() && job.keeper.is_none() && job.k.ended();
+                    true
+                }
+                output::Looked::Refused => false,
+            },
             None => true,
         };
         // The end is told only with its final offset. A keeper that has not answered, or a log that could not

@@ -164,7 +164,7 @@ impl Rng {
     }
 }
 
-fn start(ctx: &Arc<Ctx>, i: u64, born: u64, dir: &std::path::Path) -> Modelled {
+fn start(ctx: &Arc<Ctx>, i: u64, born: u64, _dir: &std::path::Path) -> Modelled {
     let mut job = named_job(&format!("m{i}"));
     job.name = Some(format!("j{i}"));
     job.retain = 64 << 20;
@@ -624,7 +624,6 @@ async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
 #[tokio::test]
 async fn a_tail_lapped_by_its_job_says_the_gap() {
     let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
     let mut job = named_job("m");
     job.retain = 64 * 1024;
     job.output = Default::default();
@@ -665,7 +664,6 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
 async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
     for (lines, page) in [(4096u64, 100u64), (4096, 1), (2000, 7)] {
         let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
         let mut job = named_job("m");
         job.retain = 64 * 1024;
         job.output = Default::default();
@@ -1058,7 +1056,6 @@ async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
 async fn tail_cost() {
     for (jobs, running) in [(1u64, false), (10, false), (100, false), (100, true)] {
         let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
         let now = stamp::now_ns();
         for i in 0..jobs {
             let mut job = named_job(&format!("m{i}"));
@@ -1215,7 +1212,6 @@ fn an_entry_is_what_serde_writes() {
 #[tokio::test]
 async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
     let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
     for j in 0..3u64 {
         let mut job = named_job(&format!("m{j}"));
         job.name = Some(format!("j{j}"));
@@ -1283,7 +1279,6 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     let (mut gaps, mut overstated) = (0, 0);
     for seed in 1..=60u64 {
         let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
         let mut job = named_job("m");
         job.retain = 192 * 1024;
         job.output = Default::default();
