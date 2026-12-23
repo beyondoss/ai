@@ -4854,6 +4854,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             state.ended(),
             spool.is_some(),
         );
+        // Started over past 0 with nothing in it: the ring's own base says the output is gone.
+        let based_past = matches!(rebuilt, Some(Err(at)) if at > 0) && !tombstoned;
         let (out, tail, times) = match (rebuilt, e.out) {
             (Some(Ok((ring, tail, journal, times))), None) => (ring, Some((tail, journal)), times),
             (_, Some(end)) => (
@@ -4896,6 +4898,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             (false, false) => e.lost,
         };
         let tail = tail.filter(|_| lost == 0);
+        // `lost` is kept (the files are not read again, at this restart or the next), and adds to the
+        // output's end only where nothing else says the loss: told twice, one read does not reach the end.
+        let past_end = if based_past { 0 } else { lost };
         let spool_dir = spool.as_ref().map(|s| s.dir().to_path_buf());
         // The end is told only with its final offset. A keeper that has not answered, or bytes in the files
         // past what was read, leave it open: it is withheld until the last read below. Never read here: the
@@ -4942,14 +4947,14 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 args: e.args.clone(),
             },
             out_base: out.base,
-            out_end: out.end().saturating_add(lost),
+            out_end: out.end().saturating_add(past_end),
             output: Output {
                 files: Arc::default(),
                 ring: out,
                 times,
                 journal,
                 spool,
-                lost,
+                lost: past_end,
             }
             .shared(),
             spool_dir,
