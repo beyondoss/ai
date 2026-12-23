@@ -194,6 +194,24 @@ exactly what to fix: some order that matters has no point in it. Add one there, 
 | Machine | power lost: the disk holds only what was synced (`sync.shadow`, built for `ledger_durability.rs`)                            |
 | Job     | rewrites its own stdout and stderr; ignores `SIGTERM`; double-forks; writes faster than it is read; ends while execd is down |
 
+**A power cut** (`Fault::PowerCut`) keeps what was synced and, by its seed, any part of the rest of execd's own
+files: a name made since its directory's last sync lost or kept, a removed one back, a file cut short, empty or as last
+synced, and a log's segment with a page of zeros. One rule of ext4 `data=ordered` is kept: in a file with no checksum, a
+size is never on disk ahead of the appended data, so no page of zeros appears there. With `short`, only the named files
+lose appends and everything else reached the disk. A power loss (`Fault::PowerLoss`) keeps only what was synced; the
+generated plans use it, not the cut.
+
+**Open against today's output store.** A seeded cut without `short` makes execd serve one offset as two different
+bytes after the restart (P3): nothing of a running job's output is synced, and `out`, `err`, the journal and the
+ring lose appends each on its own. So the plan is not in the corpus:
+[`torn-offsets-served-twice.json`](../../execd-sim-run/broken/torn-offsets-served-twice.json). The one log
+(one file a job, a checksum a record) has to pass it, and then it moves to the corpus and generated plans use the
+cut:
+
+```sh
+sudo target/debug/execd-sim replay crates/execd-sim-run/broken/torn-offsets-served-twice.json --times 20
+```
+
 A plan has at most three faults. Bugs so far needed one or two, and a small failure can be understood.
 
 ### The oracle
