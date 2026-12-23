@@ -1,13 +1,14 @@
 //! The scan backwards: where the newest lines of a read begin.
 
 use super::super::output::Guard;
+use super::super::output::Output;
 use super::super::*;
 use super::lines::{ERR, OUT, Open, pieces, split_lines, usize_of};
 use super::long::{Judged, judge};
 use super::merge::Reader;
-use super::order::{Ranked, Span, ZERO, exit_key, line_key, started_key};
+use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{CHUNK, Src, mid_line};
+use super::source::{CHUNK, Src, bounds, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
     AnswerEnd, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
@@ -107,14 +108,18 @@ pub(super) fn offer(
     newest: &mut Newest,
     src: &Src,
     w: &Want,
-    times: &Times,
+    held: &Output,
     c: u64,
     f: Found,
     text: &[u8],
     judged: Option<bool>,
 ) {
-    let key = line_key(times, src.born, f.start);
-    if f.line < c && src.matches(w, f.stream, f.start, &key, text, judged) {
+    let key = held.line_key(src.born, f.start);
+    if f.line < c
+        && src
+            .matches(w, f.stream, f.start, &key, text, judged)
+            .is_some()
+    {
         newest.hold(Cand {
             key,
             len: text.len() as u64,
@@ -137,10 +142,10 @@ async fn judged_offer(
     text: &[u8],
     verdict: &mut [Option<(u64, bool)>; 2],
     unfinished: &mut [Option<u64>; 2],
-) -> Guard {
+) -> Result<Guard, String> {
     let s = f.stream;
     if f.line >= c || unfinished[s] == Some(f.line) {
-        return out;
+        return Ok(out);
     }
     // With no query every line counts, and there is nothing to read it whole for.
     if w.query.is_some() && verdict[s].is_none_or(|v| v.0 != f.line) {
@@ -150,22 +155,23 @@ async fn judged_offer(
             &src.cell,
             s,
             line,
-            |out| line_key(&out.times, born, line).time,
-            |time, text| w.keep(&src.job, src.run, s, time, text),
+            |out| out.line_key(born, line).time,
+            |time, text| w.keep(&src.job, src.run, s, time, text).is_some(),
         )
-        .await;
+        .await
+        .map_err(|()| src.unread())?;
         out = guard;
         match judged {
             Judged::Line(v, _) => verdict[s] = Some((line, v.matched)),
             Judged::Unfinished { .. } => {
                 unfinished[s] = Some(line);
-                return out;
+                return Ok(out);
             }
         }
     }
     let judged = verdict[s].filter(|v| v.0 == f.line).map(|v| v.1);
-    offer(newest, src, w, &out.times, c, f, text, judged);
-    out
+    offer(newest, src, w, &out, c, f, text, judged);
+    Ok(out)
 }
 
 /// Scan `[lo, c)` of a job's output (and past `c` to the end of a line begun before it) for a tail. `end` is
@@ -180,7 +186,7 @@ pub(super) async fn window(
     c: u64,
     end: u64,
     sealed: bool,
-) -> Option<Window> {
+) -> Result<Option<Window>, String> {
     let output = locked(&src.cell).output.clone();
     let (born, span) = (src.born, src.span.ending(src.page));
     let mut newest = Newest::new(n, span);
@@ -200,13 +206,13 @@ pub(super) async fn window(
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let mut out = output.clone().lock_owned().await;
-        let base = out.ring.base;
+        let base = out.first();
         if !begun || at < base {
             // The first chunk, or the ring evicted under the scan: begin again at what is held.
             lo = c.saturating_sub(depth).max(base);
             at = lo;
             bottom = lo <= base;
-            skip = [OUT, ERR].map(|s| !(lo == base && out.ring.line_start(s == ERR)));
+            skip = [OUT, ERR].map(|s| !(lo == base && out.begins_line(s)));
             first = [lo; 2];
             has = [false; 2];
             open = [None, None];
@@ -243,16 +249,15 @@ pub(super) async fn window(
                     &mut verdict,
                     &mut unfinished,
                 )
-                .await;
+                .await?;
             }
-            let times = &out.times;
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
                     // What is not given is read on from its first byte.
                     Some(o) if unfinished[s] == Some(o.line) => Some(o.line),
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
-                    None if !has[s] && !out.ring.open_line(s == ERR) => Some(end),
+                    None if !has[s] && !out.ends_mid_line(s) => Some(end),
                     None => None,
                 };
             }
@@ -271,8 +276,8 @@ pub(super) async fn window(
                         .min(c),
                 )
             };
-            at_from.push(from.map_or(0, |f| line_key(times, born, f).time));
-            return Some(Window {
+            at_from.push(from.map_or(0, |f| out.line_key(born, f).time));
+            return Ok(Some(Window {
                 lines: newest
                     .held
                     .into_iter()
@@ -284,16 +289,15 @@ pub(super) async fn window(
                 tops,
                 ended: at >= end,
                 bottom,
-            });
+            }));
         }
         let max = usize_of(end - at).min(CHUNK);
-        let (guard, (from, data, ranges)) = output::read(out, at, max).await?;
+        let (guard, (from, data, ranges)) = src.read(out, at, max).await?;
         out = guard;
         if data.is_empty() {
-            return None;
+            return Ok(None);
         }
         let next = from + data.len() as u64;
-        let times = &out.times;
         pieces(from, data, &ranges, |s, mut a, mut piece| {
             if !w.stream[s] {
                 return;
@@ -318,7 +322,7 @@ pub(super) async fn window(
                 if w.query.is_some() && (partial || start != line) {
                     later.push((found, text));
                 } else {
-                    offer(&mut newest, src, w, times, c, found, &text, None);
+                    offer(&mut newest, src, w, &out, c, found, &text, None);
                 }
             });
         });
@@ -334,7 +338,7 @@ pub(super) async fn window(
                 &mut verdict,
                 &mut unfinished,
             )
-            .await;
+            .await?;
         }
         at = next;
         drop(out);
@@ -358,7 +362,7 @@ pub(super) async fn step_back(
     n: u64,
     end: u64,
     sealed: bool,
-) -> u64 {
+) -> Result<u64, String> {
     let all = Want {
         names: Vec::new(),
         run: None,
@@ -368,7 +372,7 @@ pub(super) async fn step_back(
     };
     let (mut c, mut depth, mut start, mut found) = (anchor, SCAN, of, 0);
     while found < n && c > 0 {
-        let Some(win) = window(src, &all, index, n - found, depth, c, end, sealed).await else {
+        let Some(win) = window(src, &all, index, n - found, depth, c, end, sealed).await? else {
             break;
         };
         depth = depth.saturating_mul(2);
@@ -384,7 +388,7 @@ pub(super) async fn step_back(
             break;
         }
     }
-    start
+    Ok(start)
 }
 
 impl Reader {
@@ -400,7 +404,7 @@ impl Reader {
             let (base, end, sealed, last_ns, output) = {
                 let j = locked(&src.cell);
                 let output = j.output.clone();
-                (j.out_base, j.out_end, j.k.ended(), j.last_ns, output)
+                (bounds(&j).0, bounds(&j).1, j.k.ended(), j.last_ns, output)
             };
             src.until = end;
             ends.push((end, sealed));
@@ -420,7 +424,7 @@ impl Reader {
                     bound = ceil;
                 }
                 // No line at or past the end's time is in: the scan begins where those do.
-                let past = output.lock().await.times.since(ceil.time.saturating_add(1));
+                let past = output.lock().await.since(ceil.time.saturating_add(1));
                 top = past.clamp(base, end);
             }
             at.push((top, SCAN, [None; 2]));
@@ -431,7 +435,8 @@ impl Reader {
         // One more than asked, to know whether there is an older one.
         let want_lines = n.saturating_add(1);
         let mut newest = Newest::new(want_lines, span);
-        let mut failed = vec![false; self.srcs.len()];
+        // The runs whose bytes went away under the scan.
+        let mut unscanned = vec![false; self.srcs.len()];
         // The runs whose scan reached the ring's first byte.
         let mut bottomed = vec![false; self.srcs.len()];
         let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
@@ -443,7 +448,7 @@ impl Reader {
             }
             let (end, sealed) = ends[i];
             let (c, depth, tops) = at[i];
-            let Some(win) = window(
+            let scanned = window(
                 &self.srcs[i],
                 &self.want,
                 i,
@@ -453,11 +458,17 @@ impl Reader {
                 end,
                 sealed,
             )
-            .await
-            else {
-                crate::log_warn!("logs: cannot read the output of job {}", self.srcs[i].job);
-                failed[i] = true;
-                continue;
+            .await;
+            let win = match scanned {
+                Ok(Some(win)) => win,
+                Ok(None) => {
+                    unscanned[i] = true;
+                    continue;
+                }
+                Err(why) => {
+                    self.failed = Some(why);
+                    return;
+                }
             };
             let first_step = c == tops_at[i];
             let tops = [OUT, ERR].map(|s| {
@@ -492,20 +503,24 @@ impl Reader {
             if !(win.bottom && resolved || given(&bound, &self.span.floor)) {
                 unread.push(Ranked(bound, i));
             }
+            // A stop here gives a `before`, which keeps nothing of a finished run to drop, and a scan backwards
+            // reads nothing again: both are false of it, not left out.
+            let (dropped, rescanning) = (false, false);
             // A run whose end is not known sorts last until it has been scanned once. A page stops only below
             // where it began, so the next one is shorter.
             if let Some(&Ranked(b, _)) = unread.peek()
-                && self.spent()
+                && let spent = self.spent()
+                && spent
                 && b.time != u64::MAX
                 && tail_reads(newest.full(), newest.oldest(), b)
                 && search_stops(
-                    true,
+                    spent,
                     match self.page {
                         Some(p) => merge_lt(&page_ceil(Key { rank: LINE, ..b }), &p),
                         None => scanned_any(&at, &ends),
                     },
-                    false,
-                    false,
+                    dropped,
+                    rescanning,
                 )
             {
                 stopped = Some(b);
@@ -553,7 +568,13 @@ impl Reader {
                 if n > 0 && self.want.stream[s] && (first[i][s].is_some() || !sealed) {
                     let anchor = first[i][s].unwrap_or((src.below[s], src.below[s]));
                     src.ctx.quiet[s] = anchor.1;
-                    src.below[s] = step_back(src, i, s, anchor, n, end, sealed).await;
+                    match step_back(src, i, s, anchor, n, end, sealed).await {
+                        Ok(at) => src.below[s] = at,
+                        Err(why) => {
+                            self.failed = Some(why);
+                            return;
+                        }
+                    }
                     src.resumed[s] = None;
                 }
             }
@@ -566,7 +587,7 @@ impl Reader {
             src.gave = src.started;
             let (end_ns, base, lost_times) = {
                 let j = locked(&src.cell);
-                (j.end_ns, j.out_base, j.times_lost)
+                (j.end_ns, bounds(&j).0, j.times_lost)
             };
             src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
             src.bound = mark_advance(
@@ -580,8 +601,8 @@ impl Reader {
             src.gone |= src.exited && !lost_times;
             // A run whose ring dropped bytes, and whose oldest held is in reach of the page, is read from the
             // start: its gap comes where its first line does, and the mark says what of it is not asked for. So
-            // is one whose scan could not be read.
-            if failed[i] || (base > 0 && (bottomed[i] || base == end)) {
+            // is one whose bytes went away under the scan.
+            if unscanned[i] || (base > 0 && (bottomed[i] || base == end)) {
                 (src.below, src.at, src.after, src.gone) = ([0; 2], 0, Some(mark), false);
                 src.by_tail = true;
             }

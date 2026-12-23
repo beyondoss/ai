@@ -22,6 +22,7 @@
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
 //! | [`context_step`], [`context_keeps`] | which lines around a match are given, each once, and what the held lines may take |
 //! | [`page_reads`] | what a page back reads past its end: only the context of its own matches |
@@ -647,7 +648,7 @@ pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
 
 /// The most line text a tail answers, in bytes. Far above a part of a long line, so the newest line is always
 /// kept.
-pub const TAIL_BYTES: u64 = 4194304;
+pub const TAIL_BYTES: u64 = 1_048_576;
 
 /// LG12, LG12-live: whether a tail of `n` holds a line that `after` newer lines follow, `bytes` being its text
 /// and theirs: fewer than `n` lines are newer and the text is within [`TAIL_BYTES`].
@@ -879,6 +880,66 @@ pub fn over_budget(loaded: usize) -> (r: bool)
         return false;
     }
     loaded >= LOADED_MAX
+}
+
+/// What all the reads of the process share, to load output with.
+pub const LOADED_POOL: u64 = 4_194_304;
+
+/// The least and the most one ring read takes.
+pub const PIECE_MIN: u64 = 4_096;
+pub const PIECE_MAX: u64 = 65_536;
+
+/// The runs a read of `runs` runs may hold output of at once.
+pub open spec fn holders(runs: u64) -> int {
+    if runs == 0 { 1 } else if runs > LOADED_MAX { LOADED_MAX as int } else { runs as int }
+}
+
+/// LG41: how much one ring read takes, for one of `readers` reads (at least one) over `runs` runs. A read alone
+/// over up to `LOADED_POOL / PIECE_MAX` runs takes [`PIECE_MAX`].
+///
+/// - LG41: above [`PIECE_MIN`], what every reader may hold at once, `readers` times its runs times a piece, is
+///   within the pool.
+/// - LG41-live: it is never less than [`PIECE_MIN`], so every read gets on.
+pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
+    ensures
+        PIECE_MIN <= r <= PIECE_MAX,
+        r > PIECE_MIN ==> r as int * ((if readers == 0 { 1 } else { readers as int }) * holders(runs)) <= pool,
+{
+    if cfg!(feature = "mut_read_piece_whole") {
+        return PIECE_MAX;
+    }
+    let held: u64 = if runs == 0 { 1 } else if runs > LOADED_MAX as u64 { LOADED_MAX as u64 } else { runs };
+    let readers: u64 = if readers == 0 { 1 } else { readers };
+    let pieces: u64 = match readers.checked_mul(held) {
+        Some(n) => n,
+        None => return PIECE_MIN,
+    };
+    assert(pieces == readers as int * holders(runs));
+    assert(pieces >= 1) by (nonlinear_arith)
+        requires
+            readers >= 1,
+            held >= 1,
+            pieces == readers * held,
+    ;
+    let share = pool / pieces;
+    assert(share as int * pieces as int <= pool) by (nonlinear_arith)
+        requires
+            share == pool as int / pieces as int,
+            pieces >= 1,
+    ;
+    if share < PIECE_MIN {
+        PIECE_MIN
+    } else if share > PIECE_MAX {
+        assert(PIECE_MAX * pieces <= pool) by (nonlinear_arith)
+            requires
+                share > PIECE_MAX,
+                share * pieces <= pool,
+                pieces >= 1,
+        ;
+        PIECE_MAX
+    } else {
+        share
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

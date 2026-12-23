@@ -672,6 +672,7 @@ dependencies = [
  "memchr",
  "rapidfuzz",
  "regex",
+ "serde",
  "serde_json",
  "tantivy-query-grammar",
 ]

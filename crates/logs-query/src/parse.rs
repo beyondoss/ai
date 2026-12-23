@@ -61,7 +61,9 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
         )));
     }
     match parse_query(query) {
-        Ok(tree) => node(&tree).map(Query::new),
+        Ok(tree) => node(&tree)
+            .map(Query::new)
+            .map_err(|e| at_the_end(e, query)),
         // The forgiving parser is asked only where it gave up: its tree is never used.
         Err(_) => {
             let (tree, errors) = parse_query_lenient(query);
@@ -115,6 +117,27 @@ fn operator(tree: &UserInputAst) -> Option<&str> {
         _ => None,
     }
 }
+
+/// A comparison with nothing after it is read by the library as a word, so it has no position to give. Where the
+/// query ends with it, and has it nowhere before, the value was expected at the end.
+fn at_the_end(mut e: ParseError, query: &str) -> ParseError {
+    let written = e
+        .message
+        .strip_prefix(NO_VALUE)
+        .and_then(|m| m.strip_suffix('`'));
+    let head = query.trim_end();
+    if let Some(written) = written
+        && head
+            .find(written)
+            .is_some_and(|i| i + written.len() == head.len())
+    {
+        e.at = Some(head.chars().count() + 1);
+    }
+    e
+}
+
+/// How the refusal of a comparison with nothing to compare to begins.
+const NO_VALUE: &str = "expected a value after `";
 
 /// The characters whose `\` the library has already taken out of a word.
 const UNESCAPED_BY_LIBRARY: &str = "^`:{}\"'[]()-";
@@ -503,7 +526,7 @@ fn word_leaf(literal: &UserInputLiteral) -> Result<Expr, ParseError> {
         }
         if phrase.starts_with(['<', '>']) {
             // The library reads a comparison with nothing to compare to as a word.
-            return Err(refuse(format!("expected a value after `{name}:{phrase}`")));
+            return Err(refuse(format!("{NO_VALUE}{name}:{phrase}`")));
         }
     }
     plain_word(field, phrase)
