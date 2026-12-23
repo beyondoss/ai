@@ -947,7 +947,7 @@ async fn a_search_of_a_running_run_read_by_the_mark_ends_its_answer() {
     j.write("x\n", true, 3_000_000_000);
     let asked = naming_no_run(&ctx, &absent(), (3_000_000_000, j.born), j.born);
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writer = std::thread::spawn({
+    let writer = tokio::task::spawn_blocking({
         let (cell, done) = (j.cell.clone(), done.clone());
         move || {
             let chunk = format!("{:070}\n", 0).repeat(4096);
@@ -973,7 +973,7 @@ async fn a_search_of_a_running_run_read_by_the_mark_ends_its_answer() {
     let took = began.elapsed();
     let dropped = locked(&j.cell).out_base;
     done.store(true, Ordering::Relaxed);
-    writer.join().unwrap();
+    writer.await.unwrap();
     assert!(took < Duration::from_secs(10), "the answer took {took:?}");
     assert_eq!(dropped, 0, "the answer came only once the ring had lapped");
     assert!(a.more, "nothing more, with a writer writing");
