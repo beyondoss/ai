@@ -437,8 +437,7 @@ pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), ApplyError> {
         .unwrap_or(CHUNK);
     for chunk in steps.chunks(run) {
         fault::point(At::UploadStep, Who::Execd).await;
-        fault::elsewhere(At::UploadApply, Who::Execd)
-            .await
+        fault::io(At::UploadApply, Who::Execd, || Ok::<_, std::io::Error>(()))
             .map_err(ApplyError::Spawn)?;
         match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}

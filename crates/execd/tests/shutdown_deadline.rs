@@ -26,7 +26,7 @@ async fn host(state: String) {
     let mut o = execd::Options::new(root.path());
     o.state_dir = Some(state.into());
     o.helper_exe = Some(env!("CARGO_BIN_EXE_execd").into());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = beyond_test_support::ports::tokio_listener().await;
     println!("\nADDR {}", listener.local_addr().unwrap());
     let server = execd::serve(listener, o).unwrap();
     tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))

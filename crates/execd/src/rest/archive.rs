@@ -442,12 +442,17 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
     .await?
     .map_err(unjournaled)?;
     // The stage is made by the run-as identity: that is also the check that it may write here.
-    if let Err(e) = run(
-        &ctx,
-        command(&ctx, "mkdir", &["--".into(), utf8(&stage)?], Path::new("/")),
-    )
+    // In a task that owns `up`: a client that leaves must not have the stage removed while the spawn of
+    // `mkdir` is still under way on its thread, or `mkdir` makes it again after its removal.
+    let mkdir = command(&ctx, "mkdir", &["--".into(), utf8(&stage)?], Path::new("/"));
+    let theirs = ctx.clone();
+    let (up, made) = tokio::spawn(crate::fault::context::carried(async move {
+        let made = run(&theirs, mkdir).await;
+        (up, made)
+    }))
     .await
-    {
+    .map_err(internal)?;
+    if let Err(e) = made {
         up.discard().await;
         return Err(e);
     }

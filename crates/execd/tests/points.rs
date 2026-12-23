@@ -374,12 +374,8 @@ fn every_point_in_the_table_is_used_as_it_says() {
             !text[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
         });
         assert!(used, "nothing reaches {name} (At::{variant})");
-        // A point of an effect made elsewhere (`fault::elsewhere`) is one a hold waits at without a thread,
-        // unless the effect is also made at it (`fault::io`), which holds one.
         let asynchronous = text.contains(&format!("::point(At::{variant},"))
-            || text.contains(&format!("_async(At::{variant},"))
-            || (text.contains(&format!("::elsewhere(At::{variant},"))
-                && !text.contains(&format!("::io(At::{variant},")));
+            || text.contains(&format!("_async(At::{variant},"));
         // A point a write goes through must be one a director can cut short.
         let writes = ["write(", "write_all(", "write_async(", "write_all_async("]
             .iter()

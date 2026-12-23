@@ -9,6 +9,9 @@ mod support;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, request, send};
@@ -398,4 +401,72 @@ async fn a_stuck_spawn_delays_neither_the_other_ends_nor_the_shutdown() {
         "execd stopped {:?} after the restart was asked",
         asked.elapsed()
     );
+}
+
+/// An upload's stage is made by `mkdir`, and removed by the upload's guard. A client that leaves while that
+/// spawn is under way must not have the stage removed first: the `mkdir` would then make it again, and
+/// nothing would ever take it away. Over h2c, where execd drops the request as soon as the client is gone.
+#[tokio::test]
+async fn a_stage_is_not_removed_while_the_spawn_that_makes_it_is_under_way() {
+    let points = Points::new();
+    let state = tempfile::tempdir().unwrap();
+    let e = Execd::start(
+        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!(
+        "http://{}/v1/files/archive?path={}",
+        e.addr,
+        dir.path().join("d").display()
+    );
+
+    points.hold("proc.spawn");
+    let sock = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(sock))
+            .await
+            .unwrap();
+    let conn = tokio::spawn(conn);
+    let body = Full::new(Bytes::from(tar_of_one_file()));
+    let upload = tokio::spawn(send.send_request(hyper::Request::put(uri).body(body).unwrap()));
+    points.reached("proc.spawn", 1).await;
+    upload.abort();
+    conn.abort();
+    // The stage's removal starts with its rename: it has had its time when two more requests are served.
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        serves(SocketAddr::V4(e.addr), "an upload's mkdir").await;
+    }
+    assert_eq!(points.count("upload.stage.rename"), 0);
+
+    points.release("proc.spawn");
+    points.reached("upload.stage.rename", 1).await;
+    until("the stage is gone", || {
+        std::fs::read_dir(dir.path()).unwrap().count() == 0
+    })
+    .await;
+}
+
+/// A disk call of a start that hangs holds its own thread and no other: with a second one, execd answers.
+/// The start's first step is made late, so that both threads are idle when it goes on: it runs on the one
+/// that was watching the sockets, and nothing wakes the other to take that over if the start does not
+/// come back.
+#[tokio::test]
+async fn a_start_held_on_the_disk_leaves_the_other_thread_serving() {
+    let points = Points::new();
+    let e = Execd::start(&[("EXECD_WORKER_THREADS", "2")], &[points.env()]);
+    let addr = SocketAddr::V4(e.addr);
+
+    points.slow("start.reserved", Duration::from_millis(200));
+    points.hold("journal.unlink");
+    let start = tokio::spawn(async move {
+        let body = json!({ "command": "true", "job": { "op": "start", "scope": "s", "id": "j" } });
+        support::http::post(addr, &[], &body).await.status
+    });
+    points.reached("journal.unlink", 1).await;
+    serves(addr, "nothing but a start on a hung disk").await;
+
+    points.release("journal.unlink");
+    assert_eq!(start.await.unwrap(), 200);
 }
