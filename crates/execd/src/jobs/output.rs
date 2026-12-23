@@ -362,9 +362,9 @@ impl Look {
 /// [`Look::again`] off the runtime.
 async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
     let mut theirs = std::mem::take(look);
-    let done = proc::off_runtime(move || {
+    let done = proc::on_kept_thread(move || {
         let done = theirs.again(&at);
-        Some((theirs, done))
+        (theirs, done)
     })
     .await;
     match done {
@@ -411,6 +411,9 @@ impl Drop for Follower {
 /// How often a log with no watch is looked at, and the longest wait between tries of a refused read.
 const POLL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
+/// How long a log nobody is waiting on is left after a look: a program writing flat out wakes its follower by
+/// the write, and each wake costs more than what it reads. A reader that waits is told of every change.
+const UNWATCHED: Duration = Duration::from_millis(5);
 
 /// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
 fn read_backoff(failed: u32) -> Duration {
@@ -460,6 +463,12 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
                         crate::log_error!("cannot read a job's output mark={mark}: {e}; retrying");
                     }
                     failed = failed.saturating_add(1);
+                }
+            }
+            if failed == 0 && ctx.jobs.changed.receiver_count() == 0 {
+                tokio::select! {
+                    () = tokio::time::sleep(UNWATCHED) => {}
+                    () = follower.done.cancelled() => return,
                 }
             }
             let poll = if failed > 0 {
