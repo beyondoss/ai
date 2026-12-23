@@ -14,7 +14,6 @@
 //! | [`merge_lt`] | one total order over `(time, run, place, rank)` for every entry, each run's own order kept |
 //! | [`log_stamp`], [`item_time`] | runs' stamps only rise; no line is timed before its run was born |
 //! | [`given`], [`mark_advance`], [`may_omit`], [`cursor_lists`] | what a cursor says was given, which runs it must name, and how many it names |
-//! | [`by_mark`] | a run whose time index was refused is never resumed by time |
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
 //! | [`page_ceil`], [`older_page`] | a page back: the entries it holds, and whether there is an older one |
 //! | [`time_floor`], [`time_ceil`], [`in_span`] | the edges of a time range |
@@ -142,10 +141,10 @@ pub fn demoted_by(old_run: u64, new_run: u64, new_started: bool) -> (r: bool)
 }
 
 // ---------------------------------------------------------------------------------------------
-// The time index: (ring offset, unix ns) for the reads the tail made.
+// Times: how close two reads are to share one.
 // ---------------------------------------------------------------------------------------------
 
-/// A read within this many ns of the last indexed one shares its entry.
+/// A read within this many ns of an earlier one may be timed as that one.
 pub const INDEX_GAP_NS: u64 = 1_000_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -349,32 +348,87 @@ pub fn mark_advance(mark: Key, k: Key) -> (r: Key)
     if merge_lt(&mark, &k) { k } else { mark }
 }
 
-/// LG21: whether a run the cursor does not name is resumed from the mark: it was born by `seen`, and its times
-/// can be trusted against the mark (`timed`). A run whose time index the disk refused is timed otherwise after a
-/// restart, so what is "at or before the mark" of it is not what was given: it is read from the start of its
-/// log, which may repeat entries and never skips one. (The read that does so names it, so it repeats once.)
-pub fn by_mark(born: u64, seen: u64, timed: bool) -> (r: bool)
-    ensures
-        r <==> (born <= seen && timed),
-{
-    if cfg!(feature = "mut_cursor_trusts_lost_times") {
-        return born <= seen;
-    }
-    born <= seen && timed
-}
-
-pub open spec fn omits(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> bool {
-    sealed && timed && match next {
+pub open spec fn omits(sealed: bool, next: Option<Key>, mark: Key) -> bool {
+    sealed && match next {
         Some(k) => key_lt(mark, k),
         None => true,
     }
 }
 
-/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), its times can be
-/// trusted (`timed`, LG21), and the first entry of it not yet given (`next`, or none) is past the mark.
-pub fn may_omit(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> (r: bool)
+/// LG43: the mark a cursor carries, `mark` being that of the last entry given: every entry at or before it was
+/// judged, given or rejected. It passes a rejected line by the rule of a given one, only when every run in the
+/// merge is past it: it stays under `frontier`, the first key any run may still have an entry at (`None`: no
+/// run has one to come), and never goes back.
+pub fn judged_mark(mark: Key, frontier: Option<Key>) -> (r: Key)
     ensures
-        r <==> omits(sealed, timed, next, mark),
+        !key_lt(r, mark),
+        match frontier {
+            Some(f) => if key_lt(mark, f) {
+                key_lt(r, f)
+            } else {
+                r == mark
+            },
+            None => r == mark,
+        },
+{
+    let Some(f) = frontier else {
+        return mark;
+    };
+    if !merge_lt(&mark, &f) {
+        return mark;
+    }
+    if cfg!(feature = "mut_mark_passes_the_unread") {
+        return f;
+    }
+    // The key just before `f`: nothing lies between them, so it is at or after `mark`.
+    if f.rank > 0 {
+        Key { rank: f.rank - 1, ..f }
+    } else if f.pos > 0 {
+        Key { pos: f.pos - 1, rank: u8::MAX, ..f }
+    } else if f.job > 0 {
+        Key { time: f.time, job: f.job - 1, pos: u64::MAX, rank: u8::MAX }
+    } else {
+        Key { time: f.time - 1, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
+    }
+}
+
+/// LG43: whether a line at `k` of a run resumed by the mark `after` (`None`: not resumed by it) is still to
+/// come. One at or before the mark was judged: it is read again and holds nothing.
+pub fn to_come(k: Key, after: Option<Key>) -> (r: bool)
+    ensures
+        r <==> match after {
+            Some(m) => key_lt(m, k),
+            None => true,
+        },
+{
+    if cfg!(feature = "mut_logs_names_a_skipped_run") {
+        return true;
+    }
+    match after {
+        Some(m) => merge_lt(&m, &k),
+        None => true,
+    }
+}
+
+/// A key after `bound` and at or before every key after it that an unread entry can have: what a run that has
+/// been read to `bound` can still give sorts from here. (Entries differ in `pos` at least, so the raised rank
+/// stays below all of them.)
+pub fn after_read(bound: Key) -> (r: Key)
+    ensures
+        bound.rank < u8::MAX ==> key_lt(bound, r) && r == (Key { rank: (bound.rank + 1) as u8, ..bound }),
+        bound.rank == u8::MAX ==> r == bound,
+{
+    if bound.rank < u8::MAX { Key { rank: bound.rank + 1, ..bound } } else { bound }
+}
+
+/// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), and the first entry
+/// of it not yet given (`next`, or none) is past the mark.
+///
+/// LG21: nothing else is asked, because a run left out is read on by the time in the mark, and that always works:
+/// every record of the log carries its own time, so no run has a time that was lost or has to be guessed.
+pub fn may_omit(sealed: bool, next: Option<Key>, mark: Key) -> (r: bool)
+    ensures
+        r <==> omits(sealed, next, mark),
 {
     if cfg!(feature = "mut_cursor_omits_unsealed") {
         return match next {
@@ -385,7 +439,7 @@ pub fn may_omit(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> (r: 
     if cfg!(feature = "mut_cursor_omits_pending") {
         return sealed;
     }
-    sealed && (timed || cfg!(feature = "mut_cursor_trusts_lost_times")) && match next {
+    sealed && match next {
         Some(k) => merge_lt(&mark, &k),
         None => true,
     }
@@ -419,22 +473,22 @@ pub const CURSOR_CHARS: u64 = 2048;
 /// The most bytes of a cursor's JSON: its base64 is under [`CURSOR_CHARS`].
 pub const CURSOR_BYTES: u64 = 1535;
 
-pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> bool {
-    !omits(sealed, timed, next, mark) || (partial && next is Some && used + cost <= CURSOR_BYTES)
+pub open spec fn lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> bool {
+    !omits(sealed, next, mark) || (partial && next is Some && used + cost <= CURSOR_BYTES)
 }
 
 /// LG17: whether a cursor names a run: one it may not leave out, or a finished run read part of the way
 /// (`partial`), whose offsets save reading its output from the start, when its entry (`cost` bytes) still fits
 /// after the `used` ones. The runs that may not be left out are counted into `used` first.
-pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> (r: bool)
+pub fn cursor_lists(sealed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> (r: bool)
     ensures
-        r <==> lists(sealed, timed, next, mark, partial, used, cost),
+        r <==> lists(sealed, next, mark, partial, used, cost),
 {
     if cfg!(feature = "mut_cursor_lists_done") {
         return true;
     }
     let fits = used <= CURSOR_BYTES && cost <= CURSOR_BYTES - used;
-    !may_omit(sealed, timed, next, mark) || (partial && next.is_some()
+    !may_omit(sealed, next, mark) || (partial && next.is_some()
         && (fits || cfg!(feature = "mut_cursor_hints_unbounded")))
 }
 
@@ -925,34 +979,25 @@ pub fn long_part(searching: bool, too_long: bool, first: bool) -> (r: LongPart)
 // A search's time budget.
 // ---------------------------------------------------------------------------------------------
 
-/// LG29, LG29-live: whether a search ends its answer here. `spent`: its time budget is used up. `progressed`:
-/// the cursor it would give is past the one it was given (an entry was given, or a run's offset moved), so
-/// asking again does not do the same work again. `dropped`: a finished run read part of the way does not fit
-/// in the cursor ([`cursor_lists`]), so it would be read from its start again. `rescanning`: a run
-/// resumed from the mark is still in the part the mark says was given, which no cursor can name.
+/// LG29, LG29-live: whether a search ends its answer here. `spent`: its time budget is used up. `later`: the
+/// cursor it would give is past the one it was given (its mark is later, or a run it names is further on), so an
+/// answer that says `more` always comes with a cursor that is different and later.
 ///
-/// A tail's backwards scan has neither `dropped` nor `rescanning`, and passes `false` for both: what it gives is a
-/// `before`, which names no finished run to leave out, and going back reads no range twice.
+/// A tail's backwards scan passes whether the `before` it would give is below where it began.
 ///
-/// - LG29: it never stops without progress or over progress a cursor cannot keep, so repeating always ends.
-/// - LG29-live: with the budget spent and none of those in the way, it stops.
-pub fn search_stops(spent: bool, progressed: bool, dropped: bool, rescanning: bool) -> (r: bool)
+/// - LG29: it never ends on the cursor it was given, so repeating always ends.
+/// - LG29-live: with the budget spent and a later cursor, it stops.
+pub fn search_stops(spent: bool, later: bool) -> (r: bool)
     ensures
-        r <==> (spent && progressed && !dropped && !rescanning),
+        r <==> (spent && later),
 {
     if cfg!(feature = "mut_search_stops_unprogressed") {
-        return spent && !dropped && !rescanning;
-    }
-    if cfg!(feature = "mut_search_stop_drops_runs") {
-        return spent && progressed && !rescanning;
-    }
-    if cfg!(feature = "mut_search_stop_mid_rescan") {
-        return spent && progressed && !dropped;
+        return spent;
     }
     if cfg!(feature = "mut_search_never_stops") {
         return false;
     }
-    spent && progressed && !dropped && !rescanning
+    spent && later
 }
 
 /// Why an answer ended.

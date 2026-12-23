@@ -8,6 +8,7 @@ use super::long::{Judged, judge};
 use super::merge::Reader;
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
+use super::source::Bound;
 use super::source::{CHUNK, Src, bounds, line_key, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
@@ -76,6 +77,9 @@ impl Newest {
         }
     }
 }
+
+/// How often a tail looks again at a job that wrote past everything it was about to scan.
+const TAIL_RESCANS: u8 = 3;
 
 /// One step of a tail's scan of a job: the lines of `[lo, c)`.
 pub(super) struct Window {
@@ -323,7 +327,7 @@ pub(super) async fn window(
             }));
         }
         let max = usize_of(end - at).min(CHUNK);
-        let (guard, window) = src.read(out, at, max).await?;
+        let (guard, window) = src.read_on(out, at, max, end).await?;
         out = guard;
         // Nothing, or all that was to be scanned is gone: the run is read from its start.
         if window.data.is_empty() || (window.from > at && window.from >= c) {
@@ -499,9 +503,12 @@ impl Reader {
         let mut newest = Newest::new(want_lines, span);
         // The runs whose bytes went away under the scan.
         let mut unscanned = vec![false; self.srcs.len()];
+        // How often a run was looked at again for that, and whether one still had nothing to show.
+        let mut again = vec![0; self.srcs.len()];
+        let mut outrun = false;
         // The runs whose scan reached the log's first byte.
         let mut bottomed = vec![false; self.srcs.len()];
-        let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
+        let mut tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
         // What the steps met that a search leaves out.
         let mut skipped: Vec<Cand> = Vec::new();
         // Where a search out of time stopped: every line at or after it was read, none before it.
@@ -526,6 +533,27 @@ impl Reader {
             let win = match scanned {
                 Ok(Some(win)) => win,
                 Ok(None) => {
+                    // All that was to be scanned is gone: the job wrote past it. Its newest lines are further on,
+                    // and an empty tail would read as no output. A range that ends is not moved.
+                    let newest_step = c == tops_at[i] && span.ceil.is_none() && !sealed;
+                    if newest_step && again[i] < TAIL_RESCANS {
+                        again[i] += 1;
+                        let cell = self.srcs[i].cell.clone();
+                        output::relook(&self.ctx, &cell).await;
+                        let (now, ended) = {
+                            let j = locked(&cell);
+                            (bounds(&j).1, j.k.ended())
+                        };
+                        if now > end {
+                            self.srcs[i].until = now;
+                            ends[i] = (now, ended);
+                            (tops_at[i], at[i]) = (now, (now, SCAN, [None; 2]));
+                            unread.push(Ranked(bound, i));
+                            continue;
+                        }
+                    }
+                    // Outrun every time: the answer says there is more, and its cursor reads on to it.
+                    outrun |= newest_step;
                     unscanned[i] = true;
                     continue;
                 }
@@ -568,8 +596,6 @@ impl Reader {
             if !(win.bottom && resolved || given(&bound, &self.span.floor)) {
                 unread.push(Ranked(bound, i));
             }
-            // A tail has neither ([`search_stops`]).
-            let (dropped, rescanning) = (false, false);
             // A run whose end is not known sorts last until it has been scanned once. A page stops only below
             // where it began, so the next one is shorter.
             if let Some(&Ranked(b, _)) = unread.peek()
@@ -583,8 +609,6 @@ impl Reader {
                         Some(p) => merge_lt(&page_ceil(Key { rank: LINE, ..b }), &p),
                         None => scanned_any(&at, &ends),
                     },
-                    dropped,
-                    rescanning,
                 )
             {
                 stopped = Some(b);
@@ -597,7 +621,7 @@ impl Reader {
             }
         }
         let older = stopped.is_some() || older_page(newest.held.len() as u64, n, newest.cut);
-        self.more = newest.cut || (stopped.is_some() && answer_more(AnswerEnd::Budget));
+        self.more = newest.cut || outrun || (stopped.is_some() && answer_more(AnswerEnd::Budget));
         while newest.held.len() as u64 > n {
             newest.held.pop();
         }
@@ -661,13 +685,13 @@ impl Reader {
                 (j.end_ns, bounds(&j).0)
             };
             src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
-            src.bound = mark_advance(
+            src.bound = Bound::From(mark_advance(
                 started_key(src.born),
                 Key {
                     rank: mark.rank.saturating_add(1),
                     ..mark
                 },
-            );
+            ));
             // Left out of the cursor as given.
             src.gone |= src.exited;
             // A run whose log dropped bytes, and whose oldest held is in reach of the page, is read from the

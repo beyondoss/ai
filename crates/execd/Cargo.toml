@@ -434,7 +434,7 @@ mut_attach_ignores_removed = [] # an attach of a job taken after its lookup stre
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
 mut_logs_search_outlives_caller = [] # a search whose caller left reads on and keeps its turn
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
-mut_logs_search_keeps_turn = [] # a search that cannot end at its budget keeps the turn (`tests/logs_search.rs`)
+mut_logs_search_keeps_turn = [] # a search that cannot end at its budget keeps the turn (`jobs/logs/tests.rs`)
 mut_logs_stalled_reader_holds = [] # a reader that cannot send keeps the output it loaded (`tests/logs_memory.rs`)
 mut_tail_keeps_one_more = [
   "beyond-execd-jobs/mut_tail_keeps_one_more",
@@ -460,20 +460,17 @@ mut_cursor_omits_unsealed = [
 mut_cursor_omits_pending = [
   "beyond-execd-jobs/mut_cursor_omits_pending",
 ] # a cursor leaves out a run with entries still to give (LG16)
-mut_cursor_trusts_lost_times = [
-  "beyond-execd-jobs/mut_cursor_trusts_lost_times",
-] # a run whose time index was refused is resumed by time (LG21)
+mut_logs_names_a_skipped_run = [
+  "beyond-execd-jobs/mut_logs_names_a_skipped_run",
+] # a run resumed by the mark has entries to come at or before it, so a cursor names it behind them (LG43)
+mut_mark_passes_the_unread = [
+  "beyond-execd-jobs/mut_mark_passes_the_unread",
+] # the mark passes a key a run may still have an entry at (LG43)
 mut_cursor_lists_done = [
   "beyond-execd-jobs/mut_cursor_lists_done",
 ] # a cursor names every run (LG17)
 mut_search_stops_unprogressed = [
   "beyond-execd-jobs/mut_search_stops_unprogressed",
-]
-mut_search_stop_drops_runs = [
-  "beyond-execd-jobs/mut_search_stop_drops_runs",
-]
-mut_search_stop_mid_rescan = [
-  "beyond-execd-jobs/mut_search_stop_mid_rescan",
 ]
 mut_search_never_stops = [
   "beyond-execd-jobs/mut_search_never_stops",
@@ -541,6 +538,9 @@ mut_merge_time_descending = [
 mut_merge_ignores_run = [
   "beyond-execd-jobs/mut_merge_ignores_run",
 ] # the order does not tell two runs apart (LG8)
+mut_answers_unbudgeted = [] # an answer gathered whole takes no room from the budget (`tests/answer_budget.rs`)
+mut_answers_never_cut = [] # a client that takes nothing of such an answer keeps its room
+mut_answers_shared_over_http2 = []
 mut_logs_hides_unnamed = [] # a job with no name is left out of the logs (P12)
 mut_rest_logs_grants_all = [] # GET /v1/logs reads every scope without asking `log_grant` (L4)
 mut_logs_ignores_scope = [] # the op reads every scope's jobs whatever the request names (L4)
@@ -558,13 +558,17 @@ mut_op_in_handler = [] # a job operation runs in its request's handler and is dr
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
 mut_read_no_place_bound = [] # reads under way are not bounded
 mut_log_read_on_thread = [] # every read of a log is made on a thread, none from the segment held
+mut_log_held_notes_nothing = []
+mut_log_nowait_swallowed = []
+mut_log_places_lowest = []
+mut_log_windows_split = []
 mut_log_held_unbounded = []
 mut_log_awaited_rests = [] # a reader that starts to wait does not end the follower's rest (`tests/reads.rs`)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",
 ] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
-mut_level_forgets_segment = ["beyond-execd-jobs/mut_level_forgets_segment"]
+mut_level_below_share = ["beyond-execd-jobs/mut_level_below_share"]
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)

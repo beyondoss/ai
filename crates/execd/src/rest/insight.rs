@@ -12,16 +12,15 @@
 use bytes::Bytes;
 use execd_jobs::logs::{InsightStep, insight_step};
 use logs_query::{
-    AggRequest, AggResult, Aggregator, Calculation, FieldCatalog, Fields, Meta, Op as CalcOp,
-    parse_time,
+    AggRequest, AggResult, Aggregator, Calculation, FieldCatalog, Fields, GROUP_BYTES, MAX_FIELDS,
+    Meta, Op as CalcOp, TOP, VALUE_BYTES, parse_time,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::jobs::json_ok;
-use super::logs::{ended, form_query, gather, number, reader, scope_of};
-use super::{ApiError, Call, Op, Query, decode, read_body};
+use super::logs::{Gathered, ended, form_query, gather, number, reader, scope_of};
+use super::{ApiError, Call, Op, Query, decode, held, read_body};
 use crate::LogsQuery;
 use crate::exec::Cut;
 use crate::http::{self, Resp};
@@ -31,6 +30,17 @@ use crate::jobs::logs::{Answer, Commit, Entry, Failure};
 // PLACEHOLDER: row 15 of the logs design (search limits, measured in the smallest sandbox) sets it, with
 // `SEARCH_BUDGET`.
 const TURNS: u32 = 10;
+
+/// The longest name a chart takes for a `field` or a breakdown: the longest the field list gives. An answer writes
+/// them again in every series.
+const NAME_BYTES: usize = VALUE_BYTES;
+/// A byte of a string is at most this many bytes of JSON.
+const ESCAPED: usize = 6;
+/// What an answer of either kind says around its lists: the cursor, the times, what was capped.
+const AROUND: usize = 8 << 10;
+/// The most a field list can be: every field, its name and its commonest values as long as they may be.
+const FIELDS_MOST: usize =
+    AROUND + MAX_FIELDS * (ESCAPED * VALUE_BYTES + 128 + TOP * (ESCAPED * VALUE_BYTES + 40));
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     let line = http::Line::new("job", "true");
@@ -43,37 +53,34 @@ pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     resp
 }
 
-/// What a read's lines are counted into.
-trait Count: Send + 'static {
-    fn line(&mut self, line: &[u8], meta: &Meta<'_>);
-    /// A line over a part, of which only its facts and `level` are known. Whether the count wanted more of it.
-    fn unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool;
+/// What a read's lines are counted into. An enum, not a type parameter of the sink: each sink type is a copy of
+/// the whole reader in the binary.
+enum Counts {
+    Fields(FieldCatalog),
+    Chart(Aggregator),
 }
 
-impl Count for Aggregator {
+impl Counts {
     fn line(&mut self, line: &[u8], meta: &Meta<'_>) {
-        self.add(line, meta);
+        match self {
+            Self::Fields(c) => c.add(line),
+            Self::Chart(a) => a.add(line, meta),
+        }
     }
 
+    /// A line over a part, of which only its facts and `level` are known. Whether the count wanted more of it.
     fn unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool {
-        self.add_unread(meta, level)
-    }
-}
-
-impl Count for FieldCatalog {
-    fn line(&mut self, line: &[u8], _: &Meta<'_>) {
-        self.add(line);
-    }
-
-    fn unread(&mut self, _: &Meta<'_>, _: Option<&str>) -> bool {
-        true
+        match self {
+            Self::Fields(_) => true,
+            Self::Chart(a) => a.add_unread(meta, level),
+        }
     }
 }
 
 /// The sink of one counted answer.
-struct Tally<C> {
+pub(super) struct Tally {
     caller: mpsc::Sender<Bytes>,
-    into: C,
+    into: Counts,
     /// A cursor followed the last entry; a commit said the read stopped early.
     placed: bool,
     more: bool,
@@ -84,12 +91,14 @@ struct Tally<C> {
     /// The time of the newest line counted, and of the newest output dropped before it could be: 0 for none.
     until: u64,
     reaches_from: u64,
+    /// The room its answer holds ([`held`]), here so that it is held while the reader's task runs.
+    room: Option<held::Room>,
     /// Line bytes since the last hand.
     pending: usize,
     failed: Option<Failure>,
 }
 
-impl<C: Count> Answer for Tally<C> {
+impl Answer for Tally {
     fn entry(&mut self, e: &Entry<'_>) {
         self.placed = false;
         if e.kind == "gap" {
@@ -181,23 +190,41 @@ impl Counted {
 }
 
 /// Count what `query` reads into `into`, until it is all read or time is up.
-async fn count<C: Count>(call: &Call, query: LogsQuery, into: C) -> Result<(C, Counted), ApiError> {
+async fn count(
+    call: &Call,
+    query: LogsQuery,
+    into: Counts,
+    most: usize,
+) -> Result<(Counts, Counted, held::Room), ApiError> {
     let mut reader = reader(call, query)?;
+    // A count takes the searches' turn, so it takes their room as a search does.
+    let room = held::room(
+        u32::try_from(most.div_ceil(1 << 10)).unwrap_or(u32::MAX),
+        true,
+    )
+    .await?;
     reader.count(TURNS);
-    let tally = gather(reader, false, |caller| Tally {
-        caller,
-        into,
-        placed: false,
-        more: false,
-        cursor: None,
-        skipped: 0,
-        unread: 0,
-        until: 0,
-        reaches_from: 0,
-        pending: 0,
-        failed: None,
+    let sink = gather(reader, false, |caller| {
+        Gathered::Count(Box::new(Tally {
+            caller,
+            into,
+            placed: false,
+            more: false,
+            cursor: None,
+            skipped: 0,
+            unread: 0,
+            until: 0,
+            reaches_from: 0,
+            room: Some(room),
+            pending: 0,
+            failed: None,
+        }))
     })
     .await?;
+    let Gathered::Count(tally) = sink else {
+        return Err(ApiError::new(500, "internal_error", "the logs read failed"));
+    };
+    let tally = *tally;
     // Before the step is asked: a read that failed is its error, cursor or none. A counted read holds its turn to
     // its end, so it is busy only before it has counted anything.
     if let Some(f) = tally.failed {
@@ -221,7 +248,8 @@ async fn count<C: Count>(call: &Call, query: LogsQuery, into: C) -> Result<(C, C
         skipped: tally.skipped,
         unread: tally.unread,
     };
-    Ok((tally.into, counted))
+    let room = tally.room.unwrap_or_else(held::Room::none);
+    Ok((tally.into, counted, room))
 }
 
 async fn fields(call: &Call) -> Result<Resp, ApiError> {
@@ -253,10 +281,40 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
         cursor: text("cursor"),
         ..LogsQuery::default()
     };
-    let (catalog, counted) = count(call, query, FieldCatalog::default()).await?;
-    let mut doc = fields_doc(catalog.finish());
+    let into = Counts::Fields(FieldCatalog::default());
+    let (into, counted, room) = count(call, query, into, FIELDS_MOST).await?;
+    let mut doc = match into {
+        Counts::Fields(catalog) => fields_doc(catalog.finish()),
+        Counts::Chart(_) => Map::new(),
+    };
     counted.say(&mut doc);
-    Ok(json_ok(200, &Value::Object(doc)))
+    Ok(answer(call, doc, room))
+}
+
+/// The document, holding of `room` what it takes until it has left.
+fn answer(call: &Call, doc: Map<String, Value>, room: held::Room) -> Resp {
+    held::send(call, Value::Object(doc).to_string().into_bytes(), 0, room)
+}
+
+/// The most a chart of at most `groups` groups over `buckets` buckets can be.
+fn chart_most(request: &AggRequest, groups: usize, buckets: usize) -> usize {
+    let group: usize = request
+        .breakdowns
+        .iter()
+        .map(|name| ESCAPED * (name.len() + GROUP_BYTES) + 8)
+        .sum();
+    // No calculation is `count`.
+    let fields = request
+        .calculations
+        .iter()
+        .map(|c| c.field.as_ref().map_or(0, |f| ESCAPED * f.len()));
+    let written = fields
+        .map(|f| 200 + f + group)
+        .sum::<usize>()
+        .max(200 + group);
+    let series = request.calculations.len().max(1) * groups;
+    // A time is 23 bytes, a number and its comma at most 25.
+    AROUND + buckets * 23 + groups * written + series * buckets * 25
 }
 
 fn fields_doc(found: Fields) -> Map<String, Value> {
@@ -321,16 +379,6 @@ fn instant(name: &str, text: &str) -> Result<i64, ApiError> {
         .ok_or_else(|| ApiError::invalid_request(format!("`{name}` is an RFC 3339 time")))
 }
 
-/// Whether an RFC 3339 time has a part finer than a millisecond.
-fn past_millisecond(text: &str) -> bool {
-    text.split_once('.').is_some_and(|(_, rest)| {
-        rest.bytes()
-            .take_while(u8::is_ascii_digit)
-            .skip(3)
-            .any(|d| d != b'0')
-    })
-}
-
 /// `2026-12-22T10:00:00Z`, as the history API writes a time.
 fn seconds(ms: i64) -> String {
     let mut t = super::fsops::rfc3339(ms.div_euclid(1000), 0);
@@ -345,8 +393,8 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
     let q = Query::parse(call.parts.uri.query(), &["scope", "all_scopes"])?;
     let scope = scope_of(&call, &q)?;
     let start_ms = instant("start", &chart.start)?;
-    // The reader holds lines to the window exactly; the aggregator counts in whole milliseconds, so an end part way
-    // into one must not drop that millisecond's lines.
+    // The reader holds lines to the window exactly; the aggregator counts in whole milliseconds, so an end part
+    // way into one is rounded up.
     let end_ms = instant("end", &chart.end)? + i64::from(past_millisecond(&chart.end));
     let calculations = chart
         .calculations
@@ -359,14 +407,24 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
             Ok(Calculation { op, field })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    let aggregator = Aggregator::new(AggRequest {
+    let breakdowns = chart.breakdowns.unwrap_or_default();
+    let names = calculations.iter().filter_map(|c| c.field.as_ref());
+    if names.chain(&breakdowns).any(|n| n.len() > NAME_BYTES) {
+        return Err(ApiError::invalid_request(format!(
+            "a `field` or breakdown name is at most {NAME_BYTES} bytes"
+        )));
+    }
+    let request = AggRequest {
         start_ms,
         end_ms,
         granularity_s: chart.granularity,
         calculations,
-        breakdowns: chart.breakdowns.unwrap_or_default(),
-    })
-    .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+        breakdowns,
+    };
+    let aggregator =
+        Aggregator::new(request.clone()).map_err(|e| ApiError::invalid_request(e.to_string()))?;
+    let (groups, buckets) = aggregator.most_cells();
+    let most = chart_most(&request, groups, buckets);
     // A cursor goes with its window: the reader's says nothing of `start` and `end`.
     let window = format!("{start_ms}.{end_ms}.");
     let cursor = match chart.cursor.as_deref().filter(|c| !c.is_empty()) {
@@ -385,11 +443,14 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
         cursor,
         ..LogsQuery::default()
     };
-    let (aggregator, mut counted) = count(&call, query, aggregator).await?;
+    let (into, mut counted, room) = count(&call, query, Counts::Chart(aggregator), most).await?;
     counted.rest = counted.rest.map(|c| format!("{window}{c}"));
-    let mut doc = chart_doc(aggregator.finish(), start_ms, end_ms);
+    let mut doc = match into {
+        Counts::Chart(a) => chart_doc(a.finish(), start_ms, end_ms),
+        Counts::Fields(_) => Map::new(),
+    };
     counted.say(&mut doc);
-    Ok(json_ok(200, &Value::Object(doc)))
+    Ok(answer(&call, doc, room))
 }
 
 /// A count as the history API writes it: a whole number has no fraction.
@@ -401,6 +462,16 @@ fn whole(v: f64) -> Value {
     json!(v)
 }
 
+/// Whether an RFC 3339 time has a part finer than a millisecond.
+fn past_millisecond(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(_, rest)| {
+        rest.bytes()
+            .take_while(u8::is_ascii_digit)
+            .skip(3)
+            .any(|d| d != b'0')
+    })
+}
+
 fn chart_doc(chart: AggResult, start_ms: i64, end_ms: i64) -> Map<String, Value> {
     let series: Vec<Value> = chart
         .series
@@ -410,8 +481,11 @@ fn chart_doc(chart: AggResult, start_ms: i64, end_ms: i64) -> Map<String, Value>
             if let Some(field) = s.calculation.field {
                 calculation["field"] = json!(field);
             }
-            let group: Map<String, Value> =
-                s.group.into_iter().map(|(k, v)| (k, json!(v))).collect();
+            // Inserted one by one: `collect` sorts, with a sort of its own in the binary.
+            let mut group = Map::new();
+            for (k, v) in s.group {
+                group.insert(k, json!(v));
+            }
             let values: Vec<Value> = s.values.into_iter().map(whole).collect();
             let mut one = json!({ "calculation": calculation, "group": group, "values": values });
             if let Some(total) = s.total {

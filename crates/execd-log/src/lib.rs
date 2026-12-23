@@ -54,7 +54,6 @@
 //! | L8 | an answer ends at or past every record that checks in what it was given | [`read`] |
 //! | L9 | the ranking: an answer ends at or past every header's offset and every gone segment's end | [`read`] |
 //! | L10 | a segment fed in slices: each slice begins where the records before it end | [`next_head`] |
-//! | L11 | after a gap, what is dropped of a stream is the rest of the line it was in, up to its newline | [`fragment`] |
 //! | L12 | a reader the writer outran is told so and keeps its place; never an empty answer | [`read_log`] |
 
 // The proofs index `Vec`s; a slice would be one more view to prove through.
@@ -179,62 +178,6 @@ pub fn past_hole(at: u64, lo: u64, top: Newest) -> (r: Step)
     } else {
         Step::Nothing
     }
-}
-
-/// The first newline of `b`, or its length.
-pub open spec fn newline(b: Seq<u8>, i: int) -> int
-    decreases b.len() - i,
-{
-    if i >= b.len() {
-        b.len() as int
-    } else if b[i] == 10u8 {
-        i
-    } else {
-        newline(b, i + 1)
-    }
-}
-
-/// L11: what of `bytes`, the next of one stream, is the rest of a line whose start was lost, and is dropped. `resumed`:
-/// these are the first bytes of the stream after a gap (or the first a reader is given), and the header of the segment
-/// where output resumes says whether the stream was mid-line there. Otherwise `skipping` is what the last call
-/// answered. Answers how many of the first bytes to drop, and whether the next bytes are still of that line.
-pub fn fragment(resumed: Option<bool>, skipping: bool, bytes: &[u8]) -> (r: (usize, bool))
-    ensures
-        ({
-            let skip = match resumed {
-                Some(mid) => mid,
-                None => skipping,
-            };
-            &&& !skip ==> r.0 == 0 && !r.1
-            &&& skip && newline(bytes@, 0) < bytes@.len() ==> r.0 == newline(bytes@, 0) + 1 && !r.1
-            &&& skip && newline(bytes@, 0) >= bytes@.len() ==> r.0 == bytes@.len() && r.1
-        }),
-{
-    let skip = match resumed {
-        Some(mid) => mid,
-        None => skipping,
-    };
-    if !skip || cfg!(feature = "mut_fragment_kept") {
-        return (0, false);
-    }
-    let mut i: usize = 0;
-    while i < bytes.len()
-        invariant
-            i <= bytes@.len(),
-            newline(bytes@, 0) == newline(bytes@, i as int),
-            skip == (match resumed {
-                Some(mid) => mid,
-                None => skipping,
-            }),
-            skip,
-        decreases bytes@.len() - i,
-    {
-        if bytes[i] == 10 {
-            return (i + 1, false);
-        }
-        i += 1;
-    }
-    (bytes.len(), !cfg!(feature = "mut_fragment_forgets"))
 }
 
 /// One part of an answer.

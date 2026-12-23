@@ -1024,8 +1024,8 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
     }
     if sweep.acted() {
         jobs.bump();
-        // One pass off the runtime thread, holding one of the `DISK_WRITERS` turns (the same gate as
-        // a job's output batches, `Ctx::disk_turn`): the ledger first (the durable marker — this
+        // One pass off the runtime thread, holding one of the `DISK_WRITERS` turns
+        // (`Ctx::disk_turn`): the ledger first (the durable marker — this
         // entry's output is gone and its offsets are these — then the files it no longer names),
         // and every unlink here. The order is the whole point: a crash between the two leaves a
         // ledger that names no file, which the next start's `retain` finishes, never a file no

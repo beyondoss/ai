@@ -911,7 +911,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or the answers being sent hold all the memory they may. Error codes: `overloaded`, `retiring`, `search_busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -931,7 +931,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "search_busy"
             ]
           }
         }
@@ -1649,7 +1650,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring, or other searches held the turn too long (searches run one at a time). Error codes: `overloaded`, `retiring`, `search_busy`.",
+            "description": "Try again: the server is full or retiring, or other searches held the turn too long (searches run one at a time), or the answers being sent hold all the memory they may (`search_busy` too). Error codes: `overloaded`, `retiring`, `search_busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1854,7 +1855,7 @@
             ]
           },
           "503": {
-            "description": "Try again: another search is running, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`.",
+            "description": "Try again: another search is running, the answers being sent hold all the memory they may, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1994,7 +1995,7 @@
             ]
           },
           "503": {
-            "description": "Try again: another search is running, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`.",
+            "description": "Try again: another search is running, the answers being sent hold all the memory they may, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5028,7 +5029,8 @@
           "breakdowns": {
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 128
             },
             "maxItems": 4
           },

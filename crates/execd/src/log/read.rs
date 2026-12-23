@@ -25,8 +25,7 @@ const BUF: usize = RECORD + RECORD_MAX;
 /// One part of the output.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Item<'a> {
-    /// The bytes `[from, to)` are not there, or (only by [`Cursor::lines`]) are the rest of a line whose
-    /// start is not.
+    /// The bytes `[from, to)` are not there.
     Gap { from: u64, to: u64 },
     /// Bytes of one record, from text offset `off`.
     Data {
@@ -45,14 +44,6 @@ pub enum Item<'a> {
 pub struct Place {
     /// The text offset.
     pub off: u64,
-    /// Nothing has been read from here yet.
-    fresh: bool,
-    /// The last thing given was a gap: the header output resumes at has not been seen.
-    gap: bool,
-    /// For [`Cursor::lines`], each stream's `execd_log::fragment`: what the header where output resumed said,
-    /// until the stream's next bytes, and whether those of a cut line are still being dropped.
-    resumed: [Option<bool>; 2],
-    skipping: [bool; 2],
     /// Where in which segment `off` was reached, so that the next read goes on there.
     at: Option<Hint>,
 }
@@ -83,7 +74,7 @@ impl Place {
     }
 }
 
-/// The newest segment of a log, held open: a read of what is in it opens and lists nothing, and takes only what
+/// A segment of a log, the newest or the one last read, held open: a read of what is in it opens and lists nothing, and takes only what
 /// the page cache holds, so it may be made on the runtime.
 #[derive(Clone)]
 pub(crate) struct Held {
@@ -94,11 +85,7 @@ pub(crate) struct Held {
 
 impl From<u64> for Place {
     fn from(off: u64) -> Self {
-        Self {
-            off,
-            fresh: true,
-            ..Self::default()
-        }
+        Self { off, at: None }
     }
 }
 
@@ -151,7 +138,7 @@ pub struct Log<'r> {
 struct Segment {
     number: u64,
     /// `None`: the newest, which the [`Log`] holds.
-    file: Option<File>,
+    file: Option<Arc<File>>,
     base: u64,
     /// The text offset of the next record.
     off: u64,
@@ -181,8 +168,6 @@ pub struct Cursor<'a> {
     reader: &'a mut Reader,
     dir: Option<&'a LogDir>,
     newest: Option<&'a (u64, Arc<File>)>,
-    /// Whether the rest of a line a gap cut is dropped.
-    lines: bool,
     /// Segments still to open.
     next: u64,
     hi: u64,
@@ -200,6 +185,8 @@ pub struct Cursor<'a> {
     failed: Option<io::Error>,
     /// [`Self::starts`], of the data last given.
     starts: [bool; 2],
+    /// The last segment opened that is not the newest.
+    older: Option<Held>,
 }
 
 impl LogDir {
@@ -595,7 +582,6 @@ impl Log<'_> {
             reader: self.reader,
             dir: self.dir.as_ref(),
             newest: self.newest.as_ref(),
-            lines: false,
             next,
             hi,
             ended: self.ended,
@@ -607,6 +593,7 @@ impl Log<'_> {
             after: None,
             failed: None,
             starts: [true; 2],
+            older: None,
         }
     }
 
@@ -713,33 +700,6 @@ impl Log<'_> {
         })
     }
 
-    /// The offset of the first line of `stream` kept at or after `from`.
-    pub fn line_start(&mut self, stream: Stream, from: u64) -> io::Result<Option<u64>> {
-        let mut read = self.read(from);
-        while let Some(item) = read.next()? {
-            if let Item::Data {
-                off,
-                stream: of,
-                line_start,
-                bytes,
-                ..
-            } = item
-                && of == stream
-            {
-                if line_start {
-                    return Ok(Some(off));
-                }
-                // A newline at the end leaves the start to the stream's next record.
-                if let Some(i) = memchr::memchr(b'\n', bytes)
-                    && i + 1 < bytes.len()
-                {
-                    return Ok(Some(off + i as u64 + 1));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     /// The offset of the first byte kept whose record is at or after `time`; `None` when there is none yet.
     pub fn first_at(&mut self, time: u64) -> io::Result<Option<u64>> {
         let Some((lo, hi)) = self.range else {
@@ -759,45 +719,12 @@ impl Log<'_> {
         }
         Ok(None)
     }
-
-    /// The stderr ranges of `[from, to)`, at most `max`, and how far they are complete to.
-    pub fn stderr_ranges(
-        &mut self,
-        from: u64,
-        to: u64,
-        max: usize,
-    ) -> io::Result<(Vec<(u64, u64)>, u64)> {
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        let mut read = self.read(from);
-        let mut seen = from;
-        while seen < to {
-            let (start, end, err) = match read.next()? {
-                Some(Item::Gap { from, to }) => (from, to, false),
-                Some(Item::Data {
-                    off, stream, bytes, ..
-                }) => (off, off + bytes.len() as u64, stream == Stream::Stderr),
-                None => break,
-            };
-            let end = end.min(to);
-            if err && start < end {
-                let full = ranges.len() == max;
-                match ranges.last_mut() {
-                    Some(last) if last.1 == start => last.1 = end,
-                    _ if full => return Ok((ranges, start)),
-                    _ => ranges.push((start, end)),
-                }
-            }
-            seen = end.max(seen);
-        }
-        Ok((ranges, seen))
-    }
 }
 
 impl Cursor<'_> {
-    /// Read by lines: after a gap, drop each stream's rest of the line the gap cut.
-    pub fn lines(mut self) -> Self {
-        self.lines = true;
-        self
+    /// The last segment this read opened that is not the newest ([`Log::newest_held`]), to hold on to.
+    pub(crate) fn older_held(&mut self) -> Option<Held> {
+        self.older.take()
     }
 
     /// Where the next read goes on from: after the last item given.
@@ -826,7 +753,7 @@ impl Cursor<'_> {
                 return Err(e);
             }
             if self.seg.is_some() {
-                self.slice(false);
+                self.slice();
             } else if self.next <= self.hi {
                 let number = self.next;
                 match number.checked_add(1) {
@@ -835,19 +762,37 @@ impl Cursor<'_> {
                 }
                 self.open(number);
             } else if let Some(end) = self.ended.take() {
-                self.show(Look::Gone(end), None);
+                self.show(Look::Gone(end));
             } else {
                 return Ok(None);
             }
         }
     }
 
-    /// The next of the kernel's pieces, less the rest of a line a gap cut.
+    /// Whether going on would read the segment again: all that the buffer holds has been given. The place is then
+    /// the record to read next, so that a read from it takes nothing twice.
+    pub(crate) fn drained(&mut self) -> bool {
+        if self.piece < self.reader.pieces.len() {
+            return false;
+        }
+        if let Some(seg) = &self.seg {
+            let have = &self.reader.buf[seg.start..seg.filled];
+            if !seg.eof && format::record_size(have).is_some_and(|n| have.len() >= n) {
+                return false;
+            }
+        }
+        if let Some(after) = self.after.take() {
+            self.place.at = Some(after);
+        }
+        true
+    }
+
+    /// The next of the kernel's pieces.
     fn give(&mut self) -> Item<'_> {
         let (rec, off, len) = match self.reader.pieces[self.piece] {
             Piece::Gap { from, to } => {
                 self.piece += 1;
-                (self.place.off, self.place.gap) = (to, true);
+                self.place.off = to;
                 return Item::Gap { from, to };
             }
             Piece::Data { rec, off, len, .. } => (rec, off, len),
@@ -856,27 +801,7 @@ impl Cursor<'_> {
         let (off, len) = (off + self.done, len - self.done);
         let at = r.at + (off - r.off) as usize;
         let bytes = &self.reader.buf[at..at + len as usize];
-        self.place.gap = false;
         let stream = r.stream as usize;
-        let resumed = self.place.resumed[stream].take();
-        if self.lines {
-            let skipping = self.place.skipping[stream];
-            let (cut, still) = execd_log::fragment(resumed, skipping, bytes);
-            self.place.skipping[stream] = still;
-            if cut > 0 {
-                let cut = cut as u64;
-                if cut == len {
-                    (self.piece, self.done) = (self.piece + 1, 0);
-                } else {
-                    self.done += cut;
-                }
-                self.place.off = off + cut;
-                return Item::Gap {
-                    from: off,
-                    to: off + cut,
-                };
-            }
-        }
         (self.piece, self.done) = (self.piece + 1, 0);
         self.place.off = off + len;
         let line_start = match at == r.at {
@@ -897,7 +822,7 @@ impl Cursor<'_> {
     /// Fill the buffer behind what is left of it.
     fn refill(&mut self, seg: &mut Segment) -> io::Result<()> {
         let Some(dir) = self.dir else { return Ok(()) };
-        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f.as_ref())) else {
+        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f)) else {
             return Ok(());
         };
         let buf = &mut self.reader.buf;
@@ -918,11 +843,18 @@ impl Cursor<'_> {
         let file = match held {
             true => None,
             false => match dir.open(number) {
-                Ok(Some(file)) => Some(file),
-                Ok(None) => return self.show(Look::Nothing, None),
+                Ok(Some(file)) => Some(Arc::new(file)),
+                Ok(None) => return self.show(Look::Nothing),
                 Err(e) => return self.fail(e),
             },
         };
+        if let Some(file) = &file {
+            self.older = Some(Held {
+                path: dir.path.clone(),
+                number,
+                file: file.clone(),
+            });
+        }
         let mut seg = Segment {
             number,
             file,
@@ -944,7 +876,7 @@ impl Cursor<'_> {
                 return self.fail(e);
             }
             self.seg = Some(seg);
-            return self.slice(false);
+            return self.slice();
         }
         if let Err(e) = self.refill(&mut seg) {
             return self.fail(e);
@@ -954,23 +886,23 @@ impl Cursor<'_> {
                 (seg.base, seg.off, seg.mid) = (head.base, head.off, head.mid);
                 seg.start = HEADER;
                 self.seg = Some(seg);
-                self.slice(true);
+                self.slice();
             }
-            None => self.show(Look::Nothing, None),
+            None => self.show(Look::Nothing),
         }
     }
 
     fn fail(&mut self, e: io::Error) {
         self.failed = Some(e);
-        self.show(Look::Failed, None);
+        self.show(Look::Failed);
     }
 
-    /// The next records of the segment, and what the kernel takes of them. `first`: its header is new.
-    fn slice(&mut self, first: bool) {
+    /// The next records of the segment, and what the kernel takes of them.
+    fn slice(&mut self) {
         let Some(mut seg) = self.seg.take() else {
             return;
         };
-        let (head, mid) = (seg.off, seg.mid);
+        let head = seg.off;
         // Until these records are given, a place is where they start.
         self.place.at = Some(seg.hint());
         self.reader.recs.clear();
@@ -1022,12 +954,11 @@ impl Cursor<'_> {
             seg.off = next;
             self.seg = Some(seg);
         }
-        self.show(Look::Seen(head), first.then_some(mid));
+        self.show(Look::Seen(head));
     }
 
-    /// Hand the kernel the one block, its header as `head`, from where its last answer ended. `resumes`: the
-    /// header's mid-line flags, the first time a segment with one is shown.
-    fn show(&mut self, head: Look, resumes: Option<[bool; 2]>) {
+    /// Hand the kernel the one block, its header as `head`, from where its last answer ended.
+    fn show(&mut self, head: Look) {
         let block = &mut self.reader.blocks[0];
         block.head = head;
         if !matches!(head, Look::Seen(_)) {
@@ -1040,21 +971,5 @@ impl Cursor<'_> {
         if !answer.refused {
             self.failed = None;
         }
-        // A header at or past where the read is speaks of what comes next: after a gap, and to a read with
-        // nothing behind it, whether each stream resumes mid-line.
-        let Look::Seen(at) = head else { return };
-        let Some(mid) = resumes else { return };
-        let place = &mut self.place;
-        let after = place.gap
-            || self
-                .reader
-                .pieces
-                .iter()
-                .any(|p| matches!(p, Piece::Gap { .. }));
-        if at >= place.off && (after || place.fresh) {
-            place.resumed = mid.map(Some);
-            place.skipping = [false; 2];
-        }
-        place.fresh = false;
     }
 }
