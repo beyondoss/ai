@@ -338,4 +338,23 @@ mod tests {
         t.record(200_000, 5000 * MS);
         assert_eq!(file(&sp).len(), 11);
     }
+
+    // In here because no client can tell: the flag only changes which runs a cursor names.
+    /// A job whose index the disk refused is known as such after every restart, not only the first.
+    #[test]
+    fn a_refused_index_stays_known_across_restarts() {
+        let (_b, _j, sp) = spool();
+        let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
+        t.record(0, MS);
+        assert!(!t.stopped());
+        t.disk
+            .as_mut()
+            .unwrap()
+            .fail("append", &io::Error::other("no space"));
+        t.lost = true;
+        drop(t);
+        for _ in 0..2 {
+            assert!(Times::load(&sp.access(), sp.guard(), 100).stopped());
+        }
+    }
 }

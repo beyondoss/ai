@@ -1145,6 +1145,33 @@ mod tests {
         );
     }
 
+    // In here because no integration test turns red when a punched front is served (checked by breaking it).
+    /// A pack opened again from what is on disk: the base is where the first data byte is, so a
+    /// punched front is never served as zeros, and the bytes and the labels are the ones written.
+    #[test]
+    fn a_recovered_pack_serves_from_its_first_data_byte() {
+        let (mut ring, d) = packed_kept(FRAME_MAX);
+        for _ in 0..6 {
+            ring.push(&vec![b'e'; FRAME_MAX], true);
+        }
+        let base = ring.base;
+        assert_eq!(base, 5 * FRAME_MAX as u64);
+        let dir = ring.dir.clone();
+        drop(ring);
+        let ring = Ring::recover(FRAME_MAX, dir, 6 * FRAME_MAX as u64, Layout::Pack);
+        assert_eq!(ring.base, base, "the punched front is not held");
+        assert_eq!(ring.end(), 6 * FRAME_MAX as u64);
+        let (from, data, ranges) = ring.read(0, 2 * FRAME_MAX);
+        assert_eq!(from, base);
+        assert_eq!(data, vec![b'e'; data.len()]);
+        assert_eq!(
+            ranges,
+            vec![(base, data.len() as u64)],
+            "the labels are kept"
+        );
+        drop(d);
+    }
+
     /// **A ring's layout is what its files are.** A job's ring directory that holds chunk files is
     /// recovered as the per-chunk layout even where this run's probe says the filesystem punches
     /// (the answer is per directory per run, and a remount can change it): the bytes and labels are
