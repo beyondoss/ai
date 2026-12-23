@@ -478,6 +478,9 @@ impl Drop for Tail {
 }
 
 const JOURNAL: &str = "journal";
+/// How far the job's ring offsets are ahead of its two file cursors: 8 bytes, written by a restart that could
+/// not continue the journal ([`execd_jobs::cold_base`]). No file: 0.
+const SKEW: &str = "skew";
 /// Bytes of the journal's header: the two cursors at its start.
 const HEADER: usize = 16;
 
@@ -660,6 +663,47 @@ impl Journal {
             .custom_flags(open_flags())
             .open(self.dir.join(JOURNAL))?;
         Ok(())
+    }
+
+    /// The skew of the job in `dir` ([`SKEW`]). `None`: there is one and it cannot be read.
+    pub fn skew(dir: &Path) -> Option<u64> {
+        match fs::read(dir.join(SKEW)) {
+            Ok(b) => Some(u64::from_le_bytes(b.try_into().ok()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        }
+    }
+
+    pub fn set_skew(dir: &Path, skew: u64) -> io::Result<()> {
+        let tmp = dir.join("skew.new");
+        let _ = fault::io(At::JournalUnlink, Who::Path(&tmp), || fs::remove_file(&tmp));
+        let mut f = fault::io(At::JournalCreate, Who::Path(&tmp), || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(open_flags())
+                .open(&tmp)
+        })?;
+        let bytes = skew.to_le_bytes();
+        fault::write_all(At::JournalWrite, Who::Path(&tmp), &bytes, |b| {
+            f.write_all(b)
+        })?;
+        drop(f);
+        fault::io(At::JournalRename, Who::Path(&tmp), || {
+            fs::rename(&tmp, dir.join(SKEW))
+        })
+    }
+
+    /// Remove the journal of `dir`: one a restart cannot continue is not to be read again.
+    pub fn remove(dir: &Path) -> io::Result<()> {
+        let file = dir.join(JOURNAL);
+        match fault::io(At::JournalUnlink, Who::Path(&file), || {
+            fs::remove_file(&file)
+        }) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// What a previous execd journalled in `dir`: the cursors at its start and its pieces. A piece

@@ -85,6 +85,14 @@ mut_last_demoted_unstarted = [
 mut_index_cover_overdrops = [
   "beyond-execd-jobs/mut_index_cover_overdrops",
 ] # the trim drops the entry that covers the ring's base (LG6)
+mut_index_every_gap = ["beyond-execd-jobs/mut_index_every_gap"] # LG4
+mut_index_forgets_the_second = [
+  "beyond-execd-jobs/mut_index_forgets_the_second",
+] # LG4
+mut_index_sparse_from_start = [
+  "beyond-execd-jobs/mut_index_sparse_from_start",
+] # LG4
+mut_index_load_thins = ["beyond-execd-jobs/mut_index_load_thins"] # LG5
 mut_index_load_keeps_past_end = [
   "beyond-execd-jobs/mut_index_load_keeps_past_end",
 ] # a restart keeps index entries past the ring's end (LG5)
@@ -327,6 +335,13 @@ mut_shutdown_forgets_jobs = [
 mut_shutdown_spares_commands = [
   "beyond-execd-jobs/mut_shutdown_spares_commands",
 ] # execd's shutdown leaves a command's group running (S5)
+mut_chunks_past_journal_kept = [
+  "beyond-execd-jobs/mut_chunks_past_journal_kept",
+] # X5
+mut_cold_restart_at_zero = ["beyond-execd-jobs/mut_cold_restart_at_zero"] # X4
+mut_cold_restart_forgets_skew = [
+  "beyond-execd-jobs/mut_cold_restart_forgets_skew",
+] # X4
 mut_resume_cursor_lags = [
   "beyond-execd-jobs/mut_resume_cursor_lags",
 ] # a restart reads a stream again from its cursor, journalled bytes included (X1; `tests/restart.rs`)
