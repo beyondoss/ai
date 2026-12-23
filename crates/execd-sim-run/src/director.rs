@@ -409,8 +409,21 @@ impl Director<'_> {
         let mut died = false;
         let began = Instant::now();
         while !(self.life.up && self.life.number == number) {
-            if !self.turn(STALL).await? || began.elapsed() > STORM_MOST {
-                return Err(failed("execd never listened"));
+            // A point held while execd starts holds the start: no step can release it, as the run goes
+            // on only once execd listens. Quiet with one held, it is let go.
+            let wait = if self.held.is_empty() { STALL } else { QUIET };
+            let heard = self.turn(wait).await?;
+            if !heard && !self.held.is_empty() {
+                self.release_all();
+                continue;
+            }
+            if !heard || began.elapsed() > STORM_MOST {
+                let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
+                let last = log.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+                return Err(failed(&format!(
+                    "execd never listened in {:?}: {last}",
+                    began.elapsed()
+                )));
             }
             if self.life.number == number && !self.life.up && self.life.pid == 0 {
                 // It refused to start on a broken disk, which is right: the disk is mended.
@@ -1848,15 +1861,11 @@ impl Director<'_> {
         Ok(())
     }
 
-    /// Without what execd has logged that it could not remove: that is said, and the next start sweeps it.
+    /// Without the files execd has logged that it could not remove: that is said, and the next start
+    /// sweeps them. (Its cgroups are judged so in [`Self::held_over`].)
     fn unsaid(&self, mut found: Vec<Leftover>) -> Vec<Leftover> {
         let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
-        let said = |path: &str| {
-            let mark = path.rsplit('/').next().unwrap_or(path);
-            log.lines()
-                .any(|l| (l.contains(" WARN ") || l.contains(" ERROR ")) && l.contains(mark))
-        };
-        found.retain(|l| !matches!(l, Leftover::File(p) | Leftover::Cgroup(p) if said(p)));
+        found.retain(|l| !matches!(l, Leftover::File(p) if said(&log, p)));
         found
     }
 
@@ -1876,18 +1885,21 @@ impl Director<'_> {
             found.extend(machine::stuck_threads(pid));
         }
         // execd keeps a command's empty cgroup for the next command: as many as commands ran, at most.
-        let mut pooled = self
+        let pooled = self
             .calls
             .values()
             .filter(|c| matches!(c.op, Op::Exec { .. }))
             .count();
-        for c in self.machine.cgroups().difference(&self.idle_cgroups) {
-            if pooled > 0 && self.machine.empty(c) {
-                pooled -= 1;
-            } else {
-                found.push(Leftover::Cgroup(c.clone()));
-            }
-        }
+        let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
+        let cgroups = self.machine.cgroups();
+        let new = cgroups
+            .difference(&self.idle_cgroups)
+            .map(|c| (c.as_str(), self.machine.empty(c)));
+        found.extend(
+            unexplained(new, pooled, &log)
+                .into_iter()
+                .map(|c| Leftover::Cgroup(c.to_string())),
+        );
         found.extend(
             self.machine
                 .job_files()
@@ -1919,5 +1931,66 @@ impl Director<'_> {
             );
         }
         found
+    }
+}
+
+/// execd has logged, as a fault of its own, that it could not remove `path`.
+fn said(log: &str, path: &str) -> bool {
+    let mark = path.rsplit('/').next().unwrap_or(path);
+    log.lines()
+        .any(|l| (l.contains(" WARN ") || l.contains(" ERROR ")) && l.contains(mark))
+}
+
+/// execd has logged that it could not remove the cgroup `name`: its own sentences for that, and no other
+/// warning that happens to hold the mark.
+fn said_cgroup(log: &str, name: &str) -> bool {
+    const SENTENCES: [&str; 2] = [
+        "cannot remove a job's cgroup; left for the next start",
+        "a job's cgroup is left for the next start",
+    ];
+    log.lines()
+        .any(|l| SENTENCES.iter().any(|s| l.contains(s)) && l.contains(name))
+}
+
+/// The cgroups (`name`, empty) nothing accounts for. One execd said it could not remove is accounted for
+/// by that, and does not use up one of the `pooled` places: it did, and the pool's own cgroup was then
+/// reported as left behind (seed 120).
+fn unexplained<'a>(
+    cgroups: impl Iterator<Item = (&'a str, bool)>,
+    mut pooled: usize,
+    log: &str,
+) -> Vec<&'a str> {
+    let mut left = Vec::new();
+    for (name, empty) in cgroups.filter(|(name, _)| !said_cgroup(log, name)) {
+        if pooled > 0 && empty {
+            pooled -= 1;
+        } else {
+            left.push(name);
+        }
+    }
+    left
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unexplained;
+
+    #[test]
+    fn a_cgroup_execd_said_it_left_does_not_take_the_pools_place() {
+        let log = "t WARN  cannot remove a job's cgroup; left for the next start mark=1d dir=/x/job-o-1d: full";
+        let all = [("job-o-1d", true), ("job-o-3f", true), ("job-o-fd", true)];
+        // One command ran: one empty cgroup may be kept. `1d` is said, so `3f` is the pool's.
+        assert_eq!(unexplained(all.into_iter(), 1, log), ["job-o-fd"]);
+        // Another warning that holds the name accounts for nothing.
+        let other = "t ERROR cannot kill what runs in a job's cgroup dir=/x/job-o-3f error=no";
+        assert_eq!(
+            unexplained([("job-o-3f", true)].into_iter(), 0, other),
+            ["job-o-3f"]
+        );
+        // A cgroup with something in it is never the pool's.
+        assert_eq!(
+            unexplained([("job-o-3f", false)].into_iter(), 1, ""),
+            ["job-o-3f"]
+        );
     }
 }

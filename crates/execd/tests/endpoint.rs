@@ -238,6 +238,28 @@ async fn a_stream_frames_its_output_and_ends_with_one_final_frame() {
     server.shutdown().await;
 }
 
+/// What the two sockets of a loopback connection to `port` hold in the kernel: the server's unsent
+/// bytes and the client's unread ones.
+fn queued(port: u16) -> u64 {
+    let port = format!(":{port:04X}");
+    let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+    std::fs::read_to_string("/proc/net/tcp")
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            // slot, local, remote, state (01 is established), tx_queue:rx_queue
+            let mut f = l.split_whitespace().skip(1);
+            let (local, remote) = (f.next()?, f.next()?);
+            let (tx, rx) = f.nth(1)?.split_once(':')?;
+            if local.ends_with(&port) {
+                Some(hex(tx))
+            } else {
+                remote.ends_with(&port).then(|| hex(rx))
+            }
+        })
+        .sum()
+}
+
 /// A client that stops reading stalls the command; memory does not grow to hold what it wrote.
 #[tokio::test]
 async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
@@ -249,8 +271,8 @@ async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
         "i=0; while [ $i -lt 4000 ]; do head -c 65536 /dev/zero; i=$((i+1)); echo $i > {0}; done",
         counter.display()
     );
-    let mut req = run("sh", &["-c", &script]);
-    req["stream"] = json!(true);
+    // No `timeout_ms`: how long 4000 `head` forks take is the host's business.
+    let req = json!({ "command": "sh", "args": ["-c", script], "stream": true });
     let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
     sock.write_all(&support::http::request(
         "POST",
@@ -293,11 +315,14 @@ async fn a_slow_client_stalls_the_command_instead_of_growing_memory() {
         );
     };
     assert!(stalled_at < 4000, "stalled at {stalled_at}");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(
-        blocks(),
-        stalled_at,
-        "the command went on writing to a client that was not reading"
+    // The count is never final: the kernel probes the closed window and moves a few KiB between
+    // its two buffers, which lets the command write on. What holds at every moment is that little
+    // of what was written is outside them: a full pipe and execd's few frames, about 200 KiB.
+    let written = blocks() * 65536 * 4 / 3; // as base64 on the wire
+    let in_kernel = queued(addr.port());
+    assert!(
+        written < in_kernel + 512 * 1024,
+        "{written} bytes written, {in_kernel} of them in the kernel's socket buffers"
     );
     // Reading resumes it.
     let mut sink = vec![0u8; 1 << 20];
