@@ -1159,7 +1159,9 @@ wake costs nothing, and a queue overflow wakes every tail. Bytes read are return
 (`FALLOC_FL_PUNCH_HOLE`), so between batches a spool holds what execd has not read plus under 64 KiB per stream.
 **Both punches are once a batch** (the spool's read prefix, and the pack's evicted strides): a punch writes its
 range to disk first (ext4), so one a piece made one disk write of 64 KiB, waited for, per 64 KiB of output. During
-a batch up to what it read stays held (2 MiB of spool, as much of pack). With under `RECLAIM_ROOM` (128 MiB) free,
+a batch up to what it read stays held (2 MiB of spool, as much of pack), and every batch holds a `DISK_WRITERS` turn
+(a hot lane's permit is one, and the batch run on the runtime when no thread can be made keeps its caller's), so all
+jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With under `RECLAIM_ROOM` (128 MiB) free,
 or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
 (`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery drops them again, so
 the restarted ring begins where the live one did.
@@ -1483,11 +1485,30 @@ by arriving; execd does nothing for that.
 
 The write path, full reads, follow and memory are measured by one script, each sample a fresh execd, binaries
 alternating: `python3 -I benches/logs_perf.py --bin before=<execd> --bin after=<execd>` (`--section`, and `--limit` for
-1 CPU and 512 MiB). Measured (release, one 8-CPU ext4 VM, n=30, p50), the once-a-batch punches against one a
-piece: 1 job printing 256 MiB 85 to 169 MB/s; 8 jobs 189 to 170 and 205 to 193 (short lines, long); 64 jobs 370 to
-353 and 408 to 405; CPU seconds per GB 20 to 30% less. On 1 CPU: 99 to 139, 118 to 127, 126 to 130. `follow_ms`: a
-line reaches a reader in 0.5 ms (2 ms with 50 readers). What bounds a full read is `rest/logs.rs` reading every
-frame of the op into a JSON value and writing it again (about 20 MB/s of output).
+1 CPU and 512 MiB). Below, **before** is one punch a piece and **after** is the punches once a batch (release, one
+8-CPU ext4 VM, short lines, n=30, MB/s as p50 / p95 of the samples):
+
+| Jobs printing        | Before    | After     | p50           |
+| -------------------- | --------- | --------- | ------------- |
+| 1, 256 MiB           | 92 / 101  | 177 / 198 | 92% faster    |
+| 8, 32 MiB each       | 197 / 226 | 180 / 207 | **9% slower** |
+| 64, 12 MiB each      | 315 / 324 | 290 / 306 | **8% slower** |
+| 1 on 1 CPU, 512 MiB  | 99 / 114  | 139 / 152 | 40% faster    |
+| 8 on 1 CPU, 512 MiB  | 118 / 130 | 127 / 137 | 8% faster     |
+| 64 on 1 CPU, 512 MiB | 126 / 133 | 130 / 137 | 3% faster     |
+
+Many writers at once on idle CPUs got slower; CPU seconds per GB fell by 20 to 30% on 8 CPUs. (The 1 CPU rows were
+taken before the running jobs' budget, P23.) `follow_ms`: a line reaches a reader in 0.55 ms p50, 0.72 ms p95 (2.0 and
+3.9 ms with 50 readers). What bounds a full read is `rest/logs.rs` reading every frame of the op into a JSON value and
+writing it again (about 20 MB/s of output).
+
+| When                                   | What happens to what was not yet punched                                                                                                                                        |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| execd dies between a write and a punch | The journal and the chunks hold the bytes; the next punch of the spool starts at 0, and recovery applies retention to the pack again, so the ring begins where the live one did |
+| the disk is nearly full                | Under `RECLAIM_ROOM` free, or unknown, each piece is punched as it goes, as before                                                                                              |
+| a program goes quiet after a burst     | The batch that read the last of it punches at its end: the spool keeps under 64 KiB a stream, the pack nothing evicted                                                          |
+| a batch stops (job gone, read refused) | It punches what it owes on the way out. One that panics leaves it owed, and the retry's batch pays it; a removed job's files go whole                                           |
+| the journal does not take a piece      | The spool is punched only up to the last piece it did take                                                                                                                      |
 
 Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs.rs`): the answer is built from chunks of the ring and
 written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.
