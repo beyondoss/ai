@@ -673,7 +673,11 @@ fn output(doc: &Value) -> Answer {
         });
         i += n;
     }
-    let done = doc["state"] == "ended" && doc["end"].as_u64() == Some(from + data.len() as u64);
+    // No bytes below the end is judged as an answer that says nothing follows: a client would ask for the same again,
+    // for ever.
+    let end = doc["end"].as_u64();
+    let done = (doc["state"] == "ended" && end == Some(from + data.len() as u64))
+        || (data.is_empty() && end > Some(from));
     Answer::Output { from, chunks, done }
 }
 

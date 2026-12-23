@@ -142,6 +142,7 @@ points! {
     SpoolPunchProbe "spool.punch_probe" EFFECT Blocking "spool.rs: the probe's punch";
     SpoolRead "spool.read" PASS Blocking "tail.rs: one read of a job's output file";
     TailPunch "tail.punch" EFFECT Blocking "tail.rs: what was read returned to the filesystem";
+    RingRead "ring.read" EFFECT Blocking "ring.rs: bytes of a chunk on disk read back";
     RingCreate "ring.create" EFFECT Blocking "spool.rs: a chunk file or the pack made";
     RingWrite "ring.write" WRITE Blocking "spool.rs: bytes of a chunk";
     RingUnlink "ring.unlink" EFFECT Blocking "ring.rs: a chunk file removed";

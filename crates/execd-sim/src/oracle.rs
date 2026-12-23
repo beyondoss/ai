@@ -661,6 +661,8 @@ fn served_right(
             && ix.deaths.iter().any(|d| *d < at)
     };
     let mut started_over = std::collections::BTreeSet::new();
+    // What an answer said was gone, `[from, to)`, and where it said so: eviction and loss give nothing back.
+    let mut gone: Vec<(u64, u64, usize)> = Vec::new();
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
     let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
@@ -691,6 +693,23 @@ fn served_right(
         }
         if cold(*from, at) {
             started_over.insert(*from);
+        }
+        let upto = from + chunks.iter().map(|k| k.data.len() as u64).sum::<u64>();
+        let back = gone.iter().find(|(lo, hi, told)| {
+            c.sent > *told
+                && !ix.deaths.iter().any(|d| *d > *told && *d < at)
+                && *from < *hi
+                && upto > *lo
+        });
+        if let Some(&(lo, hi, told)) = back {
+            v.accuse(
+                Promise::P3,
+                vec![told, at],
+                format!("{run}: offsets {lo}..{hi} were said to be gone and are served"),
+            );
+        }
+        if from > asked {
+            gone.push((*asked, *from, at));
         }
         let mut offset = *from;
         for chunk in chunks {

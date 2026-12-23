@@ -130,6 +130,28 @@ fn p3_a_ring_started_over_may_repeat_past_its_gap() {
 }
 
 #[test]
+fn p3_what_was_said_to_be_gone_is_not_served_after() {
+    let read = |died: bool, again: u64, data: &str| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.output("r1", 0, 2, "2\n", true);
+        if died {
+            h.events.push(Event::Fault(Fault::KillExecd));
+            h.events.push(Event::Fault(Fault::RestartExecd));
+        }
+        h.output("r1", 0, again, data, true);
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        h
+    };
+    read(false, 2, "2\n").holds();
+    read(false, 0, "1\n2\n").breaks(P3);
+    // Another execd may have what the dead one had not read.
+    read(true, 0, "1\n2\n").holds();
+}
+
+#[test]
 fn p4_a_keyed_start_runs_once() {
     let mut h = H::default();
     let lost = h.send(start("r1", Some("k")));

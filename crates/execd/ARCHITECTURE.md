@@ -1180,6 +1180,10 @@ jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With 
 or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
 (`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery cuts the ring to the
 journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
+**A chunk the disk will not give back is not a gap.** A `read` or a stream answers every byte before it; one that starts
+at it is refused (`read`, `/output`: `500`, `attach`: a last frame) with `cannot read the output`, and the caller asks again
+from the offset it reached (`tests/faults.rs`). A `read` that finds no byte below the end with no error (a short or
+missing file) is refused the same way; a stream tells those bytes as a gap.
 **A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
 tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
 `READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
@@ -1258,6 +1262,16 @@ told one gap, bytes may repeat after it, and no offset goes back. The ring's off
 exactly (nothing punched, one stream only, no skew) offsets stay where they were and there is no gap. A time index that cannot
 be read or written back never costs output: it is removed and the job's times are lost (LG21). Logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
 `mut_resume_replays_chunked` are red); `tests/restart.rs` drives a crash mid-write and compares the answer before and after.
+
+**A pack that cannot be opened for writing at a restart is still recovered**, read through a read-only open, and the next
+chunk opens it again. Recovering nothing would start the output over and delete what the pack holds
+(`tests/restart.rs`).
+
+**After a power cut a file can have a hole where the next read starts.** The punch of what was read is metadata and can
+reach the disk when the journal appends that allowed it did not. A row saved by another boot whose `out` or `err` has a hole
+there is not read further: the ring keeps what the chunks and journal give back, and the output ends in a gap of the bytes
+the files hold past that point (`Tail::holed`; `tests/restart.rs`). No offset moves. On the same boot the page cache holds
+every append, so nothing is checked.
 
 A job's ring chunks therefore live in its spool (`<jobs>/execd-spool-<tag>/<mark>/ring/chunks` with a ledger), and the disk under it is a
 dependency: a job needs room to start (`507` when the disk is full, `500` for any other reason its spool cannot be made), and a job writing to a full disk blocks (above).

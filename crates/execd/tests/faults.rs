@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, post, send};
 use support::points::Points;
+use support::rest::{Rest, assert_error};
 
 const SCOPE: &str = "faults";
 
@@ -1581,5 +1582,164 @@ async fn a_keep_the_ledger_did_not_take_says_it_is_not_saved() {
     let a = post(SocketAddr::V4(e.addr), &[], &body).await;
     assert_eq!(a.status, 200);
     assert_eq!(a.json(), json!({ "saved": false }));
+    wipe(&e).await;
+}
+
+/// A read of kept output the disk refused ends `attach` with an error, not a gap: the bytes are still held, and an
+/// `attach` from the same offset gets them all.
+#[tokio::test]
+async fn an_attach_whose_disk_read_is_refused_is_an_error_and_skips_nothing() {
+    let points = Points::new();
+    let e = Execd::start(&[], &[points.env()]);
+    assert_eq!(start_job(&e, "w", "seq 1 60000").await.status, 200);
+    until("the job to end", || async {
+        read(&e, "w", 0).await.state == "ended"
+    })
+    .await;
+    let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
+    let attach = json!({
+        "command": "true",
+        "job": { "op": "attach", "scope": SCOPE, "id": "w", "offset": 1000 },
+    });
+    let frames =
+        |a: Answer| -> Vec<Value> { a.frames().into_iter().filter(|f| *f != json!({})).collect() };
+
+    points.fail("ring.read", nix::libc::EIO);
+    let got = frames(call(&e, attach.clone()).await);
+    assert_eq!(
+        got[1..],
+        [json!({ "error": "cannot read the output" })],
+        "{got:?}"
+    );
+
+    points.pass_new("ring.read");
+    let got = frames(call(&e, attach).await);
+    let mut data = Vec::new();
+    for f in &got[1..got.len() - 1] {
+        let text = f["stdout"].as_str().unwrap_or_else(|| panic!("{f}"));
+        data.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap(),
+        );
+    }
+    assert!(data == want.as_bytes()[1000..], "{} bytes", data.len());
+    assert_eq!(got[got.len() - 1]["exit_code"], 0, "{got:?}");
+    wipe(&e).await;
+}
+
+/// Every byte before a chunk the disk will not give back is served, and then the refusal: on `attach`, on `read` and
+/// on `/output`. The chunk is bad for real: a directory where its file was, in the one-file-a-chunk layout.
+#[tokio::test]
+async fn the_bytes_before_a_bad_chunk_are_served_and_then_the_read_is_refused() {
+    const CHUNK: usize = 64 * 1024;
+    let points = Points::new();
+    points.fail("spool.punch_probe", nix::libc::EOPNOTSUPP);
+    let jobs = tempfile::tempdir().unwrap();
+    let e = Execd::start(
+        &[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let started = start_job(&e, "w", "seq 1 60000").await;
+    assert_eq!(started.status, 200);
+    let mark = started.json()["mark"].as_str().unwrap().to_string();
+    until("the job to end", || async {
+        read(&e, "w", 0).await.state == "ended"
+    })
+    .await;
+    let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
+    let good = &want.as_bytes()[..2 * CHUNK];
+    let chunk = std::fs::read_dir(jobs.path())
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join(&mark).join("ring/0000000002"))
+        .find(|p| p.is_file())
+        .expect("the third chunk's file");
+    let aside = chunk.with_extension("aside");
+    std::fs::rename(&chunk, &aside).unwrap();
+    std::fs::create_dir(&chunk).unwrap();
+
+    let attach = json!({
+        "command": "true",
+        "job": { "op": "attach", "scope": SCOPE, "id": "w", "offset": 0 },
+    });
+    let mut data = Vec::new();
+    let got = call(&e, attach).await.frames();
+    for f in got.iter().filter_map(|f| f["stdout"].as_str()) {
+        data.extend(base64::engine::general_purpose::STANDARD.decode(f).unwrap());
+    }
+    assert!(data == good, "{} bytes", data.len());
+    assert!(got.iter().all(|f| f["gap"].is_null()), "{got:?}");
+    assert_eq!(
+        got.last(),
+        Some(&json!({ "error": "cannot read the output" }))
+    );
+
+    let first = read(&e, "w", 0).await;
+    assert!(first.data == good, "{} bytes", first.data.len());
+    let at = good.len() as u64;
+    let refused = call(
+        &e,
+        job_op(json!({ "op": "read", "id": "w", "offset": at, "max": 100 })),
+    )
+    .await;
+    assert_eq!(refused.status, 500);
+    assert_eq!(refused.json(), json!({ "error": "cannot read the output" }));
+    let rest = Rest::new(addr(&e), None);
+    let path = format!("/v1/jobs/w/output?scope={SCOPE}&offset={at}");
+    assert_error(
+        &rest.call("GET", &path, &[], b"").await,
+        500,
+        "internal_error",
+    );
+
+    std::fs::remove_dir(&chunk).unwrap();
+    std::fs::rename(&aside, &chunk).unwrap();
+    let again = read(&e, "w", at).await;
+    assert_eq!(again.from, at);
+    assert!(again.data == want.as_bytes()[good.len()..], "the rest");
+    wipe(&e).await;
+}
+
+/// A pack shorter than the ring says gives no bytes and no error. `read` and `/output` refuse it: an empty answer
+/// below the end would be asked for again for ever.
+#[tokio::test]
+async fn a_read_the_pack_has_no_bytes_for_is_refused_not_answered_empty() {
+    let jobs = tempfile::tempdir().unwrap();
+    let e = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
+    let started = start_job(&e, "w", "seq 1 60000").await;
+    assert_eq!(started.status, 200);
+    let mark = started.json()["mark"].as_str().unwrap().to_string();
+    until("the job to end", || async {
+        read(&e, "w", 0).await.state == "ended"
+    })
+    .await;
+    let pack = std::fs::read_dir(jobs.path())
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join(&mark).join("ring/chunks"))
+        .find(|p| p.is_file())
+        .expect("the pack");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(pack)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+
+    let refused = call(
+        &e,
+        job_op(json!({ "op": "read", "id": "w", "offset": 0, "max": 100 })),
+    )
+    .await;
+    assert_eq!(refused.status, 500);
+    assert_eq!(refused.json(), json!({ "error": "cannot read the output" }));
+    let rest = Rest::new(addr(&e), None);
+    let path = format!("/v1/jobs/w/output?scope={SCOPE}&offset=0");
+    assert_error(
+        &rest.call("GET", &path, &[], b"").await,
+        500,
+        "internal_error",
+    );
     wipe(&e).await;
 }

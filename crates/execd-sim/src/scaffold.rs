@@ -214,7 +214,7 @@ impl Build {
                 rows: 40,
             },
             K::Output => Op::Output {
-                run: self.ended_job().run,
+                run: self.flooded_job().run,
                 from: 0,
             },
             K::Attach => Op::Attach {

@@ -71,6 +71,8 @@ pub(crate) enum Refused {
     StartFailed(String),
     /// An answer that could not be written.
     Failed,
+    /// Output that is held and the disk would not give back.
+    Unreadable,
 }
 
 impl Refused {
@@ -102,7 +104,7 @@ impl Refused {
             Self::TooManyWrites => 429,
             Self::NoPty | Self::Stalled { .. } => 503,
             Self::DiskFull(_) => 507,
-            Self::StartFailed(_) | Self::Failed => 500,
+            Self::StartFailed(_) | Self::Failed | Self::Unreadable => 500,
         }
     }
 
@@ -137,7 +139,7 @@ impl Refused {
             Self::NoPty => "no_terminal_free",
             Self::DiskFull(_) => "disk_full",
             Self::StartFailed(_) => "spawn_failed",
-            Self::Failed => "internal_error",
+            Self::Failed | Self::Unreadable => "internal_error",
         }
     }
 
@@ -182,6 +184,7 @@ impl Refused {
             Self::DiskFull(why) => (*why).into(),
             Self::StartFailed(why) => why.clone(),
             Self::Failed => "the answer could not be written".into(),
+            Self::Unreadable => "cannot read the output".into(),
         }
     }
 
@@ -387,6 +390,11 @@ mod tests {
                 Refused::Failed,
                 500,
                 r#"{"error":"the answer could not be written"}"#,
+            ),
+            (
+                Refused::Unreadable,
+                500,
+                r#"{"error":"cannot read the output"}"#,
             ),
         ];
         for (refused, status, body) in table {
