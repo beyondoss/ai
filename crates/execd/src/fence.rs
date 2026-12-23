@@ -532,18 +532,20 @@ impl Left {
     /// [`Left::retry`] on a thread of its own: the caller may be the runtime's only one.
     fn retry_aside(&'static self) {
         let batch = self.take();
-        if batch.is_empty() {
+        let Some(first) = batch.first() else {
             return;
-        }
+        };
         let taken = batch.clone();
         REMOVING.fetch_add(1, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new()
-            .name("execd-rmdir".into())
-            .stack_size(256 << 10)
-            .spawn(move || {
-                self.retry(taken);
-                REMOVING.fetch_sub(1, Ordering::SeqCst);
-            });
+        let spawned = fault::io(At::CgroupThread, Who::Path(first), || {
+            std::thread::Builder::new()
+                .name("execd-rmdir".into())
+                .stack_size(256 << 10)
+                .spawn(move || {
+                    self.retry(taken);
+                    REMOVING.fetch_sub(1, Ordering::SeqCst);
+                })
+        });
         if spawned.is_err() {
             REMOVING.fetch_sub(1, Ordering::SeqCst);
             batch.into_iter().for_each(|dir| self.put(dir));
