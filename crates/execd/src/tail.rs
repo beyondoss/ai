@@ -116,7 +116,15 @@ impl Spool {
         }
         let mark = dir.file_name()?.to_str()?;
         // A real directory, never a link.
-        drop(base.open_dir(mark).ok()?);
+        let opened = fault::io(At::SpoolOpen, Who::Mark(mark), || {
+            base.open_dir(mark).map_err(io::Error::from)
+        });
+        if let Err(e) = &opened
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            crate::log_error!("cannot open a job's spool mark={mark}: {e}; it is kept");
+        }
+        opened.ok()?;
         Some(Self {
             dir: dir.to_path_buf(),
             base: base.clone(),
@@ -707,6 +715,14 @@ impl Journal {
         drop(f);
         fault::io(At::JournalRename, Who::Path(&tmp), || {
             fs::rename(&tmp, dir.join(SKEW))
+        })
+    }
+
+    /// Move the journal of `dir` into `to`: kept, and not read again.
+    pub fn set_aside(dir: &Path, to: &Path) -> io::Result<()> {
+        let file = dir.join(JOURNAL);
+        fault::io(At::JournalRename, Who::Path(&file), || {
+            fs::rename(&file, to.join(JOURNAL))
         })
     }
 

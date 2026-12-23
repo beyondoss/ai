@@ -555,6 +555,8 @@ pub(crate) struct Ledger {
 /// What the ledger, its sync thread and the retry (`jobs::start_ledger_retry`) tell each other.
 #[derive(Default)]
 struct Syncs {
+    /// The table a start found did not parse ([`Ledger::unparsed`]).
+    unparsed: AtomicBool,
     /// Saves and syncs that failed ([`Ledger::failures`]).
     failures: AtomicU64,
     /// A sync failed: the next write rewrites the table.
@@ -902,6 +904,12 @@ impl Ledger {
         }
     }
 
+    /// Whether the last [`Self::load`] found a table it could not parse: it names no spool, and that says
+    /// nothing about which are whose.
+    pub fn unparsed(&self) -> bool {
+        self.syncs.unparsed.load(Ordering::Acquire)
+    }
+
     /// The saved jobs: none if there is no file, or it is not one of ours. The rows of [`FILE`] with the
     /// records of [`LOG`] applied over them, in the order the table had them — which is the order `list`
     /// answers in, so a restart never reorders a client's answer.
@@ -945,6 +953,7 @@ impl Ledger {
             _ if bytes.is_empty() => Vec::new(),
             _ => {
                 crate::log_error!("the jobs ledger does not parse; starting with none");
+                self.syncs.unparsed.store(true, Ordering::Release);
                 unreadable = true;
                 Vec::new()
             }

@@ -137,8 +137,10 @@ points! {
     SpoolRemove "spool.remove" EFFECT Blocking "spool.rs: a spool removed";
     SpoolProbe "spool.probe" EFFECT Blocking "spool.rs: the scratch file of the hole-punch probe";
     SpoolPunchProbe "spool.punch_probe" EFFECT Blocking "spool.rs: the probe's punch";
+    SpoolOpen "spool.open" EFFECT Blocking "tail.rs: a restart opens a job's spool";
     SpoolRead "spool.read" PASS Blocking "tail.rs: one read of a job's output file";
     TailPunch "tail.punch" EFFECT Blocking "tail.rs: what was read returned to the filesystem";
+    RingStat "ring.stat" EFFECT Blocking "ring.rs: a restart looks at a chunk or the pack";
     RingRead "ring.read" EFFECT Blocking "ring.rs: bytes of a chunk on disk read back";
     RingCreate "ring.create" EFFECT Blocking "spool.rs: a chunk file or the pack made";
     RingWrite "ring.write" WRITE Blocking "spool.rs: bytes of a chunk";

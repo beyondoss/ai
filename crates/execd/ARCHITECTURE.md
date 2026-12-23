@@ -1252,6 +1252,12 @@ be read or written back never costs output: it is removed and the job's times ar
 chunk opens it again. Recovering nothing would start the output over and delete what the pack holds
 (`tests/restart.rs`).
 
+**A restart deletes nothing after an error that is not "not found".** Every spool the ledger names is kept, opened or not.
+A pack or chunk that cannot be looked at is not taken for none: the output starts over, and the old `ring` and `journal`
+are renamed to `ring.unread-<offset>` until the job is removed. A ledger that does not parse sweeps no spool; the next start
+that reads a ledger does. Until then they hold what they held: their jobs' cgroups are killed, so nothing writes them
+(an unfenced job's can still grow).
+
 **After a power cut a file can have a hole where the next read starts.** The punch of what was read is metadata and can
 reach the disk when the journal appends that allowed it did not. A row saved by another boot whose `out` or `err` has a hole
 there is not read further: the ring keeps what the chunks and journal give back, and the output ends in a gap of the bytes

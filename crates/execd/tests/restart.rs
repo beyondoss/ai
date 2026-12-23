@@ -1390,3 +1390,80 @@ async fn a_restart_that_cannot_open_the_chunks_for_writing_keeps_them() {
     assert_eq!((from, end), (0, want.len() as u64), "{}", second.log());
     assert!(data == want.as_bytes(), "kept output changed");
 }
+
+/// An ended job with kept output in chunks, under `jobs`, and an execd that was then killed.
+async fn killed_with_chunks(settings: &[(&str, &str)], ledger: &std::path::Path) -> String {
+    let mut first = Execd::start(settings, &[]);
+    let a = SocketAddr::V4(first.addr);
+    start(a, "j", "seq 1 60000").await;
+    until(a, "j", "ended").await;
+    saved(ledger, "j", 0).await;
+    let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
+    assert!(output_of(a, "j", want.len()).await.0 == want.as_bytes());
+    crash(&mut first);
+    want
+}
+
+/// The first file under `dir`, at any depth, whose path ends with `end`.
+fn found(dir: &std::path::Path, end: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let p = e.path();
+        if p.ends_with(end) {
+            Some(p)
+        } else {
+            found(&p, end)
+        }
+    })
+}
+
+/// A restart that cannot open a job's spool deletes none of it, then or at the next start, which serves it.
+#[tokio::test]
+async fn a_spool_a_restart_cannot_open_is_kept_and_served_by_the_next() {
+    let root = tempfile::tempdir().unwrap();
+    let (ledger, jobs) = (root.path().join("ledger"), root.path().join("jobs"));
+    std::fs::create_dir(&jobs).unwrap();
+    let settings = [
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+    ];
+    let want = killed_with_chunks(&settings, &ledger).await;
+
+    let points = Points::new();
+    points.fail("spool.open", nix::libc::EMFILE);
+    let mut second = Execd::start(&settings, &[points.env()]);
+    until(SocketAddr::V4(second.addr), "j", "ended").await;
+    assert!(found(&jobs, "ring/chunks").is_some(), "{}", second.log());
+    crash(&mut second);
+
+    let third = Execd::start(&settings, &[]);
+    let (from, data, _) = read_at(SocketAddr::V4(third.addr), "j", 0).await;
+    assert_eq!(from, 0, "{}", third.log());
+    assert!(data == want.as_bytes(), "{} bytes", data.len());
+}
+
+/// A pack a restart cannot look at is not taken for none and unlinked: it is set aside, and its output is a gap.
+#[tokio::test]
+async fn a_pack_a_restart_cannot_look_at_is_set_aside_not_deleted() {
+    let root = tempfile::tempdir().unwrap();
+    let (ledger, jobs) = (root.path().join("ledger"), root.path().join("jobs"));
+    std::fs::create_dir(&jobs).unwrap();
+    let settings = [
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+    ];
+    killed_with_chunks(&settings, &ledger).await;
+    let pack = std::fs::read(found(&jobs, "ring/chunks").expect("a pack")).unwrap();
+
+    let points = Points::new();
+    points.fail("ring.stat", nix::libc::EIO);
+    let second = Execd::start(&settings, &[points.env()]);
+    let (from, _, _) = read_at(SocketAddr::V4(second.addr), "j", 0).await;
+    assert!(from > 0, "no gap said: {}", second.log());
+    let spool = found(&jobs, "journal").expect("the new journal");
+    let kept = std::fs::read_dir(spool.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("ring.unread-"))
+        .unwrap_or_else(|| panic!("nothing set aside: {}", second.log()));
+    assert!(std::fs::read(kept.path().join("chunks")).unwrap() == pack);
+}

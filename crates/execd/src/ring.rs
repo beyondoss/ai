@@ -107,6 +107,8 @@ fn unlink_chunk(path: &std::path::Path) {
 /// evicted from the front, so the retention is a floor. In memory: a path, the unfinished chunk,
 /// and one "has stderr bits" byte per full chunk.
 pub(crate) struct Ring {
+    /// Recovery could not look at what is in `dir`: nothing of it may be deleted ([`Self::unseen`]).
+    unseen: bool,
     /// This job's directory, created when the first chunk is written.
     dir: PathBuf,
     made: bool,
@@ -160,6 +162,7 @@ pub(crate) struct Ring {
 impl Ring {
     pub(crate) fn new(retain: usize, dir: PathBuf, layout: Layout) -> Self {
         Self {
+            unseen: false,
             dir,
             made: false,
             files: 0,
@@ -294,16 +297,19 @@ impl Ring {
     /// layout of a ring that has nothing there yet. `floor` is the journal's first byte (see
     /// [`Self::recover_pack`] and the per-chunk pass below).
     pub fn recover(retain: usize, dir: PathBuf, floor: u64, prefer: Layout) -> Self {
-        match std::fs::symlink_metadata(dir.join(PACK)) {
+        let pack = dir.join(PACK);
+        match fault::io(At::RingStat, Who::Path(&dir), || {
+            std::fs::symlink_metadata(&pack)
+        }) {
             Ok(m) if m.is_file() => return Self::recover_pack(retain, dir, floor),
             // A link or a directory where the pack's name goes is not one of ours.
             Ok(_) => {
-                let pack = dir.join(PACK);
                 let _ = fault::io(At::RingUnlink, Who::Path(&pack), || {
                     std::fs::remove_file(&pack)
                 });
             }
-            Err(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Self::blind(retain, dir, prefer, &e),
         }
         // The longest run of whole chunk files that ends at the highest one. Anything else there (a
         // chunk the crash cut short, one cut off from the run by a refused write) is deleted. The
@@ -321,9 +327,13 @@ impl Ring {
                 junk.push(e.path());
                 continue;
             };
-            let whole = e
-                .metadata()
-                .is_ok_and(|m| m.is_file() && (stem != name || m.len() == FRAME_MAX as u64));
+            let meta = match fault::io(At::RingStat, Who::Path(&dir), || e.metadata()) {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Self::blind(retain, dir, Layout::PerChunk, &e),
+            };
+            let whole =
+                meta.is_some_and(|m| m.is_file() && (stem != name || m.len() == FRAME_MAX as u64));
             if stem == name {
                 if whole {
                     have.insert(idx);
@@ -398,6 +408,22 @@ impl Ring {
         ring
     }
 
+    /// What recovery answers where it could not look: nothing held, and [`Self::unseen`].
+    fn blind(retain: usize, dir: PathBuf, layout: Layout, e: &std::io::Error) -> Self {
+        crate::log_error!(
+            "cannot recover a job's kept output dir={}: {e}",
+            dir.display()
+        );
+        let mut ring = Self::new(retain, dir, layout).kept();
+        ring.unseen = true;
+        ring
+    }
+
+    /// Whether what is on disk was not looked at, so that "nothing held" says nothing about it.
+    pub fn unseen(&self) -> bool {
+        self.unseen
+    }
+
     /// [`Self::recover`] for the pack. Chunk `k` is held when the file's length reaches the end of
     /// its payload, and the first chunk held is at the file's first data byte: eviction punched
     /// every stride before it, and a hole reads as zeros, so the length alone would name chunks
@@ -436,15 +462,15 @@ impl Ring {
                 );
                 match spool::open_pack_ro(&dir.join(PACK)) {
                     Ok(pack) => (pack, false),
-                    Err(e) => {
-                        unreadable(&dir, e, &mut None);
-                        return ring;
-                    }
+                    Err(e) => return Self::blind(retain, dir, Layout::Pack, &e),
                 }
             }
         };
         let frame = FRAME_MAX as u64;
-        let len = pack.metadata().map(|m| m.len()).unwrap_or(0);
+        let len = match pack.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => return Self::blind(retain, dir, Layout::Pack, &e),
+        };
         let whole = if cfg!(feature = "mut_pack_keeps_short_tail") {
             // The mutant: the length is rounded up to a stride, so a stride the crash cut short is
             // named as a whole chunk and its missing bytes read back as zeros. `ring.rs`'s torn
@@ -476,7 +502,8 @@ impl Ring {
         if outran && !writes {
             // It cannot be cut, and a chunk written past it would leave its old strides to be read as this
             // ring's after another restart: nothing of it is recovered.
-            return ring;
+            let e = std::io::Error::other("the pack is short of the journal and cannot be cut");
+            return Self::blind(retain, dir, Layout::Pack, &e);
         }
         if outran {
             // The pack stops short of the journal's first byte: a chunk the journal had advanced

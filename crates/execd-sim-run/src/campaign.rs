@@ -579,6 +579,8 @@ const UNREACHED: &[(&str, &[&str])] = &[
             "recover.job",
             "recover.loaded",
             "recover.saved",
+            "ring.stat",
+            "spool.open",
         ],
     ),
     (

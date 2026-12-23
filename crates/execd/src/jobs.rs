@@ -4864,9 +4864,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 keeper = None;
             }
         }
-        let rebuilt = spool
-            .as_ref()
-            .map(|sp| rebuild(ctx, sp, retain).map_or_else(|| restart_cold(ctx, sp, retain), Ok));
+        let rebuilt = spool.as_ref().map(|sp| {
+            let mut unseen = false;
+            rebuild(ctx, sp, retain, &mut unseen)
+                .map_or_else(|| restart_cold(ctx, sp, retain, unseen), Ok)
+        });
         // A job whose output the previous execd dropped keeps its offsets, so a client's reads never
         // go backwards; one whose spool the ledger still names is rebuilt from it; anything else
         // starts empty (S2).
@@ -4899,9 +4901,10 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 Times::memory(),
             ),
         };
-        if let Some(sp) = &spool {
-            adopted.push(sp.dir().to_path_buf());
-        }
+        // What the ledger names is never swept, opened or not, and the job's row goes on naming it.
+        let spool_dir = e.spool.as_ref().filter(|_| kernel::keeps_spool(how));
+        let spool_dir = spool_dir.map(std::path::PathBuf::from);
+        adopted.extend(spool_dir.clone());
         let (tail, journal) = match tail {
             Some((t, j)) => (Some(t), Some(j)),
             None => (None, None),
@@ -4939,7 +4942,6 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // `lost` is kept (the files are not read again, at this restart or the next), and adds to the
         // output's end only where nothing else says the loss: told twice, one read does not reach the end.
         let past_end = if based_past { 0 } else { lost };
-        let spool_dir = spool.as_ref().map(|s| s.dir().to_path_buf());
         // The end is told only with its final offset. A keeper that has not answered, or bytes in the files
         // past what was read, leave it open: it is withheld until the last read below. Never read here: the
         // server is not up yet.
@@ -5129,7 +5131,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     }
     // A spool no job in the table owns (its job ended, or was removed, before the restart, or whose
     // output the retention dropped after the ledger named it and before it was unlinked).
-    if ctx.jobs.ledger.enabled() {
+    if ctx.jobs.ledger.unparsed() {
+        crate::log_error!(
+            "the jobs ledger was not read: every spool is kept until a start reads one"
+        );
+    } else if ctx.jobs.ledger.enabled() {
         let keep: Vec<&Path> = adopted.iter().map(std::path::PathBuf::as_path).collect();
         Spool::retain(base, &keep);
     }
@@ -5154,7 +5160,12 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
 /// byte before and after, and no byte is served twice. `None` (no journal, or one that does not
 /// agree with the chunks): the job's output is read from what the files still hold and the ring
 /// starts after a gap.
-fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Journal, Times)> {
+fn rebuild(
+    ctx: &Arc<Ctx>,
+    sp: &Spool,
+    retain: usize,
+    unseen: &mut bool,
+) -> Option<(Ring, Tail, Journal, Times)> {
     let (start, pieces) = Journal::load(&sp.access())?;
     let skew = Journal::skew(&sp.access())?;
     let from = start[0].checked_add(start[1])?.checked_add(skew)?;
@@ -5172,6 +5183,10 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
     }
     let mut ring =
         Ring::recover(retain, sp.ring_dir(), from, ctx.ring_layout()).holding(sp.guard());
+    if ring.unseen() {
+        *unseen = true;
+        return None;
+    }
     // Chunks a crash left ahead of the journal go: their bytes are still in the files.
     let chunk_end = kernel::chunks_kept(ring.end(), from, total);
     if !ring.settle(chunk_end) {
@@ -5220,6 +5235,7 @@ fn restart_cold(
     ctx: &Arc<Ctx>,
     sp: &Spool,
     retain: usize,
+    unseen: bool,
 ) -> Result<(Ring, Tail, Journal, Times), u64> {
     crate::log_warn!(
         "a job's journal is missing or does not agree with its chunks; its output restarts with a gap dir={}",
@@ -5246,9 +5262,21 @@ fn restart_cold(
         base
     };
     // The old journal goes before anything changes: a crash from here on finds none, and comes back here.
-    Journal::remove(&dir).map_err(fail)?;
-    let mark = sp.dir().file_name().and_then(|n| n.to_str());
-    crate::spool::remove_tree(&sp.ring_dir(), mark.unwrap_or("-"));
+    if unseen {
+        // What could not be looked at is not deleted: it stays under another name until the job is removed, so
+        // nothing of it is read at a wrong offset.
+        let aside = dir.join(format!("ring.unread-{base:x}"));
+        std::fs::rename(sp.ring_dir(), &aside).map_err(fail)?;
+        Journal::set_aside(&dir, &aside).map_err(fail)?;
+        crate::log_error!(
+            "a job's kept output below offset {base} is lost to readers: a gap; its files are kept in {}",
+            aside.display()
+        );
+    } else {
+        Journal::remove(&dir).map_err(fail)?;
+        let mark = sp.dir().file_name().and_then(|n| n.to_str());
+        crate::spool::remove_tree(&sp.ring_dir(), mark.unwrap_or("-"));
+    }
     Journal::set_skew(&dir, base.saturating_sub(at[0].saturating_add(at[1]))).map_err(fail)?;
     let journal = Journal::resume(&dir, sp.guard(), at, Vec::new(), 0).map_err(fail)?;
     let ring = Ring::cold(
