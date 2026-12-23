@@ -109,13 +109,7 @@ jobs:
       fail-fast: false
       matrix:
         # `rest` is the complement, so a new crate lands there. cache-warm.yml builds the same three.
-        include:
-          - area: gateway
-            packages: -p beyond-gateway
-          - area: agent
-            packages: -p beyond-agent
-          - area: rest
-            packages: --workspace --exclude beyond-gateway --exclude beyond-agent
+        area: [gateway, agent, rest]
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -127,7 +121,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - run: cargo nextest archive ${{ matrix.packages }} --locked --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst"
+      - run: |
+          targets=$(python3 -I .github/scripts/archive-targets.py ${{ matrix.area }})
+          cargo nextest archive $targets --locked --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst"
         timeout-minutes: 20
       # Already zstd-compressed: level 0 skips a second, useless pass over it.
       - uses: actions/upload-artifact@v4
@@ -168,7 +164,7 @@ jobs:
       matrix:
         include:
           - name: gateway-unit
-            archive: gateway
+            archive: rest
             filter: package(beyond-gateway) and kind(lib)
             extra: ""
           - name: gateway-e2e
@@ -183,7 +179,7 @@ jobs:
           # will localize it inside the package, and each piece is small enough to stand a materially
           # better chance of simply passing.
           - name: agent-lib
-            archive: agent
+            archive: rest
             filter: package(beyond-agent) and (kind(lib) or kind(bin))
             extra: ""
           # Same agent-lib filter with QuickJS linked, plus the Code Mode eval harness (catalog
@@ -244,12 +240,18 @@ jobs:
             archive: rest
             filter: not (package(beyond-gateway) or package(beyond-agent) or package(beyond-execd))
             extra: ""
-          # execd's suite, its own shard: it was two thirds of workspace-rest's time. job_model is not
+          # execd's suite, on two shards of its own: it was two thirds of workspace-rest's time. job_model is not
           # here: it runs optimized in `execd models` (see there).
-          - name: execd
+          - name: execd-1
             archive: rest
             filter: package(beyond-execd) and not binary(=job_model)
             extra: ""
+            partition: --partition count:1/2
+          - name: execd-2
+            archive: rest
+            filter: package(beyond-execd) and not binary(=job_model)
+            extra: ""
+            partition: --partition count:2/2
           # The remote-exec path against a **real, isolated target**, not a mock. Every other test of
           # it runs commands on the same machine, which proves the wiring and nothing about a
           # genuinely separate filesystem. Alpine is deliberate: it is busybox, whose `grep` has no
@@ -393,7 +395,7 @@ jobs:
             -p MemoryMax=8G -p MemorySwapMax=0 -p TasksMax=4096 -p RuntimeMaxSec=11min \
             -p StandardInput=null -p StandardOutput=append:"$LOG" -p StandardError=append:"$LOG" \
             "${env_args[@]}" \
-            "$(command -v cargo)" nextest run "${run[@]}" --profile ci -E '${{ matrix.filter }}'
+            "$(command -v cargo)" nextest run "${run[@]}" --profile ci ${{ matrix.partition }} -E '${{ matrix.filter }}'
           status=$?
           echo "--- last 200 lines of the log file ---"
           tail -200 "$LOG"
@@ -453,9 +455,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { shard: 1, runs: 2 }
-          - { shard: 2, runs: 2 }
-          - { shard: 3, runs: 1 }
+          - {shard: 1, runs: 2}
+          - {shard: 2, runs: 2}
+          - {shard: 3, runs: 1}
     env:
       STRESS_FILTER: >-
         package(beyond-gateway) and (binary(=claims_reliability) or binary(reliability_*) or binary(billing_*) or binary(=claims_billing) or binary(=claims_billing_integrity) or binary(=cancellation) or binary(=cut_short) or binary(=claims_streaming) or binary(=capture) or binary(=tenant_concurrency) or (kind(lib) and test(capture_sink::))) and not test(=rss_plateaus_under_sustained_load_and_large_bodies)

@@ -2544,12 +2544,12 @@ fn faithful_terminal() {
 /// Regression (J9, found by this model in the code before it): a stream looked its job up by
 /// `(scope, id)` on every frame, so a stream attached to a removed job went on with a later job
 /// of the same id and its disconnect killed that job. It now goes on only with the job it attached
-/// to: after a removal and a restart of its id, the REUSE run has no such state.
+/// to: after a removal and a restart of its id, the REUSE run has no such state. [`faithful_reuse`] is
+/// that run and checks every property; here, only that J9 is still one of them.
 #[test]
 fn a_stream_never_follows_a_successor() {
-    let checker = whole(REUSE);
     let name = "J9: a stream follows the job it attached to, not a later job of its id";
-    assert!(checker.discovery(name).is_none(), "J9 is red");
+    assert!(REUSE.properties().iter().any(|p| p.name == name));
     // The kernel's rule, on its own: a lookup that finds another job finds nothing.
     assert_eq!(
         kernel::bound(Some(2usize), false).filter(|_| !cfg!(feature = "mut_stream_follows_key")),

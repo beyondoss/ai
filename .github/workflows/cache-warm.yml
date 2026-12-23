@@ -58,13 +58,10 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         with:
           tool: nextest
-      # The three archive builds of ci.yml's `archive` job, minus the archive. Each selects its own
-      # packages, so each can unify dependency features differently.
+      # The archive build of ci.yml's `archive` jobs, minus the archive. They narrow targets, not
+      # packages, so the whole workspace builds the same dependencies.
       - if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          cargo nextest run -p beyond-gateway --locked --profile ci --no-run
-          cargo nextest run -p beyond-agent --locked --profile ci --no-run
-          cargo nextest run --workspace --exclude beyond-gateway --exclude beyond-agent --locked --profile ci --no-run
+        run: cargo nextest run --workspace --locked --profile ci --no-run
   clippy:
     name: warm (clippy)
     runs-on: ubuntu-24.04
