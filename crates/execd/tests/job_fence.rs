@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
+use support::points::Points;
 
 const SCOPE: &str = "fence";
 
@@ -387,4 +388,58 @@ async fn a_probe_an_execd_could_not_remove_goes_at_the_next_start() {
     }
     sudo(&["rmdir", parent.to_str().unwrap()]);
     assert!(!left, "the stale probe is still there");
+}
+
+/// The directory execd said it could not remove, once it has.
+async fn left_behind(e: &Execd) -> PathBuf {
+    let said = || {
+        let log = e.log();
+        let line = log
+            .lines()
+            .find(|l| l.contains("cannot remove a job's cgroup"))?;
+        let dir = line.split(" dir=").nth(1)?.split(": ").next()?;
+        Some(PathBuf::from(dir))
+    };
+    until("execd to say it left a cgroup", || said().is_some()).await;
+    said().unwrap()
+}
+
+/// A job ends while every `rmdir` is refused, then another ends once they are not: the first job's cgroup
+/// goes with it. A restart is not needed.
+#[tokio::test]
+async fn a_cgroup_a_refused_rmdir_left_goes_when_another_job_ends() {
+    let points = Points::new();
+    points.fail("cgroup.rmdir", nix::libc::EBUSY);
+    let e = Execd::start_as_root(&[], &[points.env()]);
+    start(&e, "one", "true").await;
+    until_ended(&e, "one", Duration::from_secs(10)).await;
+    let left = left_behind(&e).await;
+    assert!(left.exists());
+    points.clear();
+    start(&e, "two", "true").await;
+    until("the first job's cgroup to go", || !left.exists()).await;
+}
+
+/// What execd no longer keeps track of, the next start finds: the same ledger, so the same owner.
+#[tokio::test]
+async fn a_cgroup_a_refused_rmdir_left_goes_at_the_next_start() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        state.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o777),
+    )
+    .unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let points = Points::new();
+    points.fail("cgroup.rmdir", nix::libc::EBUSY);
+    let first = Execd::start_as_root(&settings, &[points.env()]);
+    start(&first, "one", "true").await;
+    until_ended(&first, "one", Duration::from_secs(10)).await;
+    let left = left_behind(&first).await;
+    sudo(&["kill", "-KILL", &first.pid().to_string()]);
+    drop(first);
+    assert!(left.exists());
+    let _second = root(&settings);
+    until("the next start to remove it", || !left.exists()).await;
 }

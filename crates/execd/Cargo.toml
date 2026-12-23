@@ -627,6 +627,7 @@ mut_job_holds_spool = [] # a job's output goes straight to its spool files, whic
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)
+mut_cgroup_left_for_good = [] # a cgroup that could not be removed is not tried again until a restart (`fence.rs`)
 mut_ledger_never_folds = [] # the log is never folded back into the table: it grows without bound
 mut_ledger_trusts_checksum = [] # a record is applied whether or not its checksum matches
 mut_ledger_ignores_base = [] # a log is applied to whatever table is there, not the one it names
