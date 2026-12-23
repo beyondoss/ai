@@ -49,6 +49,10 @@ pub(crate) const READ_FAILED: &str = "read_failed";
 /// A reader's sink.
 pub(crate) trait Answer: Send + 'static {
     fn entry(&mut self, e: &Entry<'_>);
+    /// `false`: the sink counts lines and shows none, so no time text and no `level` or `message` is made for them.
+    fn shows(&self) -> bool {
+        true
+    }
     fn commit(&mut self, c: Commit);
     fn fail(&mut self, f: Failure);
     /// The bytes written since the last [`Answer::hand`].

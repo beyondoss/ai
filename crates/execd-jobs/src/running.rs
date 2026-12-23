@@ -170,20 +170,25 @@ pub fn claim(want: u64, default: u64, others: u64, total: u64) -> (r: Claim)
     }
 }
 
-/// The retention a running job's ring is given: what it wants while the level allows it (the ring then keeps at
-/// least that, and under a `chunk` more), else so much that the ring keeps no more than the level (nothing but
-/// its unfinished chunk, when the level is under a chunk). See `execd_ring::evict`.
-pub fn ring_retain(want: u64, level: u64, chunk: u64) -> (r: u64)
+/// The text a running job's writer is told to keep: what it wants while the level allows it, else so much that the
+/// log keeps no more than the level. The writer keeps at least what it is told and under a `segment` more
+/// (`execd_log::retire`, L1), so under a level that `segment` comes off first; when the level is under a segment
+/// the writer is told nothing, and keeps its newest segment alone.
+pub fn level_retain(want: u64, level: u64, segment: u64) -> (r: u64)
     requires
-        chunk > 0,
+        segment > 0,
     ensures
         level >= want ==> r == want,
-        level < want ==> r as int == if level + 1 >= chunk { level + 1 - chunk } else { 0 },
+        // Told this, "under `r + segment`" is at most the level.
+        level < want && level + 1 >= segment ==> r + segment == level + 1,
+        level < want && level + 1 < segment ==> r == 0,
 {
     if level >= want {
         want
-    } else if level >= chunk - 1 {
-        level - (chunk - 1)
+    } else if cfg!(feature = "mut_level_forgets_segment") {
+        level
+    } else if level >= segment - 1 {
+        level - (segment - 1)
     } else {
         0
     }
@@ -235,10 +240,11 @@ mod tests {
         assert_eq!(claim(1000, 8, 1000, 0), Claim::Fits);
     }
 
+    /// `mut_level_forgets_segment`: a job over the level is told a segment less, so what it keeps is within it.
     #[test]
     fn a_shrunk_job_keeps_no_more_than_the_level() {
-        assert_eq!(ring_retain(8, 8, 4), 8);
-        assert_eq!(ring_retain(80, 10, 4), 7);
-        assert_eq!(ring_retain(80, 2, 4), 0);
+        assert_eq!(level_retain(8, 8, 4), 8);
+        assert_eq!(level_retain(80, 10, 4), 7);
+        assert_eq!(level_retain(80, 2, 4), 0);
     }
 }

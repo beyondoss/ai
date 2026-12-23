@@ -39,6 +39,8 @@ pub(crate) struct Doc<'a> {
     text: Cow<'a, str>,
     meta: Meta<'a>,
     map: Option<Map<String, Value>>,
+    /// The line's text was not read; its `level`, when known.
+    unread: Option<Option<&'a str>>,
 }
 
 impl<'a> Doc<'a> {
@@ -50,6 +52,17 @@ impl<'a> Doc<'a> {
             text,
             meta: *meta,
             map,
+            unread: None,
+        }
+    }
+
+    /// A line known by its facts and `level` only: it has no `message` or other field.
+    pub(crate) fn unread(meta: &Meta<'a>, level: Option<&'a str>) -> Doc<'a> {
+        Doc {
+            text: Cow::Borrowed(""),
+            meta: *meta,
+            map: None,
+            unread: Some(level),
         }
     }
 
@@ -60,7 +73,11 @@ impl<'a> Doc<'a> {
             "stream" => text(self.meta.stream),
             "run" => pick(&Scalar::Run(self.meta.run)),
             "timestamp" => pick(&Scalar::Time(self.meta.time_ms)),
-            "level" => text(&level_of(self.map.as_ref()?)?),
+            "level" => match self.unread {
+                Some(level) => text(level?),
+                None => text(&level_of(self.map.as_ref()?)?),
+            },
+            "message" if self.unread.is_some() => None,
             "message" => match &self.map {
                 Some(map) => text(&message_of(map)?),
                 None => text(&self.text),

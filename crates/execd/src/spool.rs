@@ -1,15 +1,7 @@
-//! Where a job's retained output lives: chunk files under a directory only execd can enter.
-//!
-//! A kept job's last 8 MiB of output would be anonymous memory, which cannot be reclaimed without
-//! swap; as files in a disk-backed directory it is page cache, which can. The layout is
-//! `<base>/execd-jobs-<uid>-<pid>-<random>/<job number>/<chunk index>`, where a chunk is the 64 KiB
-//! at offset `index * 64 KiB` of the job's output.
-//!
-//! **Bounds.** On disk, at most the job's retention plus one chunk per job; each chunk file is
-//! deleted when its bytes are evicted, a job's directory when the job is dropped, and the whole
-//! directory when the server shuts down or is dropped. With a ledger the spools are not here but in
-//! `<base>/execd-spool-<tag>/<mark>/`, which outlives the server so a restart finds them. In memory, a job holds a path and at most
-//! one unfinished chunk.
+//! Where a job's retained output lives: its log, in a directory only execd can enter,
+//! `<base>/execd-jobs-<uid>-<pid>-<random>/<mark>/`. With a ledger it is `<base>/execd-spool-<tag>/<mark>/`,
+//! which outlives the server so a restart finds it. A job's directory goes when the job is dropped, the whole
+//! directory when the server shuts down or is dropped.
 //!
 //! **Safety.** The directories are created `0700` and the files `0600`, each with `create_new`
 //! (`O_EXCL`) and `O_NOFOLLOW`, and a job's directory is named by a counter, never by anything a
@@ -20,24 +12,17 @@
 //! **Stale directories.** At startup, a directory in the base that is named like this, is a real
 //! directory (not a link), belongs to the same uid, and names a pid that no longer exists is
 //! removed. Nothing else is touched.
-//!
-//! **Punching.** Two things return what execd has read to the filesystem: the tail punches a spool
-//! file's read prefix, and the ring punches an evicted chunk's stride in the pack
-//! ([`punch`]). A filesystem without `FALLOC_FL_PUNCH_HOLE` (NFS, SMB, some FUSE) must not be given
-//! the pack at all — its eviction would free nothing and the file would grow with the job's whole
-//! output — so the capability is probed once per directory ([`punch_hole_supported`]) and a server
-//! whose jobs directory cannot punch keeps one file per chunk.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
 use crate::fault::{self, At, Who};
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fstat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
-use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "execd-jobs-";
@@ -369,86 +354,6 @@ pub(crate) fn make_job_dir(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         r => r,
     }
-}
-
-/// Write a new chunk file: `0600`, never through a link, never over an existing file.
-pub(crate) fn write_chunk(path: &Path, data: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    let mut f = fault::io(At::RingCreate, Who::Path(path), || {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(path)
-    })?;
-    let wrote = fault::write_all(At::RingWrite, Who::Path(path), data, |b| f.write_all(b));
-    if wrote.is_err() {
-        // A refused write (the disk is full) leaves a short or empty file; left alone, one would
-        // pile up per chunk the job produces for as long as the disk stays full.
-        drop(f);
-        let _ = fault::io(At::RingUnlink, Who::Path(path), || fs::remove_file(path));
-    }
-    wrote
-}
-
-/// Read up to `buf.len()` bytes of a chunk file from `pos`.
-pub(crate) fn read_chunk(path: &Path, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
-    let f: File = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-    f.read_at(buf, pos)
-}
-
-/// Open (or make) the one file a job's chunks live in: `0600`, never through a link, read and
-/// write (`read` is what serves a byte and `write` is what eviction punches).
-pub(crate) fn open_pack(path: &Path) -> io::Result<File> {
-    fault::io(At::RingCreate, Who::Path(path), || {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-            .open(path)
-    })
-}
-
-/// Open a pack file a previous execd wrote, to read it: never through a link. Nothing is created:
-/// a pack that is not there is not this job's.
-pub(crate) fn open_pack_ro(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)
-}
-
-/// Write `data` at `at`, all of it. A short write is an error: the caller treats a chunk it could
-/// not write whole as one the disk refused, which reads back as a gap.
-pub(crate) fn write_at(f: &File, at: u64, data: &[u8]) -> io::Result<()> {
-    fault::write_all(At::RingWrite, Who::Execd, data, |b| f.write_all_at(b, at))
-}
-
-/// Read up to `buf.len()` bytes of `f` from `at`.
-pub(crate) fn read_at(f: &File, at: u64, buf: &mut [u8]) -> io::Result<usize> {
-    f.read_at(buf, at)
-}
-
-/// Return `[at, at+len)` of `f` to the filesystem as a hole, its length unchanged: the bytes read
-/// back as zeros, and the blocks are free.
-pub(crate) fn punch(f: &File, at: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    nix::fcntl::fallocate(
-        f.as_fd(),
-        nix::fcntl::FallocateFlags::FALLOC_FL_PUNCH_HOLE
-            | nix::fcntl::FallocateFlags::FALLOC_FL_KEEP_SIZE,
-        i64::try_from(at).map_err(io::Error::other)?,
-        i64::try_from(len).map_err(io::Error::other)?,
-    )
-    .map_err(io::Error::from)
 }
 
 #[cfg(test)]

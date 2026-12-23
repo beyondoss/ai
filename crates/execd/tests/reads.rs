@@ -84,7 +84,7 @@ async fn hang(
 }
 
 /// With one job's read hung: another job's output is read, a command runs, a running job is stopped, and the
-/// signal ends execd in its time (`mut_read_on_runtime_pool`: the runtime's end waits for the read).
+/// signal ends execd in its time.
 async fn goes_on_and_ends(signal: nix::sys::signal::Signal) -> (Execd, i32) {
     let points = Points::new();
     let mut execd = Execd::start(&[], &[points.env()]);

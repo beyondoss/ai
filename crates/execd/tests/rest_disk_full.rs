@@ -67,6 +67,15 @@ impl Disk {
         }
     }
 
+    fn read_only(&self) {
+        let ok = Command::new("sudo")
+            .args(["-n", "mount", "-o", "remount,ro"])
+            .arg(self.path())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "`sudo -n mount -o remount,ro` failed");
+    }
+
     /// What is on the disk besides the fillers.
     fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.path())
@@ -162,6 +171,23 @@ async fn put_archive_on_a_full_disk_is_507_and_leaves_no_stage() {
     assert_error(&a, 507, "disk_full");
     assert!(!t.exists());
     assert_eq!(disk.names(), Vec::<String>::new(), "no stage is left");
+}
+
+/// The stage goes beside the target, here above the mount: the refusal has to be the target's.
+#[tokio::test]
+async fn put_archive_to_a_read_only_disk_says_read_only() {
+    let disk = Disk::mount(256, 1024);
+    let e = Execd::start(&[], &[]);
+    let r = Rest::new(e.addr.into(), None);
+    disk.read_only();
+    for target in [disk.path().to_path_buf(), disk.path().join("out")] {
+        let a = r
+            .call("PUT", &archive(&target), &[], &tar_of_file("x", 1))
+            .await;
+        assert_error(&a, 403, "permission_denied");
+        assert_eq!(a.json()["error"]["message"], "read-only file system");
+    }
+    assert_eq!(disk.names(), Vec::<String>::new());
 }
 
 #[tokio::test]
