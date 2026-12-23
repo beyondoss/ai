@@ -18,9 +18,10 @@ use support::http::post;
 use support::points::Points;
 use support::rest::{Rest, assert_error, assert_error_with};
 
-/// What a cursor at byte 1,000 has lost when the last 8 MiB begin at byte 351,000 or so: at least 256 KiB less than
-/// that, a segment, and no more than to the line after it.
-const LOST_BY_700K: std::ops::RangeInclusive<u64> = 70_000..=350_200;
+/// What a cursor at byte 1,000 has lost when the last 8 MiB begin at byte 351,000 or so: no more than to the line
+/// after that, and at least a segment less. A segment is finished once it is 256 KiB long, so it holds up to 256 KiB
+/// and one record of 64 KiB.
+const LOST_BY_700K: std::ops::RangeInclusive<u64> = 22_000..=350_200;
 
 async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
     let r = post(
@@ -925,9 +926,10 @@ async fn a_held_cursor_gets_past_its_gap_whatever_happens_meanwhile() {
             OtherStream => assert_eq!((bytes, lap), (Some(9_000_000), vec![9_001_000])),
             // Nothing the query takes is left: the gap still ends at the first line held.
             Query => {
-                // The last 8 MiB begin at byte 612,397: the loss ends at a segment's start below that.
+                // The last 8 MiB begin at byte 612,397: the loss ends at a segment's start, less than a segment (up to
+                // 256 KiB and a 64 KiB record, as the reads of the pipe fell) below that.
                 let lost = bytes.expect("a count");
-                assert!((340_000..=611_500).contains(&lost), "{lost}");
+                assert!((283_000..=611_500).contains(&lost), "{lost}");
                 assert_eq!(lap, Vec::<u64>::new());
             }
             Ends | Restarts => {
