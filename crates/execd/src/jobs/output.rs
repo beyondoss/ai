@@ -74,6 +74,8 @@ pub(crate) struct LogAt {
 /// How far apart the places kept are, and how many: a read walks at most about this far to its offset.
 const NEAR: u64 = 8 * 1024;
 const PLACES: usize = 40;
+/// How many segments' first offsets a request keeps: 64 MiB of log.
+const STARTS_MAX: usize = 256;
 
 /// What reads of a job's log have found, so that the next need not look for it again: records to begin at,
 /// ascending by offset, and, while the job runs and is read, its newest segment held open. Under a lock of its
@@ -85,6 +87,9 @@ struct Warm {
     /// While a request has it [`Pin`]ned: the older segment last read, so that a search going through a segment
     /// opens it once and reads it on the runtime. A search takes one direction, so one is enough.
     older: Option<Held>,
+    /// While pinned: `(number, first offset)` of segments the requests have seen, so that a read below them
+    /// lists nothing ([`Reader::below`]).
+    starts: Vec<(u64, u64)>,
     /// Somebody read since the follower's last look.
     read: bool,
     /// The job writes no more, or is being removed: nothing is held again, except while a request has it
@@ -104,6 +109,7 @@ impl Drop for Pin {
         warm.pins -= 1;
         if warm.pins == 0 {
             warm.older = None;
+            warm.starts = Vec::new();
             if warm.ended {
                 warm.held = None;
             }
@@ -326,12 +332,20 @@ fn read_log(
     if max == 0 {
         return Ok(w);
     }
-    let mut reader = Reader::new();
+    let (mut reader, mut listed) = (Reader::new(), Reader::new());
     let at_place = place.take().filter(|p| p.off == offset && !upto.ended);
     let near = locked(&at.warm).near(offset);
-    let mut log = match at_place {
-        Some(p) => reader.follow(&at.dir, p)?,
-        None => reader.open(&at.dir, || Ok(upto.ended.then_some(upto.end)))?,
+    let mut starts = locked(&at.warm).starts.clone();
+    // As far as this read can go: its window, and in whole records the one that ends it.
+    let reach = (max as u64).saturating_add(RECORD_MAX as u64);
+    let known = match at_place {
+        Some(_) => None,
+        None => reader.below(&at.dir, &mut starts, offset, reach)?,
+    };
+    let mut log = match (known, at_place) {
+        (Some(log), _) => log,
+        (None, Some(p)) => Reader::follow(&mut listed, &at.dir, p)?,
+        (None, None) => Reader::open(&mut listed, &at.dir, || Ok(upto.ended.then_some(upto.end)))?,
     };
     let from = at_place.unwrap_or_else(|| match near {
         Some(h) => Place::seeded(offset, h),
@@ -343,10 +357,15 @@ fn read_log(
     let whole = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed)?;
     *place = whole.then(|| cursor.place());
     let older = cursor.older_held();
+    cursor.add_starts(&mut starts);
     let mut warm = locked(&at.warm);
     passed.into_iter().for_each(|h| warm.note(h));
     if warm.pins > 0 {
         warm.older = older.or_else(|| warm.older.take());
+        if starts.len() > STARTS_MAX {
+            starts.drain(..starts.len() - STARTS_MAX);
+        }
+        warm.starts = starts;
     }
     drop(warm);
     if let Some(held) = newest {

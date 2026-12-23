@@ -466,6 +466,30 @@ async fn a_search_reads_a_record_once_each_way() {
     assert!(read < (kib as u64) * 5 / 2, "{read} KiB read of {kib}");
 }
 
+/// The segments below one a search has seen are written no more: going back through them it finds each by its
+/// neighbour, and lists and searches for none. `mut_log_lists_each_read`: every read a thread makes lists the log
+/// and opens its way to the segment.
+#[tokio::test]
+async fn a_search_finds_an_older_segment_without_a_listing() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let kib = 6 << 10;
+    printed(a, "big", kib).await;
+    let rest = Rest::new(a, None);
+    let before = points.count("log.open");
+    let r = rest
+        .call("GET", "/v1/logs?scope=s&query=absent", &[], b"")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let opened = points.count("log.open") - before;
+    let segments = kib / 256;
+    assert!(
+        opened < segments * 8,
+        "{opened} opens of {segments} segments"
+    );
+}
+
 /// A read made on the runtime that the disk refuses is the caller's error, as one made on a thread is: only a read
 /// the page cache does not hold goes on to a thread (`mut_log_nowait_swallowed`: it is read again, and answers 200).
 #[tokio::test]
