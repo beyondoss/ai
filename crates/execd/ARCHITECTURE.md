@@ -1703,7 +1703,9 @@ chunks, then its row as ended); the stop waits for those and syncs only the ledg
 that does not say ended. Its output is what the spool and the pipes' keeper hold: the next execd reads it to the end and
 syncs it, and bytes that nothing holds any more are served as a gap (`lost`), never silently missing. Cut off at any moment, the ledger is one the next
 start reads: every row written after the kills is marked `halted`, and the next execd adopts none of them, on any boot, so it
-signals no reused pid (`execd_jobs::alive_in_boot`). A job whose end is not in its row is lost (`-1`), never running. A row
+signals no reused pid (`execd_jobs::alive_in_boot`). A job whose end is not in its row has
+the status left in its spool, else the lost one (`-1`), and is never listed running: while the next execd still reads its
+output its row says `exited` ("Its end is told with its final offset"). A row
 whose output was not synced in time says so as at any end ("What a machine crash keeps"): the same boot keeps its status, another
 boot says lost. A process that survived `SIGKILL` (stuck in the kernel) is not adopted either.
 

@@ -1432,14 +1432,25 @@ pub open spec fn keeper_status(k: Keeper) -> Option<(i32, Option<i32>)> {
 
 /// R6: the shell status of a job this execd did not wait for: what its row saved, else what the process
 /// that started it left in the job's spool, else none, and only then is it lost.
-pub fn adopted_status(row: Option<(i32, Option<i32>)>, left: Option<(i32, Option<i32>)>) -> (r: Option<(i32, Option<i32>)>)
+///
+/// S6: a job a stop of execd killed (`stopped`) with no status anywhere has the lost one from the start: it is
+/// never said to be running, even while its end is withheld for output still to be read (D1).
+pub fn adopted_status(row: Option<(i32, Option<i32>)>, left: Option<(i32, Option<i32>)>, stopped: bool) -> (r: Option<(i32, Option<i32>)>)
     ensures
         row is Some ==> r == row,
-        row is None ==> r == left,
+        row is None && left is Some ==> r == left,
+        row is None && left is None && stopped ==> r == Some((LOST_CODE, None::<i32>)),
+        row is None && left is None && !stopped ==> r is None,
 {
     match row {
         Some(s) => Some(s),
-        None => if cfg!(feature = "mut_adopted_status_lost") { None } else { left },
+        None => {
+            let left = if cfg!(feature = "mut_adopted_status_lost") { None } else { left };
+            match left {
+                Some(s) => Some(s),
+                None => if stopped { Some((LOST_CODE, None)) } else { None },
+            }
+        },
     }
 }
 
@@ -4016,14 +4027,22 @@ mod adopted_status_tests {
     use super::adopted_status;
 
     /// R6 (red under `mut_adopted_status_lost`): what the job's parent left is the job's status where the row
-    /// has none; the row's own stands before it; with neither, none.
+    /// has none; the row's own stands before it; with neither, none, or the lost one
+    /// for a job a stop killed.
     #[test]
     fn a_status_left_in_the_spool_is_the_jobs() {
-        assert_eq!(adopted_status(None, Some((7, None))), Some((7, None)));
         assert_eq!(
-            adopted_status(Some((3, None)), Some((7, None))),
+            adopted_status(None, Some((7, None)), false),
+            Some((7, None))
+        );
+        assert_eq!(
+            adopted_status(Some((3, None)), Some((7, None)), true),
             Some((3, None))
         );
-        assert_eq!(adopted_status(None, None), None);
+        assert_eq!(adopted_status(None, None, false), None);
+        assert_eq!(
+            adopted_status(None, None, true),
+            Some((super::LOST_CODE, None))
+        );
     }
 }

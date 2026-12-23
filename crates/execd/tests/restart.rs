@@ -502,7 +502,7 @@ async fn a_sigterm_to_execd_ends_every_job_even_with_a_ledger() {
     }
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    assert_eq!(state_of(a2, "live").await.unwrap().0, "ended");
+    until(a2, "live", "ended").await;
 }
 
 /// `SIGTERM` `execd` and wait for it to exit, `SIGKILL` it after `patience` (what a sandbox's supervisor does).
@@ -541,6 +541,22 @@ async fn start_named(a: SocketAddr, id: &str, name: &str, script: &str, hold: bo
     } else {
         let r = post(a, &[], &body).await;
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+}
+
+/// The scope's rows once every one says `ended`. A row a restart finds over says `exited` until execd has read
+/// the last of its output, so that an end is never told before the output it ends (D1); it never says `running`.
+async fn all_ended(a: SocketAddr) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let listed = job(a, json!({"op":"list","scope":"s"})).await;
+        let rows = listed["jobs"].as_array().unwrap();
+        assert!(rows.iter().all(|j| j["state"] != "running"), "{listed}");
+        if rows.iter().all(|j| j["state"] == "ended") {
+            return rows.clone();
+        }
+        assert!(Instant::now() < deadline, "not all ended: {listed}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -618,6 +634,7 @@ async fn a_stops_jobs_and_their_output_are_read_after_it() {
     assert!(!entries.iter().any(|e| e["type"] == "gap"), "{entries:?}");
     assert_eq!(exit_of(&entries, "done")["code"], 4);
     assert_eq!(exit_of(&entries, "web")["signal"], 15);
+    all_ended(a2).await;
     assert_eq!(state_of(a2, "a").await.unwrap(), ("ended".into(), json!(4)));
     assert_eq!(
         state_of(a2, "b").await.unwrap(),
@@ -637,6 +654,67 @@ async fn a_stops_jobs_and_their_output_are_read_after_it() {
             .clone()
     };
     assert_eq!((run("b"), run("d")), (json!(1), json!(2)));
+}
+
+/// S6, the output still unread when the next execd answers: a stopped job's row says `exited` with the status
+/// its shell left, or with the lost one where none was left, never `running`; it says `ended` once the output is
+/// read, and every line is there.
+#[tokio::test]
+async fn a_stopped_job_is_not_running_while_its_output_is_read() {
+    for status_left in [true, false] {
+        let state = tempfile::tempdir().unwrap();
+        let jobs = tempfile::tempdir().unwrap();
+        let s = state.path().join("ledger");
+        let settings = [
+            ("EXECD_STATE_DIR", s.to_str().unwrap()),
+            ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
+            // A held point holds its thread.
+            ("EXECD_WORKER_THREADS", "8"),
+        ];
+        let points = Points::new();
+        let mut first = Execd::start(&settings, &[points.env()]);
+        let a1 = SocketAddr::V4(first.addr);
+        // Nothing is taken from the jobs' files, by this execd or the next, until the point is let go.
+        points.hold("tail.batch");
+        for i in 0..2 {
+            let script = "echo 1; echo 2; exec sleep 300";
+            start_named(a1, &format!("j{i}"), &format!("n{i}"), script, false).await;
+        }
+        points
+            .until("both tails to be held", |p| p.held("tail.batch") == 2)
+            .await;
+        term(&mut first, Duration::from_secs(10));
+        if !status_left {
+            let mut gone = 0;
+            for spools in std::fs::read_dir(jobs.path()).unwrap() {
+                for spool in std::fs::read_dir(spools.unwrap().path()).unwrap() {
+                    gone += u32::from(
+                        std::fs::remove_file(spool.unwrap().path().join("status")).is_ok(),
+                    );
+                }
+            }
+            assert_eq!(gone, 2, "the statuses the jobs left");
+        }
+        let second = Execd::start(&settings, &[points.env()]);
+        let a2 = SocketAddr::V4(second.addr);
+        let code = if status_left { 143 } else { -1 };
+        for i in 0..2 {
+            let row = state_of(a2, &format!("j{i}")).await.unwrap();
+            assert_eq!(
+                row,
+                ("exited".into(), json!(code)),
+                "status left: {status_left}"
+            );
+        }
+        points.release("tail.batch");
+        for row in all_ended(a2).await {
+            assert_eq!(row["code"], code, "{row}");
+        }
+        let entries = logs(a2).await;
+        for name in ["n0", "n1"] {
+            assert_eq!(lines(&entries, name), ["1", "2"], "{entries:?}");
+        }
+    }
 }
 
 /// S6 on a disk too slow for it: 64 jobs writing, every `fsync` slow. The stop is done inside the 5 s a
@@ -662,10 +740,8 @@ async fn a_stop_on_a_slow_disk_ends_in_time_and_loses_no_job() {
     assert!(took < Duration::from_secs(5), "SIGKILLed: {took:?}");
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    let listed = job(a2, json!({"op":"list","scope":"s"})).await;
-    let rows = listed["jobs"].as_array().unwrap();
+    let rows = all_ended(a2).await;
     assert_eq!(rows.len(), N, "{rows:?}");
-    assert!(rows.iter().all(|j| j["state"] == "ended"), "{rows:?}");
     let entries = logs(a2).await;
     for i in 0..N {
         let got = lines(&entries, &format!("n{i}"));
@@ -693,10 +769,8 @@ async fn a_stop_cut_off_by_a_kill_leaves_no_job_running() {
     term(&mut first, Duration::from_secs(1));
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    let listed = job(a2, json!({"op":"list","scope":"s"})).await;
-    let rows = listed["jobs"].as_array().unwrap();
-    assert_eq!(rows.len(), 8, "{listed}");
-    assert!(rows.iter().all(|j| j["state"] == "ended"), "{listed}");
+    let rows = all_ended(a2).await;
+    assert_eq!(rows.len(), 8, "{rows:?}");
 }
 
 /// S6, a start held past its admission while execd is told to stop: its row is one the stop sees, so whatever

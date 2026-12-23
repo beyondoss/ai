@@ -4833,8 +4833,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // R6: the row's status, else what the job's parent left in the spool (a terminal's is its keeper's
         // to say, below).
         let row = stands.then_some(e.code).flatten().map(|c| (c, e.signal));
-        let theirs = left.filter(|_| e.term.is_none() && e.pipes.is_some());
-        if let Some((code, signal)) = kernel::adopted_status(row, theirs) {
+        // A stopped job's keeper is not asked, so whatever was left is read here, a terminal's too.
+        let theirs = left.filter(|_| e.halted || (e.term.is_none() && e.pipes.is_some()));
+        if let Some((code, signal)) = kernel::adopted_status(row, theirs, e.halted) {
             kernel::step(&mut was, Ev::ShellExit { code, signal });
         }
         let (mut state, how, sweep) =
@@ -5411,7 +5412,8 @@ async fn supervise_adopted(
             kernel::Phase::Exited { code, signal, .. } => Some((code, signal)),
             _ => None,
         };
-        let (code, signal) = kernel::adopted_status(row, left).unwrap_or((kernel::LOST_CODE, None));
+        let (code, signal) =
+            kernel::adopted_status(row, left, false).unwrap_or((kernel::LOST_CODE, None));
         let act = kernel::step(
             &mut j.k,
             Ev::GroupEmpty {
