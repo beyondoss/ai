@@ -374,7 +374,12 @@ impl Src {
     /// The gap that has to go out before the first line ready on `stream`, when that line is past a loss not yet
     /// told. The keys put a gap before every line after its loss, so `Some` is a bug elsewhere; the loss is told
     /// either way, from where it began to this line when it was not entered yet.
+    #[inline]
     pub(super) fn gap_before(&mut self, stream: usize) -> Option<(Key, Option<u64>)> {
+        // Asked of every line written: nearly always there is no loss to tell.
+        if self.gap_from.is_none() && self.gaps.is_empty() {
+            return None;
+        }
         let (start, time) = self.ready[stream].front().map(|l| (l.start, l.ns))?;
         if self.lost(stream).is_none_or(|lost| start < lost) {
             return None;
