@@ -569,20 +569,12 @@ jobs:
             if git diff --no-renames --name-only "$base"...HEAD | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/(audit\.toml|config(\.toml)?)$|(^|/)rust-toolchain(\.toml)?$|(^|/)Dockerfile[^/]*$'; then
               deps=true
             fi
-            # execd's own code, its timing kernel, and the agent's side of the protocol it is
-            # verified against, and this workflow (an edit to the job runs the job).
-            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/(execd|execd-jobs|exec-notify)/|^crates/(sandbox/|agent/src/exec_endpoint)|^\.github/workflows/ci\.yml$'; then
-              execd=true
-            fi
-            # The sandbox clients: their SDKs and shared scenarios, the harness, the reference
-            # implementation of the file helpers, and execd (the backend they run against).
-            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^sdk/|^crates/sandbox|^crates/execd/|^crates/agent/src/(exec_endpoint|tools/fs/|tools/exec\.rs)|^crates/agent/tests/sdk_conformance|^\.github/workflows/ci\.yml$'; then
-              clients=true
-            fi
           fi
-          # execd, its kernels and its simulator, and this workflow.
-          if [ -n "${base:-}" ] && git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/execd[^/]*/|^crates/exec-notify/|^\.github/workflows/ci\.yml$'; then
-            sim=true
+          # execd, the simulation and the sandbox clients: from the crate graph, so a crate execd
+          # links cannot be missed (.github/scripts/affected.py).
+          if [ -n "${base:-}" ]; then
+            affected=$(git diff --no-renames --name-only "$base"...HEAD | python3 -I .github/scripts/affected.py)
+            eval "$affected"
           fi
           # The agent's MCP client and its apps bridge, the interop check itself, and this workflow.
           if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_apps_interop/|^\.github/workflows/ci\.yml$'; then
