@@ -46,6 +46,9 @@ def call(port, body, read_all=True, wait=None):
             data += d
             if not read_all or (wait and wait in data):
                 break
+            # A stream is chunked and the connection stays open after it: its last chunk ends the answer.
+            if b"transfer-encoding: chunked" in data.lower() and data.endswith(b"\r\n0\r\n\r\n"):
+                break
             if b"\r\n\r\n" in data and b"content-length" in data.lower():
                 head, _, rest = data.partition(b"\r\n\r\n")
                 n = int([l for l in head.lower().split(b"\r\n") if l.startswith(b"content-length")][0].split(b":")[1])
@@ -74,22 +77,23 @@ def get_logs(port, query):
 def logs(port, query):
     """One `GET /v1/logs` read that has to give lines: a training run that reads nothing lays nothing out."""
     doc = get_logs(port, query)
-    if not doc["entries"]:
+    if not any("line" in e for e in doc["entries"]):
         sys.exit(f"the log read `{query}` gave no lines")
     return doc
 
 
 def follow(port, query):
-    """A follow, left after its first lines."""
+    """A follow, left once it has given a line the program wrote and the cursor after it."""
     s = socket.create_connection(("127.0.0.1", port))
     s.settimeout(10)
     s.sendall(f"GET /v1/logs?{query}&follow=true HTTP/1.1\r\nHost: t\r\n\r\n".encode())
     data = b""
-    while b'"cursor"' not in data:
+    deadline = time.time() + 10
+    while not (b'"cursor"' in data and (b"request done" in data or b"still here" in data)):
         d = s.recv(65536)
-        if not d:
-            sys.exit("the log follow ended before its first cursor")
         data += d
+        if not d or time.time() > deadline or (b"\r\n" in data and not data.startswith(b"HTTP/1.1 200 ")):
+            sys.exit(f"the log follow `{query}` gave no line: {data[:300]!r}")
     s.close()
 
 
@@ -102,7 +106,8 @@ def read_logs(port, root):
     call(port, req("sh", ["-c", lines], root,
                    job={"op": "start", "scope": "l", "id": "a0", "hold": False, "label": "x"}))
     deadline = time.time() + 30
-    while not get_logs(port, "scope=l&tail=1&query=n%3A119999")["entries"]:
+    # Wait for that line itself: a search also answers with the job's own events, which match any query.
+    while not any('"n":119999,' in e.get("line", "") for e in get_logs(port, "scope=l&tail=1&query=n%3A119999")["entries"]):
         if time.time() > deadline:
             sys.exit("the program whose logs are read did not write them")
         time.sleep(0.1)

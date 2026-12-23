@@ -14,12 +14,15 @@ pub(crate) mod archive;
 pub(crate) mod exec;
 pub(crate) mod files;
 pub(crate) mod fsops;
+mod held;
+pub(crate) mod insight;
 pub(crate) mod jobs;
 pub(crate) mod logs;
 pub(crate) mod openapi;
 pub(crate) mod pathlock;
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -54,6 +57,8 @@ pub(crate) enum Op {
     JobSignal,
     JobStop,
     Logs,
+    LogsFields,
+    LogsAggregations,
     FileRead,
     FileWrite,
     FileDelete,
@@ -121,6 +126,10 @@ fn resolve<'p>(method: &str, path: &'p str) -> Result<(Op, Option<&'p str>), Api
             (t, Some(id))
         }
         (Some("logs"), None, None, None) => (&[("GET", Op::Logs)], None),
+        (Some("logs"), Some("fields"), None, None) => (&[("GET", Op::LogsFields)], None),
+        (Some("logs"), Some("aggregations"), None, None) => {
+            (&[("POST", Op::LogsAggregations)], None)
+        }
         (Some("files"), None, None, None) => (FILES, None),
         (Some("files"), Some(leaf), None, None) => {
             let t: Table = match leaf {
@@ -187,6 +196,13 @@ pub(crate) async fn route(
         | Op::JobSignal
         | Op::JobStop => jobs::serve(call, op).await,
         Op::Logs => logs::serve(call, op).await,
+        // Boxed, and as a `dyn` so that it is not inlined here: its future is by far the largest, and held inline
+        // every request's would be as large.
+        Op::LogsFields | Op::LogsAggregations => {
+            let counted: Pin<Box<dyn Future<Output = Resp> + Send>> =
+                Box::pin(insight::serve(call, op));
+            counted.await
+        }
         Op::FileRead
         | Op::FileWrite
         | Op::FileDelete

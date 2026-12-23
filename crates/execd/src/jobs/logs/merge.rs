@@ -69,10 +69,11 @@ pub(crate) struct Reader {
     pub(super) skipped: u64,
     /// Something was written since the last cursor frame.
     pub(super) dirty: bool,
-    /// When this answer began, how long a search may read, and whether it has given an entry since.
+    /// When this answer began, and how long a search may read.
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
-    pub(super) moved: bool,
+    /// The mark of the cursor this answer began from.
+    pub(super) asked: Key,
     /// This read, among those sharing what is loaded: from its first load until it holds nothing.
     pub(super) live: Option<turn::Live>,
     /// A search's turn, while it reads.
@@ -137,7 +138,7 @@ impl Reader {
             skipped: 0,
             since: Instant::now(),
             budget: turn::budget(),
-            moved: false,
+            asked: ZERO,
             turn: None,
             live: None,
             held_since: Instant::now(),
@@ -152,6 +153,7 @@ impl Reader {
         self.span = Span::new(times);
         self.page = before.or(self.cin.page);
         self.mark = self.cin.mark.unwrap_or(self.span.floor);
+        self.asked = self.mark;
         self
     }
 
@@ -225,14 +227,12 @@ impl Reader {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }
-                    src.started = given(&src.bound, &was);
+                    src.started = given(&src.bound.key(), &was);
                     src.gave = src.started;
                     src.after = Some(was);
-                    let past = Key {
-                        rank: was.rank.saturating_add(1),
-                        ..was
-                    };
-                    src.bound = mark_advance(src.bound, past);
+                    // What was read before the mark's time is all at or before the mark.
+                    src.seek = Some(was.time);
+                    src.bound.read(was);
                 }
                 None => {}
             }
@@ -240,7 +240,7 @@ impl Reader {
             src.started |= given(&started_key(born), &self.span.floor);
             src.exited |= j.k.ended() && given(&exit_key(born, j.end_ns), &self.span.floor);
             if self.times[0] > 0 && src.below == [0; 2] && src.skip == [false; 2] {
-                src.seek = Some(self.times[0]);
+                src.seek = src.seek.max(Some(self.times[0]));
             }
             src.at = (0..2)
                 .filter(|&s| self.want.stream[s])
@@ -287,7 +287,7 @@ impl Reader {
             .iter()
             .enumerate()
             .filter(|(i, s)| *i != keep && s.loaded())
-            .map(|(i, s)| (Ranked(s.next().map_or(s.bound, |n| n.0), i), i))
+            .map(|(i, s)| (Ranked(s.next().map_or(s.bound.key(), |n| n.0), i), i))
             .collect();
         if !over_budget(loaded.len()) {
             return;
@@ -312,6 +312,7 @@ impl Reader {
         out.entry(&Entry {
             kind,
             t: &times::rfc3339(key.time),
+            ns: key.time,
             job: &src.job,
             run: src.run,
             code: fin.map(|f| f.code.unwrap_or(-1)),
@@ -328,6 +329,7 @@ impl Reader {
         out.entry(&Entry {
             kind: "gap",
             t: &times::rfc3339(item_time(self.mark.time, at.born())),
+            ns: item_time(self.mark.time, at.born()),
             job: at.job(),
             run: at.run(),
             mark: at.mark(),
@@ -363,7 +365,8 @@ impl Reader {
             return;
         }
         // Lines of one read share its time: the text is made once for a run of them.
-        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
+        let shows = out.shows();
+        if shows && (self.tbuf.0 != l.ns || self.tbuf.1.is_empty()) {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
         // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
@@ -375,6 +378,7 @@ impl Reader {
             out.entry(&Entry {
                 kind: "line",
                 t: &self.tbuf.1,
+                ns: l.ns,
                 job: &src.job,
                 run: src.run,
                 stream: Some(STREAMS[l.stream]),
@@ -385,13 +389,16 @@ impl Reader {
                 context_cut: l.cut,
                 line: Some(line.as_ref().into()),
                 partial: l.partial,
+                continued: l.start != l.line,
                 mark: src.mark.as_deref(),
                 scope: self.scope.is_none().then_some(src.scope.as_str()),
                 ..Entry::default()
             });
         };
         match &l.said {
+            // Already read, so free: a count takes a long line's `level` from it.
             Some(said) => give(said.level.as_deref(), said.message.as_deref()),
+            None if !shows => give(None, None),
             None => with_summary(&l.text, give),
         }
         self.sent += 1;
@@ -401,7 +408,7 @@ impl Reader {
     pub(super) async fn round<A: Answer>(&mut self, out: &mut A) -> Round {
         while let Some(at) = self.vanished.pop() {
             self.vanished_event(out, &at);
-            if out.held() >= BATCH {
+            if out.full() {
                 return Round::Full;
             }
         }
@@ -465,7 +472,6 @@ impl Reader {
                 self.srcs[i].gave = true;
                 self.mark = mark_advance(self.mark, key);
                 self.dirty = true;
-                self.moved = true;
             }
             if let Some((k, _)) = self.srcs[i].next() {
                 self.heap.push(Reverse(Ranked(k, i)));
@@ -476,7 +482,7 @@ impl Reader {
             if self.limit.is_some_and(|n| self.sent >= n) {
                 return Round::Limit;
             }
-            if out.held() >= BATCH {
+            if out.full() {
                 return Round::Full;
             }
         }
@@ -484,7 +490,14 @@ impl Reader {
     }
 
     pub(super) fn spent(&self) -> bool {
-        self.want.query.is_some() && self.since.elapsed() >= self.budget
+        self.want.searches() && self.since.elapsed() >= self.budget
+    }
+
+    /// Read for a count, over `turns` of a search's budget: it takes a search's turn, query or none, and holds it
+    /// until it ends, so that one that waits holds nothing it has read.
+    pub(crate) fn count(&mut self, turns: u32) {
+        self.want.counted = true;
+        self.budget = turn::budget() * turns;
     }
 
     /// The range's end has passed: wait out any batch now being written, whose bytes may be timed before it.

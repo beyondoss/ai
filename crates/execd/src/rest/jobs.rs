@@ -17,7 +17,7 @@ use hyper::StatusCode;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
-use super::{ApiError, Call, Op, Query, decode, read_body};
+use super::{ApiError, Call, Op, Query, decode, held, read_body};
 use crate::http::{self, Body, Request, Resp};
 use crate::job_kernel::Keeping;
 use crate::jobs::{self, Deleted, NotifyPatch, Patch, Signalled, WRITE_MAX};
@@ -26,6 +26,8 @@ use std::time::Duration;
 
 /// `max` of a non-following output read: the client's `READ_MAX` (the RPC's own default is 0).
 const OUTPUT_MAX: u64 = 128 * 1024;
+/// The most of one job's output there is to read, whatever `max` says.
+const OUTPUT_KEPT: u64 = 8 << 20;
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     match run(call, op).await {
@@ -391,12 +393,15 @@ async fn output(call: &Call) -> Result<Resp, ApiError> {
     if let Some(m) = mark {
         job["mark"] = json!(m);
     }
+    // The answer is the bytes as base64, and while it is made there are two of it.
+    let most = max.min(OUTPUT_KEPT) / 3 * 8 + 4096;
+    let room = held::room(u32::try_from(most >> 10).unwrap_or(u32::MAX), false).await?;
     let doc = rpc_doc(call, bare(), job).await?;
     // The RPC says `gone` for a job that is not there; REST says what it is.
     if doc.get("state").and_then(Value::as_str) == Some("gone") {
         return Err(not_found());
     }
-    Ok(json_ok(200, &doc))
+    Ok(held::send(call, doc.to_string().into_bytes(), 0, room))
 }
 
 // ---------------------------------------------------------------------------------------------

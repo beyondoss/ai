@@ -14,7 +14,7 @@ use std::time::Instant;
 impl Reader {
     /// Take the turn a search reads in, if this is one and it has none. `false`: it was not to be had.
     pub(super) async fn take_turn(&mut self) -> bool {
-        if self.want.query.is_none() || self.turn.is_some() {
+        if !self.want.searches() || self.turn.is_some() {
             return true;
         }
         self.turn = turn::turn().await;
@@ -26,7 +26,11 @@ impl Reader {
 
     /// A search past its budget that cannot end its answer yet lets those waiting read first.
     async fn yield_turn(&mut self) {
-        if cfg!(feature = "mut_logs_search_keeps_turn") || self.held_since.elapsed() < self.budget {
+        // A counted read keeps it: another let in now would count beside it.
+        if cfg!(feature = "mut_logs_search_keeps_turn")
+            || self.want.counted
+            || self.held_since.elapsed() < self.budget
+        {
             return;
         }
         self.turn = None;
@@ -76,7 +80,7 @@ impl Reader {
     /// The next answer of a follow begins: its budget, and the progress it is measured from.
     pub(super) fn checkpoint(&mut self) {
         self.since = Instant::now();
-        self.moved = false;
+        self.asked = self.cursor_mark();
         let w = &self.want;
         for s in &mut self.srcs {
             s.from = [OUT, ERR].map(|i| s.pos(w, i));

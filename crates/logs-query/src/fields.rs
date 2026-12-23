@@ -17,7 +17,7 @@ pub const MAX_FIELDS: usize = 200;
 pub const MAX_VALUES: usize = 100;
 pub const VALUE_BYTES: usize = 128;
 /// How many of a field's values are answered.
-const TOP: usize = 10;
+pub const TOP: usize = 10;
 /// Keys a line's JSON cannot be searched under: these names mean something else.
 const TAKEN: [&str; 6] = ["job", "run", "stream", "timestamp", "level", "message"];
 
@@ -39,6 +39,8 @@ pub(crate) struct Doc<'a> {
     text: Cow<'a, str>,
     meta: Meta<'a>,
     map: Option<Map<String, Value>>,
+    /// The line's text was not read; its `level`, when known.
+    unread: Option<Option<&'a str>>,
 }
 
 impl<'a> Doc<'a> {
@@ -50,6 +52,17 @@ impl<'a> Doc<'a> {
             text,
             meta: *meta,
             map,
+            unread: None,
+        }
+    }
+
+    /// A line known by its facts and `level` only: it has no `message` or other field.
+    pub(crate) fn unread(meta: &Meta<'a>, level: Option<&'a str>) -> Doc<'a> {
+        Doc {
+            text: Cow::Borrowed(""),
+            meta: *meta,
+            map: None,
+            unread: Some(level),
         }
     }
 
@@ -60,7 +73,11 @@ impl<'a> Doc<'a> {
             "stream" => text(self.meta.stream),
             "run" => pick(&Scalar::Run(self.meta.run)),
             "timestamp" => pick(&Scalar::Time(self.meta.time_ms)),
-            "level" => text(&level_of(self.map.as_ref()?)?),
+            "level" => match self.unread {
+                Some(level) => text(level?),
+                None => text(&level_of(self.map.as_ref()?)?),
+            },
+            "message" if self.unread.is_some() => None,
             "message" => match &self.map {
                 Some(map) => text(&message_of(map)?),
                 None => text(&self.text),
@@ -281,7 +298,7 @@ impl FieldCatalog {
             .into_iter()
             .map(|(name, seen)| {
                 let mut values: Vec<_> = seen.values.into_iter().collect();
-                values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                values.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 values.truncate(TOP);
                 FieldInfo {
                     name,

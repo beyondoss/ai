@@ -49,10 +49,18 @@ pub(crate) const READ_FAILED: &str = "read_failed";
 /// A reader's sink.
 pub(crate) trait Answer: Send + 'static {
     fn entry(&mut self, e: &Entry<'_>);
+    /// `false`: the sink counts lines and shows none, so no time text and no `level` or `message` is made for them.
+    fn shows(&self) -> bool {
+        true
+    }
     fn commit(&mut self, c: Commit);
     fn fail(&mut self, f: Failure);
     /// The bytes written since the last [`Answer::hand`].
     fn held(&self) -> usize;
+    /// Enough is held to be handed over: the read stops where it is, and goes on once it is taken.
+    fn full(&self) -> bool {
+        self.held() >= BATCH
+    }
     /// Hand over what is held; `last`: it is owed even past a deadline. `Err`: no more is wanted.
     fn hand(&mut self, last: bool) -> impl Future<Output = Result<(), Cut>> + Send;
     /// A handle whose `closed` resolves when the caller leaves.

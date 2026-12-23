@@ -412,6 +412,11 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
+    /// Whether [`cut`](Self::cut) closes anything: HTTP/1.1 only.
+    pub(crate) fn cuts(&self) -> bool {
+        self.cut.is_some()
+    }
+
     pub(crate) fn cut(&self) {
         if let Some(cut) = &self.cut {
             cut.cancel();

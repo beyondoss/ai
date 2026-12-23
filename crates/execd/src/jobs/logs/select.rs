@@ -11,9 +11,16 @@ pub(super) struct Want {
     /// The query as written, and parsed.
     pub(super) query: Option<(String, logs_query::Query)>,
     pub(super) context: u64,
+    /// The read is counted and not shown: it takes turns as a search does.
+    pub(super) counted: bool,
 }
 
 impl Want {
+    /// Whether the read takes a search's turn and time budget.
+    pub(super) fn searches(&self) -> bool {
+        self.query.is_some() || self.counted
+    }
+
     /// Whether the query takes the line of `job`'s `run` on stream `s`, read at `ns`: its exact bytes and its
     /// facts. With no query every line does. `None`: it does not; else the line's `level` and `message`, where
     /// deciding read them.

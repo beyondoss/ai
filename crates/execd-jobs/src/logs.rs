@@ -22,6 +22,7 @@
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`insight_step`] | whether a chart or a list of fields counted every line, or says it did not |
 //! | [`long_part`] | a search leaves out a line over the cap and counts it once |
 //! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
@@ -541,6 +542,72 @@ pub open spec fn omits(sealed: bool, timed: bool, next: Option<Key>, mark: Key) 
         Some(k) => key_lt(mark, k),
         None => true,
     }
+}
+
+/// LG43: the mark a cursor carries, `mark` being that of the last entry given: every entry at or before it was
+/// judged, given or rejected. It passes a rejected line by the rule of a given one, only when every run in the
+/// merge is past it: it stays under `frontier`, the first key any run may still have an entry at (`None`: no
+/// run has one to come), and never goes back.
+pub fn judged_mark(mark: Key, frontier: Option<Key>) -> (r: Key)
+    ensures
+        !key_lt(r, mark),
+        match frontier {
+            Some(f) => if key_lt(mark, f) {
+                key_lt(r, f)
+            } else {
+                r == mark
+            },
+            None => r == mark,
+        },
+{
+    let Some(f) = frontier else {
+        return mark;
+    };
+    if !merge_lt(&mark, &f) {
+        return mark;
+    }
+    if cfg!(feature = "mut_mark_passes_the_unread") {
+        return f;
+    }
+    // The key just before `f`: nothing lies between them, so it is at or after `mark`.
+    if f.rank > 0 {
+        Key { rank: f.rank - 1, ..f }
+    } else if f.pos > 0 {
+        Key { pos: f.pos - 1, rank: u8::MAX, ..f }
+    } else if f.job > 0 {
+        Key { time: f.time, job: f.job - 1, pos: u64::MAX, rank: u8::MAX }
+    } else {
+        Key { time: f.time - 1, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
+    }
+}
+
+/// LG43: whether a line at `k` of a run resumed by the mark `after` (`None`: not resumed by it) is still to
+/// come. One at or before the mark was judged: it is read again and holds nothing.
+pub fn to_come(k: Key, after: Option<Key>) -> (r: bool)
+    ensures
+        r <==> match after {
+            Some(m) => key_lt(m, k),
+            None => true,
+        },
+{
+    if cfg!(feature = "mut_logs_names_a_skipped_run") {
+        return true;
+    }
+    match after {
+        Some(m) => merge_lt(&m, &k),
+        None => true,
+    }
+}
+
+/// A key after `bound` and at or before every key after it that an unread entry can have: what a run that has
+/// been read to `bound` can still give sorts from here. (Entries differ in `pos` at least, so the raised rank
+/// stays below all of them.)
+pub fn after_read(bound: Key) -> (r: Key)
+    ensures
+        bound.rank < u8::MAX ==> key_lt(bound, r) && r == (Key { rank: (bound.rank + 1) as u8, ..bound }),
+        bound.rank == u8::MAX ==> r == bound,
+{
+    if bound.rank < u8::MAX { Key { rank: bound.rank + 1, ..bound } } else { bound }
 }
 
 /// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), its times can be
@@ -1149,34 +1216,25 @@ pub fn long_part(searching: bool, too_long: bool, first: bool) -> (r: LongPart)
 // A search's time budget.
 // ---------------------------------------------------------------------------------------------
 
-/// LG29, LG29-live: whether a search ends its answer here. `spent`: its time budget is used up. `progressed`:
-/// the cursor it would give is past the one it was given (an entry was given, or a run's offset moved), so
-/// asking again does not do the same work again. `dropped`: a finished run read part of the way does not fit
-/// in the cursor ([`cursor_lists`]), so it would be read from its start again. `rescanning`: a run
-/// resumed from the mark is still in the part the mark says was given, which no cursor can name.
+/// LG29, LG29-live: whether a search ends its answer here. `spent`: its time budget is used up. `later`: the
+/// cursor it would give is past the one it was given (its mark is later, or a run it names is further on), so an
+/// answer that says `more` always comes with a cursor that is different and later.
 ///
-/// A tail's backwards scan has neither `dropped` nor `rescanning`, and passes `false` for both: what it gives is a
-/// `before`, which names no finished run to leave out, and going back reads no range twice.
+/// A tail's backwards scan passes whether the `before` it would give is below where it began.
 ///
-/// - LG29: it never stops without progress or over progress a cursor cannot keep, so repeating always ends.
-/// - LG29-live: with the budget spent and none of those in the way, it stops.
-pub fn search_stops(spent: bool, progressed: bool, dropped: bool, rescanning: bool) -> (r: bool)
+/// - LG29: it never ends on the cursor it was given, so repeating always ends.
+/// - LG29-live: with the budget spent and a later cursor, it stops.
+pub fn search_stops(spent: bool, later: bool) -> (r: bool)
     ensures
-        r <==> (spent && progressed && !dropped && !rescanning),
+        r <==> (spent && later),
 {
     if cfg!(feature = "mut_search_stops_unprogressed") {
-        return spent && !dropped && !rescanning;
-    }
-    if cfg!(feature = "mut_search_stop_drops_runs") {
-        return spent && progressed && !rescanning;
-    }
-    if cfg!(feature = "mut_search_stop_mid_rescan") {
-        return spent && progressed && !dropped;
+        return spent;
     }
     if cfg!(feature = "mut_search_never_stops") {
         return false;
     }
-    spent && progressed && !dropped && !rescanning
+    spent && later
 }
 
 /// Why an answer ended.
@@ -1452,6 +1510,40 @@ pub proof fn lemma_context_exact(m: Seq<bool>, from: int, len: int, n: u64, owed
                 assert(r.given =~= s.given);
             },
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Charts and fields: when an answer made by counting a read is whole.
+// ---------------------------------------------------------------------------------------------
+
+/// What an answer counted from a read may say of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum InsightStep {
+    /// Every line was counted.
+    Complete,
+    /// The read stopped early: what was counted is answered, and said not to be all.
+    Partial,
+    /// The read ended with no cursor after its last line: nothing counted can be vouched for.
+    Broken,
+}
+
+/// LG43: `placed`: a cursor followed the last line of the read; `more`: it said the read stopped early.
+///
+/// - LG43: a count is called whole exactly when its read ran to the end.
+/// - LG43-live: a read that ended with its cursor is always answered.
+pub fn insight_step(placed: bool, more: bool) -> (r: InsightStep)
+    ensures
+        r == InsightStep::Complete <==> (placed && !more),
+        r == InsightStep::Partial <==> (placed && more),
+        r == InsightStep::Broken <==> !placed,
+{
+    if !placed {
+        InsightStep::Broken
+    } else if !more || cfg!(feature = "mut_insight_partial_looks_whole") {
+        InsightStep::Complete
+    } else {
+        InsightStep::Partial
     }
 }
 

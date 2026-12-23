@@ -6,15 +6,15 @@
 
 use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
-    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX,
-    LOADED_POOL, LineIs, LongPart, NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES,
-    answer_more, by_mark, context_keeps, context_step, cursor_before_loss, cursor_lists,
-    cursor_resume, demoted_by, fragment_resume, gap_cuts, gap_upto, given, in_span, index_cover,
-    index_from, index_load, index_push, item_time, line_is, log_stamp, long_part, mark_advance,
-    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
-    page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece, retain_admit, rewind_owes,
-    search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
-    window_owes,
+    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, InsightStep, Key, LINE, LINE_MAX,
+    LOADED_MAX, LOADED_POOL, LineIs, LongPart, NameStart, PIECE_MAX, PIECE_MIN, STARTED,
+    TAIL_BYTES, after_read, answer_more, by_mark, context_keeps, context_step, cursor_before_loss,
+    cursor_lists, cursor_resume, demoted_by, fragment_resume, gap_cuts, gap_upto, given, in_span,
+    index_cover, index_from, index_load, index_push, insight_step, item_time, judged_mark, line_is,
+    log_stamp, long_part, mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt,
+    name_start, older_page, over_budget, page_ceil, page_cuts, page_holds, page_reads, part_end,
+    read_piece, retain_admit, rewind_owes, search_stops, tail_holds, tail_reads, tail_start,
+    time_ceil, time_floor, to_come, vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -486,15 +486,32 @@ fn p1_a_run_with_no_trusted_times_is_never_resumed_by_time() {
 }
 
 #[test]
-fn a_search_stops_only_when_it_got_somewhere_a_cursor_keeps() {
-    assert!(search_stops(true, true, false, false));
-    assert!(!search_stops(false, true, false, false));
-    assert!(
-        !search_stops(true, false, false, false),
-        "asking on would not end"
-    );
-    assert!(!search_stops(true, true, true, false));
-    assert!(!search_stops(true, true, false, true));
+fn a_search_stops_only_when_its_cursor_is_later() {
+    assert!(search_stops(true, true));
+    assert!(!search_stops(false, true));
+    assert!(!search_stops(true, false), "asking on would not end");
+}
+
+/// `mut_mark_passes_the_unread`, `mut_logs_names_a_skipped_run`.
+#[test]
+fn the_mark_stays_under_what_may_still_come() {
+    let mark = key(10, 2, 5, LINE);
+    assert_eq!(judged_mark(mark, None), mark);
+    assert_eq!(judged_mark(mark, Some(key(9, 1, 0, LINE))), mark);
+    for f in [
+        key(11, 1, 7, LINE),
+        key(11, 1, 7, STARTED),
+        key(11, 1, 0, STARTED),
+        key(11, 0, 0, STARTED),
+    ] {
+        let r = judged_mark(mark, Some(f));
+        assert!(merge_lt(&mark, &r) && merge_lt(&r, &f), "{r:?} for {f:?}");
+    }
+    assert!(!to_come(mark, Some(mark)));
+    assert!(to_come(key(10, 2, 6, LINE), Some(mark)));
+    assert!(to_come(mark, None));
+    assert!(merge_lt(&mark, &after_read(mark)));
+    assert!(merge_lt(&after_read(mark), &key(10, 2, 6, STARTED)));
 }
 
 #[test]
@@ -615,4 +632,13 @@ fn a_gap_ends_at_the_first_line_begun_after_it() {
 fn the_rest_of_a_cut_line_is_read_once_and_remembered() {
     assert_eq!(fragment_resume(100, 900, true), (900, true));
     assert_eq!(fragment_resume(900, 100, false), (900, false));
+}
+
+/// LG43, `mut_insight_partial_looks_whole`.
+#[test]
+fn a_count_cut_short_is_never_called_whole() {
+    assert_eq!(insight_step(true, false), InsightStep::Complete);
+    assert_eq!(insight_step(true, true), InsightStep::Partial);
+    assert_eq!(insight_step(false, false), InsightStep::Broken);
+    assert_eq!(insight_step(false, true), InsightStep::Broken);
 }

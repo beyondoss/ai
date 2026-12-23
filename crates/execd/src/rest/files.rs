@@ -530,6 +530,14 @@ impl Sink {
         }
     }
 
+    /// End the body and wait, under the same rule, for `left`: the last of its bytes to be let go of.
+    pub(super) async fn finish_when<F: Future>(mut self, left: F) {
+        drop(std::mem::replace(&mut self.tx, mpsc::channel(1).0));
+        if self.while_taken(left).await.is_none() {
+            self.stalled();
+        }
+    }
+
     /// Wait for the response to take the last piece, under the same rule.
     pub(super) async fn finish(self) {
         if self.while_taken(self.tx.reserve()).await.is_none() {

@@ -9,6 +9,12 @@ use std::collections::VecDeque;
 /// The most `context` may ask.
 pub(crate) const CONTEXT_MAX: u64 = 50;
 
+/// How many lines before the first one a resume has not judged it reads, so that what is held and owed there is
+/// as it was: a match owes `n` lines after it, and `n` are held before the next.
+pub(super) fn lines_back(n: u64) -> u64 {
+    2 * n
+}
+
 /// The context state of one run's two streams.
 #[derive(Default)]
 pub(super) struct Context {
