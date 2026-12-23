@@ -292,7 +292,7 @@ pub fn step(k: &mut K, ev: KEv) -> (act: KAct)
 
 // ---------------------------------------------------------------------------------------------
 // The pipe keeper: a job that is not a terminal writes its stdout and stderr to two pipes, and a
-// keeper copies them into the job's spool files (`execd::pipes`). One `P` a job.
+// keeper copies them into the job's log (`execd::pipes`). One `P` a job.
 // ---------------------------------------------------------------------------------------------
 
 /// What a pipe keeper knows of one job.

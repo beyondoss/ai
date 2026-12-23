@@ -1,5 +1,5 @@
 //! The one total for the output kept of all running jobs (P23): whether a start's claim fits, what each job
-//! may keep when the jobs together want more than the total, and the retention its ring is then given.
+//! may keep when the jobs together want more than the total, and the retention its log is then given.
 //!
 //! A job **wants** the server's retention (`default`), or what its start asked for. The **level** is the most
 //! any job may keep: max-min fair, so the largest want loses first and no job that wants less than an even

@@ -23,7 +23,7 @@
 //! its processes are found again, wherever they went), the kernel's [`State`] (phase, claim, what
 //! the model has seen) and, once it has them, the shell's status and the end's. Its output is not in it: the entry names the job's spool directory
 //! (`Entry::spool`), where the job's log is,
-//! and a restarted execd rebuilds the ring from there.
+//! and a restarted execd rebuilds the log from there.
 //!
 //! **The mark of a name's runs.** A removed job's row is gone from both files, but its run is not forgotten: the
 //! table also keeps, for every `(scope, name)` that ever had a saved row, the greatest run it ever had (its
@@ -94,7 +94,7 @@ pub(crate) struct Entry {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub run: u64,
-    /// The bytes of output the job's ring keeps when it is not the server's retention; 0 is the server's.
+    /// The bytes of output the job's log keeps when it is not the server's retention; 0 is the server's.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub retain: usize,
     /// What the job runs, for `list`. Never its environment.
@@ -127,7 +127,7 @@ pub(crate) struct Entry {
     #[serde(default)]
     pub spool: Option<String>,
     /// The offset every byte of the job's output ends at, when the retention dropped the output and
-    /// kept the entry (a tombstone, `jobs::sweep`): nothing is held, and a restart rebuilds the ring
+    /// kept the entry (a tombstone, `jobs::sweep`): nothing is held, and a restart rebuilds the log
     /// at this offset so a client's reads never go backwards. `None`: the output is the spool's, if
     /// any. Serde-default, so a file whose writer did not know it still parses, and absent when `None`,
     /// so a row without one costs no bytes.
@@ -370,7 +370,7 @@ impl Entry {
         k: &State,
         spool: Option<&Path>,
         // Where the job's output ends, when its output was dropped and only its entry kept
-        // (`crate::ring::Ring::evict_all`): a restart answers from there.
+        // (a tombstone): a restart answers from there.
         out: Option<u64>,
         keeper_pid: Option<i32>,
         idem: Option<&Idem>,

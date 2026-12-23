@@ -1,4 +1,4 @@
-//! One job's source: its ring read into the entries that come next from it.
+//! One job's source: its log read into the entries that come next from it.
 
 use super::super::output::{self, Guard, Marks};
 use super::super::*;
@@ -17,7 +17,7 @@ use execd_jobs::logs::{
 use logs_query::Summary;
 use std::collections::VecDeque;
 
-/// How much of a job's output one ring read takes.
+/// How much of a job's output one log read takes.
 pub(super) const CHUNK: usize = 64 * 1024;
 
 /// The offsets a job's output is held between, as its cell has them published.
@@ -68,7 +68,7 @@ pub(super) struct Src {
     /// Its name, or its id when it has none.
     pub(super) job: String,
     pub(super) run: u64,
-    /// The next byte to read from the ring.
+    /// The next byte to read from the log.
     pub(super) at: u64,
     /// Where a tail's read stops: the job's end when it was found. `u64::MAX` for every other read.
     pub(super) until: u64,
@@ -106,17 +106,17 @@ pub(super) struct Src {
     pub(super) from: [u64; 2],
     /// A line of it past the mark was read.
     pub(super) fresh: bool,
-    /// The ring evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
+    /// The log evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
     /// gone, dropped (the gap says so). `frag` is the offset the cursor keeps meanwhile, so a resume sees the gap again.
     pub(super) skip: [bool; 2],
     pub(super) frag: [u64; 2],
     /// A byte of the stream was seen while it was skipping: its fragment is real (and the cursor keeps `frag`).
     pub(super) saw: [bool; 2],
-    /// Where the reader was when the ring evicted bytes it had not read, until the next line says how far the gap went.
+    /// Where the reader was when the log evicted bytes it had not read, until the next line says how far the gap went.
     pub(super) gap_from: Option<u64>,
     /// Where each stream was then, past what it had queued.
     pub(super) lost_at: [u64; 2],
-    /// Where the ring began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
+    /// Where the log began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
     pub(super) gap_next: u64,
     /// Gaps to tell: the key and the bytes lost, when that is known.
     /// Each with where the loss began for each stream.
@@ -406,7 +406,7 @@ impl Src {
 
     /// The gap, told once a line after it has ended. It is entered at the first line in offset order, that one or
     /// one still open ([`gap_upto`]), at the time `time` gives for it, so it sorts before all of them.
-    /// From here a skipping stream's cursor is where the ring began, with `cut` set, not the offset before
+    /// From here a skipping stream's cursor is where the log began, with `cut` set, not the offset before
     /// the gap.
     pub(super) fn announce_gap(&mut self, closed: u64, time: impl Fn(u64) -> u64) {
         let Some(from) = self.gap_from.take() else {
@@ -460,7 +460,7 @@ impl Src {
             self.bound = k;
         }
         // A stream skipping an evicted line's fragment holds nothing and keeps its cursor where it is: it asks
-        // for nothing to be read again. (Each stream of a lapped ring skips until its next byte.)
+        // for nothing to be read again. (Each stream of a lapped log skips until its next byte.)
         let mut again = None;
         for s in 0..2 {
             if w.stream[s] && !self.skip[s] {
@@ -482,9 +482,9 @@ impl Src {
         self.dry = false;
     }
 
-    /// The ring evicted what this reader had not read: say so once, and begin at `next`.
+    /// The log evicted what this reader had not read: say so once, and begin at `next`.
     ///
-    /// `starts`: for each stream, whether the ring knows `next` begins one of its lines (`next` is the ring's
+    /// `starts`: for each stream, whether the log knows `next` begins one of its lines (`next` is the log's
     /// base and the evicted bytes of the stream ended on a newline). The reader drops a fragment only when
     /// bytes were lost and the first byte held is not a line start ([`gap_cuts`]).
     pub(super) fn evict(&mut self, w: &Want, next: u64, starts: [bool; 2]) {
@@ -537,9 +537,9 @@ impl Src {
         self.at = next;
     }
 
-    /// One ring read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
+    /// One log read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
     /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
-    /// under it, where its numbers are the ring's.
+    /// under it, where its numbers are the log's.
     /// `Err`: output still held could not be read; nothing of this reader has moved past it.
     pub(super) async fn fill(&mut self, w: &Want, piece: usize) -> Result<bool, String> {
         if let Some(since) = self.seek.take() {
@@ -705,7 +705,7 @@ impl Src {
         }
     }
 
-    /// Read again from the ring's first byte, saying a gap of unknown size if bytes before it were dropped.
+    /// Read again from the log's first byte, saying a gap of unknown size if bytes before it were dropped.
     pub(super) fn rewind(&mut self, base: u64, time: u64) {
         self.ready = [VecDeque::new(), VecDeque::new()];
         self.open = [None, None];
@@ -799,7 +799,7 @@ impl Src {
         Ok(())
     }
 
-    /// Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the ring
+    /// Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the log
     /// holds nothing of it): what it writes next is a whole line, and its cursor is where the reader is.
     pub(super) fn caught_up(&mut self) {
         for s in 0..2 {

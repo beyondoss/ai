@@ -17,7 +17,7 @@ use execd_jobs::logs::{
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// How much of a ring's end a tail scans first; each further step doubles it.
+/// How much of a log's end a tail scans first; each further step doubles it.
 pub(super) const SCAN: u64 = 8 * 1024;
 
 /// A line a tail might give: its key, its size and where it is. Ordered by key.
@@ -91,7 +91,7 @@ pub(super) struct Window {
     pub(super) skipped: Vec<Cand>,
     /// The scan read to `end`.
     pub(super) ended: bool,
-    /// `lo` was the ring's first byte: there is nothing older.
+    /// `lo` was the log's first byte: there is nothing older.
     pub(super) bottom: bool,
 }
 
@@ -498,7 +498,7 @@ impl Reader {
         let mut newest = Newest::new(want_lines, span);
         // The runs whose bytes went away under the scan.
         let mut unscanned = vec![false; self.srcs.len()];
-        // The runs whose scan reached the ring's first byte.
+        // The runs whose scan reached the log's first byte.
         let mut bottomed = vec![false; self.srcs.len()];
         let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
         // What the steps met that a search leaves out.
@@ -669,7 +669,7 @@ impl Reader {
             );
             // Left out of the cursor as given.
             src.gone |= src.exited;
-            // A run whose ring dropped bytes, and whose oldest held is in reach of the page, is read from the
+            // A run whose log dropped bytes, and whose oldest held is in reach of the page, is read from the
             // start: its gap comes where its first line does, and the mark says what of it is not asked for. So
             // is one whose bytes went away under the scan.
             if unscanned[i] || (base > 0 && (bottomed[i] || base == end)) {

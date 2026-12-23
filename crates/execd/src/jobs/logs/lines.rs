@@ -1,4 +1,4 @@
-//! Lines from bytes: a ring read, cut by stream and at newlines into lines and parts of lines.
+//! Lines from bytes: a log read, cut by stream and at newlines into lines and parts of lines.
 
 use super::super::*;
 use bytes::Buf;
@@ -175,7 +175,7 @@ pub(super) fn emit_parts(
     emit(at(off), line, text.slice(off..), false);
 }
 
-/// The pieces of a ring read by stream: `(stream, offset, bytes)` in offset order.
+/// The pieces of a log read by stream: `(stream, offset, bytes)` in offset order.
 pub(super) fn pieces(
     from: u64,
     data: Vec<u8>,

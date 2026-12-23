@@ -90,7 +90,7 @@ pub(crate) struct Job {
     /// A named job's the greatest run of its name the table holds: its output is kept for the deadlines the
     /// retention would take it at (L10), until a later run starts. Only the byte budget takes it.
     last: bool,
-    /// The bytes of output the job's ring keeps: the server's retention, or the start's `retain_bytes`.
+    /// The bytes of output the job's log keeps: the server's retention, or the start's `retain_bytes`.
     retain: usize,
     /// What the job runs, as `list` reports it.
     argv: Argv,
@@ -133,7 +133,7 @@ pub(crate) struct Job {
     /// [`kernel::Rec`]); `None` for an unkeyed start. Written once, at the start or the restart.
     idem: Option<Idem>,
     /// The retention dropped this job's output and kept its entry (a *tombstone*, [`sweep`]): the
-    /// ring holds nothing at the end offset, the spool is gone, and the ledger says so
+    /// log holds nothing at the end offset, the spool is gone, and the ledger says so
     /// ([`crate::ledger::Entry::out`]), so a restart answers from the same offset. Never unset.
     tombstoned: bool,
     /// The keeper of the job's pipes (`pipes.rs`); `None` for a job whose stdout is its spool file (a
@@ -635,7 +635,7 @@ fn epoch() -> u64 {
 // touches nothing else:
 //
 // 1. **Tombstone** (on by default, 15 min and 256 MiB): drop the output, keep the entry. The entry
-//    keeps its offset, `state: "ended"`, code, signal and end, and the ring goes to `base == end`.
+//    keeps its offset, `state: "ended"`, code, signal and end, and the log goes to `base == end`.
 //    A late reader gets what it would get past the retention floor anyway: the status, and a gap
 //    (`exec_endpoint.rs`, "dropping old output leaves a gap; offsets never move"). `attach` streams
 //    one `{"gap": n}` and then the exit.
@@ -4911,7 +4911,7 @@ async fn follow(
             Missing,
         }
         // The output's lock, taken only when the kernel says there are bytes to send, and then the decision is
-        // made again under it, where the cell's numbers are the ring's.
+        // made again under it, where the cell's numbers are the log's.
         let next = {
             let mut held: Option<output::Guard> = None;
             loop {
@@ -5162,7 +5162,7 @@ mod retention_policy_tests {
             argv: Argv::default(),
             out_base: 0,
             out_end: 0,
-            // A ring that touches no file until something is pushed into it.
+            // A log that touches no file until something is pushed into it.
             output: Default::default(),
             spool_dir: None,
             k,
@@ -5553,7 +5553,7 @@ mod answer_tests {
             },
             out_base: 0,
             out_end: 0,
-            // A ring that touches no file until a chunk is full.
+            // A log that touches no file until a chunk is full.
             output: Default::default(),
             spool_dir: None,
             k,

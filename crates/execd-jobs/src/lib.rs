@@ -12,8 +12,8 @@
 //! - **one job's** (`Job`'s mutex): [`State`], one job's state, changed only by [`step`], which
 //!   returns the [`Act`] the shell performs under the same lock.
 //!
-//! Output is bytes in a ring owned by the shell; the kernel owns the offset arithmetic that must
-//! hold whatever the ring does: `window` (where a read starts; the ring kernel's, R1) and [`follow`] (what a stream
+//! Output is bytes in a log owned by the shell; the kernel owns the offset arithmetic that must
+//! hold whatever the log does: `window` (where a read starts; the log kernel's, R1) and [`follow`] (what a stream
 //! sends next). What the job's processes do, and what a pump reads, is the shell's: it passes the
 //! facts it observed in the event (`empty`).
 //!
@@ -746,7 +746,7 @@ pub enum Ev {
     },
     /// The table let the job go.
     Taken,
-    /// A pump has bytes for the ring.
+    /// A pump has bytes for the log.
     Push,
     /// `signal` names the job.
     Signal,
@@ -795,7 +795,7 @@ pub enum Unsent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     Nothing,
-    /// Put the pump's bytes in the ring.
+    /// Put the pump's bytes in the log.
     Store,
     /// The job is removed: the pump stops.
     Discard,
@@ -2497,7 +2497,7 @@ pub enum Attach {
 }
 
 /// Where a stream stands once it takes `output` into account: an output stream stays at `sent`; a
-/// status-only one (`output: false`) is at the ring's `end`, whatever it was asked to start at: it
+/// status-only one (`output: false`) is at the log's `end`, whatever it was asked to start at: it
 /// skips everything held and everything still to come (M6).
 pub fn quiet_from(output: bool, sent: u64, end: u64) -> (r: u64)
     ensures
@@ -2533,7 +2533,7 @@ pub fn attach_plan(mark_ok: bool, output: bool, offset: u64, end: u64) -> (r: At
 }
 
 /// M7: what a stream sends next, from where `quiet_from` puts it. A status-only stream (`output:
-/// false`) of a ring `[base, end)` sends neither bytes nor a gap: its next frame is the shell's
+/// false`) of a log `[base, end)` sends neither bytes nor a gap: its next frame is the shell's
 /// exit, the end, or a wait. Returns the stream's position and that frame.
 pub fn stream_next(output: bool, s: &State, sent: u64, base: u64, end: u64, shell_told: bool) -> (r: (u64, Follow))
     ensures
@@ -2716,7 +2716,7 @@ pub fn may_deliver(held: &Held, pgid: i32, sp: u64) -> (r: bool)
 /// What a stream sends next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
-    /// `n` bytes were dropped before the ring's start: say so, and `sent` moves past them.
+    /// `n` bytes were dropped before the log's start: say so, and `sent` moves past them.
     Gap(u64),
     /// Bytes are held at `sent`.
     Data,
@@ -2728,7 +2728,7 @@ pub enum Follow {
     Wait,
 }
 
-/// A stream with everything sent (`sent` reached the ring's end and its start) of an ended job:
+/// A stream with everything sent (`sent` reached the log's end and its start) of an ended job:
 /// its next frame is the shell's exit (once) or the final frame (L2).
 pub open spec fn post_follow(s: State, sent: u64, base: u64, end: u64, shell_told: bool, f: Follow) -> bool {
     &&& (sent < base ==> f == (Follow::Gap((base - sent) as u64)))
@@ -2747,7 +2747,7 @@ pub open spec fn post_follow(s: State, sent: u64, base: u64, end: u64, shell_tol
         ==> f == (Follow::End(s.phase->Ended_code, s.phase->Ended_signal)))
 }
 
-/// The next frame of a stream that has sent up to `sent`, for a job whose ring holds `[base, end)`.
+/// The next frame of a stream that has sent up to `sent`, for a job whose log holds `[base, end)`.
 pub fn follow(s: &State, sent: u64, base: u64, end: u64, shell_told: bool) -> (f: Follow)
     ensures
         post_follow(*s, sent, base, end, shell_told, f),
@@ -2803,7 +2803,7 @@ pub open spec fn follow_rank(s: State, sent: u64, base: u64, end: u64, told: boo
     + 1
 }
 
-/// L2, progress: for an ended job whose ring is well formed (`base <= end`), every frame but the
+/// L2, progress: for an ended job whose log is well formed (`base <= end`), every frame but the
 /// last lowers `follow_rank`, and the last (`End`) is sent at rank 1. So a stream reaches its final
 /// frame in at most `follow_rank` frames, under F1 (the supervisor made the job end), F2 (each
 /// `Data` frame the shell sends takes at least one byte: `window`'s R1 promises it can, `r.0 < end && max > 0 ==> r.1 > 0`) and F3 (the

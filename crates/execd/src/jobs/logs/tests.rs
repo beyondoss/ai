@@ -630,7 +630,7 @@ async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
     }
 }
 
-/// P3: a ring that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
+/// P3: a log that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
 #[tokio::test]
 async fn a_tail_lapped_by_its_job_says_the_gap() {
     let ctx = ctx();
@@ -668,7 +668,7 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     assert_eq!(gap.expect("no gap")["bytes"], whole, "{next:?}");
 }
 
-/// P5, P3: a ring that has dropped output, paged back to its start: every line held once, and one gap with
+/// P5, P3: a log that has dropped output, paged back to its start: every line held once, and one gap with
 /// the bytes dropped, the same as a read from the start tells.
 #[tokio::test]
 async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
@@ -679,7 +679,7 @@ async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
         job.output = Default::default();
         (job.out_base, job.out_end) = (0, 0);
         for i in 0..lines {
-            // 71 bytes, so the ring's first byte is inside a line.
+            // 71 bytes, so the log's first byte is inside a line.
             let ns = 2_000_000_000 + i * 2_000_000;
             job.push_at(format!("{i:070}\n").as_bytes(), false, ns);
         }
@@ -981,7 +981,7 @@ async fn p11_interleaved_finished_runs_leave_a_cursor_under_2048() {
     }
 }
 
-// Inside: the reread happens only where the scan reaches the first byte a lapped ring holds, which a job's
+// Inside: the reread happens only where the scan reaches the first byte a lapped log holds, which a job's
 // 8 MiB floor puts at a place a test cannot choose.
 #[tokio::test]
 async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
@@ -990,7 +990,7 @@ async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
     let mut job = start(&ctx, 0, 1_000, dir.path());
     locked(&job.cell).retain = 16;
     locked(&job.cell).output = Default::default();
-    // One whole chunk, which the ring drops, and then less than a tail's first step.
+    // One whole chunk, which the log drops, and then less than a tail's first step.
     let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
     let text = format!("{filler}\nold-ERR\nx1\nx2\nx3\na\nb\nnew-ERR\n");
     job.write(&text, false, 2_000_000_000);
@@ -1089,7 +1089,7 @@ async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
     }
 }
 
-/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full rings.
+/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full logs.
 /// `cargo test --release -p beyond-execd --lib tail_cost -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "a measurement"]
@@ -1248,7 +1248,7 @@ fn an_entry_is_what_serde_writes() {
     }
 }
 
-/// A reader that lets go of everything it loaded after every batch, of a ring that has lapped, gives what one
+/// A reader that lets go of everything it loaded after every batch, of a log that has lapped, gives what one
 /// that never does gives: nothing lost, repeated or told twice.
 #[tokio::test]
 async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
@@ -1316,7 +1316,7 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
 }
 
 /// No byte is skipped without a gap (#885's promise), whatever is let go of and loaded again: a writer laps the
-/// ring while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
+/// log while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
 /// Each line begins where the last ended, or a gap counts at least what lies between; none comes twice.
 #[tokio::test]
 async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
@@ -1416,7 +1416,7 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     assert!(gaps > 100, "the ring was not lapped: {gaps}");
 }
 
-/// A cursor inside a long line whose start the ring has since dropped: the line cannot be judged, so what is left
+/// A cursor inside a long line whose start the log has since dropped: the line cannot be judged, so what is left
 /// of it is given, and it is not counted as too long to search.
 #[tokio::test]
 async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
