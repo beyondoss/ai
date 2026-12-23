@@ -543,6 +543,40 @@ pub open spec fn omits(sealed: bool, timed: bool, next: Option<Key>, mark: Key) 
     }
 }
 
+/// Whether an entry at `at` (`None`: no entry there) is one `mark` does not say was given.
+pub open spec fn past(at: Option<Key>, mark: Key) -> bool {
+    match at {
+        Some(k) => key_lt(mark, k),
+        None => true,
+    }
+}
+
+/// LG43: whether a cursor may name a run by its offsets. A run read again by the mark (`after`) drops what the
+/// mark says was given, and offsets carry no mark: they name it only once the line at each stream's place (`out`,
+/// `err`; `None`: the stream is not asked for, or nothing is there yet) is past the mark. Until then the run is
+/// left out, and the next reader goes on by the mark.
+pub fn place_stands(after: Option<Key>, out: Option<Key>, err: Option<Key>) -> (r: bool)
+    ensures
+        r <==> match after {
+            Some(m) => past(out, m) && past(err, m),
+            None => true,
+        },
+{
+    if cfg!(feature = "mut_logs_names_a_skipped_run") {
+        return true;
+    }
+    match after {
+        Some(m) => (match out {
+            Some(k) => merge_lt(&m, &k),
+            None => true,
+        }) && (match err {
+            Some(k) => merge_lt(&m, &k),
+            None => true,
+        }),
+        None => true,
+    }
+}
+
 /// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), its times can be
 /// trusted (`timed`, LG21), and the first entry of it not yet given (`next`, or none) is past the mark.
 pub fn may_omit(sealed: bool, timed: bool, next: Option<Key>, mark: Key) -> (r: bool)

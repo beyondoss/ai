@@ -514,6 +514,9 @@ mut_cursor_omits_unsealed = [
 mut_cursor_omits_pending = [
   "beyond-execd-jobs/mut_cursor_omits_pending",
 ] # a cursor leaves out a run with entries still to give (LG16)
+mut_logs_names_a_skipped_run = [
+  "beyond-execd-jobs/mut_logs_names_a_skipped_run",
+] # a cursor names a run read again by the mark at offsets behind what was given (LG43)
 mut_cursor_trusts_lost_times = [
   "beyond-execd-jobs/mut_cursor_trusts_lost_times",
 ] # a run whose time index was refused is resumed by time (LG21)

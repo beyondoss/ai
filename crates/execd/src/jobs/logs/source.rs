@@ -9,12 +9,12 @@ use super::long::{Judged, Said, Verdict, judge};
 use super::order::{Ranked, Span, exit_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
-use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
     Cursor, GAP, Key, LINE, LongPart, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts,
     gap_upto, given, in_span, item_time, long_part, mark_advance, merge_lt, page_holds, page_reads,
     rewind_owes, vanished_owes,
 };
+use execd_jobs::logs::{LINE_MAX, place_stands};
 use logs_query::Summary;
 use std::collections::VecDeque;
 
@@ -135,6 +135,8 @@ pub(super) struct Src {
     pub(super) from: [u64; 2],
     /// A line of it past the mark was read.
     pub(super) fresh: bool,
+    /// Whether a cursor may name the run by its offsets ([`place_stands`]).
+    pub(super) stands: bool,
     /// The ring evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
     /// gone, dropped (the gap says so). `frag` is the offset the cursor keeps meanwhile, so a resume sees the gap again.
     pub(super) skip: [bool; 2],
@@ -216,6 +218,7 @@ impl Src {
             ctx: context::Context::default(),
             from: [0; 2],
             fresh: false,
+            stands: true,
             skip: [false; 2],
             frag: [0; 2],
             saw: [false; 2],
@@ -633,6 +636,7 @@ impl Src {
                 progressed = true;
                 let out = self.judged(w, out, parts).await?;
                 self.note_open(&out.times);
+                self.note_place(w, &out.times, end);
                 out
             }
         } else {
@@ -1006,6 +1010,19 @@ impl Src {
             self.fresh = true;
             self.ready[s].push_back(l);
         }
+    }
+
+    /// After a read: whether the run, read again by the mark, has got past what was given. Once it has, its places
+    /// only move on.
+    fn note_place(&mut self, w: &Want, t: &Times, end: u64) {
+        if self.stands {
+            return;
+        }
+        let at = |s: usize| {
+            let pos = self.pos(w, s);
+            (w.stream[s] && pos < end).then(|| line_key(t, self.born, pos))
+        };
+        self.stands = place_stands(self.after, at(OUT), at(ERR));
     }
 
     /// The first key among the lines still to be read on for.

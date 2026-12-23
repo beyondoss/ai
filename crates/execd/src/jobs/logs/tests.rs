@@ -1,6 +1,6 @@
 use super::answer::Answer as _;
 use super::answer::Stream;
-use super::cursor::{Given, Left, Named, query_hash};
+use super::cursor::{CursorDoc, Given, Left, Named, query_hash, to_token, wire_key};
 use super::drive::run;
 use super::entry::written_len;
 use super::lines::{ERR, Ln, OUT, PART_MAX};
@@ -642,6 +642,82 @@ async fn p1_a_run_with_lost_times_repeats_and_is_never_skipped() {
 }
 
 /// P11: 1,000 finished runs cost the cursor nothing, read to the end, part of the way or as a tail.
+// A unit test: the state needs a cursor that leaves a run out with its mark past a line that ends late, which
+// the server makes only when its hints do not fit (many runs), at a point no caller chooses.
+/// LG43: a run left out of a cursor is read again by the mark. A page that ends before that read is past what was
+/// given never names the run behind it: each line comes once, and the pages end. Two runs written at the same
+/// times, so lines sit at the mark's time in both.
+#[tokio::test]
+async fn a_run_read_again_by_the_mark_is_never_named_behind_what_was_given() {
+    const AFTER: u64 = 1200;
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs = [0, 1].map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()));
+    for j in &mut jobs {
+        j.write("head", false, 2_000_000_000);
+    }
+    // More than one read takes, so that the first read of a run ends with the line still open.
+    for i in 0..AFTER {
+        for j in &mut jobs {
+            j.write(&format!("{i:070}\n"), true, 3_000_000_000 + i * 2_000_000);
+        }
+    }
+    for j in &mut jobs {
+        j.write(" tail\n", false, 9_000_000_000);
+        j.end(9_000_000_000);
+    }
+    // What a page that gave both heads, each in one read with its end, leaves: no run named, the mark at the
+    // later head.
+    let head = execd_jobs::logs::Key {
+        time: 2_000_000_000,
+        job: jobs[1].born,
+        pos: 0,
+        rank: execd_jobs::logs::LINE,
+    };
+    let want = Want {
+        names: Vec::new(),
+        run: None,
+        stream: [true, true],
+        query: None,
+        context: 0,
+    };
+    let mut cursor = to_token(&CursorDoc {
+        v: 4,
+        q: query_hash(Some("s"), &want),
+        k: wire_key(head),
+        s: jobs[1].born,
+        r: [0, u64::MAX],
+        o: Vec::new(),
+        p: None,
+    });
+    let mut got: HashMap<(usize, String), u64> = HashMap::new();
+    let mut pages = 0;
+    loop {
+        let (entries, next) = read_once(&ctx, Some(cursor), Some(100), None).await;
+        cursor = next;
+        let lines = entries.iter().filter(|e| e["type"] == "line");
+        let before = got.len();
+        for e in lines.clone() {
+            let line = e["line"].as_str().unwrap().to_string();
+            *got.entry((name_of(e), line)).or_default() += 1;
+        }
+        if lines.count() == 0 {
+            break;
+        }
+        assert!(got.len() > before, "a page with nothing new: {entries:?}");
+        pages += 1;
+        assert!(pages < 100, "the pages do not end");
+    }
+    let twice: Vec<_> = got.iter().filter(|(_, n)| **n != 1).take(4).collect();
+    assert!(twice.is_empty(), "given more than once: {twice:?}");
+    for j in 0..2 {
+        for i in 0..AFTER {
+            assert!(got.contains_key(&(j, format!("{i:070}"))), "{j}: {i} lost");
+        }
+    }
+    assert_eq!(got.len() as u64, 2 * AFTER, "a head was given again");
+}
+
 #[tokio::test]
 async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
     let ctx = ctx();

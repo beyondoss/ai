@@ -228,6 +228,7 @@ impl Reader {
                     src.started = given(&src.bound, &was);
                     src.gave = src.started;
                     src.after = Some(was);
+                    src.stands = false;
                     let past = Key {
                         rank: was.rank.saturating_add(1),
                         ..was

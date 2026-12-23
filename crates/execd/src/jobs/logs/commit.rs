@@ -72,7 +72,8 @@ impl Reader {
                 (sealed, !j.times_lost)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
-            if s.after.is_some() && s.at == 0 {
+            // Nor has one still reading past what was given: offsets would name it behind that (LG43).
+            if !s.stands || s.after.is_some() && s.at == 0 {
                 continue;
             }
             let next = s.pending();
@@ -165,10 +166,11 @@ impl Reader {
                 .srcs
                 .iter()
                 .any(|s| [OUT, ERR].into_iter().any(|i| s.pos(w, i) > s.from[i]));
-        let rescanning = self
-            .srcs
-            .iter()
-            .any(|s| s.after.is_some() && s.fin.is_none() && !s.dry && s.at > 0 && !s.fresh);
+        let rescanning = self.srcs.iter().any(|s| {
+            // An answer that gave nothing may not end while a run it would leave out is still on its way.
+            let found = s.fresh && (s.stands || self.moved);
+            s.after.is_some() && s.fin.is_none() && !s.dry && s.at > 0 && !found
+        });
         search_stops(self.spent(), progressed, self.cursor_doc().1, rescanning)
     }
 }
