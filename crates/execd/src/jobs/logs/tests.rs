@@ -1,0 +1,1303 @@
+use super::cursor::{Given, Left, Named, query_hash};
+use super::drive::run;
+use super::frames::{line_head, line_tail, write_line};
+use super::lines::{ERR, Ln, OUT, PART_MAX, STREAMS};
+use super::merge::Reader;
+use super::order::ZERO;
+use super::select::Want;
+use super::*;
+use std::collections::HashMap;
+
+use execd_jobs::logs::item_time;
+use serde::Serialize;
+
+fn ctx() -> Arc<Ctx> {
+    let activity = Arc::new(tokio::sync::watch::Sender::new(0));
+    Arc::new(Ctx {
+        opts: crate::Options::new("/"),
+        scrub: Vec::new(),
+        jobs: Jobs::new(activity.clone(), Ledger::disabled()),
+        spool: crate::spool::JobsDir::open(None, None).unwrap(),
+        cgroups: crate::fence::Base::open(None).unwrap(),
+        tails: tail::Hub::new().unwrap(),
+        stopping: std::sync::atomic::AtomicBool::new(false),
+        restarting: std::sync::atomic::AtomicBool::new(false),
+        groups: proc::Groups::new(false),
+        client: tokio::sync::OnceCell::new(),
+        epoch: std::time::Instant::now(),
+        lease_clock: Default::default(),
+        next_seq: std::sync::atomic::AtomicU64::new(0),
+        in_flight: crate::admit::InFlightCount::new(1),
+        disk_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        sync_slots: tokio::sync::Semaphore::new(1),
+        hot_lanes: AtomicUsize::new(0),
+        pipes: std::sync::Mutex::new(None),
+        pipes_starting: tokio::sync::Mutex::new(()),
+        activity,
+        sockets: Default::default(),
+    })
+}
+
+/// The hand-written line frame is `serde_json`'s of the same members, byte for byte.
+#[test]
+fn a_line_frame_is_what_serde_writes() {
+    #[derive(Serialize)]
+    struct Frame<'a> {
+        r#type: &'a str,
+        t: &'a str,
+        job: &'a str,
+        run: u64,
+        stream: &'a str,
+        offset: u64,
+        line: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mark: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<&'a str>,
+    }
+    let texts: [&[u8]; 10] = [
+        b"",
+        b"plain text 12345",
+        b"quote \" back \\ slash",
+        b"tab\tnl\nbell\x07 del\x7f",
+        "unicode \u{e9}\u{4e16}\u{1f600}".as_bytes(),
+        b"bad \xff\xfe utf8 \xc3",
+        &[b'x'; 31],
+        &[b'x'; 33],
+        b"0123456789012345678901234567890\"2",
+        b"0123456789012345678901234567890123456789012345678901234567890\"\x01\x1f\x08\x0c\r y",
+    ];
+    for text in texts {
+        for (partial, mark, scope) in [
+            (false, None, None),
+            (true, Some("m\"k"), Some("sc\"ope")),
+            (false, Some("m"), None),
+            (false, None, Some("s")),
+        ] {
+            for (name, run, st, offset) in [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)] {
+                let l = Ln {
+                    stream: st,
+                    seen: false,
+                    start: offset,
+                    line: offset,
+                    said: None,
+                    ns: 0,
+                    partial,
+                    matched: false,
+                    cut: false,
+                    owed: 0,
+                    text: Bytes::copy_from_slice(text),
+                };
+                let t = times::rfc3339(1_700_000_000_123_456_789);
+                let mut got = Vec::new();
+                let tail = line_tail(mark, scope);
+                write_line(
+                    &mut got,
+                    &t,
+                    &line_head(name, run, STREAMS[st]),
+                    &l,
+                    Some(&tail),
+                );
+                let lossy = String::from_utf8_lossy(text);
+                let mut want = serde_json::to_vec(&Frame {
+                    r#type: "line",
+                    t: &t,
+                    job: name,
+                    run,
+                    stream: STREAMS[st],
+                    offset,
+                    line: &lossy,
+                    partial,
+                    mark,
+                    scope,
+                })
+                .unwrap();
+                want.push(b'\n');
+                assert_eq!(
+                    String::from_utf8_lossy(&got),
+                    String::from_utf8_lossy(&want)
+                );
+                assert_eq!(got, want);
+            }
+        }
+    }
+}
+
+fn named_job(mark: &str) -> Job {
+    let mut k = kernel::State::new(0, false, None);
+    k.phase = kernel::Phase::Running { pgid: 7 };
+    let ring = Ring::new(
+        1024,
+        std::path::PathBuf::from("/nonexistent/job"),
+        crate::ring::Layout::PerChunk,
+    );
+    let mut job = Job {
+        mark: mark.into(),
+        fence: None,
+        sp: 1,
+        label: String::new(),
+        name: Some("svc".into()),
+        run: 1,
+        last: false,
+        retain: 1024,
+        argv: Argv::default(),
+        out_base: 0,
+        out_end: 0,
+        output: Output::new(ring).shared(),
+        spool_dir: None,
+        k,
+        notify: None,
+        notify_lost: false,
+        lost: 0,
+        notifier: Notifier::default(),
+        born: 0,
+        end_ns: 0,
+        last_ns: 0,
+        times_lost: false,
+        stdin: None,
+        streams: 0,
+        idem: None,
+        tombstoned: false,
+        keeper: None,
+        pipes_lost: false,
+        unsynced: false,
+        unvouched: false,
+        intent: false,
+    };
+    job.push(b"abc\n", false);
+    job
+}
+
+/// A follow that finds a job whose cursor entry is past the job's end ends with an `error` frame naming it,
+/// never a quiet end of the answer.
+#[tokio::test]
+async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
+    let ctx = ctx();
+    let cell: JobCell = Arc::new(Mutex::new(named_job("m")));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell);
+    let cell = locked(&ctx.jobs.map).all().remove(0).1;
+    let born = locked(&cell).born;
+    let want = Want {
+        names: Vec::new(),
+        run: None,
+        stream: [true, true],
+        query: None,
+        context: 0,
+    };
+    let cin = Given {
+        query: query_hash(Some("s"), &want),
+        mark: Some(ZERO),
+        seen: born,
+        range: [0, u64::MAX],
+        page: None,
+        open: HashMap::from([(
+            born,
+            Named::new(
+                born,
+                1,
+                Some(Left {
+                    at: [1000, 1000],
+                    line: [1000, 1000],
+                    skip: [false; 2],
+                    exited: false,
+                    short: [false; 2],
+                    owed: [0; 2],
+                    quiet: [0; 2],
+                }),
+                "svc".into(),
+                String::new(),
+                String::new(),
+            ),
+        )]),
+    };
+    let mut r = Reader::new(ctx.clone(), Some("s".into()), want, None, None, cin);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+    let _ = run(&mut r, true, None, &mut sink).await;
+    drop(sink);
+    let frame = rx.recv().await.expect("a frame: the follow ended silently");
+    let v: Value = serde_json::from_slice(&frame).unwrap();
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("past the end")),
+        "{v}"
+    );
+    assert!(rx.recv().await.is_none());
+}
+
+// ---- the reader against a plain model of what was written ----
+
+/// A job of the model: its cell, and every line written, `(time, offset, stderr, text)`.
+struct Modelled {
+    cell: JobCell,
+    born: u64,
+    lines: Vec<(u64, u64, bool, String)>,
+    /// Each stream's unterminated line: its time, each byte's offset, its text.
+    open: [Option<(u64, Vec<u64>, String)>; 2],
+    ended: bool,
+}
+
+/// Times stand still, move, or go back, as a clock may.
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+fn start(ctx: &Arc<Ctx>, i: u64, born: u64, dir: &std::path::Path) -> Modelled {
+    let mut job = named_job(&format!("m{i}"));
+    job.name = Some(format!("j{i}"));
+    let ring = Ring::new(
+        64 << 20,
+        dir.join(format!("j{i}")),
+        crate::ring::Layout::PerChunk,
+    );
+    job.output = Output::new(ring).shared();
+    (job.out_base, job.out_end, job.born) = (0, 0, born);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), format!("j{i}")), cell.clone());
+    Modelled {
+        cell,
+        born,
+        lines: Vec::new(),
+        open: [None, None],
+        ended: false,
+    }
+}
+
+impl Modelled {
+    /// What the tail of execd does with a read: its time, then its bytes.
+    fn write(&mut self, text: &str, stderr: bool, ns: u64) {
+        let mut j = locked(&self.cell);
+        let shared = j.output.clone();
+        let mut o = shared.try_lock().expect("unshared");
+        let mut whole = Vec::new();
+        let at = o.ring.end();
+        o.times.record(at, ns);
+        o.ring.push(text.as_bytes(), stderr);
+        (j.out_base, j.out_end, j.last_ns) = (o.ring.base, o.end(), o.times.last());
+        let s = usize::from(stderr);
+        let mut off = at;
+        for piece in text.split_inclusive('\n') {
+            let t = item_time(o.times.time_at(off).unwrap(), self.born);
+            let line = self.open[s].get_or_insert((t, Vec::new(), String::new()));
+            let text = piece.trim_end_matches('\n');
+            line.1.extend(off..off + text.len() as u64);
+            line.2.push_str(text);
+            while line.2.len() > PART_MAX {
+                let rest = line.2.split_off(PART_MAX);
+                let at = line.1.split_off(PART_MAX);
+                whole.push((
+                    line.0,
+                    std::mem::replace(&mut line.1, at),
+                    std::mem::replace(&mut line.2, rest),
+                ));
+                line.0 = item_time(o.times.time_at(line.1[0]).unwrap(), self.born);
+            }
+            off += piece.len() as u64;
+            if piece.ends_with('\n') {
+                whole.extend(self.open[s].take());
+            }
+        }
+        drop((o, j));
+        for (t, at, text) in whole {
+            self.close(t, &at, stderr, text);
+        }
+    }
+
+    /// A line, or the parts of a long one, each a line of the model.
+    fn close(&mut self, t: u64, offsets: &[u64], stderr: bool, text: String) {
+        let shared = locked(&self.cell).output.clone();
+        let o = shared.try_lock().expect("unshared");
+        let n = text.len().div_ceil(PART_MAX).max(1);
+        for i in 0..n {
+            let at = offsets[i * PART_MAX];
+            let part = &text[i * PART_MAX..text.len().min((i + 1) * PART_MAX)];
+            let t = if i == 0 {
+                t
+            } else {
+                item_time(o.times.time_at(at).unwrap(), self.born)
+            };
+            self.lines.push((t, at, stderr, part.to_string()));
+        }
+    }
+
+    fn end(&mut self, ns: u64) {
+        for s in 0..2 {
+            if let Some((t, at, text)) = self.open[s].take() {
+                self.close(t, &at, s == ERR, text);
+            }
+        }
+        let mut j = locked(&self.cell);
+        j.k.phase = kernel::Phase::Ended {
+            pgid: 7,
+            code: 1,
+            signal: None,
+            at: 0,
+            shell_told: true,
+        };
+        j.end_ns = ns.max(j.last_ns).max(j.born);
+        self.ended = true;
+    }
+}
+
+/// What one read answered: its entry frames, its cursor, and what it said is older.
+struct Answer {
+    entries: Vec<Value>,
+    cursor: Option<String>,
+    before: Value,
+}
+
+async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
+    query.scope = Some("s".into());
+    let mut r = open(ctx, query, false).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+    let collect = tokio::spawn(async move {
+        let mut got = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            got.extend_from_slice(&chunk);
+        }
+        got
+    });
+    let _ = run(&mut r, false, None, &mut sink).await;
+    drop(sink);
+    let got = collect.await.unwrap();
+    let mut answer = Answer {
+        entries: Vec::new(),
+        cursor: None,
+        before: Value::Null,
+    };
+    for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let f: Value = serde_json::from_slice(line).unwrap();
+        if f.get("type").is_some() {
+            answer.entries.push(f);
+            continue;
+        }
+        if let Some(c) = f["cursor"].as_str() {
+            answer.cursor = Some(c.to_string());
+        }
+        if let Some(b) = f.get("before") {
+            answer.before = b.clone();
+        }
+    }
+    answer
+}
+
+/// One read: its entry frames and its cursor.
+async fn read_once(
+    ctx: &Arc<Ctx>,
+    cursor: Option<String>,
+    limit: Option<u64>,
+    tail: Option<u64>,
+) -> (Vec<Value>, String) {
+    let query = crate::LogsQuery {
+        cursor,
+        limit,
+        tail,
+        ..Default::default()
+    };
+    let a = ask(ctx, query).await;
+    (a.entries, a.cursor.expect("a cursor"))
+}
+
+/// The newest `n` of a read, then every page before it, oldest first; and how many pages there were.
+async fn page_back(ctx: &Arc<Ctx>, n: u64, range: &crate::LogsQuery) -> Vec<Value> {
+    let mut query = range.clone();
+    query.tail = Some(n);
+    let mut got = Vec::new();
+    for _ in 0..10_000 {
+        let a = ask(ctx, query.clone()).await;
+        let lines = a.entries.iter().filter(|e| e["type"] == "line").count() as u64;
+        assert!(lines <= n, "a page of {n} holds {lines}");
+        // A page back has no cursor: what comes next is the first answer's.
+        assert_eq!(a.cursor.is_none(), query.before.is_some());
+        got.splice(0..0, a.entries);
+        match a.before.as_str() {
+            Some(b) => query.before = Some(b.to_string()),
+            None => return got,
+        }
+    }
+    panic!("paging back did not end")
+}
+
+/// An entry by what identifies it.
+fn ids(entries: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {} {} {} {}",
+                e["job"], e["type"], e["stream"], e["offset"], e["t"]
+            )
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// P5, P6: pages back from the newest give every entry of a full read once; two ranges that meet give every
+/// entry of the range they cover once, each on its own side; a tail or pages inside a range are that range.
+async fn check_back_and_ranges(ctx: &Arc<Ctx>, jobs: &[Modelled], rng: &mut Rng, seed: u64) {
+    let all = ask(ctx, crate::LogsQuery::default()).await.entries;
+    let n = 1 + rng.below(9);
+    let paged = page_back(ctx, n, &crate::LogsQuery::default()).await;
+    assert_eq!(ids(&paged), ids(&all), "seed {seed}: pages of {n}");
+
+    let mut times: Vec<u64> = jobs
+        .iter()
+        .flat_map(|j| j.lines.iter().map(|l| l.0))
+        .collect();
+    if times.is_empty() {
+        return;
+    }
+    times.sort_unstable();
+    // Ends on a line's own time, or just beside it.
+    let mut end = || times[rng.below(times.len() as u64) as usize] + rng.below(3) - 1;
+    let mut ends = [end(), end(), end()];
+    ends.sort_unstable();
+    let [a, b, c] = ends;
+    let range = |since: u64, until: u64| crate::LogsQuery {
+        since: Some(times::rfc3339(since)),
+        until: Some(times::rfc3339(until)),
+        ..Default::default()
+    };
+    for (since, until) in [(a, b), (b, c), (a, c)] {
+        if since == until {
+            continue;
+        }
+        let got = ask(ctx, range(since, until)).await.entries;
+        let inside: Vec<Value> = all
+            .iter()
+            .filter(|e| {
+                let t = e["t"].as_str().unwrap();
+                *t >= *times::rfc3339(since) && *t < *times::rfc3339(until)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(ids(&got), ids(&inside), "seed {seed}: {since}..{until}");
+        let mut want: Vec<&str> = jobs
+            .iter()
+            .flat_map(|j| j.lines.iter())
+            .filter(|l| (since..until).contains(&l.0))
+            .map(|l| l.3.as_str())
+            .collect();
+        let mut had: Vec<&str> = got.iter().filter_map(|e| e["line"].as_str()).collect();
+        want.sort_unstable();
+        had.sort_unstable();
+        assert!(had == want, "seed {seed}: {since}..{until}: lines differ");
+        let paged = page_back(ctx, n, &range(since, until)).await;
+        assert_eq!(
+            ids(&paged),
+            ids(&got),
+            "seed {seed}: pages in {since}..{until}"
+        );
+    }
+}
+
+fn name_of(e: &Value) -> usize {
+    e["job"].as_str().unwrap()[1..].parse().unwrap()
+}
+
+/// P1, P2, P4, P9: jobs that write whole lines, halves of lines and lines of many chunks on both streams, at
+/// equal times and with the clock stepping back, start and end while a reader pages through them by cursor:
+/// every line once, each stream of a job in order, one `started` and one `exited` after the job's lines. A tail
+/// taken on the way holds exactly the newest lines by `(time, born, offset)`, and its cursor continues with
+/// no line twice.
+#[tokio::test]
+async fn p1_p4_a_paged_read_and_a_tail_match_what_was_written() {
+    for seed in 0..60u64 {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(seed * 977 + 5);
+        let mut clock = 1_000_000_000u64;
+        let mut jobs: Vec<Modelled> = Vec::new();
+        let mut cursor = None;
+        let mut got: Vec<Value> = Vec::new();
+        let mut born = 0;
+        let mut n = 0u64;
+        for _step in 0..60 {
+            match rng.below(8) {
+                0 if jobs.len() < 5 => {
+                    born += 1;
+                    // A run born after another may still be born at an earlier clock.
+                    jobs.push(start(
+                        &ctx,
+                        jobs.len() as u64,
+                        1_000_000_000 + born,
+                        dir.path(),
+                    ));
+                }
+                1..=4 if !jobs.is_empty() => {
+                    let j = rng.below(jobs.len() as u64) as usize;
+                    if jobs[j].ended {
+                        continue;
+                    }
+                    clock += [0, 0, 2_000_000, 5_000_000][rng.below(4) as usize];
+                    let at = if rng.below(10) == 0 {
+                        clock - 3_000_000
+                    } else {
+                        clock
+                    };
+                    let stderr = rng.below(3) == 0;
+                    let mut text = String::new();
+                    for _ in 0..=rng.below(4) {
+                        n += 1;
+                        let long = match rng.below(40) {
+                            0 => 20_000,
+                            1 => 90_000,
+                            _ => 0,
+                        };
+                        text.push_str(&format!("{n}{}", "x".repeat(long)));
+                        if rng.below(5) != 0 {
+                            text.push('\n');
+                        }
+                    }
+                    jobs[j].write(&text, stderr, at);
+                }
+                5 if !jobs.is_empty() => {
+                    let j = rng.below(jobs.len() as u64) as usize;
+                    if !jobs[j].ended && rng.below(3) == 0 {
+                        jobs[j].end(clock);
+                    }
+                }
+                6 => {
+                    let limit = Some(1 + rng.below(6));
+                    let (e, c) = read_once(&ctx, cursor.clone(), limit, None).await;
+                    got.extend(e);
+                    cursor = Some(c);
+                }
+                7 => check_tail(&ctx, &jobs, 1 + rng.below(12), seed).await,
+                _ if rng.below(3) == 0 => {
+                    check_back_and_ranges(&ctx, &jobs, &mut rng, seed).await;
+                }
+                _ => {}
+            }
+        }
+        for j in &mut jobs {
+            if !j.ended {
+                j.end(clock);
+            }
+        }
+        check_tail(&ctx, &jobs, 1 + rng.below(12), seed).await;
+        check_back_and_ranges(&ctx, &jobs, &mut rng, seed).await;
+        loop {
+            let (e, c) = read_once(&ctx, cursor.clone(), Some(3), None).await;
+            cursor = Some(c);
+            if e.is_empty() {
+                break;
+            }
+            got.extend(e);
+        }
+        for (i, job) in jobs.iter().enumerate() {
+            let mine: Vec<&Value> = got.iter().filter(|e| name_of(e) == i).collect();
+            for stderr in [false, true] {
+                let mut want: Vec<_> = job.lines.iter().filter(|l| l.2 == stderr).collect();
+                want.sort_by_key(|l| l.1);
+                let want: Vec<(u64, &str)> = want.iter().map(|l| (l.1, l.3.as_str())).collect();
+                let had: Vec<(u64, &str)> = mine
+                    .iter()
+                    .filter(|e| e["type"] == "line" && (e["stream"] == "stderr") == stderr)
+                    .map(|e| (e["offset"].as_u64().unwrap(), e["line"].as_str().unwrap()))
+                    .collect();
+                let short =
+                    |v: &[(u64, &str)]| v.iter().map(|l| (l.0, l.1.len())).collect::<Vec<_>>();
+                assert!(
+                    had == want,
+                    "seed {seed} job {i} stderr {stderr}: (offset, length) {:?} / {:?}",
+                    short(&had),
+                    short(&want),
+                );
+            }
+            let kinds: Vec<&str> = mine.iter().map(|e| e["type"].as_str().unwrap()).collect();
+            assert_eq!(
+                kinds.iter().filter(|k| **k == "started").count(),
+                1,
+                "seed {seed}"
+            );
+            assert_eq!(
+                kinds.iter().filter(|k| **k == "exited").count(),
+                1,
+                "seed {seed}"
+            );
+            assert_eq!(
+                kinds.first(),
+                Some(&"started"),
+                "seed {seed} job {i}: {kinds:?}"
+            );
+            assert_eq!(
+                kinds.last(),
+                Some(&"exited"),
+                "seed {seed} job {i}: {kinds:?}"
+            );
+        }
+    }
+}
+
+async fn check_tail(ctx: &Arc<Ctx>, jobs: &[Modelled], n: u64, seed: u64) {
+    let (tail, cursor) = read_once(ctx, None, None, Some(n)).await;
+    let mut all: Vec<_> = jobs
+        .iter()
+        .flat_map(|j| j.lines.iter().map(|l| ((l.0, j.born, l.1), l.3.as_str())))
+        .collect();
+    all.sort();
+    let mut want: Vec<&str> = all[all.len().saturating_sub(n as usize)..]
+        .iter()
+        .map(|l| l.1)
+        .collect();
+    let mut had: Vec<&str> = tail
+        .iter()
+        .filter(|e| e["type"] == "line")
+        .map(|e| e["line"].as_str().unwrap())
+        .collect();
+    want.sort_unstable();
+    had.sort_unstable();
+    let short = |v: &[&str]| {
+        v.iter()
+            .map(|l| l[..l.len().min(8)].to_string())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        had == want,
+        "seed {seed} tail {n}: {:?} / {:?}",
+        short(&had),
+        short(&want)
+    );
+    let (next, _) = read_once(ctx, Some(cursor), None, None).await;
+    assert!(next.is_empty(), "seed {seed} after tail {n}: {next:?}");
+}
+
+/// P1: a run whose time index was refused, restarted with earlier times than a cursor's mark: the cursor that
+/// left it out reads it from the start (repeated, never skipped), names it from then on, and the paging ends.
+#[tokio::test]
+async fn p1_a_run_with_lost_times_repeats_and_is_never_skipped() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut old = start(&ctx, 0, 1_000, dir.path());
+    for n in 0..5 {
+        old.write(&format!("{n}\n"), false, 5_000_000_000);
+    }
+    old.end(5_000_000_000);
+    // A cursor past the run's every entry, which names no run.
+    let mut new = start(&ctx, 1, 2_000, dir.path());
+    new.write("later\n", false, 9_000_000_000);
+    let (first, cursor) = read_once(&ctx, None, None, None).await;
+    assert_eq!(first.iter().filter(|e| e["type"] == "line").count(), 6);
+    // What a restart leaves of it: no index, so its lines take its birth.
+    {
+        let mut j = locked(&old.cell);
+        j.times_lost = true;
+        j.output.try_lock().expect("unshared").times = Times::memory();
+    }
+    let mut got = Vec::new();
+    let mut cursor = Some(cursor);
+    for _ in 0..20 {
+        let (e, c) = read_once(&ctx, cursor, Some(2), None).await;
+        cursor = Some(c);
+        if e.is_empty() {
+            break;
+        }
+        got.extend(e);
+    }
+    let lines: Vec<&str> = got
+        .iter()
+        .filter(|e| e["type"] == "line")
+        .map(|e| e["line"].as_str().unwrap())
+        .collect();
+    assert_eq!(lines, ["0", "1", "2", "3", "4"], "{got:?}");
+    assert_eq!(got.iter().filter(|e| e["type"] == "exited").count(), 1);
+    let (again, _) = read_once(&ctx, cursor, None, None).await;
+    assert!(again.is_empty(), "it repeats once: {again:?}");
+}
+
+/// P11: 1,000 finished runs cost the cursor nothing, read to the end, part of the way or as a tail.
+#[tokio::test]
+async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..1000u64 {
+        let mut j = start(&ctx, i, 1_000_000_000 + i, dir.path());
+        j.write("x\n", false, 2_000_000_000 + i * 2_000_000);
+        j.end(2_000_000_000 + i * 2_000_000);
+    }
+    for (what, limit, tail) in [
+        ("all", None, None),
+        ("page", Some(100), None),
+        ("tail", None, Some(10)),
+    ] {
+        let (entries, cursor) = read_once(&ctx, None, limit, tail).await;
+        assert!(!entries.is_empty());
+        println!(
+            "p11 {what}: {} entries, cursor {} bytes",
+            entries.len(),
+            cursor.len()
+        );
+        assert!(
+            cursor.len() < 2048,
+            "{what}: {} bytes: {cursor}",
+            cursor.len()
+        );
+    }
+}
+
+/// P3: a ring that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
+#[tokio::test]
+async fn a_tail_lapped_by_its_job_says_the_gap() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = named_job("m");
+    let ring = Ring::new(
+        64 * 1024,
+        dir.path().join("job"),
+        crate::ring::Layout::PerChunk,
+    );
+    job.output = Output::new(ring).shared();
+    (job.out_base, job.out_end) = (0, 0);
+    job.push(b"first\n", false);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+    let query = crate::LogsQuery {
+        scope: Some("s".into()),
+        tail: Some(5),
+        ..Default::default()
+    };
+    let mut r = open(&ctx, query, false).unwrap();
+    r.tail = None;
+    r.tailing = true;
+    r.find_tail(5).await;
+    for _ in 0..4096 {
+        locked(&cell).push(&[b'x'; 63], false);
+        locked(&cell).push(b"\n", false);
+    }
+    let base = locked(&cell).out_base;
+    assert!(base > 6, "the ring did not lap the scan: base {base}");
+    let mut out = Vec::new();
+    let _ = r.round(&mut out).await;
+    r.tail_done();
+    let cursor = r.cursor();
+    let (next, _) = read_once(&ctx, Some(cursor), Some(1), None).await;
+    let gap = next.iter().find(|v| v["type"] == "gap");
+    // The evicted bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
+    assert_eq!(gap.expect("no gap")["bytes"], base + 6, "{next:?}");
+}
+
+/// P5, P3: a ring that has dropped output, paged back to its start: every line held once, and one gap with
+/// the bytes dropped, the same as a read from the start tells.
+#[tokio::test]
+async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
+    for (lines, page) in [(4096u64, 100u64), (4096, 1), (2000, 7)] {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = named_job("m");
+        let ring = Ring::new(
+            64 * 1024,
+            dir.path().join("job"),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        for i in 0..lines {
+            let at = job.output.try_lock().unwrap().ring.end();
+            job.output
+                .try_lock()
+                .unwrap()
+                .times
+                .record(at, 2_000_000_000 + i * 2_000_000);
+            // 71 bytes, so the ring's first byte is inside a line.
+            job.push(format!("{i:070}\n").as_bytes(), false);
+        }
+        assert!(job.out_base > 0);
+        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), Arc::new(Mutex::new(job)));
+        let all = ask(&ctx, crate::LogsQuery::default()).await.entries;
+        let gaps: Vec<&Value> = all.iter().filter(|e| e["type"] == "gap").collect();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        if page > 1 {
+            let paged = page_back(&ctx, page, &crate::LogsQuery::default()).await;
+            assert_eq!(ids(&paged), ids(&all), "pages of {page}");
+            let again: Vec<&Value> = paged.iter().filter(|e| e["type"] == "gap").collect();
+            assert_eq!(again, gaps);
+        }
+        // Just the lines held, so the oldest page is also the first.
+        let held = all.iter().filter(|e| e["type"] == "line").count() as u64;
+        let a = ask(
+            &ctx,
+            crate::LogsQuery {
+                tail: Some(held),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(a.before, Value::Null, "nothing older is kept");
+        assert_eq!(ids(&a.entries), ids(&all));
+    }
+}
+
+/// P1: a follower cut again and again, each time resuming from its last cursor frame while the job writes,
+/// is given every line once.
+#[tokio::test]
+async fn p1_a_follower_cut_twenty_times_misses_and_repeats_nothing() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    let mut written = 0u64;
+    let mut got: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for cut in 0..20u64 {
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            follow: true,
+            cursor: cursor.clone(),
+            ..Default::default()
+        };
+        let mut r = open(&ctx, query, false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let follower = tokio::spawn(async move {
+            let _ = run(&mut r, true, None, &mut sink).await;
+        });
+        // Read some batches, committing each at its cursor frame, then leave.
+        let mut pending: Vec<String> = Vec::new();
+        let mut commits = 0;
+        while commits <= cut % 3 {
+            // Several batches a write, so a cut falls inside one read.
+            // Once no read holds the output: nothing is awaited between this and the write.
+            let output = locked(&job.cell).output.clone();
+            drop(output.lock().await);
+            let from = written + 1;
+            written += 100 * (1 + cut % 5);
+            let text: String = (from..=written).map(|n| format!("{n:0400}\n")).collect();
+            job.write(&text, false, 2_000_000_000 + written * 2_000_000);
+            ctx.jobs.changed.send_modify(|_| {});
+            let chunk = rx.recv().await.expect("a batch");
+            for line in chunk.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let f: Value = serde_json::from_slice(line).unwrap();
+                if let Some(c) = f["cursor"].as_str() {
+                    cursor = Some(c.to_string());
+                    got.append(&mut pending);
+                    commits += 1;
+                } else if let Some(l) = f["line"].as_str() {
+                    pending.push(l.to_string());
+                }
+            }
+        }
+        drop(rx);
+        follower.await.unwrap();
+    }
+    let (rest, _) = read_once(&ctx, cursor, None, None).await;
+    got.extend(
+        rest.iter()
+            .filter_map(|e| e["line"].as_str().map(str::to_string)),
+    );
+    let got: Vec<u64> = got.iter().map(|l| l.parse().unwrap()).collect();
+    let want: Vec<u64> = (1..=written).collect();
+    assert!(written > 1000);
+    assert_eq!(got, want);
+}
+
+/// P3: a run removed while its reader was not done with it is one gap with no size, naming it, told once;
+/// one that had been read to its end is nothing.
+#[tokio::test]
+async fn p3_a_run_removed_before_it_was_read_is_announced_once() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut half = start(&ctx, 0, 1_000, dir.path());
+    half.write("a\nb\nc\n", false, 2_000_000_000);
+    let mut done = start(&ctx, 1, 2_000, dir.path());
+    done.write("x\n", false, 1_500_000_000);
+    done.end(1_500_000_000);
+    let (first, cursor) = read_once(&ctx, None, Some(2), None).await;
+    assert!(first.iter().any(|e| e["line"] == "a"), "{first:?}");
+    for name in ["j0", "j1"] {
+        let mut map = locked(&ctx.jobs.map);
+        let cell = map.get(&("s".into(), name.into())).expect("there");
+        assert_eq!(
+            map.take(&[(("s".into(), name.into()), cell.clone())]).len(),
+            1
+        );
+        locked(&cell).k.removed = true;
+    }
+    let (next, cursor) = read_once(&ctx, Some(cursor), None, None).await;
+    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next[0]["type"], "gap");
+    assert_eq!(
+        (&next[0]["job"], &next[0]["run"]),
+        (&json!("j0"), &json!(1))
+    );
+    assert_eq!(next[0].get("bytes"), None);
+    let (again, _) = read_once(&ctx, Some(cursor), None, None).await;
+    assert!(again.is_empty(), "told once: {again:?}");
+}
+
+/// P5, P6: a line that ends after lines past the end of a range or a page is still in it.
+#[tokio::test]
+async fn p6_a_line_that_ends_late_is_in_its_range_and_its_page() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    job.write("open ", true, 2_000_000_000);
+    job.write("later\n", false, 3_000_000_000);
+    job.write("done\n", true, 4_000_000_000);
+    let early = crate::LogsQuery {
+        until: Some(times::rfc3339(2_500_000_000)),
+        ..Default::default()
+    };
+    let got = ask(&ctx, early).await.entries;
+    let lines: Vec<&str> = got.iter().filter_map(|e| e["line"].as_str()).collect();
+    assert_eq!(lines, ["open done"], "{got:?}");
+    let newest = ask(
+        &ctx,
+        crate::LogsQuery {
+            tail: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let older = ask(
+        &ctx,
+        crate::LogsQuery {
+            before: newest.before.as_str().map(str::to_string),
+            ..Default::default()
+        },
+    )
+    .await
+    .entries;
+    let lines: Vec<&str> = older.iter().filter_map(|e| e["line"].as_str()).collect();
+    assert_eq!(lines, ["open done"], "{older:?}");
+}
+
+/// P5: a line begun before the newest page was read and ended after it comes once: from the cursor, in no
+/// page back.
+#[tokio::test]
+async fn p5_a_line_open_at_the_first_answer_comes_once() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    job.write("zero\n", false, 2_000_000_000);
+    job.write("open ", true, 3_000_000_000);
+    job.write("one\ntwo\n", false, 4_000_000_000);
+    let tail = |before: Option<String>| crate::LogsQuery {
+        tail: Some(1),
+        before,
+        ..Default::default()
+    };
+    let first = ask(&ctx, tail(None)).await;
+    job.write("done\n", true, 5_000_000_000);
+    job.end(5_000_000_000);
+    let mut all = first.entries;
+    let mut before = first.before;
+    while let Some(b) = before.as_str() {
+        let page = ask(&ctx, tail(Some(b.to_string()))).await;
+        all.extend(page.entries);
+        before = page.before;
+    }
+    all.extend(read_once(&ctx, first.cursor, None, None).await.0);
+    let mut lines: Vec<&str> = all.iter().filter_map(|e| e["line"].as_str()).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, ["one", "open done", "two", "zero"]);
+}
+
+/// P6: a follow with an end still to come gives what is before it, waits for a line begun before it, and
+/// closes with `end`; one whose end has passed gives the range and closes.
+#[tokio::test]
+async fn p6_a_followed_range_ends_when_it_has_passed() {
+    for ahead in [true, false] {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let now = times::now_ns();
+        let mut job = start(&ctx, 0, 1_000, dir.path());
+        job.write("a\n", false, now - 1_000_000_000);
+        job.write("open ", true, now - 900_000_000);
+        let until = if ahead {
+            now + 300_000_000
+        } else {
+            now - 500_000_000
+        };
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            follow: true,
+            until: Some(times::rfc3339(until)),
+            ..Default::default()
+        };
+        let mut r = open(&ctx, query, false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let follower = tokio::spawn(async move {
+            let _ = run(&mut r, true, None, &mut sink).await;
+        });
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!follower.is_finished(), "a line begun in the range is open");
+        job.write("done\n", true, times::now_ns());
+        job.write("late\n", false, times::now_ns());
+        ctx.jobs.changed.send_modify(|_| {});
+        tokio::time::timeout(Duration::from_secs(10), follower)
+            .await
+            .expect("closes")
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            got.extend_from_slice(&chunk);
+        }
+        let frames: Vec<Value> = got
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        let lines: Vec<&str> = frames.iter().filter_map(|f| f["line"].as_str()).collect();
+        assert_eq!(lines, ["a", "open done"], "ahead {ahead}: {frames:?}");
+        let last = frames.last().unwrap();
+        assert!(
+            last["cursor"].is_string() && last["end"] == true,
+            "{frames:?}"
+        );
+    }
+}
+
+/// `runs` finished runs of 2,000 lines each, their output interleaved in time, paged 1,000 lines at a time:
+/// the lines given, each page's time in ms, and the longest cursor.
+async fn paged(runs: u64, long: bool) -> (usize, Vec<f64>, usize) {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs: Vec<Modelled> = (0..runs)
+        .map(|i| start(&ctx, i, 1_000 + i, dir.path()))
+        .collect();
+    if long {
+        for (i, j) in jobs.iter().enumerate() {
+            locked(&j.cell).name = Some(format!("{i:064}"));
+        }
+    }
+    let chunk = format!("{}\n", "x".repeat(99)).repeat(100);
+    for c in 0..20u64 {
+        for (i, j) in jobs.iter_mut().enumerate() {
+            j.write(
+                &chunk,
+                false,
+                1_000_000_000 + (c * runs + i as u64) * 2_000_000,
+            );
+        }
+    }
+    for j in &mut jobs {
+        j.end(9_000_000_000_000);
+    }
+    let (mut lines, mut took, mut size, mut cursor) = (0, Vec::new(), 0, None);
+    loop {
+        let start = std::time::Instant::now();
+        let (entries, c) = read_once(&ctx, cursor, Some(1000), None).await;
+        if entries.is_empty() {
+            return (lines, took, size);
+        }
+        took.push(start.elapsed().as_secs_f64() * 1000.0);
+        lines += entries.iter().filter(|e| e["type"] == "line").count();
+        size = size.max(c.len());
+        cursor = Some(c);
+    }
+}
+
+/// P11: however many finished runs a paged read is partway through, and however long their names, the cursor
+/// stays under 2,048 characters, and every line still comes once.
+#[tokio::test]
+async fn p11_interleaved_finished_runs_leave_a_cursor_under_2048() {
+    for long in [false, true] {
+        let (lines, _, size) = paged(32, long).await;
+        println!("p11 interleaved long_names={long}: cursor max {size}");
+        assert_eq!(lines, 64_000);
+        assert!(size < 2048, "long names {long}: {size} characters");
+    }
+}
+
+// Inside: the reread happens only where the scan reaches the first byte a lapped ring holds, which a job's
+// 8 MiB floor puts at a place a test cannot choose.
+#[tokio::test]
+async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    let ring = Ring::new(16, dir.path().join("small"), crate::ring::Layout::PerChunk);
+    locked(&job.cell).output = Output::new(ring).shared();
+    // One whole chunk, which the ring drops, and then less than a tail's first step.
+    let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
+    let text = format!("{filler}\nold-ERR\nx1\nx2\nx3\na\nb\nnew-ERR\n");
+    job.write(&text, false, 2_000_000_000);
+    let query = crate::LogsQuery {
+        query: Some("ERR".into()),
+        context: Some(2),
+        tail: Some(1),
+        ..Default::default()
+    };
+    let got = ask(&ctx, query).await.entries;
+    let lines: Vec<&str> = got.iter().filter_map(|e| e["line"].as_str()).collect();
+    assert!(locked(&job.cell).out_base > 0, "the ring lapped");
+    assert_eq!(lines, ["a", "b", "new-ERR"]);
+}
+
+/// Not a test of anything: what paging finished runs by cursor costs.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn paging_cost() {
+    for (runs, long) in [(8u64, false), (8, true), (32, false), (32, true)] {
+        let (_, mut took, size) = paged(runs, long).await;
+        let total: f64 = took.iter().sum();
+        took.sort_by(f64::total_cmp);
+        println!(
+            "paging_cost runs={runs} long_names={long} pages={} p50={:.2}ms p95={:.2}ms total={total:.0}ms cursor_max={size}",
+            took.len(),
+            took[took.len() / 2],
+            took[took.len() * 95 / 100],
+        );
+    }
+}
+
+/// P3: of a run read halfway, output dropped by the retention is a gap of exactly the bytes not read; the
+/// run removed instead is a gap with no size.
+#[tokio::test]
+async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
+    for removed in [false, true] {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = start(&ctx, 0, 1_000, dir.path());
+        job.write("a\nb\nc\n", false, 2_000_000_000);
+        job.end(2_000_000_000);
+        let (first, cursor) = read_once(&ctx, None, Some(1), None).await;
+        assert!(first.iter().any(|e| e["line"] == "a"), "{first:?}");
+        if removed {
+            let mut map = locked(&ctx.jobs.map);
+            let key = ("s".into(), "j0".into());
+            let cell = map.get(&key).expect("there").clone();
+            assert_eq!(map.take(&[(key, cell.clone())]).len(), 1);
+            locked(&cell).k.removed = true;
+        } else {
+            // What the retention does: the output and its times go, the entry and its offsets stay.
+            let mut j = locked(&job.cell);
+            let output = j.output.clone();
+            let mut o = output.try_lock().expect("unshared");
+            o.ring.evict_all();
+            o.times.drop_all();
+            j.out_base = o.ring.base;
+        }
+        let (next, _) = read_once(&ctx, Some(cursor), None, None).await;
+        let gaps: Vec<&Value> = next.iter().filter(|e| e["type"] == "gap").collect();
+        assert_eq!(gaps.len(), 1, "removed {removed}: {next:?}");
+        assert_eq!(
+            gaps[0].get("bytes").and_then(Value::as_u64),
+            (!removed).then_some(4),
+            "removed {removed}: {next:?}"
+        );
+    }
+}
+
+/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full rings.
+/// `cargo test --release -p beyond-execd --lib tail_cost -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn tail_cost() {
+    for (jobs, running) in [(1u64, false), (10, false), (100, false), (100, true)] {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let now = times::now_ns();
+        for i in 0..jobs {
+            let mut job = named_job(&format!("m{i}"));
+            job.name = Some(format!("j{i}"));
+            let ring = Ring::new(
+                8 << 20,
+                dir.path().join(format!("j{i}")),
+                crate::ring::Layout::PerChunk,
+            );
+            job.output = Output::new(ring).shared();
+            (job.out_base, job.out_end) = (0, 0);
+            let chunk = format!("{}\n", "x".repeat(99)).repeat(640);
+            for c in 0..132u64 {
+                // Running jobs write in turns, ended ones one after another.
+                let ns = now + 2_000_000 * if running { c * jobs + i } else { i * 132 + c };
+                let end = job.output.try_lock().unwrap().ring.end();
+                job.output.try_lock().unwrap().times.record(end, ns);
+                job.push(chunk.as_bytes(), false);
+                job.last_ns = ns; // new
+            }
+            if !running {
+                job.k.phase = kernel::Phase::Ended {
+                    pgid: 7,
+                    code: 0,
+                    signal: None,
+                    at: now / 1_000_000_000 + 60,
+                    shell_told: true,
+                };
+            }
+            locked(&ctx.jobs.map).insert(("s".into(), format!("j{i}")), Arc::new(Mutex::new(job)));
+        }
+        let mut took = Vec::new();
+        for _ in 0..30 {
+            let query = crate::LogsQuery {
+                scope: Some("s".into()),
+                tail: Some(200),
+                ..Default::default()
+            };
+            let start = std::time::Instant::now();
+            let mut r = open(&ctx, query, false).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+            let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+            let read = tokio::spawn(async move {
+                let mut n = 0;
+                while let Some(c) = rx.recv().await {
+                    n += c.len();
+                }
+                n
+            });
+            let _ = run(&mut r, false, None, &mut sink).await;
+            drop(sink);
+            assert!(read.await.unwrap() > 200 * 100);
+            took.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        took.sort_by(f64::total_cmp);
+        println!(
+            "tail_cost jobs={jobs} running={running} p50={:.2}ms p95={:.2}ms",
+            took[14], took[28]
+        );
+        // A page halfway back, and a read of the last tenth by time.
+        let mut before = None;
+        let tail = crate::LogsQuery {
+            tail: Some(10_000),
+            ..Default::default()
+        };
+        let mut query = tail.clone();
+        for _ in 0..4 {
+            before = ask(&ctx, query.clone())
+                .await
+                .before
+                .as_str()
+                .map(str::to_string);
+            query.before.clone_from(&before);
+        }
+        let page = crate::LogsQuery {
+            tail: Some(100),
+            before,
+            ..Default::default()
+        };
+        let at = now + 2_000_000 * 120 * if running { jobs } else { 1 };
+        let since = crate::LogsQuery {
+            since: Some(times::rfc3339(at)),
+            limit: Some(200),
+            ..Default::default()
+        };
+        for (what, query) in [("page_back", page), ("since", since)] {
+            let mut took = Vec::new();
+            for _ in 0..30 {
+                let start = std::time::Instant::now();
+                let a = ask(&ctx, query.clone()).await;
+                assert!(!a.entries.is_empty(), "{what}");
+                took.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            took.sort_by(f64::total_cmp);
+            println!(
+                "{what} jobs={jobs} running={running} p50={:.2}ms p95={:.2}ms",
+                took[14], took[28]
+            );
+        }
+    }
+}

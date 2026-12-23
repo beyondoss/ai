@@ -199,6 +199,21 @@ impl Ring {
             == Some(MID)
     }
 
+    /// Whether stream `stderr`'s last byte before `at`, a chunk boundary this ring holds, is not a newline: the
+    /// stream is inside a line there. Answered from the chunks' ends, with no byte read.
+    pub fn mid_line_at(&self, at: u64, stderr: bool) -> bool {
+        let s = usize::from(stderr);
+        let chunks = usize::try_from(at.saturating_sub(self.base) / FRAME_MAX as u64).unwrap_or(0);
+        self.ends
+            .iter()
+            .take(chunks)
+            .rev()
+            .map(|e| e[s])
+            .chain(std::iter::once(self.before[s]))
+            .find(|&e| e != NONE)
+            == Some(MID)
+    }
+
     /// The chunks leave: `ends` of each, then `more`, are what the evicted bytes end with.
     fn fold_ends(&mut self, n: usize, more: [u8; 2]) {
         for e in self.ends.drain(..n).chain(std::iter::once(more)) {

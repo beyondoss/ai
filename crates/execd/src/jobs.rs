@@ -1521,12 +1521,15 @@ struct JobReq {
     run: Option<u64>,
     /// `logs`: `stdout`, `stderr` or `both` (default).
     stream: Option<String>,
-    /// `logs`: only lines containing this text (ANSI escapes ignored).
+    /// `logs`: only lines this query takes (`crates/logs-query/RULES.md`).
+    query: Option<String>,
+    /// `logs`: with each match, this many lines before and after it of its run and stream.
+    context: Option<u64>,
+    /// The filters `query` replaced: refused, since a client that still sends one must not get every line.
     #[serde(rename = "match")]
-    match_: Option<String>,
-    /// `logs`: only lines that are JSON objects whose top-level fields have these values.
+    match_: Option<serde::de::IgnoredAny>,
     #[serde(rename = "where")]
-    where_: Option<serde_json::Map<String, Value>>,
+    where_: Option<serde::de::IgnoredAny>,
     /// `logs`: keep the stream open for new lines.
     follow: bool,
     /// `logs`: where to resume (a cursor frame's text).
@@ -1535,6 +1538,12 @@ struct JobReq {
     limit: Option<u64>,
     /// `logs`: the newest this many lines, then a cursor. Not with `cursor` or `limit`.
     tail: Option<u64>,
+    /// `logs`: only entries from this time (`10m`, `2h`, RFC 3339), included.
+    since: Option<String>,
+    /// `logs`: only entries before this time.
+    until: Option<String>,
+    /// `logs`: the page before an earlier answer (its `before`).
+    before: Option<String>,
     /// `logs`: every scope's jobs, if the embedder's `log_grant` allows (else `403`).
     all_scopes: bool,
     /// `start`: keep the job's stdin open for `write` (default: `/dev/null`).

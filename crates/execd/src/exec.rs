@@ -639,6 +639,11 @@ impl Sink {
         }
     }
 
+    /// A handle on the caller: its `closed` resolves when the caller leaves.
+    pub(crate) fn caller(&self) -> mpsc::Sender<Bytes> {
+        self.out.clone()
+    }
+
     /// Send a frame, waiting for room: the backpressure point. Gives up if the client leaves or the
     /// deadline passes while it waits.
     pub async fn put(&mut self, b: Bytes) -> Result<(), Cut> {

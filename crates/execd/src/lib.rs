@@ -723,10 +723,11 @@ pub struct LogsQuery {
     pub run: Option<u64>,
     /// `stdout`, `stderr` or `both` (`None`).
     pub stream: Option<String>,
-    /// Only lines containing this text (ANSI escapes ignored).
-    pub match_: Option<String>,
-    /// Only lines that are JSON objects whose top-level fields have these string values.
-    pub where_: Option<serde_json::Map<String, Value>>,
+    /// Only lines this query takes (`crates/logs-query/RULES.md`). `started`, `exited` and `gap` are given
+    /// whatever it says.
+    pub query: Option<String>,
+    /// With each match, up to this many lines (at most 50) before and after it of its run and stream.
+    pub context: Option<u64>,
     /// Keep the stream open for new lines.
     pub follow: bool,
     /// Where to resume: the text of a `{"cursor":..}` frame an earlier read gave.
@@ -736,9 +737,16 @@ pub struct LogsQuery {
     /// The newest this many lines (1 to 10000; fewer if their text passes 4 MiB), then a cursor that continues
     /// after them. Not with `cursor` or `limit`.
     pub tail: Option<u64>,
+    /// Only entries from this time, included: `30s`, `10m`, `2h`, `7d` ago, or RFC 3339.
+    pub since: Option<String>,
+    /// Only entries before this time.
+    pub until: Option<String>,
+    /// The page of `tail` (100) lines before an earlier answer: that answer's `before`. Not with `cursor`,
+    /// `limit` or `follow`.
+    pub before: Option<String>,
 }
 
-/// A `logs` query execd refused: `400` (a malformed `stream`, `where` or `cursor`) or `409` (a cursor past a
+/// A `logs` query execd refused: `400` (a malformed `stream`, `query`, `context` or `cursor`) or `409` (a cursor past a
 /// job's end), as the op would answer it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsError {
