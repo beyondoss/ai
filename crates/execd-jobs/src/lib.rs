@@ -1447,16 +1447,18 @@ pub fn adopted_status(row: Option<(i32, Option<i32>)>, left: Option<(i32, Option
 /// them (`same_boot`) and the OS finds them (`os_alive`). A different boot (a sandbox woken from a memory-loss
 /// sleep boots again) kills every process, and its group numbers are free to be anyone's, so the OS's answer
 /// about a group of another boot is never believed.
-pub fn alive_in_boot(same_boot: bool, os_alive: bool) -> (r: bool)
+///
+/// S6: nor are the processes of a row a stop of execd wrote (`stopped`): that stop killed every group, so a
+/// job whose end it did not see is lost, never running.
+pub fn alive_in_boot(same_boot: bool, stopped: bool, os_alive: bool) -> (r: bool)
     ensures
-        r == (same_boot && os_alive),
+        r == (same_boot && !stopped && os_alive),
         !same_boot ==> !r,
+        stopped ==> !r,
 {
-    if cfg!(feature = "mut_recover_trusts_other_boot") {
-        os_alive
-    } else {
-        same_boot && os_alive
-    }
+    let stopped = stopped && !cfg!(feature = "mut_stopped_job_adopted");
+    let same_boot = same_boot || cfg!(feature = "mut_recover_trusts_other_boot");
+    same_boot && !stopped && os_alive
 }
 
 /// R1-R5: what a saved job (`s`, as [`step`] left it and the ledger wrote it) becomes when execd
@@ -1991,9 +1993,10 @@ pub struct Shutdown {
     pub record: bool,
 }
 
-/// S6: a stop (`SIGTERM`, `SIGINT`) ends every group, a job's included, with or without a ledger, and keeps no
-/// record of it (a ledger that kept a job the stop ended would make the next execd adopt a group that is gone).
-/// A restart (`SIGHUP`) is S3 to S5. The `mut_term_keeps_jobs` mutant makes a stop a restart.
+/// S6: a stop (`SIGTERM`, `SIGINT`) ends every group, a job's included, with or without a ledger. A ledgered job's
+/// record is kept, so its end and output are still read after the stop; the next execd adopts none of them
+/// ([`alive_in_boot`]). A restart (`SIGHUP`) is S3 to S5. The `mut_term_keeps_jobs` mutant makes a stop a
+/// restart.
 ///
 /// S3, S4, S5: what a restart of execd does to a group. `recorded` is whether execd keeps a
 /// ledger (`EXECD_STATE_DIR`), so a next execd can find a job's group.
@@ -2006,8 +2009,9 @@ pub struct Shutdown {
 ///   record.
 pub fn shutdown_of(kind: Kind, recorded: bool, stop: Stop) -> (r: Shutdown)
     ensures
-        // S6: a stop ends every group, with or without a ledger, and records nothing.
-        stop is Term ==> (r.signal && !r.record),
+        // S6: a stop ends every group, with or without a ledger, and keeps exactly a ledgered job's record.
+        stop is Term ==> r.signal,
+        stop is Term ==> (r.record == (kind is Job && recorded)),
         // A restart keeps a ledgered job and ends an unledgered one, as a disconnect does.
         stop is Hup ==> ((kind is Job && recorded) ==> !r.signal),
         stop is Hup ==> ((kind is Job && !recorded) ==> r.signal),
@@ -2018,7 +2022,14 @@ pub fn shutdown_of(kind: Kind, recorded: bool, stop: Stop) -> (r: Shutdown)
     match stop {
         Stop::Term => {
             if !cfg!(feature = "mut_term_keeps_jobs") {
-                return Shutdown { signal: true, record: false };
+                let job = match kind {
+                    Kind::Job => true,
+                    Kind::Command => false,
+                };
+                return Shutdown {
+                    signal: true,
+                    record: job && recorded && !cfg!(feature = "mut_shutdown_forgets_jobs"),
+                };
             }
         },
         Stop::Hup => {},

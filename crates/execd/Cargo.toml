@@ -530,6 +530,9 @@ mut_cursor_lists_done = [
 mut_search_stops_unprogressed = [
   "beyond-execd-jobs/mut_search_stops_unprogressed",
 ]
+mut_stopped_job_adopted = [
+  "beyond-execd-jobs/mut_stopped_job_adopted",
+]
 mut_search_never_stops = [
   "beyond-execd-jobs/mut_search_never_stops",
 ]
