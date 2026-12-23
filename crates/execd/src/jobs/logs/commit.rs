@@ -166,6 +166,6 @@ impl Reader {
             .srcs
             .iter()
             .any(|s| s.after.is_some() && s.fin.is_none() && !s.dry && s.at > 0 && !s.fresh);
-        search_stops(true, progressed, self.cursor_doc().1, rescanning)
+        search_stops(self.spent(), progressed, self.cursor_doc().1, rescanning)
     }
 }

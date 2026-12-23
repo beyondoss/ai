@@ -10,7 +10,7 @@ use super::select::Want;
 use super::source::{Fin, Src, Step};
 use super::turn;
 use execd_jobs::logs::{
-    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
+    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget, page_reads,
     vanished_owes,
 };
 use logs_query::summarize;
@@ -380,7 +380,12 @@ impl Reader {
             // Past a page's end only the context owed to its matches is given.
             if self.page.is_some_and(|p| !merge_lt(&key, &p))
                 && !matches!(step, Step::Line(_) | Step::Lost)
-                && !(matches!(step, Step::Load) && self.srcs[i].ctx.owed != [0; 2])
+                && !(matches!(step, Step::Load)
+                    && self.srcs[i]
+                        .ctx
+                        .owed
+                        .iter()
+                        .any(|&owed| page_reads(true, owed)))
             {
                 continue;
             }

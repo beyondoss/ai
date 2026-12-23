@@ -9,7 +9,8 @@
 //! **The cursor** is the reader's: the commit after a batch names exactly what the batch gave, so an entry given
 //! after the last commit is dropped, never returned, and the next read from `cursor` gives it (no gap, no
 //! duplicate). A read the disk refused is `500`, and the cursor it was asked with still reads. `more`
-//! is true when the answer stopped at `limit` or at [`MAX_BYTES`]: read again from `cursor`.
+//! is true when the answer is not all there is: it stopped at `limit` or at [`MAX_BYTES`], the reader's commit said
+//! so (a search out of time, a tail cut at its bytes), or another search held the turn part way through.
 //!
 //! `follow_ms` is a long poll: it is the same read, and only when that has nothing to give does it wait, up to
 //! that long, for an entry to come, and then read again. So a poll that is behind answers as a read without it.
@@ -232,7 +233,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         limit: (tail.is_none() && !page).then_some(limit),
     };
     let mut doc = read(reader(call, query.clone())?, asked).await?;
-    if follow_ms > 0 && doc.entries.is_empty() && !doc.more {
+    if follow_ms > 0 && doc.entries.len() == ROOM && !doc.more {
         let mut poll = LogsQuery {
             follow: true,
             cursor: doc.cursor.clone(),
@@ -272,32 +273,48 @@ struct Asked<'a> {
 }
 
 struct Document {
-    /// The entries' JSON, each followed by a comma.
+    /// [`ROOM`] bytes, then the entries' JSON, each followed by a comma.
     entries: Vec<u8>,
     cursor: Option<String>,
     before: Option<String>,
     more: bool,
 }
 
+/// Kept free before the entries for what goes in front of them, so that the body is the entries where they are.
+const ROOM: usize = 4 << 10;
+
 impl Document {
-    /// `{"before"?,"cursor","entries","more"}`.
+    /// `{"before"?,"cursor","entries","more"}`, around the entries as they were written.
     fn body(self, with_before: bool) -> Bytes {
-        let entries = self.entries.strip_suffix(b",").unwrap_or(&self.entries);
-        let mut out = Vec::with_capacity(entries.len() + 1024);
+        let mut head = Vec::with_capacity(ROOM);
+        head.push(b'{');
         // Writing to memory does not fail.
-        out.push(b'{');
         if with_before {
-            out.extend_from_slice(b"\"before\":");
-            let _ = serde_json::to_writer(&mut out, &self.before);
-            out.push(b',');
+            head.extend_from_slice(b"\"before\":");
+            let _ = serde_json::to_writer(&mut head, &self.before);
+            head.push(b',');
         }
-        out.extend_from_slice(b"\"cursor\":");
-        let _ = serde_json::to_writer(&mut out, &self.cursor);
-        out.extend_from_slice(b",\"entries\":[");
-        out.extend_from_slice(entries);
+        head.extend_from_slice(b"\"cursor\":");
+        let _ = serde_json::to_writer(&mut head, &self.cursor);
+        head.extend_from_slice(b",\"entries\":[");
+        let mut out = self.entries;
+        if out.len() > ROOM && out.ends_with(b",") {
+            out.pop();
+        }
         out.extend_from_slice(b"],\"more\":");
         out.extend_from_slice(if self.more { b"true}" } else { b"false}" });
-        out.into()
+        // Tokens longer than the room are not expected; they cost a copy, not the answer.
+        let start = match ROOM.checked_sub(head.len()) {
+            Some(start) => {
+                out[start..ROOM].copy_from_slice(&head);
+                start
+            }
+            None => {
+                out.splice(..ROOM, head);
+                0
+            }
+        };
+        Bytes::from(out).slice(start..)
     }
 }
 
@@ -339,7 +356,7 @@ impl Answer for Page {
         self.more |= c.more;
         self.committed = self.entries.len();
         self.lines += std::mem::take(&mut self.pending_lines);
-        if !std::mem::take(&mut self.tailing) && self.committed >= MAX_BYTES {
+        if !std::mem::take(&mut self.tailing) && self.committed - ROOM >= MAX_BYTES {
             (self.more, self.full) = (true, true);
         }
     }
@@ -379,9 +396,9 @@ impl Answer for Page {
 async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
     let page = gather(reader, false, |caller| Page {
         caller,
-        entries: Vec::new(),
-        committed: 0,
-        handed: 0,
+        entries: vec![0; ROOM],
+        committed: ROOM,
+        handed: ROOM,
         lines: 0,
         pending_lines: 0,
         cursor: asked.cursor.map(str::to_owned),
@@ -400,7 +417,7 @@ async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
     let mut entries = page.entries;
     if page.busy {
         // With nothing to give, say why; else give what was read, and that there is more.
-        if page.committed == 0 && page.before.is_none() {
+        if page.committed == ROOM && page.before.is_none() {
             return Err(ended(Failure::Busy));
         }
         more = true;

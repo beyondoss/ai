@@ -409,20 +409,24 @@ impl Reader {
             if !(win.bottom && resolved || given(&bound, &self.span.floor)) {
                 unread.push(Ranked(bound, i));
             }
+            // A stop here gives a `before`, which keeps nothing of a finished run to drop, and a scan backwards
+            // reads nothing again: both are false of it, not left out.
+            let (dropped, rescanning) = (false, false);
             // A run whose end is not known sorts last until it has been scanned once. A page stops only below
             // where it began, so the next one is shorter.
             if let Some(&Ranked(b, _)) = unread.peek()
-                && self.spent()
+                && let spent = self.spent()
+                && spent
                 && b.time != u64::MAX
                 && tail_reads(newest.full(), newest.oldest(), b)
                 && search_stops(
-                    true,
+                    spent,
                     match self.page {
                         Some(p) => merge_lt(&page_ceil(Key { rank: LINE, ..b }), &p),
                         None => scanned_any(&at, &ends),
                     },
-                    false,
-                    false,
+                    dropped,
+                    rescanning,
                 )
             {
                 stopped = Some(b);
