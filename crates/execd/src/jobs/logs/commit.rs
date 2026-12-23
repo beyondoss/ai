@@ -152,6 +152,7 @@ impl Reader {
             end: cursor.is_some() && self.range_over,
             cursor,
             more: std::mem::take(&mut self.more) | answer_more(end),
+            skipped_long_lines: std::mem::take(&mut self.skipped),
         });
     }
 

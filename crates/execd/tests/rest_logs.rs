@@ -570,7 +570,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     );
     // Every way of reading says so, the newest lines and a time range too.
     for q in [
-        "scope=s&tail=10000",
+        "scope=s&tail=5&query=absent",
         "scope=s&since=1h",
         "scope=s&query=web&since=1h",
     ] {
@@ -945,4 +945,58 @@ async fn a_held_cursor_gets_past_its_gap_whatever_happens_meanwhile() {
         }
         drop(execd);
     }
+}
+
+/// P1, P3: a line a search leaves out is a line passed: a loss that ends at one is one gap of its size, and one
+/// left out with nothing lost before it says no gap.
+#[tokio::test]
+async fn a_line_left_out_is_passed_and_makes_no_gap() {
+    let (_execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    // 1,000 bytes; then, after filler to byte 131,072 (dropped), a line too long to search, plain lines, another
+    // such line and one the query takes, so that the ring holds exactly from the first long line.
+    let script = format!(
+        "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"keep %094d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; \
+         long() {{ head -c 1200000 /dev/zero | tr '\\0' x; echo; }}; long; \
+         awk 'BEGIN{{for(i=1;i<=59886;i++)printf \"%099d\\n\",i; printf \"%096d\\n\",0}}'; long; echo keep-end; \
+         sleep 600",
+        go.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 1000).await;
+    let first = get(&rest, "scope=s&query=keep").await;
+    let mut cursor = first["cursor"].as_str().unwrap().to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 8_519_780).await;
+    let (mut entries, mut skipped) = (Vec::new(), 0);
+    for read in 0.. {
+        assert!(read < 100, "reading on does not end");
+        let d = get(
+            &rest,
+            &format!("scope=s&query=keep&limit=1&cursor={cursor}"),
+        )
+        .await;
+        entries.extend(d["entries"].as_array().unwrap().clone());
+        skipped += d["skipped_long_lines"].as_u64().unwrap_or(0);
+        cursor = d["cursor"].as_str().unwrap().to_owned();
+        if d["more"] != true {
+            break;
+        }
+    }
+    let got: Vec<(&str, u64)> = entries
+        .iter()
+        .map(|e| {
+            let at = if e["type"] == "gap" {
+                "bytes"
+            } else {
+                "offset"
+            };
+            (e["type"].as_str().unwrap(), e[at].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(got, [("gap", 130_072), ("line", 8_519_771)]);
+    assert_eq!(skipped, 2);
+    kill_job(a, "lap").await;
 }

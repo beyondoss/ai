@@ -13,15 +13,13 @@ use tokio::sync::Mutex;
 static ONE: Mutex<()> = Mutex::const_new(());
 
 /// The longest `level` carried to a line's other parts.
-const LEVEL_MAX: usize = 64;
+pub(super) const LEVEL_MAX: usize = 64;
 
 /// What the frame of a part of a long line says beside its text.
 pub(super) struct Said {
     pub(super) level: Option<String>,
     /// On the first part only.
     pub(super) message: Option<String>,
-    /// The line was not searched: it is given whatever was asked.
-    pub(super) unsearched: bool,
 }
 
 /// What a long line is to a read.
@@ -29,7 +27,8 @@ pub(super) struct Verdict {
     /// The offset the line begins at.
     pub(super) line: u64,
     pub(super) matched: bool,
-    pub(super) unsearched: bool,
+    /// It is past [`LINE_MAX`], and was not searched.
+    pub(super) too_long: bool,
     pub(super) level: Option<String>,
 }
 
@@ -40,16 +39,21 @@ pub(super) enum Judged {
     Unfinished { len: u64 },
 }
 
-/// The bytes of stream `s` from `line` up to its newline, or to [`LINE_MAX`] and a little past.
+/// The bytes of stream `s` from `line`, or from the oldest still held, up to its newline, or to [`LINE_MAX`] and a
+/// little past.
 struct Whole {
     text: Vec<u8>,
     ended: bool,
-    /// Some of it is no longer held, or could not be read.
+    /// Its start is no longer held: it cannot be judged.
     lost: bool,
 }
 
 /// Judge the line of stream `s` that begins at `line`. `keep` is the query, over the line's time and its text.
 /// `Err`: output still held could not be read.
+///
+/// A line whose start the ring has dropped is not judged: what is left of it is given (to a search too, so nothing
+/// it may have asked for is hidden), unless that alone is past [`LINE_MAX`]. What was dropped unread is a gap, as
+/// any eviction is.
 pub(super) async fn judge(
     mut out: Guard,
     cell: &JobCell,
@@ -75,9 +79,9 @@ pub(super) async fn judge(
         ended: false,
         lost: line < out.first(),
     };
-    let mut at = line;
+    let mut at = line.max(out.first());
     loop {
-        if whole.lost || whole.ended || whole.text.len() as u64 > LINE_MAX {
+        if whole.ended || whole.text.len() as u64 > LINE_MAX {
             break;
         }
         if at >= out.past() {
@@ -91,9 +95,14 @@ pub(super) async fn judge(
             return Err(());
         };
         out = guard;
-        if from != at || data.is_empty() {
+        if data.is_empty() {
             whole.lost = true;
             break;
+        }
+        // Dropped under the read: what was gathered so far stands for nothing, start again from what is held.
+        if from != at {
+            whole.lost = true;
+            whole.text.clear();
         }
         at = from + data.len() as u64;
         pieces(from, data, &ranges, |stream, _, piece| {
@@ -109,30 +118,26 @@ pub(super) async fn judge(
         tokio::task::yield_now().await;
     }
     let len = whole.text.len() as u64;
-    let is = if whole.lost {
-        LineIs::TooLong
-    } else {
-        line_is(len, whole.ended)
-    };
-    let unsearched = |line| Verdict {
+    let unjudged = |too_long| Verdict {
         line,
         matched: true,
-        unsearched: true,
+        too_long,
         level: None,
     };
-    let judged = match is {
+    let judged = match line_is(len, whole.ended) {
+        LineIs::TooLong => Judged::Line(unjudged(true), None),
+        _ if whole.lost => Judged::Line(unjudged(false), None),
         LineIs::Unfinished => Judged::Unfinished { len },
         LineIs::Whole => {
             let said = summarize(&whole.text);
             let verdict = Verdict {
                 line,
                 matched: keep(time(&out), &whole.text),
-                unsearched: false,
+                too_long: false,
                 level: said.level.filter(|l| l.len() <= LEVEL_MAX),
             };
             Judged::Line(verdict, said.message.filter(|m| m.len() <= PART_MAX))
         }
-        LineIs::TooLong => Judged::Line(unsearched(line), None),
     };
     drop((whole, one));
     Ok((out, judged))

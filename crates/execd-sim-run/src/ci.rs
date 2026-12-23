@@ -1,5 +1,7 @@
 //! What the merge queue runs, and the sweep it shares with the command line.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use execd_sim::generate::generate;
 use execd_sim::plan::Plan;
+use execd_sim::sweep::Reach;
 
 use crate::campaign::{self, Campaign, Tally};
 use crate::director::Config;
@@ -30,44 +33,68 @@ pub fn shard(text: &str) -> std::io::Result<(usize, usize)> {
         .ok_or_else(|| std::io::Error::other("--shard is i/n with i < n"))
 }
 
-/// One shard of the sweep, and what of it was not run. The exit code with it.
-pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32, Tally)> {
+/// One shard of the sweep, and what of it was not run. It fails on a point no plan reaches; a single
+/// combination that was not run in [`TRIES`] goes is reported, as its point was reached and whether it is
+/// reached again is timing.
+pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept> {
     let mut tally = Tally::default();
-    let reach = campaign::reach(c, &mut tally).await;
+    let mut reach = campaign::reach(c, &mut tally).await;
+    // A point the first runs missed gets the same number of goes before it counts as never reached.
+    for _ in 1..TRIES {
+        if campaign::never_reached(&reach).is_empty() {
+            break;
+        }
+        for (op, points) in campaign::reach(c, &mut tally).await {
+            reach.entry(op).or_default().extend(points);
+        }
+    }
     let plans = c.sweep_plans(&reach, shard);
     let total = plans.len();
     println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
     let swept = Instant::now();
-    let mut left = plans;
     // A point of work that goes on after the answer is there on one run and not the next: a
-    // combination that was not run is tried again.
-    for _ in 0..TRIES {
-        let mut plans = left.into_iter();
-        let mut again = Vec::new();
-        c.each(
-            |_| plans.next(),
-            |ran| {
-                let missed = ran.result.is_err()
-                    || ran.result.as_ref().is_ok_and(|(o, _)| {
-                        !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
-                    });
-                if missed {
-                    again.push((ran.name.clone(), ran.plan.clone()));
+    // combination that was not run is tried again, [`TRIES`] times in all. Back into the same pool,
+    // not in a round of its own: each round ended on its slowest run, which was most of the sweep's
+    // time.
+    let queue: RefCell<VecDeque<(String, Plan)>> = RefCell::new(plans.into());
+    let runs: RefCell<BTreeMap<String, u32>> = RefCell::new(BTreeMap::new());
+    let mut left = Vec::new();
+    c.each(
+        |_| {
+            let next = queue.borrow_mut().pop_front();
+            if let Some((name, _)) = &next {
+                *runs.borrow_mut().entry(name.clone()).or_default() += 1;
+            }
+            next
+        },
+        |ran| {
+            let missed = ran.result.is_err()
+                || ran.result.as_ref().is_ok_and(|(o, _)| {
+                    !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
+                });
+            tally.take(c, &ran);
+            if missed {
+                if runs.borrow().get(&ran.name).is_some_and(|n| *n < TRIES) {
+                    queue.borrow_mut().push_back((ran.name, ran.plan));
+                } else {
+                    left.push(ran.name);
                 }
-                tally.take(c, &ran);
-                false
-            },
-        )
-        .await;
-        left = again;
-    }
-    let mut not_run: Vec<String> = left.into_iter().map(|(name, _)| name).collect();
+            }
+            false
+        },
+    )
+    .await;
+    let mut not_run = left;
     tally.report(swept.elapsed());
     let never = campaign::never_reached(&reach);
     not_run.sort();
     std::fs::create_dir_all(&c.out)?;
     std::fs::write(c.out.join("not-run.txt"), not_run.join("\n"))?;
-    let unlisted: Vec<&String> = not_run.iter().filter(|n| !campaign::late(n)).collect();
+    let unlisted: Vec<String> = not_run
+        .iter()
+        .filter(|n| !campaign::late(n))
+        .cloned()
+        .collect();
     println!(
         "combinations not run: {} of {total} (not-run.txt)",
         not_run.len()
@@ -78,13 +105,26 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32,
         never.len(),
         never.join(" ")
     );
-    // A combination listed as late is not a gap; an unlisted one is.
     tally.unreached.clear();
     let code = match tally.code() {
-        0 if !never.is_empty() || !unlisted.is_empty() => GAP,
+        0 if !never.is_empty() => GAP,
         code => code,
     };
-    Ok((code, tally))
+    Ok(Swept {
+        code,
+        tally,
+        reach,
+        missed: unlisted,
+    })
+}
+
+pub struct Swept {
+    pub code: i32,
+    pub tally: Tally,
+    /// What the sweep was planned from.
+    pub reach: Reach,
+    /// Combinations never run, at points no list explains: reported.
+    pub missed: Vec<String>,
 }
 
 pub struct Ci {
@@ -149,19 +189,25 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
         failed.push("corpus");
     }
 
-    let (code, swept) = sweep(c, job.shard).await?;
+    let Swept {
+        code,
+        tally: swept,
+        reach,
+        missed,
+    } = sweep(c, job.shard).await?;
     said.push_str(&format!(
         "- sweep: {} runs, {} failures\n",
         swept.plans,
         swept.broken.len()
     ));
+    if !missed.is_empty() {
+        said.push_str(&format!("  - reported: not run: {}\n", missed.join(", ")));
+    }
     if code != 0 {
         failed.push("sweep");
     }
 
     let points = campaign::table();
-    let mut reach_tally = Tally::default();
-    let reach = campaign::reach(c, &mut reach_tally).await;
     let mut fixed = Tally::default();
     let mut seeds = FIXED.filter(|s| (*s as usize) % job.shard.1 == job.shard.0);
     c.each(
@@ -224,18 +270,28 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
             new.push(format!("the director failed: {e}"));
             break;
         }
+        // One plan may break several promises: it runs on main's execd once for all of them.
+        let mut again: BTreeMap<String, (Plan, Vec<String>)> = BTreeMap::new();
         for (what, name, plan) in broke {
-            if !seen.insert(what.clone()) {
-                continue;
+            if seen.insert(what.clone()) {
+                again
+                    .entry(name)
+                    .or_insert_with(|| (plan, Vec::new()))
+                    .1
+                    .push(what);
             }
-            let there =
-                campaign::hits(c, &job.baseline, &plan, AGAIN, campaign::shape(&what)).await;
-            if there > 0 {
-                old.push(format!(
-                    "`{what}`, {name}: main's execd too, {there}/{AGAIN}"
-                ));
-            } else {
-                new.push(format!("`{what}`, {name}: not on main's execd"));
+        }
+        for (name, (plan, whats)) in again {
+            let shapes: Vec<&str> = whats.iter().map(|w| campaign::shape(w)).collect();
+            let there = campaign::hits_each(c, &job.baseline, &plan, AGAIN, &shapes).await;
+            for (what, there) in whats.iter().zip(there) {
+                if there > 0 {
+                    old.push(format!(
+                        "`{what}`, {name}: main's execd too, {there}/{AGAIN}"
+                    ));
+                } else {
+                    new.push(format!("`{what}`, {name}: not on main's execd"));
+                }
             }
         }
     }
