@@ -4,7 +4,7 @@
 use super::super::output::{Guard, Output};
 use super::super::*;
 use super::lines::{PART_MAX, pieces};
-use super::source::CHUNK;
+use super::source::{CHUNK, bounds};
 use execd_jobs::logs::{LINE_MAX, LineIs, line_is};
 use logs_query::summarize;
 use tokio::sync::Mutex;
@@ -73,16 +73,16 @@ pub(super) async fn judge(
     let mut whole = Whole {
         text: Vec::with_capacity(usize::try_from(LINE_MAX).unwrap_or(0) + CHUNK),
         ended: false,
-        lost: line < out.ring.base,
+        lost: line < out.first(),
     };
     let mut at = line;
     loop {
         if whole.lost || whole.ended || whole.text.len() as u64 > LINE_MAX {
             break;
         }
-        if at >= out.ring.end() {
+        if at >= out.past() {
             let j = locked(cell);
-            whole.ended = j.k.ended() && at >= j.out_end;
+            whole.ended = j.k.ended() && at >= bounds(&j).1;
             drop(j);
             break;
         }

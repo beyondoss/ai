@@ -7,7 +7,7 @@ use super::entry::Entry;
 use super::lines::{ERR, OUT, STREAMS};
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{Fin, Src, Step, mid_line};
+use super::source::{Fin, Src, Step, bounds, mid_line};
 use super::turn;
 use execd_jobs::logs::{
     INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
@@ -207,7 +207,7 @@ impl Reader {
                     src.ctx.owed = left.owed.map(|n| n.min(self.want.context));
                     src.ctx.quiet = left.quiet;
                     for s in 0..2 {
-                        if self.want.stream[s] && src.below[s] > j.out_end {
+                        if self.want.stream[s] && src.below[s] > bounds(&j).1 {
                             return Err(format!(
                                 "the cursor is past the end of job {name} run {}: it is not a position of this job",
                                 j.run

@@ -6,7 +6,7 @@ use super::super::*;
 use super::context;
 use super::lines::{ERR, Ln, OUT, Open, Part, pieces, split_lines, usize_of};
 use super::long::{Judged, Said, Verdict, judge};
-use super::order::{Ranked, Span, exit_key, line_key, started_key};
+use super::order::{Ranked, Span, exit_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::LINE_MAX;
@@ -19,6 +19,53 @@ use std::collections::VecDeque;
 
 /// How much of a job's output one ring read takes.
 pub(super) const CHUNK: usize = 64 * 1024;
+
+/// **All the reader asks of a job's stored output**, with [`Src::read`] and [`output::read_checked`] (the bytes at
+/// an offset, and which are stderr's) and [`bounds`]. What keeps the output is free to change behind these.
+impl Output {
+    /// The oldest offset held, and the one past the newest.
+    pub(super) fn first(&self) -> u64 {
+        self.ring.base
+    }
+
+    pub(super) fn past(&self) -> u64 {
+        self.ring.end()
+    }
+
+    /// Whether stream `s`'s bytes at [`Output::first`] are known to begin a line.
+    pub(super) fn begins_line(&self, s: usize) -> bool {
+        self.ring.line_start(s == ERR)
+    }
+
+    /// Whether stream `s` ends inside a line.
+    pub(super) fn ends_mid_line(&self, s: usize) -> bool {
+        self.ring.open_line(s == ERR)
+    }
+
+    /// The key of the line of the run born at `born` that starts at `pos`.
+    pub(super) fn line_key(&self, born: u64, pos: u64) -> Key {
+        line_key(&self.times, born, pos)
+    }
+
+    /// The offset from which what was read at `ns` or later can be.
+    pub(super) fn since(&self, ns: u64) -> u64 {
+        self.times.since(ns)
+    }
+}
+
+/// The offsets a job's output is held between, as its cell has them published.
+pub(super) fn bounds(job: &Job) -> (u64, u64) {
+    (job.out_base, job.out_end)
+}
+
+fn line_key(times: &Times, born: u64, pos: u64) -> Key {
+    Key {
+        time: item_time(times.time_at(pos).unwrap_or(born), born),
+        job: born,
+        pos,
+        rank: LINE,
+    }
+}
 
 /// What comes next from one job.
 #[derive(Clone, Copy)]
@@ -464,7 +511,7 @@ impl Src {
                 return Ok(false);
             }
             let behind = !matches!(
-                cursor_resume(self.at, j.out_base, j.out_end),
+                cursor_resume(self.at, bounds(&j).0, bounds(&j).1),
                 Cursor::Next(_)
             );
             if !behind && self.at >= j.out_end && !(self.fin.is_none() && j.k.ended()) {
@@ -485,7 +532,7 @@ impl Src {
                 self.lose();
                 return Ok(false);
             }
-            (j.out_base, j.out_end)
+            bounds(&j)
         };
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
