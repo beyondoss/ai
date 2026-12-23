@@ -727,7 +727,8 @@ Each of the three costs that scales with the table is answered here:
     `a_record_that_does_not_checksum_is_not_applied`). The load marks such a log for a fold, so the next write rewrites it rather
     than appending behind the fragment, where every later record would be unreadable.
   - **The fold is the old state or the new one, never a mix.** `execd-jobs.json` is written aside, synced, renamed, its
-    directory synced; then `execd-jobs.log` is replaced by a new one whose header names that file by length and checksum. A crash
+    directory synced; then `execd-jobs.log` is replaced by a new one whose header names that file by its number, length and checksum. The number is new at every
+    whole write, so a table that holds what an earlier one did (jobs added and then removed) is still another table. A crash
     between the two leaves the new table with a log that names the old one, and the log is dropped
     (`a_crash_between_the_fold_and_its_log_leaves_the_new_table`). The log in force therefore always names its table.
   - **The answer still implies the change is written.** The change's own record is written (and, for a keyed start's claim, the

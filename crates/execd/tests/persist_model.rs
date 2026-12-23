@@ -12,14 +12,20 @@
 //! and not of the machine; it may reach the disk at any time; a failed `fsync` drops what it could not write, so
 //! syncing that file again succeeds and writes nothing; a record cut short hides what is appended after it.
 //!
+//! The ledger is its two files, the table and the log that names it, and a whole write renames the one and then
+//! the other: it can fail or die between them. A table is what is in it (two of the same rows have one length and
+//! one checksum) and its number.
+//!
 //! One job, at most [`FAULTS`] disk failures and [`CRASHES`] deaths.
 //!
 //! **Liveness.** Under one fairness assumption, the disk takes writes again (the faults are finite), execd left to
 //! itself ends with the disk holding what its table says: in every state where no step of execd's changes
 //! anything. The kernel's writeback is not a step of execd's, so it does not stand in for a sync.
 //!
-//! Not modelled: a keyed start's claim (K10, `job_model`), a removal, and the log's format beyond a record cut
-//! short (its checksum and its header's name of the table: `tests/ledger.rs`).
+//! Not modelled: a keyed start's claim (K10, `job_model`), and the log's format beyond a record cut short (a
+//! record's checksum: `tests/ledger.rs`). Two tables of different rows are taken to differ in length or checksum.
+//! The disk takes the two files together: a machine that keeps the table's rename and not the log's is the state
+//! a death between them leaves, one boot later.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -42,12 +48,57 @@ struct Row {
     boot: u8,
 }
 
+/// The table's file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Table {
+    no: u64,
+    row: Option<Row>,
+}
+
+/// The log: the table it names, and what its records say since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Log {
+    named: Table,
+    /// The last record: the job's row, or that it is gone.
+    record: Option<Option<Row>>,
+    /// It ends in a record cut short.
+    torn: bool,
+}
+
 /// The ledger's files as a reader finds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Files {
-    row: Option<Row>,
-    /// The log ends in a record cut short.
-    torn: bool,
+    table: Option<Table>,
+    log: Option<Log>,
+}
+
+/// What stands for a table's length and checksum, which are of its bytes: the same for the same number and
+/// rows, and for no others.
+fn sum(t: Table) -> u64 {
+    let row = t.row.map_or(0, |r| {
+        1 + u64::from(r.ended)
+            + 2 * u64::from(r.notify)
+            + 4 * u64::from(r.boot)
+            + 1024 * r.code.map_or(0, |c| 1 + c.unsigned_abs() as u64)
+    });
+    (t.no << 32) | row
+}
+
+impl Files {
+    /// `Ledger::load`: the table's row, with the log's last record over it where the log names this table.
+    fn row(&self) -> Option<Row> {
+        let t = self.table.unwrap_or_default();
+        match self.log {
+            Some(l) if persist::log_names(l.named.no, sum(l.named), 0, t.no, sum(t), 0) => {
+                l.record.unwrap_or(t.row)
+            }
+            _ => t.row,
+        }
+    }
+
+    fn torn(&self) -> bool {
+        self.log.is_some_and(|l| l.torn)
+    }
 }
 
 /// The table's job.
@@ -71,6 +122,12 @@ struct Execd {
     save_due: bool,
     /// The row the log says (`Log::base`).
     base: Option<Row>,
+    /// The table its log names (`Log::number`, `len`, `crc`).
+    on: Table,
+    /// The greatest table number that may be on disk (`Log::used`).
+    used: u64,
+    /// Records are in the log since its table was written (`Log::bytes`).
+    appended: bool,
     repair: bool,
     sync_repair: bool,
     unwritten: bool,
@@ -101,6 +158,10 @@ struct St {
     /// The end's status was written.
     told_end: bool,
     machine_lost: bool,
+    removed: bool,
+    /// The row of the last write that reached the files: a table renamed into place, or a record appended where
+    /// a reader gets to it.
+    written: Option<Row>,
     faults: u8,
     crashes: u8,
     execd: Option<Execd>,
@@ -118,6 +179,11 @@ enum A {
         full: bool,
         ok: bool,
     },
+    /// A whole write that renamed the table and failed before the log (`ok: false`), or execd died there.
+    FoldHalf {
+        die: bool,
+    },
+    Remove,
     SyncOutput {
         ok: bool,
     },
@@ -140,8 +206,8 @@ fn progress(a: A) -> bool {
     match a {
         A::Exit | A::End | A::PassBegin | A::Restart => true,
         A::Save { ok, .. } | A::SyncOutput { ok } | A::PassEnd { ok } => ok,
-        A::Start | A::Writeback | A::WritebackOutput => false,
-        A::Die | A::DieAppending | A::PowerLoss => false,
+        A::Start | A::Remove | A::Writeback | A::WritebackOutput => false,
+        A::FoldHalf { .. } | A::Die | A::DieAppending | A::PowerLoss => false,
     }
 }
 
@@ -194,34 +260,72 @@ fn state(r: Row) -> State {
     }
 }
 
+/// How `Ledger::save` would write now, and the row it would write; `None` for a fold that finds nothing to do.
+fn way(e: &mut Execd, boot: u8, full: bool) -> (Write, Option<Row>) {
+    let new = e.job.as_ref().map(|j| row(j, boot));
+    e.repair |= std::mem::take(&mut e.sync_repair);
+    let mut way = persist::write_way(e.repair, true, false, full, new == e.base);
+    // `Ledger::fold`'s own look: the same rows, a clean log with nothing in it.
+    if way == Write::Fold && !e.repair && !e.appended && new == e.base {
+        way = Write::Nothing;
+    }
+    (way, new)
+}
+
+/// `Ledger::fold`'s first rename: the table, under a number taken before anything is written.
+fn write_table(e: &mut Execd, cache: &mut Files, row: Option<Row>) -> Table {
+    e.used = persist::next_table(e.used);
+    let t = Table { no: e.used, row };
+    cache.table = Some(t);
+    t
+}
+
 /// `Ledger::save`.
 fn save(s: &mut St, full: bool, ok: bool) {
     let boot = s.boot;
     let Some(e) = &mut s.execd else { return };
-    let new = e.job.as_ref().map(|j| row(j, boot));
+    let (way, new) = way(e, boot, full);
     e.save_due = false;
-    e.repair |= std::mem::take(&mut e.sync_repair);
-    let way = persist::write_way(e.repair, true, false, full, new == e.base);
     if way == Write::Nothing {
         return;
     }
     if !ok {
-        // `Ledger::lost`. A failed append leaves part of its record; a failed fold, the old files.
-        s.cache.torn |= way == Write::Append;
+        // `Ledger::lost`. A failed append leaves part of its record; a failed fold, the old files (and
+        // `A::FoldHalf`, the new table beside the old log).
+        if way == Write::Append
+            && let Some(l) = &mut s.cache.log
+        {
+            l.torn = true;
+        }
         e.repair = true;
         e.unwritten = true;
         return;
     }
     if way == Write::Fold {
-        s.cache = Files {
-            row: new,
+        let t = write_table(e, &mut s.cache, new);
+        s.written = new;
+        s.cache.log = Some(Log {
+            named: t,
+            record: None,
             torn: false,
-        };
+        });
+        e.on = t;
+        e.appended = false;
         s.dropped = false;
         e.repair = false;
         e.unwritten = false;
-    } else if !s.cache.torn {
-        s.cache.row = new;
+    } else {
+        // A log that is not there is made, header first.
+        let l = s.cache.log.get_or_insert(Log {
+            named: e.on,
+            record: None,
+            torn: false,
+        });
+        if !l.torn {
+            l.record = Some(new);
+            s.written = new;
+        }
+        e.appended = true;
     }
     e.base = new;
     if persist::sync_runs() {
@@ -234,13 +338,18 @@ fn save(s: &mut St, full: bool, ok: bool) {
 
 /// `jobs::recover`, on what the page cache holds.
 fn restart(s: &mut St) {
+    let found = s.cache.row();
+    let table = s.cache.table.unwrap_or_default();
     let mut e = Execd {
-        repair: persist::load_repair(s.cache.torn, s.cache.row.is_none()),
-        base: s.cache.row,
+        repair: persist::load_repair(s.cache.torn(), s.cache.table.is_none()),
+        base: found,
+        on: table,
+        used: table.no.max(s.cache.log.map_or(0, |l| l.named.no)),
+        appended: s.cache.log.is_some_and(|l| l.record.is_some()),
         save_due: true,
         ..Execd::default()
     };
-    if let Some(r) = s.cache.row {
+    if let Some(r) = found {
         let same_boot = r.boot == s.boot;
         let mut was = state(r);
         if persist::status_stands(!r.ended, same_boot, r.code.is_some())
@@ -290,6 +399,8 @@ impl Model for Persists {
             told_start: false,
             told_end: false,
             machine_lost: false,
+            removed: false,
+            written: None,
             faults: FAULTS,
             crashes: CRASHES,
             execd: Some(Execd::default()),
@@ -321,6 +432,9 @@ impl Model for Persists {
             out.push(A::Start);
         }
         if let Some(j) = &e.job {
+            if j.k.ended() && !j.owed && !s.removed {
+                out.push(A::Remove);
+            }
             // The supervisor saw the group empty.
             if !j.k.ended() && !s.running {
                 out.push(A::End);
@@ -342,6 +456,15 @@ impl Model for Persists {
             }
             if s.crashes > 0 {
                 out.push(A::DieAppending);
+            }
+            let mut would = e.clone();
+            if way(&mut would, s.boot, true).0 == Write::Fold {
+                if faulty {
+                    out.push(A::FoldHalf { die: false });
+                }
+                if s.crashes > 0 {
+                    out.push(A::FoldHalf { die: true });
+                }
             }
         }
         if e.asked && e.pass.is_none() {
@@ -405,6 +528,28 @@ impl Model for Persists {
                     s.told_end |= r.code == Some(CODE);
                 }
             }
+            A::FoldHalf { die: dies } => {
+                let boot = s.boot;
+                let e = s.execd.as_mut()?;
+                let (_, new) = way(e, boot, true);
+                e.save_due = false;
+                write_table(e, &mut s.cache, new);
+                s.written = new;
+                if dies {
+                    die(&mut s);
+                } else {
+                    s.faults -= 1;
+                    let e = s.execd.as_mut()?;
+                    e.repair = true;
+                    e.unwritten = true;
+                }
+            }
+            A::Remove => {
+                let e = s.execd.as_mut()?;
+                e.job = None;
+                e.save_due = true;
+                s.removed = true;
+            }
             A::SyncOutput { ok } => {
                 if ok {
                     s.out_disk |= s.out_cache && !s.out_dropped;
@@ -447,7 +592,9 @@ impl Model for Persists {
             A::WritebackOutput => s.out_disk = s.out_cache,
             A::Die => die(&mut s),
             A::DieAppending => {
-                s.cache.torn = true;
+                if let Some(l) = &mut s.cache.log {
+                    l.torn = true;
+                }
                 die(&mut s);
             }
             A::PowerLoss => {
@@ -455,6 +602,7 @@ impl Model for Persists {
                 s.boot += 1;
                 s.running = false;
                 s.cache = s.disk;
+                s.written = s.disk.row();
                 s.out_cache = s.out_disk;
                 s.dropped = false;
                 s.out_dropped = false;
@@ -476,7 +624,15 @@ impl Model for Persists {
         }
         vec![
             Property::always("a job told saved is there after execd dies", |_, s: &St| {
-                s.execd.is_none() || !s.told_start || s.machine_lost || job(s).is_some()
+                s.execd.is_none()
+                    || !s.told_start
+                    || s.removed
+                    || s.machine_lost
+                    || job(s).is_some()
+            }),
+            // The fold is the old state or the new one: once a write is in the files it is what is read.
+            Property::always("a restart reads the last write", |_, s: &St| {
+                s.cache.row() == s.written
             }),
             Property::always("a status saved stands after execd dies", |_, s: &St| {
                 !s.told_end || s.machine_lost || job(s).and_then(status).is_none_or(|c| c == CODE)
@@ -499,8 +655,10 @@ impl Model for Persists {
                 {
                     return true;
                 }
-                let Some(j) = job(s) else { return true };
-                let Some(r) = s.disk.row else { return false };
+                let Some(j) = job(s) else {
+                    return !s.removed || s.disk.row().is_none();
+                };
+                let Some(r) = s.disk.row() else { return false };
                 let ended = status(j);
                 r.notify
                     // Said ended only over output that is on the disk, and said so wherever this execd saw it
@@ -509,7 +667,13 @@ impl Model for Persists {
                     && (r.ended || ended.is_none() || j.unvouched)
                     && ended.is_none_or(|c| r.code.unwrap_or(kernel::LOST_CODE) == c)
             }),
-            Property::sometimes("a log is cut short", |_, s: &St| s.cache.torn),
+            Property::sometimes("a log is cut short", |_, s: &St| s.cache.torn()),
+            Property::sometimes("a fold is cut between its renames", |_, s: &St| {
+                s.cache
+                    .log
+                    .zip(s.cache.table)
+                    .is_some_and(|(l, t)| l.named.no != t.no)
+            }),
             Property::sometimes("a sync drops the ledger's pages", |_, s: &St| s.dropped),
             Property::sometimes("an output is lost and said", |_, s: &St| {
                 !s.out_cache && !s.running && job(s).and_then(status) == Some(kernel::LOST_CODE)
@@ -555,6 +719,11 @@ fn the_mutation_turns_a_property_red() {
         (
             cfg!(feature = "mut_ledger_sync_clears_debt"),
             "left to itself",
+        ),
+        (cfg!(feature = "mut_ledger_ignores_base"), "a restart reads"),
+        (
+            cfg!(feature = "mut_ledger_reuses_table_number"),
+            "a restart reads",
         ),
         (
             cfg!(feature = "mut_end_before_output_synced"),
