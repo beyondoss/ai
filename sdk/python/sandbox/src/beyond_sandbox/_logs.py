@@ -23,6 +23,7 @@ from .errors import (
     AuthError,
     ConflictError,
     EndpointError,
+    InvalidQueryError,
     InvalidRequestError,
     NotOfferedError,
     ProtocolError,
@@ -37,11 +38,11 @@ from .models import LogEntry, LogExited, LogGap, LogLine, LogReconnecting, LogSt
 PAGE_MAX = 10_000
 #: The lines a read with no ``tail``, ``since``, ``limit`` or ``cursor`` answers.
 DEFAULT_TAIL = 100
-#: The most entry text held before it is handed over: one batch of a stream, or the pages of one tail.
-HELD_MAX = 32 * 1024 * 1024
+#: The most entry text held before it is handed over: one batch of a stream, or the pages of one ``tail``, which are
+#: read newest first and given oldest first. One answer is at most about 1 MiB.
+HELD_MAX = 4 * 1024 * 1024
 _BACKOFF_FIRST_MS = 100
 _BACKOFF_MAX_MS = 5_000
-_INVALID = ("cursor_query_mismatch", "invalid_request", "invalid_query")
 
 Params = list[tuple[str, str]]
 
@@ -167,28 +168,31 @@ def _said(code: str, message: str) -> str:
     return f"{code}: {message}" if code else message
 
 
-def _stopped(error: Any) -> SandboxError:
-    """The error frame a stream ends with."""
-    code, message = _error_parts(error)
-    detail = f"the logs stream stopped: {_said(code, message)}"
-    if code in _INVALID:
-        return InvalidRequestError(detail)
-    if code in ("", "conflict"):
-        return ConflictError(detail)
-    return EndpointError(detail)
+def _stopped(error: Any, code: Any) -> SandboxError:
+    """The error frame a stream ends with: a sentence, with ``code: "read_failed"`` when the disk did not give
+    output up."""
+    detail = f"the logs stream stopped: {error}"
+    if code == "read_failed":
+        return EndpointError(detail, status=500)
+    return ConflictError(detail)
 
 
 def _refused(status: int, body: bytes, connected: bool) -> SandboxError:
     code, message = "", body[:400].decode("utf-8", "replace").strip()
+    at = None
     try:
         said = _object(body)
     except ProtocolError:
         said = {}
     if "error" in said:
         code, message = _error_parts(said["error"])
+        if isinstance(said["error"], dict) and isinstance(said["error"].get("at"), int):
+            at = said["error"]["at"]
     detail = f"logs returned {status}: {_said(code, message)}"
     if status in (401, 403):
         return AuthError(detail, status=status)
+    if status == 400 and code == "invalid_query":
+        return InvalidQueryError(detail, status=status, at=at)
     if status == 400:
         return InvalidRequestError(detail, status=status)
     if status == 409:
@@ -243,10 +247,67 @@ def _give(
     yield Emit(_Item(entries[-1] if entries else None, cursor, before, truncated))
 
 
+def _once(entries: list[LogEntry]) -> list[LogEntry]:
+    """Each line once, where it first comes; a match if either copy says it is one."""
+    seen: dict[tuple[object, ...], int] = {}
+    out: list[LogEntry] = []
+    for e in entries:
+        if not isinstance(e, LogLine):
+            out.append(e)
+            continue
+        key = (e.scope, e.job, e.run, e.stream, e.offset)
+        at = seen.get(key)
+        if at is None:
+            seen[key] = len(out)
+            out.append(e)
+        elif e.match is True:
+            out[at] = e
+    return out
+
+
+def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]:
+    """A read of the newest lines: what does not fit one answer is older (read with ``before``) or, with ``context``,
+    the rest of a page (read with its ``cursor``)."""
+    want = DEFAULT_TAIL if q.tail is None else q.tail
+    context = (q.context or 0) > 0
+    pages: list[list[LogEntry]] = []  # newest first here; each is in time order
+    got = held = 0
+    paged = q.before is not None
+    cursor = page.cursor
+    while True:
+        entries, before, more = page.entries, page.before, page.more
+        held += page.size
+        # A page too big for one answer also gives a cursor, which reads the rest of it. Without `context`, the
+        # first answer's cursor is where new output begins instead.
+        if more and page.cursor is not None and (paged or context):
+            rest = page
+            while rest.more and rest.cursor is not None and held <= HELD_MAX:
+                following = yield from _fetch([*filters, ("cursor", rest.cursor)])
+                if not following.entries and following.cursor == rest.cursor:
+                    raise _no_progress()
+                entries += following.entries
+                held += following.size
+                rest = following
+            if not paged:
+                cursor = rest.cursor or cursor
+        pages.append(entries)
+        got += _line_count(entries)
+        if not more or before is None or got >= want or held > HELD_MAX:
+            break
+        page = yield from _fetch(filters + _params(("before", before), ("tail", want - got)))
+        paged = True
+        if page.more and not page.entries and page.before == before:
+            raise _no_progress()
+    everything = [e for p in reversed(pages) for e in p]
+    # Two pages with `context` can share a line.
+    if context:
+        everything = _once(everything)
+    yield from _give(everything, cursor, before, more and got < want)
+
+
 def _read(q: Query) -> Op[None]:
     filters = _filters(q)
     remaining = q.limit
-    # A read of the newest lines: what it cut is older, and is read with `before`.
     newest = (
         q.tail is not None
         or q.before is not None
@@ -254,31 +315,16 @@ def _read(q: Query) -> Op[None]:
     )
     first = _params(("cursor", q.cursor), ("before", q.before), ("tail", q.tail))
     page = yield from _fetch(filters + first + _params(("limit", _page_limit(remaining))))
-
-    if newest and page.more and page.before is not None:
-        want = DEFAULT_TAIL if q.tail is None else q.tail
-        pages = [page.entries]
-        got, held = _line_count(page.entries), page.size
-        more: bool = page.more
-        before: str | None = page.before
-        while more and before is not None and got < want and held <= HELD_MAX:
-            older = yield from _fetch(filters + _params(("before", before), ("tail", want - got)))
-            if older.more and not older.entries and older.before == before:
-                raise _no_progress()
-            pages.append(older.entries)
-            got, held = got + _line_count(older.entries), held + older.size
-            more, before = older.more, older.before
-        entries = [e for p in reversed(pages) for e in p]
-        yield from _give(entries, page.cursor, before, more and got < want)
+    if newest:
+        yield from _newest(q, filters, page)
         return
 
-    one = q.tail is not None or q.before is not None
     cursor = q.cursor
     while True:
-        yield from _give(page.entries, page.cursor, page.before, one and page.more)
+        yield from _give(page.entries, page.cursor, page.before)
         if remaining is not None:
             remaining -= _line_count(page.entries)
-        if one or not page.more or (remaining is not None and remaining <= 0):
+        if not page.more or (remaining is not None and remaining <= 0):
             return
         if page.cursor is None or (not page.entries and page.cursor == cursor):
             raise _no_progress()
@@ -323,7 +369,10 @@ def _follow(q: Query) -> Op[None]:
                     frame = _object(raw) if raw else {}
                     attempts = 0
                     if "error" in frame:
-                        raise _stopped(frame["error"])
+                        # Another search held the turn too long: a dropped stream, to be opened again.
+                        if frame.get("code") == "search_busy":
+                            break
+                        raise _stopped(frame["error"], frame.get("code"))
                     if "type" in frame:
                         held += len(raw)
                         if held > HELD_MAX:

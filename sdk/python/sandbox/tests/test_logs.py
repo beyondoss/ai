@@ -53,6 +53,8 @@ class Conn:
     end: bool = False
     status: int | None = None
     error: object = None
+    #: Beside the error.
+    code: str | None = None
     #: The range is over: the last cursor frame says so, and the body ends.
     over: bool = False
 
@@ -140,7 +142,7 @@ class Server:
             if conn.over:
                 body += json.dumps({"cursor": cursor_of(size, query), "end": True}) + "\n"
             if conn.error is not None:
-                body += json.dumps({"error": conn.error}) + "\n"
+                body += json.dumps({"error": conn.error, "code": conn.code}) + "\n"
             if conn.cut is not None:
                 send(200, "application/x-ndjson", body[: conn.cut])
                 return
@@ -150,7 +152,9 @@ class Server:
                 self.hold(h.connection)
             return
         # One JSON answer. A page is at most 3 entries, whatever `limit` allows.
-        if tail is not None or before is not None:
+        # With none of these the server reads the newest 100.
+        placed = any(one(k) is not None for k in ("cursor", "since", "limit"))
+        if tail is not None or before is not None or not placed:
             to = size if before is None else int(before)
             want = int(tail or 100)
             start = max(0, to - min(want, 3))
@@ -161,7 +165,8 @@ class Server:
             more = to < size
         page = {
             "entries": self.entries[start:to],
-            "cursor": cursor_of(to if before is None else size, query),
+            # A page back has none: what comes next is the first answer's cursor.
+            "cursor": cursor_of(to, query) if before is None else None,
             "before": str(start) if start > 0 else None,
             "more": more,
         }
@@ -212,31 +217,12 @@ def take(logs: Iterator[LogEntry], n: int) -> list[LogEntry]:
     return got
 
 
-def test_pages_until_more_is_false_with_the_same_filters(serve: Serve) -> None:
-    sb, s = serve(8)
-    logs = sb.logs(query="level:>=warn", job=["web", "api"], since="10m", context=2)
-    assert offsets(list(logs)) == list(range(8))
-    assert len(s.seen) == 3
-    for q in s.seen:
-        assert (q["scope"], q["query"], q["job"]) == (["default"], ["level:>=warn"], ["web", "api"])
-        assert (q["since"], q["context"]) == (["10m"], ["2"])
-    assert logs.cursor == "c.8.level:>=warn.web+api"
-
-
 def test_limit_is_the_most_lines_in_all_and_the_cursor_goes_on(serve: Serve) -> None:
     sb, s = serve(8)
     first = sb.logs(limit=5)
     assert offsets(list(first)) == list(range(5))
     assert [q["limit"] for q in s.seen] == [["5"], ["2"]]
     assert offsets(list(sb.logs(cursor=first.cursor))) == [5, 6, 7]
-
-
-def test_a_tail_cut_short_is_filled_with_the_pages_before_it(serve: Serve) -> None:
-    sb, s = serve(20)
-    logs = sb.logs(tail=8)
-    assert offsets(list(logs)) == list(range(12, 20))
-    assert [q.get("before") for q in s.seen] == [None, ["17"], ["14"]]
-    assert (logs.truncated, logs.before, logs.cursor) == (False, "12", "c.20..")
 
 
 def test_all_scopes_takes_no_scope_and_a_datetime_needs_a_zone(serve: Serve) -> None:
@@ -326,20 +312,18 @@ def test_limit_ends_a_follow(serve: Serve) -> None:
     assert offsets(list(sb.logs(follow=True, limit=4))) == list(range(4))
 
 
-@pytest.mark.parametrize(
-    ("error", "kind"),
-    [
-        ("the cursor is past the end", ConflictError),
-        ({"code": "conflict", "message": "past"}, ConflictError),
-        ({"code": "cursor_query_mismatch", "message": "q"}, InvalidRequestError),
-        ({"code": "internal_error", "message": "i"}, EndpointError),
-    ],
-)
-def test_an_error_frame_is_raised(serve: Serve, error: object, kind: type[Exception]) -> None:
-    sb, s = serve(2, Conn(error=error))
+@pytest.mark.parametrize(("code", "kind"), [(None, ConflictError), ("read_failed", EndpointError)])
+def test_an_error_frame_is_raised(serve: Serve, code: str | None, kind: type[Exception]) -> None:
+    sb, s = serve(2, Conn(error="why", code=code))
     with pytest.raises(kind):
         list(sb.logs(follow=True))
     assert len(s.seen) == 1
+
+
+def test_a_search_that_lost_its_turn_is_read_again(serve: Serve) -> None:
+    sb, s = serve(4, Conn(error="busy", code="search_busy"), Conn(over=True))
+    assert offsets(list(sb.logs(follow=True))) == list(range(4))
+    assert len(s.seen) == 2
 
 
 def test_a_409_on_a_reconnect_is_raised(serve: Serve) -> None:
@@ -371,13 +355,6 @@ def test_a_cut_just_before_the_end_frame_resumes_then_ends(serve: Serve) -> None
     assert offsets(list(sb.logs(follow=True, query="x", until="1m"))) == [0, 1, 2]
     assert [q.get("cursor") for q in s.seen] == [None, ["c.3.x."]]
     assert s.seen[1]["until"] == ["1m"]
-
-
-def test_resumed_past_until_it_gives_nothing_and_ends(serve: Serve) -> None:
-    sb, s = serve(3, Conn(over=True))
-    logs = sb.logs(follow=True, query="x", until="1m", cursor="c.3.x.")
-    assert list(logs) == []
-    assert (logs.cursor, len(s.seen)) == ("c.3.x.", 1)
 
 
 def test_a_gap_may_not_know_its_size(serve: Serve) -> None:

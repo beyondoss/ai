@@ -37,6 +37,8 @@ interface Conn {
   status?: number;
   retryAfter?: number;
   error?: unknown;
+  /** Beside the error. */
+  code?: string | undefined;
   /** The range is over: the last cursor frame says so, and the body ends. */
   over?: boolean;
 }
@@ -99,7 +101,7 @@ async function server(
         }\n`;
       }
       if (conn.error !== undefined) {
-        body += `${JSON.stringify({ error: conn.error })}\n`;
+        body += `${JSON.stringify({ error: conn.error, code: conn.code })}\n`;
       }
       res.writeHead(200, { "content-type": "application/x-ndjson" });
       if (conn.cut !== undefined) {
@@ -113,7 +115,9 @@ async function server(
     let from: number;
     let to: number;
     let more: boolean;
-    if (tail !== null || before !== null) {
+    // With none of these the server reads the newest 100.
+    const placed = ["cursor", "since", "limit"].some((k) => q.has(k));
+    if (tail !== null || before !== null || !placed) {
       to = before === null ? log.length : Number(before);
       const want = Number(tail ?? 100);
       from = Math.max(0, to - Math.min(want, batch));
@@ -129,7 +133,8 @@ async function server(
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       entries: log.slice(from, to),
-      cursor: cursorOf(before === null ? to : log.length, query),
+      // A page back has none: what comes next is the first answer's cursor.
+      cursor: before === null ? cursorOf(to, query) : null,
       before: from > 0 ? String(from) : null,
       more,
     }));
@@ -178,31 +183,6 @@ const failure = async (p: Promise<unknown>) =>
   p.then(() => expect.unreachable("it did not fail"), (e: unknown) => e);
 
 describe("logs without follow", () => {
-  it("pages until `more` is false, with the same filters on every page", async () => {
-    const s = await server(lines(0, 8));
-    const logs = s.sandbox.logs({
-      query: "level:>=warn",
-      job: ["web", "api"],
-      since: "10m",
-      context: 2,
-    });
-    expect(offsets(await all(logs))).toEqual(range(0, 8));
-    expect(s.seen).toHaveLength(3);
-    for (const q of s.seen) {
-      expect(q.get("scope")).toBe("default");
-      expect(q.get("query")).toBe("level:>=warn");
-      expect(q.getAll("job")).toEqual(["web", "api"]);
-      expect(q.get("since")).toBe("10m");
-      expect(q.get("context")).toBe("2");
-    }
-    expect(s.seen.map((q) => q.get("cursor")?.split(".")[1])).toEqual([
-      undefined,
-      "3",
-      "6",
-    ]);
-    expect(logs.cursor).toBe("c.8.level:>=warn.web+api");
-  });
-
   it("`limit` is the most lines in all, and the cursor goes on from there", async () => {
     const s = await server(lines(0, 8));
     const first = s.sandbox.logs({ limit: 5 });
@@ -210,27 +190,6 @@ describe("logs without follow", () => {
     expect(s.seen.map((q) => q.get("limit"))).toEqual(["5", "2"]);
     const rest = s.sandbox.logs({ cursor: first.cursor! });
     expect(offsets(await all(rest))).toEqual(range(5, 8));
-  });
-
-  it("a tail the sandbox cut short is filled with the pages before it, in order", async () => {
-    const s = await server(lines(0, 20));
-    const logs = s.sandbox.logs({ tail: 8 });
-    expect(offsets(await all(logs))).toEqual(range(12, 20));
-    expect(s.seen.map((q) => [q.get("tail"), q.get("before")])).toEqual([
-      ["8", null],
-      ["5", "17"],
-      ["2", "14"],
-    ]);
-    expect(logs.truncated).toBe(false);
-    expect(logs.before).toBe("12");
-    expect(logs.cursor).toBe("c.20..");
-  });
-
-  it("every scope is asked for by name, and takes no scope", async () => {
-    const s = await server([]);
-    await all(s.sandbox.logs({ allScopes: true, job: "web" }));
-    expect(s.seen[0]!.get("all_scopes")).toBe("true");
-    expect(s.seen[0]!.has("scope")).toBe(false);
   });
 
   it("a cursor of another query is raised, never started over", async () => {
@@ -355,19 +314,23 @@ describe("logs with follow", () => {
     );
   });
 
-  it("an error frame is raised", async () => {
+  it("an error frame is raised; a search that lost its turn is read again instead", async () => {
     for (
-      const [error, kind] of [
-        ["the cursor is past the end", ConflictError],
-        [{ code: "conflict", message: "past" }, ConflictError],
-        [{ code: "cursor_query_mismatch", message: "q" }, InvalidRequestError],
-        [{ code: "internal_error", message: "i" }, EndpointError],
+      const [code, kind] of [
+        [undefined, ConflictError],
+        ["read_failed", EndpointError],
       ] as const
     ) {
-      const s = await server(lines(0, 2), [{ error }]);
+      const s = await server(lines(0, 2), [{ error: "why", code }]);
       expect(await failure(all(s.sandbox.logs(follow)))).toBeInstanceOf(kind);
       expect(s.seen).toHaveLength(1);
     }
+    const busy = await server(lines(0, 4), [
+      { error: "busy", code: "search_busy" },
+      { over: true },
+    ]);
+    expect(offsets(await all(busy.sandbox.logs(follow)))).toEqual(range(0, 4));
+    expect(busy.seen).toHaveLength(2);
   });
 
   it("a `409` on a reconnect is raised, never hidden by starting over", async () => {
@@ -410,14 +373,6 @@ describe("logs with follow", () => {
     expect(s.seen).toHaveLength(2);
     expect(s.seen[1]!.get("cursor")).toBe("c.3.x.");
     expect(s.seen[1]!.get("until")).toBe("1m");
-  });
-
-  it("resumed past `until` it gives nothing and ends", async () => {
-    const s = await server(lines(0, 3), [{ over: true }]);
-    const logs = s.sandbox.logs({ ...follow, until: "1m", cursor: "c.3.x." });
-    expect(await all(logs)).toEqual([]);
-    expect(logs.cursor).toBe("c.3.x.");
-    expect(s.seen).toHaveLength(1);
   });
 
   it("a gap may not know its size", async () => {

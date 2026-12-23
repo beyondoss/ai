@@ -231,7 +231,10 @@ With it, a lost connection is reopened from the last cursor, so no line is lost 
 ends once that time has passed; `close()`, `with`, or
 dropping the loop's iterator closes it. `logs.cursor` covers what you were given: keep it and pass it back as `cursor`,
 with the same filters. It moves once per batch, so stopping inside a batch gives that batch again. A refusal (`409`,
-`cursor_query_mismatch`) is raised, never answered by starting over. `AsyncSandbox.logs()` is the same, with
+`cursor_query_mismatch`) is raised, never answered by starting over. A bad `query` raises
+`InvalidQueryError`, whose `at` (when the sandbox is sure) is the index into your string where it goes wrong. A `tail`
+is read whole before the first entry: past about 4 MiB it gives the newest lines, sets `truncated`, and `before` reads
+the older ones. `AsyncSandbox.logs()` is the same, with
 `async for`.
 
 ```python

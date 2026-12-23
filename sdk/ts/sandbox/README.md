@@ -234,6 +234,9 @@ ends once that time has passed; leave the loop, or abort
 `signal`, to close it. `logs.cursor` covers what you were given: keep it and pass it back as `cursor`, with the same
 filters. It moves once per batch, so stopping inside a batch gives that batch again. A refusal (`409`,
 `cursor_query_mismatch`) is thrown, never answered by starting over.
+A bad `query` throws `InvalidQueryError`, whose `at` (when the sandbox is sure) is the index into your string where it
+goes wrong. A `tail` is read whole before the first entry: past about 4 MiB it gives the newest lines, sets
+`logs.truncated`, and `logs.before` reads the older ones.
 
 ```ts
 // Watch for trouble, with crashes in place.

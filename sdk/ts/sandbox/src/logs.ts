@@ -12,6 +12,7 @@ import {
   AuthError,
   ConflictError,
   EndpointError,
+  InvalidQueryError,
   InvalidRequestError,
   NotOfferedError,
   ProtocolError,
@@ -105,8 +106,11 @@ export interface LogsOptions {
 const PAGE_MAX = 10_000;
 /** The lines a read with no `tail`, `since`, `limit` or `cursor` answers. */
 const DEFAULT_TAIL = 100;
-/** The most entry text held before it is handed over: one batch of a stream, or the pages of one tail. */
-const HELD_MAX = 32 * 1024 * 1024;
+/**
+ * The most entry text held before it is handed over: one batch of a stream, or the pages of one `tail`, which are
+ * read newest first and given oldest first. One answer is at most about 1 MiB.
+ */
+const HELD_MAX = 4 * 1024 * 1024;
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_MAX_MS = 5_000;
 
@@ -121,7 +125,7 @@ export class Logs implements AsyncIterable<LogEntry> {
   cursor: string | undefined;
   /** Where the page before this read begins, when the sandbox keeps older entries: pass it back as `before`. */
   before: string | undefined;
-  /** A `tail` that holds fewer lines than asked because the answer was cut short; `before` goes on. */
+  /** A `tail` that holds fewer lines than asked because what it may hold was reached; `before` goes on. */
   truncated = false;
   readonly #entries: AsyncGenerator<LogEntry, void, void>;
 
@@ -147,7 +151,8 @@ export class Logs implements AsyncIterable<LogEntry> {
   ): AsyncGenerator<LogEntry, void, void> {
     const filters = filtersOf(scope, o);
     let remaining = o.limit;
-    // A read of the newest lines: what it cut is older, and is read with `before`.
+    // A read of the newest lines: what does not fit one answer is older (read with `before`) or, with `context`,
+    // the rest of a page (read with its `cursor`).
     const newest = o.tail !== undefined || o.before !== undefined
       || (o.cursor === undefined && o.since === undefined
         && o.limit === undefined);
@@ -156,38 +161,63 @@ export class Logs implements AsyncIterable<LogEntry> {
     put(q, "before", o.before);
     put(q, "tail", o.tail);
     put(q, "limit", pageLimit(remaining));
-    let page = await fetchPage(transport, q, o.signal);
+    let page = await fetchPage(transport, q, o);
     this.before = page.before;
 
-    if (newest && page.more && page.before !== undefined) {
+    if (newest) {
       const want = o.tail ?? DEFAULT_TAIL;
-      const pages = [page.entries];
-      let got = lineCount(page.entries);
-      let held = page.size;
-      let { more, before } = page as { more: boolean; before?: string };
-      while (more && before !== undefined && got < want && held <= HELD_MAX) {
+      const context = (o.context ?? 0) > 0;
+      // Newest first here; each is in time order.
+      const pages: LogEntry[][] = [];
+      let got = 0;
+      let held = 0;
+      let paged = o.before !== undefined;
+      let cursor = page.cursor;
+      for (;;) {
+        const entries = page.entries;
+        const { before, more } = page;
+        held += page.size;
+        // A page too big for one answer also gives a cursor, which reads the rest of it. Without `context`, the
+        // first answer's cursor is where new output begins instead.
+        if (more && page.cursor !== undefined && (paged || context)) {
+          let rest = page;
+          while (rest.more && rest.cursor !== undefined && held <= HELD_MAX) {
+            q = new URLSearchParams(filters);
+            put(q, "cursor", rest.cursor);
+            const next = await fetchPage(transport, q, o);
+            if (next.entries.length === 0 && next.cursor === rest.cursor) {
+              throw noProgress();
+            }
+            entries.push(...next.entries);
+            held += next.size;
+            rest = next;
+          }
+          if (!paged) cursor = rest.cursor ?? cursor;
+        }
+        pages.push(entries);
+        got += lineCount(entries);
+        this.before = before;
+        if (!more || before === undefined || got >= want || held > HELD_MAX) {
+          this.truncated = more && got < want;
+          break;
+        }
         q = new URLSearchParams(filters);
         put(q, "before", before);
         put(q, "tail", want - got);
-        const older = await fetchPage(transport, q, o.signal);
-        if (
-          older.more && older.entries.length === 0 && older.before === before
-        ) {
+        page = await fetchPage(transport, q, o);
+        paged = true;
+        if (page.more && page.entries.length === 0 && page.before === before) {
           throw noProgress();
         }
-        pages.push(older.entries);
-        got += lineCount(older.entries);
-        held += older.size;
-        ({ more, before } = older);
       }
-      this.before = before;
-      this.truncated = more && got < want;
-      const all = pages.reverse().flat();
+      let all = pages.reverse().flat();
+      // Two pages with `context` can share a line.
+      if (context) all = once(all);
       for (const [i, e] of all.entries()) {
-        if (i === all.length - 1) this.cursor = page.cursor ?? this.cursor;
+        if (i === all.length - 1) this.cursor = cursor ?? this.cursor;
         yield e;
       }
-      if (all.length === 0) this.cursor = page.cursor ?? this.cursor;
+      this.cursor = cursor ?? this.cursor;
       return;
     }
 
@@ -201,17 +231,13 @@ export class Logs implements AsyncIterable<LogEntry> {
       }
       this.cursor = page.cursor ?? this.cursor;
       if (remaining !== undefined) remaining -= lineCount(page.entries);
-      if (o.tail !== undefined || o.before !== undefined) {
-        this.truncated = page.more;
-        return;
-      }
       if (!page.more || (remaining !== undefined && remaining <= 0)) return;
       if (page.entries.length === 0 && this.cursor === from) throw noProgress();
       if (this.cursor === undefined) throw noProgress();
       q = new URLSearchParams(filters);
       put(q, "cursor", this.cursor);
       put(q, "limit", pageLimit(remaining));
-      page = await fetchPage(transport, q, o.signal);
+      page = await fetchPage(transport, q, o);
       this.before = page.before;
     }
   }
@@ -249,7 +275,7 @@ export class Logs implements AsyncIterable<LogEntry> {
         if (opened.status >= 300) {
           const retry = k.classify("other", opened.status).t === "retry";
           if (!connected || !retry) {
-            throw refused(opened, await bodyOf(opened), connected);
+            throw refused(opened, await bodyOf(opened), connected, o.query);
           }
           retryAfterS = opened.retryAfterS;
         } else {
@@ -259,7 +285,9 @@ export class Logs implements AsyncIterable<LogEntry> {
           for await (const line of opened.lines) {
             const f = frameOf(line);
             attempts = 0;
-            if (f.error !== undefined) throw stopped(f.error);
+            // Another search held the turn too long: a dropped stream, to be opened again.
+            if (f.error !== undefined && f.code === "search_busy") break;
+            if (f.error !== undefined) throw stopped(f.error, f.code);
             if (f.entry !== undefined) {
               held += line.length;
               if (held > HELD_MAX) {
@@ -341,6 +369,25 @@ function put(
 const pageLimit = (remaining: number | undefined): number | undefined =>
   remaining === undefined ? undefined : Math.min(remaining, PAGE_MAX);
 
+/** Each line once, where it first comes; a match if either copy says it is one. */
+function once(entries: LogEntry[]): LogEntry[] {
+  const seen = new Map<string, number>();
+  const out: LogEntry[] = [];
+  for (const e of entries) {
+    if (e.type !== "line") {
+      out.push(e);
+      continue;
+    }
+    const key = JSON.stringify([e.scope, e.job, e.run, e.stream, e.offset]);
+    const at = seen.get(key);
+    if (at === undefined) {
+      seen.set(key, out.length);
+      out.push(e);
+    } else if (e.match === true) out[at] = e;
+  }
+  return out;
+}
+
 /** The lines a `limit` or `tail` counts: not the `context` around a match. */
 const lineCount = (entries: LogEntry[]): number =>
   entries.filter((e) => e.type === "line" && e.match !== false).length;
@@ -382,12 +429,12 @@ interface Page {
 async function fetchPage(
   transport: Transport,
   q: URLSearchParams,
-  signal: AbortSignal | undefined,
+  o: LogsOptions,
 ): Promise<Page> {
-  const opened = await openLogs(transport, q, false, signal);
+  const opened = await openLogs(transport, q, false, o.signal);
   try {
     const body = await bodyOf(opened);
-    if (opened.status >= 300) throw refused(opened, body, false);
+    if (opened.status >= 300) throw refused(opened, body, false, o.query);
     const v = json(body);
     if (!Array.isArray(v.entries) || typeof v.more !== "boolean") {
       throw new ProtocolError("unreadable logs answer: no `entries` or `more`");
@@ -449,12 +496,14 @@ interface LogFrame {
   more?: boolean;
   end?: boolean;
   error?: unknown;
+  /** The error frame's, beside it. */
+  code?: unknown;
 }
 
 function frameOf(line: Uint8Array): LogFrame {
   if (line.length === 0) return {};
   const v = json(line);
-  if (v.error !== undefined) return { error: v.error };
+  if (v.error !== undefined) return { error: v.error, code: v.code };
   if (v.type !== undefined) return { entry: entryOf(v) };
   return {
     cursor: optional(v.cursor),
@@ -474,33 +523,29 @@ function errorParts(error: unknown): { code: string; message: string } {
   };
 }
 
-const INVALID = new Set([
-  "cursor_query_mismatch",
-  "invalid_request",
-  "invalid_query",
-]);
-
-/** The error frame a stream ends with. */
-function stopped(error: unknown): SandboxError {
-  const { code, message } = errorParts(error);
-  const detail = `the logs stream stopped: ${
-    code ? `${code}: ` : ""
-  }${message}`;
-  if (INVALID.has(code)) return new InvalidRequestError(detail);
-  if (code === "" || code === "conflict") return new ConflictError(detail);
-  return new EndpointError(detail, 0);
+/** The error frame a stream ends with: a sentence, with `code: "read_failed"` when the disk did not give output up. */
+function stopped(error: unknown, code: unknown): SandboxError {
+  const detail = `the logs stream stopped: ${String(error)}`;
+  return code === "read_failed"
+    ? new EndpointError(detail, 500)
+    : new ConflictError(detail);
 }
 
 function refused(
   opened: JobOpened,
   body: Uint8Array,
   connected: boolean,
+  query: string | undefined,
 ): SandboxError {
   const { status } = opened;
   let parts = { code: "", message: text(body.subarray(0, 400)).trim() };
+  let at: unknown;
   try {
     const v = json(body);
-    if (v.error !== undefined) parts = errorParts(v.error);
+    if (v.error !== undefined) {
+      parts = errorParts(v.error);
+      at = (v.error as { at?: unknown } | null)?.at;
+    }
   } catch {
     // not JSON: the body's first bytes are the message
   }
@@ -508,6 +553,14 @@ function refused(
     parts.code ? `${parts.code}: ` : ""
   }${parts.message}`;
   if (status === 401 || status === 403) return new AuthError(detail);
+  if (status === 400 && parts.code === "invalid_query") {
+    return new InvalidQueryError(
+      detail,
+      typeof at === "number" && query !== undefined
+        ? { at: utf16(query, at) }
+        : {},
+    );
+  }
   if (status === 400) return new InvalidRequestError(detail);
   if (status === 409) return new ConflictError(detail);
   if ((status === 404 || status === 405) && !connected) {
@@ -515,6 +568,10 @@ function refused(
   }
   return new EndpointError(detail, status);
 }
+
+/** The index in `text` of its character number `chars`: a character outside the BMP is two units. */
+const utf16 = (text: string, chars: number): number =>
+  Array.from(text).slice(0, chars).join("").length;
 
 /** Wait `ms`, or until `signal` aborts. The wait alone does not keep the process up: the loop's caller does. */
 function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {

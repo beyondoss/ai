@@ -46,6 +46,14 @@ class IoError(SandboxError):
 # The request or the caller.
 class InvalidQueryError(SandboxError):
     kind = "invalid_query"
+    #: Where a log query goes wrong, when the sandbox is sure: an index into the ``query`` you sent (``query[at:]``).
+    at: int | None = None
+
+    def __init__(
+        self, detail: str = "", *, status: int | None = None, at: int | None = None
+    ) -> None:
+        super().__init__(detail, status=status)
+        self.at = at
 
 
 class ConflictError(SandboxError):

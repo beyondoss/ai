@@ -137,10 +137,17 @@ export class ConflictError extends SandboxError {
   }
 }
 
-/** The search pattern or glob was rejected. */
+/** The search pattern, glob or log query was rejected. */
 export class InvalidQueryError extends SandboxError {
-  constructor(detail: string, options?: { cause?: unknown }) {
+  /**
+   * Where the query goes wrong, when the sandbox is sure: an index into the `query` you sent, in UTF-16 units as
+   * `query.slice(at)` counts them (the sandbox counts characters; this is converted).
+   */
+  readonly at: number | undefined;
+
+  constructor(detail: string, options?: { cause?: unknown; at?: number }) {
     super("invalid_query", detail, options);
+    this.at = options?.at;
   }
 }
 
