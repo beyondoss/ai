@@ -5,12 +5,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    CURSOR_BYTES, CURSOR_CHARS, Cursor, EXITED, GAP, INDEX_GAP_NS, Key, LINE, LOADED_MAX,
-    NameStart, STARTED, TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts,
-    given, in_span, index_cover, index_from, index_load, index_push, item_time, log_stamp,
-    mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page,
-    over_budget, page_ceil, page_cuts, page_holds, retain_admit, rewind_owes, tail_holds,
-    tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
+    AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
+    INDEX_GAP_NS, Key, LINE, LOADED_MAX, NameStart, STARTED, TAIL_BYTES, answer_more, by_mark,
+    context_keeps, context_step, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span,
+    index_cover, index_from, index_load, index_push, item_time, log_stamp, mark_advance,
+    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
+    page_ceil, page_cuts, page_holds, page_reads, retain_admit, rewind_owes, search_stops,
+    tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -425,4 +426,77 @@ fn p1_a_run_with_no_trusted_times_is_never_resumed_by_time() {
     assert!(!by_mark(5, 5, false));
     assert!(!may_omit(true, false, None, mark));
     assert!(!may_omit(true, false, Some(key(11, 1, 0, LINE)), mark));
+}
+
+#[test]
+fn a_search_stops_only_when_it_got_somewhere_a_cursor_keeps() {
+    assert!(search_stops(true, true, false, false));
+    assert!(!search_stops(false, true, false, false));
+    assert!(
+        !search_stops(true, false, false, false),
+        "asking on would not end"
+    );
+    assert!(!search_stops(true, true, true, false));
+    assert!(!search_stops(true, true, false, true));
+}
+
+#[test]
+fn every_answer_ended_early_says_more() {
+    assert!(!answer_more(AnswerEnd::Drained));
+    for end in [AnswerEnd::Limit, AnswerEnd::Budget, AnswerEnd::Bytes] {
+        assert!(answer_more(end), "{end:?}");
+    }
+}
+
+/// The lines `context_step` gives over `matches`, the held ones cut by `context_keeps`.
+fn with_context(matches: &[bool], n: u64) -> Vec<usize> {
+    let (mut held, mut given, mut owed) = (Vec::new(), Vec::new(), 0);
+    for (i, &m) in matches.iter().enumerate() {
+        let (step, after) = context_step(m, owed, n);
+        owed = after;
+        match step {
+            ContextStep::Open => {
+                given.append(&mut held);
+                given.push(i);
+            }
+            ContextStep::Give => given.push(i),
+            ContextStep::Hold => {
+                held.push(i);
+                while !held.is_empty() && !context_keeps(held.len() as u64 - 1, 1, n) {
+                    held.remove(0);
+                }
+            }
+        }
+    }
+    given
+}
+
+/// Every stream of up to 10 lines and every context up to 3: exactly the lines near a match, each once.
+#[test]
+fn context_gives_the_lines_near_a_match_once_each() {
+    for len in 0..=10usize {
+        for bits in 0..1u32 << len {
+            let m: Vec<bool> = (0..len).map(|i| bits >> i & 1 == 1).collect();
+            for n in 0..=3usize {
+                let want: Vec<usize> = (0..len)
+                    .filter(|&i| (0..len).any(|j| m[j] && i.abs_diff(j) <= n))
+                    .collect();
+                assert_eq!(with_context(&m, n as u64), want, "{m:?} context {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn held_lines_are_bounded_in_bytes() {
+    assert!(context_keeps(0, CONTEXT_BYTES, 50));
+    assert!(!context_keeps(0, CONTEXT_BYTES + 1, 50));
+}
+
+/// `mut_page_drops_context`.
+#[test]
+fn a_page_reads_past_its_end_only_for_context_it_owes() {
+    assert!(page_reads(false, 0));
+    assert!(page_reads(true, 1));
+    assert!(!page_reads(true, 0));
 }

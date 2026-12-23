@@ -189,7 +189,7 @@ async fn an_evicted_range_is_one_gap_with_its_bytes() {
     assert_eq!(numbers(&lines_of(&next), "flood#")[0], first[0] + 500);
 }
 
-/// `name`, `run`, `stream` and `contains` select; a scope reads only its own jobs.
+/// `name`, `run`, `stream` and `query` select; a scope reads only its own jobs.
 #[tokio::test]
 async fn filters_and_scope_isolate_exactly() {
     let (_execd, rest, a) = rig();
@@ -205,7 +205,7 @@ async fn filters_and_scope_isolate_exactly() {
     };
     assert_eq!(lines(&get(&rest, "scope=s&stream=stderr").await), ["err-1"]);
     assert_eq!(
-        lines(&get(&rest, "scope=s&contains=out").await),
+        lines(&get(&rest, "scope=s&query=out").await),
         ["out-1", "out-2"]
     );
     assert_eq!(
@@ -231,7 +231,7 @@ async fn filters_and_scope_isolate_exactly() {
         "scope=s&job=web",
         "scope=s&job=web&job=cache&stream=stdout",
         "scope=s&job=web&job=cache&run=1",
-        "scope=s&job=web&job=cache&contains=o",
+        "scope=s&job=web&job=cache&query=o",
     ] {
         let r = rest
             .call("GET", &format!("/v1/logs?{q}&cursor={cursor}"), &[], b"")

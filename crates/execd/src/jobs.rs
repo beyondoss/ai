@@ -1504,12 +1504,15 @@ struct JobReq {
     run: Option<u64>,
     /// `logs`: `stdout`, `stderr` or `both` (default).
     stream: Option<String>,
-    /// `logs`: only lines containing this text (ANSI escapes ignored).
+    /// `logs`: only lines this query takes (`crates/logs-query/RULES.md`).
+    query: Option<String>,
+    /// `logs`: with each match, this many lines before and after it of its run and stream.
+    context: Option<u64>,
+    /// The filters `query` replaced: refused, since a client that still sends one must not get every line.
     #[serde(rename = "match")]
-    match_: Option<String>,
-    /// `logs`: only lines that are JSON objects whose top-level fields have these values.
+    match_: Option<serde::de::IgnoredAny>,
     #[serde(rename = "where")]
-    where_: Option<serde_json::Map<String, Value>>,
+    where_: Option<serde::de::IgnoredAny>,
     /// `logs`: keep the stream open for new lines.
     follow: bool,
     /// `logs`: where to resume (a cursor frame's text).

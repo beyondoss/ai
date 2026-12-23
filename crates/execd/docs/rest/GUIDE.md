@@ -450,10 +450,10 @@ identifies the line. A line over 64 KiB comes as parts, each with its own `offse
 `"partial":true`. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
 not kept, so it is not here.
 
-`job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `contains` select. `limit` counts lines,
+`job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `query` select. `limit` counts lines,
 oldest first, 1000 by default with `cursor` or `since` and at most 10000; `more:true` means the answer stopped early, so read again from `cursor`. `follow_ms=N`
 waits up to N ms (at most 60000) for the next entry; with nothing it answers empty and the cursor you sent. A `cursor` belongs to its
-query: send it with the same `scope` or `all_scopes`, `job`s (in any order), `run`, `stream` and `contains` (`limit` and
+query: send it with the same `scope` or `all_scopes`, `job`s (in any order), `run`, `stream`, `query` and `context` (`limit` and
 `follow_ms` may differ). With other filters it is `400 cursor_query_mismatch`: start again without it. One that is not a
 position of these jobs is `409 conflict` (or `400` if it is not one this route gave).
 
@@ -474,7 +474,9 @@ c "$H/v1/logs?scope=s&job=web&tail=200"
 
 A read with no `cursor` says `before`. Give it back to get the page before it: `tail` lines (100 by default), with a
 new `before`, until it is `null` and nothing older is kept. Every kept line comes once. Output dropped at the oldest end
-is one `gap` in the last page. A line a program had not finished at your first answer comes from the cursor, not from a page. A page has a `null` `cursor`: to read on, use the `cursor` of your first answer.
+is one `gap` in the last page. A line a program had not finished at your first answer comes from the cursor, not from a page. A page has a `null` `cursor`: to read on, use the `cursor` of your first answer. With `query`,
+a page is the matches before that place; with `context`, each comes with all its lines, so two pages can share a
+context line, never a match. A page too big for one answer says `more: true` and a `cursor` that gives the rest.
 
 ```sh
 c "$H/v1/logs?scope=s&job=web&before=$BEFORE"
@@ -504,6 +506,32 @@ sandbox awake.
 ```sh
 c -N "$H/v1/logs?scope=s&follow=true&tail=20"
 ```
+### Search
+
+```sh
+c -G "$H/v1/logs" -d scope=s --data-urlencode 'query=level:>=warn status:>=500 -path:/health' -d context=3
+```
+
+A word or `"phrase"` is found anywhere in the line, any case. `field:value` reads a JSON line's field (`level:error`,
+`status:>=500`, `user.plan:pro`, `duration_ms:[500 TO *]`), `/regex/` matches as written, a space or `AND` is both,
+`OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A mistake is `400` with what was expected:
+`expected a value after "status:>=" at character 10`. A JSON line's entry also says its `level` and `message`.
+
+`query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
+matched part by part.
+
+Searches run one at a time in a sandbox: another waits its turn, and one that waited too long is `503 search_busy`
+(send it again). A search stops when its caller leaves.
+
+A search reads for a limited time per answer. Out of time it answers `more: true` and a `cursor`, perhaps with no
+entry: read again from it until `more` is false. All the answers together hold every entry of the full result, once. A tail out of time
+answers the matches it found, `more: true` and `before`: give it back to search on from where it got to.
+
+`context=N` (at most 50) adds the N lines before and after each match, of the same run and stream; windows merge and a
+line comes once. Matching lines say `"match": true`. A line before a match can be older than entries already given, and
+comes with its own `t`. `context_cut: true` on a match says the lines before it were over 256 KiB and fewer are given.
+With `context`, `limit` counts every line and `tail` counts matches; a tail over 8 MiB answers `more: true`, and its
+`cursor` gives the rest.
 
 `all_scopes=true` (no `scope`) reads every scope's jobs, each entry carrying its `scope`. It is `403` unless the
 embedder's `log_grant` allows this request.

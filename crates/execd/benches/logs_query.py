@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The `logs` op over four named jobs of about 8 MiB each (ADR 0005, T1b): the time from sending the query to the last
-byte of its answer (the final cursor frame), for a merge of everything, a field filter (`where`), a substring `match`,
+byte of its answer (the final cursor frame), for a merge of everything, a field query, a word query,
 and a resume from a cursor at the end (the floor: discovery, one ring read a job, a cursor frame).
 
     benches/logs_query.py --bin /path/to/execd [--n 30] [--lines 80000]
@@ -123,8 +123,8 @@ def main():
             cursor = None
             queries = {
                 "merge_all": {"scope": "b"},
-                "where_level_error": {"scope": "b", "where": {"level": "error"}},
-                "match_error": {"scope": "b", "match": "error"},
+                "query_level_error": {"scope": "b", "query": "level:error"},
+                "query_error": {"scope": "b", "query": "error"},
                 "name_api": {"scope": "b", "names": ["api"]},
             }
             if a.ready_file:

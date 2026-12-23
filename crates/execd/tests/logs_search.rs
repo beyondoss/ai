@@ -1,0 +1,538 @@
+//! Search in the logs (`query`, `context`, the time budget of an answer), through `GET /v1/logs` on the real
+//! binary. The decisions are `execd_jobs::logs` (LG22 to LG25); what a query means is `crates/logs-query`.
+//! `logs.budget` (ms) is the time an answer reads: `0` ends every answer as early as one may.
+//!
+//! ```sh
+//! cargo test -p beyond-execd --test logs_search
+//! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Execd;
+use support::http::post;
+use support::points::Points;
+use support::rest::{Rest, assert_error};
+
+struct Fx {
+    execd: Execd,
+    rest: Rest,
+    addr: SocketAddr,
+    points: Points,
+}
+
+fn rig() -> Fx {
+    let points = Points::new();
+    points.set("logs.budget", 600_000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let addr = SocketAddr::V4(execd.addr);
+    Fx {
+        rest: Rest::new(addr, None),
+        execd,
+        addr,
+        points,
+    }
+}
+
+impl Fx {
+    async fn start(&self, name: &str, script: &str) {
+        let r = post(
+            self.addr,
+            &[],
+            &json!({ "command": "sh", "args": ["-c", script],
+                     "job": { "op": "start", "scope": "s", "id": format!("log-{name}"), "name": name, "hold": false } }),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+
+    async fn ended(&self, names: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = post(
+                self.addr,
+                &[],
+                &json!({ "command": "true", "job": { "op": "list", "scope": "s" } }),
+            )
+            .await;
+            let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+            if names.iter().all(|n| {
+                rows.iter()
+                    .any(|j| j["id"] == format!("log-{n}") && j["state"] == "ended")
+            }) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{names:?} did not end");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn get(&self, params: &[(&str, &str)]) -> Value {
+        let r = self.rest.call("GET", &url(params), &[], b"").await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        r.json()
+    }
+
+    /// Every entry of `params`, read on from each answer's cursor until `more` is false, and how many answers
+    /// that took. `budget`: the time each may read.
+    async fn all(&self, params: &[(&str, &str)], budget: u64) -> (Vec<Value>, usize) {
+        self.points.set("logs.budget", budget);
+        let (mut all, mut cursor, mut answers) = (Vec::new(), String::new(), 0);
+        loop {
+            let mut p = params.to_vec();
+            if !cursor.is_empty() {
+                p.push(("cursor", &cursor));
+            }
+            let d = self.get(&p).await;
+            answers += 1;
+            all.extend(entries(&d));
+            if d["more"] != true {
+                break;
+            }
+            let next = d["cursor"].as_str().unwrap().to_owned();
+            assert_ne!(next, cursor, "an answer that got nowhere");
+            cursor = next;
+            assert!(answers < 20_000, "reading on does not end");
+        }
+        self.points.set("logs.budget", 600_000);
+        (all, answers)
+    }
+}
+
+fn url(params: &[(&str, &str)]) -> String {
+    let encode = |v: &str| -> String {
+        v.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    let q: Vec<String> = std::iter::once("scope=s".to_owned())
+        .chain(params.iter().map(|(k, v)| format!("{k}={}", encode(v))))
+        .collect();
+    format!("/v1/logs?{}", q.join("&"))
+}
+
+fn entries(d: &Value) -> Vec<Value> {
+    d["entries"].as_array().unwrap().clone()
+}
+
+fn lines(entries: &[Value]) -> Vec<&Value> {
+    entries.iter().filter(|e| e["type"] == "line").collect()
+}
+
+fn texts(entries: &[Value]) -> Vec<String> {
+    lines(entries)
+        .iter()
+        .map(|l| l["line"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The lines of each `(job, stream)`, in the order given.
+fn by_stream(entries: &[Value]) -> BTreeMap<(String, String), Vec<(String, bool)>> {
+    let mut m: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for l in lines(entries) {
+        m.entry((l["job"].to_string(), l["stream"].to_string()))
+            .or_default()
+            .push((l["line"].as_str().unwrap().to_owned(), l["match"] == true));
+    }
+    m
+}
+
+/// `n` JSON lines: every 7th an error with status 503, every 11th a warning, every 5th on stderr.
+fn json_lines(name: &str, n: u64) -> String {
+    format!(
+        r#"awk 'BEGIN{{for(i=1;i<={n};i++){{l="info";s=200;if(i%11==0)l="warn";if(i%7==0){{l="error";s=503}};
+ line=sprintf("{{\"level\":\"%s\",\"status\":%d,\"msg\":\"{name}-%d\",\"pad\":\"%0100d\"}}",l,s,i,0);
+ if(i%5==0){{print line > "/dev/stderr";fflush("/dev/stderr")}}else{{print line;fflush()}}}}}}'"#
+    )
+}
+
+/// A query filters lines only, with the rules' meaning; a JSON line says its level and message.
+#[tokio::test]
+async fn a_query_filters_lines_and_leaves_the_events() {
+    let fx = rig();
+    fx.start("api", &json_lines("api", 100)).await;
+    fx.start("web", "echo 'plain ERROR boom'; echo quiet; exit 3")
+        .await;
+    fx.ended(&["api", "web"]).await;
+    let d = fx.get(&[("query", "level:>=warn status:>=500")]).await;
+    let got = entries(&d);
+    assert_eq!(lines(&got).len(), 14, "{d}");
+    for l in lines(&got) {
+        assert_eq!(l["level"], "error");
+        assert!(l["message"].as_str().unwrap().starts_with("api-"));
+        assert!(l.get("match").is_none());
+    }
+    let kinds = |k: &str| got.iter().filter(|e| e["type"] == k).count();
+    assert_eq!((kinds("started"), kinds("exited")), (2, 2), "{d}");
+    let plain = fx.get(&[("query", "error boom")]).await;
+    let got = entries(&plain);
+    assert_eq!(texts(&got), ["plain ERROR boom"]);
+    assert!(lines(&got)[0].get("level").is_none());
+    // A form's `+` is a space.
+    let r = fx
+        .rest
+        .call("GET", "/v1/logs?scope=s&query=error+boom", &[], b"")
+        .await;
+    assert_eq!(texts(&entries(&r.json())), ["plain ERROR boom"]);
+}
+
+#[tokio::test]
+async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
+    let fx = rig();
+    fx.start("web", "echo a; echo b").await;
+    fx.ended(&["web"]).await;
+    let r = fx
+        .rest
+        .call("GET", &url(&[("query", "status:>=")]), &[], b"")
+        .await;
+    assert_error(&r, 400, "invalid_request");
+    assert!(
+        r.json()["error"].to_string().contains("at character "),
+        "{}",
+        r.json()
+    );
+    for p in [("context", "51"), ("contains", "a")] {
+        let r = fx.rest.call("GET", &url(&[p]), &[], b"").await;
+        assert_error(&r, 400, "invalid_request");
+    }
+    // The op's old filters are refused, never ignored: ignored, they would give every line.
+    for job in [
+        json!({ "op": "logs", "scope": "s", "match": "a" }),
+        json!({ "op": "logs", "scope": "s", "where": { "a": "b" } }),
+    ] {
+        let r = post(fx.addr, &[], &json!({ "command": "true", "job": job })).await;
+        assert_eq!(r.status, 400, "{}", String::from_utf8_lossy(&r.body));
+    }
+    let cursor = fx.get(&[("query", "a"), ("limit", "1")]).await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for other in [
+        vec![("query", "b")],
+        vec![],
+        vec![("query", "a"), ("context", "1")],
+    ] {
+        let mut p = other;
+        p.push(("cursor", &cursor));
+        let r = fx.rest.call("GET", &url(&p), &[], b"").await;
+        assert_error(&r, 400, "cursor_query_mismatch");
+    }
+}
+
+/// LG22, LG23: an answer out of time says `more` and gives a cursor past the one it was given; reading on ends,
+/// and every answer together gives what one read with no limit on time gives. More runs than a cursor keeps hints
+/// for, some overlapping.
+#[tokio::test]
+async fn reading_on_past_the_time_budget_gives_the_full_result() {
+    let fx = rig();
+    fx.start("api", &json_lines("api", 6000)).await;
+    fx.start("db", &json_lines("db", 6000)).await;
+    // Stdout alone.
+    fx.start(
+        "solo",
+        &json_lines("solo", 4000).replace("if(i%5==0)", "if(0)"),
+    )
+    .await;
+    fx.ended(&["api", "db", "solo"]).await;
+    let small: Vec<String> = (0..20).map(|i| format!("j{i}")).collect();
+    for n in &small {
+        fx.start(n, &json_lines(n, 40)).await;
+    }
+    fx.ended(&small.iter().map(String::as_str).collect::<Vec<_>>())
+        .await;
+    for query in [
+        "level:error",
+        "\"no such text\"",
+        "status:>=500 db-7",
+        "job:solo level:error",
+    ] {
+        let p = [("query", query), ("limit", "10000")];
+        let (full, one) = fx.all(&p, 600_000).await;
+        assert_eq!(one, 1, "{query}");
+        let (paged, answers) = fx.all(&p, 0).await;
+        assert!(answers > 5, "{query}: {answers} answers");
+        // Every entry once, and each run's stream in its own order. A line of one stream that execd read in two
+        // pieces with the other stream's output between them comes when it ends (GUIDE.md), so where it sits
+        // among the other stream's lines depends on where a read began.
+        assert_eq!(once(&paged), once(&full), "{query}");
+        assert_eq!(by_stream(&paged), by_stream(&full), "{query}");
+        if query.starts_with("job:solo") {
+            assert_eq!(paged, full, "one stream has one order");
+        }
+    }
+}
+
+/// The entries in an order of their own, to compare what was given whatever order it came in.
+fn once(entries: &[Value]) -> Vec<String> {
+    let mut all: Vec<String> = entries.iter().map(Value::to_string).collect();
+    all.sort_unstable();
+    all
+}
+
+/// A long poll of a search gets past a backlog with no match in it: it never gives back the cursor it was sent
+/// while there is more.
+#[tokio::test]
+async fn a_long_poll_of_a_search_gets_past_the_backlog() {
+    let fx = rig();
+    fx.start("api", &format!("{}; echo needle", json_lines("api", 8000)))
+        .await;
+    fx.ended(&["api"]).await;
+    let (all, answers) = fx.all(&[("query", "needle"), ("follow_ms", "1")], 0).await;
+    assert_eq!(texts(&all), ["needle"]);
+    assert!(answers > 3, "{answers}");
+}
+
+/// `n` lines, those divisible by 37 or 41 a match, every 5th on stderr.
+fn sparse(name: &str) -> String {
+    format!(
+        r#"awk 'BEGIN{{for(i=1;i<=600;i++){{line=sprintf("{name}-%d %0400d",i,0); if(i%37==0||i%41==0)line=line " ERR";
+ if(i%5==0){{print line > "/dev/stderr";fflush("/dev/stderr")}}else{{print line;fflush()}}}}}}'"#
+    )
+}
+
+/// What `context: n` must give of `all`: of each run's stream, the lines within `n` of one of `matches`.
+fn near(
+    all: &[Value],
+    matches: &[String],
+    n: usize,
+) -> BTreeMap<(String, String), Vec<(String, bool)>> {
+    let mut want = BTreeMap::new();
+    for (k, v) in by_stream(all) {
+        let hit: Vec<usize> = (0..v.len())
+            .filter(|&i| matches.contains(&v[i].0))
+            .collect();
+        let got: Vec<(String, bool)> = (0..v.len())
+            .filter(|&i| hit.iter().any(|&j| i.abs_diff(j) <= n))
+            .map(|i| (v[i].0.clone(), v[i].0.ends_with("ERR")))
+            .collect();
+        if !got.is_empty() {
+            want.insert(k, got);
+        }
+    }
+    want
+}
+
+/// LG24: the lines around each match, of its own run and stream, windows merged, each once, however the answer
+/// is cut: by nothing, by `limit`, by time.
+#[tokio::test]
+async fn context_gives_each_line_near_a_match_once_however_the_read_is_cut() {
+    let fx = rig();
+    fx.start("web", &sparse("web")).await;
+    fx.start("db", &sparse("db")).await;
+    fx.ended(&["web", "db"]).await;
+    let (all, _) = fx.all(&[("limit", "10000")], 600_000).await;
+    let matches: Vec<String> = texts(&all)
+        .into_iter()
+        .filter(|t| t.ends_with("ERR"))
+        .collect();
+    for n in [1usize, 3, 50] {
+        let context = n.to_string();
+        let want = near(&all, &matches, n);
+        for (limit, budget) in [
+            ("10000", 600_000),
+            ("1", 600_000),
+            ("7", 600_000),
+            ("10000", 0),
+            ("5", 0),
+        ] {
+            let (got, _) = fx
+                .all(
+                    &[("query", "ERR"), ("context", &context), ("limit", limit)],
+                    budget,
+                )
+                .await;
+            assert_eq!(
+                by_stream(&got),
+                want,
+                "context {n}, limit {limit}, budget {budget}"
+            );
+        }
+    }
+}
+
+/// A tail with context is the newest matches and the lines around them.
+#[tokio::test]
+async fn a_tail_counts_matches_and_brings_their_context() {
+    let fx = rig();
+    fx.start("web", &sparse("web")).await;
+    fx.ended(&["web"]).await;
+    fx.start("db", &sparse("db")).await;
+    fx.ended(&["db"]).await;
+    let (all, _) = fx.all(&[("limit", "10000")], 600_000).await;
+    let matches: Vec<String> = texts(&all)
+        .into_iter()
+        .filter(|t| t.ends_with("ERR"))
+        .collect();
+    for (tail, n) in [(1usize, 2usize), (4, 3), (30, 5), (1000, 2)] {
+        let d = fx
+            .get(&[
+                ("query", "ERR"),
+                ("context", &n.to_string()),
+                ("tail", &tail.to_string()),
+            ])
+            .await;
+        let newest = &matches[matches.len().saturating_sub(tail)..];
+        assert_eq!(
+            by_stream(&entries(&d)),
+            near(&all, newest, n),
+            "tail {tail} context {n}"
+        );
+    }
+}
+
+/// The cursor of a tail of a running job: what comes next brings the lines before its match, none of them twice.
+#[tokio::test]
+async fn a_tails_cursor_keeps_the_context_of_what_comes_next() {
+    let fx = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let script = format!(
+        "echo m-ERR; for i in 1 2 3 4 5; do echo x$i; done; echo n-ERR; for i in 1 2 3 4 5; do echo y$i; done; \
+         while [ ! -e {} ]; do sleep 0.02; done; echo p-ERR",
+        go.display()
+    );
+    fx.start("web", &script).await;
+    let p = [("query", "ERR"), ("context", "2"), ("tail", "1")];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        let d = fx.get(&p).await;
+        if texts(&entries(&d)).last().is_some_and(|l| l == "y2") {
+            break d;
+        }
+        assert!(Instant::now() < deadline, "{d}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(texts(&entries(&first)), ["x4", "x5", "n-ERR", "y1", "y2"]);
+    std::fs::write(&go, "").unwrap();
+    fx.ended(&["web"]).await;
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = fx
+        .get(&[("query", "ERR"), ("context", "2"), ("cursor", cursor)])
+        .await;
+    assert_eq!(texts(&entries(&next)), ["y4", "y5", "p-ERR"], "{next}");
+}
+
+/// LG25: the lines held before a match are bounded in bytes, and a window the bound shortened says so.
+#[tokio::test]
+async fn context_says_when_its_bytes_cut_a_window() {
+    let fx = rig();
+    fx.start(
+        "web",
+        "y=$(head -c 60000 /dev/zero | tr '\\0' y); for i in 1 2 3 4 5 6 7 8; do echo \"$i $y\"; done; echo ERR; \
+         echo a; echo ERR",
+    )
+    .await;
+    fx.ended(&["web"]).await;
+    let d = fx.get(&[("query", "ERR"), ("context", "8")]).await;
+    let got = entries(&d);
+    let lines = lines(&got);
+    assert_eq!(lines.len(), 4 + 3, "{}", texts(&got).len());
+    let cut: Vec<bool> = lines.iter().map(|l| l["context_cut"] == true).collect();
+    assert_eq!(cut, [false, false, false, false, true, false, false]);
+}
+
+/// A tail out of time answers what it found, `more` and `before`, and never a line with a hole after it.
+#[tokio::test]
+async fn a_tail_out_of_time_says_where_it_got_to() {
+    let fx = rig();
+    fx.start(
+        "api",
+        &format!("echo needle; {}; echo needle", json_lines("api", 8000)),
+    )
+    .await;
+    fx.ended(&["api"]).await;
+    fx.points.set("logs.budget", 0);
+    let d = fx.get(&[("query", "needle"), ("tail", "5")]).await;
+    assert_eq!(d["more"], true, "{d}");
+    assert!(d["before"].is_string(), "{d}");
+    assert_eq!(
+        texts(&entries(&d)),
+        ["needle"],
+        "only the newest was reached"
+    );
+    let next = fx
+        .get(&[
+            ("query", "needle"),
+            ("cursor", d["cursor"].as_str().unwrap()),
+        ])
+        .await;
+    assert!(texts(&entries(&next)).is_empty(), "{next}");
+    drop(fx.execd);
+}
+
+/// Send `GET path` and keep the connection: dropping it is the caller leaving.
+async fn leave_later(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt as _;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    s
+}
+
+/// Searches run one at a time: while one reads, another does not, and is told plainly when it cannot be served.
+/// Reads that are not searches, and the health check, do not wait.
+#[tokio::test]
+async fn a_second_search_waits_its_turn_and_is_told_when_it_cannot_be_served() {
+    let fx = rig();
+    fx.start("web", "echo needle").await;
+    fx.ended(&["web"]).await;
+    fx.points.hold("logs.chunk");
+    let rest = Rest::new(fx.addr, None);
+    let first = tokio::spawn(async move {
+        rest.call("GET", &url(&[("query", "needle")]), &[], b"")
+            .await
+            .json()
+    });
+    fx.points.reached("logs.chunk", 1).await;
+    fx.points.set("logs.wait", 100);
+    let r = fx
+        .rest
+        .call("GET", &url(&[("query", "needle")]), &[], b"")
+        .await;
+    assert_error(&r, 503, "search_busy");
+    assert_eq!(fx.points.count("logs.chunk"), 1, "it read without the turn");
+    assert_eq!(texts(&entries(&fx.get(&[]).await)), ["needle"]);
+    assert_eq!(fx.rest.call("GET", "/healthz", &[], b"").await.status, 200);
+    // One that waits long enough is served when the first ends.
+    fx.points.set("logs.wait", 60_000);
+    let rest = Rest::new(fx.addr, None);
+    let second = tokio::spawn(async move {
+        rest.call("GET", &url(&[("query", "needle")]), &[], b"")
+            .await
+            .json()
+    });
+    fx.points.release("logs.chunk");
+    for d in [first.await.unwrap(), second.await.unwrap()] {
+        assert_eq!(texts(&entries(&d)), ["needle"], "{d}");
+    }
+}
+
+/// A search stops when its caller leaves, having written nothing: the next one gets the turn.
+#[tokio::test]
+async fn a_search_stops_when_its_caller_leaves() {
+    let fx = rig();
+    fx.start("web", "echo needle").await;
+    fx.ended(&["web"]).await;
+    fx.points.hold("logs.chunk");
+    let caller = leave_later(fx.addr, &url(&[("query", "needle")])).await;
+    fx.points.reached("logs.chunk", 1).await;
+    // The first stays held where it is: nothing but its caller leaving can free the turn.
+    fx.points.pass_new("logs.chunk");
+    drop(caller);
+    fx.points.set("logs.wait", 20_000);
+    assert_eq!(
+        texts(&entries(&fx.get(&[("query", "needle")]).await)),
+        ["needle"]
+    );
+}

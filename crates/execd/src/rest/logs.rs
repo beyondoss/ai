@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use super::jobs::{Answer, answer, bare, json_ok, rpc};
 use super::{ApiError, Call, Op, Query};
 use crate::http::{Body, Resp};
+use crate::jobs::logs::search;
 
 /// Lines of a read that names no place to read from.
 const DEFAULT_TAIL: u64 = 100;
@@ -44,6 +45,18 @@ pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
         Ok(r) => r,
         Err(e) => e.into_resp(),
     }
+}
+
+/// The query string with a `+` in `query` read as the space a form sends it for (`curl --data-urlencode`).
+fn form_query(raw: &str) -> String {
+    let pairs: Vec<String> = raw
+        .split('&')
+        .map(|p| match p.strip_prefix("query=") {
+            Some(v) => format!("query={}", v.replace('+', "%20")),
+            None => p.to_owned(),
+        })
+        .collect();
+    pairs.join("&")
 }
 
 fn number(q: &Query, key: &str) -> Result<Option<u64>, ApiError> {
@@ -82,15 +95,17 @@ struct Frames {
 }
 
 async fn run(call: &Call) -> Result<Resp, ApiError> {
+    let raw = call.parts.uri.query().map(form_query);
     let (q, jobs) = Query::parse_repeating(
-        call.parts.uri.query(),
+        raw.as_deref(),
         &[
             "scope",
             "all_scopes",
             "job",
             "run",
             "stream",
-            "contains",
+            "query",
+            "context",
             "cursor",
             "limit",
             "tail",
@@ -170,18 +185,12 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     if !jobs.is_empty() {
         job["names"] = json!(jobs);
     }
-    for (key, member) in [
-        ("run", None),
-        ("stream", None),
-        ("contains", Some("match")),
-        ("cursor", None),
-        ("since", None),
-        ("until", None),
-        ("before", None),
+    for key in [
+        "run", "stream", "query", "context", "cursor", "since", "until", "before",
     ] {
         let Some(v) = q.get(key) else { continue };
-        job[member.unwrap_or(key)] = if key == "run" {
-            json!(number(&q, "run")?)
+        job[key] = if key == "run" || key == "context" {
+            json!(number(&q, key)?)
         } else {
             json!(v)
         };
@@ -207,14 +216,20 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
     let mut before = Value::Null;
     // Until a tail's one frame: the tail is whole in one document, and the wait does not cut its scan.
     let mut tailing = tail.is_some() || page;
+    // Likewise until a search's first frame: without one, a poll would give back the cursor it was sent and
+    // never get past the backlog.
+    let searching = q.get("query").is_some();
+    let mut unplaced = searching;
     let mut buf: Vec<u8> = Vec::new();
     'read: loop {
         let chunk = match deadline {
-            Some(d) if !tailing => match tokio::time::timeout_at(d.into(), rx.recv()).await {
-                Ok(c) => c,
-                // The wait is over: whatever no cursor frame has followed stays for the next read.
-                Err(_) => break,
-            },
+            Some(d) if !tailing && !unplaced => {
+                match tokio::time::timeout_at(d.into(), rx.recv()).await {
+                    Ok(c) => c,
+                    // The wait is over: whatever no cursor frame has followed stays for the next read.
+                    Err(_) => break,
+                }
+            }
             _ => rx.recv().await,
         };
         let Some(chunk) = chunk else { break };
@@ -229,20 +244,34 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 )
             })?;
             if let Some(why) = frame.get("error").and_then(Value::as_str) {
-                return Err(ApiError::new(409, "conflict", why));
+                if frame.get("code").and_then(Value::as_str) != Some(search::BUSY) {
+                    return Err(ApiError::new(409, "conflict", why));
+                }
+                // With nothing to give, say why; else give what was read, and that there is more.
+                if done.entries.is_empty() && before.is_null() {
+                    return Err(ApiError::new(503, search::BUSY, why).retry_after(1));
+                }
+                more = true;
+                break 'read;
             }
             // A frame that commits what came before it: a cursor, or a page back's `before`.
             if frame.get("cursor").is_some() || frame.get("before").is_some() {
-                // A wait's frame after no entry keeps the cursor that was sent.
+                unplaced = false;
+                let unfinished = frame.get("more").is_some();
+                more |= unfinished;
+                // A wait's frame after no entry keeps the cursor that was sent, unless it got somewhere.
                 if let Some(c) = frame.get("cursor").and_then(Value::as_str)
-                    && (deadline.is_none() || !pending.entries.is_empty() || cursor.is_none())
+                    && (deadline.is_none()
+                        || searching
+                        || unfinished
+                        || !pending.entries.is_empty()
+                        || cursor.is_none())
                 {
                     cursor = Some(c.to_owned());
                 }
                 if let Some(b) = frame.get("before") {
                     before = b.clone();
                 }
-                more |= frame.get("more").is_some();
                 done.entries.append(&mut pending.entries);
                 done.bytes += pending.bytes;
                 pending.bytes = 0;
@@ -250,8 +279,8 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                     more = true;
                     break 'read;
                 }
-                // A long poll answers with the first batch that has something.
-                if deadline.is_some() && !done.entries.is_empty() {
+                // A long poll answers with the first batch that has something, or that ran out of time.
+                if deadline.is_some() && (unfinished || !done.entries.is_empty()) {
                     break 'read;
                 }
             } else if frame.get("type").is_some() {
