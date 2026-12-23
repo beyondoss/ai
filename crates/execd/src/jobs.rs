@@ -4170,7 +4170,8 @@ impl Tailing {
     fn drain_batch_here(&self, rounds: usize) -> Drained {
         let mut tail = locked(&self.tail);
         let mut gated = false;
-        tail.drain_batch(rounds, |data, stderr| {
+        let eager = tail.eager();
+        tail.drain_batch(rounds, eager, |data, stderr| {
             if !gated {
                 gated = true;
                 fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
@@ -4205,7 +4206,8 @@ impl Tailing {
             let mut out = self.out.lock().await;
             if let Ok(mut tail) = self.tail.try_lock() {
                 let mut gated = false;
-                return tail.drain_batch(rounds, |data, stderr| {
+                let eager = tail.eager();
+                return tail.drain_batch(rounds, eager, |data, stderr| {
                     if !gated {
                         gated = true;
                         fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
