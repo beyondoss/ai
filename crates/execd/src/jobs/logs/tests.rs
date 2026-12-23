@@ -788,6 +788,104 @@ async fn a_search_with_context_that_reads_a_run_again_moves_its_cursor() {
     panic!("reading on does not end");
 }
 
+// A unit test, as those below: the cursor is one the server makes only when its hints do not fit.
+/// LG29, LG43: a search of a long ended run read again by the mark, matching next to nothing, past a line that
+/// stays open for many reads. It lets another search read while it goes, every answer that says there is more
+/// moves the cursor, the answers are few, and each match past the mark comes once.
+#[tokio::test]
+async fn a_search_of_a_long_run_read_again_by_the_mark_gets_through_it() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
+    j.write("head", false, 2_000_000_000);
+    let at = |i: u64| 3_000_000_000 + i * 2_000_000;
+    // Some 300 KiB while the line is open, several reads of it.
+    for i in 0..4200 {
+        let what = match i {
+            500 => "needle given",
+            1500 => "needle early",
+            _ => "hay",
+        };
+        j.write(&format!("{what} {i:060}\n"), true, at(i));
+    }
+    j.write(" tail\n", false, at(4200));
+    for i in 4201..5000 {
+        let what = if i == 4500 { "needle late" } else { "hay" };
+        j.write(&format!("{what} {i:060}\n"), true, at(i));
+    }
+    j.end(at(5000));
+    // Another run beside it: the mark passes nothing until both have been read, so an answer is two reads at least.
+    let mut other_run = start(&ctx, 1, 1_000_000_001, dir.path());
+    other_run.write("hay\n", false, at(1100));
+    other_run.end(at(5000));
+    for (text, want) in [
+        ("absent", &[][..]),
+        ("needle", &["needle early", "needle late"][..]),
+    ] {
+        let query = crate::LogsQuery {
+            query: Some(text.into()),
+            ..Default::default()
+        };
+        let mut cursor = naming_no_run(&ctx, &query, (at(1000), j.born), other_run.born);
+
+        // Another search asks for the turn while the first answer is being read.
+        let mut r = open(
+            &ctx,
+            crate::LogsQuery {
+                scope: Some("s".into()),
+                cursor: Some(cursor.clone()),
+                ..query.clone()
+            },
+            false,
+        )
+        .unwrap();
+        r.budget = Duration::ZERO;
+        assert!(r.take_turn().await);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = tokio::spawn({
+            let done = done.clone();
+            async move {
+                let _turn = super::turn::TURN.acquire().await.unwrap();
+                !done.load(Ordering::Relaxed)
+            }
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+        let _ = run(&mut r, false, None, &mut sink).await;
+        done.store(true, Ordering::Relaxed);
+        drop(sink);
+        drain.await.unwrap();
+        assert!(
+            other.await.unwrap(),
+            "{text}: the turn was kept to the answer's end"
+        );
+
+        let (mut got, mut answers) = (Vec::new(), 0);
+        loop {
+            let mut query = query.clone();
+            query.cursor = Some(cursor.clone());
+            let a = ask_reading(&ctx, query, Some(Duration::ZERO)).await;
+            answers += 1;
+            assert!(answers <= 20, "{text}: {answers} answers for one run");
+            for e in a.entries.iter().filter(|e| e["type"] == "line") {
+                let line = e["line"].as_str().unwrap();
+                got.push(
+                    line.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ')
+                        .to_string(),
+                );
+            }
+            if !a.more {
+                break;
+            }
+            let next = a.cursor.expect("a cursor");
+            assert_ne!(next, cursor, "{text}: an answer that got nowhere");
+            cursor = next;
+        }
+        assert_eq!(got, want, "{text}");
+    }
+}
+
 // A unit test, as the two below: the cursor that leaves a run out with its mark inside the run is one the
 // server makes only when its hints do not fit, at a point no caller chooses.
 /// LG29, LG43: a run read again by the mark whose output, all of it given, was evicted since is not left out for

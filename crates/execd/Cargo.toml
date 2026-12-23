@@ -488,7 +488,7 @@ mut_attach_ignores_removed = [] # an attach of a job taken after its lookup stre
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
 mut_logs_search_outlives_caller = [] # a search whose caller left reads on and keeps its turn
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
-mut_logs_search_keeps_turn = [] # a search that cannot end at its budget keeps the turn (`tests/logs_search.rs`)
+mut_logs_search_keeps_turn = [] # a search that cannot end at its budget keeps the turn (`jobs/logs/tests.rs`)
 mut_logs_stalled_reader_holds = [] # a reader that cannot send keeps the output it loaded (`tests/logs_memory.rs`)
 mut_tail_keeps_one_more = [
   "beyond-execd-jobs/mut_tail_keeps_one_more",
@@ -516,7 +516,10 @@ mut_cursor_omits_pending = [
 ] # a cursor leaves out a run with entries still to give (LG16)
 mut_logs_names_a_skipped_run = [
   "beyond-execd-jobs/mut_logs_names_a_skipped_run",
-] # a cursor names a run read again by the mark at offsets behind what was given (LG43)
+] # a run resumed by the mark has entries to come at or before it, so a cursor names it behind them (LG43)
+mut_mark_passes_the_unread = [
+  "beyond-execd-jobs/mut_mark_passes_the_unread",
+] # the mark passes a key a run may still have an entry at (LG43)
 mut_cursor_trusts_lost_times = [
   "beyond-execd-jobs/mut_cursor_trusts_lost_times",
 ] # a run whose time index was refused is resumed by time (LG21)
@@ -525,12 +528,6 @@ mut_cursor_lists_done = [
 ] # a cursor names every run (LG17)
 mut_search_stops_unprogressed = [
   "beyond-execd-jobs/mut_search_stops_unprogressed",
-]
-mut_search_stop_drops_runs = [
-  "beyond-execd-jobs/mut_search_stop_drops_runs",
-]
-mut_search_stop_mid_rescan = [
-  "beyond-execd-jobs/mut_search_stop_mid_rescan",
 ]
 mut_search_never_stops = [
   "beyond-execd-jobs/mut_search_never_stops",

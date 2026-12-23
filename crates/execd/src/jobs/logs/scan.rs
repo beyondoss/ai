@@ -536,8 +536,6 @@ impl Reader {
             if !(win.bottom && resolved || given(&bound, &self.span.floor)) {
                 unread.push(Ranked(bound, i));
             }
-            // A tail has neither ([`search_stops`]).
-            let (dropped, rescanning) = (false, false);
             // A run whose end is not known sorts last until it has been scanned once. A page stops only below
             // where it began, so the next one is shorter.
             if let Some(&Ranked(b, _)) = unread.peek()
@@ -551,8 +549,6 @@ impl Reader {
                         Some(p) => merge_lt(&page_ceil(Key { rank: LINE, ..b }), &p),
                         None => scanned_any(&at, &ends),
                     },
-                    dropped,
-                    rescanning,
                 )
             {
                 stopped = Some(b);
