@@ -107,6 +107,8 @@ struct Index<'h> {
     losses: Vec<usize>,
     /// The first fault of any kind.
     faulted: Option<usize>,
+    /// execd was ended or started again, and nothing else went wrong: no job's status is lost to that.
+    restarted_only: bool,
     /// Where execd died after a journal append had failed: offsets before and after need not agree.
     relived: Vec<usize>,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
@@ -124,6 +126,7 @@ impl<'h> Index<'h> {
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
         let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
+        let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
                 Event::Sent { id, scope, op } => {
@@ -169,6 +172,7 @@ impl<'h> Index<'h> {
                 Event::Point { name, id } => points.push((at, name.as_str(), *id)),
                 Event::Injected { point, fault, .. } => {
                     faulted.get_or_insert(at);
+                    otherwise = true;
                     if *fault == PointFault::Die {
                         relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
@@ -179,6 +183,9 @@ impl<'h> Index<'h> {
                 }
                 Event::Fault(fault) => {
                     faulted.get_or_insert(at);
+                    let restart = matches!(fault, Fault::KillExecd | Fault::RestartExecd);
+                    restarted |= restart;
+                    otherwise |= !restart;
                     if *fault == Fault::PowerLoss {
                         losses.push(at);
                     }
@@ -202,6 +209,7 @@ impl<'h> Index<'h> {
             left,
             losses,
             faulted,
+            restarted_only: restarted && !otherwise,
             relived,
             deaths,
             files,
@@ -1351,7 +1359,7 @@ fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
                         let killed = |code| code == 128 + 9 && ix.signal_sent(run, "SIGKILL");
                         if let (Some(code), Some((seen, own))) = (row.ended, exit)
                             && code != own
-                            && code != -1
+                            && (code != -1 || ix.restarted_only)
                             && !killed(code)
                             && !(code == SPOOL_FAILED && ix.output_dropped(run))
                         {

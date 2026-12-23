@@ -11,6 +11,16 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 /// `(file, function, why)`: a direct call that is right. `*` is every function of the file.
 const ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "kept.rs",
+        "to_file",
+        "a write to anonymous memory, part of the spawn whose point is `jobs::start_kept`'s",
+    ),
+    (
+        "kept.rs",
+        "spawn",
+        "the keeper's spawn of a job: its point is execd's, before it asks (`jobs::start_kept`)",
+    ),
     ("fault.rs", "*", "the wrapper itself"),
     ("fault/channel.rs", "*", "the wire to the director"),
     (

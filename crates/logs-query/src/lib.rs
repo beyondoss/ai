@@ -10,6 +10,7 @@ mod level;
 mod parse;
 mod record;
 mod value;
+mod view;
 
 pub use agg::{
     AggError, AggRequest, AggResult, Aggregator, Calculation, Capped, MAX_BREAKDOWNS, MAX_BUCKETS,
@@ -20,4 +21,5 @@ pub use fields::{FieldCatalog, FieldInfo, FieldType, Fields, MAX_FIELDS, MAX_VAL
 pub use level::Level;
 pub use parse::{MAX_DEPTH, MAX_QUERY_BYTES, MAX_TERMS, ParseError, parse};
 pub use record::{Meta, Summary, summarize};
-pub use value::parse_time;
+pub use value::{Number, parse_time};
+pub use view::{End, Field, Node, Piece, Predicate, Term, Value};

@@ -165,14 +165,15 @@ Jobs only: files are one filesystem. The embedder's grant is the one way to read
 A status of `-1` says it was lost. A job ended and neither kept nor keyed is reaped by the retention:
 that is expiry, not loss.
 
-| Assumes                                              | Enforced by                                                                    | Shown false by                                                                                          |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- |
-| A lost status is `-1`, never another                 | `recover` (Verus, R1 to R3)                                                    | `tests/restart.rs` `a_group_that_ended_while_execd_was_down_ends_with_the_status_saved_or_the_lost_one` |
-| A saved change reaches the disk once it takes writes | `persist::{write_way, load_repair, sync_verdict, retries}` (Verus, PS1 to PS5) | `tests/persist_model.rs` (a failed write or sync, a death of execd or of the machine)                   |
-| Dropped output answers as a gap                      | the ring's offsets, the tombstone                                              | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                  |
-| An accepted start's row is saved                     | **nothing**: a failed save is logged, and the start answers 200                | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only)   |
-| A change the ledger did not take is said             | `"saved": false` in a `keep`'s or `PATCH`'s answer                             | `tests/faults.rs` `a_keep_the_ledger_did_not_take_says_it_is_not_saved` (`mut_keep_hides_unsaved`)      |
-| A callback survives a restart                        | **nothing**: the target is not saved (documented in `ARCHITECTURE.md`)         | **nothing**                                                                                             |
+| Assumes                                              | Enforced by                                                                    | Shown false by                                                                                        |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| A job's status survives a restart of execd           | the output keeper is its parent; `adopted_status` (Verus, R6)                  | `tests/restart.rs` `a_job_that_lived_through_a_restart_ends_with_its_own_status`                      |
+| A lost status is `-1`, never another                 | `recover` (Verus, R1 to R3)                                                    | `tests/restart.rs` `a_job_whose_keeper_ended_ends_with_the_lost_status`                               |
+| A saved change reaches the disk once it takes writes | `persist::{write_way, load_repair, sync_verdict, retries}` (Verus, PS1 to PS5) | `tests/persist_model.rs` (a failed write or sync, a death of execd or of the machine)                 |
+| Dropped output answers as a gap                      | the ring's offsets, the tombstone                                              | `tests/retention.rs` `a_tombstone_keeps_the_status_and_answers_a_gap_across_a_restart`                |
+| An accepted start's row is saved                     | **nothing**: a failed save is logged, and the start answers 200                | `tests/cleanup.rs` `a_ledger_write_that_failed_is_made_again_without_another_change` (the retry only) |
+| A change the ledger did not take is said             | `"saved": false` in a `keep`'s or `PATCH`'s answer                             | `tests/faults.rs` `a_keep_the_ledger_did_not_take_says_it_is_not_saved` (`mut_keep_hides_unsaved`)    |
+| A callback survives a restart                        | **nothing**: the target is not saved (documented in `ARCHITECTURE.md`)         | **nothing**                                                                                           |
 
 ## P11: a success did what was asked
 

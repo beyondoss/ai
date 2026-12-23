@@ -13,7 +13,8 @@ use crate::level::Level;
 use crate::record::{
     Meta, any_at, clean, decoded, level_of, looks_like_object, message_of, object,
 };
-use crate::value::{Num, parse_time};
+use crate::value::{Number, parse_time};
+use crate::view::Piece;
 
 #[derive(Debug)]
 pub(crate) enum Expr {
@@ -53,16 +54,23 @@ pub(crate) enum Need {
 
 #[derive(Debug)]
 pub(crate) enum Pred {
-    Regex(Regex),
+    /// Found anywhere in the value. The second part is what was written, for [`Query::view`].
+    Regex(Regex, Said),
     /// The whole value: by number when both are numbers, else by the pattern.
-    Equals(Regex, Option<Num>),
+    Equals(Regex, Option<Number>, Vec<Piece>),
     Exists,
     Range(Option<Bound>, Option<Bound>),
 }
 
 #[derive(Debug)]
+pub(crate) enum Said {
+    Text(Vec<Piece>),
+    Pattern(String),
+}
+
+#[derive(Debug)]
 pub(crate) enum Val {
-    Num(Num),
+    Num(Number),
     Time((i64, i64)),
     Text(String),
     Level(Level),
@@ -72,7 +80,7 @@ pub(crate) enum Val {
 #[derive(Debug)]
 pub(crate) struct Bound {
     side: Ordering,
-    inclusive: bool,
+    pub(crate) inclusive: bool,
     pub(crate) value: Val,
 }
 
@@ -159,11 +167,11 @@ impl<'a> Scalar<'a> {
         })
     }
 
-    pub(crate) fn number(&self) -> Option<Num> {
+    pub(crate) fn number(&self) -> Option<Number> {
         match self {
-            Scalar::Number(n) => Some(Num::of(n)),
-            Scalar::Run(n) => Some(Num::Int((*n).into())),
-            Scalar::Text(s) if !cfg!(feature = "mut_number_text_only") => Num::parse(s),
+            Scalar::Number(n) => Some(Number::of(n)),
+            Scalar::Run(n) => Some(Number::Int((*n).into())),
+            Scalar::Text(s) if !cfg!(feature = "mut_number_text_only") => Number::parse(s),
             _ => None,
         }
     }
@@ -172,8 +180,8 @@ impl<'a> Scalar<'a> {
 impl Pred {
     fn holds(&self, value: &Scalar<'_>) -> bool {
         match self {
-            Pred::Regex(re) => value.text().is_some_and(|t| re.is_match(&t)),
-            Pred::Equals(re, number) => match (number, value.number()) {
+            Pred::Regex(re, _) => value.text().is_some_and(|t| re.is_match(&t)),
+            Pred::Equals(re, number, _) => match (number, value.number()) {
                 (Some(want), Some(got)) => got.cmp(*want) == Ordering::Equal,
                 _ => value.text().is_some_and(|t| re.is_match(&t)),
             },
@@ -206,6 +214,10 @@ enum Json<'a> {
 impl Query {
     pub(crate) fn new(expr: Expr) -> Query {
         Query { expr }
+    }
+
+    pub(crate) fn expr(&self) -> &Expr {
+        &self.expr
     }
 
     /// Whether the line is one the query asks for.

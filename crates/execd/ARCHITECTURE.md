@@ -42,6 +42,7 @@ variables alone ([Configuration](#configuration)).
 | `src/jobs.rs`                  | jobs: the table, the supervisor, job streams                                                                                                                                                                                                                                                |
 | `src/jobs/logs.rs`             | the `logs` op (ADR 0005, T1b): the named jobs' output as lines, in the order of `execd_jobs::logs::merge_lt`, filtered, resumed through `cursor_resume`, followed on the table's change signal; a follower gives its request's count back (`http::Hold`)                                    |
 | `src/jobs/output.rs`           | a job's output and its lock: ring, time index, journal and spool under one owner, never locked with a cell's lock held                                                                                                                                                                      |
+| `src/kept.rs`                  | a job the output keeper starts, with a ledger: the spawn it is sent, how it starts it, and the status it leaves in the spool                                                                                                                                                                |
 | `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and copies them into the spool, and execd's side of it                                                                                                                                                                               |
 | `src/ring.rs`                  | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                                                                                                                  |
 | `src/times.rs`                 | a job's time index: for each read its tail made, the ring offset of its first byte and the unix time; a line's time is that of the read that delivered its first byte (ADR 0005, L3)                                                                                                        |
@@ -927,7 +928,7 @@ process, and the group number may be an unrelated group's, so a different boot's
 | ------------------------ | ----- | ------------------------------------------------------------------------------ |
 | ended                    | any   | in the table exactly as it ended: code, signal and time (R1)                   |
 | running or exited        | alive | adopted as saved, its group held for signals and watched until it empties (R2) |
-| running                  | gone  | ended, code `-1` (`LOST_CODE`): the shell's status was seen by no one (R3)     |
+| running                  | gone  | ended with the status its parent left (R6), else `-1` (`LOST_CODE`) (R3)       |
 | exited                   | gone  | ended with the shell's saved code and signal (R3)                              |
 | no group yet, or removed |       | not in the table (R4)                                                          |
 
@@ -939,6 +940,23 @@ A file that is there and **cannot be read** stops the start with an error: read 
 nobody's and its output deleted. A file or a log that names another version also stops the start and changes nothing: another execd wrote it (a change of
 either format changes its version). A file that does not parse is read as empty (logged at ERROR); a log of a file that is not the one there (a fold renamed its file and died
 before its log) is dropped, which costs nothing because the file it names already holds those records.
+
+**The job's parent outlives execd (R6).** With a ledger, execd does not start a job: it sends the output keeper the
+spool's files and the whole spawn (program, arguments, environment, directory, its stdin and its `cgroup.procs`;
+`src/kept.rs`) in one message, and the keeper makes the job's pipes, starts it, answers with the pid or the spawn's own
+errno, and collects it. It writes the
+shell's status to `<spool>/status` (aside and renamed) before it tells anyone, then sends it to the execd that started
+the job. An execd that adopted the job asks the keeper first, which collects what has exited, and reads the file:
+`job_kernel::adopted_status` takes the row's status, else that one (Verus; red under `mut_adopted_status_lost`). So a
+job that lives through a restart ends with its own status, and `-1` is left for what nobody saw: the keeper ended (its
+jobs run on, parentless, with their pipes closed), the machine did, or an execd without this started the job. A keeper
+that does not answer at a start leaves the job adopted, not ended. The keeper is its descendants' subreaper, so a job's
+orphans are collected as before; it tells execd when it collects one, which wakes what waits for a group to empty.
+Without a ledger, execd starts its jobs itself. A terminal's parent is its own keeper, as before.
+
+The keeper is started with execd's `PATH` and leaves it unnamed on a job that has the same one, so std spawns with
+`posix_spawn` as execd would. A start's answer (release, `true`, unfenced, 12 alternating rounds of 300 starts on one
+E2B VM, medians): p50 1.80 ms before and 1.84 after, p95 2.34 and 2.41.
 
 R5: recovering what recovery returned changes nothing, so a restart during a restart is safe. Proven in Verus
 (`execd-jobs`, `recover` and `lemma_recover_idempotent`), run by production, and driven through the real binary by
@@ -1049,7 +1067,8 @@ reads, which ends with its client). A terminal is unchanged: its own keeper writ
 jobs, started at the first job and again if it ends. It is in execd's cgroup, never a job's: `cgroup.kill`, `signal`, the
 survivors a `kill` reports, `list` and the orphan sweep do not see it. A start passes it the spool directory, `out`, `err` and
 the two read ends over `SOCK_SEQPACKET` (`SCM_RIGHTS`); the job gets the write ends, chowned to the `EXECD_RUN_AS` user so that
-user can reopen them. It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs and costs no wakeups when idle.
+user can reopen them. (With a ledger the keeper makes the pipes and starts the job itself: "The job's parent outlives
+execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs and costs no wakeups when idle.
 
 - **End of a job.** A job ends by today's rule (its cgroup, or group and mark, is empty). Before the end is recorded execd asks
   the keeper (`C`), which reads what the pipes held at that moment (`FIONREAD`) into the files and answers. So the end is never
@@ -1669,6 +1688,8 @@ each and a job's `trap` running on each.
   test-only mutant `mut_end_scan_always`, so the before state stays measurable without staying in the binary. The one difference it makes: a process that carries the mark without being a descendant of execd — a client can read
   a job's mark off the wire and put it on a process of its own — no longer holds that job open.
   `a_marked_process_that_is_no_descendant_does_not_hold_the_job_open` pins both halves of that, with the knob on and off.
+  With a ledger a job is the keeper's child, not execd's, and execd's child list says nothing of it: the keeper, the
+  subreaper of all it started, says in the message that ends the shell whether it had any other child; else the scan.
   The scan behind the fallback reuses one path buffer, one mark buffer and one read buffer (`proc::Scratch`) instead of a
   `format!` and an `fs::read` per process, so its allocations do not grow with the box either: the blocks valgrind attributes
   to `proc.rs` per cycle went from 5 755 at 333 processes and 13 437 at 733 to 307 and 309 — flat, and made of the thread and
