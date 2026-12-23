@@ -1950,8 +1950,8 @@ each and a job's `trap` running on each.
   measured on one busy CPU, tens of milliseconds, and as long as the disk on a stuck one. So `proc::spawn` and
   `proc::spawn_oneshot` run on a thread of their own that ends with them (`proc::off_runtime`), at most `SPAWNS_AT_ONCE` = 8
   at once; the rest wait their turn. What a spawn needs to outlive its caller goes with it: a one-shot's cgroup lease is given
-  back only after the child is born, and a child whose caller is gone by then is killed (`proc::Born`). A shutdown waits for
-  the spawns under way (5 s at most) before it decides each group's fate. No child has a parent-death signal, which would be
+  back only after the child is born, and a child whose caller is gone by then is killed (`proc::Born`). A shutdown ends the groups there are, then waits
+  up to 1 s (`BIRTHS_GRACE`) for the spawns under way, whose children end as they enter the closed set. No child has a parent-death signal, which would be
   tied to the thread that made it.
 - **Runtime.** One thread: a tokio `current_thread` runtime. execd moves bytes between sockets and pipes and waits on timers and
   child exits; the little CPU work it has (copying, base64) is about 1 GB/s on one core, more than a sandbox's commands write.

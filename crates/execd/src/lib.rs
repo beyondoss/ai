@@ -117,6 +117,10 @@ pub use spool::remove_stale_jobs_dirs;
 /// `SIGKILL` (the `grace_ms` default of a job `kill`).
 pub const JOB_STOP_GRACE: Duration = Duration::from_millis(300);
 
+/// The longest a shutdown waits for the spawns under way. Short: whoever stops execd may `SIGKILL` it
+/// 5 s after its `SIGTERM`, and the ledger is saved after this wait.
+const BIRTHS_GRACE: Duration = Duration::from_secs(1);
+
 /// The spec's heartbeat: a stream silent for this long gets `{}` (streaming).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(execd_wire::HEARTBEAT_MS);
 
@@ -850,9 +854,11 @@ impl Handle {
         } else {
             0
         };
-        // A child whose spawn is under way is in no group yet. Not for a spawn that is stuck.
-        let _ = tokio::time::timeout(Duration::from_secs(5), proc::births_over()).await;
+        // The groups there are end first, so a stuck spawn delays nobody's end. A child whose spawn is
+        // under way is in no group yet: the set is closed, so it ends as it enters ([`proc::Groups`]),
+        // and the wait is for that, and for its job's row to be saved below.
         let killed = ended + self.ctx.groups.shutdown(stop);
+        let _ = tokio::time::timeout(BIRTHS_GRACE, proc::births_over()).await;
         if self
             .ctx
             .groups

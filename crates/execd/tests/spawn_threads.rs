@@ -320,3 +320,49 @@ async fn a_shutdown_while_a_command_is_born_leaves_nothing() {
     .await;
     until("the command to be gone", || running("sleep 1234.75") == 0).await;
 }
+
+/// A spawn that never ends delays nobody else's end, and not the shutdown past its grace.
+#[tokio::test]
+async fn a_stuck_spawn_delays_neither_the_other_ends_nor_the_shutdown() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    // A job, which a restart with no ledger ends by its group.
+    let a = send(
+        addr,
+        "POST",
+        "/v1/jobs",
+        &[],
+        &body(&json!({"id": "a", "command": "sleep", "args": ["1234.125"]})),
+    )
+    .await;
+    assert_eq!(a.status, 201, "{}", String::from_utf8_lossy(&a.body));
+    until("the job", || running("sleep 1234.125") == 1).await;
+    hold(&points);
+    let _stuck = tokio::spawn(async move {
+        support::http::try_post(addr, &[], &json!({"command": "true"})).await
+    });
+    until("the spawn", || held(&points) == 1).await;
+    let pid = e.pid();
+    let ok = std::process::Command::new("sudo")
+        .args(["-n", "kill", "-HUP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let asked = Instant::now();
+    until("the job to be gone", || running("sleep 1234.125") == 0).await;
+    assert!(
+        asked.elapsed() < Duration::from_millis(800),
+        "the job ended {:?} after the restart was asked",
+        asked.elapsed()
+    );
+    until("execd to stop", || {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .map_or(true, |s| s.contains("State:\tZ"))
+    })
+    .await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "execd stopped {:?} after the restart was asked",
+        asked.elapsed()
+    );
+}
