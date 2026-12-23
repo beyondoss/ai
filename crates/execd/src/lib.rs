@@ -117,9 +117,14 @@ pub use spool::remove_stale_jobs_dirs;
 /// `SIGKILL` (the `grace_ms` default of a job `kill`).
 pub const JOB_STOP_GRACE: Duration = Duration::from_millis(300);
 
-/// The longest a shutdown waits for the spawns under way. Short: whoever stops execd may `SIGKILL` it
-/// 5 s after its `SIGTERM`, and the ledger is saved after this wait.
+/// The longest of [`STOP_DEADLINE`] a shutdown gives the spawns under way: a stuck one must leave
+/// the rest of the stop its time.
 const BIRTHS_GRACE: Duration = Duration::from_secs(1);
+
+/// The whole of a stop, from its start: ending the jobs, recording their ends, syncing their output and the
+/// ledger. Under the 5 s a sandbox's supervisor gives before `SIGKILL`; what is not saved by then is as after a
+/// crash.
+const STOP_DEADLINE: Duration = Duration::from_millis(3500);
 
 /// The spec's heartbeat: a stream silent for this long gets `{}` (streaming).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(execd_wire::HEARTBEAT_MS);
@@ -705,15 +710,6 @@ impl Ctx {
         drop(turn);
         wrote
     }
-
-    /// [`Self::save_jobs`] for a shutdown that ends every job: the ledger is emptied (`SIGTERM`), so
-    /// the next execd adopts nothing.
-    pub(crate) async fn forget_jobs(self: &Arc<Self>) {
-        let turn = self.disk_turn().await;
-        let me = self.clone();
-        proc::off_runtime(move || me.jobs.forget()).await;
-        drop(turn);
-    }
 }
 
 /// What the `logs` op asks, for a caller in this process ([`Handle::logs`]): the op's own members, with the
@@ -829,8 +825,8 @@ impl Handle {
 
     /// A stop (`SIGTERM`, `SIGINT`): stop accepting, drop every open connection and end every process
     /// group, a job's included, with or without a ledger (S6): jobs get `SIGTERM`, then `SIGKILL`
-    /// after `JOB_STOP_GRACE`; a command's group is killed. The ledger is emptied. Returns how many
-    /// groups it ended.
+    /// after `JOB_STOP_GRACE`; a command's group is killed. The ledger keeps every job with its end and
+    /// output, within `STOP_DEADLINE`, and the next execd adopts none. Returns how many groups it ended.
     pub async fn shutdown(self) -> usize {
         self.shutdown_for(job_kernel::Stop::Term).await
     }
@@ -843,6 +839,7 @@ impl Handle {
     }
 
     async fn shutdown_for(self, stop: job_kernel::Stop) -> usize {
+        let by = tokio::time::Instant::now() + STOP_DEADLINE;
         self.ctx.stopping.store(true, Ordering::Release);
         self.ctx
             .restarting
@@ -850,24 +847,28 @@ impl Handle {
         self.stop.cancel();
         let _ = self.accept.await;
         let ended = if stop == job_kernel::Stop::Term {
-            jobs::stop_all(&self.ctx, JOB_STOP_GRACE).await
+            jobs::stop_all(&self.ctx, JOB_STOP_GRACE, by).await
         } else {
-            0
+            Vec::new()
         };
         // The groups there are end first, so a stuck spawn delays nobody's end. A child whose spawn is
         // under way is in no group yet: the set is closed, so it ends as it enters ([`proc::Groups`]),
         // and the wait is for that, and for its job's row to be saved below.
-        let killed = ended + self.ctx.groups.shutdown(stop);
-        let _ = tokio::time::timeout(BIRTHS_GRACE, proc::births_over()).await;
-        if self
+        let killed = ended.len() + self.ctx.groups.shutdown(stop);
+        let born_by = by.min(tokio::time::Instant::now() + BIRTHS_GRACE);
+        let _ = tokio::time::timeout_at(born_by, proc::births_over()).await;
+        let record = self
             .ctx
             .groups
             .at_shutdown(job_kernel::Kind::Job, stop)
-            .record
-        {
-            self.ctx.save_jobs().await;
+            .record;
+        if record && stop == job_kernel::Stop::Term {
+            jobs::record_stopped(&self.ctx, by).await;
         } else {
-            self.ctx.forget_jobs().await;
+            self.ctx.save_jobs().await;
+        }
+        if stop == job_kernel::Stop::Term {
+            jobs::release_stopped(ended, by).await;
         }
         self.ctx.spool.clean();
         self.reaper.cancel();

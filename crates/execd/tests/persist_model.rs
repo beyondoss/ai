@@ -357,7 +357,7 @@ fn restart(s: &mut St) {
         {
             kernel::step(&mut was, Ev::ShellExit { code, signal: None });
         }
-        let alive = kernel::alive_in_boot(same_boot, !r.ended && s.running);
+        let alive = kernel::alive_in_boot(same_boot, false, !r.ended && s.running);
         let (k, how, _) = kernel::recover(was, alive, Keeper::NotTerminal, 1, false);
         if how != Recovery::Drop {
             let unvouched = persist::found_over_unvouched(r.ended, k.ended(), true);
