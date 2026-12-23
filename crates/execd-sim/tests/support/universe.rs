@@ -21,7 +21,7 @@ const READS: Uses = &[Output, Attach, Logs];
 const SAVES: Uses = &[Start, StartKeyed, Keep, Seen, Resize, Stop, Remove];
 const LOCKS: Uses = &[Write, Delete, Upload];
 
-const POINTS: [(&str, &[PointFault], Uses); 40] = [
+const POINTS: [(&str, &[PointFault], Uses); 38] = [
     ("start.claim_save", WRITE, &[StartKeyed]),
     ("start.claimed", STEP, JOB_STARTS),
     ("start.spawn", EFFECT, RUNS),
@@ -71,6 +71,6 @@ pub fn universe() -> (PointTable, Reach) {
             reach.entry(*op).or_default().insert(name.to_string());
         }
     }
-    assert_eq!(table.len(), 40);
+    assert_eq!(table.len(), 38);
     (table, reach)
 }

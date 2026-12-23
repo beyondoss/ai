@@ -381,6 +381,20 @@ impl Build {
         self.down(after, fault);
     }
 
+    /// End the command the run `call` names, once `call` is sent.
+    pub fn finish_once_sent(&mut self, call: u32) {
+        let Some(Act::Call { op, .. }) = self.steps.get(call as usize - 1).map(|s| &s.act) else {
+            return;
+        };
+        let start = op
+            .run()
+            .and_then(|r| self.jobs.iter().find(|j| j.run == r))
+            .map(|j| j.start);
+        if let Some(step) = start {
+            self.push(vec![After::Sent(call)], Act::Finish { step });
+        }
+    }
+
     pub fn leave(&mut self, call: u32, client: u32) {
         let id = self.push(vec![After::Sent(call)], Act::Leave { client });
         self.upsets.push(id);

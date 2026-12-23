@@ -187,6 +187,16 @@ pub fn plan(combo: &Combo) -> Plan {
     let call = b.call(TESTED, Vec::new(), op);
     match &combo.strike {
         Strike::At { point, fault } => {
+            // An attach comes to the end's own points only once its job ends. A plan that ended the job only
+            // after the release, or the restart, waited for a point that never came: end it first.
+            if combo.op == OpKind::Attach
+                && matches!(fault, PointFault::Hold | PointFault::Die)
+                && !["attach.", "read.", "peer.", "log.l", "log.o", "log.r"]
+                    .iter()
+                    .any(|p| point.starts_with(p))
+            {
+                b.finish_once_sent(call);
+            }
             b.inject(call, point, *fault);
             if *fault == PointFault::Hold {
                 // Something that shares nothing with it must still be answered.

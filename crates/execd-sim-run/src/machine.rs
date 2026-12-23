@@ -411,7 +411,8 @@ fn ended_rows(table: &[u8], log: &[u8]) -> Vec<(String, String, String)> {
     let head: Value =
         serde_json::from_slice(lines.next().unwrap_or_default()).unwrap_or(Value::Null);
     let mut rest = lines.next().unwrap_or_default();
-    if head["len"].as_u64() != Some(table.len() as u64) {
+    // The log is of this table only if it names its number too: two tables of the same rows are one length.
+    if head["len"].as_u64() != Some(table.len() as u64) || head["table"] != saved["table"] {
         rest = &[];
     }
     // Each record: its length and checksum, four bytes each, then its JSON.

@@ -579,6 +579,7 @@ const UNREACHED: &[(&str, &[&str])] = &[
             "recover.job",
             "recover.loaded",
             "recover.saved",
+            "spool.open",
         ],
     ),
     (
@@ -617,7 +618,7 @@ const UNREACHED: &[(&str, &[&str])] = &[
     ),
     (
         "only when a cgroup is still busy, or a reader falls behind: not from a quiet first run",
-        &["cgroup.thread", "lane.thread"],
+        &["cgroup.thread", "lane.thread", "log.limit", "log.unlink"],
     ),
 ];
 

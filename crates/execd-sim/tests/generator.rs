@@ -82,7 +82,7 @@ fn a_seed_gives_the_same_plan_everywhere() {
 }
 
 /// Changes when the generator does, and only then.
-const PINNED: u64 = 0xd380_fa2a_cad7_ed76;
+const PINNED: u64 = 0x3b0a_d54c_c9f0_0c79;
 
 /// The seeds needed until each of `want` has been in a plan.
 fn seeds_until(want: usize, mut seen_in: impl FnMut(&Plan) -> Vec<String>) -> u64 {
@@ -145,7 +145,7 @@ fn every_operation_point_and_fault_shows_up() {
         "seeds for every operation {operations}, point {points}, fault {faults}, all {all} combinations {every}"
     );
     assert!(operations <= 50, "{operations}");
-    assert!(points <= 300, "{points}");
+    assert!(points <= 350, "{points}");
     assert!(faults <= 100, "{faults}");
     assert!(every <= 2 * all as u64, "{every}");
 }

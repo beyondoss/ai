@@ -245,6 +245,17 @@ impl<'h> Index<'h> {
         })
     }
 
+    /// Whether `run`'s keeper died writing a segment's header, and its job was listed as lost: what it had not
+    /// yet written went with the keeper. Excuses only an end told over a gap.
+    fn keeper_died_at_a_header(&self, run: &str) -> bool {
+        self.h.events.iter().any(|e| {
+            matches!(e, Event::Injected { point, fault: PointFault::Die, .. } if point == "log.header")
+        }) && self.calls.iter().any(|c| {
+            matches!(c.answer, Some((_, Answer::Rows(rows)))
+                if rows.iter().any(|r| r.run == run && r.ended == Some(LOST)))
+        })
+    }
+
     /// Whether a power cut before event `now` found `run`'s ended row on the disk.
     fn row_was_on_disk(&self, run: &str, now: usize) -> bool {
         self.losses.iter().filter(|l| **l < now).any(|l| {
@@ -823,6 +834,9 @@ fn served_right(
                     || (from > asked
                         && chunks.iter().all(|k| k.data.is_empty())
                         && ix.removal_not_saved(run, at))
+                    || (from > asked
+                        && chunks.iter().all(|k| k.data.is_empty())
+                        && ix.keeper_died_at_a_header(run))
                     || ix.output_dropped(run)))
         {
             v.accuse(

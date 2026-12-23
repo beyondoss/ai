@@ -1061,3 +1061,27 @@ fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
     assert!(ended(Some(PointFault::Fail), 3).broke(P3));
     assert!(ended(Some(PointFault::Die), 74).broke(P3));
 }
+
+#[test]
+fn p3_a_keeper_that_dies_at_a_header_loses_its_output_with_a_gap() {
+    // Nothing was logged: the job comes back lost, and how much is missing is not known.
+    let after = |point: &str, code: i32, from: u64| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n2\n");
+        h.events.push(Event::Injected {
+            id: 1,
+            point: point.into(),
+            fault: PointFault::Die,
+        });
+        h.exited("r1", 0);
+        h.output("r1", 0, from, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    after("log.header", -1, 1).holds();
+    // No gap told, a job not told as lost, and a death that was not the keeper's.
+    after("log.header", -1, 0).breaks(P3);
+    after("log.header", 0, 1).breaks(P3);
+    after("cgroup.kill", -1, 1).breaks(P3);
+}
