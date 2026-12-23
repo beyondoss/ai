@@ -1392,8 +1392,10 @@ chunk; then its cursor frame says `more` (`answer_more`). It stops only once the
 no more finished runs are part read than a cursor names (`HINTS`), and no run is inside what its mark says was given
 (`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs are part read. A follow
 says `more` and goes on; its first catch-up writes a cursor frame, which a long poll waits for. A tail out of time stops
-its backwards scan, answers from where every newer line was read, and says `before` there. Chunks of all searches are
-read one at a time.
+its backwards scan, answers from where every newer line was read, and says `before` there. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
+its client takes no batch for as long as the budget, and while a follow has nothing to read. One that waits
+`SEARCH_WAIT` gets an `error` frame with `code: search_busy` (REST `503`). `drive` ends the read when the caller
+leaves, whether or not it had anything to write.
 
 **Context** (`context: N`). Each run and stream holds its last N lines not given (`context_keeps`: at most 256 KiB,
 `context_cut` when that shortens a window) and owes the N after a match (`context_step`; `lemma_context_exact`: exactly

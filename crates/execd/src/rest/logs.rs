@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::jobs::{Answer, answer, bare, json_ok, rpc};
 use super::{ApiError, Call, Op, Query};
 use crate::http::{Body, Resp};
+use crate::jobs::logs::search;
 
 /// Lines in one answer when `limit` is absent, and the most `limit` may ask.
 const DEFAULT_LIMIT: u64 = 1000;
@@ -210,7 +211,15 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 )
             })?;
             if let Some(why) = frame.get("error").and_then(Value::as_str) {
-                return Err(ApiError::new(409, "conflict", why));
+                if frame.get("code").and_then(Value::as_str) != Some(search::BUSY) {
+                    return Err(ApiError::new(409, "conflict", why));
+                }
+                // With nothing to give, say why; else give what was read, and that there is more.
+                if done.entries.is_empty() && before.is_none() {
+                    return Err(ApiError::new(503, search::BUSY, why).retry_after(1));
+                }
+                more = true;
+                break 'read;
             }
             if let Some(c) = frame.get("cursor").and_then(Value::as_str) {
                 cursor = Some(c.to_owned());

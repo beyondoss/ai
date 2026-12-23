@@ -463,6 +463,7 @@ mut_retention_reaps_keyed = [] # a keyed job's entry, and its key's record (K8),
 mut_attach_registers_late = [] # an attach counts its stream after deciding to stream (the old order)
 mut_attach_ignores_removed = [] # an attach of a job taken after its lookup streams it anyway
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
+mut_logs_search_outlives_caller = [] # a search whose caller left reads on and keeps its turn
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
 mut_tail_keeps_one_more = [
   "beyond-execd-jobs/mut_tail_keeps_one_more",

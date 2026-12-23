@@ -1579,7 +1579,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or other searches held the turn too long (searches run one at a time). Error codes: `overloaded`, `retiring`, `search_busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1599,7 +1599,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "search_busy"
             ]
           }
         }

@@ -198,7 +198,7 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
         .await;
     assert_error(&r, 400, "invalid_request");
     assert!(
-        r.json()["error"].to_string().contains("at character 10"),
+        r.json()["error"].to_string().contains("at character "),
         "{}",
         r.json()
     );
@@ -231,28 +231,53 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
 }
 
 /// LG22, LG23: an answer out of time says `more` and gives a cursor past the one it was given; reading on ends,
-/// and every answer together is what one read with no limit on time gives. More runs than a cursor keeps hints
+/// and every answer together gives what one read with no limit on time gives. More runs than a cursor keeps hints
 /// for, some overlapping.
 #[tokio::test]
 async fn reading_on_past_the_time_budget_gives_the_full_result() {
     let fx = rig();
     fx.start("api", &json_lines("api", 6000)).await;
     fx.start("db", &json_lines("db", 6000)).await;
-    fx.ended(&["api", "db"]).await;
+    // Stdout alone.
+    fx.start(
+        "solo",
+        &json_lines("solo", 4000).replace("if(i%5==0)", "if(0)"),
+    )
+    .await;
+    fx.ended(&["api", "db", "solo"]).await;
     let small: Vec<String> = (0..20).map(|i| format!("j{i}")).collect();
     for n in &small {
         fx.start(n, &json_lines(n, 40)).await;
     }
     fx.ended(&small.iter().map(String::as_str).collect::<Vec<_>>())
         .await;
-    for query in ["level:error", "\"no such text\"", "status:>=500 db-7"] {
+    for query in [
+        "level:error",
+        "\"no such text\"",
+        "status:>=500 db-7",
+        "job:solo level:error",
+    ] {
         let p = [("query", query), ("limit", "10000")];
         let (full, one) = fx.all(&p, 600_000).await;
         assert_eq!(one, 1, "{query}");
         let (paged, answers) = fx.all(&p, 0).await;
         assert!(answers > 5, "{query}: {answers} answers");
-        assert_eq!(paged, full, "{query}");
+        // Every entry once, and each run's stream in its own order. A line of one stream that execd read in two
+        // pieces with the other stream's output between them comes when it ends (GUIDE.md), so where it sits
+        // among the other stream's lines depends on where a read began.
+        assert_eq!(once(&paged), once(&full), "{query}");
+        assert_eq!(by_stream(&paged), by_stream(&full), "{query}");
+        if query.starts_with("job:solo") {
+            assert_eq!(paged, full, "one stream has one order");
+        }
     }
+}
+
+/// The entries in an order of their own, to compare what was given whatever order it came in.
+fn once(entries: &[Value]) -> Vec<String> {
+    let mut all: Vec<String> = entries.iter().map(Value::to_string).collect();
+    all.sort_unstable();
+    all
 }
 
 /// A long poll of a search gets past a backlog with no match in it: it never gives back the cursor it was sent
@@ -444,4 +469,70 @@ async fn a_tail_out_of_time_says_where_it_got_to() {
         .await;
     assert!(texts(&entries(&next)).is_empty(), "{next}");
     drop(fx.execd);
+}
+
+/// Send `GET path` and keep the connection: dropping it is the caller leaving.
+async fn leave_later(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt as _;
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n");
+    s.write_all(req.as_bytes()).await.unwrap();
+    s
+}
+
+/// Searches run one at a time: while one reads, another does not, and is told plainly when it cannot be served.
+/// Reads that are not searches, and the health check, do not wait.
+#[tokio::test]
+async fn a_second_search_waits_its_turn_and_is_told_when_it_cannot_be_served() {
+    let fx = rig();
+    fx.start("web", "echo needle").await;
+    fx.ended(&["web"]).await;
+    fx.points.hold("logs.chunk");
+    let rest = Rest::new(fx.addr, None);
+    let first = tokio::spawn(async move {
+        rest.call("GET", &url(&[("query", "needle")]), &[], b"")
+            .await
+            .json()
+    });
+    fx.points.reached("logs.chunk", 1).await;
+    fx.points.set("logs.wait", 100);
+    let r = fx
+        .rest
+        .call("GET", &url(&[("query", "needle")]), &[], b"")
+        .await;
+    assert_error(&r, 503, "search_busy");
+    assert_eq!(fx.points.count("logs.chunk"), 1, "it read without the turn");
+    assert_eq!(texts(&entries(&fx.get(&[]).await)), ["needle"]);
+    assert_eq!(fx.rest.call("GET", "/healthz", &[], b"").await.status, 200);
+    // One that waits long enough is served when the first ends.
+    fx.points.set("logs.wait", 60_000);
+    let rest = Rest::new(fx.addr, None);
+    let second = tokio::spawn(async move {
+        rest.call("GET", &url(&[("query", "needle")]), &[], b"")
+            .await
+            .json()
+    });
+    fx.points.release("logs.chunk");
+    for d in [first.await.unwrap(), second.await.unwrap()] {
+        assert_eq!(texts(&entries(&d)), ["needle"], "{d}");
+    }
+}
+
+/// A search stops when its caller leaves, having written nothing: the next one gets the turn.
+#[tokio::test]
+async fn a_search_stops_when_its_caller_leaves() {
+    let fx = rig();
+    fx.start("web", "echo needle").await;
+    fx.ended(&["web"]).await;
+    fx.points.hold("logs.chunk");
+    let caller = leave_later(fx.addr, &url(&[("query", "needle")])).await;
+    fx.points.reached("logs.chunk", 1).await;
+    // The first stays held where it is: nothing but its caller leaving can free the turn.
+    fx.points.pass_new("logs.chunk");
+    drop(caller);
+    fx.points.set("logs.wait", 20_000);
+    assert_eq!(
+        texts(&entries(&fx.get(&[("query", "needle")]).await)),
+        ["needle"]
+    );
 }

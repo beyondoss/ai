@@ -68,6 +68,7 @@ use serde::{Deserialize as De, Serialize};
 
 use super::output::Output;
 use super::*;
+use crate::fault::{self, At, Who};
 use crate::http::Hold;
 use crate::refused::Refused;
 
@@ -595,10 +596,9 @@ impl Src {
     /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
     /// under it, where its numbers are the ring's.
     async fn fill(&mut self, w: &Want) -> bool {
-        let _turn = match &w.query {
-            Some(_) => search::turn().await,
-            None => None,
-        };
+        if w.query.is_some() {
+            fault::point(At::LogsChunk, Who::Execd).await;
+        }
         let out = {
             let j = locked(&self.cell);
             if j.removed {
@@ -1109,10 +1109,9 @@ async fn window(
     let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
     let mut at_from = Vec::new();
     loop {
-        let turn = match &w.query {
-            Some(_) => search::turn().await,
-            None => None,
-        };
+        if w.query.is_some() {
+            fault::point(At::LogsChunk, Who::Execd).await;
+        }
         let out = output.clone().lock_owned().await;
         let base = out.ring.base;
         if !begun || at < base {
@@ -1221,7 +1220,6 @@ async fn window(
         });
         at = next;
         drop(out);
-        drop(turn);
         // The scan never holds the runtime's thread for more than a chunk.
         tokio::task::yield_now().await;
     }
@@ -1312,6 +1310,8 @@ struct Reader {
     since: Instant,
     budget: std::time::Duration,
     moved: bool,
+    /// A search's turn, while it reads.
+    turn: Option<search::Turn>,
     /// The text of the last time written.
     tbuf: (u64, String),
 }
@@ -1357,6 +1357,7 @@ impl Reader {
             since: Instant::now(),
             budget: search::budget(),
             moved: false,
+            turn: None,
             tbuf: (0, String::new()),
         }
     }
@@ -1607,6 +1608,29 @@ impl Reader {
             })
             .count() as u64;
         search_stops(true, progressed, unsaved, rescanning)
+    }
+
+    /// Take the turn a search reads in, if this is one and it has none. `false`: it was not to be had.
+    async fn take_turn(&mut self) -> bool {
+        if self.want.query.is_none() || self.turn.is_some() {
+            return true;
+        }
+        self.turn = search::turn().await;
+        // Waiting is not reading: the budget is of the time this search had the turn.
+        self.since = Instant::now();
+        self.turn.is_some()
+    }
+
+    /// Send a batch. A search whose client takes nothing for as long as its budget lets go of the turn.
+    async fn give(&mut self, sink: &mut Sink, batch: Bytes) -> Result<(), Cut> {
+        let mut put = std::pin::pin!(sink.put(batch));
+        if self.turn.is_some() {
+            if let Ok(sent) = tokio::time::timeout(self.budget, &mut put).await {
+                return sent;
+            }
+            self.turn = None;
+        }
+        put.await
     }
 
     /// The next answer of a follow begins: its budget, and the progress it is measured from.
@@ -1987,8 +2011,21 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
     Ok(reader)
 }
 
+/// Run the query until it ends or its caller leaves: a search whose caller is gone stops where it is, its turn
+/// let go of, whether or not it had anything to write.
 async fn drive(mut r: Reader, follow: bool, hold: Option<Weak<Hold>>, mut sink: Sink) {
-    let _ = run(&mut r, follow, hold, &mut sink).await;
+    let caller = sink.caller();
+    tokio::select! {
+        biased;
+        () = caller.closed(), if !cfg!(feature = "mut_logs_search_outlives_caller") => {}
+        _ = run(&mut r, follow, hold, &mut sink) => {}
+    }
+}
+
+/// The frame a search that got no turn ends with.
+async fn busy(sink: &mut Sink) -> Result<(), Cut> {
+    let frame = json!({ "error": "another search is running: try again", "code": search::BUSY });
+    sink.put_final(frame::json(&frame)).await
 }
 
 async fn run(
@@ -2014,11 +2051,17 @@ async fn run(
             }
             return Ok(());
         }
+        if !r.take_turn().await {
+            return busy(sink).await;
+        }
         if let Some(n) = r.tail.take() {
             r.tailing = true;
             r.find_tail(n).await;
         }
         loop {
+            if !r.take_turn().await {
+                return busy(sink).await;
+            }
             match r.round(&mut out).await {
                 Round::Full => {
                     // A tail's one cursor frame ends it.
@@ -2033,14 +2076,17 @@ async fn run(
                     {
                         r.tail_done();
                         r.cursor_frame(&mut out, true, AnswerEnd::Bytes);
+                        r.turn = None;
                         sink.put_final(take(&mut out)).await?;
                         return Ok(());
                     }
-                    sink.put(take(&mut out)).await?;
+                    r.give(sink, take(&mut out)).await?;
                 }
                 Round::Drained => break,
                 Round::Budget => {
                     r.cursor_frame(&mut out, true, AnswerEnd::Budget);
+                    // Others waiting go before it reads on.
+                    r.turn = None;
                     if !follow {
                         sink.put_final(take(&mut out)).await?;
                         return Ok(());
@@ -2050,11 +2096,14 @@ async fn run(
                 }
                 Round::Limit => {
                     r.cursor_frame(&mut out, true, AnswerEnd::Limit);
+                    r.turn = None;
                     sink.put_final(take(&mut out)).await?;
                     return Ok(());
                 }
             }
         }
+        // Everything is read: nothing from here on needs the turn.
+        r.turn = None;
         if r.tailing {
             r.tail_done();
             r.cursor_frame(&mut out, true, AnswerEnd::Drained);

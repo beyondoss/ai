@@ -484,8 +484,11 @@ A word or `"phrase"` is found anywhere in the line, any case. `field:value` read
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
 matched part by part.
 
+Searches run one at a time in a sandbox: another waits its turn, and one that waited too long is `503 search_busy`
+(send it again). A search stops when its caller leaves.
+
 A search reads for a limited time per answer. Out of time it answers `more: true` and a `cursor`, perhaps with no
-entry: read again from it until `more` is false. All the answers together are the full result. A tail out of time
+entry: read again from it until `more` is false. All the answers together hold every entry of the full result, once. A tail out of time
 answers the matches it found, `more: true` and `before`, where it got to.
 
 `context=N` (at most 50) adds the N lines before and after each match, of the same run and stream; windows merge and a
