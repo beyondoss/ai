@@ -1191,3 +1191,35 @@ async fn a_missing_journal_is_one_gap_and_no_offset_goes_back() {
     )
     .await;
 }
+
+/// A time index the disk refused stays refused after every restart: an old cursor is given the job's lines
+/// again, since their times are not the ones it was answered by, and skips none. Red under
+/// `mut_cursor_trusts_lost_times`.
+#[tokio::test]
+async fn a_refused_time_index_never_makes_a_cursor_skip() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let go = state.path().join("go");
+    let points = Points::new();
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    points.fail("times.append", nix::libc::ENOSPC);
+    let mut execd = Execd::start(&settings, &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let script = format!("echo one; {}; echo two; exec sleep 300", wait_for(&go));
+    start(a, "j", &script).await;
+    output_of(a, "j", 4).await;
+    let (_, _, cursor) = log_of(a, None).await;
+    std::fs::write(&go, b"").unwrap();
+    output_of(a, "j", 8).await;
+    for _ in 0..2 {
+        crash(&mut execd);
+        execd = Execd::start(&settings, &[]);
+        let (lines, _, _) = log_of(SocketAddr::V4(execd.addr), Some(&cursor)).await;
+        assert!(lines.iter().any(|l| l == "two"), "two skipped: {lines:?}");
+    }
+    job(
+        SocketAddr::V4(execd.addr),
+        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
+    )
+    .await;
+}

@@ -5,11 +5,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, EXITED, GAP, HINTS, INDEX_BYTES, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LOADED_MAX, NameStart, STARTED,
-    TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, index_cover,
-    index_load, index_push, item_time, log_stamp, mark_advance, mark_raise, mark_restore,
-    mark_take, may_omit, merge_lt, name_start, over_budget, retain_admit, tail_holds, tail_reads,
-    tail_start,
+    Cursor, EXITED, GAP, HINTS, INDEX_BYTES, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LOADED_MAX,
+    NameStart, STARTED, TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts,
+    given, index_cover, index_load, index_push, item_time, log_stamp, mark_advance, mark_raise,
+    mark_restore, mark_take, may_omit, merge_lt, name_start, over_budget, retain_admit, tail_holds,
+    tail_reads, tail_start,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -84,7 +84,11 @@ fn the_index_stays_sorted_whatever_is_offered() {
     let t = 1_000 + INDEX_GAP_NS;
     assert!(index_push(&mut e, INDEX_BYTES, t));
     // Fewer bytes than that, under a second on: shares it (`mut_index_every_gap`).
-    assert!(!index_push(&mut e, 2 * INDEX_BYTES - 1, t + INDEX_WAIT_NS - 1));
+    assert!(!index_push(
+        &mut e,
+        2 * INDEX_BYTES - 1,
+        t + INDEX_WAIT_NS - 1
+    ));
     // A second on: taken however few the bytes (`mut_index_forgets_the_second`).
     assert!(index_push(&mut e, INDEX_BYTES + 1, t + INDEX_WAIT_NS));
     let t = t + INDEX_WAIT_NS;

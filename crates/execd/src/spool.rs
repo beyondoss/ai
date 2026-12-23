@@ -537,39 +537,7 @@ fn punch_probe(dir: &Path) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    #[test]
-    fn network_filesystems_are_named() {
-        use super::network_fs;
-        assert_eq!(network_fs(0xEF53), None); // ext4
-        assert_eq!(network_fs(0x0102_1994), None); // tmpfs
-        assert_eq!(network_fs(0x6969), Some("NFS"));
-        assert_eq!(network_fs(0xFF53_4D42), Some("CIFS"));
-        assert_eq!(network_fs(0x6573_5546), Some("FUSE"));
-        assert_eq!(network_fs(0x0102_1997), Some("9p"));
-    }
-
     use super::*;
-
-    /// A spool that cannot be removed (a directory in it that may not be written; not as root,
-    /// who may write any) is reported, stays under its mark, and goes at the next try.
-    #[test]
-    fn a_removal_that_fails_says_so_and_leaves_the_spool_findable() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let tmp = tempfile::tempdir().unwrap();
-        let jobs = JobsDir::open(Some(tmp.path()), None).unwrap();
-        let base = jobs.stable();
-        base.make_dir("m1").unwrap();
-        let held = base.path().join("m1/held");
-        fs::create_dir(&held).unwrap();
-        fs::write(held.join("f"), b"x").unwrap();
-        fs::set_permissions(&held, fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(!base.remove_dir_all("m1"), "a failed removal read as done");
-        assert_eq!(base.dirs(), ["m1"]);
-        fs::set_permissions(&held, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(base.remove_dir_all("m1"));
-        assert!(base.remove_dir_all("m1"), "gone already is done");
-        assert!(base.dirs().is_empty());
-    }
 
     fn dead_pid() -> u32 {
         let mut c = std::process::Command::new("true").spawn().unwrap();
