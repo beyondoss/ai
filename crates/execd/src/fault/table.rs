@@ -108,6 +108,9 @@ points! {
     BodyIdle "body.idle" KNOB Blocking "rest/files.rs: how long a body may make no progress, in ms";
     PeerIdle "peer.idle" KNOB Blocking "http.rs: how long a peer may take nothing of its answers, in ms";
     SearchBudget "search.budget" KNOB Blocking "rest/fsops.rs: `<bytes>:<entries>`, or `off`";
+    LogsBudget "logs.budget" KNOB Blocking "jobs/logs/turn.rs: how long one answer of a log search reads, in ms";
+    LogsWait "logs.wait" KNOB Blocking "jobs/logs/turn.rs: how long a log search waits for its turn, in ms";
+    LogsChunk "logs.chunk" STEP Async "jobs/logs/scan.rs: a search holds the turn and is about to read on";
     LedgerForceFold "ledger.force_fold" KNOB Blocking "ledger.rs: fold at this write, whatever the log's size";
     UploadChunk "upload.chunk_steps" KNOB Blocking "rest/archive/journal.rs: how many apply steps a run takes";
     SyncShadow "sync.shadow" KNOB Blocking "fault.rs: where what each fsync made durable is copied";
@@ -139,6 +142,7 @@ points! {
     SpoolPunchProbe "spool.punch_probe" EFFECT Blocking "spool.rs: the probe's punch";
     SpoolRead "spool.read" PASS Blocking "tail.rs: one read of a job's output file";
     TailPunch "tail.punch" EFFECT Blocking "tail.rs: what was read returned to the filesystem";
+    RingRead "ring.read" EFFECT Blocking "ring.rs: bytes of a chunk on disk read back";
     RingCreate "ring.create" EFFECT Blocking "spool.rs: a chunk file or the pack made";
     RingWrite "ring.write" WRITE Blocking "spool.rs: bytes of a chunk";
     RingUnlink "ring.unlink" EFFECT Blocking "ring.rs: a chunk file removed";

@@ -17,7 +17,14 @@
 //! | [`given`], [`mark_advance`], [`may_omit`], [`cursor_lists`] | what a cursor says was given, which runs it must name, and how many it names |
 //! | [`by_mark`] | a run whose time index was refused is never resumed by time |
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
+//! | [`page_ceil`], [`older_page`] | a page back: the entries it holds, and whether there is an older one |
+//! | [`time_floor`], [`time_ceil`], [`in_span`], [`index_from`] | the edges of a time range, and the offset a read of one begins at |
+//! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
+//! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
+//! | [`context_step`], [`context_keeps`] | which lines around a match are given, each once, and what the held lines may take |
+//! | [`page_reads`] | what a page back reads past its end: only the context of its own matches |
 
 use vstd::prelude::*;
 
@@ -577,76 +584,60 @@ pub proof fn lemma_omitted_run_resumes_exactly(items: Seq<Key>, given_set: Set<i
     }
 }
 
-/// The most finished runs a cursor names only to spare the next read a rescan: runs read part of the way.
-pub const HINTS: u64 = 16;
+/// A cursor's text is under this many characters, unless the runs it may not leave out alone are more.
+pub const CURSOR_CHARS: u64 = 2048;
 
-pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> bool {
-    !omits(sealed, timed, next, mark) || (partial && next is Some && hints < HINTS)
+/// The most bytes of a cursor's JSON: its base64 is under [`CURSOR_CHARS`].
+pub const CURSOR_BYTES: u64 = 1535;
+
+pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> bool {
+    !omits(sealed, timed, next, mark) || (partial && next is Some && used + cost <= CURSOR_BYTES)
 }
 
-/// LG17: whether a cursor names a run: one it may not leave out, or (at most [`HINTS`] of them) a finished run
-/// read part of the way (`partial`), whose offsets save reading its output from the start.
-pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> (r: bool)
+/// LG17: whether a cursor names a run: one it may not leave out, or a finished run read part of the way
+/// (`partial`), whose offsets save reading its output from the start, when its entry (`cost` bytes) still fits
+/// after the `used` ones. The runs that may not be left out are counted into `used` first.
+pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> (r: bool)
     ensures
-        r <==> lists(sealed, timed, next, mark, partial, hints),
+        r <==> lists(sealed, timed, next, mark, partial, used, cost),
 {
     if cfg!(feature = "mut_cursor_lists_done") {
         return true;
     }
-    !may_omit(sealed, timed, next, mark) || (partial && next.is_some() && hints < HINTS)
+    let fits = used <= CURSOR_BYTES && cost <= CURSOR_BYTES - used;
+    !may_omit(sealed, timed, next, mark) || (partial && next.is_some()
+        && (fits || cfg!(feature = "mut_cursor_hints_unbounded")))
 }
 
-/// A run as a cursor sees it: whether it is sealed and timed, its next entry, whether it was read part of the
-/// way.
-pub struct RunAt {
-    pub sealed: bool,
-    pub timed: bool,
-    pub next: Option<Key>,
-    pub partial: bool,
-}
-
-/// The entries a cursor holds after naming `runs` in order, and of them the hints.
-pub open spec fn listed(runs: Seq<RunAt>, mark: Key) -> (nat, nat)
-    decreases runs.len(),
+/// The bytes a cursor holds after `used` ones, hints of `costs` offered in order and taken while they fit.
+pub open spec fn hinted(used: int, costs: Seq<u64>) -> int
+    decreases costs.len(),
 {
-    if runs.len() == 0 {
-        (0, 0)
+    if costs.len() == 0 {
+        used
     } else {
-        let (n, h) = listed(runs.drop_last(), mark);
-        let r = runs.last();
-        if !omits(r.sealed, r.timed, r.next, mark) {
-            (n + 1, h)
-        } else if lists(r.sealed, r.timed, r.next, mark, r.partial, h as u64) {
-            (n + 1, h + 1)
+        let u = hinted(used, costs.drop_last());
+        if u + costs.last() <= CURSOR_BYTES {
+            u + costs.last()
         } else {
-            (n, h)
+            u
         }
     }
 }
 
-/// The runs a cursor may not leave out: still writing, untimed, or with an entry at or before the mark still to
-/// give.
-pub open spec fn open_runs(runs: Seq<RunAt>, mark: Key) -> nat
-    decreases runs.len(),
-{
-    if runs.len() == 0 {
-        0
-    } else {
-        let r = runs.last();
-        open_runs(runs.drop_last(), mark) + if omits(r.sealed, r.timed, r.next, mark) { 0nat } else { 1nat }
-    }
-}
-
-/// LG17: a cursor's size is bounded by the runs still open, not by the runs there have been.
-pub proof fn lemma_cursor_bounded(runs: Seq<RunAt>, mark: Key)
+/// LG17: however many finished runs are offered, hints never take a cursor past [`CURSOR_BYTES`], so its text
+/// stays under [`CURSOR_CHARS`] whenever the runs it must name do: its size is bounded by the runs still open.
+pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
+    requires
+        0 <= used,
     ensures
-        listed(runs, mark).0 <= open_runs(runs, mark) + HINTS,
-        listed(runs, mark).0 == open_runs(runs, mark) + listed(runs, mark).1,
-        listed(runs, mark).1 <= HINTS,
-    decreases runs.len(),
+        used <= hinted(used, costs),
+        used <= CURSOR_BYTES ==> hinted(used, costs) <= CURSOR_BYTES && (4 * hinted(used, costs) + 2) / 3 < CURSOR_CHARS,
+        used > CURSOR_BYTES ==> hinted(used, costs) == used,
+    decreases costs.len(),
 {
-    if runs.len() > 0 {
-        lemma_cursor_bounded(runs.drop_last(), mark);
+    if costs.len() > 0 {
+        lemma_cursor_bounded(used, costs.drop_last());
     }
 }
 
@@ -688,17 +679,192 @@ pub fn tail_reads(full: bool, oldest: Key, bound: Key) -> (r: bool)
     !full || merge_lt(&oldest, &bound)
 }
 
-/// LG19: the mark a full tail reads on from: given exactly what sorts before its oldest line.
+/// LG19: the mark a full tail reads on from: given exactly what sorts before its oldest line's start, so the
+/// line and a gap just before it are still to give.
 pub fn tail_start(oldest: Key) -> (r: Key)
     requires
         oldest.rank == LINE,
     ensures
-        forall|k: Key| #[trigger] key_lt(k, oldest) <==> !key_lt(r, k),
+        r == (Key { rank: STARTED, ..oldest }),
 {
     if cfg!(feature = "mut_tail_start_past_oldest") {
         return oldest;
     }
+    Key { rank: STARTED, ..oldest }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scrolling back and time ranges: a read of the entries between two keys.
+// ---------------------------------------------------------------------------------------------
+
+/// LG22: where the page that begins at the line `oldest` ends for the page before it (`before`): an entry is in
+/// the older page exactly when the read from [`tail_start`] does not give it. So the two share no entry and miss
+/// none, and a gap lost just before the oldest line stays with the line.
+pub fn page_ceil(oldest: Key) -> (r: Key)
+    requires
+        oldest.rank == LINE,
+    ensures
+        forall|k: Key| #[trigger] key_lt(k, r) <==> !key_lt(Key { rank: STARTED, ..oldest }, k),
+{
+    if cfg!(feature = "mut_page_loses_the_gap") {
+        return Key { rank: STARTED, ..oldest };
+    }
     Key { rank: GAP, ..oldest }
+}
+
+/// LG23, LG23-live: whether there are lines older than a page of at most `n`: the search for `n + 1` of them
+/// found that many, or the byte bound cut it (`cut`). `false` says the page reaches the oldest line kept, and
+/// every entry down to there is in it (`before` is null).
+pub fn older_page(found: u64, n: u64, cut: bool) -> (r: bool)
+    ensures
+        r <==> (cut || found > n),
+{
+    if cfg!(feature = "mut_page_older_when_full") {
+        return cut || found >= n;
+    }
+    if cfg!(feature = "mut_page_never_older") {
+        return cut;
+    }
+    cut || found > n
+}
+
+/// LG24: the mark of a read `since` a time: it says every entry before that time was given, so the time itself
+/// is included.
+pub fn time_floor(since: u64) -> (r: Key)
+    requires
+        since > 0,
+    ensures
+        forall|k: Key| !(#[trigger] key_lt(r, k)) <==> k.time < since,
+{
+    if cfg!(feature = "mut_since_excludes_its_time") {
+        return Key { time: since, job: u64::MAX, pos: u64::MAX, rank: u8::MAX };
+    }
+    Key { time: since - 1, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
+}
+
+/// LG24: the key a read `until` a time stops at: it gives what sorts before it, so the time itself is excluded.
+pub fn time_ceil(until: u64) -> (r: Key)
+    ensures
+        forall|k: Key| #[trigger] key_lt(k, r) <==> k.time < until,
+{
+    if cfg!(feature = "mut_until_includes_its_time") {
+        return Key { time: until, job: u64::MAX, pos: u64::MAX, rank: u8::MAX };
+    }
+    Key { time: until, job: 0, pos: 0, rank: STARTED }
+}
+
+/// LG24, LG22: whether a read gives an entry at `k`: it is past `floor` ([`time_floor`]; everything is past the
+/// zero key) and before `ceil` ([`time_ceil`], [`page_ceil`]), when there is one.
+pub fn in_span(k: &Key, floor: &Key, ceil: Option<Key>) -> (r: bool)
+    ensures
+        r <==> (key_lt(*floor, *k) && (ceil matches Some(c) ==> key_lt(*k, c))),
+{
+    if !merge_lt(floor, k) {
+        return false;
+    }
+    match ceil {
+        Some(c) => merge_lt(k, &c) || cfg!(feature = "mut_span_ignores_ceil"),
+        None => true,
+    }
+}
+
+/// `r` is where a read since `ns` begins, `i` being the first entry at or after `ns` (or the count).
+pub open spec fn index_first(s: Seq<(u64, u64)>, ns: u64, i: int, r: u64) -> bool {
+    &&& 0 <= i <= s.len()
+    &&& forall|j: int| 0 <= j < i ==> (#[trigger] s[j]).1 < ns
+    &&& i < s.len() ==> s[i].1 >= ns
+    &&& r == (if i == s.len() {
+        u64::MAX
+    } else if i == 0 {
+        0u64
+    } else {
+        s[i].0
+    })
+}
+
+/// LG25: where in a run's output a read `since` a time begins, from its time index: the offset of the first
+/// entry at or after `ns`. Every byte before it was read before `ns`, so none of it is scanned. 0 when the first
+/// entry is already at or after `ns` (nothing is skipped), `u64::MAX` when none is (only the run's end can be).
+pub fn index_from(entries: &[(u64, u64)], ns: u64) -> (r: u64)
+    requires
+        index_wf(entries@),
+    ensures
+        exists|i: int| #[trigger] index_first(entries@, ns, i, r),
+{
+    let mut i: usize = 0;
+    while i < entries.len() && entries[i].1 < ns
+        invariant
+            i <= entries@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).1 < ns,
+        decreases entries@.len() - i,
+    {
+        i += 1;
+    }
+    if cfg!(feature = "mut_since_jumps_too_far") && i < entries.len() && i + 1 < entries.len() {
+        return entries[i + 1].0;
+    }
+    let r = if i == entries.len() {
+        u64::MAX
+    } else if i == 0 {
+        0
+    } else {
+        entries[i].0
+    };
+    assert(index_first(entries@, ns, i as int, r));
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output a reader can no longer be given, its size unknown.
+// ---------------------------------------------------------------------------------------------
+
+/// LG28: whether a page back may give the line that begins at `start` of a stream whose run was still writing
+/// at the first answer, `cut` being where that answer's cursor reads on: what starts there or later is the
+/// cursor's, so no line comes both ways.
+pub fn page_holds(start: u64, cut: u64) -> (r: bool)
+    ensures
+        r <==> start < cut,
+{
+    if cfg!(feature = "mut_page_takes_open_line") {
+        return true;
+    }
+    start < cut
+}
+
+/// LG28: whether `before` must carry a run's offsets: a byte of it was not given (`pending`: a line still
+/// open), or it was read so lately that its next bytes may be timed as that read ([`INDEX_GAP_NS`]).
+pub fn page_cuts(pending: bool, last_read: u64, now: u64) -> (r: bool)
+    ensures
+        r <==> (pending || now - last_read < INDEX_GAP_NS),
+{
+    if cfg!(feature = "mut_page_forgets_open_line") {
+        return false;
+    }
+    pending || (now >= last_read && now - last_read < INDEX_GAP_NS) || now < last_read
+}
+
+/// LG26, LG26-live: whether a reader is owed a gap for a run that is gone (removed, or dropped by the
+/// retention): it was not done with it, having never given its end. One whose end was given had all of it.
+pub fn vanished_owes(exit_given: bool) -> (r: bool)
+    ensures
+        r <==> !exit_given,
+{
+    if cfg!(feature = "mut_vanished_run_silent") {
+        return false;
+    }
+    !exit_given
+}
+
+/// LG27: a reader past the end of a run's output begins again at the oldest byte held, `base`. It is owed a gap
+/// exactly when bytes were dropped before that; with `base` 0 it reads everything there is.
+pub fn rewind_owes(base: u64) -> (r: bool)
+    ensures
+        r <==> base > 0,
+{
+    if cfg!(feature = "mut_rewind_always_gaps") {
+        return true;
+    }
+    base > 0
 }
 
 /// The most runs a read holds a chunk of output of at once.
@@ -713,6 +879,430 @@ pub fn over_budget(loaded: usize) -> (r: bool)
         return false;
     }
     loaded >= LOADED_MAX
+}
+
+// ---------------------------------------------------------------------------------------------
+// A loss not yet told.
+// ---------------------------------------------------------------------------------------------
+
+/// LG37, LG37-live: where a cursor leaves a stream that would next give the line at `at`, `lost` being where
+/// output the reader has not yet said was lost begins. Never past it: a cursor past a gap not given would
+/// skip those bytes in silence; a resume from before it meets the loss again and says it.
+pub fn cursor_before_loss(at: u64, lost: Option<u64>) -> (r: u64)
+    ensures
+        r <= at,
+        lost matches Some(from) ==> r <= from && (r == at || r == from),
+        lost is None ==> r == at,
+{
+    if cfg!(feature = "mut_cursor_passes_an_untold_gap") {
+        return at;
+    }
+    match lost {
+        Some(from) if from < at => from,
+        _ => at,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines longer than a part.
+// ---------------------------------------------------------------------------------------------
+
+pub open spec fn continues(b: u8) -> bool {
+    0x80 <= b && b < 0xC0
+}
+
+/// The bytes of the UTF-8 character `b` begins.
+pub open spec fn width(b: u8) -> int {
+    if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+}
+
+/// `text[at..max]` is the start of a character that goes on past `max`.
+pub open spec fn splits(text: Seq<u8>, at: int, max: int) -> bool {
+    &&& !continues(text[at])
+    &&& width(text[at]) > max - at
+    &&& forall|i: int| at < i <= max ==> #[trigger] continues(text[i])
+}
+
+/// LG35: where the first part of `text`, which is longer than `max`, ends: before a character `max` would
+/// split (at most three bytes back), else at `max`, as bytes that are no character are cut.
+pub fn part_end(text: &[u8], max: usize) -> (r: usize)
+    requires
+        4 <= max < text@.len(),
+    ensures
+        max - 3 <= r <= max,
+        r < max ==> splits(text@, r as int, max as int),
+        r == max ==> forall|at: int| max - 3 <= at < max ==> !#[trigger] splits(text@, at, max as int),
+{
+    if cfg!(feature = "mut_part_cuts_a_character") {
+        return max;
+    }
+    let mut at = max;
+    while at > max - 3 && text[at] >= 0x80 && text[at] < 0xC0
+        invariant
+            max - 3 <= at <= max,
+            4 <= max < text@.len(),
+            forall|i: int| at < i <= max ==> #[trigger] continues(text@[i]),
+        decreases at,
+    {
+        at -= 1;
+    }
+    let lead = text[at];
+    let wide: usize = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 };
+    if at < max && !(lead >= 0x80 && lead < 0xC0) && wide > max - at {
+        at
+    } else {
+        proof {
+            assert forall|p: int| max - 3 <= p < max implies !#[trigger] splits(text@, p, max as int) by {
+                if splits(text@, p, max as int) {
+                    if p < at {
+                        assert(continues(text@[at as int]));
+                    } else if p > at {
+                        assert(continues(text@[p]));
+                    }
+                }
+            }
+        }
+        max
+    }
+}
+
+/// The longest line judged whole: matched by a query, and read for its level and message.
+pub const LINE_MAX: u64 = 1048576;
+
+/// What a line longer than a part is to a reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineIs {
+    /// All of it is there: it is judged, and every part goes by that.
+    Whole,
+    /// It may still grow: a search gives none of it yet.
+    Unfinished,
+    /// Past [`LINE_MAX`]: not searched, and given saying so.
+    TooLong,
+}
+
+/// LG36, LG36-live: what a line is, `len` being its bytes so far and `ended` whether no more can come (its
+/// newline was read, or its job ended).
+pub fn line_is(len: u64, ended: bool) -> (r: LineIs)
+    ensures
+        r == LineIs::TooLong <==> len > LINE_MAX,
+        r == LineIs::Whole <==> (len <= LINE_MAX && ended),
+        r == LineIs::Unfinished <==> (len <= LINE_MAX && !ended),
+{
+    if len > LINE_MAX && !cfg!(feature = "mut_long_line_unbounded") {
+        return LineIs::TooLong;
+    }
+    if ended || cfg!(feature = "mut_long_line_judged_early") {
+        LineIs::Whole
+    } else {
+        LineIs::Unfinished
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A search's time budget.
+// ---------------------------------------------------------------------------------------------
+
+/// LG29, LG29-live: whether a search ends its answer here. `spent`: its time budget is used up. `progressed`:
+/// the cursor it would give is past the one it was given (an entry was given, or a run's offset moved), so
+/// asking again does not do the same work again. `dropped`: a finished run read part of the way does not fit
+/// in the cursor ([`cursor_lists`]), so it would be read from its start again. `rescanning`: a run
+/// resumed from the mark is still in the part the mark says was given, which no cursor can name.
+///
+/// - LG29: it never stops without progress or over progress a cursor cannot keep, so repeating always ends.
+/// - LG29-live: with the budget spent and none of those in the way, it stops.
+pub fn search_stops(spent: bool, progressed: bool, dropped: bool, rescanning: bool) -> (r: bool)
+    ensures
+        r <==> (spent && progressed && !dropped && !rescanning),
+{
+    if cfg!(feature = "mut_search_stops_unprogressed") {
+        return spent && !dropped && !rescanning;
+    }
+    if cfg!(feature = "mut_search_stop_drops_runs") {
+        return spent && progressed && !rescanning;
+    }
+    if cfg!(feature = "mut_search_stop_mid_rescan") {
+        return spent && progressed && !dropped;
+    }
+    if cfg!(feature = "mut_search_never_stops") {
+        return false;
+    }
+    spent && progressed && !dropped && !rescanning
+}
+
+/// Why an answer ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnswerEnd {
+    /// Everything there is to give was given.
+    Drained,
+    /// It holds as many lines as were asked for.
+    Limit,
+    /// The search's time budget ran out.
+    Budget,
+    /// It holds as many bytes as one answer may.
+    Bytes,
+}
+
+/// LG30: whether an answer says there is more (and its cursor is where to go on from): every one that did not
+/// give everything there is, whatever it holds, none of its entries being a line included.
+pub fn answer_more(end: AnswerEnd) -> (r: bool)
+    ensures
+        r <==> end != AnswerEnd::Drained,
+{
+    match end {
+        AnswerEnd::Drained => false,
+        AnswerEnd::Budget => !cfg!(feature = "mut_search_stop_not_more"),
+        AnswerEnd::Limit | AnswerEnd::Bytes => true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A page back with context.
+// ---------------------------------------------------------------------------------------------
+
+/// LG33, LG33-live: whether a line is read for a page back. One before the page's end always is; one `past` it
+/// is no match of this page, and is read only while context is `owed` to one. So a page's matches come with
+/// all their context, and nothing else of the newer pages does.
+pub fn page_reads(past: bool, owed: u64) -> (r: bool)
+    ensures
+        r <==> (!past || owed > 0),
+{
+    if cfg!(feature = "mut_page_drops_context") {
+        return !past;
+    }
+    !past || owed > 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context: the lines around a match, of its own run and stream.
+// ---------------------------------------------------------------------------------------------
+
+/// What is done with a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextStep {
+    /// A match: the held lines are given, then it.
+    Open,
+    /// It follows a match closely enough: given now.
+    Give,
+    /// Held, as one that may come to precede a match.
+    Hold,
+}
+
+pub open spec fn context_spec(opens: bool, owed: u64, n: u64) -> (ContextStep, u64) {
+    if opens {
+        (ContextStep::Open, n)
+    } else if owed > 0 {
+        (ContextStep::Give, (owed - 1) as u64)
+    } else {
+        (ContextStep::Hold, 0)
+    }
+}
+
+/// LG31: the next line of a stream, `opens` when it matches, `owed` the lines still to give after the last
+/// match, `n` the context asked for. It answers what to do with the line and what is owed after it. Over a
+/// whole stream this gives exactly the lines within `n` of a match, each once, in order
+/// ([`lemma_context_exact`]).
+pub fn context_step(opens: bool, owed: u64, n: u64) -> (r: (ContextStep, u64))
+    ensures
+        r == context_spec(opens, owed, n),
+{
+    if opens {
+        if cfg!(feature = "mut_context_after_one_more") && n < u64::MAX {
+            return (ContextStep::Open, n + 1);
+        }
+        return (ContextStep::Open, n);
+    }
+    if owed > 0 {
+        if cfg!(feature = "mut_context_drops_after") {
+            return (ContextStep::Hold, owed - 1);
+        }
+        return (ContextStep::Give, owed - 1);
+    }
+    (ContextStep::Hold, 0)
+}
+
+/// LG34, LG34-live: whether a line a match brings is still to give. `own`: the cursor's mark says an entry at
+/// its place was given; `brought`: the same of the line that brought it (the match, or the line itself after
+/// one). `by_tail`: the mark is where a tail begins, not what a reader was given, so a match it has not given
+/// brings every line, those before the mark too. Else the mark is what was given, and each line goes by its own
+/// place: a run read again from its start gives exactly what it had not.
+pub fn window_owes(by_tail: bool, brought: bool, own: bool) -> (r: bool)
+    ensures
+        r <==> (if by_tail { !brought } else { !own }),
+{
+    if cfg!(feature = "mut_context_lead_by_own_place") {
+        return !own;
+    }
+    if by_tail { !brought } else { !own }
+}
+
+/// The most text of held lines of one stream of one run, in bytes. Above a part of a long line, so the line
+/// just before a match is always held.
+pub const CONTEXT_BYTES: u64 = 262144;
+
+/// LG32, LG32-live: whether a held line that `newer` held lines follow stays, `bytes` being its text and
+/// theirs: fewer than `n` lines are newer and the text is within [`CONTEXT_BYTES`].
+pub fn context_keeps(newer: u64, bytes: u64, n: u64) -> (r: bool)
+    ensures
+        r <==> (newer < n && bytes <= CONTEXT_BYTES),
+{
+    if cfg!(feature = "mut_context_keeps_one_less") {
+        return n > 0 && newer < n - 1 && bytes <= CONTEXT_BYTES;
+    }
+    if cfg!(feature = "mut_context_ignores_bytes") {
+        return newer < n;
+    }
+    newer < n && bytes <= CONTEXT_BYTES
+}
+
+/// A stream of matches and misses read through [`context_step`], the held lines cut to `n` (bytes aside), as
+/// line numbers: the lines still owed, those held and those given.
+pub struct ContextState {
+    pub owed: u64,
+    pub held: Seq<int>,
+    pub given: Seq<int>,
+}
+
+/// The state after lines `[from, len)` of `m`, read with `owed` lines still to give and nothing held: a read
+/// from the start of the stream (`from` 0, `owed` 0), or one resumed from a cursor.
+pub open spec fn context_run(m: Seq<bool>, from: int, len: int, n: u64, owed: u64) -> ContextState
+    decreases len - from,
+{
+    if len <= from {
+        ContextState { owed, held: Seq::empty(), given: Seq::empty() }
+    } else {
+        let s = context_run(m, from, len - 1, n, owed);
+        let i = len - 1;
+        let (step, after) = context_spec(m[i], s.owed, n);
+        match step {
+            ContextStep::Open => ContextState { owed: after, held: Seq::empty(), given: (s.given + s.held).push(i) },
+            ContextStep::Give => ContextState { owed: after, held: s.held, given: s.given.push(i) },
+            ContextStep::Hold => {
+                let h = s.held.push(i);
+                let cut = if h.len() > n { h.len() - n } else { 0 };
+                ContextState { owed: after, held: h.subrange(cut, h.len() as int), given: s.given }
+            },
+        }
+    }
+}
+
+/// `owed` is what the matches before line `at` leave to give.
+pub open spec fn owed_right(m: Seq<bool>, at: int, n: u64, owed: u64) -> bool {
+    &&& owed <= n
+    &&& forall|j: int| 0 <= j < at && #[trigger] m[j] ==> at - j >= n + 1 - owed
+    &&& owed > 0 ==> at - (n + 1 - owed) >= 0 && m[at - (n + 1 - owed)]
+}
+
+/// Whether line `i` is within `n` of a match among the first `len` lines.
+pub open spec fn context_wants(m: Seq<bool>, len: int, n: u64, i: int) -> bool {
+    exists|j: int| 0 <= j < len && #[trigger] m[j] && i - j <= n && j - i <= n
+}
+
+pub open spec fn context_inv(m: Seq<bool>, from: int, len: int, n: u64, s: ContextState) -> bool {
+    let h = s.held.len() as int;
+    &&& owed_right(m, len, n, s.owed)
+    // The held lines are the newest, and there are none while lines are owed.
+    &&& h <= n && h <= len - from
+    &&& forall|k: int| 0 <= k < h ==> #[trigger] s.held[k] == len - h + k
+    &&& s.owed > 0 ==> h == 0
+    // Given lines rise, so none twice, and none of them is held.
+    &&& forall|a: int| 0 <= a < s.given.len() ==> from <= #[trigger] s.given[a] < len - h
+    &&& forall|a: int, b: int| 0 <= a < b < s.given.len() ==> #[trigger] s.given[a] < #[trigger] s.given[b]
+    // Given are exactly the lines a match reaches, so none is skipped.
+    &&& forall|i: int| from <= i < len ==> (#[trigger] s.given.contains(i) <==> context_wants(m, len, n, i))
+    // A line let go of is too old for any later match.
+    &&& forall|i: int| from <= i < len - h && !#[trigger] s.given.contains(i) ==> len - i > n
+}
+
+/// LG31: from the start of a stream, or resumed at any line with what is owed there, the lines given are exactly
+/// those within `n` of a match, each once, in order; and the lines held are the newest, not yet given.
+pub proof fn lemma_context_exact(m: Seq<bool>, from: int, len: int, n: u64, owed: u64)
+    requires
+        0 <= from <= len <= m.len(),
+        owed_right(m, from, n, owed),
+    ensures
+        context_inv(m, from, len, n, context_run(m, from, len, n, owed)),
+    decreases len - from,
+{
+    if len > from {
+        lemma_context_exact(m, from, len - 1, n, owed);
+        let s = context_run(m, from, len - 1, n, owed);
+        let r = context_run(m, from, len, n, owed);
+        let i = len - 1;
+        let h = s.held.len() as int;
+        // A new match adds the lines within `n` before it, and itself; anything else adds none but itself
+        // where it is owed.
+        assert forall|k: int| from <= k < len implies (context_wants(m, len, n, k) <==> (context_wants(m, len - 1, n, k)
+            || (m[i] && i - k <= n) || (k == i && s.owed > 0))) by {
+            if context_wants(m, len - 1, n, k) {
+                let j = choose|j: int| 0 <= j < len - 1 && #[trigger] m[j] && k - j <= n && j - k <= n;
+                assert(m[j]);
+            }
+            if m[i] && i - k <= n {
+                assert(m[i]);
+            }
+            if k == i && s.owed > 0 {
+                assert(m[len - 1 - (n + 1 - s.owed)]);
+            }
+            if context_wants(m, len, n, k) {
+                let j = choose|j: int| 0 <= j < len && #[trigger] m[j] && k - j <= n && j - k <= n;
+                if j < len - 1 {
+                    assert(m[j]);
+                }
+            }
+        }
+        let (step, after) = context_spec(m[i], s.owed, n);
+        match step {
+            ContextStep::Open => {
+                let joined = s.given + s.held;
+                assert forall|a: int| 0 <= a < r.given.len() implies #[trigger] r.given[a] == (if a < s.given.len() {
+                    s.given[a]
+                } else if a < joined.len() {
+                    len - 1 - h + (a - s.given.len())
+                } else {
+                    i
+                }) by {
+                    if s.given.len() <= a < joined.len() {
+                        assert(s.held[a - s.given.len()] == len - 1 - h + (a - s.given.len()));
+                    }
+                }
+                assert forall|k: int| #[trigger] r.given.contains(k) <==> (s.given.contains(k) || (len - 1 - h <= k < len)) by {
+                    if r.given.contains(k) {
+                        let a = choose|a: int| 0 <= a < r.given.len() && r.given[a] == k;
+                        if a < s.given.len() {
+                            assert(s.given[a] == k);
+                        }
+                    }
+                    if s.given.contains(k) {
+                        let a = choose|a: int| 0 <= a < s.given.len() && s.given[a] == k;
+                        assert(r.given[a] == k);
+                    }
+                    if len - 1 - h <= k < len {
+                        assert(r.given[s.given.len() + (k - (len - 1 - h))] == k);
+                    }
+                }
+            },
+            ContextStep::Give => {
+                assert forall|k: int| #[trigger] r.given.contains(k) <==> (s.given.contains(k) || k == i) by {
+                    if r.given.contains(k) {
+                        let a = choose|a: int| 0 <= a < r.given.len() && r.given[a] == k;
+                        if a < s.given.len() {
+                            assert(s.given[a] == k);
+                        }
+                    }
+                    if s.given.contains(k) {
+                        let a = choose|a: int| 0 <= a < s.given.len() && s.given[a] == k;
+                        assert(r.given[a] == k);
+                    }
+                    if k == i {
+                        assert(r.given[s.given.len() as int] == k);
+                    }
+                }
+            },
+            ContextStep::Hold => {
+                assert(r.given =~= s.given);
+            },
+        }
+    }
 }
 
 } // verus!

@@ -1048,7 +1048,7 @@ async fn routed(
     }
     // The REST surface: one prefix check on the RPC's path. Everything else is the RPC, unchanged.
     if crate::rest::is_rest(parts.uri.path(), &parts.method) {
-        return crate::rest::route(ctx, parts, body, checked, retiring).await;
+        return crate::rest::route(ctx, parts, body, checked, retiring, hold).await;
     }
     if parts.method != Method::POST {
         return error_response(405, "POST an exec request");

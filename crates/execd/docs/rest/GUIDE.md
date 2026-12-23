@@ -434,7 +434,7 @@ HTTP/1.1 400 Bad Request
 ## Read a scope's logs
 
 `GET /v1/logs` reads the output of the scope's jobs as one list of `entries` in time order. Resume with the answer's
-`cursor`: every entry comes once, none twice, none skipped.
+`cursor`: every entry comes once, none twice, none skipped. With no parameters it is the newest 100 lines.
 
 ```sh
 c "$H/v1/logs?scope=s&job=web&limit=100"
@@ -448,15 +448,16 @@ c "$H/v1/logs?scope=s&job=web&limit=100"
 ```
 
 `type` is `line`, `started`, `exited` (with `code`, and `signal` when one killed it) or `gap` (with `bytes`, how much
-was dropped before the next line). A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
+was dropped before the next line; output the retention dropped has its exact size. Only a run deleted, or removed from
+the job table, while you were partway through it is a `gap` with no `bytes`: how much it held is no longer known). A run that had finished and is removed before you reached it is not announced. A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
 identifies the line. A line over 64 KiB comes as parts, each with its own `offset`, all but the last with
-`"partial":true`. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
+`"partial":true`; a part ends between characters. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
 not kept, so it is not here.
 
-`job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `contains` select. `limit` counts lines,
-1000 by default and at most 10000; `more:true` means the answer stopped early, so read again from `cursor`. `follow_ms=N`
-waits up to N ms (at most 60000) for the next entry; with nothing it answers empty and the cursor you sent. A `cursor` belongs to its
-query: send it with the same `scope` or `all_scopes`, `job`s (in any order), `run`, `stream` and `contains` (`limit` and
+`job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `query` select. `limit` counts lines,
+oldest first, 1000 by default with `cursor` or `since` and at most 10000; `more:true` means the answer stopped early, so read again from `cursor`. `follow_ms=N`
+is the same read, and only when that has nothing waits up to N ms (at most 60000) for the next entry; with nothing it answers empty and the cursor you sent. A `cursor` belongs to its
+query: send it with the same `scope` or `all_scopes`, `job`s (in any order), `run`, `stream`, `query` and `context` (`limit` and
 `follow_ms` may differ). With other filters it is `400 cursor_query_mismatch`: start again without it. One that is not a
 position of these jobs is `409 conflict` (or `400` if it is not one this route gave).
 
@@ -467,12 +468,77 @@ skips it.
 
 `tail=N` (1 to 10000) answers the newest N lines, the entries among them (up to now), and a cursor after them: the first
 read of a log view. With fewer than N lines it is everything kept. It gives at most 4 MiB of line text; when that cuts
-it short, `more` is true and `before` says where the answer begins (no parameter takes it yet). It takes neither `cursor`
-nor `limit`.
+it short, `more` is true. It takes neither `cursor` nor `limit`.
 
 ```sh
 c "$H/v1/logs?scope=s&job=web&tail=200"
 ```
+
+### Scroll back
+
+A read with no `cursor` says `before`. Give it back to get the page before it: `tail` lines (100 by default), with a
+new `before`, until it is `null` and nothing older is kept. Every kept line comes once. Output dropped at the oldest end
+is one `gap` in the last page. A line a program had not finished at your first answer comes from the cursor, not from a page. A page has a `null` `cursor`: to read on, use the `cursor` of your first answer. With `query`,
+a page is the matches before that place; with `context`, each comes with all its lines, so two pages can share a
+line (tell lines apart by `job`, `run`, `stream` and `offset`). A page too big for one answer says `more: true` and a `cursor` that gives the rest.
+
+```sh
+c "$H/v1/logs?scope=s&job=web&before=$BEFORE"
+```
+
+### A time range
+
+`since` and `until` take how long ago (`30s`, `10m`, `2h`, `7d`) or an RFC 3339 time. `since` is included and `until`
+is not, so two ranges that meet share no entry and miss none. `since` reads oldest first; add `tail` for the newest
+inside the range. A relative time is fixed by the first request and carried by its `cursor` and `before`: you may send
+`since` and `until` again with them, and the carried times win.
+
+```sh
+c "$H/v1/logs?scope=s&since=10m&until=5m"
+```
+
+### Follow
+
+`follow=true` keeps the connection open and answers NDJSON: one entry a line, `{"cursor":".."}` after each batch, which
+covers everything before it, and `{}` as the heartbeat (every `Keepalive-Ping-Interval` seconds). `{"error":".."}` ends
+it. It starts from `cursor`, `since` or `tail`. With `until` it ends once that time has passed and everything before it
+was given: the last frame is `{"cursor":"..","end":true}`. After a cut, connect again with the last
+`cursor`, with or without the rest of the first request: the cursor wins over `since` and `tail`. A client that reads
+slowly is waited for; lines the job dropped meanwhile come as a `gap`. A follower that has caught up does not keep the
+sandbox awake.
+
+```sh
+c -N "$H/v1/logs?scope=s&follow=true&tail=20"
+```
+
+### Search
+
+```sh
+c -G "$H/v1/logs" -d scope=s --data-urlencode 'query=level:>=warn status:>=500 -path:/health' -d context=3
+```
+
+A word or `"phrase"` is found anywhere in the line, any case. `field:value` reads a JSON line's field (`level:error`,
+`status:>=500`, `user.plan:pro`, `duration_ms:[500 TO *]`), `/regex/` matches as written, a space or `AND` is both,
+`OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A mistake is `400` with what was expected:
+`missing keyword TO at character 11`, the character named where it is known. A JSON line's entry also says its `level` and `message`.
+
+`query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
+matched whole, and all its parts are given or none; its `level` is on every part and its `message` (up to 64 KiB) on
+the first. While it is still being written a search gives none of it. A line over 1 MiB is not searched: its parts are
+given whatever you ask, each with `"unsearched":true`.
+
+Searches run one at a time in a sandbox: another waits its turn, and one that waited too long is `503 search_busy`
+(send it again). A search stops when its caller leaves.
+
+A search reads for a limited time per answer. Out of time it answers `more: true` and a `cursor`, perhaps with no
+entry: read again from it until `more` is false. All the answers together hold every entry of the full result, once. A tail out of time
+answers the matches it found, `more: true` and `before`: give it back to search on from where it got to.
+
+`context=N` (at most 50) adds the N lines before and after each match, of the same run and stream; windows merge and a
+line comes once. Matching lines say `"match": true`. A line before a match can be older than entries already given, and
+comes with its own `t`. `context_cut: true` on a match says the lines before it were over 256 KiB and fewer are given.
+With `context`, `limit` counts every line and `tail` counts matches; a tail over 8 MiB answers `more: true`, and its
+`cursor` gives the rest.
 
 `all_scopes=true` (no `scope`) reads every scope's jobs, each entry carrying its `scope`. It is `403` unless the
 embedder's `log_grant` allows this request.

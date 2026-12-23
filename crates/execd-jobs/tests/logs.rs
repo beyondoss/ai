@@ -5,11 +5,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, EXITED, GAP, HINTS, INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE,
-    LOADED_MAX, NameStart, STARTED, TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by,
-    gap_cuts, given, index_cover, index_load, index_push, item_time, log_stamp, mark_advance,
-    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, over_budget, retain_admit,
-    tail_holds, tail_reads, tail_start,
+    AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
+    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX, LineIs,
+    NameStart, STARTED, TAIL_BYTES, answer_more, by_mark, context_keeps, context_step,
+    cursor_before_loss, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span,
+    index_cover, index_from, index_load, index_push, item_time, line_is, log_stamp, mark_advance,
+    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
+    page_ceil, page_cuts, page_holds, page_reads, part_end, retain_admit, rewind_owes,
+    search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
+    window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -293,23 +297,38 @@ fn p1_a_cursor_leaves_out_only_what_the_mark_answers_for() {
 }
 
 /// LG17, `mut_cursor_lists_done`: of a thousand finished runs read to the end none is named, and of a thousand
-/// read part of the way at most `HINTS`.
+/// read part of the way only as many as fit under `CURSOR_CHARS` (`mut_cursor_hints_unbounded`).
 #[test]
 fn p11_a_cursor_names_a_bounded_number_of_finished_runs() {
     let mark = key(10, 0, 0, LINE);
-    let named = |next: Option<Key>, partial: bool| {
-        let mut hints = 0;
-        (0..1000)
+    let named = |next: Option<Key>, partial: bool, cost: u64| {
+        let mut used = 100;
+        let n = (0..1000)
             .filter(|_| {
-                let l = cursor_lists(true, true, next, mark, partial, hints);
-                hints += u64::from(l);
+                let l = cursor_lists(true, true, next, mark, partial, used, cost);
+                used += if l { cost } else { 0 };
                 l
             })
-            .count() as u64
+            .count() as u64;
+        (n, used)
     };
-    assert_eq!(named(None, true), 0);
-    assert_eq!(named(Some(key(11, 1, 0, LINE)), false), 0);
-    assert_eq!(named(Some(key(11, 1, 0, LINE)), true), HINTS);
+    assert_eq!(named(None, true, 100).0, 0);
+    assert_eq!(named(Some(key(11, 1, 0, LINE)), false, 100).0, 0);
+    for cost in [1, 45, 150, 2000] {
+        let (n, used) = named(Some(key(11, 1, 0, LINE)), true, cost);
+        assert_eq!(n, ((CURSOR_BYTES - 100) / cost).min(1000), "as many as fit");
+        assert!((4 * used).div_ceil(3) < CURSOR_CHARS);
+    }
+}
+
+/// LG28, `mut_page_takes_open_line`, `mut_page_forgets_open_line`.
+#[test]
+fn p5_a_page_leaves_a_line_still_open_to_the_cursor() {
+    assert!(page_holds(9, 10));
+    assert!(!page_holds(10, 10));
+    assert!(page_cuts(true, 0, u64::MAX));
+    assert!(page_cuts(false, 100, 100 + INDEX_GAP_NS - 1));
+    assert!(!page_cuts(false, 100, 100 + INDEX_GAP_NS));
 }
 
 /// LG18, LG19, `mut_tail_stops_when_full`, `mut_tail_start_past_oldest`.
@@ -321,7 +340,77 @@ fn p4_a_tail_reads_every_run_that_could_be_newer_and_starts_at_its_oldest_line()
     assert!(!tail_reads(true, oldest, key(9, 1, 0, LINE)));
     let mark = tail_start(oldest);
     assert!(!given(&oldest, &mark));
+    assert!(!given(&key(10, 2, 40, GAP), &mark));
     assert!(given(&key(10, 2, 39, LINE), &mark));
+}
+
+/// LG22, `mut_page_loses_the_gap`: every entry is either in the page back from a line or in the read from it.
+#[test]
+fn p5_a_page_back_and_the_read_from_it_partition_the_entries() {
+    let oldest = key(10, 2, 40, LINE);
+    let (mark, ceil) = (tail_start(oldest), page_ceil(oldest));
+    for k in [
+        key(10, 2, 39, LINE),
+        key(10, 2, 40, STARTED),
+        key(10, 2, 40, GAP),
+        oldest,
+        key(10, 2, 40, EXITED),
+        key(10, 3, 0, STARTED),
+    ] {
+        assert_eq!(
+            in_span(&k, &key(0, 0, 0, STARTED), Some(ceil)),
+            given(&k, &mark),
+            "{k:?}"
+        );
+    }
+}
+
+/// LG23, `mut_page_older_when_full`, `mut_page_never_older`.
+#[test]
+fn p5_a_page_says_there_is_an_older_one_only_when_there_is() {
+    assert!(!older_page(0, 5, false));
+    assert!(!older_page(5, 5, false));
+    assert!(older_page(6, 5, false));
+    assert!(older_page(2, 5, true));
+}
+
+/// LG24, `mut_since_excludes_its_time`, `mut_until_includes_its_time`, `mut_span_ignores_ceil`: the edges.
+#[test]
+fn p6_since_is_in_a_range_and_until_is_not() {
+    let (a, b, c) = (100, 200, 300);
+    let holds = |k: &Key, since, until| in_span(k, &time_floor(since), Some(time_ceil(until)));
+    for k in [
+        key(99, u64::MAX, u64::MAX, EXITED),
+        key(100, 0, 0, STARTED),
+        key(199, u64::MAX, u64::MAX, EXITED),
+        key(200, 0, 0, STARTED),
+        key(299, 1, 0, LINE),
+        key(300, 0, 0, STARTED),
+    ] {
+        assert_eq!(holds(&k, a, b), (a..b).contains(&k.time), "{k:?}");
+        assert_eq!(holds(&k, b, c), (b..c).contains(&k.time), "{k:?}");
+    }
+}
+
+/// LG25, `mut_since_jumps_too_far`: nothing read at or after the time is before the offset.
+#[test]
+fn p6_a_read_since_a_time_begins_at_or_before_it() {
+    let entries = [(0, 10), (50, 20), (90, 30), (120, 40)];
+    assert_eq!(index_from(&entries, 5), 0);
+    assert_eq!(index_from(&entries, 10), 0);
+    assert_eq!(index_from(&entries, 11), 50);
+    assert_eq!(index_from(&entries, 30), 90);
+    assert_eq!(index_from(&entries, 41), u64::MAX);
+    assert_eq!(index_from(&[], 1), u64::MAX);
+}
+
+/// LG26, LG27, `mut_vanished_run_silent`, `mut_rewind_always_gaps`.
+#[test]
+fn p3_a_gap_of_unknown_size_is_owed_only_when_something_was_lost() {
+    assert!(vanished_owes(false));
+    assert!(!vanished_owes(true));
+    assert!(rewind_owes(1));
+    assert!(!rewind_owes(0));
 }
 
 /// LG20, `mut_read_holds_every_run`.
@@ -379,4 +468,111 @@ fn p1_a_run_with_no_trusted_times_is_never_resumed_by_time() {
     assert!(!by_mark(5, 5, false));
     assert!(!may_omit(true, false, None, mark));
     assert!(!may_omit(true, false, Some(key(11, 1, 0, LINE)), mark));
+}
+
+#[test]
+fn a_search_stops_only_when_it_got_somewhere_a_cursor_keeps() {
+    assert!(search_stops(true, true, false, false));
+    assert!(!search_stops(false, true, false, false));
+    assert!(
+        !search_stops(true, false, false, false),
+        "asking on would not end"
+    );
+    assert!(!search_stops(true, true, true, false));
+    assert!(!search_stops(true, true, false, true));
+}
+
+#[test]
+fn every_answer_ended_early_says_more() {
+    assert!(!answer_more(AnswerEnd::Drained));
+    for end in [AnswerEnd::Limit, AnswerEnd::Budget, AnswerEnd::Bytes] {
+        assert!(answer_more(end), "{end:?}");
+    }
+}
+
+/// The lines `context_step` gives over `matches`, the held ones cut by `context_keeps`.
+fn with_context(matches: &[bool], n: u64) -> Vec<usize> {
+    let (mut held, mut given, mut owed) = (Vec::new(), Vec::new(), 0);
+    for (i, &m) in matches.iter().enumerate() {
+        let (step, after) = context_step(m, owed, n);
+        owed = after;
+        match step {
+            ContextStep::Open => {
+                given.append(&mut held);
+                given.push(i);
+            }
+            ContextStep::Give => given.push(i),
+            ContextStep::Hold => {
+                held.push(i);
+                while !held.is_empty() && !context_keeps(held.len() as u64 - 1, 1, n) {
+                    held.remove(0);
+                }
+            }
+        }
+    }
+    given
+}
+
+/// Every stream of up to 10 lines and every context up to 3: exactly the lines near a match, each once.
+#[test]
+fn context_gives_the_lines_near_a_match_once_each() {
+    for len in 0..=10usize {
+        for bits in 0..1u32 << len {
+            let m: Vec<bool> = (0..len).map(|i| bits >> i & 1 == 1).collect();
+            for n in 0..=3usize {
+                let want: Vec<usize> = (0..len)
+                    .filter(|&i| (0..len).any(|j| m[j] && i.abs_diff(j) <= n))
+                    .collect();
+                assert_eq!(with_context(&m, n as u64), want, "{m:?} context {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn held_lines_are_bounded_in_bytes() {
+    assert!(context_keeps(0, CONTEXT_BYTES, 50));
+    assert!(!context_keeps(0, CONTEXT_BYTES + 1, 50));
+}
+
+/// `mut_page_drops_context`.
+#[test]
+fn a_page_reads_past_its_end_only_for_context_it_owes() {
+    assert!(page_reads(false, 0));
+    assert!(page_reads(true, 1));
+    assert!(!page_reads(true, 0));
+}
+
+/// `mut_context_lead_by_own_place`.
+#[test]
+fn a_line_before_a_match_is_owed_with_the_match() {
+    assert!(window_owes(true, false, true));
+    assert!(!window_owes(true, true, false));
+    assert!(window_owes(false, false, false));
+    assert!(!window_owes(false, false, true));
+}
+
+/// `mut_part_cuts_a_character`.
+#[test]
+fn a_part_ends_between_characters() {
+    let text = "ab\u{20ac}cd".as_bytes();
+    assert_eq!(part_end(text, 4), 2, "the euro sign is at 2..5");
+    assert_eq!(part_end(text, 5), 5);
+    assert_eq!(part_end(&[0x80; 9], 6), 6, "no character to keep whole");
+}
+
+/// `mut_long_line_unbounded`, `mut_long_line_judged_early`.
+#[test]
+fn a_long_line_is_judged_whole_up_to_its_cap() {
+    assert_eq!(line_is(LINE_MAX, true), LineIs::Whole);
+    assert_eq!(line_is(LINE_MAX + 1, true), LineIs::TooLong);
+    assert_eq!(line_is(LINE_MAX, false), LineIs::Unfinished);
+}
+
+/// `mut_cursor_passes_an_untold_gap`.
+#[test]
+fn a_cursor_stops_before_a_loss_it_has_not_told() {
+    assert_eq!(cursor_before_loss(500, Some(100)), 100);
+    assert_eq!(cursor_before_loss(50, Some(100)), 50);
+    assert_eq!(cursor_before_loss(500, None), 500);
 }

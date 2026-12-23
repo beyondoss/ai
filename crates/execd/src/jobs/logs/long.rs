@@ -1,0 +1,133 @@
+//! A line longer than a part: read whole from the ring, judged once, and let go of. Every part of it goes by that
+//! verdict. The decision is `execd_jobs::logs` ([`line_is`]).
+
+use super::super::output::{Guard, Output};
+use super::super::*;
+use super::lines::{PART_MAX, pieces};
+use super::source::CHUNK;
+use execd_jobs::logs::{LINE_MAX, LineIs, line_is};
+use logs_query::summarize;
+use tokio::sync::Mutex;
+
+/// One judgement at a time in the process, so what they hold is one line of [`LINE_MAX`], however many reads run.
+static ONE: Mutex<()> = Mutex::const_new(());
+
+/// The longest `level` carried to a line's other parts.
+const LEVEL_MAX: usize = 64;
+
+/// What the frame of a part of a long line says beside its text.
+pub(super) struct Said {
+    pub(super) level: Option<String>,
+    /// On the first part only.
+    pub(super) message: Option<String>,
+    /// The line was not searched: it is given whatever was asked.
+    pub(super) unsearched: bool,
+}
+
+/// What a long line is to a read.
+pub(super) struct Verdict {
+    /// The offset the line begins at.
+    pub(super) line: u64,
+    pub(super) matched: bool,
+    pub(super) unsearched: bool,
+    pub(super) level: Option<String>,
+}
+
+pub(super) enum Judged {
+    /// Judged, with the line's `message` for its first part.
+    Line(Verdict, Option<String>),
+    /// It may still grow, `len` bytes so far.
+    Unfinished { len: u64 },
+}
+
+/// The bytes of stream `s` from `line` up to its newline, or to [`LINE_MAX`] and a little past.
+struct Whole {
+    text: Vec<u8>,
+    ended: bool,
+    /// Some of it is no longer held, or could not be read.
+    lost: bool,
+}
+
+/// Judge the line of stream `s` that begins at `line`. `keep` is the query, over the line's time and its text.
+pub(super) async fn judge(
+    mut out: Guard,
+    cell: &JobCell,
+    s: usize,
+    line: u64,
+    time: impl Fn(&Output) -> u64,
+    keep: impl FnOnce(u64, &[u8]) -> bool,
+) -> (Guard, Judged) {
+    let shared = locked(cell).output.clone();
+    let one = ONE.lock().await;
+    let mut whole = Whole {
+        text: Vec::with_capacity(usize::try_from(LINE_MAX).unwrap_or(0) + CHUNK),
+        ended: false,
+        lost: line < out.ring.base,
+    };
+    let mut at = line;
+    let held = loop {
+        if whole.lost || whole.ended || whole.text.len() as u64 > LINE_MAX {
+            break Some(out);
+        }
+        if at >= out.ring.end() {
+            let j = locked(cell);
+            whole.ended = j.k.ended() && at >= j.out_end;
+            drop(j);
+            break Some(out);
+        }
+        let Some((guard, (from, data, ranges))) = output::read(out, at, CHUNK).await else {
+            whole.lost = true;
+            break None;
+        };
+        out = guard;
+        if from != at || data.is_empty() {
+            whole.lost = true;
+            break Some(out);
+        }
+        at = from + data.len() as u64;
+        pieces(from, data, &ranges, |stream, _, piece| {
+            if stream != s || whole.ended {
+                return;
+            }
+            let end = memchr::memchr(b'\n', &piece);
+            whole.ended = end.is_some();
+            whole
+                .text
+                .extend_from_slice(&piece[..end.unwrap_or(piece.len())]);
+        });
+        tokio::task::yield_now().await;
+    };
+    let len = whole.text.len() as u64;
+    let is = if whole.lost {
+        LineIs::TooLong
+    } else {
+        line_is(len, whole.ended)
+    };
+    let unsearched = |line| Verdict {
+        line,
+        matched: true,
+        unsearched: true,
+        level: None,
+    };
+    let judged = match (is, &held) {
+        (LineIs::Unfinished, _) => Judged::Unfinished { len },
+        (LineIs::Whole, Some(out)) => {
+            let said = summarize(&whole.text);
+            let verdict = Verdict {
+                line,
+                matched: keep(time(out), &whole.text),
+                unsearched: false,
+                level: said.level.filter(|l| l.len() <= LEVEL_MAX),
+            };
+            Judged::Line(verdict, said.message.filter(|m| m.len() <= PART_MAX))
+        }
+        _ => Judged::Line(unsearched(line), None),
+    };
+    drop((whole, one));
+    // Taken again only once the turn to judge is let go of: whoever holds this lock may be waiting for it.
+    let out = match held {
+        Some(out) => out,
+        None => shared.lock_owned().await,
+    };
+    (out, judged)
+}

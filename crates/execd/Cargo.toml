@@ -486,6 +486,7 @@ mut_retention_reaps_keyed = [] # a keyed job's entry, and its key's record (K8),
 mut_attach_registers_late = [] # an attach counts its stream after deciding to stream (the old order)
 mut_attach_ignores_removed = [] # an attach of a job taken after its lookup streams it anyway
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
+mut_logs_search_outlives_caller = [] # a search whose caller left reads on and keeps its turn
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
 mut_tail_keeps_one_more = [
   "beyond-execd-jobs/mut_tail_keeps_one_more",
@@ -517,6 +518,51 @@ mut_cursor_trusts_lost_times = [
 mut_cursor_lists_done = [
   "beyond-execd-jobs/mut_cursor_lists_done",
 ] # a cursor names every run (LG17)
+mut_search_stops_unprogressed = [
+  "beyond-execd-jobs/mut_search_stops_unprogressed",
+]
+mut_search_stop_drops_runs = [
+  "beyond-execd-jobs/mut_search_stop_drops_runs",
+]
+mut_search_stop_mid_rescan = [
+  "beyond-execd-jobs/mut_search_stop_mid_rescan",
+]
+mut_search_never_stops = [
+  "beyond-execd-jobs/mut_search_never_stops",
+]
+mut_search_stop_not_more = [
+  "beyond-execd-jobs/mut_search_stop_not_more",
+]
+mut_context_after_one_more = [
+  "beyond-execd-jobs/mut_context_after_one_more",
+]
+mut_context_drops_after = [
+  "beyond-execd-jobs/mut_context_drops_after",
+]
+mut_context_keeps_one_less = [
+  "beyond-execd-jobs/mut_context_keeps_one_less",
+]
+mut_context_ignores_bytes = [
+  "beyond-execd-jobs/mut_context_ignores_bytes",
+]
+mut_context_lead_by_own_place = [
+  "beyond-execd-jobs/mut_context_lead_by_own_place",
+] # LG34
+mut_cursor_passes_an_untold_gap = [
+  "beyond-execd-jobs/mut_cursor_passes_an_untold_gap",
+] # LG37
+mut_part_cuts_a_character = [
+  "beyond-execd-jobs/mut_part_cuts_a_character",
+] # LG35
+mut_long_line_unbounded = [
+  "beyond-execd-jobs/mut_long_line_unbounded",
+] # LG36
+mut_long_line_judged_early = [
+  "beyond-execd-jobs/mut_long_line_judged_early",
+] # LG36
+mut_page_drops_context = [
+  "beyond-execd-jobs/mut_page_drops_context",
+] # LG33
 mut_tail_stops_when_full = [
   "beyond-execd-jobs/mut_tail_stops_when_full",
 ] # a tail reads no further run once it has n lines (LG18)
@@ -664,6 +710,8 @@ beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
 beyond-execd-ring = { path = "../execd-ring", version = "0.1.0" }
 # The heartbeat, the one-shot's first answer and a job's signal scope (`execd::wire_kernel`), written inside `verus!`.
 beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
+# The log query language (`query=` of the `logs` op).
+beyond-logs-query = { path = "../logs-query", version = "0.1.0" }
 bytes.workspace = true
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }

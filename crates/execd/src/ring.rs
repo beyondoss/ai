@@ -21,6 +21,9 @@ use crate::spool;
 use crate::fault::{self, At, Who};
 pub(crate) use kernel::RANGES_MAX;
 
+/// What [`Ring::read`] answers: where the bytes start, the bytes, and their stderr ranges.
+pub type Window = (u64, Vec<u8>, Vec<(u64, u64)>);
+
 // The kernel's chunk is execd's frame, and its bits are one per byte.
 const _: () = assert!(kernel::CHUNK == FRAME_MAX && kernel::CHUNK == 8 * kernel::CHUNK_BITS);
 
@@ -194,6 +197,21 @@ impl Ring {
         let tail = ends_of(&self.tail, self.tail_e.as_deref())[s];
         std::iter::once(tail)
             .chain(self.ends.iter().rev().map(|e| e[s]))
+            .chain(std::iter::once(self.before[s]))
+            .find(|&e| e != NONE)
+            == Some(MID)
+    }
+
+    /// Whether stream `stderr`'s last byte before `at`, a chunk boundary this ring holds, is not a newline: the
+    /// stream is inside a line there. Answered from the chunks' ends, with no byte read.
+    pub fn mid_line_at(&self, at: u64, stderr: bool) -> bool {
+        let s = usize::from(stderr);
+        let chunks = usize::try_from(at.saturating_sub(self.base) / FRAME_MAX as u64).unwrap_or(0);
+        self.ends
+            .iter()
+            .take(chunks)
+            .rev()
+            .map(|e| e[s])
             .chain(std::iter::once(self.before[s]))
             .find(|&e| e != NONE)
             == Some(MID)
@@ -421,9 +439,24 @@ impl Ring {
             }
         }
         // Read and write: the tail writes the chunks, and a read serves them from the same
-        // descriptor while the job runs.
-        let Ok(pack) = spool::open_pack(&dir.join(PACK)) else {
-            return ring;
+        // descriptor while the job runs. Where that open is refused what the pack holds is still what it holds: it
+        // is read to be recovered, and the next chunk opens it again. Recovering nothing would have the restart
+        // start the output over and delete it.
+        let (pack, writes) = match spool::open_pack(&dir.join(PACK)) {
+            Ok(pack) => (pack, true),
+            Err(e) => {
+                crate::log_warn!(
+                    "cannot open a job's output for writing dir={}: {e}; what it holds is kept",
+                    dir.display()
+                );
+                match spool::open_pack_ro(&dir.join(PACK)) {
+                    Ok(pack) => (pack, false),
+                    Err(e) => {
+                        unreadable(&dir, e, &mut None);
+                        return ring;
+                    }
+                }
+            }
         };
         let frame = FRAME_MAX as u64;
         let len = pack.metadata().map(|m| m.len()).unwrap_or(0);
@@ -455,6 +488,11 @@ impl Ring {
         } else {
             end < floor && floor.is_multiple_of(frame)
         };
+        if outran && !writes {
+            // It cannot be cut, and a chunk written past it would leave its old strides to be read as this
+            // ring's after another restart: nothing of it is recovered.
+            return ring;
+        }
         if outran {
             // The pack stops short of the journal's first byte: a chunk the journal had advanced
             // past and the disk did not keep. Everything in the pack is behind it, so all of it is
@@ -471,7 +509,7 @@ impl Ring {
         // that never had one gives. Recovering which strides have any would cost a seek each.
         ring.bits = vec![1; files as usize];
         ring.made = true;
-        ring.pack = Some(pack);
+        ring.pack = writes.then_some(pack);
         ring
     }
 
@@ -880,7 +918,15 @@ impl Ring {
     /// Up to `max` bytes from `offset` (or from the oldest byte held, when that is later); where
     /// they start, and the absolute `(from, len)` ranges of them that came from stderr: ascending,
     /// disjoint, at most [`RANGES_MAX`] (the window is cut before the range that would exceed it).
-    pub fn read(&self, offset: u64, max: usize) -> (u64, Vec<u8>, Vec<(u64, u64)>) {
+    pub fn read(&self, offset: u64, max: usize) -> Window {
+        self.read_checked(offset, max).0
+    }
+
+    /// [`Self::read`], and why it is short when the disk refused: bytes that are still held and could not be
+    /// read, which a reader that must lose nothing is told. A file that is not there is not that: its bytes are
+    /// gone.
+    pub fn read_checked(&self, offset: u64, max: usize) -> (Window, Option<std::io::Error>) {
+        let mut failed = None;
         let (from, want) = kernel::window(offset, self.base, self.end(), max);
         let mut out = vec![0u8; want];
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -889,7 +935,7 @@ impl Ring {
         let idle: Option<File> = match self.layout {
             Layout::Pack if self.pack.is_none() && !self.in_memory(offset, max) => {
                 spool::open_pack_ro(&self.dir.join(PACK))
-                    .map_err(|e| unreadable(&self.dir, &e))
+                    .map_err(|e| unreadable(&self.dir, e, &mut failed))
                     .ok()
             }
             _ => None,
@@ -911,8 +957,10 @@ impl Ring {
                 match self.layout {
                     Layout::Pack => {
                         let Some(p) = pack else { break };
-                        let n = spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
-                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
+                        let n = fault::io(At::RingRead, Who::Path(&self.dir), || {
+                            spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
+                        })
+                        .unwrap_or_else(|e| unreadable(&self.dir, e, &mut failed));
                         if n == 0 {
                             break;
                         }
@@ -927,7 +975,7 @@ impl Ring {
                                     Ok(labels) => labels,
                                     // Bytes without their labels would read back as stdout: a gap.
                                     Err(e) => {
-                                        unreadable(&self.dir, &e);
+                                        unreadable(&self.dir, e, &mut failed);
                                         break;
                                     }
                                 };
@@ -935,8 +983,10 @@ impl Ring {
                         }
                     }
                     Layout::PerChunk => {
-                        let n = spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
-                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
+                        let n = fault::io(At::RingRead, Who::Path(&self.dir), || {
+                            spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
+                        })
+                        .unwrap_or_else(|e| unreadable(&self.dir, e, &mut failed));
                         if n == 0 {
                             break;
                         }
@@ -953,7 +1003,7 @@ impl Ring {
                             }
                             // Bytes without their labels would read back as stdout: a gap.
                             Err(e) => {
-                                unreadable(&self.dir, &e);
+                                unreadable(&self.dir, e, &mut failed);
                                 break;
                             }
                         };
@@ -975,7 +1025,7 @@ impl Ring {
             done += n;
         }
         out.truncate(done);
-        (from, out, ranges)
+        ((from, out, ranges), failed)
     }
 }
 
@@ -1080,11 +1130,18 @@ fn scopeguard_remove(p: PathBuf) -> RemoveOnDrop {
 }
 
 /// A chunk the disk would not give back: said, and answered as no bytes, which a reader sees as a gap.
-fn unreadable(dir: &std::path::Path, e: &std::io::Error) -> usize {
+fn unreadable(
+    dir: &std::path::Path,
+    e: std::io::Error,
+    failed: &mut Option<std::io::Error>,
+) -> usize {
     crate::log_error!(
         "cannot read a chunk of a job's output dir={} error={e}",
         dir.display()
     );
+    if e.kind() != std::io::ErrorKind::NotFound {
+        *failed = Some(e);
+    }
     0
 }
 

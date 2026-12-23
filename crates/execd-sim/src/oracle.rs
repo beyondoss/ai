@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::history::{
-    Answer, Event, Fault, GRANTED, History, Leftover, Meta, Op, PointFault, QUEUED, Row, SYNCED,
-    SYNCING, Witness,
+    Answer, Event, Fault, GRANTED, History, Leftover, Line, Meta, Op, PointFault, QUEUED, Row,
+    SYNCED, SYNCING, Witness,
 };
 use crate::register::{Act, Does, Found, MAX_STATES, search};
 
@@ -460,7 +460,7 @@ fn answers(op: &Op, answer: &Answer) -> bool {
             | (Op::Exec { .. }, Answer::Ran { .. })
             | (Op::Get { .. }, Answer::Rows(_))
             | (Op::Wipe, Answer::Stopped { .. })
-            | (Op::Logs { .. }, Answer::Lines(_))
+            | (Op::Logs { .. }, Answer::Lines { .. })
             | (Op::Stat { .. }, Answer::Size(_))
             | (Op::ListDir { .. } | Op::Search { .. }, Answer::Paths(_))
             | (Op::ReadArchive { .. }, Answer::Files(_))
@@ -661,6 +661,8 @@ fn served_right(
             && ix.deaths.iter().any(|d| *d < at)
     };
     let mut started_over = std::collections::BTreeSet::new();
+    // What an answer said was gone, `[from, to)`, and where it said so: eviction and loss give nothing back.
+    let mut gone: Vec<(u64, u64, usize)> = Vec::new();
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
     let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
@@ -691,6 +693,23 @@ fn served_right(
         }
         if cold(*from, at) {
             started_over.insert(*from);
+        }
+        let upto = from + chunks.iter().map(|k| k.data.len() as u64).sum::<u64>();
+        let back = gone.iter().find(|(lo, hi, told)| {
+            c.sent > *told
+                && !ix.deaths.iter().any(|d| *d > *told && *d < at)
+                && *from < *hi
+                && upto > *lo
+        });
+        if let Some(&(lo, hi, told)) = back {
+            v.accuse(
+                Promise::P3,
+                vec![told, at],
+                format!("{run}: offsets {lo}..{hi} were said to be gone and are served"),
+            );
+        }
+        if from > asked {
+            gone.push((*asked, *from, at));
         }
         let mut offset = *from;
         for chunk in chunks {
@@ -832,9 +851,25 @@ fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
 /// it wrote them.
 fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
-        let (Op::Logs { tail }, Some((at, Answer::Lines(lines)))) = (c.op, c.answer) else {
+        let (
+            Op::Logs { tail, query },
+            Some((
+                at,
+                Answer::Lines {
+                    lines,
+                    gaps,
+                    exited,
+                    more,
+                },
+            )),
+        ) = (c.op, c.answer)
+        else {
             continue;
         };
+        // Asked for every line, and not told that the answer stops short.
+        if tail.is_none() && query.as_deref().is_none_or(|q| q == "*") && !more {
+            logs_skip_nothing_unsaid(ix, v, (c.sent, at), lines, gaps, exited);
+        }
         if let Some(n) = tail
             && lines.len() > *n as usize
         {
@@ -880,6 +915,82 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// P3, for a read of every line: a run's lines are its first ones, none left out, and all of them once it is said to
+/// have exited. With a gap said they and the gap's bytes are what it wrote. Judged for a run that lived one life
+/// through one execd and was not asked to be removed.
+fn logs_skip_nothing_unsaid(
+    ix: &Index<'_>,
+    v: &mut Verdict,
+    (sent, at): (usize, usize),
+    lines: &[Line],
+    gaps: &[(String, Option<u64>)],
+    exited: &[String],
+) {
+    let runs: BTreeSet<&str> = lines
+        .iter()
+        .map(|l| l.run.as_str())
+        .chain(gaps.iter().map(|g| g.0.as_str()))
+        .chain(exited.iter().map(String::as_str))
+        .collect();
+    for run in runs {
+        // A terminal echoes what it is sent.
+        let terminal = ix
+            .calls
+            .iter()
+            .any(|c| matches!(c.op, Op::Start { run: r, pty: true, .. } if r == run));
+        if terminal
+            || ix.incarnations(run).len() != 1
+            || ix.deaths.iter().any(|d| *d < at)
+            || ix.removal_asked(run)
+            || ix.output_dropped(run)
+        {
+            continue;
+        }
+        let said: Vec<Option<u64>> = gaps.iter().filter(|g| g.0 == run).map(|g| g.1).collect();
+        let ended = exited.iter().any(|e| e == run);
+        let (mut given, mut wrote) = (0, 0);
+        for stderr in [false, true] {
+            let record = ix.wrote(run, stderr);
+            wrote += record.len() as u64;
+            let record: Vec<&[u8]> = record
+                .split_inclusive(|b| *b == b'\n')
+                .map(|l| l.strip_suffix(b"\n").unwrap_or(l))
+                .collect();
+            let got: Vec<&[u8]> = lines
+                .iter()
+                .filter(|l| l.run == run && l.stderr == stderr)
+                .map(|l| l.text.as_bytes())
+                .collect();
+            given += got.iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+            if !said.is_empty() {
+                continue;
+            }
+            let first = got.len() <= record.len() && got.iter().zip(&record).all(|(g, r)| g == r);
+            if !first || (ended && got.len() != record.len()) {
+                v.accuse(
+                    Promise::P3,
+                    vec![sent, at],
+                    format!("{run}: lines left out of a log and no gap said"),
+                );
+                return;
+            }
+        }
+        if let Some(missing) = said.iter().copied().sum::<Option<u64>>()
+            && ended
+            && !said.is_empty()
+            && given + missing != wrote
+        {
+            v.accuse(
+                Promise::P3,
+                vec![sent, at],
+                format!(
+                    "{run}: a log gave {given} bytes and said {missing} are missing of {wrote}"
+                ),
+            );
         }
     }
 }
@@ -1324,7 +1435,9 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
         match c.answer {
             Some((_, Answer::Rows(rows))) => about.extend(rows.iter().map(|r| r.run.as_str())),
             Some((_, Answer::Started { run, .. })) => about.push(run),
-            Some((_, Answer::Lines(lines))) => about.extend(lines.iter().map(|l| l.run.as_str())),
+            Some((_, Answer::Lines { lines, .. })) => {
+                about.extend(lines.iter().map(|l| l.run.as_str()))
+            }
             _ => {}
         }
         for run in about {

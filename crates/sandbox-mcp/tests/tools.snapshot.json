@@ -206,9 +206,11 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
-        "contains": {
-          "description": "Keep only lines that contain this text (ANSI escapes ignored for the comparison).",
-          "type": "string"
+        "context": {
+          "description": "With each match, up to this many lines (at most 50) before and after it, such as a stack trace.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "cursor": {
           "description": "Resume after the `cursor` an earlier call with the same filters answered: its lines are not\nrepeated and none is skipped. Default: from the start of what the sandbox still holds.",
@@ -228,6 +230,10 @@
         },
         "name": {
           "description": "Read only this job: its `name` of `job_start`, or its id when it has none. Default: every job of the scope.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Keep only lines this query takes: words and \"phrases\" (any case), /regex/, field:value on JSON lines\n(level:>=warn, status:>=500), AND, OR, -x. `started`, `exited` and `gap` are always given. A space means AND.",
           "type": "string"
         },
         "run": {
