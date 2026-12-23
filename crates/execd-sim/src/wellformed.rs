@@ -10,7 +10,7 @@ pub const MAX_FAULTS: usize = 3;
 
 /// Whether `fault` leaves execd down.
 fn kills(fault: &Fault) -> bool {
-    matches!(fault, Fault::KillExecd | Fault::PowerLoss)
+    fault.ends_execd()
 }
 
 impl Plan {

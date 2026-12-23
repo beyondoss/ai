@@ -37,6 +37,7 @@ use crate::log::format::Stream;
 use crate::log::read::{Item, Place, Reader, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
+use crate::reads;
 use crate::spool::Spool;
 use crate::watch::{Hub, Wake};
 

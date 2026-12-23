@@ -38,7 +38,7 @@ JOBS = {
     "agent": (["beyond-agent"], r"^mise\.toml$"),
 }
 # An edit to the jobs, or to this file, runs them.
-ALWAYS = r"^\.github/workflows/ci\.yml$|^\.github/scripts/affected\.py$"
+ALWAYS = r"^\.github/workflows/ci\.yml$|^\.github/scripts/affected\.py$|^\.github/actions/"
 
 
 def crates() -> dict:

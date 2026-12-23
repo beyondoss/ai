@@ -113,20 +113,6 @@ fn gone(pid: i32) -> bool {
     }
 }
 
-async fn read_pid(path: &Path) -> i32 {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(p) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-        {
-            return p;
-        }
-        assert!(Instant::now() < deadline, "no pid in {}", path.display());
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 async fn wait_gone(pid: i32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !gone(pid) {
@@ -200,7 +186,7 @@ async fn one_shot_timeout_is_124_and_kills_the_group() {
         assert_eq!(o.exit, 124, "{name}");
         assert_eq!(o.stdout, b"before\n", "{name}");
         assert_eq!(o.stderr, b"command exceeded its timeout", "{name}");
-        wait_gone(read_pid(&pidfile).await, name).await;
+        wait_gone(support::number_in::<i32>(&pidfile).await, name).await;
     }
     // The error shape is REST's only: a timeout is not an error, it is a 200 with 124 (checked above);
     // and a finished command is never 124.
@@ -472,7 +458,7 @@ async fn one_shot_client_that_leaves_kills_the_group() {
         )
         .await;
     assert_eq!(s.status, 200);
-    let pid = read_pid(&pidfile).await;
+    let pid = support::number_in::<i32>(&pidfile).await;
     assert!(!gone(pid));
     drop(s);
     wait_gone(pid, "one-shot hang-up").await;
@@ -653,7 +639,7 @@ async fn stream_signal_frame_and_timed_out_frame_are_final() {
     assert!(t.elapsed() < Duration::from_secs(10));
     assert_eq!(run.stdout, b"ready\n");
     assert_eq!(run.ends, vec![json!({ "timed_out": true })]);
-    wait_gone(read_pid(&pidfile).await, "stream timeout").await;
+    wait_gone(support::number_in::<i32>(&pidfile).await, "stream timeout").await;
 }
 
 /// row: 2
@@ -749,7 +735,7 @@ async fn stream_hang_up_kills_the_whole_process_group() {
     assert_eq!(s.status, 200);
     let first = s.next(Duration::from_secs(10)).await.unwrap();
     assert_eq!(first, json!({ "stdout": b64(b"ready\n") }));
-    let pid = read_pid(&pidfile).await;
+    let pid = support::number_in::<i32>(&pidfile).await;
     assert!(!gone(pid), "the grandchild should be running");
     drop(s);
     wait_gone(pid, "stream hang-up").await;

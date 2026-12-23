@@ -134,12 +134,15 @@ jobs:
       - run: |
           targets=$(python3 -I .github/scripts/archive-targets.py ${{ env.AREA }})
           cargo nextest archive $targets --locked --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst"
+          (cd "$RUNNER_TEMP" && sha256sum tests.tar.zst > tests.tar.zst.sha256)
         timeout-minutes: 20
       # Already zstd-compressed: level 0 skips a second, useless pass over it.
       - uses: actions/upload-artifact@v4
         with:
           name: tests-archive-${{ env.AREA }}
-          path: ${{ runner.temp }}/tests.tar.zst
+          path: |
+            ${{ runner.temp }}/tests.tar.zst
+            ${{ runner.temp }}/tests.tar.zst.sha256
           retention-days: 1
           compression-level: 0
   archive-agent:
@@ -233,11 +236,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - uses: actions/download-artifact@v4
+      - uses: ./.github/actions/test-archive
         if: matrix.name != 'agent-code-mode'
         with:
-          name: tests-archive-${{ matrix.archive }}
-          path: ${{ runner.temp }}
+          area: ${{ matrix.archive }}
       # Compile is a separate step from the run. agent-rest links many integration-test
       # binaries; that compile cannot leak a `serve` daemon.
       #
@@ -527,10 +529,9 @@ jobs:
         with:
           tool: nextest
       # The archive's test binaries, unpacked as in `test` (same path, same `target/`).
-      - uses: actions/download-artifact@v4
+      - uses: ./.github/actions/test-archive
         with:
-          name: tests-archive-gateway
-          path: ${{ runner.temp }}
+          area: gateway
       - name: unpack tests
         run: tar -I zstd -xf "$RUNNER_TEMP/tests.tar.zst" && mkdir -p target/tmp
         timeout-minutes: 10

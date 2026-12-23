@@ -362,18 +362,19 @@ class HttpTransport:
 
     def _open_raw(
         self,
-        body: bytes,
+        body: bytes | None,
         timeout_ms: int,
         *,
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
+        target: _http.Target | None = None,
     ) -> _Response | _Refusal:
         """POST ``body``; the response once its head is read, or the refusal a non-2xx answer is."""
         deadline = time.monotonic() + timeout_ms / 1000 + _wire.GRACE_S
         beat = _wire.check_heartbeat(heartbeat_seconds)
         extra = [] if beat is None else [(_wire.HEARTBEAT_HEADER, str(beat))]
         request = _http.build_request(
-            self._target, self._headers + self._bearer(refresh) + extra, body
+            target or self._target, self._headers + self._bearer(refresh) + extra, body
         )
         sock = self._connect(deadline)
         reader = _http.ResponseReader()
@@ -401,7 +402,7 @@ class HttpTransport:
         resp.close()
         if reader.status == 401 and callable(self._token) and not refresh:
             return self._open_raw(
-                body, timeout_ms, refresh=True, heartbeat_seconds=heartbeat_seconds
+                body, timeout_ms, refresh=True, heartbeat_seconds=heartbeat_seconds, target=target
             )
         return _Refusal(reader.status, _wire.retry_after_s(reader.headers), err_body)
 
@@ -512,6 +513,26 @@ class HttpTransport:
             got.close()
             raise _wire.not_a_stream(self.url)
         return JobOpened(got.status, lines=_Lines(got, silence_ms / 1000), close=got.close)
+
+    def logs_open(self, params: list[tuple[str, str]], follow: bool) -> JobOpened:
+        """One ``GET /v1/logs`` with these parameters: what the endpoint answered, never retried. With
+        ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
+        body."""
+        ms = _wire.STREAM_DEADLINE_MS if follow else DEFAULT_TIMEOUT_MS
+        target = _http.parse_url(_wire.logs_url(self.url, params))
+        got = self._open_raw(None, ms, target=target)
+        if isinstance(got, _Refusal):
+            return JobOpened(got.status, got.retry_after_s, lines=(got.body,))
+        if not follow:
+            try:
+                answer = got.read_capped(_wire.LOGS_MAX_RESPONSE)
+            finally:
+                got.close()
+            return JobOpened(got.status, lines=(answer,))
+        if not _http.is_ndjson(got.headers):
+            got.close()
+            raise _wire.not_a_stream(self.url)
+        return JobOpened(got.status, lines=_Lines(got, _wire.SILENCE_S), close=got.close)
 
     _env_proved = False
 

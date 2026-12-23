@@ -467,7 +467,7 @@ write a job's times to disk (a full disk) and was then restarted, a cursor may g
 skips it.
 
 `tail=N` (1 to 10000) answers the newest N lines, the entries among them (up to now), and a cursor after them: the first
-read of a log view. With fewer than N lines it is everything kept. It gives at most 1 MiB of line text; when that cuts
+read of a log view. With fewer than N lines it is everything kept. Its entries take at most about 1 MiB as written; when that cuts
 it short, `more` is true. It takes neither `cursor` nor `limit`.
 
 ```sh
@@ -526,8 +526,9 @@ place is not certain. A JSON line's entry also says its `level` and `message`.
 
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
 matched whole, and all its parts are given or none; its `level` is on every part and its `message` (up to 64 KiB) on
-the first. While it is still being written a search gives none of it. A line over 1 MiB is not searched: its parts are
-given whatever you ask, each with `"unsearched":true`.
+the first. While it is still being written a search gives none of it. A line over 1 MiB is not searched: a `query` leaves it out, and
+the answer says how many it left out as `skipped_long_lines` (absent when none). Each is counted once: add up the answers
+of one read, or the `cursor` frames of a follow. A read with no `query` gives the line in full.
 
 Output that is still kept but cannot be read from disk is `500 internal_error` (on the stream, an `error` frame with
 `code: read_failed`), never a `gap`: the same `cursor` reads it once the disk answers.

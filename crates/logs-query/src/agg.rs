@@ -9,6 +9,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::fields::{Doc, truncate};
+use crate::level::{LEVEL_KEYS, MESSAGE_KEYS};
 use crate::record::Meta;
 
 pub const MAX_GROUPS: usize = 50;
@@ -186,6 +187,8 @@ pub struct Aggregator {
     groups: HashMap<Vec<String>, Vec<Cell>>,
     entries: usize,
     capped: Capped,
+    /// The members of a line's object the chart reads.
+    names: Vec<String>,
 }
 
 impl Aggregator {
@@ -234,7 +237,15 @@ impl Aggregator {
             }
         }
         request.granularity_s = Some(step_s);
+        let names = LEVEL_KEYS
+            .into_iter()
+            .chain(MESSAGE_KEYS)
+            .map(str::to_owned)
+            .chain(request.breakdowns.iter().cloned())
+            .chain(request.calculations.iter().filter_map(|c| c.field.clone()))
+            .collect();
         Ok(Aggregator {
+            names,
             request,
             first_ms,
             step_ms,
@@ -251,7 +262,7 @@ impl Aggregator {
             return;
         }
         let slot = ((meta.time_ms - self.first_ms) / self.step_ms) as usize;
-        let doc = Doc::new(line, meta);
+        let doc = Doc::new(line, meta, &self.names);
         let mut key = Vec::with_capacity(self.request.breakdowns.len());
         for field in &self.request.breakdowns {
             let mut value = doc.value(field).unwrap_or_default();
