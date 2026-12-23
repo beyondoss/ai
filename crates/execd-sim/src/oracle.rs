@@ -109,10 +109,6 @@ struct Index<'h> {
     faulted: Option<usize>,
     /// execd was ended or started again, and nothing else went wrong: no job's status is lost to that.
     restarted_only: bool,
-    /// Where execd died after a journal append had failed: offsets before and after need not agree.
-    relived: Vec<usize>,
-    /// The first fault at a journal point: what can leave a restart with no journal to continue a ring from.
-    journal_fault: Option<usize>,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
     deaths: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
@@ -127,8 +123,7 @@ impl<'h> Index<'h> {
         let (mut seen, mut settled) = (Vec::new(), None);
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
-        let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
-        let mut journal_fault = None;
+        let mut deaths = Vec::new();
         let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
@@ -173,17 +168,11 @@ impl<'h> Index<'h> {
                 }
                 Event::Settled => settled = Some(at),
                 Event::Point { name, id } => points.push((at, name.as_str(), *id)),
-                Event::Injected { point, fault, .. } => {
+                Event::Injected { fault, .. } => {
                     faulted.get_or_insert(at);
                     otherwise = true;
                     if *fault == PointFault::Die {
-                        relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
-                    } else if point.starts_with("journal.")
-                        && !matches!(fault, PointFault::Hold | PointFault::Leave)
-                    {
-                        unjournaled = true;
-                        journal_fault.get_or_insert(at);
                     }
                 }
                 Event::Fault(fault) => {
@@ -195,7 +184,6 @@ impl<'h> Index<'h> {
                         losses.push(at);
                     }
                     if fault.ends_execd() || *fault == Fault::RestartExecd {
-                        relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
                     }
                 }
@@ -212,8 +200,6 @@ impl<'h> Index<'h> {
             losses,
             faulted,
             restarted_only: restarted && !otherwise,
-            relived,
-            journal_fault,
             deaths,
             files,
         }
@@ -606,9 +592,6 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
-/// The step a ring starts over on (`execd_jobs::COLD_STEP`; this crate knows nothing of execd).
-const RING_CHUNK: u64 = 65536;
-
 /// P3: every byte served is the byte the job wrote at that offset; what is missing is a declared gap.
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
     let spans: Vec<(&str, Range<usize>)> = ix
@@ -627,42 +610,25 @@ fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
             (span.contains(at) && matches!(w, Witness::Exited { run: r, .. } if r == run))
                 .then_some(*at)
         });
-        // Each stream keeps its own order in every life; which offset holds which may differ between lives.
-        for life in 0..=ix.relived.len() {
-            if !served_right(ix, v, run, &span, life, &wrote, total, finished) {
-                return;
-            }
-        }
+        served_right(ix, v, run, &span, &wrote, total, finished);
     }
 }
 
-/// [`p3_output`], for what one life of execd served of one run of a command. False: stop looking.
+/// [`p3_output`], for one run of a command: every answer of every life of execd agrees, a power cut included.
 #[allow(clippy::too_many_arguments)] // one caller, each from a different step
 fn served_right(
     ix: &Index<'_>,
     v: &mut Verdict,
     run: &str,
     span: &Range<usize>,
-    life: usize,
     wrote: &[Vec<u8>; 2],
     total: u64,
     finished: Option<usize>,
-) -> bool {
-    // execd died with its journal faulted and could not continue the run's ring: the output starts over past every
-    // offset it had told, on a chunk boundary, after a gap, and may repeat what was served before it
-    // (`execd_jobs::cold_base`). A death alone, at any point, moves no offset.
-    let cold = |from: u64, at: usize| {
-        from > 0
-            && from.is_multiple_of(RING_CHUNK)
-            && ix.journal_fault.is_some_and(|f| f < at)
-            && ix.deaths.iter().any(|d| *d < at)
-    };
-    let mut started_over = std::collections::BTreeSet::new();
+) {
     // What an answer said was gone, `[from, to)`, and where it said so: eviction and loss give nothing back.
     let mut gone: Vec<(u64, u64, usize)> = Vec::new();
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
-    let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
     for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
         let (
             Op::Output {
@@ -678,7 +644,7 @@ fn served_right(
         else {
             continue;
         };
-        if r != run || !in_life(at) {
+        if r != run {
             continue;
         }
         if from < asked {
@@ -687,9 +653,6 @@ fn served_right(
                 vec![c.sent, at],
                 format!("{run}: asked from {asked}, served from {from}"),
             );
-        }
-        if cold(*from, at) {
-            started_over.insert(*from);
         }
         let upto = from + chunks.iter().map(|k| k.data.len() as u64).sum::<u64>();
         let back = gone.iter().find(|(lo, hi, told)| {
@@ -718,7 +681,7 @@ fn served_right(
                         vec![first.2, at],
                         format!("{run}: offset {offset} served as two different bytes"),
                     );
-                    return false;
+                    return;
                 }
                 offset += 1;
             }
@@ -729,7 +692,6 @@ fn served_right(
             && !(from > asked && chunks.is_empty())
             && let Some(exit) = finished
             && offset != total
-            && (offset <= total || started_over.is_empty())
             && !(offset < total
                 && (ix.tail_may_be_lost(run, at)
                     || ix.lost_unsaved(run, at)
@@ -753,9 +715,6 @@ fn served_right(
     while let Some((&offset, &(byte, stderr, at))) = bytes.next() {
         if offset != next {
             whole = false;
-            if started_over.contains(&offset) {
-                cursor = [0; 2];
-            }
         }
         segment[usize::from(stderr)].push(byte);
         if !answers.contains(&at) {
@@ -784,13 +743,12 @@ fn served_right(
                         "{run}: bytes ending at offset {next} are not what the job wrote there"
                     ),
                 );
-                return false;
+                return;
             };
             cursor[stream] += found + piece.len();
         }
         answers.clear();
     }
-    true
 }
 
 /// P3 and P11, for a command that lives with its request: it answers its own output, whole and with

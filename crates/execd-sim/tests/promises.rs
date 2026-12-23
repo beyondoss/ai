@@ -100,36 +100,6 @@ fn p3_served_bytes_are_the_jobs_bytes() {
 }
 
 #[test]
-fn p3_a_ring_started_over_may_repeat_past_its_gap() {
-    // A restart whose journal faulted and could not continue the ring: the same bytes again, a chunk on.
-    let served = |faulted: bool, died: bool| {
-        let mut h = H::default();
-        h.start("r1", None);
-        h.wrote("r1", "1\n2\n");
-        h.output("r1", 0, 0, "1\n2\n", false);
-        if faulted {
-            h.events.push(Event::Injected {
-                id: 1,
-                point: "journal.rewrite".into(),
-                fault: PointFault::Fail,
-            });
-        }
-        if died {
-            h.events.push(Event::Fault(Fault::KillExecd));
-            h.events.push(Event::Fault(Fault::RestartExecd));
-        }
-        h.exited("r1", 0);
-        h.output("r1", 4, 65536, "1\n2\n", true);
-        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
-        h
-    };
-    served(true, true).holds();
-    served(true, false).breaks(P3);
-    // A death alone moves no offset.
-    served(false, true).breaks(P3);
-}
-
-#[test]
 fn p3_what_was_said_to_be_gone_is_not_served_after() {
     let read = |died: bool, again: u64, data: &str| {
         let mut h = H::default();
