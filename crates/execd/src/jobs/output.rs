@@ -82,8 +82,32 @@ struct Warm {
     held: Option<Held>,
     /// Somebody read since the follower's last look.
     read: bool,
-    /// The job writes no more, or is being removed: nothing is held again.
+    /// The job writes no more, or is being removed: nothing is held again, except while a request has it
+    /// [`Pin`]ned.
     ended: bool,
+    /// Requests under way that read this output more than once.
+    pins: u32,
+}
+
+/// A request that reads one output again and again (a search, a page of the logs): while it lasts, the segment
+/// it opened is kept for its next read, a finished program's too, within [`HELD_MAX`]. Nothing is left after it.
+pub(crate) struct Pin(Places);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut warm = locked(&self.0);
+        warm.pins -= 1;
+        if warm.pins == 0 && warm.ended {
+            warm.held = None;
+        }
+    }
+}
+
+impl Output {
+    pub(crate) fn pin(&self) -> Pin {
+        locked(&self.warm).pins += 1;
+        Pin(self.warm.clone())
+    }
 }
 
 /// The most outputs that hold a segment open at once, whatever the jobs and readers. Past it, the one that was
@@ -98,11 +122,12 @@ const HELD_MAX: usize = if cfg!(feature = "mut_log_held_unbounded") {
 static HOLDERS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Warm>>>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Keep `held` open for the next read of the same output, unless its job has ended.
-fn hold(places: &Places, held: Held) {
+/// Keep `held` open for the next read of the same output. A job that has ended (`ended`, as its reader saw it)
+/// holds one only while a request has it pinned.
+fn hold(places: &Places, held: Held, ended: bool) {
     {
         let mut warm = locked(places);
-        if warm.ended && !cfg!(feature = "mut_log_held_unbounded") {
+        if (ended || warm.ended) && warm.pins == 0 && !cfg!(feature = "mut_log_held_unbounded") {
             return;
         }
         warm.held = Some(held);
@@ -139,7 +164,9 @@ impl Warm {
     /// The job writes no more.
     fn end(&mut self) {
         self.ended = true;
-        self.held = None;
+        if self.pins == 0 {
+            self.held = None;
+        }
     }
 
     /// The last record kept at or before `off`.
@@ -288,7 +315,7 @@ fn read_log(
         Some(h) => Place::seeded(offset, h),
         None => offset.into(),
     });
-    let newest = log.newest_held().filter(|_| !upto.ended);
+    let newest = log.newest_held();
     let mut cursor = log.read(from);
     let mut passed = Vec::new();
     let whole = gather(&mut cursor, upto, max, &mut w, &mut passed)?;
@@ -297,7 +324,7 @@ fn read_log(
     passed.into_iter().for_each(|h| warm.note(h));
     drop(warm);
     if let Some(held) = newest {
-        hold(&at.warm, held);
+        hold(&at.warm, held, upto.ended);
     }
     Ok(w)
 }
@@ -394,7 +421,7 @@ fn read_held(
     place: &mut Option<Place>,
 ) -> Option<Window> {
     let at = at?;
-    if upto.ended || cfg!(feature = "mut_log_read_on_thread") {
+    if cfg!(feature = "mut_log_read_on_thread") {
         return None;
     }
     let max = usize::try_from(upto.end.checked_sub(offset)?).map_or(max, |n| n.min(max));
@@ -502,12 +529,33 @@ async fn ask<T: Send + 'static>(
 
 /// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
 pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<[bool; 2]> {
+    if let Some(starts) = out.log().and_then(|at| starts_held(&at, off)) {
+        return Some((out, Ok(starts)));
+    }
     let (out, answer) = ask(out, None, move |log, at| {
         let near = locked(&at.warm).near(off);
         log.line_starts_near(off, near)
     })
     .await?;
     Some((out, answer.map(|a| a.unwrap_or([true; 2]))))
+}
+
+/// [`line_starts`] on the runtime, from the segment held: only from a record kept in that segment, and only
+/// what the page cache holds. `None`: the long way.
+fn starts_held(at: &LogAt, off: u64) -> Option<[bool; 2]> {
+    if cfg!(feature = "mut_log_read_on_thread") {
+        return None;
+    }
+    let (held, near) = {
+        let warm = locked(&at.warm);
+        let held = warm.held.clone()?;
+        let near = warm.near(off).filter(|h| h.number == held.number)?;
+        (held, near)
+    };
+    HERE.with(|reader| {
+        let mut reader = reader.try_borrow_mut().ok()?;
+        reader.held(&held).line_starts_near(off, Some(near)).ok()
+    })
 }
 
 /// The offset from which what was read at `ns` or later can be.

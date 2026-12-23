@@ -61,6 +61,8 @@ pub(super) struct Src {
     pub(super) cell: JobCell,
     pub(super) born: u64,
     pub(super) scope: String,
+    /// Kept from this request's first read of the output to its end.
+    pub(super) pin: std::sync::OnceLock<output::Pin>,
     /// The job's mark, where the entries carry it: the library's read only ([`super::read`]).
     pub(super) mark: Option<String>,
     /// Its name, or its id when it has none.
@@ -163,6 +165,7 @@ impl Src {
             cell,
             born,
             scope,
+            pin: std::sync::OnceLock::new(),
             mark: None,
             job,
             run,
@@ -654,6 +657,7 @@ impl Src {
         max: usize,
     ) -> Result<(output::Guard, output::Window), String> {
         let upto = output::Upto::of(&locked(&self.cell));
+        self.pin.get_or_init(|| out.pin());
         match output::read_checked(out, upto, offset, max).await {
             Some((out, Ok(window))) => Ok((out, window)),
             _ => Err(self.unread()),

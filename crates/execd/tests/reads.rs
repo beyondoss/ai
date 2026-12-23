@@ -324,6 +324,11 @@ async fn segments_held_open_do_not_grow_with_the_programs() {
     }
     read_all(a, &finished).await;
     assert_eq!(segments(execd.pid()), 0, "finished programs hold segments");
+    let tail = Rest::new(a, None)
+        .call("GET", "/v1/logs?scope=s&tail=200", &[], b"")
+        .await;
+    assert_eq!(tail.status, 200);
+    assert_eq!(segments(execd.pid()), 0, "a request leaves segments held");
 
     let running: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
     for name in &running {

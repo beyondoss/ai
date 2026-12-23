@@ -223,6 +223,7 @@ pub(super) async fn window(
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let mut out = output.clone().lock_owned().await;
+        src.pin.get_or_init(|| out.pin());
         let base = bounds(&locked(&src.cell)).0;
         if !begun || at < base {
             // The first chunk, or the output dropped under the scan: begin again at what is held.
