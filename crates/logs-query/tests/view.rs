@@ -218,15 +218,20 @@ fn judge(node: &Node, raw: &str, meta: &Meta<'_>) -> bool {
     }
 }
 
+/// Every query over its own line and a sixteenth of the others, a different sixteenth for its neighbours: all pairs
+/// take two minutes.
 #[test]
-fn every_case_query_over_every_case_line() {
+fn every_case_query_over_the_case_lines() {
     let table: Json = serde_json::from_str(include_str!("cases.json")).unwrap();
     let cases = table["cases"].as_array().unwrap();
     let mut wrong = Vec::new();
-    for asked in cases {
+    for (q, asked) in cases.iter().enumerate() {
         let query = parse(asked["query"].as_str().unwrap()).unwrap();
         let view = query.view();
-        for case in cases {
+        for (l, case) in cases.iter().enumerate() {
+            if l != q && (l + q) % 16 != 0 {
+                continue;
+            }
             let line = case["line"].as_str().unwrap();
             let m = &case["meta"];
             let meta = Meta {

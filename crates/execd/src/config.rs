@@ -28,6 +28,8 @@ pub struct Config {
     /// `EXECD_JOB_OUTPUT_MS`, `EXECD_JOBS_ENDED_BYTES`, `EXECD_JOBS_ENDED_MAX`, `EXECD_JOB_ENTRY_MS`:
     /// how long an ended job keeps its output and its entry (see `Options::retention`).
     pub retention: execd::Retention,
+    /// `EXECD_JOBS_RUNNING_BYTES`: see `Options::running_bytes`.
+    pub running_bytes: u64,
     /// `EXECD_MAX_STREAMS`: unset sizes the cap from the descriptor limit, `0` is no cap, `N` is N.
     pub max_streams: Option<usize>,
     /// `EXECD_RAISE_NOFILE`: raise the soft `RLIMIT_NOFILE` to the hard limit at start (default 1).
@@ -61,6 +63,7 @@ execd takes no arguments; it is configured by environment variables:
   EXECD_SHED_WHEN_OUT_OF_FDS      1|true|0|false: out of descriptors, answer waiting connections 503 instead of leaving them queued (default 1)
   EXECD_IDLE_TIMEOUT_MS           close a connection with no request in flight for this long; 0 (default) never
   EXECD_JOB_OUTPUT_MS             drop an ended job's output this long after its end, keeping its status (default 900000 = 15 min; 0 never)
+  EXECD_JOBS_RUNNING_BYTES        the most output kept over running jobs; past it the largest keep less (default 268435456 = 256 MiB; 0 unbounded)
   EXECD_JOBS_ENDED_BYTES          the most output retained over ended jobs; past it the oldest is dropped first (default 268435456 = 256 MiB; 0 unbounded)
   EXECD_JOBS_ENDED_MAX            the most ended jobs the server holds; past it the oldest entry is reaped (default 4096; 0 unbounded)
   EXECD_JOB_ENTRY_MS              reap an ended job's entry, status included, this long after its end (default 86400000 = 24 h; 0 never)
@@ -99,6 +102,8 @@ pub fn parse<E: Fn(&str) -> Option<String>>(env: E) -> Result<Config, String> {
         state_dir: get("EXECD_STATE_DIR").map(PathBuf::from),
         cgroup_parent: get("EXECD_CGROUP_PARENT").map(PathBuf::from),
         terminals_max: number("EXECD_TERMINALS_MAX", get("EXECD_TERMINALS_MAX"))?,
+        running_bytes: number::<u64>("EXECD_JOBS_RUNNING_BYTES", get("EXECD_JOBS_RUNNING_BYTES"))?
+            .unwrap_or(execd::RUNNING_BYTES),
         retention: execd::Retention {
             output_ms: number::<u64>("EXECD_JOB_OUTPUT_MS", get("EXECD_JOB_OUTPUT_MS"))?
                 .unwrap_or(execd::ENDED_OUTPUT_MS),
