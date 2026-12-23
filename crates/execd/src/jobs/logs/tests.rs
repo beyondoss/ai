@@ -2,6 +2,7 @@ use super::answer::Answer as _;
 use super::answer::Stream;
 use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
+use super::entry::written_len;
 use super::lines::{ERR, PART_MAX};
 use super::merge::Reader;
 use super::merge::Round;
@@ -269,6 +270,8 @@ struct Answer {
     entries: Vec<Value>,
     cursor: Option<String>,
     before: Value,
+    /// The lines it says it left out.
+    skipped: u64,
 }
 
 async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
@@ -290,6 +293,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
         entries: Vec::new(),
         cursor: None,
         before: Value::Null,
+        skipped: 0,
     };
     for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let f: Value = serde_json::from_slice(line).unwrap();
@@ -300,6 +304,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
         if let Some(c) = f["cursor"].as_str() {
             answer.cursor = Some(c.to_string());
         }
+        answer.skipped += f["skipped_long_lines"].as_u64().unwrap_or(0);
         if let Some(b) = f.get("before") {
             answer.before = b.clone();
         }
@@ -1243,7 +1248,6 @@ fn an_entry_is_what_serde_writes() {
             message: Some(text),
             matched: true,
             context_cut: true,
-            unsearched: true,
             line: Some(text.into()),
             partial: true,
             code: Some(-1),
@@ -1319,7 +1323,12 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
         if drained {
             break;
         }
+        assert!(r.live.is_some(), "a reader that has loaded is counted");
         r.let_go();
+        assert!(
+            r.live.is_none() || r.srcs.iter().any(|s| s.loaded()),
+            "a reader that holds nothing is not counted"
+        );
         assert!(
             !r.srcs
                 .iter()
@@ -1440,4 +1449,91 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     }
     eprintln!("gaps {gaps}, told more than was lost {overstated}");
     assert!(gaps > 100, "the ring was not lapped: {gaps}");
+}
+
+/// A cursor inside a long line whose start the ring has since dropped: the line cannot be judged, so what is left
+/// of it is given, and it is not counted as too long to search.
+#[tokio::test]
+async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = named_job("m");
+    let ring = Ring::new(
+        256 * 1024,
+        dir.path().join("job"),
+        crate::ring::Layout::PerChunk,
+    );
+    job.output = Output::new(ring).shared();
+    (job.out_base, job.out_end) = (0, 0);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+    let push = |text: String| {
+        let mut j = locked(&cell);
+        let at = j.output.try_lock().unwrap().ring.end();
+        j.output
+            .try_lock()
+            .unwrap()
+            .times
+            .record(at, 2_000_000_000 + at * 2_000_000);
+        j.push(text.as_bytes(), false);
+    };
+    let long = 200_000u64;
+    push(format!("{}\n", "x".repeat(long as usize)));
+    let query = |cursor: Option<String>| crate::LogsQuery {
+        query: Some("xxx".into()),
+        limit: Some(1),
+        cursor,
+        ..Default::default()
+    };
+    let first = ask(&ctx, query(None)).await;
+    let given = first.entries.iter().find(|e| e["type"] == "line").unwrap();
+    let part = given["line"].as_str().unwrap().len() as u64;
+    while locked(&cell).out_base == 0 {
+        push(format!("{}\n", "y".repeat(1000)));
+    }
+    assert!(
+        locked(&cell).out_base <= part,
+        "the cursor's place is still held"
+    );
+    let next = ask(&ctx, query(first.cursor)).await;
+    let rest = next
+        .entries
+        .iter()
+        .find(|e| e["type"] == "line")
+        .expect("what is left of the line");
+    assert_eq!(rest["offset"], part, "{:?}", next.entries);
+    assert!(rest["line"].as_str().unwrap().starts_with("xxx"));
+    assert!(
+        next.entries.iter().all(|e| e["type"] != "gap"),
+        "{:?}",
+        next.entries
+    );
+    assert_eq!(next.skipped, 0);
+}
+
+/// A tail counts a line's text as it is written: never less than the escaped text.
+#[test]
+fn a_tail_counts_text_as_it_is_written() {
+    let every: Vec<u8> = (0..=255).collect();
+    let written = |text: &[u8]| {
+        let mut out = Vec::new();
+        let e = Entry {
+            kind: "line",
+            line: Some(String::from_utf8_lossy(text).into_owned().into()),
+            ..Entry::default()
+        };
+        e.write(Order::Stream, &mut out);
+        out.len() as u64
+    };
+    for text in [
+        &every[..],
+        b"plain",
+        b"\x01\x01",
+        "h\u{e9}".as_bytes(),
+        b"{}",
+    ] {
+        let escaped = written(text) - written(b"");
+        let times = if text.starts_with(b"{") { 2 } else { 1 };
+        assert_eq!(written_len("", text), escaped * times + 128, "{text:?}");
+    }
 }

@@ -1405,7 +1405,7 @@
           "jobs"
         ],
         "summary": "Read a scope's job logs",
-        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 1 MiB is cut to the newest that fit, with `more: true`.",
+        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose entries would pass about 1 MiB as written is cut to the newest that fit, with `more: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -4318,6 +4318,10 @@
             "type": "boolean",
             "description": "The answer stopped at `limit`, its size cap, or a search's time budget (which may be before any line): read again from `cursor`."
           },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "Lines over 1 MiB that the search (`query`) left out, unsearched; absent when none. Each is counted once over all the answers of one read, so their sum is the whole count. A read with no `query` gives such lines and has no count."
+          },
           "before": {
             "type": "string",
             "nullable": true,
@@ -4386,10 +4390,6 @@
           "match": {
             "type": "boolean",
             "description": "`line`: with `context`, this line matches `query`."
-          },
-          "unsearched": {
-            "type": "boolean",
-            "description": "`line`: with `query`, a part of a line over 1 MiB, which is not searched: it is given whatever was asked."
           },
           "context_cut": {
             "type": "boolean",
@@ -4473,6 +4473,10 @@
           "scope": {
             "type": "string",
             "description": "With `all_scopes`: the job's scope."
+          },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "On a `cursor` frame: the lines over 1 MiB that the search left out since the frame before; absent when none."
           },
           "cursor": {
             "type": "string",

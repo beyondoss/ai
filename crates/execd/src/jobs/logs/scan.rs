@@ -3,6 +3,7 @@
 use super::super::output::Guard;
 use super::super::output::Output;
 use super::super::*;
+use super::entry::written_len;
 use super::lines::{ERR, OUT, Open, pieces, split_lines, usize_of};
 use super::long::{Judged, judge};
 use super::merge::Reader;
@@ -12,7 +13,7 @@ use super::source::{CHUNK, Src, bounds, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
     AnswerEnd, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
-    older_page, page_ceil, search_stops, tail_holds, tail_reads, tail_start,
+    older_page, page_ceil, page_holds, search_stops, tail_holds, tail_reads, tail_start,
 };
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -87,6 +88,8 @@ pub(super) struct Window {
     pub(super) at_from: u64,
     /// Each stream's offset after its last whole line; `None` where the step did not reach far enough to say.
     pub(super) tops: [Option<u64>; 2],
+    /// The first parts of the lines of this step a search leaves out.
+    pub(super) skipped: Vec<Cand>,
     /// The scan read to `end`.
     pub(super) ended: bool,
     /// `lo` was the ring's first byte: there is nothing older.
@@ -122,7 +125,7 @@ pub(super) fn offer(
     {
         newest.hold(Cand {
             key,
-            len: text.len() as u64,
+            len: written_len(&src.job, text),
             src: f.index,
             stream: f.stream,
             line: f.line,
@@ -140,8 +143,9 @@ async fn judged_offer(
     c: u64,
     f: Found,
     text: &[u8],
-    verdict: &mut [Option<(u64, bool)>; 2],
+    verdict: &mut [Option<(u64, bool, bool)>; 2],
     unfinished: &mut [Option<u64>; 2],
+    skipped: &mut Vec<Cand>,
 ) -> Result<Guard, String> {
     let s = f.stream;
     if f.line >= c || unfinished[s] == Some(f.line) {
@@ -162,15 +166,30 @@ async fn judged_offer(
         .map_err(|()| src.unread())?;
         out = guard;
         match judged {
-            Judged::Line(v, _) => verdict[s] = Some((line, v.matched)),
+            // One not searched is no match: the forward read says what became of it.
+            Judged::Line(v, _) => {
+                verdict[s] = Some((line, v.matched && !v.too_long, v.too_long));
+            }
             Judged::Unfinished { .. } => {
                 unfinished[s] = Some(line);
                 return Ok(out);
             }
         }
     }
-    let judged = verdict[s].filter(|v| v.0 == f.line).map(|v| v.1);
-    offer(newest, src, w, &out, c, f, text, judged);
+    let of = verdict[s].filter(|v| v.0 == f.line);
+    if of.is_some_and(|v| v.2) && f.start == f.line {
+        let key = out.line_key(src.born, f.line);
+        if src.span.ending(src.page).holds(&key) && page_holds(f.start, src.cut_at[s]) {
+            skipped.push(Cand {
+                key,
+                len: 0,
+                src: f.index,
+                stream: s,
+                line: f.line,
+            });
+        }
+    }
+    offer(newest, src, w, &out, c, f, text, of.map(|v| v.1));
     Ok(out)
 }
 
@@ -196,9 +215,9 @@ pub(super) async fn window(
     let mut has = [false; 2];
     let mut tops = [None; 2];
     let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
-    let mut at_from = Vec::new();
     // A search judges a long line once; `unfinished` names the one it can give nothing of yet.
-    let mut verdict: [Option<(u64, bool)>; 2] = [None; 2];
+    let mut verdict: [Option<(u64, bool, bool)>; 2] = [None; 2];
+    let mut skipped = Vec::new();
     let mut unfinished: [Option<u64>; 2] = [None; 2];
     let mut later: Vec<(Found, Bytes)> = Vec::new();
     loop {
@@ -218,6 +237,7 @@ pub(super) async fn window(
             open = [None, None];
             newest = Newest::new(n, span);
             (verdict, unfinished) = ([None; 2], [None; 2]);
+            skipped.clear();
             begun = true;
         }
         let pending = open.iter().flatten().any(|o| o.line < c);
@@ -248,6 +268,7 @@ pub(super) async fn window(
                     &text,
                     &mut verdict,
                     &mut unfinished,
+                    &mut skipped,
                 )
                 .await?;
             }
@@ -276,7 +297,7 @@ pub(super) async fn window(
                         .min(c),
                 )
             };
-            at_from.push(from.map_or(0, |f| out.line_key(born, f).time));
+            let at_from = from.map_or(0, |f| out.line_key(born, f).time);
             return Ok(Some(Window {
                 lines: newest
                     .held
@@ -284,8 +305,12 @@ pub(super) async fn window(
                     .map(|Reverse(r)| r.1)
                     .filter(|l| from.is_some_and(|f| l.line >= f))
                     .collect(),
+                skipped: skipped
+                    .into_iter()
+                    .filter(|l| from.is_some_and(|f| l.line >= f))
+                    .collect(),
                 from,
-                at_from: at_from[0],
+                at_from,
                 tops,
                 ended: at >= end,
                 bottom,
@@ -337,6 +362,7 @@ pub(super) async fn window(
                 &text,
                 &mut verdict,
                 &mut unfinished,
+                &mut skipped,
             )
             .await?;
         }
@@ -440,6 +466,8 @@ impl Reader {
         // The runs whose scan reached the ring's first byte.
         let mut bottomed = vec![false; self.srcs.len()];
         let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
+        // What the steps met that a search leaves out.
+        let mut skipped: Vec<Cand> = Vec::new();
         // Where a search out of time stopped: every line at or after it was read, none before it.
         let mut stopped = None;
         while let Some(Ranked(bound, i)) = unread.pop() {
@@ -484,6 +512,7 @@ impl Reader {
                     for line in win.lines {
                         newest.hold(line);
                     }
+                    skipped.extend(win.skipped);
                     bottomed[i] = win.bottom;
                     (
                         from,
@@ -503,8 +532,7 @@ impl Reader {
             if !(win.bottom && resolved || given(&bound, &self.span.floor)) {
                 unread.push(Ranked(bound, i));
             }
-            // A stop here gives a `before`, which keeps nothing of a finished run to drop, and a scan backwards
-            // reads nothing again: both are false of it, not left out.
+            // A tail has neither ([`search_stops`]).
             let (dropped, rescanning) = (false, false);
             // A run whose end is not known sorts last until it has been scanned once. A page stops only below
             // where it began, so the next one is shorter.
@@ -555,6 +583,13 @@ impl Reader {
         for Reverse(Ranked(_, c)) in &newest.held {
             let p = &mut first[c.src][c.stream];
             let part = (c.key.pos, c.line);
+            *p = Some(p.map_or(part, |p| p.min(part)));
+        }
+        // A line left out that is newer than the oldest match is read too, and so counted here: what is older is
+        // the page before's.
+        for c in skipped.iter().filter(|c| !merge_lt(&c.key, &oldest)) {
+            let p = &mut first[c.src][c.stream];
+            let part = (c.line, c.line);
             *p = Some(p.map_or(part, |p| p.min(part)));
         }
         for (i, src) in self.srcs.iter_mut().enumerate() {

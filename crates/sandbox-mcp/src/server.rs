@@ -1022,7 +1022,7 @@ impl SandboxMcp {
 
     #[tool(
         name = "job_logs",
-        description = "Read the output of the scope's jobs as one list in time order, with a cursor. Returns entries, each with type and t: line (job, run, stream, offset, line; partial is true for all but the last part of a line over 64 KiB), started, exited (code and signal) and gap (bytes the sandbox no longer held); and cursor and more. job is the job's name, or its id. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
+        description = "Read the output of the scope's jobs as one list in time order, with a cursor. Returns entries, each with type and t: line (job, run, stream, offset, line; partial is true for all but the last part of a line over 64 KiB), started, exited (code and signal) and gap (bytes the sandbox no longer held); and cursor and more. skipped_long_lines, when there, is how many lines over 1 MiB a query left out. job is the job's name, or its id. Pass cursor back to continue: no line is repeated and none skipped, even after a dropped connection. follow_ms waits for new lines after catching up. At most limit lines (default 200) and about 128 KiB per call; more says to call again with the cursor. Only the given scope's jobs are read.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn job_logs(&self, Parameters(a): Parameters<JobLogsArgs>) -> ToolReply {

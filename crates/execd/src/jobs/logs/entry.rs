@@ -19,8 +19,6 @@ pub(crate) struct Entry<'a> {
     pub(crate) matched: bool,
     /// Lines before it were let go of for their size.
     pub(crate) context_cut: bool,
-    /// A part of a line too long to search, given whatever was asked; it says this and not `match`.
-    pub(crate) unsearched: bool,
     pub(crate) line: Option<Cow<'a, str>>,
     pub(crate) partial: bool,
     pub(crate) code: Option<i32>,
@@ -75,7 +73,6 @@ impl Entry<'_> {
         number(out, b",\"offset\":", self.offset);
         text(out, b",\"level\":\"", self.level);
         text(out, b",\"message\":\"", self.message);
-        flag(out, b",\"unsearched\":true", self.unsearched);
         flag(out, b",\"match\":true", self.matched);
         flag(out, b",\"context_cut\":true", self.context_cut);
         text(out, b",\"line\":\"", self.line.as_deref());
@@ -123,9 +120,7 @@ impl Entry<'_> {
         out.extend_from_slice(self.t.as_bytes());
         out.extend_from_slice(b"\",\"type\":\"");
         out.extend_from_slice(self.kind.as_bytes());
-        out.push(b'"');
-        flag(out, b",\"unsearched\":true", self.unsearched);
-        out.push(b'}');
+        out.extend_from_slice(b"\"}");
     }
 }
 
@@ -216,4 +211,30 @@ fn push_json_text(out: &mut Vec<u8>, text: &str) {
         }
     }
     out.extend_from_slice(&bytes[run..]);
+}
+
+/// About what a line's entry takes besides its text and its job's name.
+const ENTRY_BYTES: u64 = 128;
+
+/// About what the entry of a line of `job` with these bytes takes, never less than its text as written: what a
+/// tail's cap counts. A JSON line's text is counted twice, for the `message` beside it.
+pub(crate) fn written_len(job: &str, text: &[u8]) -> u64 {
+    let lossy;
+    let bytes = match std::str::from_utf8(text) {
+        Ok(_) => text,
+        Err(_) => {
+            lossy = String::from_utf8_lossy(text);
+            lossy.as_bytes()
+        }
+    };
+    let escaped: u64 = bytes
+        .iter()
+        .map(|&b| match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum();
+    let times = if text.first() == Some(&b'{') { 2 } else { 1 };
+    escaped * times + job.len() as u64 + ENTRY_BYTES
 }
