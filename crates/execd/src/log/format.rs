@@ -1,9 +1,7 @@
 //! The bytes of the one log (format 4): segment names, the segment header, the record header and their CRC32C.
 
-/// The segment size: a segment at least this long is finished. Fixed here until measured.
-pub const SEGMENT: u64 = 128 << 10;
-/// The largest segment size a reader accepts (the top of the range still being measured).
-pub const SEGMENT_MAX: u64 = 256 << 10;
+/// The segment size, measured: a segment at least this long is finished.
+pub const SEGMENT: u64 = 256 << 10;
 /// Bytes of a segment header.
 pub const HEADER: usize = 40;
 /// Bytes of a record header, and the room a caller of `Writer::append` leaves before the bytes it read.
@@ -101,7 +99,7 @@ fn record_crc(number: u64, off: u64, time: u64, stream: Stream, data: &[u8]) -> 
 }
 
 /// Write the header of the record `frame[RECORD..]` into `frame[..RECORD]`. The caller holds the record to
-/// 1 to `RECORD_MAX` bytes and `time - base` to 40 bits (`execd_log::roll`).
+/// 1 to `RECORD_MAX` bytes and `time - base` to 40 bits.
 pub(super) fn record(
     frame: &mut [u8],
     number: u64,
@@ -115,6 +113,12 @@ pub(super) fn record(
     head[1..3].copy_from_slice(&((data.len() - 1) as u16).to_le_bytes());
     head[3..8].copy_from_slice(&(time - base).to_le_bytes()[..5]);
     head[8..].copy_from_slice(&record_crc(number, off, time, stream, data).to_le_bytes());
+}
+
+/// Bytes of the record at the start of `b`, header and all, once its header is there to say.
+pub(super) fn record_size(b: &[u8]) -> Option<usize> {
+    let h = b.first_chunk::<RECORD>()?;
+    Some(RECORD + 1 + usize::from(u16::from_le_bytes(at(h, 1)?)))
 }
 
 /// The record at the start of `b`, expected at text offset `off` of segment `number`; `None` when nothing that

@@ -51,8 +51,8 @@ fn write(spool: &Path, total: u64, size: usize) {
 
 /// Every byte from `from`; how many, and the newlines in them.
 fn read(reader: &mut Reader, dir: &Path, from: u64) -> (u64, usize) {
-    let mut log = reader.open(dir).unwrap();
-    let mut cursor = log.read(from).unwrap();
+    let mut log = reader.open(dir, None).unwrap();
+    let mut cursor = log.read(from);
     let (mut bytes_read, mut lines) = (0, 0);
     while let Some(item) = cursor.next().unwrap() {
         if let Item::Data { bytes, .. } = item {
@@ -81,7 +81,7 @@ fn main() {
         write(spool.path(), 32 << 20, size);
         let dir = spool.path().join("log");
         let mut reader = Reader::new();
-        let end = reader.open(&dir).unwrap().end().unwrap().unwrap();
+        let end = reader.open(&dir, None).unwrap().end().unwrap().unwrap();
         let (mut rate, mut tail) = (Vec::new(), Vec::new());
         for _ in 0..RUNS {
             let wall = Instant::now();

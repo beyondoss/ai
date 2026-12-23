@@ -1,6 +1,7 @@
 //! The one log's writer: the output keeper's, one a job. Create, append, start the next segment, delete the
 //! oldest, take a new limit. A write the disk refuses or cuts short keeps its rest and goes on when asked.
-//! When a segment starts (`execd_log::roll`) and which go (`execd_log::retire`) are the kernel's.
+//! Which segments go is the kernel's (`execd_log::retire`); a new one starts by the format's rule, and never
+//! while anything of the last record is unwritten.
 
 use std::fs::File;
 use std::io;
@@ -10,11 +11,13 @@ use std::time::{Duration, Instant};
 use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::format::{self, HEADER, RECORD, RECORD_MAX, SEGMENT, SEGMENT_MAX, Stream};
+use super::format::{self, HEADER, RECORD, RECORD_MAX, SEGMENT, Stream};
 use crate::fault::{self, At, Who};
 
 /// The log's directory in a job's spool.
 pub const DIR: &str = "log";
+/// The microseconds after its segment's base that a record header cannot say: 40 bits of them.
+const DELTA_END: u64 = 1 << 40;
 
 /// What an append or a retry did besides taking the bytes.
 #[derive(Debug, Default)]
@@ -63,9 +66,9 @@ impl Writer {
         Self::sized(spool, mark, limit, SEGMENT)
     }
 
-    /// [`Self::create`] with another segment size, at most `SEGMENT_MAX`: for tests and measurement.
+    /// [`Self::create`] with another segment size: for tests and measurement.
     pub fn sized(spool: BorrowedFd<'_>, mark: &str, limit: u64, size: u64) -> io::Result<Self> {
-        if size == 0 || size > SEGMENT_MAX {
+        if size == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let made = fault::io(At::LogCreate, Who::Mark(mark), || {
@@ -119,8 +122,7 @@ impl Writer {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let time = now.max(self.time);
-        let open = self.seg.as_ref().map(|_| (self.len, self.base));
-        if execd_log::roll(open, self.size, time) {
+        if self.seg.is_none() || self.len >= self.size || time - self.base >= DELTA_END {
             self.seg = None;
             self.head = Some((format::header(self.next, self.end, time, self.mid), 0));
             self.base = time;
