@@ -197,8 +197,12 @@ impl Warm {
     /// two places a follower stood at are both there.
     fn note(&mut self, h: Hint) {
         let i = self.hints.partition_point(|k| k.off < h.off);
-        if self.hints.get(i).is_some_and(|k| k.off == h.off) {
-            self.hints[i] = h;
+        // After a segment's last record and before the next one's first is one offset in two segments: the later
+        // is where a read from it goes on, so the earlier never takes its place.
+        if let Some(k) = self.hints.get_mut(i).filter(|k| k.off == h.off) {
+            if k.number <= h.number {
+                *k = h;
+            }
             return;
         }
         if i >= 2 && h.off - self.hints[i - 2].off < NEAR {
