@@ -131,9 +131,11 @@ pub enum Op {
         run: String,
         from: u64,
     },
-    /// The output of the scope's jobs as lines; `tail`: only the newest this many.
+    /// The output of the scope's jobs as lines; `tail`: only the newest this many; `query`: only those it takes.
     Logs {
         tail: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
     },
     /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {
@@ -209,7 +211,18 @@ pub enum Answer {
         code: Option<i32>,
         chunks: Vec<Chunk>,
     },
-    Lines(Vec<Line>),
+    Lines {
+        lines: Vec<Line>,
+        /// The gaps said: the run, and the bytes missing where execd knows.
+        #[serde(default)]
+        gaps: Vec<(String, Option<u64>)>,
+        /// The runs the answer says exited.
+        #[serde(default)]
+        exited: Vec<String>,
+        /// The answer was cut short and says there is more.
+        #[serde(default)]
+        more: bool,
+    },
     /// A stat: the file's size, `None` for no file.
     Size(Option<u64>),
     /// The paths a list or a search gave, each whole: nothing cut off by a limit.

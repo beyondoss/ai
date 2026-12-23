@@ -740,9 +740,56 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
             after_exit: false,
         })
         .collect();
-    h.call(Op::Logs { tail }, Answer::Lines(lines));
+    let answer = Answer::Lines {
+        lines,
+        gaps: Vec::new(),
+        exited: Vec::new(),
+        // What is judged here is each line and their order, not that none is left out.
+        more: true,
+    };
+    h.call(Op::Logs { tail, query: None }, answer);
     h.settle(&[("r1", &[])], &[("r1", Some(0))]);
     h
+}
+
+#[test]
+fn p3_a_log_of_every_line_leaves_none_out_unsaid() {
+    let read = |lines: &[&str], gap: Option<u64>, exited: bool| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n3\n");
+        h.exited("r1", 0);
+        let answer = Answer::Lines {
+            lines: lines
+                .iter()
+                .map(|text| Line {
+                    run: "r1".into(),
+                    stderr: false,
+                    text: (*text).into(),
+                    after_exit: false,
+                })
+                .collect(),
+            gaps: gap.map(|n| ("r1".into(), Some(n))).into_iter().collect(),
+            exited: exited.then(|| "r1".into()).into_iter().collect(),
+            more: false,
+        };
+        h.call(
+            Op::Logs {
+                tail: None,
+                query: None,
+            },
+            answer,
+        );
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        h
+    };
+    read(&["1", "2", "3"], None, true).holds();
+    // Not all read yet.
+    read(&["1", "2"], None, false).holds();
+    read(&["1", "3"], None, false).breaks(P3);
+    read(&["1", "2"], None, true).breaks(P3);
+    read(&["3"], Some(4), true).holds();
+    read(&["3"], Some(2), true).breaks(P3);
 }
 
 #[test]

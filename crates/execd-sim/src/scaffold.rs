@@ -129,6 +129,13 @@ impl Build {
         job
     }
 
+    /// [`Self::ended_job`] that wrote more than execd keeps in memory: the start of its output is read from disk.
+    pub fn flooded_job(&mut self) -> Job {
+        let job = self.job(false, Some(JobFault::Floods));
+        self.setup(Act::Finish { step: job.start });
+        job
+    }
+
     pub fn file(&mut self, path: &str) -> String {
         let value = self.value();
         self.setup_call(Op::Write {
@@ -215,8 +222,12 @@ impl Build {
                 from: 0,
             },
             K::Logs => {
-                self.ended_job();
-                Op::Logs { tail: None }
+                self.flooded_job();
+                // A query every line matches: a search's way through the output, and every line is still owed.
+                Op::Logs {
+                    tail: None,
+                    query: Some("*".into()),
+                }
             }
             K::Write => {
                 self.file("d/f");

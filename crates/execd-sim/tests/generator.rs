@@ -207,7 +207,14 @@ fn coverage_counts_only_what_the_history_shows() {
         0,
         vec![
             call(1, 1, Op::List),
-            call(2, 2, Op::Logs { tail: None }),
+            call(
+                2,
+                2,
+                Op::Logs {
+                    tail: None,
+                    query: None,
+                },
+            ),
             step(
                 3,
                 Vec::new(),
@@ -241,7 +248,13 @@ fn coverage_counts_only_what_the_history_shows() {
             vec![
                 sent(1, Op::List),
                 injected.clone(),
-                sent(2, Op::Logs { tail: None }),
+                sent(
+                    2,
+                    Op::Logs {
+                        tail: None,
+                        query: None,
+                    },
+                ),
                 done(2),
                 done(1),
             ],
@@ -255,12 +268,24 @@ fn coverage_counts_only_what_the_history_shows() {
             sent(1, Op::List),
             injected,
             done(1),
-            sent(2, Op::Logs { tail: None }),
+            sent(
+                2,
+                Op::Logs {
+                    tail: None,
+                    query: None,
+                },
+            ),
             done(2),
         ],
         vec![
             sent(1, Op::List),
-            sent(2, Op::Logs { tail: None }),
+            sent(
+                2,
+                Op::Logs {
+                    tail: None,
+                    query: None,
+                },
+            ),
             done(2),
             done(1),
         ],
