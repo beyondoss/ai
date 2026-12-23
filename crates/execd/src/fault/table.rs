@@ -174,6 +174,14 @@ points! {
     TermFrame "term.frame" WRITE Blocking "term.rs: a frame from the keeper to execd";
     TermRequest "term.request.write" WRITE Async "term.rs: a frame from execd to the keeper";
     LaneThread "lane.thread" EFFECT Blocking "jobs.rs: a tail's own thread";
+    LogCreate "log.create" EFFECT Blocking "log/write.rs: the one log's directory or a segment made";
+    LogHeader "log.header" WRITE Blocking "log/write.rs: a segment's header";
+    LogAppend "log.append" WRITE Blocking "log/write.rs: a record";
+    LogUnlink "log.unlink" EFFECT Blocking "log/write.rs: an old segment deleted";
+    LogLimit "log.limit" STEP Blocking "log/write.rs: a new limit reaches the writer";
+    LogList "log.list" EFFECT Blocking "log/read.rs: a log listed";
+    LogOpen "log.open" EFFECT Blocking "log/read.rs: a segment opened";
+    LogRead "log.read" EFFECT Blocking "log/read.rs: a segment read";
     OutputThread "output.thread" EFFECT Blocking "jobs/output.rs: a thread for a job's output";
     OutputRemove "output.remove" EFFECT Blocking "jobs/output.rs: a job's file removed";
     SyncThread "sync.thread" EFFECT Blocking "durable.rs: one fsync's thread";

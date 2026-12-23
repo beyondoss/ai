@@ -10,6 +10,15 @@
 //! knob, and the subscriber with an env filter was about half a megabyte of resident memory in a
 //! process whose floor is under a megabyte (ARCHITECTURE.md, "Memory").
 
+/// execd's one log of a job's output (format 4): its bytes, its writer (the output keeper) and its reader
+/// (execd). Nothing in the product calls it yet. Public for `tests/onelog.rs`.
+#[doc(hidden)]
+pub mod format;
+#[doc(hidden)]
+pub mod read;
+#[doc(hidden)]
+pub mod write;
+
 use std::fmt::{Arguments, Write as _};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU8, Ordering};

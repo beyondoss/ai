@@ -846,6 +846,23 @@ pub proof fn lemma_honest(log: Seq<Seq<u64>>, blocks: Seq<Block>, ks: Seq<int>)
 // The writer.
 // ---------------------------------------------------------------------------------------------
 
+/// The microseconds after its segment's base that a record header cannot say: 40 bits of them.
+pub const DELTA_END: u64 = 0x100_0000_0000;
+
+/// L10: whether a record read at `time` starts a new segment. `open` is the open segment's length and base
+/// time. A segment is finished once it is `size` long, or too old for a record to say when it was.
+pub fn roll(open: Option<(u64, u64)>, size: u64, time: u64) -> (new: bool)
+    requires
+        open matches Some(o) ==> o.1 <= time,
+    ensures
+        new == !(open matches Some(o) && o.0 < size && time - o.1 < DELTA_END),
+{
+    match open {
+        Some((len, base)) => len >= size || (!cfg!(feature = "mut_roll_ignores_age") && time - base >= DELTA_END),
+        None => true,
+    }
+}
+
 /// L1: how many of the oldest kept blocks go before a new one is written. `starts`: the text offset of each kept
 /// block, oldest first; `end`: the bytes written. A block goes while what follows it still holds `retain` bytes of
 /// text, or while more than `cap` blocks would be held: a stated loss, for output whose records cost more than the

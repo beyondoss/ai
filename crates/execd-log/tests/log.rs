@@ -1,5 +1,5 @@
 //! The kernel's decisions, each red under the `mut_*` feature that removes its guard.
-use execd_log::{Answer, Block, Look, Piece, read, retire};
+use execd_log::{Answer, Block, DELTA_END, Look, Piece, read, retire, roll};
 
 fn block(head: Look, recs: &[Look]) -> Block {
     Block {
@@ -72,4 +72,13 @@ fn retention_never_goes_under_the_limit_but_for_the_cap() {
     assert_eq!(retire(&starts, 350, 350, 16), 0);
     assert_eq!(retire(&starts, 350, 1000, 2), 2);
     assert_eq!(retire(&starts, 350, 0, 16), 3);
+}
+
+#[test]
+fn a_segment_is_finished_when_full_or_too_old_to_say_the_time() {
+    assert!(roll(None, 100, 5));
+    assert!(!roll(Some((99, 5)), 100, 5));
+    assert!(roll(Some((100, 5)), 100, 5));
+    assert!(!roll(Some((0, 5)), 100, 5 + DELTA_END - 1));
+    assert!(roll(Some((0, 5)), 100, 5 + DELTA_END));
 }

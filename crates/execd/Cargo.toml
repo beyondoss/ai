@@ -706,6 +706,7 @@ beyond-exec-notify = { path = "../exec-notify", version = "0.1.0" }
 beyond-execd-cgroup = { path = "../execd-cgroup", version = "0.1.0" }
 # The job table's decisions (`execd::job_kernel`), written inside `verus!` and proven there.
 beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
+beyond-execd-log = { path = "../execd-log" }
 # The job output ring's decisions (`execd::ring`), written inside `verus!` and proven there.
 beyond-execd-ring = { path = "../execd-ring", version = "0.1.0" }
 # The heartbeat, the one-shot's first answer and a job's signal scope (`execd::wire_kernel`), written inside `verus!`.
@@ -713,6 +714,7 @@ beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
 # The log query language (`query=` of the `logs` op).
 beyond-logs-query = { path = "../logs-query", version = "0.1.0" }
 bytes.workspace = true
+crc32c = "0.6"
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }
 # The file routes' list and search, in process: the walk and the matcher `rg` is made of (`src/rest/fsops.rs`).

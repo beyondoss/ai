@@ -1,0 +1,309 @@
+//! The one log's writer: the output keeper's, one a job. Create, append, start the next segment, delete the
+//! oldest, take a new limit. A write the disk refuses or cuts short keeps its rest and goes on when asked.
+//! When a segment starts (`execd_log::roll`) and which go (`execd_log::retire`) are the kernel's.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::io::Errno;
+
+use super::format::{self, HEADER, RECORD, RECORD_MAX, SEGMENT, SEGMENT_MAX, Stream};
+use crate::fault::{self, At, Who};
+
+/// The log's directory in a job's spool.
+pub const DIR: &str = "log";
+
+/// What an append or a retry did besides taking the bytes.
+#[derive(Debug, Default)]
+pub struct Appended {
+    /// The disk took not all of it: the rest is held. Read neither pipe of this job, and [`Writer::retry`].
+    pub blocked: Option<io::Error>,
+    /// A segment could not be deleted. It is tried again before any newer one is.
+    pub unlink: Option<io::Error>,
+}
+
+/// The record not yet whole on disk.
+#[derive(Clone, Copy)]
+struct Pending {
+    stream: Stream,
+    len: usize,
+    ends_mid: bool,
+}
+
+pub struct Writer {
+    dir: OwnedFd,
+    mark: String,
+    size: u64,
+    limit: u64,
+    /// The segment being written, its length and its base time.
+    seg: Option<File>,
+    len: u64,
+    base: u64,
+    /// The next segment's number.
+    next: u64,
+    /// The last record's time, the text bytes written, and whether each stream is mid-line.
+    time: u64,
+    end: u64,
+    mid: [bool; 2],
+    /// The text offset of every segment still there, oldest first: numbers `next - starts.len()..next`.
+    starts: Vec<u64>,
+    /// A segment to make, or whose header is not whole, and how much of the header is written.
+    head: Option<([u8; HEADER], usize)>,
+    pending: Option<Pending>,
+    /// The unwritten rest of the pending record; empty, and unallocated, unless the disk refused it.
+    held: Vec<u8>,
+}
+
+impl Writer {
+    /// Make the log's directory in `spool`. `limit` is the bytes of text to keep.
+    pub fn create(spool: BorrowedFd<'_>, mark: &str, limit: u64) -> io::Result<Self> {
+        Self::sized(spool, mark, limit, SEGMENT)
+    }
+
+    /// [`Self::create`] with another segment size, at most `SEGMENT_MAX`: for tests and measurement.
+    pub fn sized(spool: BorrowedFd<'_>, mark: &str, limit: u64, size: u64) -> io::Result<Self> {
+        if size == 0 || size > SEGMENT_MAX {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let made = fault::io(At::LogCreate, Who::Mark(mark), || {
+            rustix::fs::mkdirat(spool, DIR, Mode::RWXU)
+        });
+        match made {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let dir = rustix::fs::openat(
+            spool,
+            DIR,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            dir,
+            mark: mark.to_owned(),
+            size,
+            limit,
+            seg: None,
+            len: 0,
+            base: 0,
+            next: 0,
+            time: 0,
+            end: 0,
+            mid: [false; 2],
+            starts: Vec::new(),
+            head: None,
+            pending: None,
+            held: Vec::new(),
+        })
+    }
+
+    /// Bytes of text written whole.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Whether a record is not whole on disk yet: no other may be appended.
+    pub fn blocked(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Append one read of a pipe: `frame[RECORD..]` are its bytes (1 to `RECORD_MAX`), `frame[..RECORD]` is
+    /// room for the record's header, and `now` is unix microseconds. One write. An error is a caller's: a
+    /// wrong length, or an append while [`Self::blocked`].
+    pub fn append(&mut self, stream: Stream, frame: &mut [u8], now: u64) -> io::Result<Appended> {
+        let len = frame.len().saturating_sub(RECORD);
+        if self.blocked() || len == 0 || len > RECORD_MAX {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let time = now.max(self.time);
+        let open = self.seg.as_ref().map(|_| (self.len, self.base));
+        if execd_log::roll(open, self.size, time) {
+            self.seg = None;
+            self.head = Some((format::header(self.next, self.end, time, self.mid), 0));
+            self.base = time;
+        }
+        let number = match self.head {
+            Some(_) => self.next,
+            None => self.next - 1,
+        };
+        format::record(frame, number, self.end, self.base, time, stream);
+        self.time = time;
+        self.pending = Some(Pending {
+            stream,
+            len,
+            ends_mid: frame.last() != Some(&b'\n'),
+        });
+        let mut done = 0;
+        Ok(match self.write(frame, &mut done) {
+            Ok(()) => self.whole(),
+            Err(e) => {
+                self.held = frame[done..].to_vec();
+                Appended {
+                    blocked: Some(e),
+                    unlink: None,
+                }
+            }
+        })
+    }
+
+    /// The write the disk refused, again. Nothing to do when not [`Self::blocked`].
+    pub fn retry(&mut self) -> Appended {
+        if !self.blocked() {
+            return Appended::default();
+        }
+        let mut held = std::mem::take(&mut self.held);
+        let mut done = 0;
+        match self.write(&held, &mut done) {
+            Ok(()) => self.whole(),
+            Err(e) => {
+                held.drain(..done);
+                self.held = held;
+                Appended {
+                    blocked: Some(e),
+                    unlink: None,
+                }
+            }
+        }
+    }
+
+    /// Drop the record the disk never took, at a job's end. The bytes of text lost: the caller must say so.
+    /// What is torn on disk is never written after: the next append starts a segment.
+    pub fn give_up(&mut self) -> u64 {
+        self.held = Vec::new();
+        self.head = None;
+        match self.pending.take() {
+            Some(p) => {
+                self.seg = None;
+                p.len as u64
+            }
+            None => 0,
+        }
+    }
+
+    /// A new limit, whether or not the job writes.
+    pub fn set_limit(&mut self, limit: u64) -> io::Result<()> {
+        fault::point_blocking(At::LogLimit, Who::Mark(&self.mark));
+        self.limit = limit;
+        self.retire()
+    }
+
+    /// Delete the oldest segments the limit does not need, oldest first, stopping at one that will not go.
+    pub fn retire(&mut self) -> io::Result<()> {
+        if self.starts.is_empty() {
+            return Ok(());
+        }
+        let gone = execd_log::retire(&self.starts, self.end, self.limit, self.cap());
+        let first = self.next - self.starts.len() as u64;
+        for i in 0..gone {
+            let name = format::name(first + i as u64);
+            let unlinked = fault::io(At::LogUnlink, Who::Mark(&self.mark), || {
+                rustix::fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty())
+            });
+            if let Err(e) = unlinked
+                && e != Errno::NOENT
+            {
+                self.starts.drain(..i);
+                return Err(e.into());
+            }
+        }
+        self.starts.drain(..gone);
+        Ok(())
+    }
+
+    fn cap(&self) -> usize {
+        usize::try_from(self.limit.saturating_mul(2) / self.size)
+            .unwrap_or(usize::MAX)
+            .saturating_add(2)
+    }
+
+    /// The pending record is on disk: count it, and retire.
+    fn whole(&mut self) -> Appended {
+        if let Some(p) = self.pending.take() {
+            self.end += p.len as u64;
+            self.mid[p.stream as usize] = p.ends_mid;
+        }
+        self.held = Vec::new();
+        Appended {
+            blocked: None,
+            unlink: self.retire().err(),
+        }
+    }
+
+    /// Make the segment if one is due, then write what is left of `record` from `done` on.
+    fn write(&mut self, record: &[u8], done: &mut usize) -> io::Result<()> {
+        if let Some((head, mut at)) = self.head {
+            if self.seg.is_none() {
+                let name = format::name(self.next);
+                let file = fault::io(At::LogCreate, Who::Mark(&self.mark), || {
+                    rustix::fs::openat(
+                        &self.dir,
+                        name.as_str(),
+                        OFlags::WRONLY
+                            | OFlags::APPEND
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::RUSR | Mode::WUSR,
+                    )
+                })?;
+                self.seg = Some(File::from(file));
+                self.next += 1;
+                self.starts.push(self.end);
+                self.len = 0;
+            }
+            while at < HEADER {
+                at += self.write_some(At::LogHeader, &head[at..])?;
+                self.head = Some((head, at));
+            }
+            self.head = None;
+        }
+        while *done < record.len() {
+            *done += self.write_some(At::LogAppend, &record[*done..])?;
+        }
+        Ok(())
+    }
+
+    /// One `write` to the open segment, which may take less than all of `buf`.
+    fn write_some(&mut self, at: At, buf: &[u8]) -> io::Result<usize> {
+        let Some(seg) = &self.seg else {
+            return Err(io::Error::other("no segment is open"));
+        };
+        loop {
+            let wrote = fault::write(at, Who::Mark(&self.mark), buf, |b| {
+                rustix::io::write(seg.as_fd(), b)
+            });
+            match wrote {
+                Ok(0) => return Err(Errno::NOSPC.into()),
+                Ok(n) => {
+                    self.len += n as u64;
+                    return Ok(n);
+                }
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+}
+
+/// A read of fewer bytes than this is a small one.
+const GATHER_BELOW: usize = 64;
+/// A small read this soon after the last of the same pipe is one of a run.
+const GATHER_WITHIN: Duration = Duration::from_micros(400);
+/// How long the keeper then leaves that pipe.
+const GATHER_FOR: Duration = Duration::from_micros(200);
+
+/// One pipe's gathering: a program writing a few bytes at a time is left to write more before it is read again.
+#[derive(Clone, Copy, Default)]
+pub struct Gather(Option<Instant>);
+
+impl Gather {
+    /// After a read of `n` bytes at `now`: how long to leave the pipe.
+    pub fn read(&mut self, n: usize, now: Instant) -> Option<Duration> {
+        let last = self.0.replace(now)?;
+        (n < GATHER_BELOW && now.duration_since(last) < GATHER_WITHIN).then_some(GATHER_FOR)
+    }
+}
