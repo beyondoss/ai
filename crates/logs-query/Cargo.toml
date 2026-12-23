@@ -19,6 +19,8 @@ memchr = "2"
 # Edit distance for `word~`.
 rapidfuzz = "0.5"
 regex = "1"
+# A pattern's required text, looked for before a line is read as JSON.
+regex-syntax = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 # The query grammar. Exact: what a query means must not move under a `cargo update`.
@@ -33,6 +35,9 @@ mut_missing_matches_range = [] # a line without the field passes a range
 mut_number_text_only = [] # "500" is not compared as a number
 mut_and_chain_optional = [] # in `a b AND c` the chain the library marks `?` is read as optional
 mut_prefilter_trusts_escapes = [] # the text prefilter rejects a line that spells a value with \u
+mut_prefilter_takes_one_prefix = [] # a pattern with several beginnings is required to have the first
+mut_named_forgets_dotted = [] # `user.plan` does not keep `user`
+mut_named_keeps_first = [] # a repeated key keeps its first value
 mut_value_is_substring = [] # `path:/health` matches `/healthz`
 
 [[bench]]

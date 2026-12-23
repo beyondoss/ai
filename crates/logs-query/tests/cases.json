@@ -1,6 +1,54 @@
 {
   "cases": [
     {
+      "rule": "a pattern with several beginnings",
+      "query": "path:/v[0-9]x/",
+      "line": "{\"path\":\"/api/v7x\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern with a beginning",
+      "query": "msg:/ERR-[0-9]+/",
+      "line": "{\"msg\":\"failed ERR-42\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern with a beginning",
+      "query": "msg:/ERR-[0-9]+/",
+      "line": "{\"msg\":\"failed ERR 42\"}",
+      "matches": false
+    },
+    {
+      "rule": "a pattern's beginning spelled with an escape",
+      "query": "msg:/ERR-[0-9]+/",
+      "line": "{\"msg\":\"\\u0045RR-42\"}",
+      "matches": true
+    },
+    {
+      "rule": "a nested field, with other members",
+      "query": "user.plan:pro",
+      "line": "{\"a\":[1],\"user\":{\"plan\":\"pro\"},\"z\":{}}",
+      "matches": true
+    },
+    {
+      "rule": "a repeated key, the last value",
+      "query": "status:502",
+      "line": "{\"status\":200,\"status\":502}",
+      "matches": true
+    },
+    {
+      "rule": "a repeated key, the last value",
+      "query": "status:200",
+      "line": "{\"status\":200,\"status\":502}",
+      "matches": false
+    },
+    {
+      "rule": "a member not asked for that is no JSON",
+      "query": "status:502",
+      "line": "{\"status\":502,\"x\":1e400}",
+      "matches": false
+    },
+    {
       "rule": "a word, inside a longer word",
       "query": "time",
       "line": "request timeout",

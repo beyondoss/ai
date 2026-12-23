@@ -245,6 +245,29 @@ fn value_literal(s: &str) -> bool {
     raw_literal(s) && !s.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
 }
 
+/// The text every match of `pattern` begins with, as something the line must hold, when the line spells it as
+/// it is. None for a pattern with no such beginning (an alternation of different words, a leading class).
+fn pattern_needs(pattern: &str) -> Vec<Need> {
+    let Ok(hir) = regex_syntax::Parser::new().parse(pattern) else {
+        return Vec::new();
+    };
+    let literals = regex_syntax::hir::literal::Extractor::new().extract(&hir);
+    let common = if cfg!(feature = "mut_prefilter_takes_one_prefix") {
+        literals
+            .literals()
+            .and_then(|of| of.first())
+            .map(|l| l.as_bytes())
+    } else {
+        literals.longest_common_prefix()
+    };
+    common
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|text| value_literal(text))
+        .map(|text| Need::Exact(Box::new(memmem::Finder::new(text.as_bytes()).into_owned())))
+        .into_iter()
+        .collect()
+}
+
 fn field_of(name: &str) -> Result<Field, ParseError> {
     Ok(match name {
         "job" => Field::Job,
@@ -413,7 +436,7 @@ fn leaf(leaf: &UserInputLeaf) -> Result<Expr, ParseError> {
             term(
                 field,
                 Pred::Regex(re, Said::Pattern(pattern.clone())),
-                Vec::new(),
+                pattern_needs(pattern),
             )
         }
         UserInputLeaf::Range {
