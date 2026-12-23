@@ -570,25 +570,36 @@ fn p1_across_a_power_loss() {
 
 #[test]
 fn p3_across_a_power_loss() {
-    // A running job's output is not synced: its end may be lost, never changed.
-    let after = |told_ended: bool, served: &str| {
+    // Excused only where the machine was cut, the ended row was not on the disk, the job came back lost and
+    // the missing output is told as a gap.
+    let after = |loss: Fault, on_disk: &[&str], code: i32, from: u64, served: &str| {
         let mut h = H::default();
         h.start("r1", Some("k"));
         h.wrote("r1", "1\n2\n");
         h.exited("r1", 0);
-        if told_ended {
-            h.output("r1", 0, 0, "1\n2\n", true);
-        }
-        h.power_loss();
-        h.output("r1", 0, 0, served, true);
-        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h.events.push(Event::Fault(loss));
+        h.events.push(Event::Witness(Witness::DurableEnded {
+            runs: on_disk.iter().map(|r| r.to_string()).collect(),
+        }));
+        h.output("r1", 0, from, served, true);
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
         h
     };
-    after(false, "1\n").holds();
-    after(false, "2\n").breaks(P3);
-    // Once execd said it ended, the output was on the disk.
-    after(true, "1\n2\n").holds();
-    after(true, "1\n").breaks(P3);
+    let cut = || Fault::PowerLoss;
+    after(cut(), &[], -1, 0, "1\n2\n").holds();
+    after(cut(), &[], -1, 1, "").holds();
+    after(cut(), &[], -1, 0, "2\n").breaks(P3);
+    // Short with no gap told.
+    after(cut(), &[], -1, 0, "1\n").breaks(P3);
+    // The row was on the disk, so the output was to be.
+    after(cut(), &["r1"], -1, 1, "").breaks(P3);
+    // All of it gone behind an exact end: excused only while the row was not on the disk.
+    after(cut(), &[], -1, 4, "").holds();
+    after(cut(), &["r1"], 0, 4, "").breaks(P3);
+    // It did not come back lost.
+    after(cut(), &[], 0, 1, "").breaks(P3);
+    // execd alone was ended: nothing was taken from the machine.
+    after(Fault::KillExecd, &[], -1, 1, "").breaks(P3);
 }
 
 #[test]

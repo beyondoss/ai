@@ -336,6 +336,9 @@ pub enum PointFault {
 pub enum Witness {
     /// After a damaged ledger and the start that followed: the spools that were there before and are not now.
     Spools { lost: Vec<String> },
+    /// At a power cut, before what was not synced was lost: the runs whose ended row the syncs had put on
+    /// the disk.
+    DurableEnded { runs: Vec<String> },
     /// The command of `run` began, as process `pid`: once per spawn.
     Ran { run: String, pid: u32 },
     /// The command's own record of what it writes, made before the write, in order per stream.

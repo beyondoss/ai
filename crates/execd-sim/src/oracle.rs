@@ -263,6 +263,42 @@ impl<'h> Index<'h> {
         })
     }
 
+    /// Whether a power cut before event `now` found `run`'s ended row on the disk.
+    fn row_was_on_disk(&self, run: &str, now: usize) -> bool {
+        self.losses.iter().filter(|l| **l < now).any(|l| {
+            self.seen.iter().any(|(at, w)| {
+                at > l
+                    && matches!(w, Witness::DurableEnded { runs } if runs.iter().any(|r| r == run))
+            })
+        })
+    }
+
+    /// Whether a sync was made to fail in this run.
+    fn sync_failed(&self) -> bool {
+        self.h.events.iter().any(|e| {
+            matches!(e, Event::Injected { point, fault, .. }
+                if point.contains("fsync") && *fault != PointFault::Hold)
+        })
+    }
+
+    /// Whether a power cut before the answer at `now` may have taken the end of `run`'s output, in the one
+    /// window ARCHITECTURE.md states: the job's ended row was not on the disk at the cut (by what the syncs had
+    /// recorded), and it came back lost (-1). The row is written only once the output is synced, so a job
+    /// that has its row on the disk has its output there too.
+    fn cut_took_tail(&self, run: &str, now: usize) -> bool {
+        self.losses.iter().filter(|l| **l < now).any(|l| {
+            let on_disk = self.seen.iter().find_map(|(at, w)| match w {
+                Witness::DurableEnded { runs } if at > l => Some(runs),
+                _ => None,
+            });
+            on_disk.is_some_and(|runs| !runs.iter().any(|r| r == run))
+                && self.calls.iter().any(|c| {
+                    matches!(c.answer, Some((a, Answer::Rows(rows)))
+                        if a > *l && rows.iter().any(|r| r.run == run && r.ended == Some(-1)))
+                })
+        })
+    }
+
     /// Whether a retire accounts for `c` being turned away at `at`. A lease nobody commits runs out
     /// before the run settles.
     fn intake_may_be_shut(&self, c: &Call<'_>, at: usize) -> bool {
@@ -729,13 +765,31 @@ fn served_right(
                 );
             }
         }
+        // The ended row is written once the output is synced: with it on the disk at a cut, the output is there
+        // too. An end said exactly, over a gap where all of it was, is that output lost. (A sync that failed
+        // ends the job all the same.)
+        if *done
+            && total > 0
+            && from > asked
+            && chunks.iter().all(|k| k.data.is_empty())
+            && ix.row_was_on_disk(run, c.sent)
+            && !(ix.lost_unsaved(run, at) || ix.output_dropped(run) || ix.sync_failed())
+        {
+            v.accuse(
+                Promise::P3,
+                vec![c.sent, at],
+                format!("{run}: its ended row was on the disk at the cut and its output is gone"),
+            );
+        }
         // A finished command's output ends where its record does: short is a loss no gap names, and a gap to
         // an end short of it is an end told on a guess.
         if *done
             && let Some(exit) = finished
             && offset != total
             && !(offset < total
-                && (ix.tail_may_be_lost(run, at)
+                && ((from > &asked
+                    && chunks.iter().all(|k| k.data.is_empty())
+                    && ix.cut_took_tail(run, at))
                     || ix.lost_unsaved(run, at)
                     || ix.output_dropped(run)))
         {

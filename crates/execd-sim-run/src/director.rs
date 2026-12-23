@@ -1373,6 +1373,21 @@ impl Director<'_> {
                             Fault::PowerCut { seed, short } => Some((*seed, short.as_slice())),
                             _ => None,
                         };
+                        let ended = self.machine.synced_ended();
+                        let runs = {
+                            let book = self.wire.book.lock().unwrap_or_else(|e| e.into_inner());
+                            ended
+                                .into_iter()
+                                .map(|(scope, id, mark)| {
+                                    let by_mark = book.marks.get(&mark);
+                                    by_mark
+                                        .or_else(|| book.runs.get(&(scope, id.clone())))
+                                        .cloned()
+                                        .unwrap_or(id)
+                                })
+                                .collect()
+                        };
+                        self.saw(Witness::DurableEnded { runs });
                         self.machine.power_loss(torn)?;
                         for (path, what) in &self.placed {
                             if std::fs::symlink_metadata(machine::on(&self.machine.root(), path))
