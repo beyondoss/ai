@@ -1,7 +1,7 @@
 //! Selection: whether a line counts. `query=` is `logs_query` (`crates/logs-query/RULES.md`).
 
 use super::lines::STREAMS;
-use logs_query::{Meta, Query, Summary};
+use logs_query::{Meta, ParseError, Query, Summary};
 
 /// What the query asks to see: which runs and streams, and which of their lines.
 pub(super) struct Want {
@@ -39,12 +39,9 @@ impl Want {
 }
 
 /// The query as written and parsed; `None` for none.
-pub(super) fn parse(text: Option<&str>) -> Result<Option<(String, Query)>, String> {
+pub(super) fn parse(text: Option<&str>) -> Result<Option<(String, Query)>, ParseError> {
     let Some(text) = text.filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
-    match logs_query::parse(text) {
-        Ok(q) => Ok(Some((text.to_owned(), q))),
-        Err(e) => Err(e.to_string()),
-    }
+    logs_query::parse(text).map(|q| Some((text.to_owned(), q)))
 }

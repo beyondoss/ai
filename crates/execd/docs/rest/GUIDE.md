@@ -519,8 +519,10 @@ c -G "$H/v1/logs" -d scope=s --data-urlencode 'query=level:>=warn status:>=500 -
 
 A word or `"phrase"` is found anywhere in the line, any case. `field:value` reads a JSON line's field (`level:error`,
 `status:>=500`, `user.plan:pro`, `duration_ms:[500 TO *]`), `/regex/` matches as written, a space or `AND` is both,
-`OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A mistake is `400` with what was expected:
-`missing keyword TO at character 11`, the character named where it is known. A JSON line's entry also says its `level` and `message`.
+`OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A query that is not one, or is over 512 bytes, is `400 invalid_query` with what was
+expected: `missing keyword TO at character 11`, the character (counted from 1) named where it is known. The error object
+then also has `at`, the same place counted from 0 in Unicode characters of the query as sent; it is absent when the
+place is not certain. A JSON line's entry also says its `level` and `message`.
 
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
 matched part by part.
@@ -741,6 +743,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | status | code                               | meaning                                                                                                                          | do                                                              |
 | ------ | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | 400    | `invalid_request`                  | malformed JSON, a wrong type, a bad number or header, `kept:false`, an out-of-range `limit`                                      | fix the request; the `message` names the member                 |
+| 400    | `invalid_query`                    | a logs `query` that is not one, or is over 512 bytes; `at` says where when certain                                               | fix the query                                                   |
 | 400    | `unknown_field`                    | a JSON member execd does not know                                                                                                | remove or correct it                                            |
 | 400    | `invalid_job_id`                   | the `id` is not 1 to 64 characters of `[0-9a-z_-]`                                                                               | pick another id                                                 |
 | 400    | `invalid_idempotency_key`          | the key is empty or over 128 bytes                                                                                               | send a shorter key                                              |

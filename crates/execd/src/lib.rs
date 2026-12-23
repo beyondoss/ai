@@ -750,9 +750,12 @@ pub struct LogsQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsError {
     pub status: u16,
-    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters.
+    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters;
+    /// `invalid_query`, a `query` that is not one.
     pub code: Option<&'static str>,
     pub message: String,
+    /// Where in the `query` the mistake is, as a count of characters from 0, when that is certain.
+    pub at: Option<usize>,
 }
 
 impl std::fmt::Display for LogsError {

@@ -34,7 +34,8 @@ use super::{ApiError, Call, Op, Query};
 use crate::LogsQuery;
 use crate::http::{self, Resp};
 use crate::jobs::logs::{
-    Answer, BUSY_WHY, Commit, Entry, Failure, NOT_GRANTED, Order, Reader, drive, open, stream, turn,
+    Answer, BUSY_WHY, Commit, Entry, Failure, NOT_GRANTED, Order, Reader, drive, open, refused,
+    stream, turn,
 };
 
 /// Lines of a read that names no place to read from.
@@ -92,8 +93,8 @@ fn refusal(status: u16, message: &str) -> ApiError {
 
 /// The reader of `query`, or its refusal.
 fn reader(call: &Call, query: LogsQuery) -> Result<Reader, ApiError> {
-    open(&call.ctx, query, false).map_err(|e| match e.code {
-        Some(_) => super::jobs::api(crate::refused::Refused::CursorQuery),
+    open(&call.ctx, query, false).map_err(|e| match refused(&e) {
+        Some(r) => super::jobs::api(r),
         None => refusal(e.status, &e.message),
     })
 }

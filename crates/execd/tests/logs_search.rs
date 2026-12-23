@@ -196,7 +196,7 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
         .rest
         .call("GET", &url(&[("query", "name:[1 TO 2")]), &[], b"")
         .await;
-    assert_error(&r, 400, "invalid_request");
+    assert_error(&r, 400, "invalid_query");
     assert!(
         r.json()["error"].to_string().contains("at character "),
         "{}",
@@ -204,13 +204,13 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
     );
     // Refused with no position to name: too long.
     let long = "a".repeat(600);
-    for p in [
-        ("context", "51"),
-        ("contains", "a"),
-        ("query", long.as_str()),
+    for (p, code) in [
+        (("context", "51"), "invalid_request"),
+        (("contains", "a"), "invalid_request"),
+        (("query", long.as_str()), "invalid_query"),
     ] {
         let r = fx.rest.call("GET", &url(&[p]), &[], b"").await;
-        assert_error(&r, 400, "invalid_request");
+        assert_error(&r, 400, code);
     }
     // The op's old filters are refused, never ignored: ignored, they would give every line.
     for job in [

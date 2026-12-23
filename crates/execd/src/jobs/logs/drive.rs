@@ -19,17 +19,19 @@ impl Reader {
         self.turn = turn::turn().await;
         // Waiting is not reading: the budget is of the time this search had the turn.
         self.since = Instant::now();
+        self.held_since = self.since;
         self.turn.is_some()
     }
 
     /// A search past its budget that cannot end its answer yet lets those waiting read first.
     async fn yield_turn(&mut self) {
-        if cfg!(feature = "mut_logs_search_keeps_turn") || self.turn.is_none() {
+        if cfg!(feature = "mut_logs_search_keeps_turn") || self.held_since.elapsed() < self.budget {
             return;
         }
         self.turn = None;
         self.turn = turn::again().await;
-        self.since = Instant::now();
+        // Its own clock: the answer's budget stays spent, so it ends as soon as it can.
+        self.held_since = Instant::now();
     }
 
     /// Hand over a batch. A reader whose client takes nothing lets go of the output it has loaded, to read it

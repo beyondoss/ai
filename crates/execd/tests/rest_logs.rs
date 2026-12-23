@@ -597,3 +597,39 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
         (101..=200).collect::<Vec<_>>()
     );
 }
+
+/// A query that is refused is `invalid_query`, with `at` (from 0, in characters of the query as sent) where the
+/// place is certain: on a read, a follow's open and the op. A bad parameter that is not the query stays
+/// `invalid_request`.
+#[tokio::test]
+async fn a_refused_query_says_it_is_the_query_and_where() {
+    let (_execd, rest, a) = rig();
+    let long = "a".repeat(513);
+    let cases = [
+        ("status%3A%3E%3D", "status:>=", Some(9)),
+        ("%C3%A9%20status%3A%3E%3D", "\u{e9} status:>=", Some(11)),
+        ("a%20AND", "a AND", None),
+        (long.as_str(), long.as_str(), None),
+    ];
+    for (sent, query, at) in cases {
+        for path in [
+            format!("/v1/logs?query={sent}"),
+            format!("/v1/logs?follow=true&query={sent}"),
+        ] {
+            let r = rest.call("GET", &path, &[], b"").await;
+            assert_error(&r, 400, "invalid_query");
+            assert_eq!(r.json()["error"]["at"].as_u64(), at, "{path}");
+        }
+        let job = json!({ "op": "logs", "scope": "", "query": query });
+        let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+        let body = r.json();
+        assert_eq!(
+            (r.status, body["code"].as_str(), body["at"].as_u64()),
+            (400, Some("invalid_query"), at),
+            "{body}"
+        );
+        assert!(body["error"].is_string(), "{body}");
+    }
+    let r = rest.call("GET", "/v1/logs?limit=0", &[], b"").await;
+    assert_error(&r, 400, "invalid_request");
+}

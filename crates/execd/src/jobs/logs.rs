@@ -153,9 +153,34 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
     };
     match open(ctx, query, false) {
         Ok(reader) => stream(reader, follow, req.hold.clone(), req.beat),
-        Err(e) if e.code.is_some() => Refused::CursorQuery.resp(),
-        Err(e) => http::error_response(e.status, &e.message),
+        Err(e) => match refused(&e) {
+            Some(r) => r.resp(),
+            None => http::error_response(e.status, &e.message),
+        },
     }
+}
+
+/// A refusal with a code of its own, as the library says it.
+fn refusal(r: &Refused) -> crate::LogsError {
+    crate::LogsError {
+        status: r.status(),
+        code: Some(r.code()),
+        message: r.sentence(),
+        at: r.at(),
+    }
+}
+
+/// [`refusal`] read back.
+pub(crate) fn refused(e: &crate::LogsError) -> Option<Refused> {
+    e.code.map(|code| {
+        if code == Refused::CursorQuery.code() {
+            return Refused::CursorQuery;
+        }
+        Refused::InvalidQuery {
+            why: e.message.clone(),
+            at: e.at,
+        }
+    })
 }
 
 /// The reader's NDJSON as an answer's body.
@@ -196,6 +221,7 @@ pub(crate) fn open(
         status,
         code: None,
         message: message.to_string(),
+        at: None,
     };
     let stream = match q.stream.as_deref() {
         None | Some("" | "both") => [true, true],
@@ -211,7 +237,14 @@ pub(crate) fn open(
             decode_cursor(c).ok_or_else(|| bad(400, "cursor is not one this endpoint gave"))?
         }
     };
-    let query = select::parse(q.query.as_deref()).map_err(|why| bad(400, &why))?;
+    let query = select::parse(q.query.as_deref()).map_err(|e| {
+        let refused = Refused::InvalidQuery {
+            why: e.to_string(),
+            // The parser counts from 1.
+            at: e.at.map(|at| at.saturating_sub(1)),
+        };
+        refusal(&refused)
+    })?;
     let context = q.context.unwrap_or(0);
     if context > context::CONTEXT_MAX {
         return Err(bad(
@@ -258,12 +291,7 @@ pub(crate) fn open(
     };
     let hash = query_hash(q.scope.as_deref(), &want);
     if (resumed && cin.query != hash) || place.as_ref().is_some_and(|(p, _)| p.q != hash) {
-        let refused = Refused::CursorQuery;
-        return Err(crate::LogsError {
-            status: refused.status(),
-            code: Some(refused.code()),
-            message: refused.sentence(),
-        });
+        return Err(refusal(&Refused::CursorQuery));
     }
     // A relative time was fixed by the first request: what resumes or scrolls back from it carries it.
     let times = match &place {

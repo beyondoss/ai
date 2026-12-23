@@ -170,6 +170,9 @@ pub(super) fn api(r: Refused) -> ApiError {
     if let Some(written) = r.written() {
         e = e.with("written", json!(written));
     }
+    if let Some(at) = r.at() {
+        e = e.with("at", json!(at));
+    }
     e
 }
 

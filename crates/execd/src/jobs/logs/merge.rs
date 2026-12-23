@@ -72,6 +72,8 @@ pub(crate) struct Reader {
     pub(super) moved: bool,
     /// A search's turn, while it reads.
     pub(super) turn: Option<turn::Turn>,
+    /// When the turn was last taken: it is given up again after as long as the budget.
+    pub(super) held_since: Instant,
     /// The text of the last time written.
     pub(super) tbuf: (u64, String),
     /// Why kept output could not be read: the read ends here.
@@ -131,6 +133,7 @@ impl Reader {
             budget: turn::budget(),
             moved: false,
             turn: None,
+            held_since: Instant::now(),
             tbuf: (0, String::new()),
             failed: None,
         }
