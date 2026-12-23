@@ -21,6 +21,8 @@ export type ErrorKind =
 export class SandboxError extends Error {
   readonly kind: ErrorKind;
   readonly detail: string;
+  /** The HTTP status, for errors that came from a non-2xx answer. */
+  status: number | undefined = undefined;
 
   constructor(kind: ErrorKind, detail: string, options?: { cause?: unknown }) {
     super(`${kind}: ${detail}`, options);
@@ -28,6 +30,15 @@ export class SandboxError extends Error {
     this.kind = kind;
     this.detail = detail;
   }
+}
+
+/** `error`, saying which HTTP status it came from (`0`: none did). */
+export function withStatus<E extends SandboxError>(
+  error: E,
+  status: number,
+): E {
+  if (status !== 0) error.status = status;
+  return error;
 }
 
 /** The endpoint could not be reached, or a stream broke. */
@@ -288,6 +299,15 @@ export function errorFor(
 ): SandboxError {
   const { cause, status } = options ?? {};
   const o = cause !== undefined ? { cause } : undefined;
+  return withStatus(classFor(kind, detail, status, o), status ?? 0);
+}
+
+function classFor(
+  kind: ErrorKind,
+  detail: string,
+  status: number | undefined,
+  o: { cause: unknown } | undefined,
+): SandboxError {
   switch (kind) {
     case "not_found":
       return new NotFoundError(detail, o);

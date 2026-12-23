@@ -12,6 +12,7 @@ import {
   TimeoutError,
   TooLargeError,
   TransportError,
+  withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
@@ -324,12 +325,14 @@ export class HttpTransport implements Transport {
       ex.close();
     }
     const msg = `exec endpoint ${this.url} returned ${status}: ${detail}`;
-    if (status === 401 || status === 403) throw new AuthError(msg);
+    if (status === 401 || status === 403) {
+      throw withStatus(new AuthError(msg), status);
+    }
     // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so the
     // excerpt can lack the word "cap" — `over` is then the client's own verdict that the answer
     // was too large (the command ran).
     if (status === 422 && (over || detail.includes("cap"))) {
-      throw new TooLargeError(msg);
+      throw withStatus(new TooLargeError(msg), status);
     }
     throw new EndpointError(msg, status);
   }

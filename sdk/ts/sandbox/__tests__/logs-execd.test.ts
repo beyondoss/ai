@@ -102,6 +102,21 @@ d("logs against a loopback execd", () => {
     }
   });
 
+  it("a follow stopped at its `limit` goes on from `cursor` with nothing twice", async () => {
+    const sb = await connect();
+    await run(sb, rows(10, 40));
+    for (const limit of [4, 10]) {
+      const first = sb.logs({ follow: true, since: "1h", limit });
+      const head = await collect(first);
+      expect(numbers(head)).toEqual(upTo(0, limit));
+      const rest = sb.logs({ cursor: first.cursor! });
+      const all = [...head, ...await collect(rest)];
+      expect(numbers(all)).toEqual(upTo(0, 10));
+      expect(all.map((e) => e.type).filter((t) => t !== "line").sort())
+        .toEqual(["exited", "started"]);
+    }
+  });
+
   it("a search with more than one answer of matches gives each once, oldest first or as a tail", async () => {
     const sb = await connect();
     await run(sb, rows(6_000, 400, 1));

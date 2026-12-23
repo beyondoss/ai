@@ -39,8 +39,9 @@ from .models import LogEntry, LogExited, LogGap, LogLine, LogReconnecting, LogSt
 PAGE_MAX = 10_000
 #: The lines a read with no ``tail``, ``since``, ``limit`` or ``cursor`` answers.
 DEFAULT_TAIL = 100
-#: The most entry text held before it is handed over: one batch of a stream, or the pages of one ``tail``, which are
-#: read newest first and given oldest first. One answer is at most about 1 MiB.
+#: How much entry text is collected before it is handed over: one batch of a stream, or the pages of one ``tail``,
+#: which are read newest first and given oldest first. A ``tail`` stops asking once it holds this much, so it can hold
+#: one answer (about 1 MiB) more.
 HELD_MAX = 4 * 1024 * 1024
 BUSY_TIMEOUT_MS = 30_000
 _BACKOFF_FIRST_MS = 100
@@ -417,8 +418,10 @@ def _follow(q: Query) -> Op[None]:
     # The last cursor frame's, once one arrived: from then on the stream is read from it.
     resume: str | None = None
     connected = False
-    attempts = since_ms = 0
+    attempts = since_ms = 0  # drops since the cursor last moved
     busy = _Busy(q.busy_timeout_ms)
+    # A read of the newest lines: what ``truncated`` is about.
+    newest = q.tail is not None or (q.cursor is None and q.since is None and q.limit is None)
     while True:
         start = (
             _params(("cursor", q.cursor), ("before", q.before), ("tail", q.tail))
@@ -428,6 +431,8 @@ def _follow(q: Query) -> Op[None]:
         params = filters + start + _params(("limit", _page_limit(remaining)), ("follow", "true"))
         retry_after_s = 0
         turn_lost: tuple[int, str] | None = None
+        # The sandbox ended the stream itself, at the limit it was asked for: nothing was lost.
+        at_limit = False
         try:
             opened = yield OpenLogs(params, follow=True)
             if opened.status >= 300:
@@ -446,7 +451,6 @@ def _follow(q: Query) -> Op[None]:
                 truncated = False
                 while (raw := (yield NextLine())) is not None:
                     frame = _object(raw) if raw else {}
-                    attempts = 0
                     if "error" in frame:
                         # Another search held the turn too long: wait, and open again.
                         if frame.get("code") == "search_busy":
@@ -467,17 +471,19 @@ def _follow(q: Query) -> Op[None]:
                     busy.through()
                     skipped = _count(frame.get("skipped_long_lines"))
                     before = frame.get("before") or before
-                    truncated = truncated or frame.get("more") is True
-                    for i, e in enumerate(pending):
-                        last = i == len(pending) - 1
-                        if remaining is not None and _counts(e):
-                            remaining -= 1
-                        yield Emit(_Item(e, cursor if last else None, before, truncated, skipped))
-                        skipped = 0  # counted once
-                        if remaining == 0:
+                    truncated = truncated or (
+                        frame.get("more") is True and newest and resume is None
+                    )
+                    if cursor != (q.cursor if resume is None else resume):
+                        attempts = 0
+                    at_limit = frame.get("more") is True and remaining is not None
+                    yield from _give(pending, cursor, before, truncated, skipped)
+                    # Asked for no more lines than are left, so the whole batch is wanted and the cursor is
+                    # right behind it.
+                    if remaining is not None:
+                        remaining -= _line_count(pending)
+                        if remaining <= 0:
                             return
-                    if not pending:
-                        yield Emit(_Item(None, cursor, before, truncated, skipped))
                     if frame.get("end") is True:
                         return  # the range is over: the only end a follow has of its own
                     resume = cursor
@@ -487,6 +493,9 @@ def _follow(q: Query) -> Op[None]:
             if not connected:
                 raise
         yield Release()
+        # More than one request may ask for, or ``context`` lines counted against it: ask for the rest.
+        if at_limit and attempts == 0:
+            continue
         if turn_lost is not None:
             yield busy.wait(*turn_lost)
             continue

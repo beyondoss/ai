@@ -141,7 +141,7 @@ class Server:
         if one("follow") == "true":
             if tail is not None:
                 at = max(0, size - int(tail))
-            body = frames(self.entries, at, query)
+            body = frames(self.entries[: at + int(one("limit") or size)], at, query)
             if conn.skipped:
                 body += (
                     json.dumps(
@@ -356,6 +356,22 @@ def test_counts_the_lines_a_search_left_out_for_their_size(serve: Serve) -> None
     followed = sb.logs(follow=True)
     list(followed)
     assert followed.skipped_long_lines == 2
+
+
+def test_a_server_that_only_sends_a_heartbeat_is_called_less_and_less_often(serve: Serve) -> None:
+    _sb, s = serve(0, *[Conn(end=True) for _ in range(50)])
+
+    async def run() -> None:
+        async def read() -> None:
+            async for _ in AsyncSandbox(AsyncHttpTransport(s.url)).logs(follow=True):
+                pass
+
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(read(), 1.5)
+
+    asyncio.run(run())
+    # 100, 200, 400, 800 ms, each at least half: not one every 100 ms.
+    assert len(s.seen) <= 7
 
 
 def test_a_409_on_a_reconnect_is_raised(serve: Serve) -> None:

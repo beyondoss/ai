@@ -21,6 +21,7 @@ import {
   TimeoutError,
   TooLargeError,
   TransportError,
+  withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { JobOpened, Transport } from "./transport.js";
@@ -117,8 +118,9 @@ const PAGE_MAX = 10_000;
 /** The lines a read with no `tail`, `since`, `limit` or `cursor` answers. */
 const DEFAULT_TAIL = 100;
 /**
- * The most entry text held before it is handed over: one batch of a stream, or the pages of one `tail`, which are
- * read newest first and given oldest first. One answer is at most about 1 MiB.
+ * How much entry text is collected before it is handed over: one batch of a stream, or the pages of one `tail`,
+ * which are read newest first and given oldest first. A `tail` stops asking once it holds this much, so it can
+ * hold one answer (about 1 MiB) more.
  */
 const HELD_MAX = 4 * 1024 * 1024;
 const BUSY_TIMEOUT_MS = 30_000;
@@ -274,8 +276,13 @@ export class Logs implements AsyncIterable<LogEntry> {
     // The last cursor frame's, once one arrived: from then on the stream is read from it.
     let resume: string | undefined;
     let connected = false;
+    // Drops since the cursor last moved.
     let attempts = 0;
     let since = 0;
+    // A read of the newest lines: what `truncated` is about.
+    const newest = o.tail !== undefined
+      || (o.cursor === undefined && o.since === undefined
+        && o.limit === undefined);
     const busy = new Busy(o);
     for (;;) {
       const q = new URLSearchParams(filters);
@@ -290,6 +297,8 @@ export class Logs implements AsyncIterable<LogEntry> {
       let opened: JobOpened | undefined;
       let retryAfterS = 0;
       let turnLost: { retryAfterS: number; why: string } | undefined;
+      // The sandbox ended the stream itself, at the limit it was asked for: nothing was lost.
+      let atLimit = false;
       try {
         opened = await openLogs(transport, q, true, o.signal);
         if (opened.status >= 300) {
@@ -309,7 +318,6 @@ export class Logs implements AsyncIterable<LogEntry> {
           let held = 0;
           for await (const line of opened.lines) {
             const f = frameOf(line);
-            attempts = 0;
             // Another search held the turn too long: wait, and open again.
             if (f.error !== undefined && f.code === "search_busy") {
               turnLost = { retryAfterS: 0, why: String(f.error) };
@@ -330,16 +338,20 @@ export class Logs implements AsyncIterable<LogEntry> {
             busy.through();
             this.skippedLongLines += f.skipped ?? 0;
             this.before = f.before ?? this.before;
-            if (f.more) this.truncated = true;
+            if (f.more && newest && resume === undefined) this.truncated = true;
+            if (f.cursor !== (resume ?? o.cursor)) attempts = 0;
+            atLimit = f.more === true && remaining !== undefined;
             for (const [i, e] of pending.entries()) {
               if (i === pending.length - 1) this.cursor = resume = f.cursor;
               yield e;
-              if (
-                e.type === "line" && e.match !== false
-                && remaining !== undefined && --remaining === 0
-              ) return;
             }
             this.cursor = resume = f.cursor;
+            // Asked for no more lines than are left, so the whole batch is wanted and the cursor is right
+            // behind it.
+            if (remaining !== undefined) {
+              remaining -= lineCount(pending);
+              if (remaining <= 0) return;
+            }
             // The range is over: the only end a follow has of its own.
             if (f.end) return;
             pending = [];
@@ -357,6 +369,8 @@ export class Logs implements AsyncIterable<LogEntry> {
         opened?.close();
       }
       if (o.signal?.aborted) return;
+      // More than one request may ask for, or `context` lines counted against it: ask for the rest.
+      if (atLimit && attempts === 0) continue;
       if (turnLost !== undefined) {
         await busy.wait(turnLost);
         if (o.signal?.aborted) return;
@@ -628,6 +642,18 @@ function stopped(error: unknown, code: unknown): SandboxError {
 }
 
 function refused(
+  opened: JobOpened,
+  body: Uint8Array,
+  connected: boolean,
+  query: string | undefined,
+): SandboxError {
+  return withStatus(
+    refusal(opened, body, connected, query),
+    opened.status,
+  );
+}
+
+function refusal(
   opened: JobOpened,
   body: Uint8Array,
   connected: boolean,

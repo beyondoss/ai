@@ -122,6 +122,23 @@ def test_a_follow_over_cut_connections_gives_every_line_once(relay: Relay) -> No
     assert numbers(got) == list(range(3_000))
 
 
+@pytest.mark.parametrize("limit", [4, 10])
+def test_a_follow_stopped_at_its_limit_goes_on_from_cursor_with_nothing_twice(
+    execd_url: str, limit: int
+) -> None:
+    sb = Sandbox.connect(execd_url, scope=scope())
+    run(sb, rows(10, 40))
+    first = sb.logs(follow=True, since="1h", limit=limit)
+    head = list(first)
+    assert numbers(head) == list(range(limit))
+    everything = head + list(sb.logs(cursor=first.cursor))
+    assert numbers(everything) == list(range(10))
+    assert sorted(type(e).__name__ for e in everything if not isinstance(e, LogLine)) == [
+        "LogExited",
+        "LogStarted",
+    ]
+
+
 def test_more_matches_than_one_answer_come_once_each_oldest_first_or_as_a_tail(
     execd_url: str,
 ) -> None:

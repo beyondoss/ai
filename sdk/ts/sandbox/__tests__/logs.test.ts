@@ -92,8 +92,12 @@ async function server(
     if (q.get("follow") === "true") {
       if (tail !== null) at = Math.max(0, log.length - Number(tail));
       let body = "{}\n";
-      while (at < log.length) {
-        const to = Math.min(at + batch, log.length);
+      const end = Math.min(
+        log.length,
+        at + Number(q.get("limit") ?? log.length),
+      );
+      while (at < end) {
+        const to = Math.min(at + batch, end);
         for (const e of log.slice(at, to)) body += `${JSON.stringify(e)}\n`;
         at = to;
         body += `${
@@ -373,6 +377,17 @@ describe("logs with follow", () => {
     const followed = s.sandbox.logs(follow);
     await all(followed);
     expect(followed.skippedLongLines).toBe(2);
+  });
+
+  it("a server that only ever sends a heartbeat is called again less and less often", async () => {
+    const s = await server(
+      [],
+      Array.from({ length: 50 }, () => ({ end: true })),
+    );
+    const stop = AbortSignal.timeout(1_500);
+    await all(s.sandbox.logs({ follow: true, signal: stop }));
+    // 100, 200, 400, 800 ms, each at least half: not one every 100 ms.
+    expect(s.seen.length).toBeLessThanOrEqual(7);
   });
 
   it("a `409` on a reconnect is raised, never hidden by starting over", async () => {
