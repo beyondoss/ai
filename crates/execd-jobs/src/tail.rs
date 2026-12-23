@@ -1,6 +1,7 @@
 //! Where a job's tail drains: on the shared writer pool, or on a hot lane, a thread of its own that holds a
 //! disk-writer permit while a reader is attached and wakes with no pool hop and no permit wait. The decisions
-//! are pure functions; `execd::jobs` (`Tailing`) calls them and the structure test pins that it does. What the
+//! are pure functions; `execd::jobs` (`Tailing`) calls them (`tests/faults.rs` goes red
+//! under the `mut_tail_lane_*` features). What the
 //! properties say is in `README.md` (TR1 to TR3).
 
 use vstd::prelude::*;
