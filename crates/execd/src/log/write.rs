@@ -114,7 +114,7 @@ impl Writer {
     /// The leave to append, which only a writer that is not [`Self::blocked`] gives. **Ask before reading a
     /// pipe**: what is read and then refused is lost.
     pub fn ready(&mut self) -> Option<Ready<'_>> {
-        (!self.blocked()).then(|| Ready(self))
+        (!self.blocked()).then_some(Ready(self))
     }
 
     fn append(&mut self, stream: Stream, frame: &mut [u8], now: u64) -> io::Result<Appended> {

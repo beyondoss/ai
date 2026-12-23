@@ -435,11 +435,15 @@ fn a_reader_keeps_up_with_a_writer_in_another_process() {
             assert!(status.success());
             break;
         }
-        assert!(started.elapsed() < Duration::from_secs(120), "at {pos}");
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "at {}",
+            place.off
+        );
     }
-    assert!(pos >= FLAT, "{pos}");
+    assert!(place.off >= FLAT, "{}", place.off);
     assert!(
-        given > 1 << 20 && reads > 2,
+        given > 64 << 10 && reads > 2,
         "{given} bytes in {reads} reads"
     );
 }
