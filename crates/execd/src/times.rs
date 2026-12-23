@@ -19,7 +19,8 @@
 //!
 //! **Failing loud.** A write the disk refuses is logged once and stops the file (an append after a short write
 //! would misalign every record after it); the memory index goes on, so a reader of the running job still sees
-//! its times, and a restart reads the records that landed (the lines after them take the last one's time).
+//! its times. The file is removed, so a restart knows the times are lost ([`Times::stopped`]) and a log cursor
+//! never resumes such a job by time (LG21).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -68,6 +69,9 @@ pub(crate) struct Times {
     /// Records in the file.
     on_disk: usize,
     disk: Option<Disk>,
+    /// A record could not be written, so the file is gone: after a restart these times are not the ones the
+    /// running server gave.
+    lost: bool,
 }
 
 impl Times {
@@ -77,6 +81,7 @@ impl Times {
             entries: Vec::new(),
             on_disk: 0,
             disk: None,
+            lost: false,
         }
     }
 
@@ -99,7 +104,14 @@ impl Times {
                     )
                 })
                 .collect(),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            // A refused write takes the file away ([`Disk::fail`]): these times are lost, and stay so (no file
+            // is made again).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    lost: true,
+                    ..Self::memory()
+                });
+            }
             Err(e) => return Err(e),
         };
         Self::at(dir, hold, &index_load(&raw, end))
@@ -110,6 +122,7 @@ impl Times {
         Ok(Self {
             entries: entries.to_vec(),
             on_disk: entries.len(),
+            lost: false,
             disk: Some(Disk {
                 dir: dir.to_path_buf(),
                 _hold: hold,
@@ -134,7 +147,10 @@ impl Times {
             d.file.write_all(b)
         }) {
             Ok(()) => self.on_disk += 1,
-            Err(e) => d.fail("append", &e),
+            Err(e) => {
+                d.fail("append", &e);
+                self.lost = true;
+            }
         }
     }
 
@@ -153,7 +169,10 @@ impl Times {
                     d.file = file;
                     self.on_disk = self.entries.len();
                 }
-                Err(e) => d.fail("fold", &e),
+                Err(e) => {
+                    d.fail("fold", &e);
+                    self.lost = true;
+                }
             }
         }
     }
@@ -180,6 +199,16 @@ impl Times {
         self.entries.get(i.saturating_sub(1)).map(|e| e.1)
     }
 
+    /// The time of the last read recorded; 0 for none.
+    pub fn last(&self) -> u64 {
+        self.entries.last().map_or(0, |e| e.1)
+    }
+
+    /// The index is not on disk whole: a write was refused, now or before a restart.
+    pub fn stopped(&self) -> bool {
+        self.lost
+    }
+
     #[cfg(test)]
     pub fn entries(&self) -> &[(u64, u64)] {
         &self.entries
@@ -190,6 +219,13 @@ impl Disk {
     fn fail(&mut self, what: &str, e: &io::Error) {
         if !self.stopped {
             self.stopped = true;
+            // A file short of the index would time later lines earlier after a restart, unsaid: it goes, and
+            // its absence says so. An unlink needs no space.
+            let file = self.dir.join(FILE);
+            if let Err(e) = fault::io(At::TimesUnlink, Who::Path(&file), || fs::remove_file(&file))
+            {
+                crate::log_error!("cannot remove a job's short time index: {e}");
+            }
             crate::log_warn!(
                 "cannot write a job's time index ({what}); its lines read after a restart take the last recorded time: {e}"
             );
@@ -366,5 +402,27 @@ mod tests {
         t.record(10, 5 * MS);
         assert_eq!(t.time_at(10), Some(5 * MS));
         assert_eq!(file(&sp), vec![(0, MS)]);
+    }
+
+    /// A job whose index the disk refused is known as such after every restart, not only the first.
+    #[test]
+    fn a_refused_index_stays_known_across_restarts() {
+        let (_b, _j, sp) = spool();
+        let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
+        t.record(0, MS);
+        assert!(!t.stopped());
+        t.disk
+            .as_mut()
+            .unwrap()
+            .fail("append", &io::Error::other("no space"));
+        t.lost = true;
+        drop(t);
+        for _ in 0..2 {
+            assert!(
+                Times::load(&sp.access(), sp.guard(), 100)
+                    .unwrap()
+                    .stopped()
+            );
+        }
     }
 }

@@ -11,7 +11,6 @@
 
 mod support;
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -76,12 +75,12 @@ fn sort_frames(frames: Vec<Value>) -> (Vec<Value>, Vec<Value>, Option<String>) {
     for f in frames {
         if f.get("cursor").is_some() {
             cursor = f["cursor"].as_str().map(str::to_string);
-        } else if f.get("event").is_some() {
-            events.push(f);
-        } else if f.get("line").is_some() {
+        } else if f["type"] == "line" {
             lines.push(f);
+        } else if f.get("type").is_some() {
+            events.push(f);
         } else {
-            panic!("a frame that is none of line, event, cursor: {f}");
+            panic!("a frame that is neither an entry nor a cursor: {f}");
         }
     }
     (lines, events, cursor)
@@ -120,7 +119,7 @@ async fn logs(a: SocketAddr, job: Value) -> Got {
 fn numbers(lines: &[Value], name: &str) -> Vec<u64> {
     lines
         .iter()
-        .filter(|l| l["name"] == name)
+        .filter(|l| l["job"] == name)
         .map(|l| {
             let t = l["line"].as_str().unwrap();
             let rest = t
@@ -162,7 +161,7 @@ fn counted(name: &str, n: u64, stderr: bool) -> String {
 fn kinds(events: &[Value], kind: &str) -> Vec<Value> {
     events
         .iter()
-        .filter(|e| e["event"] == kind)
+        .filter(|e| e["type"] == kind)
         .cloned()
         .collect()
 }
@@ -184,28 +183,22 @@ async fn four_jobs_merge_exactly_once_in_time_order() {
         exactly(n, &numbers(&g.lines, n), 1, N);
     }
     assert_eq!(g.lines.len() as u64, 4 * N);
-    // One total order: by time (fixed-width RFC 3339, so text order is time order), then name, run, offset.
-    let key = |l: &Value| {
-        (
-            l["t"].as_str().unwrap().to_string(),
-            l["name"].as_str().unwrap().to_string(),
-            l["run"].as_u64().unwrap(),
-            l["offset"].as_u64().unwrap(),
-        )
-    };
-    let keys: Vec<_> = g.lines.iter().map(key).collect();
+    // P2: one list in time order (fixed-width RFC 3339, so text order is time order).
+    let times: Vec<String> = g
+        .body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|f| f["t"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(times.len() as u64, 4 * N + 8);
     assert!(
-        keys.windows(2).all(|w| w[0] < w[1]),
-        "the merge is not in (time, name, run, offset) order"
+        times.windows(2).all(|w| w[0] <= w[1]),
+        "the entries are not in time order"
     );
     for l in &g.lines {
         assert_eq!(
             l["stream"],
-            if l["name"] == "db" {
-                "stderr"
-            } else {
-                "stdout"
-            }
+            if l["job"] == "db" { "stderr" } else { "stdout" }
         );
         assert_eq!(l["run"], 1);
     }
@@ -235,7 +228,7 @@ async fn names_and_streams_isolate_exactly() {
     assert!(
         se.lines
             .iter()
-            .all(|l| l["name"] == "db" && l["stream"] == "stderr")
+            .all(|l| l["job"] == "db" && l["stream"] == "stderr")
     );
     exactly("db", &numbers(&se.lines, "db"), 1, 500);
     let so = logs(a, json!({ "scope": "s", "stream": "stdout" })).await;
@@ -362,7 +355,6 @@ async fn a_cursor_of_a_removed_run_never_continues_into_the_next() {
         new.lines.first()
     );
     exactly("new", &numbers(&new.lines, "web"), 1, 60);
-    assert_eq!(new.lines[0]["offset"], 0);
     assert_eq!(kinds(&new.events, "started").len(), 1, "{:?}", new.events);
 }
 
@@ -397,7 +389,7 @@ async fn a_follower_cut_and_resumed_sees_every_line_once() {
         let want = (250 + (cuts * 37) % 400).min(N as usize - seen.len());
         let frames = s
             .frames_until(Duration::from_secs(10), |f| {
-                f.iter().filter(|x| x.get("line").is_some()).count() >= want
+                f.iter().filter(|x| x["type"] == "line").count() >= want
             })
             .await;
         drop(s);
@@ -531,10 +523,14 @@ async fn an_evicted_range_is_one_gap_with_the_exact_byte_count() {
     assert_eq!(g.lines[0]["offset"], (first - 1) * LINE);
     exactly("flood", &got, first, TOTAL);
     // The gap comes before the line it precedes.
-    let pos = g.body.find(r#""event":"gap""#).unwrap();
-    assert!(pos < g.body.find(r#""line""#).unwrap());
+    let pos = g.body.find(r#""type":"gap""#).unwrap();
+    assert!(pos < g.body.find(r#""type":"line""#).unwrap());
     // Resumed from the answer's cursor, nothing is repeated and no gap is said again.
-    let again = logs(a, json!({ "scope": "s", "cursor": g.cursor.unwrap() })).await;
+    let again = logs(
+        a,
+        json!({ "scope": "s", "names": ["flood"], "cursor": g.cursor.unwrap() }),
+    )
+    .await;
     assert!(again.lines.is_empty() && kinds(&again.events, "gap").is_empty());
 }
 
@@ -553,13 +549,12 @@ async fn a_line_at_the_ring_edge_is_served_and_the_gap_counts_only_what_was_evic
     let g = logs(a, json!({ "scope": "s", "names": ["flood"] })).await;
     let gaps = kinds(&g.events, "gap");
     assert_eq!(gaps.len(), 1, "{:?}", g.events);
-    let first = g.lines[0]["offset"].as_u64().unwrap();
+    let first = gaps[0]["bytes"].as_u64().unwrap();
     assert_eq!(
         first % 65_536,
         0,
         "the first line served is at the ring's edge"
     );
-    assert_eq!(gaps[0]["bytes"], first, "the gap is the evicted bytes");
     exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
 }
 
@@ -581,15 +576,11 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
     let check = |g: &Got, when: &str| {
         let gaps = kinds(&g.events, "gap");
         assert_eq!(gaps.len(), 1, "{when}: {:?}", g.events);
-        let first = g.lines[0]["offset"].as_u64().unwrap();
+        let first = gaps[0]["bytes"].as_u64().unwrap();
         assert_eq!(
             first % 65_536,
             0,
             "{when}: the first line served is at the ring's edge"
-        );
-        assert_eq!(
-            gaps[0]["bytes"], first,
-            "{when}: the gap is the evicted bytes"
         );
         exactly("flood", &numbers(&g.lines, "flood"), first / 64 + 1, TOTAL);
         first
@@ -774,60 +765,154 @@ async fn a_scope_sees_only_its_own_jobs() {
     ended(a, "s", &["web"]).await;
     ended(a, "t", &["cache"]).await;
     let mine = logs(a, json!({ "scope": "s" })).await;
-    assert!(mine.lines.iter().all(|l| l["name"] == "web"));
+    assert!(mine.lines.iter().all(|l| l["job"] == "web"));
     exactly("web", &numbers(&mine.lines, "web"), 1, 200);
     let theirs = logs(a, json!({ "scope": "t" })).await;
-    assert!(theirs.lines.iter().all(|l| l["name"] == "cache"));
+    assert!(theirs.lines.iter().all(|l| l["job"] == "cache"));
     let cross = logs(a, json!({ "scope": "s", "names": ["cache"] })).await;
     assert!(cross.lines.is_empty() && cross.events.is_empty());
-    // A job of another scope's mark in a cursor is not a position of ours.
+    // A cursor of another scope's query is refused, with its own code.
     let c = logs(a, json!({ "scope": "t" })).await.cursor.unwrap();
-    let foreign = logs(a, json!({ "scope": "s", "cursor": c })).await;
-    assert_eq!(
-        foreign.lines.len(),
-        200,
-        "a cursor of another scope moves nothing"
+    let foreign = logs_with(a, &[], json!({ "scope": "s", "cursor": c })).await;
+    assert_eq!(foreign.status, 400, "{}", foreign.body);
+    assert!(
+        foreign.body.contains("cursor_query_mismatch"),
+        "{}",
+        foreign.body
     );
     // No grant: all_scopes is a refusal, never a narrowing.
     let all = logs_with(a, &[], json!({ "scope": "s", "all_scopes": true })).await;
     assert_eq!(all.status, 403, "{}", all.body);
 }
 
-/// A map of marks is the cursor's, so a different query on the same cursor keeps each job's place.
-#[tokio::test]
-async fn a_cursor_names_jobs_by_mark_and_streams_by_offset() {
+/// What a cursor's text says.
+fn cursor_doc(cursor: &str) -> Value {
     use base64::Engine as _;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cursor)
+        .unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+/// P11: a finished run that was read costs the cursor nothing, and a running one one entry.
+#[tokio::test]
+async fn p11_a_cursor_names_only_the_runs_still_open() {
     let execd = Execd::start(&[], &[]);
     let a = addr(&execd);
-    start(a, "web", &counted("web", 10, false)).await;
-    ended(a, "s", &["web"]).await;
+    for i in 0..20 {
+        let n = format!("done{i}");
+        start(a, &n, "echo x").await;
+        ended(a, "s", &[&n]).await;
+    }
     let g = logs(a, json!({ "scope": "s" })).await;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(g.cursor.unwrap())
-        .unwrap();
-    let doc: BTreeMap<String, Value> = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(doc["v"], 2);
-    let jobs = doc["j"].as_object().unwrap();
-    assert_eq!(jobs.len(), 1);
-    let (out, err, exited) = {
-        let e = jobs.values().next().unwrap().as_array().unwrap();
-        assert_eq!(
-            e[3],
-            json!([false, false]),
-            "no stream is inside a skipped fragment"
-        );
-        (
-            e[0].as_u64().unwrap(),
-            e[1].as_u64().unwrap(),
-            e[2].as_bool().unwrap(),
-        )
+    assert_eq!(g.lines.len(), 20);
+    let doc = cursor_doc(g.cursor.as_deref().unwrap());
+    assert_eq!(doc["v"], 3);
+    assert_eq!(doc["o"], json!([]), "{doc}");
+    start(a, "live", "echo y; exec sleep 60").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let g = loop {
+        let g = logs(a, json!({ "scope": "s" })).await;
+        if g.lines.len() == 21 {
+            break g;
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_eq!(out, 9 * "web#1\n".len() as u64 + "web#10\n".len() as u64);
-    assert_eq!(
-        err, out,
-        "an unused stream is consumed to where the job's output is read"
-    );
-    assert!(exited);
+    let doc = cursor_doc(g.cursor.as_deref().unwrap());
+    assert_eq!(doc["o"].as_array().unwrap().len(), 1, "{doc}");
+}
+
+/// Each entry of an answer as `(type, run, code)`.
+fn shape(body: &str) -> Vec<(String, u64, Option<i64>)> {
+    body.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|f| f.get("type").is_some())
+        .map(|f| {
+            (
+                f["type"].as_str().unwrap().to_string(),
+                f["run"].as_u64().unwrap(),
+                f["code"].as_i64(),
+            )
+        })
+        .collect()
+}
+
+/// P2, P9: a program that crashes and restarts five times is one list in the order it happened, each exit with its
+/// code after that run's last line and before the next run's start, in a read and in a tail.
+#[tokio::test]
+async fn p9_crashes_and_restarts_show_in_place() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    let mut want = Vec::new();
+    for run in 1..=5u64 {
+        let script = format!("echo a; echo b >&2; exit {run}");
+        let r = post(
+            a,
+            &[],
+            &json!({ "command": "sh", "args": ["-c", script],
+                     "job": { "op": "start", "scope": "s", "id": format!("app{run}"), "name": "app", "hold": false } }),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !shape(&logs(a, json!({ "scope": "s" })).await.body).contains(&(
+            "exited".into(),
+            run,
+            Some(run as i64),
+        )) {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        want.extend([
+            ("started".to_string(), run, None),
+            ("line".to_string(), run, None),
+            ("line".to_string(), run, None),
+            ("exited".to_string(), run, Some(run as i64)),
+        ]);
+    }
+    let all = logs(a, json!({ "scope": "s" })).await;
+    assert_eq!(shape(&all.body), want, "{}", all.body);
+    let tail = logs(a, json!({ "scope": "s", "tail": 3 })).await;
+    // The newest three lines begin with run 4's last.
+    assert_eq!(shape(&tail.body), want[14..], "{}", tail.body);
+}
+
+/// P9, P12: a job that failed without a word is in a tail, and one with no name is listed and selected by its id.
+#[tokio::test]
+async fn p12_silent_and_unnamed_jobs_are_listed() {
+    let execd = Execd::start(&[], &[]);
+    let a = addr(&execd);
+    start(a, "web", "echo hello").await;
+    ended(a, "s", &["web"]).await;
+    start(a, "mute", "exit 3").await;
+    ended(a, "s", &["mute"]).await;
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", "echo nameless"],
+                 "job": { "op": "start", "scope": "s", "id": "log-anon", "hold": false } }),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    ended(a, "s", &["anon"]).await;
+    let t = logs(a, json!({ "scope": "s", "tail": 1 })).await;
+    assert_eq!(t.lines.len(), 1);
+    assert_eq!(t.lines[0]["job"], "log-anon", "{}", t.body);
+    assert_eq!(t.lines[0]["run"], 0);
+    let only = logs(a, json!({ "scope": "s", "names": ["log-anon"] })).await;
+    assert_eq!(only.lines.len(), 1, "{}", only.body);
+    // With no line that matches, the tail is everything kept: the silent failure among it.
+    let none = logs(
+        a,
+        json!({ "scope": "s", "tail": 5, "match": "no such text" }),
+    )
+    .await;
+    let mute = kinds(&none.events, "exited")
+        .into_iter()
+        .find(|e| e["job"] == "mute")
+        .unwrap_or_else(|| panic!("{}", none.body));
+    assert_eq!(mute["code"], 3);
 }
 
 // ---- `tail` (LG12) ----
@@ -842,10 +927,18 @@ fn newest(full: &[Value], got: &[Value], n: usize) {
     );
 }
 
-/// `tail: n` is the newest `n` lines of the same merge; `started` and `exited` are said of the jobs with a line in
-/// it and no other, then or after; the cursor continues after them.
+/// The entry frames of an answer, in order.
+fn entries(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|f| f.get("type").is_some())
+        .collect()
+}
+
+/// P4, P9: `tail: n` is every entry of the read from the oldest of the newest `n` lines on, and everything when
+/// there are fewer than `n` lines; the cursor continues after it.
 #[tokio::test]
-async fn tail_is_the_newest_n_of_the_merge() {
+async fn p4_tail_is_the_newest_n_of_the_list() {
     let execd = Execd::start(&[], &[]);
     let a = addr(&execd);
     start(a, "early", &counted("early", 3, false)).await;
@@ -856,17 +949,17 @@ async fn tail_is_the_newest_n_of_the_merge() {
     ended(a, "s", &["web", "db"]).await;
     let full = logs(a, json!({ "scope": "s" })).await;
     assert_eq!(full.lines.len(), 803);
-    for n in [1, 7, 500, 803, 10_000] {
+    let all = entries(&full.body);
+    for n in [1usize, 7, 500, 803, 10_000] {
         let t = logs(a, json!({ "scope": "s", "tail": n })).await;
         newest(&full.lines, &t.lines, n);
-        let with_lines = ["early", "web", "db"]
-            .iter()
-            .filter(|name| t.lines.iter().any(|l| l["name"] == **name))
-            .count();
-        for kind in ["started", "exited"] {
-            assert_eq!(kinds(&t.events, kind).len(), with_lines, "{:?}", t.events);
-        }
-        assert!(kinds(&t.events, "gap").is_empty(), "{:?}", t.events);
+        let from = if n > full.lines.len() {
+            0
+        } else {
+            let oldest = &full.lines[full.lines.len() - n];
+            all.iter().position(|e| e == oldest).unwrap()
+        };
+        assert_eq!(entries(&t.body), all[from..], "tail {n}");
         let next = logs(a, json!({ "scope": "s", "cursor": t.cursor.unwrap() })).await;
         assert!(
             next.lines.is_empty() && next.events.is_empty(),
@@ -966,10 +1059,7 @@ async fn tail_with_follow_goes_on_live() {
             f.iter().any(|x| x["line"] == "web#60")
         })
         .await;
-    let lines: Vec<Value> = live
-        .into_iter()
-        .filter(|f| f.get("line").is_some())
-        .collect();
+    let lines: Vec<Value> = live.into_iter().filter(|f| f["type"] == "line").collect();
     exactly("web", &numbers(&lines, "web"), 31, 60);
 }
 
@@ -1046,7 +1136,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     newest(&full.lines, &t.lines, held + 2);
     assert_eq!(kinds(&t.events, "gap").len(), 1);
     // Where it was: after `old`'s lines and before the first line of `flood` held.
-    let gap = t.body.find(r#""event":"gap""#).unwrap();
+    let gap = t.body.find(r#""type":"gap""#).unwrap();
     assert!(t.body.find(r#""line":"old#2""#).unwrap() < gap);
     assert!(gap < t.body.find(r#""line":"keep#"#).unwrap());
     let next = logs(

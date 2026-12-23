@@ -62,8 +62,10 @@ use crate::term;
 use crate::times::{self, Times};
 use crate::{Ctx, Retention, StreamEnd, StreamStart};
 
+pub(crate) mod budget;
 pub(crate) mod logs;
-pub(crate) mod output;
+use budget::Budget;
+mod output;
 
 use output::Output;
 
@@ -114,6 +116,15 @@ pub(crate) struct Job {
     lost: u64,
     /// When it calls back.
     pub notifier: Notifier,
+    /// When the run was born, unix ns, issued by [`Map::insert`] and never shared: the run's start in the log
+    /// and its identity in a log cursor. 0 until it is in the table.
+    born: u64,
+    /// When it ended, unix ns ([`Job::stamp_end`]); 0 until then.
+    end_ns: u64,
+    /// The time of the last read of its output, and whether its time index could not be written whole, as
+    /// the output's holder last published them.
+    last_ns: u64,
+    times_lost: bool,
     /// The job's open stdin, when it was started with `stdin_open`.
     stdin: Option<Arc<JobStdin>>,
     /// Streams open on it now (an `attach`, a held start): a terminal someone watches is attached.
@@ -149,6 +160,13 @@ pub(crate) struct Argv {
 }
 
 impl Job {
+    /// The end's stamp, set once, when the job is first known ended: at or after its last read and its birth.
+    fn stamp_end(&mut self) {
+        if self.end_ns == 0 && self.k.ended() {
+            self.end_ns = kernel::logs::log_stamp(times::now_ns(), self.last_ns.max(self.born));
+        }
+    }
+
     /// The job's process group as a signal names it: the kernel's number and the spawn it is.
     fn pg(&self) -> proc::Pg {
         proc::Pg {
@@ -184,6 +202,8 @@ pub(crate) struct Map {
     /// takes a job it holds the lock of).
     named: std::collections::HashMap<(String, String), String>,
     marks: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+    /// The greatest stamp a run has been born or ended at (`execd_jobs::logs::log_stamp`).
+    clock: u64,
 }
 
 impl std::ops::Deref for Map {
@@ -203,7 +223,15 @@ impl std::ops::DerefMut for Map {
 impl Map {
     /// [`kernel::Table::insert`], and the job's place in the name index.
     fn insert(&mut self, key: Key, cell: JobCell) {
-        let name = locked(&cell).name.clone();
+        // Stamped here, under the table's lock: a reader that sees a run has seen every run born before it.
+        let name = {
+            let mut j = locked(&cell);
+            if j.born == 0 {
+                j.born = kernel::logs::log_stamp(times::now_ns(), self.clock);
+            }
+            self.clock = self.clock.max(j.born).max(j.end_ns);
+            j.name.clone()
+        };
         if let Some(name) = name {
             let run = locked(&cell).run;
             self.raise_mark(&key.0, &name, run);
@@ -287,6 +315,8 @@ pub(crate) struct Jobs {
     /// sweep may act on (a job ended, a stream closed, a callback settled, a restart recovered) and
     /// never one per sweep.
     retention: tokio::sync::Notify,
+    /// The running jobs' output budget ([`crate::Options::running_bytes`]).
+    running: Budget,
 }
 
 impl Jobs {
@@ -297,7 +327,14 @@ impl Jobs {
             activity,
             ledger,
             retention: tokio::sync::Notify::new(),
+            running: Budget::new(0, 0),
         }
+    }
+
+    /// Keep the running jobs' output within `total`; a job that asks for nothing wants `default`.
+    pub(crate) fn bounded(mut self, total: u64, default: u64) -> Self {
+        self.running = Budget::new(total, default);
+        self
     }
 
     /// The jobs ledger, for the paths that write it off the runtime ([`crate::Ctx::save_jobs`]).
@@ -364,6 +401,8 @@ impl Jobs {
                     j.notify_lost,
                     j.lost,
                 )?;
+                let mut row = row;
+                (row.born, row.end_ns) = (j.born, j.end_ns);
                 Some(
                     if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
                         row
@@ -381,8 +420,13 @@ impl Jobs {
     }
 
     fn bump(&self) {
-        self.changed.send_modify(|v| *v = v.wrapping_add(1));
+        self.bump_output();
         self.bump_activity();
+    }
+
+    /// Output came or went: readers look again. Not activity, or a server that prints would keep an idle machine awake.
+    fn bump_output(&self) {
+        self.changed.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     fn bump_activity(&self) {
@@ -497,7 +541,7 @@ impl Jobs {
         let mut outputs = Vec::new();
         for (_, cell) in cells {
             let mut j = locked(&cell);
-            outputs.extend(let_go(&mut j));
+            outputs.extend(let_go(&self.running, &mut j));
         }
         outputs
     }
@@ -680,8 +724,9 @@ impl Why {
 /// callback is abandoned, stdin closed, the output handed back if it has files. `removed` is set here, final, and it
 /// is what an `attach` that lost the race with a take answers `404` for; idempotent, so a second
 /// `Taken` (a retried release) does nothing.
-fn let_go(j: &mut Job) -> Option<output::Shared> {
+fn let_go(running: &Budget, j: &mut Job) -> Option<output::Shared> {
     if let Act::Release { .. } = kernel::step(&mut j.k, Ev::Taken) {
+        running.release(&j.mark);
         j.notifier = Notifier::removed();
         if let Some(s) = &j.stdin {
             s.close();
@@ -938,7 +983,7 @@ pub(crate) async fn sweep(ctx: &Arc<Ctx>) -> Swept {
                         continue;
                     }
                     debug_assert_eq!(gone.len(), 1);
-                    outputs.extend(let_go(&mut j));
+                    outputs.extend(let_go(&jobs.running, &mut j));
                     drop(j);
                     bytes = bytes.saturating_sub(freed);
                     if was_last {
@@ -2935,15 +2980,20 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 }
                 Begin::Start => {
                     // LG1, LG2: under the table's lock, so two starts of one name are not both admitted.
-                    let run = admit_name(&map, &key.0, job.name.as_deref());
+                    let mark = proc::new_job_mark(ctx.next_seq.fetch_add(1, Ordering::Relaxed));
+                    let run = admit_name(&map, &key.0, job.name.as_deref()).and_then(|run| {
+                        // P23: what it asks for above the default has to fit beside the running jobs.
+                        match ctx.jobs.running.admit(&mark, retain as u64) {
+                            Ok(()) => Ok(run),
+                            Err(fits) => Err(Refused::RetainOver { fits }),
+                        }
+                    });
                     match run {
                         Err(refused) => Gate::Answer(refused.resp()),
                         Ok(run) => {
                             // Until the spawn gives the group, the entry is the claim on the id.
                             let cell = Arc::new(Mutex::new(Job {
-                                mark: proc::new_job_mark(
-                                    ctx.next_seq.fetch_add(1, Ordering::Relaxed),
-                                ),
+                                mark,
                                 fence: None,
                                 sp: 0,
                                 label: job.label.clone(),
@@ -2960,6 +3010,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 output: output::fresh(retain, ctx),
                                 spool_dir: None,
                                 k: kernel::State::new(epoch(), job.hold, pty),
+                                born: 0,
+                                end_ns: 0,
+                                last_ns: 0,
+                                times_lost: false,
                                 notify: None,
                                 notify_lost: false,
                                 lost: 0,
@@ -3104,9 +3158,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                     let mut j = locked(&cell);
                     // The ring's chunks live in the spool, which a restart reads again. A new output, not a
                     // locked one: nothing has been written to the old.
-                    let ring = Ring::new(j.retain, sp.ring_dir(), ctx.ring_layout())
+                    let mut ring = Ring::new(j.retain, sp.ring_dir(), ctx.ring_layout())
                         .holding(sp.guard())
                         .kept();
+                    ring.set_level(ctx.jobs.running.level());
                     j.spool_dir = Some(sp.dir().to_path_buf());
                     j.output = Output {
                         files: Arc::default(),
@@ -3133,6 +3188,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         locked(&cell).intent = true;
         ctx.save_jobs().await;
     }
+    // The others keep less now that this one runs: they let go before it writes.
+    shrink(ctx).await;
     // The row exists, the process does not.
     fault::point(At::StartBeforeSpawn, Who::Mark(&mark)).await;
     // From here the start runs to its end: a process nobody supervises would be "running" for ever.
@@ -4208,7 +4265,7 @@ impl Tailing {
         }
         // After the journal: no client is told of a byte a restart could put at another offset.
         self.publish(out);
-        self.ctx.jobs.bump();
+        self.ctx.jobs.bump_output();
         if held { Took::Held } else { Took::Unheld }
     }
 
@@ -4218,7 +4275,71 @@ impl Tailing {
         if !j.tombstoned {
             j.out_base = out.ring.base;
             j.out_end = out.end();
+            j.last_ns = out.times.last();
+            j.times_lost = out.times.stopped();
         }
+    }
+}
+
+/// After the level fell: every running job that holds more lets go of its oldest output (P23), one that is
+/// writing included (its own next chunk would, but an idle one has none). Run when a job starts and at
+/// recovery, never on a write. A job whose output is held right now (a disk that is not answering, a read) is
+/// trimmed once it is free, so no start waits for another job's disk.
+async fn shrink(ctx: &Arc<Ctx>) {
+    let level = ctx.jobs.running.level().load(Ordering::Acquire);
+    if level == u64::MAX {
+        return;
+    }
+    let cells = locked(&ctx.jobs.map).all();
+    let over: Vec<(JobCell, output::Shared)> = cells
+        .into_iter()
+        .filter_map(|(_, cell)| {
+            let j = locked(&cell);
+            let held = j.out_end - j.out_base > level && ctx.jobs.running.holds(&j.mark);
+            let out = held.then(|| j.output.clone());
+            drop(j);
+            out.map(|out| (cell, out))
+        })
+        .collect();
+    if over.is_empty() {
+        return;
+    }
+    let all = ctx.clone();
+    let busy = proc::off_runtime(move || {
+        let mut busy = Vec::new();
+        for (cell, out) in over {
+            match out.clone().try_lock_owned() {
+                Ok(mut held) => trim(&all, &cell, &mut held),
+                Err(_) => busy.push((cell, out)),
+            }
+        }
+        busy
+    })
+    .await;
+    for (cell, out) in busy {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let mut held = out.lock_owned().await;
+            let all = ctx.clone();
+            proc::off_runtime(move || trim(&all, &cell, &mut held)).await;
+            ctx.jobs.bump_output();
+        });
+    }
+    ctx.jobs.bump_output();
+}
+
+/// Shrink one job's output, under its lock, if it still runs, and publish where it now starts.
+fn trim(ctx: &Ctx, cell: &JobCell, out: &mut Output) {
+    // An ended job's output is the ended budget's.
+    let mark = locked(cell).mark.clone();
+    if !ctx.jobs.running.holds(&mark) || !out.trim() {
+        return;
+    }
+    let mut j = locked(cell);
+    if !j.tombstoned {
+        j.out_base = out.ring.base;
+        // Folding the time index is a write, which may be refused.
+        j.times_lost = out.times.stopped();
     }
 }
 
@@ -4388,6 +4509,9 @@ async fn supervise_after(
             },
         );
         if let Act::Ended { notify, .. } = act {
+            // Its output is the ended budget's from here.
+            ctx.jobs.running.release(&j.mark);
+            j.stamp_end();
             j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
@@ -4413,9 +4537,11 @@ async fn tell_end(ctx: &Arc<Ctx>, cell: &JobCell, key: &Key) {
         let Act::Ended { notify, .. } = kernel::step(&mut j.k, Ev::Drained) else {
             return;
         };
+        ctx.jobs.running.release(&j.mark);
         if notify {
             notify::change(ctx, cell, key, &mut j);
         }
+        j.stamp_end();
     }
     ctx.jobs.bump();
     ctx.save_jobs().await;
@@ -4779,7 +4905,29 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         let unread = spool.is_some()
             && (keeper.is_some() || tail.as_ref().is_some_and(|t| unsaid_loss || t.behind()));
         kernel::withhold_end(&mut state, unread);
+        // A running job keeps no more than the level says; it takes its share once it is in the table.
+        let mut out = out;
+        let runs = !state.ended();
+        if runs {
+            out.set_level(ctx.jobs.running.level());
+        }
+        let last_ns = times.last();
+        // A row from before the stamps has only its seconds.
+        let born = match e.born {
+            0 => e.started.saturating_mul(1_000_000_000),
+            born => born,
+        };
+        let end_ns = match (e.end_ns, state.ended()) {
+            (0, true) => (state.ended_at().saturating_mul(1_000_000_000))
+                .max(last_ns)
+                .max(born),
+            (end, _) => end,
+        };
         let cell: JobCell = Arc::new(Mutex::new(Job {
+            born,
+            end_ns,
+            last_ns,
+            times_lost: times.stopped(),
             mark: e.mark.clone(),
             fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),
@@ -4825,6 +4973,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 continue;
             }
             map.insert(key.clone(), cell.clone());
+            if runs {
+                ctx.jobs.running.adopt(&e.mark, retain as u64);
+            }
             // A name's runs come back with it: the greatest is the last (L10).
             if let Some(name) = &e.name {
                 let newer = map
@@ -4944,6 +5095,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     // crash left torn is not appended to at all: the load says so and this write folds it instead.
     ctx.jobs.save();
     fault::point_blocking(At::RecoverSaved, Who::Execd);
+    // The recovered jobs took their shares one by one: the earlier ones may hold more than the level now.
+    let all = ctx.clone();
+    tokio::spawn(async move { shrink(&all).await });
     // A recovered ended job is a candidate for the retention at once: its deadline may be long past.
     ctx.jobs.wake_retention();
     Ok(())
@@ -5110,6 +5264,9 @@ async fn supervise_adopted(
             },
         );
         if let Act::Ended { notify, .. } = act {
+            // Its output is the ended budget's from here.
+            ctx.jobs.running.release(&j.mark);
+            j.stamp_end();
             j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
@@ -5519,6 +5676,10 @@ mod retention_policy_tests {
             .shared(),
             spool_dir: None,
             k,
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             notify: None,
             notify_lost: false,
             lost: 0,
@@ -5935,6 +6096,10 @@ mod answer_tests {
             .shared(),
             spool_dir: None,
             k,
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             notify: None,
             notify_lost: false,
             lost: 0,

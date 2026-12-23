@@ -114,6 +114,11 @@ pub(crate) struct Entry {
     pub kept: Option<Kept>,
     pub seen: u64,
     pub started: u64,
+    /// The run's birth and end stamps, unix ns (`jobs::Job`): its place in the log. 0: not stamped.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub born: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub end_ns: u64,
     /// The directory of the job's output (`tail.rs`): its two files, its journal and its ring's
     /// chunks. A restarted execd, and whoever clears stale directories at its start, keep what
     /// this names. `None` for a job with no spool.
@@ -439,6 +444,8 @@ impl Entry {
             seen: k.seen,
             stop: k.stop_owed,
             started: k.started,
+            born: 0,
+            end_ns: 0,
             spool: spool.map(|p| p.to_string_lossy().into_owned()),
             out,
             term: match k.term {
@@ -471,7 +478,7 @@ impl Entry {
             self.phase = Saved::Running;
             self.code = self.code.and_then(persist::unended_status);
             self.signal = self.signal.filter(|_| self.code.is_some());
-            (self.at, self.told) = (None, None);
+            (self.at, self.told, self.end_ns) = (None, None, 0);
         }
         self
     }

@@ -126,6 +126,9 @@ pub const JOB_OUTPUT_RETENTION: usize = 8 * 1024 * 1024;
 /// ([`Retention::output_ms`]).
 pub const ENDED_OUTPUT_MS: u64 = 15 * 60 * 1000;
 
+/// The most output kept over all running jobs ([`Options::running_bytes`]).
+pub const RUNNING_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The most output retained over ended jobs ([`Retention::bytes`]).
 pub const ENDED_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -311,6 +314,11 @@ pub struct Options {
     pub run_as: Option<RunAs>,
     /// How much of each job's output is kept; see [`JOB_OUTPUT_RETENTION`].
     pub job_output_retention: usize,
+    /// `EXECD_JOBS_RUNNING_BYTES`: the one total for the output kept of all running jobs, apart from the ended
+    /// jobs' budget. A start asking for more than [`Self::job_output_retention`] is refused when it does not
+    /// fit; past the total, the largest keep less, down to an even share. `0`: no total. Default
+    /// [`RUNNING_BYTES`].
+    pub running_bytes: u64,
     /// How long an ended job keeps its output and its entry, and what the ceilings are; see
     /// [`Retention`]. All four off is what execd always did.
     pub retention: Retention,
@@ -417,6 +425,7 @@ impl Options {
             heartbeat: HEARTBEAT_INTERVAL,
             run_as: None,
             job_output_retention: JOB_OUTPUT_RETENTION,
+            running_bytes: RUNNING_BYTES,
             retention: Retention::default(),
             jobs_dir: None,
             state_dir: None,
@@ -451,6 +460,7 @@ impl std::fmt::Debug for Options {
             .field("heartbeat", &self.heartbeat)
             .field("run_as", &self.run_as)
             .field("job_output_retention", &self.job_output_retention)
+            .field("running_bytes", &self.running_bytes)
             .field("retention", &self.retention)
             .field("jobs_dir", &self.jobs_dir)
             .field("state_dir", &self.state_dir)
@@ -732,6 +742,8 @@ pub struct LogsQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsError {
     pub status: u16,
+    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters.
+    pub code: Option<&'static str>,
     pub message: String,
 }
 
@@ -759,9 +771,11 @@ impl Handle {
 
     /// The `logs` op without HTTP: the same reader the op runs (one implementation), for a host embedding
     /// execd. The receiver yields the op's NDJSON frames in batches (each batch ends with a `{"cursor":..}`
-    /// frame naming exactly what it gave): a line is `{"t","name","run","stream","offset","line"[,"partial"][,"scope"]}`,
-    /// an event `{"event":"started"|"gap"|"exited","name","run",..}` (`gap` with `bytes`, `exited` with `code`
-    /// and `signal`), and a quiet follow gets `{}` heartbeats. The receiver ends when a non-follow query is
+    /// frame naming exactly what it gave): a line is
+    /// `{"type":"line","t","job","run","stream","offset","line"[,"partial"],"mark"[,"scope"]}`, another entry
+    /// `{"type":"started"|"gap"|"exited","t","job","run",..,"mark"[,"scope"]}` (`gap` with `bytes`, `exited` with
+    /// `code` and `signal`), and a quiet follow gets `{}` heartbeats. `mark` is the job's (`EXECD_JOB_MARK`), on
+    /// this read only: it names one incarnation, where an id started again has the same `job` and `run`. The receiver ends when a non-follow query is
     /// drained or its limit is met; dropping it ends a follow. A cursor past a job's end is [`LogsError`] `409`
     /// when the query starts, or an `{"error":..}` frame if a follow meets it later. Must be called inside a
     /// tokio runtime.
@@ -785,7 +799,7 @@ impl Handle {
     }
 
     /// Bumps whenever [`Self::activity`] may have changed: a request starts or ends, a job is kept,
-    /// a kept job ends, a job is removed. A bump with no subscriber costs a store.
+    /// a kept job ends, a job is removed. Never for output. A bump with no subscriber costs a store.
     pub fn activity_changed(&self) -> tokio::sync::watch::Receiver<u64> {
         self.ctx.activity.subscribe()
     }
@@ -891,10 +905,12 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     // Fail closed: a named cgroup that cannot be used stops the start, before anything runs.
     let cgroups = fence::Base::open(opts.cgroup_parent.as_deref())?;
     let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
+    let jobs = jobs::Jobs::new(activity.clone(), ledger)
+        .bounded(opts.running_bytes, opts.job_output_retention as u64);
     let ctx = Arc::new(Ctx {
         opts,
         scrub,
-        jobs: jobs::Jobs::new(activity.clone(), ledger),
+        jobs,
         spool,
         cgroups,
         tails: tail::Hub::new()?,

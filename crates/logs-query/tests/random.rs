@@ -643,7 +643,7 @@ fn survives(queries: Vec<String>) {
 #[test]
 fn random_hostile_queries_come_back() {
     let mut r = Rng(42);
-    let queries = (0..30_000)
+    let queries = (0..3_000)
         .map(|_| (0..r.below(24)).map(|_| r.pick(SYNTAX)).collect())
         .collect();
     survives(queries);

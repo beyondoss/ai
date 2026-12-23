@@ -130,11 +130,6 @@ jobs:
           tool: nextest
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo nextest run -p beyond-execd --locked --profile ci --no-run
-      # The same job's `job-table model (release)` step builds beyond-execd in release: without this
-      # its dependency graph compiled cold on every run (~14 of the job's ~22.5 minutes, 12-19 runs
-      # 155896921871, 155864266679, 155856964430).
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: cargo nextest run -p beyond-execd --locked --release --profile ci-model --no-run
   # ci.yml's `mcp events conformance` job: a dev build of the agent (`mise run eval:mcp-events-conformance`
   # runs `cargo build -p beyond-agent`).
   mcp-events:

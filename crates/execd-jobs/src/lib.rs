@@ -58,6 +58,7 @@ pub mod keeper;
 pub mod logs;
 pub mod persist;
 pub mod retire;
+pub mod running;
 pub mod tail;
 
 verus! {

@@ -70,11 +70,11 @@ async fn read(
     let lines = r
         .frames()
         .into_iter()
-        .filter(|f| f.get("line").is_some())
+        .filter(|f| f["type"] == "line")
         .map(|f| {
             (
                 f.get("scope").and_then(Value::as_str).map(str::to_string),
-                f["name"].as_str().unwrap().to_string(),
+                f["job"].as_str().unwrap().to_string(),
                 f["line"].as_str().unwrap().to_string(),
             )
         })
@@ -158,17 +158,19 @@ async fn get(rest: &Rest, headers: &[(&str, &str)], query: &str) -> Value {
 /// A line as `(scope?, text)`.
 type Scoped = (Option<String>, String);
 
-/// The lines of a document, and the scope every event says.
+/// The lines of a document, and the scope every other entry says.
 fn scoped(doc: &Value) -> (Vec<Scoped>, Vec<Option<String>>) {
     let text = |v: &Value| v.as_str().map(str::to_string);
-    let mut lines: Vec<_> = doc["lines"]
+    let (lines, events): (Vec<&Value>, Vec<&Value>) = doc["entries"]
         .as_array()
         .unwrap()
+        .iter()
+        .partition(|e| e["type"] == "line");
+    let mut lines: Vec<_> = lines
         .iter()
         .map(|l| (text(&l["scope"]), text(&l["line"]).unwrap()))
         .collect();
     lines.sort();
-    let events = doc["events"].as_array().unwrap();
     (lines, events.iter().map(|e| text(&e["scope"])).collect())
 }
 

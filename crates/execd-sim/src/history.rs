@@ -247,6 +247,8 @@ pub struct Line {
     pub run: String,
     pub stderr: bool,
     pub text: String,
+    /// The same answer had already said the run exited.
+    pub after_exit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

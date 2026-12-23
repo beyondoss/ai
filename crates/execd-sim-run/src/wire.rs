@@ -511,18 +511,24 @@ impl Wire {
             }
             Op::Output { .. } => output(&doc),
             Op::Keep { .. } | Op::Seen { .. } if doc["saved"] == json!(false) => Answer::Unsaved,
-            Op::Logs { .. } => Answer::Lines(
-                doc["lines"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|l| Line {
-                        run: self.run_of(scope, l["name"].as_str().unwrap_or_default()),
-                        stderr: l["stream"] == "stderr",
-                        text: l["line"].as_str().unwrap_or_default().to_string(),
-                    })
-                    .collect(),
-            ),
+            Op::Logs { .. } => {
+                let mut exited = Vec::new();
+                let mut lines = Vec::new();
+                for e in doc["entries"].as_array().into_iter().flatten() {
+                    let job = e["job"].as_str().unwrap_or_default();
+                    match e["type"].as_str() {
+                        Some("exited") => exited.push((job, e["run"].as_u64())),
+                        Some("line") => lines.push(Line {
+                            run: self.run_of(scope, job),
+                            stderr: e["stream"] == "stderr",
+                            text: e["line"].as_str().unwrap_or_default().to_string(),
+                            after_exit: exited.contains(&(job, e["run"].as_u64())),
+                        }),
+                        _ => {}
+                    }
+                }
+                Answer::Lines(lines)
+            }
             Op::Write { value, .. } => {
                 if let Some(tag) = r.header("etag") {
                     lock(&self.book)

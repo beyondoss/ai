@@ -367,7 +367,17 @@ impl Query {
     /// Parse `uri`'s query. A key outside `allowed`, or given twice, is `400 invalid_request`
     /// naming the key; a bad percent escape is too. `+` is a plus sign (RFC 3986), not a space.
     pub(crate) fn parse(query: Option<&str>, allowed: &[&str]) -> Result<Self, ApiError> {
+        Self::parse_repeating(query, allowed, "").map(|q| q.0)
+    }
+
+    /// [`Self::parse`], but `many` may be given more than once: its values are answered apart.
+    pub(crate) fn parse_repeating(
+        query: Option<&str>,
+        allowed: &[&str],
+        many: &str,
+    ) -> Result<(Self, Vec<String>), ApiError> {
         let mut map = BTreeMap::new();
+        let mut all = Vec::new();
         for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let k = percent_decode(k)?;
@@ -378,13 +388,17 @@ impl Query {
                     "unknown query parameter `{shown}`"
                 )));
             }
+            if k == many {
+                all.push(v);
+                continue;
+            }
             if map.insert(k.clone(), v).is_some() {
                 return Err(ApiError::invalid_request(format!(
                     "query parameter `{k}` given twice"
                 )));
             }
         }
-        Ok(Self(map))
+        Ok((Self(map), all))
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&str> {
