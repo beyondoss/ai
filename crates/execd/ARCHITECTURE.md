@@ -1260,9 +1260,8 @@ there stands. A running program's segment is held after a read of it and let go 
 follower's next look if nobody read since. A finished program's stays held, with the older one last read, so that
 the same read again, or the next page, takes no thread and lists nothing; they are let go of when the job is
 removed. A request that reads an output several times (a search, a page) keeps both for its own length
-(`output::Pin`). While it lasts it also reads each window into the memory of the last, keeps where the segments it has
-seen begin, so that one below them is found without a listing (`mut_log_lists_each_read`), and keeps the newest
-segment's end so as not to ask the file for it again (`mut_log_tail_read_again`). At most 16 outputs hold segments in the whole process (`tests/reads.rs`; `mut_log_held_unbounded`, `mut_log_read_on_thread`). A follower's look after a write is made
+(`output::Pin`). While it lasts it also reads each window into the memory of the last and keeps where the segments it has
+seen begin, so that one below them is found without a listing (`mut_log_lists_each_read`). At most 16 outputs hold segments in the whole process (`tests/reads.rs`; `mut_log_held_unbounded`, `mut_log_read_on_thread`). A follower's look after a write is made
 the same way when the log's directory has not changed. A follower that rests after a look nobody waited for ends its
 rest when a reader starts to wait (`output::awaited`), not when one only asks; `mut_log_awaited_rests`.
 
