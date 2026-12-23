@@ -819,6 +819,29 @@ async fn the_scope_query_names_the_job_namespace_and_the_rpc_sees_the_same_scope
     assert_eq!(ids, vec!["d"]);
 }
 
+/// A named start says its name and which run it is, held or not, and so does its row. Every answer here is also
+/// checked against `openapi.json` (`support/contract.rs`), which allows no member it does not list.
+#[tokio::test]
+async fn a_named_job_says_its_name_and_its_run() {
+    let f = start().await;
+    let named = |id: &str| with(job(id, "true"), json!({ "name": "web" }));
+    let mut runs = Vec::new();
+    let first = f.started("", &named("n1")).await;
+    runs.push(first["run"].as_u64().unwrap());
+    assert_eq!(first["name"], "web");
+    f.ended("", "n1").await;
+    let row = f.row_json("", "n1").await;
+    assert_eq!((&row["name"], &row["run"]), (&first["name"], &first["run"]));
+    let list = f.get("/v1/jobs").await.json();
+    assert_eq!(list["jobs"][0]["run"], first["run"], "{list}");
+    let mut held = open_held(&f, "", &with(named("n2"), json!({ "hold": true })), &[]).await;
+    let frame = held.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(frame["name"], "web", "{frame}");
+    runs.push(frame["run"].as_u64().unwrap());
+    held.rest().await;
+    assert!(runs[0] < runs[1], "{runs:?}");
+}
+
 // ------------------------------------------------------------------ row 4: hold
 
 /// row: 4
