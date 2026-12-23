@@ -742,6 +742,30 @@ fn a_follower_is_given_each_new_line_once() {
     }
 }
 
+// The next segment's name is lost while a newer one is there: the follower lists again, and tells the gap.
+#[test]
+fn a_follower_does_not_stall_at_a_lost_segment() {
+    let mut job = thousands(3);
+    let mut reader = Reader::new();
+    let mut log = reader.follow(&job.dir(), Place::default()).unwrap();
+    let mut read = log.read(0);
+    while read.next().unwrap().is_some() {}
+    let place = read.place();
+    for _ in 0..20 {
+        job.write(Stream::Stdout, &[b'z'; 1000]);
+    }
+    fs::remove_file(&job.segments()[1].0).unwrap();
+    let mut log = reader.follow(&job.dir(), place).unwrap();
+    let mut read = log.read(place);
+    let mut gaps = Vec::new();
+    while let Some(item) = read.next().unwrap() {
+        if let Item::Gap { from, to } = item {
+            gaps.push((from, to));
+        }
+    }
+    assert_eq!((gaps, read.place().off), (vec![(9000, 18_000)], 23_000));
+}
+
 /// The reader of `a_log_whose_newest_segment_is_always_gone_is_an_error`, under a director.
 #[test]
 #[ignore = "run by a_log_whose_newest_segment_is_always_gone_is_an_error"]

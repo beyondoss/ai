@@ -234,6 +234,19 @@ impl LogDir {
         Ok(range)
     }
 
+    /// Whether a segment numbered above `number` is listed.
+    fn newer_than(&self, number: u64) -> io::Result<bool> {
+        let entries = fault::io(At::LogList, Who::Path(&self.path), || {
+            Dir::read_from(&self.fd)
+        })?;
+        for entry in entries {
+            if format::number(entry?.file_name().to_bytes()).is_some_and(|n| n > number) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// List, and open the newest segment listed before anything else is read: one with no header yet is
     /// stepped down from, and one the writer deleted meanwhile has the log listed again. `None`: that happened
     /// too often.
@@ -362,9 +375,9 @@ impl Reader {
                     fd,
                     path: dir.to_owned(),
                 };
-                // The next segment is looked for first: once it is there this one is finished.
-                let next = hint.number.checked_add(1).map(|n| at.open(n)).transpose()?;
-                if next.flatten().is_none()
+                // Looked first: once a newer one is there this one is finished. Any newer one, so that a
+                // next segment whose name is lost is listed again and told as a gap.
+                if !at.newer_than(hint.number)?
                     && let Some(file) = at.open(hint.number)?
                 {
                     return Ok(Log {
