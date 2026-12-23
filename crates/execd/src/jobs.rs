@@ -1257,17 +1257,19 @@ fn read_answer(
 /// `read` of the job in `cell`. The mark is checked against this very job, under its lock (M1): another
 /// incarnation's mark finds no job, never the replacement's bytes. A window with no bytes is answered from the
 /// cell alone; one with bytes takes the output's lock and looks again, where the cell's numbers are the ring's.
-/// `None`: the read panicked.
+/// `None`: the read panicked. A read the disk refused with no byte to give is refused, not answered empty: a
+/// caller could not tell that from nothing written yet.
 async fn read_job(
     cell: &JobCell,
     mark: &Option<String>,
     offset: u64,
     max: usize,
-) -> Option<Result<Bytes, serde_json::Error>> {
+) -> Option<Result<Bytes, Refused>> {
     let gone = || Some(Ok(Bytes::from_static(answer::GONE)));
+    let answered = |s, w| read_answer(s, w).map_err(|_| Refused::Failed);
     let empty = |j: &Job| {
         let (from, want) = execd_ring::window(offset, j.out_base, j.out_end, max);
-        (want == 0).then(|| read_answer(status_of(j), (from, Vec::new(), Vec::new())))
+        (want == 0).then(|| answered(status_of(j), (from, Vec::new(), Vec::new())))
     };
     let out = {
         let j = locked(cell);
@@ -1291,8 +1293,13 @@ async fn read_job(
         }
         status_of(&j)
     };
-    let (_out, window) = output::read(out, offset, max).await?;
-    Some(read_answer(status, window))
+    Some(match output::window(out, offset, max).await? {
+        // No bytes below the end, with or without an error (a file that is short or gone): asked for again, it
+        // would answer the same. What is lost past the ring's end answers from the end, and stays a gap.
+        Ok((from, data, _)) if data.is_empty() && from < status.end => Err(Refused::Unreadable),
+        Ok(window) => answered(status, window),
+        Err(_) => Err(Refused::Unreadable),
+    })
 }
 
 /// How long a stop waits for its row to be saved before it signals: an append takes milliseconds, so this is
@@ -2145,7 +2152,7 @@ async fn serve_op(
             };
             match body {
                 Ok(b) => http::json_bytes(200, b),
-                Err(_) => answer::failed(),
+                Err(refused) => refused.resp(),
             }
         }
         "write" => write_stdin(ctx, req, &job, data).await,
@@ -4908,6 +4915,20 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             Some((t, j)) => (Some(t), Some(j)),
             None => (None, None),
         };
+        // A power cut can keep the punch of a spool file and lose the journal appends that allowed it (the
+        // punch is metadata, the appends are data nothing synced): what would be read next is a hole. Only after
+        // a boot: until then the page cache holds every append, and some filesystems keep real zeros as holes.
+        let holed = match &tail {
+            Some(t) if !same_boot && t.holed() => {
+                let bytes = t.unread(true);
+                crate::log_error!(
+                    "a job's output is incomplete after a power cut mark={} lost_bytes={bytes}: readers see a gap",
+                    e.mark
+                );
+                bytes
+            }
+            _ => 0,
+        };
         // Output the ledger names and nothing can open is output lost, not a job that printed
         // nothing. A loss already recorded is kept, and its files are not read again.
         let unopened =
@@ -4921,7 +4942,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 );
                 e.lost.max(kernel::tail::lost_bytes(None, 0))
             }
-            (false, false) => e.lost,
+            (false, false) => e.lost.max(holed),
         };
         let tail = tail.filter(|_| lost == 0);
         // `lost` is kept (the files are not read again, at this restart or the next), and adds to the
@@ -5584,7 +5605,9 @@ async fn follow(
                             }
                         }
                     };
-                    let Some(window) = read else {
+                    // A read the disk refused is not a gap: the bytes are still held, and a client that attaches
+                    // again from where it is gets them.
+                    let Some(Ok(window)) = read else {
                         let _ = sink
                             .put_final(frame::json(&json!({ "error": "cannot read the output" })))
                             .await;

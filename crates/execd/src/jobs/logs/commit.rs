@@ -67,8 +67,8 @@ impl Reader {
                     }
                     continue;
                 }
-                // An untold gap is an entry to come with no key yet.
-                let sealed = j.k.ended() && s.gap_from.is_none();
+                // An untold gap is a place only the run's offsets keep.
+                let sealed = j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty();
                 (sealed, !j.times_lost)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.

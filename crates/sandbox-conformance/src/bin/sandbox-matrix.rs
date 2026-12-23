@@ -42,8 +42,9 @@ struct Args {
     /// Also list every known-defect, unsupported and skipped check with its reason.
     #[arg(long)]
     verbose: bool,
-    /// Backends running at once.
-    #[arg(long, default_value_t = 4)]
+    /// Sandboxes running at once (one per backend and driver). The time is mostly waiting on
+    /// timeouts and jobs, so this is well above the core count.
+    #[arg(long, default_value_t = 16)]
     parallel: usize,
 }
 

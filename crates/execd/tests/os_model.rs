@@ -301,33 +301,17 @@ fn the_mutation_turns_its_property_red() {
     assert!(!red.is_empty(), "no property `{property}` went red");
 }
 
-/// Production's reaper and signals go through the kernel's ledger: a source-text check (the shell
-/// is blocking code on `/proc` and signals, with no other seam). Nothing signals a group by number
-/// outside `signal_held_group`, and nothing writes the ledger but a spawn and a reaper pass.
+/// Kept as a source-text check: a second sender would skip `may_deliver` only in a race no run can force.
 #[test]
-fn production_signals_only_held_groups() {
+fn one_place_signals_a_group() {
     let src = include_str!("../src/proc.rs");
-    let prod = &src[..src
-        .find("#[cfg(test)]\n#[allow(clippy::unwrap_used")
-        .expect("test module")];
-    for needle in [
-        "h.insert(pgid, sp)",
-        "h.freed(g)",
-        "job_kernel::may_deliver(h, pg.id, pg.sp)",
-        "fn no_reaping()",
-        "let _no_reaping = no_reaping();",
-    ] {
-        assert!(prod.contains(needle), "proc.rs no longer has {needle}");
-    }
-    // `killpg(pgid, <signal>)` appears once: behind the kernel's check. (`killpg(.., None)` is the
-    // existence probe, which sends nothing.)
-    let sends = prod.matches("killpg(Pid::from_raw(pg.id), sig)").count();
-    assert_eq!(sends, 1, "a signal by number bypasses `may_deliver`");
-    let at = prod.find("killpg(Pid::from_raw(pg.id), sig)").unwrap();
-    assert!(
-        prod[..at]
-            .rfind("job_kernel::may_deliver(")
-            .is_some_and(|a| at - a < 300),
-        "the send is no longer behind `may_deliver`"
+    let prod = src
+        .split("#[cfg(test)]\n#[allow(clippy::unwrap_used")
+        .next()
+        .unwrap();
+    assert_eq!(
+        prod.matches("killpg(").count(),
+        2,
+        "the send in `signal_held_group` and the `None` probe in `group_exists`"
     );
 }

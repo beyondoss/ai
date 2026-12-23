@@ -648,7 +648,7 @@ pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
 
 /// The most line text a tail answers, in bytes. Far above a part of a long line, so the newest line is always
 /// kept.
-pub const TAIL_BYTES: u64 = 4194304;
+pub const TAIL_BYTES: u64 = 1_048_576;
 
 /// LG12, LG12-live: whether a tail of `n` holds a line that `after` newer lines follow, `bytes` being its text
 /// and theirs: fewer than `n` lines are newer and the text is within [`TAIL_BYTES`].
@@ -939,6 +939,28 @@ pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
         PIECE_MAX
     } else {
         share
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A loss not yet told.
+// ---------------------------------------------------------------------------------------------
+
+/// LG37, LG37-live: where a cursor leaves a stream that would next give the line at `at`, `lost` being where
+/// output the reader has not yet said was lost begins. Never past it: a cursor past a gap not given would
+/// skip those bytes in silence; a resume from before it meets the loss again and says it.
+pub fn cursor_before_loss(at: u64, lost: Option<u64>) -> (r: u64)
+    ensures
+        r <= at,
+        lost matches Some(from) ==> r <= from && (r == at || r == from),
+        lost is None ==> r == at,
+{
+    if cfg!(feature = "mut_cursor_passes_an_untold_gap") {
+        return at;
+    }
+    match lost {
+        Some(from) if from < at => from,
+        _ => at,
     }
 }
 

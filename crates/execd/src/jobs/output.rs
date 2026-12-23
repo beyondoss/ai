@@ -75,22 +75,16 @@ impl Output {
         self.ring.end().saturating_add(self.lost)
     }
 
-    /// [`Ring::read`], with what was lost past the ring's end answered as a gap: no bytes, at the end.
-    pub fn window(&self, offset: u64, max: usize) -> Window {
-        if self.lost > 0 && offset >= self.ring.end() {
-            return (self.end(), Vec::new(), Vec::new());
-        }
-        self.ring.read(offset, max)
-    }
-
-    /// [`Self::window`], or the error that kept bytes still held from being read.
+    /// [`Ring::read`], with what was lost past the ring's end answered as a gap (no bytes, at the end), or, where
+    /// the disk refused the first byte of it, why. Bytes read before a refusal are answered, and the read that goes
+    /// on from them is told.
     fn window_checked(&self, offset: u64, max: usize) -> std::io::Result<Window> {
         if self.lost > 0 && offset >= self.ring.end() {
             return Ok((self.end(), Vec::new(), Vec::new()));
         }
         match self.ring.read_checked(offset, max) {
-            (_, Some(e)) => Err(e),
-            (window, None) => Ok(window),
+            ((_, data, _), Some(e)) if data.is_empty() => Err(e),
+            (window, _) => Ok(window),
         }
     }
 
@@ -162,21 +156,8 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
     }
 }
 
-/// [`Ring::read`] for a caller on the runtime: inline when the window is in memory, else on a thread of its
-/// own, which holds the lock while it reads. `None`: the read panicked.
-pub(crate) async fn read(out: Guard, offset: u64, max: usize) -> Option<(Guard, Window)> {
-    if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        let w = out.window(offset, max);
-        return Some((out, w));
-    }
-    proc::off_runtime(move || {
-        let w = out.window(offset, max);
-        Some((out, w))
-    })
-    .await
-}
-
-/// [`read`] for a reader that must not take a refused read for bytes that are gone (the logs).
+/// [`Ring::read`] for a caller on the runtime: inline when the window is in memory, else on a thread of its own,
+/// which holds the lock while it reads. `None`: the read panicked.
 pub(crate) async fn read_checked(
     out: Guard,
     offset: u64,
@@ -193,13 +174,13 @@ pub(crate) async fn read_checked(
     .await
 }
 
-/// [`read`] for a caller that may wait on its client before it looks at the answer: the lock is let go of by
+/// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go of by
 /// whoever read, never handed back.
-pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<Window> {
+pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<std::io::Result<Window>> {
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        return Some(out.window(offset, max));
+        return Some(out.window_checked(offset, max));
     }
-    proc::off_runtime(move || Some(out.window(offset, max))).await
+    proc::off_runtime(move || Some(out.window_checked(offset, max))).await
 }
 
 #[cfg(test)]

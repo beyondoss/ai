@@ -46,7 +46,7 @@ const MAX_LIMIT: u64 = 10_000;
 /// The longest `follow_ms`: under every idle limit of a connection (`execd_wire::HEARTBEAT_MS` is its beat).
 const MAX_FOLLOW_MS: u64 = 60_000;
 /// A document stops at the first cursor frame past this many bytes of entries.
-const MAX_BYTES: usize = 4 << 20;
+const MAX_BYTES: usize = 1 << 20;
 
 pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
     let line = http::Line::new("job", "true");

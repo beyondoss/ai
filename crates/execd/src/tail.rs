@@ -325,6 +325,21 @@ impl Tail {
             .any(|s| s.file.metadata().map_or(true, |m| m.len() > s.off))
     }
 
+    /// Whether a file has a hole where its next read starts: bytes that were there and are gone.
+    pub fn holed(&self) -> bool {
+        self.streams.iter().any(|s| {
+            s.file.metadata().is_ok_and(|m| m.len() > s.off)
+                && match lseek(s.file.as_fd(), s.off as i64, Whence::SeekData) {
+                    Ok(data) => data as u64 > s.off,
+                    Err(nix::errno::Errno::ENXIO) => true,
+                    Err(e) => {
+                        crate::log_warn!("cannot check a job's output for a hole: {e}");
+                        false
+                    }
+                }
+        })
+    }
+
     /// The next byte of `out` and of `err` to read.
     pub fn offsets(&self) -> [u64; 2] {
         [self.streams[0].off, self.streams[1].off]

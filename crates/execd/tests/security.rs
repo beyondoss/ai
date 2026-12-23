@@ -532,14 +532,22 @@ async fn under_run_as_home_is_configurable_and_shutdown_kills_the_users_jobs() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(listed.len(), 2, "the job never started");
-    let read = post(addr, &[], &json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } })).await.json();
-    use base64::Engine as _;
-    let out = String::from_utf8(
-        base64::engine::general_purpose::STANDARD
-            .decode(read["data"].as_str().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
+    // The job says HOME after its pids: until it has, and execd has read it, there is nothing to compare.
+    let mut out = String::new();
+    for _ in 0..200 {
+        let read = post(addr, &[], &json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } })).await.json();
+        use base64::Engine as _;
+        out = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(read["data"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        if out.ends_with('\n') {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert_eq!(out, "HOME=/tmp\n");
     let alive = |p: u32| std::path::Path::new(&format!("/proc/{p}")).exists();
     assert!(listed.iter().all(|&p| alive(p)));
@@ -854,6 +862,74 @@ async fn a_broken_trust_store_is_warned_about_by_name() {
         assert!(
             log.contains("trust store") && log.contains("SSL_CERT_FILE"),
             "{case}: no warning naming SSL_CERT_FILE:\n{log}"
+        );
+    }
+}
+
+/// P1, both keepers: a process of another uid that does reach a keeper's socket is not served. The spool is
+/// `0700`, so the test opens it first: the keeper's own check is what is left.
+#[tokio::test]
+async fn a_keeper_serves_no_other_uid() {
+    use rustix::net::{AddressFamily, RecvFlags, SocketAddrUnix, SocketType};
+    use std::os::fd::AsRawFd as _;
+
+    assert!(
+        !rustix::process::getuid().is_root(),
+        "this test is the other uid: it needs a non-root user with `sudo -n`"
+    );
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let spools = state.path().join("spools");
+    std::fs::create_dir(&spools).unwrap();
+    let e = Execd::start_as_root(
+        &[
+            ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+            ("EXECD_JOBS_DIR", spools.to_str().unwrap()),
+        ],
+        &[],
+    );
+    for (id, pty) in [
+        ("piped", None),
+        ("term", Some(json!({"cols": 80, "rows": 24}))),
+    ] {
+        let mut job = json!({ "op": "start", "scope": "s", "id": id, "hold": false });
+        if let Some(pty) = pty {
+            job["pty"] = pty;
+        }
+        let body = json!({ "command": "sleep", "args": ["30"], "job": job });
+        assert_eq!(post(e.addr.into(), &[], &body).await.status, 200);
+    }
+    let sudo = |args: &[&str]| {
+        let out = Command::new("sudo").arg("-n").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    sudo(&["chmod", "-R", "a+rwX", state.path().to_str().unwrap()]);
+    let found = sudo(&["find", state.path().to_str().unwrap(), "-name", "*.sock"]);
+    let socks: Vec<&std::path::Path> = found.lines().map(std::path::Path::new).collect();
+    assert_eq!(socks.len(), 2, "both keepers' sockets: {socks:?}");
+    for sock in socks {
+        let name = sock.file_name().unwrap().to_str().unwrap();
+        let kind = if name == "term.sock" {
+            SocketType::STREAM
+        } else {
+            SocketType::SEQPACKET
+        };
+        let dir = std::fs::File::open(sock.parent().unwrap()).unwrap();
+        let at = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+        let s = rustix::net::socket(AddressFamily::UNIX, kind, None).unwrap();
+        rustix::net::connect(&s, &SocketAddrUnix::new(at).unwrap()).unwrap();
+        rustix::net::sockopt::set_socket_timeout(
+            &s,
+            rustix::net::sockopt::Timeout::Recv,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .unwrap();
+        let mut buf = [0u8; 64];
+        let got = rustix::net::recv(&s, &mut buf, RecvFlags::empty());
+        assert!(
+            matches!(got, Ok((0, _)) | Err(rustix::io::Errno::CONNRESET)),
+            "{name}: a peer of another uid was served: {got:?}"
         );
     }
 }

@@ -7,13 +7,14 @@ use super::entry::Entry;
 use super::lines::{ERR, OUT, STREAMS};
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{Fin, Src, Step, mid_line};
+use super::source::{Fin, Src, Step, bounds, mid_line};
 use super::turn;
 use execd_jobs::logs::{
     INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
     vanished_owes,
 };
 use logs_query::with_summary;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
@@ -206,7 +207,7 @@ impl Reader {
                     src.ctx.owed = left.owed.map(|n| n.min(self.want.context));
                     src.ctx.quiet = left.quiet;
                     for s in 0..2 {
-                        if self.want.stream[s] && src.below[s] > j.out_end {
+                        if self.want.stream[s] && src.below[s] > bounds(&j).1 {
                             return Err(format!(
                                 "the cursor is past the end of job {name} run {}: it is not a position of this job",
                                 j.run
@@ -342,7 +343,11 @@ impl Reader {
         if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
-        let line = String::from_utf8_lossy(&l.text);
+        // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
+        let line: Cow<'_, str> = match std::str::from_utf8(&l.text) {
+            Ok(line) => line.into(),
+            Err(_) => String::from_utf8_lossy(&l.text),
+        };
         let mut give = |level: Option<&str>, message: Option<&str>, unsearched: bool| {
             out.entry(&Entry {
                 kind: "line",
