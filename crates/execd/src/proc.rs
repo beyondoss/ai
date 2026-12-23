@@ -1247,6 +1247,7 @@ mod tests {
     /// spawn, which registers it, wakes the reaper again.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // One thread, and `forking` is for other tests' threads.
+    #[allow(clippy::zombie_processes)] // The reaper collects it: that is the test.
     async fn a_child_that_exits_before_it_is_registered_is_collected_at_once() {
         let _forking = forking();
         let stop = tokio_util::sync::CancellationToken::new();
