@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use execd_sim::history::{FileKind, Leftover, Meta};
@@ -102,14 +102,34 @@ impl Machine {
         })
     }
 
-    /// Record the whole disk as durable: what the director made, and what a power loss left.
+    /// Record the whole disk as durable: what the director made before execd first started, and what a power
+    /// loss left. While execd runs, only its own syncs add to what is recorded: every `fsync` it and its keepers
+    /// make goes through `fault::sync` (`durable.rs`'s two, and the upload journal's), which copies the file's
+    /// bytes or the directory's names there.
     pub fn record(&self) -> io::Result<()> {
         off_the_runtime(|| record(&self.disk(), &self.shadow()))
     }
 
     /// The disk as the syncs left it, and nothing else. Call with every process of the run gone.
-    pub fn power_loss(&self) -> io::Result<()> {
+    ///
+    /// With `torn`, a seed and the files to shorten ([`Cut::short`]), execd's own directories keep more: any part of what was not synced ([`Cut`]). The
+    /// files commands and clients write are still left as the syncs left them: none of them is execd's to keep.
+    pub fn power_loss(&self, torn: Option<(u64, &[String])>) -> io::Result<()> {
         off_the_runtime(|| {
+            let torn_dir =
+                |name: &std::ffi::OsStr| torn.is_some() && (name == "state" || name == "jobs");
+            if let Some((seed, short)) = torn {
+                let cut = Cut {
+                    seed,
+                    short,
+                    shadow: self.shadow(),
+                };
+                for d in ["state", "jobs"] {
+                    let dir = self.disk().join(d);
+                    let key = shadow_key(&fs::metadata(&dir)?);
+                    cut.dir(&dir, &key, d)?;
+                }
+            }
             let to = self.dir.join("survived");
             fs::create_dir_all(&to)?;
             rebuild(
@@ -118,9 +138,15 @@ impl Machine {
                 &to,
             )?;
             for e in fs::read_dir(self.disk())?.flatten() {
-                discard(&e.path())?;
+                if !torn_dir(&e.file_name()) {
+                    discard(&e.path())?;
+                }
             }
             for e in fs::read_dir(&to)?.flatten() {
+                if torn_dir(&e.file_name()) {
+                    discard(&e.path())?;
+                    continue;
+                }
                 fs::rename(e.path(), self.disk().join(e.file_name()))?;
             }
             fs::remove_dir(&to)?;
@@ -363,6 +389,206 @@ fn record(dir: &Path, shadow: &Path) -> io::Result<()> {
     )
 }
 
+const PAGE: usize = 4096;
+
+/// `bytes` as the file at `at`, a page of zeros left a hole, as the disk has one it never wrote.
+fn sparse(at: &Path, bytes: &[u8]) -> io::Result<()> {
+    let file = fs::File::create(at)?;
+    file.set_len(bytes.len() as u64)?;
+    for (i, page) in bytes.chunks(PAGE).enumerate() {
+        if page.iter().any(|b| *b != 0) {
+            file.write_all_at(page, (i * PAGE) as u64)?;
+        }
+    }
+    Ok(())
+}
+
+/// What a directory sync recorded of one name.
+struct Synced {
+    dir: bool,
+    mode: u32,
+    key: String,
+}
+
+/// A power cut that keeps what was synced and, by its seed, any part of the rest: a name made since its
+/// directory's last sync lost or kept, one removed since gone or back, one renamed over either file; a file cut
+/// short, empty, or as the last sync had it, and a log's segment with a page of zeros. It is harsher than ext4 on
+/// purpose.
+///
+/// A choice is by the seed and the whole path, so two jobs' files, and two segments, have fates of their own,
+/// and a plan's cut repeats. A job's directory is named at random, so a directory stands in the path as its
+/// place among its siblings by when it was made.
+struct Cut<'a> {
+    seed: u64,
+    /// Not empty: only these files lose anything, each cut short; every other change reached the disk.
+    short: &'a [String],
+    shadow: PathBuf,
+}
+
+impl Cut<'_> {
+    fn roll(&self, path: &str, what: &str) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ self.seed;
+        for b in path.bytes().chain([0]).chain(what.bytes()) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // splitmix64's last step: the low bits of the sum above follow the seed's too closely.
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    fn listing(&self, key: &str) -> BTreeMap<String, Synced> {
+        let listing = fs::read_to_string(self.shadow.join(format!("d-{key}"))).unwrap_or_default();
+        listing
+            .lines()
+            .filter_map(|line| {
+                let mut p = line.splitn(4, ' ');
+                let (kind, mode, key, name) = (p.next()?, p.next()?, p.next()?, p.next()?);
+                let synced = Synced {
+                    dir: kind == "d",
+                    mode: mode.parse().ok()?,
+                    key: key.to_string(),
+                };
+                Some((name.to_string(), synced))
+            })
+            .collect()
+    }
+
+    fn bytes(&self, key: &str) -> Vec<u8> {
+        fs::read(self.shadow.join(format!("f-{key}"))).unwrap_or_default()
+    }
+
+    /// Tear the live directory `at`, whose last sync is recorded under `key`.
+    fn dir(&self, at: &Path, key: &str, stable: &str) -> io::Result<()> {
+        let synced = self.listing(key);
+        let mut live = BTreeMap::new();
+        for e in fs::read_dir(at)? {
+            let e = e?;
+            let m = e.metadata()?;
+            // A socket or a pipe is nothing after a power cut.
+            if m.is_dir() || m.is_file() {
+                live.insert(e.file_name().to_string_lossy().into_owned(), m);
+            } else {
+                fs::remove_file(e.path())?;
+            }
+        }
+        let names: BTreeSet<String> = synced.keys().chain(live.keys()).cloned().collect();
+        let mut made: Vec<(u128, &String)> = names
+            .iter()
+            .filter_map(|name| {
+                let now = live.get(name).filter(|m| m.is_dir()).map(shadow_key);
+                let was = synced.get(name).filter(|w| w.dir).map(|w| w.key.clone());
+                let born = |key: String| key.rsplit('-').next()?.parse::<u128>().ok();
+                Some((was.into_iter().chain(now).filter_map(born).min()?, name))
+            })
+            .collect();
+        made.sort();
+        let places: BTreeMap<String, String> = made
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, name))| (name.clone(), format!("{stable}/{i}")))
+            .collect();
+        for name in names {
+            let own = places
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| format!("{stable}/{name}"));
+            let path = at.join(&name);
+            let now = live.get(&name).map(|m| (m.is_dir(), shadow_key(m)));
+            let was = synced.get(&name);
+            if self.short.is_empty() && was.map(|w| &w.key) != now.as_ref().map(|n| &n.1) {
+                // Not what the directory's last sync named: that reached the disk, or the change did.
+                if self.roll(&own, "name").is_multiple_of(2) {
+                    if now.is_some() {
+                        discard(&path)?;
+                    }
+                    if let Some(was) = was {
+                        self.restore(&path, was)?;
+                    }
+                    continue;
+                }
+            }
+            match now {
+                Some((true, key)) => self.dir(&path, &key, &own)?,
+                Some((false, key)) => self.file(&path, &self.bytes(&key), &own, &name)?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A removed or renamed name, back as the last syncs had it.
+    fn restore(&self, at: &Path, was: &Synced) -> io::Result<()> {
+        if was.dir {
+            fs::create_dir(at)?;
+            rebuild(&self.shadow, &was.key, at)?;
+        } else {
+            sparse(at, &self.bytes(&was.key))?;
+        }
+        fs::set_permissions(at, fs::Permissions::from_mode(was.mode))
+    }
+
+    /// A file whose name survived: what was synced of it is `synced`.
+    fn file(&self, at: &Path, synced: &[u8], own: &str, name: &str) -> io::Result<()> {
+        let live = fs::read(at)?;
+        if live == synced {
+            return Ok(());
+        }
+        let common = live.iter().zip(synced).take_while(|(a, b)| a == b).count();
+        // Every byte of the file as it is may have reached the disk.
+        let fate = match self.short {
+            [] => self.roll(own, "data") % 8,
+            short if short.iter().any(|s| s == name) => 2,
+            _ => return Ok(()),
+        };
+        match fate {
+            0 | 1 => {
+                let mode = fs::metadata(at)?.permissions();
+                fs::remove_file(at)?;
+                sparse(at, synced)?;
+                fs::set_permissions(at, mode)?;
+            }
+            // Cut short: no shorter than what it shares with the synced one. A file made shorter since its
+            // sync is one or the other.
+            2 | 3 if live.len() >= synced.len() => {
+                let rest = (live.len() - common) as u64;
+                let len = common as u64 + self.roll(own, "len") % (rest + 1);
+                fs::OpenOptions::new().write(true).open(at)?.set_len(len)?;
+            }
+            // A page of zeros only where a checksum can tell: the one log's segments. Elsewhere the rule of
+            // ext4 `data=ordered` holds: a file's size is never on the disk ahead of its appended data.
+            4 if name.starts_with("seg.") => {
+                let changed: Vec<usize> = (0..live.len().div_ceil(PAGE))
+                    .filter(|i| {
+                        let end = |b: &[u8]| ((i + 1) * PAGE).min(b.len());
+                        live.get(i * PAGE..end(&live)) != synced.get(i * PAGE..end(synced))
+                    })
+                    .collect();
+                let Some(&page) =
+                    changed.get((self.roll(own, "page") % changed.len().max(1) as u64) as usize)
+                else {
+                    return Ok(());
+                };
+                // What this page shares with the synced file from its start is kept.
+                let from = (page * PAGE).max(common);
+                let to = ((page + 1) * PAGE).min(live.len());
+                if from < to {
+                    let file = fs::OpenOptions::new().write(true).open(at)?;
+                    rustix::fs::fallocate(
+                        &file,
+                        rustix::fs::FallocateFlags::PUNCH_HOLE
+                            | rustix::fs::FallocateFlags::KEEP_SIZE,
+                        from as u64,
+                        (to - from) as u64,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 /// The tree under the directory `key` as the syncs left it, written into `to`: a name no directory sync
 /// recorded is not there, and a file no sync recorded is empty.
 fn rebuild(shadow: &Path, key: &str, to: &Path) -> io::Result<()> {
@@ -380,7 +606,7 @@ fn rebuild(shadow: &Path, key: &str, to: &Path) -> io::Result<()> {
             rebuild(shadow, child, &at)?;
         } else {
             let bytes = fs::read(shadow.join(format!("f-{child}"))).unwrap_or_default();
-            fs::write(&at, bytes)?;
+            sparse(&at, &bytes)?;
         }
         fs::set_permissions(
             &at,
@@ -541,15 +767,54 @@ pub fn stuck_threads(pid: u32) -> Vec<Leftover> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    #![allow(clippy::expect_used)]
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use execd_sim::plan::Thing;
+    use super::*;
 
-    use super::Machine;
+    /// Every seed keeps a synced file under its synced name, and the synced start of one appended to since;
+    /// what was never synced has a fate of its own in each job's directory.
+    #[test]
+    fn what_was_synced_survives_every_cut() {
+        let top = std::env::temp_dir().join(format!("execd-sim-cut-{}", std::process::id()));
+        let (mut lost, mut mixed) = (false, false);
+        for seed in 0..200 {
+            let (disk, shadow) = (top.join("disk"), top.join("shadow"));
+            let _ = fs::remove_dir_all(&top);
+            fs::create_dir_all(&shadow).unwrap();
+            let jobs = [disk.join("jobs/b7"), disk.join("jobs/2f")];
+            for job in &jobs {
+                fs::create_dir_all(job).unwrap();
+                fs::write(job.join("saved"), b"whole").unwrap();
+                fs::write(job.join("seg.0"), b"synced").unwrap();
+            }
+            record(&disk, &shadow).unwrap();
+            for job in &jobs {
+                fs::write(job.join("seg.0"), b"synced and more").unwrap();
+                fs::write(job.join("seg.1"), b"never synced").unwrap();
+            }
+            let cut = Cut {
+                seed,
+                short: &[],
+                shadow,
+            };
+            let key = shadow_key(&fs::metadata(&disk).unwrap());
+            cut.dir(&disk, &key, "").unwrap();
+            for job in &jobs {
+                assert_eq!(fs::read(job.join("saved")).unwrap(), b"whole", "{seed}");
+                let seg = fs::read(job.join("seg.0")).unwrap();
+                assert!(seg.starts_with(b"synced"), "{seed}: {seg:?}");
+            }
+            let [a, b] = jobs.map(|job| fs::read(job.join("seg.1")).ok());
+            lost |= a.is_none();
+            mixed |= a != b;
+        }
+        fs::remove_dir_all(&top).unwrap();
+        assert!(lost && mixed);
+    }
 
     /// A tree twenty thousand deep takes long to make. Made on a runtime worker, no other run's task ran
     /// meanwhile: the merge queue's "execd never listened", from execds that had long been listening.

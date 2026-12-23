@@ -9,9 +9,9 @@ use memchr::memmem;
 use regex::Regex;
 use serde_json::{Map, Value};
 
-use crate::level::Level;
+use crate::level::{LEVEL_KEYS, Level, MESSAGE_KEYS};
 use crate::record::{
-    Meta, Summary, any_at, clean, decoded, level_of, looks_like_object, message_of, object,
+    Meta, Summary, any_at, clean, decoded, level_of, looks_like_object, message_of, named, object,
 };
 use crate::value::{Number, parse_time};
 use crate::view::Piece;
@@ -200,6 +200,22 @@ impl Pred {
 #[derive(Debug)]
 pub struct Query {
     expr: Expr,
+    /// The members of a line's object a match reads: the fields the query names, and the keys a `level` and a
+    /// `message` are taken from, for the query and for the [`Summary`].
+    names: Vec<String>,
+}
+
+fn names_of(expr: &Expr, names: &mut Vec<String>) {
+    match expr {
+        Expr::All => {}
+        Expr::Not(e) => names_of(e, names),
+        Expr::And(of) | Expr::Or(of) => of.iter().for_each(|e| names_of(e, names)),
+        Expr::Term(term) => {
+            if let Field::Path(name) = &term.field {
+                names.push(name.clone());
+            }
+        }
+    }
 }
 
 struct Line<'a> {
@@ -218,7 +234,13 @@ enum Json<'a> {
 
 impl Query {
     pub(crate) fn new(expr: Expr) -> Query {
-        Query { expr }
+        let mut names: Vec<String> = LEVEL_KEYS
+            .into_iter()
+            .chain(MESSAGE_KEYS)
+            .map(str::to_owned)
+            .collect();
+        names_of(&expr, &mut names);
+        Query { expr, names }
     }
 
     pub(crate) fn expr(&self) -> &Expr {
@@ -237,7 +259,7 @@ impl Query {
         matched.then(|| read.as_ref().map(Summary::of))
     }
 
-    /// The same answer with every JSON line read first. For tests of the prefilter.
+    /// The same answer with every JSON line read first, and whole. For tests of what `matches` skips.
     #[doc(hidden)]
     pub fn matches_without_prefilter(&self, line: &[u8], meta: &Meta<'_>) -> bool {
         self.decide(line, meta, false).0
@@ -262,7 +284,11 @@ impl Query {
         {
             return (answer, None);
         }
-        let map = object(&line.text);
+        let map = if prefilter {
+            named(&line.text, &self.names)
+        } else {
+            object(&line.text)
+        };
         let json = map.as_ref().map_or(Json::Plain, Json::Object);
         // Every term answers once the JSON is read, so this is never unknown.
         let answer = eval(&self.expr, &mut line, &json) == Some(true);

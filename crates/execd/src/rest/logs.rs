@@ -254,8 +254,10 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 limit: Some(limit),
             };
             let next = read(reader(call, poll)?, asked).await?;
+            // What the first read left out was before the cursor the second began at.
             doc = Document {
                 before: doc.before,
+                skipped: doc.skipped + next.skipped,
                 ..next
             };
         }
@@ -279,13 +281,15 @@ struct Document {
     cursor: Option<String>,
     before: Option<String>,
     more: bool,
+    /// Lines the search left out for their size.
+    skipped: u64,
 }
 
 /// Kept free before the entries for what goes in front of them, so that the body is the entries where they are.
 const ROOM: usize = 4 << 10;
 
 impl Document {
-    /// `{"before"?,"cursor","entries","more"}`, around the entries as they were written.
+    /// `{"before"?,"cursor","entries","more","skipped_long_lines"?}`, around the entries as they were written.
     fn body(self, with_before: bool) -> Bytes {
         let mut head = Vec::with_capacity(ROOM);
         head.push(b'{');
@@ -303,7 +307,12 @@ impl Document {
             out.pop();
         }
         out.extend_from_slice(b"],\"more\":");
-        out.extend_from_slice(if self.more { b"true}" } else { b"false}" });
+        out.extend_from_slice(if self.more { b"true" } else { b"false" });
+        if self.skipped > 0 {
+            out.extend_from_slice(b",\"skipped_long_lines\":");
+            let _ = serde_json::to_writer(&mut out, &self.skipped);
+        }
+        out.push(b'}');
         // Tokens longer than the room are not expected; they cost a copy, not the answer.
         let start = match ROOM.checked_sub(head.len()) {
             Some(start) => {
@@ -331,6 +340,7 @@ struct Page {
     cursor: Option<String>,
     before: Option<String>,
     more: bool,
+    skipped: u64,
     /// The first commit ends a tail or a page, however big.
     tailing: bool,
     /// No more is wanted.
@@ -355,6 +365,7 @@ impl Answer for Page {
             self.before = before;
         }
         self.more |= c.more;
+        self.skipped += c.skipped_long_lines;
         self.committed = self.entries.len();
         self.lines += std::mem::take(&mut self.pending_lines);
         if !std::mem::take(&mut self.tailing) && self.committed - ROOM >= MAX_BYTES {
@@ -405,6 +416,7 @@ async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
         cursor: asked.cursor.map(str::to_owned),
         before: None,
         more: false,
+        skipped: 0,
         tailing: asked.tail,
         full: false,
         busy: false,
@@ -438,6 +450,7 @@ async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
         cursor: page.cursor,
         before: page.before,
         more,
+        skipped: page.skipped,
     })
 }
 
