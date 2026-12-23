@@ -541,3 +541,115 @@ async fn follow_streams_entries_cursors_and_heartbeats() {
     let first = stream.next(Duration::from_secs(20)).await.expect("open");
     assert!(first["cursor"].is_string(), "nothing given again: {first}");
 }
+
+/// Wait until the job has written `end` bytes.
+async fn written(a: SocketAddr, name: &str, end: u64) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "list", "scope": "s" } }),
+        )
+        .await;
+        let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+        if rows
+            .iter()
+            .any(|j| j["id"] == format!("log-{name}") && j["outputEnd"] == end)
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{name} did not reach {end}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The entries and the cursor of one answer of `route`, from `cursor`, of at most `limit` lines.
+async fn answer_of(rest: &Rest, route: &str, cursor: &str, limit: u32) -> (Vec<Value>, String) {
+    let q = format!("scope=s&limit={limit}&cursor={cursor}{route}");
+    if route != "&follow=true" {
+        let d = get(rest, &q).await;
+        let next = d["cursor"].as_str().unwrap().to_owned();
+        return (d["entries"].as_array().unwrap().clone(), next);
+    }
+    let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let (mut entries, mut next) = (Vec::new(), cursor.to_owned());
+    for line in r.body.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let f: Value = serde_json::from_slice(line).unwrap();
+        if let Some(c) = f["cursor"].as_str() {
+            next = c.to_owned();
+        } else if f.get("type").is_some() {
+            entries.push(f);
+        }
+    }
+    (entries, next)
+}
+
+/// P1, P3: a reader held while the ring laps is told what it lost, by its exact size, before the line that
+/// follows the loss, even when its answer ends between the two: a cursor never passes a gap it has not given.
+/// Another run's lines, older than what survived, fill that answer.
+#[tokio::test]
+async fn a_cursor_never_passes_a_gap_it_has_not_given() {
+    for route in ["", "&follow_ms=5000", "&follow=true"] {
+        let (_execd, rest, a) = rig();
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        // Lines of 100 bytes: 10, then (when told) 90,000 more, past the 8 MiB kept.
+        let lap = format!(
+            "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+             awk 'BEGIN{{for(i=11;i<=90010;i++)printf \"%099d\\n\",i}}'; sleep 600",
+            go.display()
+        );
+        start_in(a, "s", "lap", &lap).await;
+        written(a, "lap", 1000).await;
+        let cursor = get(&rest, "scope=s").await["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        start_in(a, "s", "other", &counted("other", 200, false)).await;
+        ended(a, "s", &["other"]).await;
+        std::fs::write(&go, "").unwrap();
+        written(a, "lap", 9_001_000).await;
+
+        let (mut cursor, mut end, mut gaps, mut others) = (cursor, 1000, 0, Vec::new());
+        let mut lost = None;
+        for answer in 0.. {
+            // The first answers are by `route` and end among `other`'s lines; the rest reads on to the end.
+            let (entries, next) = if answer < 3 {
+                answer_of(&rest, route, &cursor, 50).await
+            } else {
+                answer_of(&rest, "", &cursor, 10_000).await
+            };
+            cursor = next;
+            for e in &entries {
+                if e["job"] == "other" {
+                    others.extend((e["type"] == "line").then(|| e.clone()));
+                } else if e["type"] == "gap" {
+                    assert_eq!(lost.replace(e["bytes"].as_u64().unwrap()), None);
+                    gaps += 1;
+                } else if e["type"] == "line" {
+                    let at = e["offset"].as_u64().unwrap();
+                    assert_eq!(
+                        at,
+                        end + lost.take().unwrap_or(0),
+                        "{route}: after byte {end}, with no gap for what is between"
+                    );
+                    end = at + 100;
+                }
+            }
+            if end == 9_001_000 {
+                break;
+            }
+            assert!(!entries.is_empty(), "{route}: stopped at byte {end}");
+        }
+        assert_eq!(gaps, 1, "{route}");
+        assert_eq!(numbers(&others, "other"), (1..=200).collect::<Vec<_>>());
+        let _ = post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["log-lap"], "remove": true } }),
+        )
+        .await;
+    }
+}

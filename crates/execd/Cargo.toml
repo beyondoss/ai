@@ -548,6 +548,9 @@ mut_context_ignores_bytes = [
 mut_context_lead_by_own_place = [
   "beyond-execd-jobs/mut_context_lead_by_own_place",
 ] # LG34
+mut_cursor_passes_an_untold_gap = [
+  "beyond-execd-jobs/mut_cursor_passes_an_untold_gap",
+] # LG37
 mut_part_cuts_a_character = [
   "beyond-execd-jobs/mut_part_cuts_a_character",
 ] # LG35
