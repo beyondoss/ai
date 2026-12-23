@@ -111,6 +111,17 @@ pub struct Reader {
     pieces: Vec<Piece>,
     /// `(number, first text offset)` of the segments whose headers the last cursor read.
     starts: Vec<(u64, u64)>,
+    /// The end of the newest segment as last read, of a request that reads it again and again.
+    pub(crate) tail: Option<Tail>,
+}
+
+/// Bytes of a segment from `at` to where it ended. A segment is never written over, so they stand; every read
+/// of them checks them as one of the file does.
+#[derive(Default)]
+pub(crate) struct Tail {
+    number: u64,
+    at: u64,
+    bytes: Vec<u8>,
 }
 
 /// The log's directory, and its path for a director to know it by.
@@ -588,6 +599,7 @@ impl Reader {
             + self.blocks.iter().map(|b| b.recs.capacity()).sum::<usize>() * size_of::<Look>()
             + self.pieces.capacity() * size_of::<Piece>()
             + self.starts.capacity() * size_of::<(u64, u64)>()
+            + self.tail.as_ref().map_or(0, |t| t.bytes.capacity())
     }
 }
 
@@ -614,6 +626,11 @@ impl Log<'_> {
         let mut cursor = self.cursor(next, hi, from);
         cursor.failed = failed;
         cursor
+    }
+
+    /// Read the newest segment's end from `tail` where it has it, and leave there what is read of it.
+    pub(crate) fn keep_tail(&mut self, tail: Option<Tail>) {
+        self.reader.tail = tail;
     }
 
     /// The newest segment this listing opened, to hold on to.
@@ -807,6 +824,11 @@ impl Cursor<'_> {
         }
     }
 
+    /// The tail [`Log::keep_tail`] gave, as this read leaves it.
+    pub(crate) fn take_tail(&mut self) -> Option<Tail> {
+        self.reader.tail.take()
+    }
+
     pub(crate) fn older_held(&mut self) -> Option<Held> {
         self.older.take()
     }
@@ -913,10 +935,30 @@ impl Cursor<'_> {
         buf.copy_within(seg.start..seg.filled, 0);
         seg.filled -= seg.start;
         seg.start = 0;
+        // Of the newest, into an empty buffer: what the request has of its end is not asked for again.
+        let (from, whole) = (seg.read, seg.file.is_none() && seg.filled == 0);
+        let tail = self.reader.tail.as_mut().filter(|_| whole);
+        let kept = tail
+            .as_deref()
+            .filter(|t| t.number == seg.number && t.at == from && t.bytes.len() <= buf.len())
+            .filter(|_| !cfg!(feature = "mut_log_tail_read_again"));
+        if let Some(t) = kept {
+            buf[..t.bytes.len()].copy_from_slice(&t.bytes);
+            seg.filled = t.bytes.len();
+            seg.read += t.bytes.len() as u64;
+        }
         let got = dir.fill(file, &mut buf[seg.filled..], seg.read)?;
         seg.eof = got < buf.len() - seg.filled;
         seg.filled += got;
         seg.read += got as u64;
+        if let Some(t) = tail
+            && seg.eof
+            && (t.number, t.at, t.bytes.len()) != (seg.number, from, seg.filled)
+        {
+            (t.number, t.at) = (seg.number, from);
+            t.bytes.clear();
+            t.bytes.extend_from_slice(&buf[..seg.filled]);
+        }
         Ok(())
     }
 

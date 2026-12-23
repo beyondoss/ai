@@ -36,7 +36,7 @@ use super::{Job, JobCell};
 use crate::Ctx;
 use crate::fault::{self, At, Who};
 use crate::log::format::{RECORD_MAX, Stream};
-use crate::log::read::{Cursor, Held, Hint, Item, Place, Reader, lowest};
+use crate::log::read::{Cursor, Held, Hint, Item, Place, Reader, Tail, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
 use crate::reads;
@@ -90,6 +90,8 @@ struct Warm {
     /// While pinned: `(number, first offset)` of segments the requests have seen, so that a read below them
     /// lists nothing ([`Reader::below`]).
     starts: Vec<(u64, u64)>,
+    /// While pinned: the newest segment's end as last read.
+    tail: Tail,
     /// Somebody read since the follower's last look.
     read: bool,
     /// The job writes no more, or is being removed: nothing is held again, except while a request has it
@@ -110,6 +112,7 @@ impl Drop for Pin {
         if warm.pins == 0 {
             warm.older = None;
             warm.starts = Vec::new();
+            warm.tail = Tail::default();
             if warm.ended {
                 warm.held = None;
             }
@@ -158,6 +161,7 @@ fn hold(places: &Places, held: Held, ended: bool) {
         if let Some(oldest) = holders.remove(0).upgrade() {
             let mut oldest = locked(&oldest);
             (oldest.held, oldest.older) = (None, None);
+            oldest.tail = Tail::default();
         }
     }
 }
@@ -189,6 +193,19 @@ impl Warm {
     fn near(&self, off: u64) -> Option<Hint> {
         let i = self.hints.partition_point(|h| h.off <= off);
         i.checked_sub(1).map(|i| self.hints[i])
+    }
+
+    /// For a read of a request that will read again: it is given back with [`Self::put_tail`].
+    fn take_tail(&mut self) -> Option<Tail> {
+        (self.pins > 0).then(|| std::mem::take(&mut self.tail))
+    }
+
+    fn put_tail(&mut self, tail: Option<Tail>) {
+        if let Some(tail) = tail
+            && self.pins > 0
+        {
+            self.tail = tail;
+        }
     }
 
     /// Keep `h`: it takes the place of the one before it when the two before are still close, so that the last
@@ -335,7 +352,10 @@ fn read_log(
     let (mut reader, mut listed) = (Reader::new(), Reader::new());
     let at_place = place.take().filter(|p| p.off == offset && !upto.ended);
     let near = locked(&at.warm).near(offset);
-    let mut starts = locked(&at.warm).starts.clone();
+    let (mut starts, tail) = {
+        let mut warm = locked(&at.warm);
+        (warm.starts.clone(), warm.take_tail())
+    };
     // As far as this read can go: its window, and in whole records the one that ends it.
     let reach = (max as u64).saturating_add(RECORD_MAX as u64);
     let known = match at_place {
@@ -352,13 +372,16 @@ fn read_log(
         None => offset.into(),
     });
     let newest = log.newest_held();
+    log.keep_tail(tail);
     let mut cursor = log.read(from);
     let mut passed = Vec::new();
     let whole = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed)?;
     *place = whole.then(|| cursor.place());
     let older = cursor.older_held();
     cursor.add_starts(&mut starts);
+    let tail = cursor.take_tail();
     let mut warm = locked(&at.warm);
+    warm.put_tail(tail);
     passed.into_iter().for_each(|h| warm.note(h));
     if warm.pins > 0 {
         warm.older = older.or_else(|| warm.older.take());
@@ -525,6 +548,7 @@ fn read_held(
     HERE.with(|reader| {
         let mut reader = reader.try_borrow_mut().ok()?;
         let mut log = reader.held(&held);
+        log.keep_tail(locked(&at.warm).take_tail());
         let mut cursor = log.read(from);
         let mut w = Window {
             from: offset,
@@ -532,7 +556,9 @@ fn read_held(
             ..Window::default()
         };
         let mut passed = Vec::new();
-        let whole = match gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed) {
+        let gathered = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed);
+        locked(&at.warm).put_tail(cursor.take_tail());
+        let whole = match gathered {
             Ok(whole) => whole,
             Err(e) if owes_the_disk(&e) => {
                 give_back(w, into);

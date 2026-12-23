@@ -490,6 +490,28 @@ async fn a_search_finds_an_older_segment_without_a_listing() {
     );
 }
 
+/// A search reads the end of a running job's output many times over, and asks the file for it about once.
+/// `mut_log_tail_read_again`: every time.
+#[tokio::test]
+async fn a_search_reads_a_running_jobs_newest_records_once() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let kib = 48;
+    let script = format!(
+        "yes '{}' | head -c {}; exec sleep 300",
+        "y".repeat(99),
+        kib << 10
+    );
+    job(a, "live", &script).await;
+    let rest = Rest::new(a, None);
+    let get = || rest.call("GET", "/v1/logs?scope=s&query=absent", &[], b"");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = read_bytes(execd.pid());
+    assert_eq!(get().await.status, 200);
+    let read = (read_bytes(execd.pid()) - before) >> 10;
+    assert!(read < kib * 3, "{read} KiB read of {kib}");
+}
+
 /// A read made on the runtime that the disk refuses is the caller's error, as one made on a thread is: only a read
 /// the page cache does not hold goes on to a thread (`mut_log_nowait_swallowed`: it is read again, and answers 200).
 #[tokio::test]
