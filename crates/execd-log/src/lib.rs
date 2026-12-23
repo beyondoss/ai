@@ -47,6 +47,7 @@
 //! | L6 | with [`honest`], the bytes given are the bytes written, at the offsets they were written | [`lemma_honest`] |
 //! | L7 | a directory that could not be listed refuses; it is never an empty log | [`read_log`] |
 //! | L8 | an answer ends at or past every record that checks in what it was given | [`read`] |
+//! | L11 | a record goes into the open segment exactly when that is under its size and its header can say the time | [`roll`] |
 
 // The proofs index `Vec`s; a slice would be one more view to prove through.
 #![allow(clippy::ptr_arg)]
@@ -849,7 +850,7 @@ pub proof fn lemma_honest(log: Seq<Seq<u64>>, blocks: Seq<Block>, ks: Seq<int>)
 /// The microseconds after its segment's base that a record header cannot say: 40 bits of them.
 pub const DELTA_END: u64 = 0x100_0000_0000;
 
-/// L10: whether a record read at `time` starts a new segment. `open` is the open segment's length and base
+/// L11: whether a record read at `time` starts a new segment. `open` is the open segment's length and base
 /// time. A segment is finished once it is `size` long, or too old for a record to say when it was.
 pub fn roll(open: Option<(u64, u64)>, size: u64, time: u64) -> (new: bool)
     requires

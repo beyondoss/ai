@@ -499,11 +499,13 @@ dependencies = [
  "beyond-exec-notify",
  "beyond-execd-cgroup",
  "beyond-execd-jobs",
+ "beyond-execd-log",
  "beyond-execd-ring",
  "beyond-execd-wire",
  "beyond-logs-query",
  "beyond-test-support",
  "bytes",
+ "crc32c",
  "getrandom 0.3.4",
  "grep-regex",
  "grep-searcher",
@@ -1259,6 +1261,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
 ]
 
 [[package]]

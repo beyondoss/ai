@@ -790,3 +790,8 @@ harness = false
 [[bench]]
 name = "jobs_stdin_h2"
 harness = false
+
+# The one log's writer and reader alone.
+[[bench]]
+name = "onelog"
+harness = false

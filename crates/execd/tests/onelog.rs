@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::FileExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -190,7 +190,7 @@ fn what_is_read_is_what_was_written() {
             let len = match rand.below(20) {
                 0 if long > 4 => RECORD_MAX,
                 1 => 100.min(long),
-                _ => RECORD_MAX.min(1 + rand.below(long) as usize),
+                _ => RECORD_MAX.min(1 + rand.below(long as u64) as usize),
             };
             let data = rand.text(len);
             job.write(rand.stream(), &data);
@@ -292,7 +292,8 @@ fn flat_out_writer() {
     let mut frame = Vec::new();
     while writer.end() < FLAT {
         let (off, stream) = (writer.end(), rand.stream());
-        let len = 1 + rand.below(if rand.below(8) == 0 { 8000 } else { 200 });
+        let most = if rand.below(8) == 0 { 8000 } else { 200 };
+        let len = 1 + rand.below(most);
         frame.clear();
         frame.resize(RECORD, 0);
         frame.extend((off..off + len).map(|o| patterned(o, stream)));
@@ -492,7 +493,10 @@ fn a_segment_that_will_not_go_is_tried_again_before_a_newer_one() {
 }
 
 /// A tmpfs of `kib` KiB, unmounted when dropped.
-struct SmallDisk(PathBuf, tempfile::TempDir);
+struct SmallDisk {
+    at: PathBuf,
+    _dir: tempfile::TempDir,
+}
 
 impl SmallDisk {
     fn mount(kib: u32) -> Self {
@@ -506,12 +510,12 @@ impl SmallDisk {
             .status()
             .unwrap();
         assert!(status.success(), "this test needs `sudo -n mount -t tmpfs`");
-        Self(at, dir)
+        Self { at, _dir: dir }
     }
 
     /// Fill all but `free` bytes.
     fn fill(&self, free: u64) -> PathBuf {
-        let filler = self.0.join("filler");
+        let filler = self.at.join("filler");
         let mut f = File::create(&filler).unwrap();
         while f.write_all(&[1; 4096]).is_ok() {}
         let len = f.metadata().unwrap().len();
@@ -524,7 +528,7 @@ impl Drop for SmallDisk {
     fn drop(&mut self) {
         let _ = Command::new("sudo")
             .args(["-n", "umount", "-l"])
-            .arg(&self.0)
+            .arg(&self.at)
             .status();
     }
 }
@@ -533,7 +537,7 @@ impl Drop for SmallDisk {
 #[test]
 fn a_full_disk_holds_the_rest_and_goes_on() {
     let disk = SmallDisk::mount(512);
-    let spool = tempfile::tempdir_in(&disk.0).unwrap();
+    let spool = tempfile::tempdir_in(&disk.at).unwrap();
     let mut job = Job::within(spool, 1 << 30, 128 << 10);
     job.write(Stream::Stdout, &[b'a'; 100]);
     let filler = disk.fill(8192);

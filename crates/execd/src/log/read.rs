@@ -226,7 +226,7 @@ impl Log<'_> {
     /// Read from text offset `from`.
     pub fn read(&mut self, from: u64) -> io::Result<Cursor<'_>> {
         let (next, hi) = match self.range {
-            Some((lo, hi)) => (self.last_before(lo, hi, |h| h.off <= from)?, hi),
+            Some((lo, hi)) => (self.last_before(lo, hi, |h| h.off <= from), hi),
             None => (1, 0),
         };
         Ok(self.cursor(next, hi, from))
@@ -247,16 +247,17 @@ impl Log<'_> {
     }
 
     /// The highest segment in `lo..=hi` whose header `holds` (true of a prefix of the log), or `lo`: where
-    /// to start reading. By their headers, so that what is before it is not read.
-    fn last_before(&self, lo: u64, hi: u64, holds: impl Fn(&Head) -> bool) -> io::Result<u64> {
-        let Some(dir) = &self.dir else { return Ok(lo) };
+    /// to start reading. By their headers, so that what is before it is not read. One that cannot be looked
+    /// at only starts the read lower: the cursor that reaches it says the error.
+    fn last_before(&self, lo: u64, hi: u64, holds: impl Fn(&Head) -> bool) -> u64 {
+        let Some(dir) = &self.dir else { return lo };
         let (mut a, mut b, mut found) = (lo, hi, lo);
         while a <= b {
             let mid = a + (b - a) / 2;
             // The nearest segment at or below `mid` that says where it is.
             let mut at = mid;
             let head = loop {
-                match dir.head(at)? {
+                match dir.head(at).ok().flatten() {
                     Some(h) => break Some(h),
                     None if at > a => at -= 1,
                     None => break None,
@@ -278,7 +279,7 @@ impl Log<'_> {
                 }
             }
         }
-        Ok(found)
+        found
     }
 
     /// The offset of the first byte a read from 0 gives; `None` when it gives none.
@@ -351,12 +352,9 @@ impl Log<'_> {
             return Ok(None);
         };
         // Times never go back: every record before a segment whose base is under `time` is under it too.
-        let start = self.last_before(lo, hi, |h| h.base < time)?;
+        let start = self.last_before(lo, hi, |h| h.base < time);
         // What is before `start` is no gap of this read: begin where its header says.
-        let head = match &self.dir {
-            Some(dir) => dir.head(start)?,
-            None => None,
-        };
+        let head = self.dir.as_ref().and_then(|d| d.head(start).ok().flatten());
         let mut read = self.cursor(start, hi, head.map_or(0, |h| h.off));
         while let Some(item) = read.next()? {
             if let Item::Data { off, time: at, .. } = item
@@ -388,9 +386,10 @@ impl Log<'_> {
             };
             let end = end.min(to);
             if err && start < end {
+                let full = ranges.len() == max;
                 match ranges.last_mut() {
                     Some(last) if last.1 == start => last.1 = end,
-                    _ if ranges.len() == max => return Ok((ranges, start)),
+                    _ if full => return Ok((ranges, start)),
                     _ => ranges.push((start, end)),
                 }
             }
