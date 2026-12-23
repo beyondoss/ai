@@ -77,61 +77,65 @@ impl Machine {
 
     /// Put at `path` what execd's own operations cannot make.
     pub fn place(&self, path: &str, what: &Thing) -> io::Result<()> {
-        // A plan may place one thing twice.
-        if fs::symlink_metadata(on(&self.root(), path)).is_ok() {
-            return Ok(());
-        }
-        let at = on(&self.root(), path);
-        if let Some(parent) = at.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match what {
-            Thing::Fifo => {
-                nix::unistd::mkfifo(&at, nix::sys::stat::Mode::from_bits_truncate(0o644))?
+        off_the_runtime(|| {
+            // A plan may place one thing twice.
+            if fs::symlink_metadata(on(&self.root(), path)).is_ok() {
+                return Ok(());
             }
-            Thing::Link { to } => std::os::unix::fs::symlink(to, &at)?,
-            Thing::Tree { depth } => tree(&at, *depth)?,
-            Thing::Owned { owner, group, mode } => {
-                fs::write(&at, b"")?;
-                fs::set_permissions(&at, fs::Permissions::from_mode(*mode))?;
-                std::os::unix::fs::chown(&at, Some(*owner), Some(*group))?;
+            let at = on(&self.root(), path);
+            if let Some(parent) = at.parent() {
+                fs::create_dir_all(parent)?;
             }
-        }
-        Ok(())
+            match what {
+                Thing::Fifo => {
+                    nix::unistd::mkfifo(&at, nix::sys::stat::Mode::from_bits_truncate(0o644))?
+                }
+                Thing::Link { to } => std::os::unix::fs::symlink(to, &at)?,
+                Thing::Tree { depth } => tree(&at, *depth)?,
+                Thing::Owned { owner, group, mode } => {
+                    fs::write(&at, b"")?;
+                    fs::set_permissions(&at, fs::Permissions::from_mode(*mode))?;
+                    std::os::unix::fs::chown(&at, Some(*owner), Some(*group))?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Record the whole disk as durable: what the director made, and what a power loss left.
     pub fn record(&self) -> io::Result<()> {
-        record(&self.disk(), &self.shadow())
+        off_the_runtime(|| record(&self.disk(), &self.shadow()))
     }
 
     /// The disk as the syncs left it, and nothing else. Call with every process of the run gone.
     pub fn power_loss(&self) -> io::Result<()> {
-        let to = self.dir.join("survived");
-        fs::create_dir_all(&to)?;
-        rebuild(
-            &self.shadow(),
-            &shadow_key(&fs::metadata(self.disk())?),
-            &to,
-        )?;
-        for e in fs::read_dir(self.disk())?.flatten() {
-            discard(&e.path())?;
-        }
-        for e in fs::read_dir(&to)?.flatten() {
-            fs::rename(e.path(), self.disk().join(e.file_name()))?;
-        }
-        fs::remove_dir(&to)?;
-        fs::remove_dir_all(self.shadow())?;
-        fs::create_dir_all(self.shadow())?;
-        // The directories execd is told of were there before it first started.
-        for d in [
-            self.root(),
-            self.disk().join("state"),
-            self.disk().join("jobs"),
-        ] {
-            fs::create_dir_all(d)?;
-        }
-        self.record()
+        off_the_runtime(|| {
+            let to = self.dir.join("survived");
+            fs::create_dir_all(&to)?;
+            rebuild(
+                &self.shadow(),
+                &shadow_key(&fs::metadata(self.disk())?),
+                &to,
+            )?;
+            for e in fs::read_dir(self.disk())?.flatten() {
+                discard(&e.path())?;
+            }
+            for e in fs::read_dir(&to)?.flatten() {
+                fs::rename(e.path(), self.disk().join(e.file_name()))?;
+            }
+            fs::remove_dir(&to)?;
+            fs::remove_dir_all(self.shadow())?;
+            fs::create_dir_all(self.shadow())?;
+            // The directories execd is told of were there before it first started.
+            for d in [
+                self.root(),
+                self.disk().join("state"),
+                self.disk().join("jobs"),
+            ] {
+                fs::create_dir_all(d)?;
+            }
+            self.record()
+        })
     }
 
     /// Every process of this run but the director: its pid and environment.
@@ -276,6 +280,13 @@ fn cgroups_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Work on the disk that can take seconds (a tree twenty thousand deep, a copy of the whole disk), and
+/// that must not stop the runtime's other runs: their execds were judged to never have listened because
+/// every worker was in here.
+fn off_the_runtime<T>(work: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(work)
 }
 
 /// `depth` directories one inside another, made a step at a time: the whole path is too long to name.
@@ -445,19 +456,23 @@ pub fn resolve(root: &Path, path: &str) -> Option<String> {
 
 /// Temporary files and upload stages under `dir`, which no write leaves behind.
 pub fn strays(dir: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(d) = todo.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".upload-") || name.starts_with(".execd-") {
-                out.push(e.path().display().to_string());
-            } else if e.file_type().is_ok_and(|t| t.is_dir()) && e.path().as_os_str().len() < 1000 {
-                todo.push(e.path());
+    off_the_runtime(|| {
+        let mut out = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".upload-") || name.starts_with(".execd-") {
+                    out.push(e.path().display().to_string());
+                } else if e.file_type().is_ok_and(|t| t.is_dir())
+                    && e.path().as_os_str().len() < 1000
+                {
+                    todo.push(e.path());
+                }
             }
         }
-    }
-    out
+        out
+    })
 }
 
 /// What an idle execd holds, to compare a later one with.
@@ -523,4 +538,50 @@ pub fn stuck_threads(pid: u32) -> Vec<Leftover> {
                 .then(|| Leftover::Thread(format!("blocked in {wchan}")))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use execd_sim::plan::Thing;
+
+    use super::Machine;
+
+    /// A tree twenty thousand deep takes long to make. Made on a runtime worker, no other run's task ran
+    /// meanwhile: the merge queue's "execd never listened", from execds that had long been listening.
+    #[test]
+    fn placing_a_deep_tree_leaves_the_runtime_running() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let machine = Machine::new(dir.path(), "t", false).expect("a machine");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let ticks = Arc::new(AtomicU64::new(0));
+        let seen = ticks.clone();
+        let during = runtime.block_on(async move {
+            tokio::spawn(async move {
+                loop {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            let placing = tokio::spawn(async move {
+                let before = ticks.load(Ordering::Relaxed);
+                machine
+                    .place("deep", &Thing::Tree { depth: 20_000 })
+                    .expect("the tree");
+                let during = ticks.load(Ordering::Relaxed) - before;
+                machine.remove();
+                during
+            });
+            placing.await.expect("the placing task")
+        });
+        assert!(during > 0, "nothing else ran while the tree was made");
+    }
 }
