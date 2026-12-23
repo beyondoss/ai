@@ -104,6 +104,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
         stream: [true, true],
         query: None,
         context: 0,
+        counted: false,
     };
     let cin = Given {
         query: query_hash(Some("s"), &want),
@@ -706,6 +707,7 @@ async fn a_run_read_again_by_the_mark_is_never_named_behind_what_was_given() {
         stream: [true, true],
         query: None,
         context: 0,
+        counted: false,
     };
     let mut cursor = to_token(&CursorDoc {
         v: 4,
@@ -1928,6 +1930,7 @@ fn an_entry_is_what_serde_writes() {
     for text in texts {
         let full = Entry {
             kind: "line",
+            ns: 1,
             t: "2026-12-22T17:00:00.000000000Z",
             job: text,
             run: u64::MAX,
@@ -1939,6 +1942,7 @@ fn an_entry_is_what_serde_writes() {
             context_cut: true,
             line: Some(text.into()),
             partial: true,
+            continued: true,
             code: Some(-1),
             signal: Some(i32::MAX),
             bytes: Some(10),

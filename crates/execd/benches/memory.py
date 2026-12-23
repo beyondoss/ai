@@ -20,6 +20,7 @@ import os
 import shutil
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,11 @@ import urllib.request
 GATE_LIMITS = {"idle": 5161, "after_burst": 8562, "after_reads": 8971}
 # KiB under which a sum is not execd: the lookup missed it.
 GATE_FLOOR = 2048
+# The section `cold.ld` links the counting routes into, apart from what a busy sandbox runs. Its globs match symbol
+# names: should they stop matching (a rename, another symbol mangling), nothing else says so while the sums above
+# are under their limits.
+COLD_SECTION = ".text.cold_counts"
+COLD_FLOOR = 32 << 10
 ROLLUP = ["Rss", "Pss", "Pss_Anon", "Pss_File", "Private_Dirty", "Anonymous", "AnonHugePages"]
 
 
@@ -340,6 +346,24 @@ def median_of(runs):
     return out
 
 
+def section_size(binary, name):
+    """The bytes of a 64-bit little-endian ELF's section `name`, 0 when it has none. A stripped binary keeps them."""
+    with open(binary, "rb") as f:
+        head = f.read(64)
+        table = struct.unpack_from("<Q", head, 0x28)[0]
+        each, count, names = struct.unpack_from("<HHH", head, 0x3A)
+        rows = []
+        for i in range(count):
+            f.seek(table + i * each)
+            rows.append(struct.unpack_from("<IIQQQQ", f.read(each)))
+        f.seek(rows[names][4])
+        strings = f.read(rows[names][5])
+    for row in rows:
+        if strings[row[0] : strings.index(b"\0", row[0])] == name.encode():
+            return row[5]
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
@@ -382,7 +406,10 @@ def main():
     if "gate" in res:
         for k, v in res["gate"].items():
             print(f"gate: {k}: {v:.0f} KiB of Pss over {res['gate_processes'][k]:.0f} processes, limit {GATE_LIMITS[k]}{'  OVER' if k in over else ''}")
-    if over:
+    moved = section_size(a.bin, COLD_SECTION) if "gate" in res else COLD_FLOOR
+    if "gate" in res:
+        print(f"gate: {COLD_SECTION}: {moved} bytes, at least {COLD_FLOOR}{'  UNDER: cold.ld moves nothing' if moved < COLD_FLOOR else ''}")
+    if over or moved < COLD_FLOOR:
         sys.exit(1)
 
 

@@ -292,3 +292,49 @@ async fn a_quiet_poll_ends_with_its_document_while_the_budget_is_full() {
     assert!(r.json()["cursor"].is_string(), "{}", r.json());
     drop(full);
 }
+
+/// The two counting routes take room as a search does: told they are busy while the budget is full, and giving it
+/// back, so that one after another is answered in a budget that holds one (`mut_answers_unbudgeted`: never told).
+#[tokio::test]
+async fn a_count_is_told_it_is_busy_while_the_budget_is_full() {
+    let points = Points::new();
+    points.set("answers.budget", 2048);
+    points.set("logs.wait", 1000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    printed(a, "big", 6 << 10).await;
+    let rest = Rest::new(a, None);
+    let chart = json!({ "start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z",
+                        "granularity": 31536000 })
+    .to_string();
+    let counts = || async {
+        let fields = rest.call("GET", "/v1/logs/fields?scope=s", &[], b"").await;
+        let kind = [("content-type", "application/json")];
+        let chart = rest
+            .call(
+                "POST",
+                "/v1/logs/aggregations?scope=s",
+                &kind,
+                chart.as_bytes(),
+            )
+            .await;
+        [fields, chart]
+    };
+    let full = unread(a, "/v1/jobs/big/output?scope=s&max=4194304").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for told in counts().await {
+        assert_eq!(told.status, 503, "{}", told.json());
+        assert_eq!(
+            told.json()["error"]["code"],
+            "search_busy",
+            "{}",
+            told.json()
+        );
+    }
+    drop(full);
+    for _ in 0..3 {
+        for r in counts().await {
+            assert_eq!(r.status, 200, "{}", r.json());
+        }
+    }
+}

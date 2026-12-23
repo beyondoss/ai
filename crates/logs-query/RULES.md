@@ -151,10 +151,13 @@ Charts count the lines the query matched, in the history API's shape, with these
 - Buckets start on multiples of `granularity`, so the first may begin before `start`; no line in the
   window is left out.
 - `sum`, `avg`, `min`, `max` and percentiles skip a line whose field is not a number; it is not a 0.
-- A percentile is within 1% of a value that was seen (nearest rank).
+- A percentile is within 1% of the value at rank `q × (n − 1)`, rounded down, of those seen. A
+  magnitude up to 0.000000001 counts as 0.
 - A group or distinct value is the printed text; a line without the field groups under `""`. Arrays
   give their first element.
 - Caps, each said in the answer: 50 groups (fewer when buckets × calculations exceed 100,000 cells),
-  100,000 distinct values and percentile bins in all, 256 bytes of a group value. 1,500 buckets, 8
+  100,000 distinct values in all, about half a million percentile counters (4 MiB) in all (a percentile series
+  takes 128 for each thirteenfold span of its values, in each bucket and group), 256 bytes of a group
+  value. 1,500 buckets, 8
   calculations and 4 breakdowns are refused beyond.
 - Fields: 200 names, 100 values counted for each, none over 128 bytes; the 10 commonest are given.

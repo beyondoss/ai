@@ -10,6 +10,8 @@ use super::long::LEVEL_MAX;
 pub(crate) struct Entry<'a> {
     pub(crate) kind: &'static str,
     pub(crate) t: &'a str,
+    /// `t` in unix nanoseconds, for a sink that counts; not written.
+    pub(crate) ns: u64,
     pub(crate) job: &'a str,
     pub(crate) run: u64,
     pub(crate) stream: Option<&'static str>,
@@ -24,6 +26,8 @@ pub(crate) struct Entry<'a> {
     pub(crate) context_cut: bool,
     pub(crate) line: Option<Cow<'a, str>>,
     pub(crate) partial: bool,
+    /// A part after its line's first, for a sink that counts lines; not written.
+    pub(crate) continued: bool,
     pub(crate) code: Option<i32>,
     pub(crate) signal: Option<i32>,
     /// A `gap`'s size; absent when it is not known.

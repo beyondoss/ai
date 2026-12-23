@@ -640,7 +640,7 @@ impl Src {
             let back = context::lines_back(w.context);
             self.seek(w, since, back).await?;
         }
-        if w.query.is_some() {
+        if w.searches() {
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let out = {
