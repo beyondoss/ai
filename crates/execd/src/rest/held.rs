@@ -51,6 +51,16 @@ pub(super) struct Room {
     searching: Option<SemaphorePermit<'static>>,
 }
 
+impl Room {
+    /// For an answer of a few hundred bytes: it takes none of the budget, and so is never told it is busy.
+    pub(super) fn none() -> Self {
+        Self {
+            held: None,
+            searching: None,
+        }
+    }
+}
+
 fn busy() -> ApiError {
     ApiError::new(503, turn::BUSY, BUSY_WHY).retry_after(1)
 }
@@ -59,10 +69,7 @@ fn busy() -> ApiError {
 /// budget takes all of it, and so is alone.
 pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
     if cfg!(feature = "mut_answers_unbudgeted") {
-        return Ok(Room {
-            held: None,
-            searching: None,
-        });
+        return Ok(Room::none());
     }
     let wait = knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis);
     let taking = async {

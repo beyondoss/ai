@@ -267,11 +267,8 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         }
     }
     // A read on from a cursor scrolls forward: it has no `before`.
-    let room = match doc.room.take() {
-        Some(room) => room,
-        // Nothing came of the wait: the empty document of before it.
-        None => held::room(held::DOCUMENT_KIB, false).await?,
-    };
+    // Without room, nothing came of the wait: the empty document of before it.
+    let room = doc.room.take().unwrap_or_else(held::Room::none);
     let (body, start) = doc.body(sent.is_none());
     Ok(held::send(call, body, start, room))
 }

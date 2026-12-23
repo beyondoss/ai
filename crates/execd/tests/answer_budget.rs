@@ -262,3 +262,33 @@ async fn streams_that_take_nothing_over_http2_do_not_lock_others_out() {
     }
     drop(stalled);
 }
+
+/// A long poll that ends with nothing sends its empty document however full the budget is: it holds none of it.
+#[tokio::test]
+async fn a_quiet_poll_ends_with_its_document_while_the_budget_is_full() {
+    let points = Points::new();
+    points.set("answers.budget", 2048);
+    points.set("logs.wait", 1000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    printed(a, "big", 6 << 10).await;
+    started(a, "quiet", "exec sleep 300").await;
+    let rest = Rest::new(a, None);
+    let first = rest
+        .call("GET", "/v1/logs?scope=s&job=quiet", &[], b"")
+        .await;
+    assert_eq!(first.status, 200, "{}", first.json());
+    let cursor = first.json()["cursor"].as_str().unwrap().to_owned();
+    let path = format!("/v1/logs?scope=s&job=quiet&cursor={cursor}&follow_ms=5000");
+    let poll = tokio::spawn(async move { Rest::new(a, None).call("GET", &path, &[], b"").await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let full = unread(a, "/v1/jobs/big/output?scope=s&max=4194304").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let told = rest.call("GET", "/v1/logs?scope=s&tail=10", &[], b"").await;
+    assert_eq!(told.status, 503, "the budget is not full");
+    let r = poll.await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.json());
+    assert_eq!(r.json()["entries"], json!([]));
+    assert!(r.json()["cursor"].is_string(), "{}", r.json());
+    drop(full);
+}
