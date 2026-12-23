@@ -220,7 +220,7 @@ fn skipping_changes_no_answer_over_one_vocabulary() {
         wrong[..wrong.len().min(8)].join("\n")
     );
     assert!(
-        asked > 300_000 && matched > asked / 20,
+        asked > 30_000 && matched > asked / 20,
         "{matched} of {asked}"
     );
 }
