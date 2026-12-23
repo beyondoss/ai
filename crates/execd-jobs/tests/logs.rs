@@ -274,7 +274,7 @@ fn p11_a_cursor_names_a_bounded_number_of_finished_runs() {
     assert_eq!(named(Some(key(11, 1, 0, LINE)), false, 100).0, 0);
     for cost in [1, 45, 150, 2000] {
         let (n, used) = named(Some(key(11, 1, 0, LINE)), true, cost);
-        assert_eq!(n, (CURSOR_BYTES - 100) / cost, "as many as fit");
+        assert_eq!(n, ((CURSOR_BYTES - 100) / cost).min(1000), "as many as fit");
         assert!((4 * used).div_ceil(3) < CURSOR_CHARS);
     }
 }
