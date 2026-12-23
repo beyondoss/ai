@@ -1164,3 +1164,66 @@ async fn a_restart_that_cannot_read_a_log_keeps_it_and_refuses_the_reads() {
     assert!(data == want.as_bytes(), "kept output changed");
     assert!(output_of(a2, "r", 8).await.0 == b"running\n");
 }
+
+/// A power cut after which the newest segment has a name and no data, and the one below it is missing: the job
+/// ends, its kept output is read, and what is gone is told as a loss of unknown size.
+#[tokio::test]
+async fn a_power_cut_that_took_the_newest_segments_ends_the_job_with_a_gap() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = root.path().join("ledger");
+    let jobs = root.path().join("jobs");
+    std::fs::create_dir(&jobs).unwrap();
+    let settings = [
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+    ];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "head -c 700000 /dev/zero; exec sleep 300").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_at(a, "j", 0).await.2 < 700_000 {
+        assert!(Instant::now() < deadline, "nothing was printed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let keeper: i32 = keeper_of(&execd).parse().unwrap();
+    crash(&mut execd);
+    for p in [keeper, i32::try_from(pid).unwrap()] {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    }
+    let log = std::fs::read_dir(&jobs)
+        .unwrap()
+        .flatten()
+        .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+        .map(|d| d.path().join("log"))
+        .find(|p| p.is_dir())
+        .expect("the log");
+    let mut segments: Vec<_> = std::fs::read_dir(&log)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    segments.sort();
+    let [first, second, third] = &segments[..] else {
+        panic!("{segments:?}");
+    };
+    let header = std::fs::read(second).unwrap();
+    let kept = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    std::fs::File::options()
+        .write(true)
+        .open(third)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    std::fs::remove_file(second).unwrap();
+    assert!(first.is_file());
+
+    let execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    until(a, "j", "ended").await;
+    let (from, data, end) = read_at(a, "j", 0).await;
+    assert_eq!((from, data.len() as u64, end), (0, kept, kept + 1));
+    assert_eq!(
+        read_at(a, "j", kept).await,
+        (kept + 1, Vec::new(), kept + 1)
+    );
+}

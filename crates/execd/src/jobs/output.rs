@@ -317,6 +317,8 @@ struct Look {
     end: u64,
     /// The last record's time, unix microseconds.
     last: u64,
+    /// The newest segments say nothing ([`crate::log::read::Log::torn`]).
+    torn: bool,
 }
 
 impl Look {
@@ -333,6 +335,7 @@ impl Look {
         self.end = self.end.max(place.off);
         // Nothing was ever written and nothing is there: a read from 0 finds that without a claim.
         let mut log = reader.follow(&at.dir, place)?;
+        self.torn = log.torn();
         let mut cursor = log.read(place);
         loop {
             let (end, time) = match cursor.next() {
@@ -527,20 +530,26 @@ pub(crate) async fn catch_up(ctx: &Ctx, cell: &JobCell) {
     }
 }
 
-/// What a start or a restart finds of a log before the server answers for it: publish it, or mark the job as
-/// not yet looked at. `true`: looked.
-pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> bool {
+/// What a start or a restart finds of a log before the server answers for it.
+pub(crate) enum Looked {
+    /// Published. `torn`: its newest segments say nothing.
+    At { torn: bool },
+    /// It could not be looked at: the job says so until it can be.
+    Refused,
+}
+
+pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> Looked {
     let mut look = Look::default();
     match look.again(at) {
         Ok(()) => {
             j.unseen = false;
             publish(j, &look);
-            true
+            Looked::At { torn: look.torn }
         }
         Err(e) => {
             crate::log_error!("cannot read a job's output mark={}: {e}", j.mark);
             j.unseen = true;
-            false
+            Looked::Refused
         }
     }
 }
@@ -599,7 +608,8 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
             tokio::time::sleep(read_backoff(failed)).await;
         }
     }
-    let lost = gave_up || locked(cell).pipes_lost;
+    // Nothing writes the log any more: a segment that says nothing is output that was lost.
+    let lost = gave_up || look.torn || locked(cell).pipes_lost;
     let stated = match (lost, spool) {
         (true, Some(dir)) => proc::off_runtime(move || crate::pipes::lost_left(&dir)).await,
         _ => None,
@@ -719,7 +729,7 @@ impl Job {
         }
         let at = o.log().unwrap();
         drop(o);
-        assert!(look_now(self, &at));
+        assert!(matches!(look_now(self, &at), Looked::At { torn: false }));
     }
 
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
