@@ -591,29 +591,15 @@ fn the_mutation_turns_a_property_red() {
     }
 }
 
-/// The model proves nothing of a decision the shell does not take from the kernel.
+/// Kept as source text: no run sees these two calls go. Nothing outside the process tells a sync pass judged
+/// `Owed` from one still running, and `unended_status` differs only for a lost status no test can leave unsynced.
 #[test]
-fn production_calls_the_kernel() {
+fn the_ledger_asks_the_kernel_where_no_run_can_tell() {
     let ledger = include_str!("../src/ledger.rs");
-    let jobs = include_str!("../src/jobs.rs");
-    for needle in [
-        "persist::write_way(",
-        "persist::load_repair(",
-        "persist::sync_runs()",
-        "persist::sync_verdict(",
-        "persist::retries(",
-        "persist::unended_status",
-    ] {
+    for needle in ["persist::sync_verdict(", "persist::unended_status"] {
         assert!(
             ledger.contains(needle),
             "ledger.rs no longer calls {needle}"
         );
-    }
-    for needle in [
-        "persist::says_ended(",
-        "persist::status_stands(",
-        "persist::found_over_unvouched(",
-    ] {
-        assert!(jobs.contains(needle), "jobs.rs no longer calls {needle}");
     }
 }

@@ -28,5 +28,9 @@ export PATH=$dir/verus-x86-linux:$PATH
 export CARGO_TARGET_DIR=${VERUS_TARGET_DIR:-${CARGO_TARGET_DIR:-$root/target}-verus}
 for crate in "${KERNELS[@]}"; do
   echo "verify: $crate" >&2
-  (cd "$root/$crate" && cargo verus verify "$@")
+  # execd-jobs takes nothing on trust: no `assume`, `admit` or `external_body` verifies. `focus` gives the flag
+  # to this crate alone (vstd cannot be built under it).
+  verb=(verify) strict=()
+  [[ $crate == crates/execd-jobs ]] && verb=(focus) strict=(-- --no-cheating)
+  (cd "$root/$crate" && cargo verus "${verb[@]}" "$@" "${strict[@]}")
 done

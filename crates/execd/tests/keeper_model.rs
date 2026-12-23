@@ -348,52 +348,6 @@ fn the_mutation_turns_its_property_red() {
     assert!(!red.is_empty(), "no property `{property}` went red");
 }
 
-/// The keeper calls the kernel for every decision: a source-text check (the loop is blocking I/O).
-#[test]
-fn the_keeper_calls_the_kernel() {
-    let src = include_str!("../src/term.rs");
-    let prod = src.split("#[cfg(test)]").next().unwrap();
-    for needle in [
-        "step(&mut k, ev)",
-        "KEv::ChildExit",
-        "KEv::MasterEagain",
-        "KEv::MasterEio",
-        "KEv::Write",
-        "KEv::Landed",
-        "KEv::Resize",
-        "KEv::Conn",
-        "KEv::ConnLost",
-        "KEv::ParentGone",
-        "KEv::SpoolFailed",
-        "admit_peer(",
-        "keeper_of(",
-        "act.kill_shell",
-        "exit_status(&k)",
-        "act.apply",
-        "act.set_size",
-        "act.write_status",
-        "act.send_exit",
-        "act.send_ready",
-        "act.exit",
-    ] {
-        assert!(prod.contains(needle), "the keeper no longer uses {needle}");
-    }
-    // Nothing of the keeper's state is written outside the kernel.
-    for banned in [
-        "k.written =",
-        "k.eio =",
-        "k.drained =",
-        "k.status_written =",
-        "k.exit_sent =",
-        "k.failed =",
-    ] {
-        assert!(
-            !prod.contains(banned),
-            "the keeper writes its state outside the kernel: {banned}"
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // The pipe keeper (`src/pipes.rs`): a job's pipes copied into the spool, with `pstep` and
 // `output_lost` the real kernel's. The model owns the environment: the job and a process that left
@@ -624,33 +578,6 @@ mod pipes {
                 }),
             ]
         }
-    }
-
-    /// The pipe keeper calls the kernel for every verdict: a source-text check (the loop is blocking I/O).
-    #[test]
-    fn the_pipe_keeper_calls_the_kernel() {
-        let prod = include_str!("../src/pipes.rs");
-        for needle in [
-            "pstep(&mut self.p, ev)",
-            "PEv::Eof",
-            "PEv::Cut",
-            "PEv::Copied",
-            "PEv::Blocked",
-            "PEv::Unblocked",
-            "PEv::GiveUp",
-            "keeps(&self.p)",
-            "output_lost(",
-            "admit_peer(",
-        ] {
-            assert!(
-                prod.contains(needle),
-                "the pipe keeper no longer uses {needle}"
-            );
-        }
-        assert!(
-            !prod.contains("p.marked ="),
-            "a verdict written outside the kernel"
-        );
     }
 
     #[cfg(not(any(

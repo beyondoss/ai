@@ -897,6 +897,19 @@
               "job_not_found"
             ]
           },
+          "500": {
+            "description": "The output is held and the disk would not give it back at `offset`; ask again from there. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
           "503": {
             "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
             "content": {

@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admit;
 mod answer;
+mod decided;
 mod durable;
 mod exec;
 mod fault;

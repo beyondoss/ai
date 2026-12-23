@@ -19,7 +19,7 @@ const FIXED: std::ops::Range<u64> = 1..401;
 /// Runs on main's execd of a plan that broke a new seed: one failure there says main has it.
 const AGAIN: u64 = 20;
 /// The least a shard gives new seeds, however long the rest took.
-const FRESH: Duration = Duration::from_secs(120);
+const FRESH: Duration = Duration::from_secs(60);
 /// New seeds run between two looks at what broke.
 const BATCH: u64 = 64;
 

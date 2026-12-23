@@ -83,14 +83,15 @@ impl Output {
         self.ring.read(offset, max)
     }
 
-    /// [`Self::window`], or the error that kept bytes still held from being read.
+    /// [`Self::window`], or, where the disk refused the first byte of it, why. Bytes read before a refusal are
+    /// answered, and the read that goes on from them is told.
     fn window_checked(&self, offset: u64, max: usize) -> std::io::Result<Window> {
         if self.lost > 0 && offset >= self.ring.end() {
             return Ok((self.end(), Vec::new(), Vec::new()));
         }
         match self.ring.read_checked(offset, max) {
-            (_, Some(e)) => Err(e),
-            (window, None) => Ok(window),
+            ((_, data, _), Some(e)) if data.is_empty() => Err(e),
+            (window, _) => Ok(window),
         }
     }
 
@@ -195,11 +196,11 @@ pub(crate) async fn read_checked(
 
 /// [`read`] for a caller that may wait on its client before it looks at the answer: the lock is let go of by
 /// whoever read, never handed back.
-pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<Window> {
+pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<std::io::Result<Window>> {
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        return Some(out.window(offset, max));
+        return Some(out.window_checked(offset, max));
     }
-    proc::off_runtime(move || Some(out.window(offset, max))).await
+    proc::off_runtime(move || Some(out.window_checked(offset, max))).await
 }
 
 #[cfg(test)]
