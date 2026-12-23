@@ -1,11 +1,12 @@
 //! A job's pipes: its stdout and stderr, which a **keeper** copies into the spool.
 //!
-//! A job must not hold its spool files: `> /dev/stderr` opens what fd 2 names afresh, and a file is
-//! truncated by that. It holds two pipes, which nothing can truncate. Their read ends must outlive
+//! A job must not hold the files its output is kept in: `> /dev/stderr` opens what fd 2 names afresh, and a
+//! file is truncated by that. It holds two pipes, which nothing can truncate. Their read ends must outlive
 //! execd (a write with no reader is `SIGPIPE`, and what is in a pipe dies with it), so they are held
 //! by a keeper: execd's own binary re-exec'd (`--execd-run-as-helper keep-pipes`), one process for
-//! all the jobs of an execd, started with the server. It appends what it reads to the job's `out` and
-//! `err`, and everything from those files onwards (tail, ring, journal, recovery) is as it was.
+//! all the jobs of an execd, started with the server. It writes each read to the job's one log
+//! (`crate::log::write`), which execd only reads. A pipe read a little at a time is left to fill
+//! (`Gather`): a waiting pipe is read before its sibling, and a stop or a job's end waits for nothing.
 //!
 //! **The jobs' parent.** With a ledger the keeper also starts each job (`crate::kept`): it outlives
 //! execd, so the shell's status is never lost to a restart. It is its descendants' subreaper, so an
@@ -22,12 +23,14 @@
 //! job's spool, as the name of an empty file (`whole` or `lost`: no data for the end's `fsync` of the
 //! output to wait for). Without one there is none of the three.
 //!
-//! **Protocol** (`SOCK_SEQPACKET`, one message a datagram). execd → keeper: `X<mark>` with the spool
-//! directory, `out`, `err`, the job's spawn spec, its stdin and, if it has one, its `cgroup.procs`
+//! **Protocol** (`SOCK_SEQPACKET`, one message a datagram). `X`, `A` and `L` carry the bytes of text to
+//! keep (u64) before the mark; the answer to `C` carries where the output ended. execd → keeper: `L<mark>`
+//! (keep this much from now on); `X<mark>` with the spool
+//! directory, the job's spawn spec, its stdin and, if it has one, its `cgroup.procs`
 //! (the keeper makes the pipes and starts the job on them, in one round trip; answered `X`, then `1`
-//! and the pid, `0` and the spawn's errno, or `2`: the pipes could not be taken); `A<mark>` with five
-//! descriptors (the spool directory, `out`, `err`, the two read ends), `S<mark>` (put what the pipes
-//! hold now into the files and say so), `C<mark>` (the job's processes are gone: the same, then give
+//! and the pid, `0` and the spawn's errno, or `2`: the pipes could not be taken); `A<mark>` with three
+//! descriptors (the spool directory, the two read ends), `S<mark>` (put what the pipes
+//! hold now into the log and say so), `C<mark>` (the job's processes are gone: the same, then give
 //! the verdict). Keeper → execd: `H<version><socket name>` once, `A<v><mark>` (`0` the job's pipes are
 //! held, `1` they could not be taken: the start fails), `S<v><mark>` (`.` done, `b` held: the disk takes
 //! nothing now; answered at once either way), `C<v><mark>` with `v` `0` (nothing lost), `1` (lost) or `?`
@@ -70,19 +73,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::fault::{self, At, Who};
 use crate::kept::Spec;
+use crate::log::format::{RECORD, RECORD_MAX, Stream};
+use crate::log::write::{Appended, Gather, Writer};
 use crate::proc::locked;
 
 /// The helper mode.
 pub(crate) const KEEP_PIPES: &str = "keep-pipes";
-/// In a job's spool: the keeper's verdict, one of two empty files.
+/// In a job's spool: the keeper's verdict, `whole` empty or `lost` holding where the output ended.
 const WHOLE: &str = "whole";
 const LOST: &str = "lost";
 /// The most descriptors of a message (`X`).
-const FDS: usize = 6;
+const FDS: usize = 4;
 /// Descriptors of an `A` message.
-const HELD: usize = 5;
-/// Bytes read from a pipe at once.
-const CHUNK: usize = 64 * 1024;
+const HELD: usize = 3;
 /// How often a write a full disk refused is tried again.
 const RETRY: Duration = Duration::from_millis(50);
 /// How long a job that is over waits for the disk before what is held is given up, and said so.
@@ -188,13 +191,16 @@ struct Job {
     dir: OwnedFd,
     /// The verdict is left in the spool: a later execd may ask for it (there is a ledger).
     leaves: bool,
-    /// The spool's `out` and `err`, until nothing more is kept.
-    files: Option<[File; 2]>,
+    /// The job's log, until nothing more is kept.
+    log: Option<Writer>,
+    /// Where the program's output ends, what was lost of it included: set when the log is let go.
+    end: u64,
     pipes: [Option<OwnedFd>; 2],
     /// Whether the pipe is in the epoll set.
     armed: [bool; 2],
-    /// Read and not yet written.
-    held: [Vec<u8>; 2],
+    /// Each pipe's gathering, and until when a pipe is left to fill.
+    gather: [Gather; 2],
+    wait: [Option<Instant>; 2],
     /// Bytes still to read of what the pipes held when execd asked.
     owed: [u64; 2],
     /// Who waits for `S` (put what is there into the files).
@@ -211,12 +217,16 @@ struct Job {
 
 impl Job {
     fn blocked(&self) -> bool {
-        !self.held[0].is_empty() || !self.held[1].is_empty()
+        self.log.as_ref().is_some_and(Writer::blocked)
     }
 
     fn verdict(&mut self, lost: bool) {
+        // A writer given up has already set it.
+        if let Some(log) = self.log.take() {
+            self.end = log.end();
+        }
         // A verdict that cannot be left is heard by the execd that asks, and by no later one, which
-        // then says lost: never the other way round.
+        // then says lost: never the other way round. A lost one holds where the output ended.
         if self.leaves {
             let left = fault::io(At::KeeperVerdict, Who::Mark(&self.mark), || {
                 rustix::fs::openat(
@@ -225,6 +235,16 @@ impl Job {
                     OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::from_raw_mode(0o600),
                 )
+            });
+            let left = left.and_then(|fd| match lost {
+                true => fault::write(
+                    At::KeeperVerdict,
+                    Who::Mark(&self.mark),
+                    &self.end.to_le_bytes(),
+                    |b| rustix::io::write(&fd, b),
+                )
+                .map(drop),
+                false => Ok(()),
             });
             if let Err(e) = left
                 && e != Errno::NOENT
@@ -235,8 +255,6 @@ impl Job {
                 );
             }
         }
-        self.files = None;
-        self.held = [Vec::new(), Vec::new()];
     }
 
     fn event(&mut self, ev: PEv) {
@@ -245,89 +263,92 @@ impl Job {
         }
     }
 
-    /// Write what is held; what the file refuses stays held.
-    fn flush(&mut self, i: usize) -> io::Result<()> {
-        let Some(files) = self.files.as_mut() else {
-            self.held[i].clear();
-            return Ok(());
-        };
-        let mut done = 0;
-        let r = loop {
-            if done == self.held[i].len() {
-                break Ok(());
-            }
-            match fault::write(
-                At::KeeperWrite,
-                Who::Mark(&self.mark),
-                &self.held[i][done..],
-                |b| files[i].write(b),
-            ) {
-                Ok(0) => break Err(io::Error::from(io::ErrorKind::StorageFull)),
-                Ok(n) => done += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => break Err(e),
+    /// Say what an append or a retry could not do. Whether the job now waits for the disk.
+    fn wrote(&mut self, done: io::Result<Appended>) -> bool {
+        let done = match done {
+            Ok(done) => done,
+            Err(e) => {
+                say!(
+                    "execd keeper: a job's output was refused mark={}: {e}",
+                    self.mark
+                );
+                return false;
             }
         };
-        self.held[i].drain(..done);
-        r
+        if let Some(e) = done.unlink {
+            say!(
+                "execd keeper: cannot delete a job's old output mark={}: {e}",
+                self.mark
+            );
+        }
+        done.blocked.is_some()
     }
 
-    /// Read at most `max` bytes of pipe `i` once and keep them. `false`: nothing to read now.
-    fn pump(&mut self, i: usize, buf: &mut [u8], max: usize) -> bool {
-        // What is held goes first: the order of a stream is the order of its writes.
-        if !self.held[i].is_empty() {
-            return false;
+    /// Read at most `max` bytes of pipe `i` once and write them: how many. `None`: nothing to read now,
+    /// or nowhere to put it.
+    fn pump(&mut self, i: usize, buf: &mut [u8], max: usize) -> Option<usize> {
+        // What the disk has not taken goes first: the order of a stream is the order of its writes.
+        if self.blocked() {
+            return None;
         }
-        let Some(pipe) = self.pipes[i].as_ref() else {
-            return false;
+        let pipe = self.pipes[i].as_ref()?;
+        // Leave to append is had before the pipe is read: what is read and then refused is lost.
+        let ready = match self.log.as_mut() {
+            Some(log) if keeps(&self.p) => Some(log.ready()?),
+            _ => None,
         };
-        let want = buf.len().min(max);
-        let n = match rustix::io::read(pipe, &mut buf[..want]) {
+        let want = RECORD_MAX.min(max);
+        let n = match rustix::io::read(pipe, &mut buf[RECORD..RECORD + want]) {
             Ok(n) => n,
-            Err(Errno::INTR) => return true,
-            Err(_) => return false,
+            Err(Errno::INTR) => return Some(0),
+            Err(_) => return None,
         };
         if n == 0 {
             self.pipes[i] = None;
             self.armed[i] = false;
             self.owed[i] = 0;
             self.event(PEv::Eof { err: i == 1 });
-            return false;
+            return None;
         }
         self.owed[i] = self.owed[i].saturating_sub(n as u64);
-        if keeps(&self.p) {
-            let Some(files) = self.files.as_mut() else {
-                return true;
-            };
-            let mut done = 0;
-            while done < n {
-                match fault::write(At::KeeperWrite, Who::Mark(&self.mark), &buf[done..n], |b| {
-                    files[i].write(b)
-                }) {
-                    Ok(w) if w > 0 => done += w,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    r => {
-                        let e = r.err().unwrap_or_else(|| io::ErrorKind::StorageFull.into());
-                        say!(
-                            "execd keeper: cannot write a job's output; the job waits mark={}: {e}",
-                            self.mark
-                        );
-                        self.held[i] = buf[done..n].to_vec();
-                        self.event(PEv::Blocked);
-                        return false;
-                    }
-                }
+        if let Some(ready) = ready {
+            let stream = [Stream::Stdout, Stream::Stderr][i];
+            let done = ready.append(stream, &mut buf[..RECORD + n], now_us());
+            if self.wrote(done) {
+                say!(
+                    "execd keeper: cannot write a job's output; the job waits mark={}",
+                    self.mark
+                );
+                self.event(PEv::Blocked);
             }
         }
-        true
+        Some(n)
+    }
+
+    /// Read pipe `i`, which the loop found readable or whose wait is over, its waiting sibling first:
+    /// what waited was written first.
+    fn read(&mut self, i: usize, buf: &mut [u8]) {
+        for k in [1 - i, i] {
+            if (k == i || self.wait[k].is_some())
+                && let Some(n) = {
+                    self.wait[k] = None;
+                    self.pump(k, buf, RECORD_MAX)
+                }
+            {
+                let now = Instant::now();
+                self.wait[k] = self.gather[k].read(n, now).map(|wait| now + wait);
+            }
+        }
     }
 
     /// Read what was owed when execd asked.
     fn settle(&mut self, buf: &mut [u8]) {
+        // A stop or a job's end waits for nothing.
+        self.wait = [None; 2];
         for i in 0..2 {
             while self.owed[i] > 0 {
                 let max = usize::try_from(self.owed[i]).unwrap_or(usize::MAX);
-                if !self.pump(i, buf, max) {
+                if self.pump(i, buf, max).is_none() {
                     break;
                 }
             }
@@ -340,10 +361,26 @@ impl Job {
     /// Ask what the pipes hold now.
     fn snapshot(&mut self) {
         for i in 0..2 {
-            self.owed[i] = self.pipes[i]
-                .as_ref()
-                .map_or(0, |p| rustix::io::ioctl_fionread(p).unwrap_or(0));
+            self.owed[i] = self.unread(i);
         }
+    }
+
+    fn unread(&self, i: usize) -> u64 {
+        self.pipes[i]
+            .as_ref()
+            .map_or(0, |p| rustix::io::ioctl_fionread(p).unwrap_or(0))
+    }
+
+    /// The disk has taken nothing for too long after the job's end: let the log go, counting what it and
+    /// the pipes still hold into where the output ended.
+    fn give_up(&mut self) {
+        let unread = self.unread(0) + self.unread(1);
+        if let Some(log) = self.log.take() {
+            self.end = log.end() + unread;
+            self.end += log.give_up();
+        }
+        self.event(PEv::GiveUp);
+        self.owed = [0; 2];
     }
 }
 
@@ -383,7 +420,7 @@ impl Server {
             return;
         };
         for i in 0..2 {
-            let want = j.pipes[i].is_some() && j.held[i].is_empty();
+            let want = j.pipes[i].is_some() && !j.blocked() && j.wait[i].is_none();
             let Some(pipe) = j.pipes[i].as_ref() else {
                 continue;
             };
@@ -420,8 +457,15 @@ impl Server {
         }
         let mark = j.mark.clone();
         let mut told = false;
+        let end = j.end;
         for (conn, v, op) in replies {
-            told |= self.reply(conn, op, v, &mark) && op == b'C';
+            told |= match op {
+                b'C' => self.tell(conn, &verdict_message(v, end, &mark)),
+                _ => {
+                    self.reply(conn, op, v, &mark);
+                    false
+                }
+            };
         }
         let Some(j) = self.jobs.get_mut(&id) else {
             return;
@@ -449,11 +493,19 @@ impl Server {
         }
     }
 
-    /// Take the job `mark`'s pipes, to copy into `out` and `err` of the spool directory `dir`.
-    fn hold(&mut self, mark: &str, dir: OwnedFd, files: [OwnedFd; 2], pipes: [OwnedFd; 2]) -> bool {
+    /// Take the job `mark`'s pipes, to copy into a log of the spool directory `dir` that keeps `limit`
+    /// bytes of them.
+    fn hold(&mut self, mark: &str, dir: OwnedFd, limit: u64, pipes: [OwnedFd; 2]) -> bool {
         for r in &pipes {
             let _ = rustix::fs::fcntl_setfl(r, OFlags::NONBLOCK);
         }
+        let log = match Writer::create(dir.as_fd(), mark, limit) {
+            Ok(log) => log,
+            Err(e) => {
+                say!("execd keeper: cannot make a job's log mark={mark}: {e}");
+                return false;
+            }
+        };
         self.next += 1;
         let id = self.next;
         self.jobs.insert(
@@ -470,10 +522,12 @@ impl Server {
                 }),
                 dir,
                 leaves: self.durable,
-                files: Some(files.map(File::from)),
+                log: Some(log),
+                end: 0,
                 pipes: pipes.map(Some),
                 armed: [false; 2],
-                held: [Vec::new(), Vec::new()],
+                gather: [Gather::default(); 2],
+                wait: [None; 2],
                 owed: [0; 2],
                 sync: Vec::new(),
                 cut: Vec::new(),
@@ -498,11 +552,9 @@ impl Server {
     }
 
     /// Start the job `mark` on pipes of this keeper's own: the reply to `X` and its number.
-    fn start(&mut self, conn: u64, mark: &str, fds: Vec<OwnedFd>) -> (u8, i32) {
+    fn start(&mut self, conn: u64, mark: &str, limit: u64, fds: Vec<OwnedFd>) -> (u8, i32) {
         let mut fds = fds.into_iter();
-        let (Some(dir), Some(out), Some(err), Some(spec), Some(stdin)) =
-            (fds.next(), fds.next(), fds.next(), fds.next(), fds.next())
-        else {
+        let (Some(dir), Some(spec), Some(stdin)) = (fds.next(), fds.next(), fds.next()) else {
             say!("execd keeper: a job's start lacks descriptors mark={mark}");
             return (2, 0);
         };
@@ -524,7 +576,7 @@ impl Server {
                 return (2, 0);
             }
         };
-        if !self.hold(mark, dir, [out, err], [r_out, r_err]) {
+        if !self.hold(mark, dir, limit, [r_out, r_err]) {
             return (2, 0);
         }
         rustix::process::umask(self.umask);
@@ -619,29 +671,48 @@ impl Server {
             self.drop_conn(conn);
             return;
         };
-        let Ok(mark) = std::str::from_utf8(&msg[1..n]) else {
+        // `A`, `X` and `L` carry the limit between their byte and their mark.
+        let (limit, from) = match msg[0] {
+            b'A' | b'X' | b'L' => match msg[1..n].first_chunk::<8>() {
+                Some(limit) => (u64::from_le_bytes(*limit), 9),
+                None => return,
+            },
+            _ => (0, 1),
+        };
+        let Ok(mark) = std::str::from_utf8(&msg[from..n]) else {
             return;
         };
         match msg[0] {
             b'A' => {
                 // Fewer than were sent: this process is at its descriptor limit.
-                let Ok([dir, out, err, r_out, r_err]) = <[OwnedFd; HELD]>::try_from(fds) else {
+                let Ok([dir, r_out, r_err]) = <[OwnedFd; HELD]>::try_from(fds) else {
                     say!("execd keeper: a job's assignment lacks descriptors mark={mark}");
                     self.reply(conn, b'A', b'1', mark);
                     return;
                 };
-                let taken = self.hold(mark, dir, [out, err], [r_out, r_err]);
+                let taken = self.hold(mark, dir, limit, [r_out, r_err]);
                 self.reply(conn, b'A', if taken { b'0' } else { b'1' }, mark);
             }
             b'X' => {
-                let (v, n) = self.start(conn, mark, fds);
+                let (v, n) = self.start(conn, mark, limit, fds);
                 self.tell(conn, &numbers(b'X', v, n, 0, mark));
+            }
+            b'L' => {
+                if let Some(j) = self.marks.get(mark).and_then(|id| self.jobs.get_mut(id))
+                    && let Some(log) = j.log.as_mut()
+                    && let Err(e) = log.set_limit(limit)
+                {
+                    say!("execd keeper: cannot delete a job's old output mark={mark}: {e}");
+                }
             }
             op @ (b'S' | b'C') => {
                 // What has exited is collected, and its status left, before anything is answered.
                 self.reap();
                 let Some(&id) = self.marks.get(mark) else {
-                    self.reply(conn, op, b'?', mark);
+                    match op {
+                        b'C' => self.tell(conn, &verdict_message(b'?', 0, mark)),
+                        _ => self.reply(conn, op, b'?', mark),
+                    };
                     return;
                 };
                 if let Some(j) = self.jobs.get_mut(&id) {
@@ -672,8 +743,8 @@ impl Server {
             let Some(j) = self.jobs.get_mut(&id) else {
                 continue;
             };
-            let taken = [j.flush(0).is_ok(), j.flush(1).is_ok()] == [true, true];
-            if taken {
+            let done = j.log.as_mut().map(Writer::retry);
+            if !done.is_some_and(|done| j.wrote(Ok(done))) {
                 j.stuck = None;
                 j.event(PEv::Unblocked);
                 j.settle(buf);
@@ -682,10 +753,35 @@ impl Server {
                     "execd keeper: a job's last output is lost, the disk takes nothing mark={}",
                     j.mark
                 );
-                j.event(PEv::GiveUp);
-                j.owed = [0; 2];
+                j.give_up();
             }
             self.answer(id);
+        }
+    }
+
+    /// The soonest a pipe's wait is over.
+    fn due(&self) -> Option<Instant> {
+        self.jobs.values().flat_map(|j| j.wait).flatten().min()
+    }
+
+    /// Read the pipes whose wait is over.
+    fn waited(&mut self, buf: &mut [u8]) {
+        let now = Instant::now();
+        let ids: Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.wait.iter().flatten().any(|&at| at <= now))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            if let Some(j) = self.jobs.get_mut(&id) {
+                for i in 0..2 {
+                    if j.wait[i].is_some_and(|at| at <= now) {
+                        j.read(i, buf);
+                    }
+                }
+                self.answer(id);
+            }
         }
     }
 
@@ -797,19 +893,27 @@ fn serve(
     s.watch(first.as_fd(), s.next)?;
     s.conns.insert(s.next, first);
 
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
-    let retry = rustix::event::Timespec {
-        tv_sec: 0,
-        tv_nsec: RETRY.subsec_nanos().into(),
-    };
     while !s.over() {
         let held = s.jobs.values().any(Job::blocked);
+        let due = s
+            .due()
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        let timeout = [held.then_some(RETRY), due]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|wait| rustix::event::Timespec {
+                tv_sec: 0,
+                // Under a second: a retry's or a gathering's.
+                tv_nsec: wait.subsec_nanos().into(),
+            });
         events.clear();
         match epoll::wait(
             &s.poll,
             rustix::buffer::spare_capacity(&mut events),
-            held.then_some(&retry),
+            timeout.as_ref(),
         ) {
             Ok(_) | Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
@@ -837,13 +941,14 @@ fn serve(
             } else if data & PIPE != 0 {
                 let (id, i) = ((data & !PIPE) >> 1, (data & 1) as usize);
                 if let Some(j) = s.jobs.get_mut(&id) {
-                    j.pump(i, &mut buf, CHUNK);
+                    j.read(i, &mut buf);
                     s.answer(id);
                 }
             } else {
                 s.message(data, &mut buf);
             }
         }
+        s.waited(&mut buf);
         if held {
             s.retry(&mut buf);
         }
@@ -860,7 +965,29 @@ fn serve(
 // execd's side.
 // ---------------------------------------------------------------------------------------------
 
-type Waiters = HashMap<(u8, String), Vec<oneshot::Sender<u8>>>;
+/// Who waits for an answer, and it: its byte, and for `C` where the output ended.
+type Waiters = HashMap<(u8, String), Vec<oneshot::Sender<(u8, u64)>>>;
+
+/// The keeper's answer to `C`: the verdict and where the output ended.
+fn verdict_message(v: u8, end: u64, mark: &str) -> Vec<u8> {
+    let mut msg = vec![b'C', v];
+    msg.extend_from_slice(&end.to_le_bytes());
+    msg.extend_from_slice(mark.as_bytes());
+    msg
+}
+
+/// A message with the limit between its byte and its mark (`A`, `X`, `L`).
+fn limited(op: u8, limit: u64, mark: &str) -> Vec<u8> {
+    let mut msg = vec![op];
+    msg.extend_from_slice(&limit.to_le_bytes());
+    msg.extend_from_slice(mark.as_bytes());
+    msg
+}
+
+/// Unix microseconds.
+fn now_us() -> u64 {
+    crate::times::now_ns() / 1_000
+}
 
 /// A message with two numbers between its byte and its mark (`X`, `E`).
 fn numbers(op: u8, v: u8, a: i32, b: i32, mark: &str) -> Vec<u8> {
@@ -1094,10 +1221,15 @@ impl Keeper {
                         }
                         _ => {}
                     }
-                    let mark = String::from_utf8_lossy(&msg[2..n]).into_owned();
+                    let (end, from) = match (msg[0], msg[2..n].first_chunk::<8>()) {
+                        (b'C', Some(end)) => (u64::from_le_bytes(*end), 10),
+                        (b'C', None) => continue,
+                        _ => (0, 2),
+                    };
+                    let mark = String::from_utf8_lossy(&msg[from..n]).into_owned();
                     let waiting = locked(&link.waiters).remove(&(msg[0], mark));
                     for tx in waiting.into_iter().flatten() {
-                        let _ = tx.send(msg[1]);
+                        let _ = tx.send((msg[1], end));
                     }
                 }
             };
@@ -1130,11 +1262,24 @@ impl Keeper {
     }
 
     /// Ask `op` of the job `mark`. `None`: the keeper is gone.
-    pub async fn ask(&self, op: u8, mark: &str) -> Option<u8> {
-        self.ask_with(op, mark, &[]).await
+    pub async fn ask(&self, op: u8, mark: &str) -> Option<(u8, u64)> {
+        let mut msg = vec![op];
+        msg.extend_from_slice(mark.as_bytes());
+        self.ask_with(op, mark, &msg, &[]).await
     }
 
-    async fn ask_with(&self, op: u8, mark: &str, fds: &[BorrowedFd<'_>]) -> Option<u8> {
+    /// Keep `limit` bytes of the job `mark` from now on.
+    pub async fn set_limit(&self, mark: &str, limit: u64) -> io::Result<()> {
+        self.send(&limited(b'L', limit, mark), &[]).await
+    }
+
+    async fn ask_with(
+        &self,
+        op: u8,
+        mark: &str,
+        msg: &[u8],
+        fds: &[BorrowedFd<'_>],
+    ) -> Option<(u8, u64)> {
         let (tx, rx) = oneshot::channel();
         locked(&self.link.waiters)
             .entry((op, mark.to_string()))
@@ -1144,20 +1289,19 @@ impl Keeper {
         if self.dead() {
             return None;
         }
-        let mut msg = vec![op];
-        msg.extend_from_slice(mark.as_bytes());
-        self.send(&msg, fds).await.ok()?;
+        self.send(msg, fds).await.ok()?;
         rx.await.ok()
     }
 
-    /// Start the job `mark` as `spec` says, its output copied into `out` and `err` of the spool
+    /// Start the job `mark` as `spec` says, `limit` bytes of its output kept in a log of the spool
     /// directory `dir`, in the cgroup whose `cgroup.procs` is `procs`. A spawn's error is the one
     /// this process would have had.
     pub async fn start(
         &self,
         mark: &str,
         spec: &Spec,
-        [dir, out, err, stdin]: [BorrowedFd<'_>; 4],
+        limit: u64,
+        [dir, stdin]: [BorrowedFd<'_>; 2],
         procs: Option<BorrowedFd<'_>>,
     ) -> Result<Kept, Refused> {
         let gone = || io::Error::other("the output keeper ended");
@@ -1169,9 +1313,8 @@ impl Keeper {
         if self.dead() {
             return Err(Refused::Output(gone()));
         }
-        let mut msg = vec![b'X'];
-        msg.extend_from_slice(mark.as_bytes());
-        let mut fds = vec![dir, out, err, spec.as_fd(), stdin];
+        let msg = limited(b'X', limit, mark);
+        let mut fds = vec![dir, spec.as_fd(), stdin];
         fds.extend(procs);
         let answer = match self.send(&msg, &fds).await {
             Ok(()) => started.await.map_err(|_| gone()),
@@ -1193,13 +1336,12 @@ impl Keeper {
     }
 
     /// Give the job `mark` its two pipes, written to be its stdout and stderr, owned by `run_as`:
-    /// the keeper copies them into `out` and `err` of the spool directory `dir`.
+    /// the keeper copies them into a log of the spool directory `dir` that keeps `limit` bytes.
     pub async fn assign(
         &self,
         mark: &str,
         dir: &OwnedFd,
-        out: &File,
-        err: &File,
+        limit: u64,
         run_as: Option<(u32, u32)>,
     ) -> io::Result<(OwnedFd, OwnedFd)> {
         let flags = rustix::pipe::PipeFlags::CLOEXEC;
@@ -1211,16 +1353,11 @@ impl Keeper {
                 chown_pipe(w, uid, gid)?;
             }
         }
-        let fds = [
-            dir.as_fd(),
-            out.as_fd(),
-            err.as_fd(),
-            r_out.as_fd(),
-            r_err.as_fd(),
-        ];
+        let fds = [dir.as_fd(), r_out.as_fd(), r_err.as_fd()];
+        let msg = limited(b'A', limit, mark);
         // Heard before the job is spawned: a job whose pipes nothing holds would die of `SIGPIPE`.
-        match tokio::time::timeout(TAKEN, self.ask_with(b'A', mark, &fds)).await {
-            Ok(Some(b'0')) => Ok((w_out, w_err)),
+        match tokio::time::timeout(TAKEN, self.ask_with(b'A', mark, &msg, &fds)).await {
+            Ok(Some((b'0', _))) => Ok((w_out, w_err)),
             Ok(_) => Err(io::Error::other(
                 "the output keeper could not take the job's pipes",
             )),

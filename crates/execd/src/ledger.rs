@@ -68,7 +68,7 @@ use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 const FILE: &str = "execd-jobs.json";
 /// The changes since [`FILE`], one framed record each.
 const LOG: &str = "execd-jobs.log";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// [`LOG`]'s own format: its header and its framing.
 const LOG_VERSION: u32 = 1;
 /// The most a record may claim to be. A row of a full table is ~350 bytes and the longest argv is

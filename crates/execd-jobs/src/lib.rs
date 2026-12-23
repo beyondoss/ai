@@ -1781,7 +1781,7 @@ pub proof fn lemma_admit_peer_complete(cred: PeerCred, e: Expected)
 }
 
 /// The keeper protocol's version, which the keeper's `Ready` says and execd knows.
-pub const KEEPER_VERSION: u8 = 1;
+pub const KEEPER_VERSION: u8 = 2;
 
 /// What answered execd's connect to a terminal's keeper: whom it was (`peer`) and, if it was admitted
 /// and spoke, its `Ready` (protocol version and size).

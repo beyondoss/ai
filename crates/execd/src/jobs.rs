@@ -3224,7 +3224,8 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         if ctx.jobs.ledger.enabled() {
             keep = Some((out, err));
         } else {
-            match pipe_output(ctx, &cell, &mark, &out, &err).await {
+            drop((out, err));
+            match pipe_output(ctx, &cell, &mark).await {
                 Ok((w_out, w_err)) => {
                     cmd.stdout(Stdio::from(w_out)).stderr(Stdio::from(w_err));
                     piped = true;
@@ -3253,17 +3254,15 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
             }
         }
         _ => match match keep {
-            Some(files) => {
-                match start_kept(ctx, &cell, &cmd, job.stdin_open, &mark, files, join).await {
-                    Ok(k) => Ok(Lead::Kept(k)),
-                    Err(pipes::Refused::Spawn(e)) => Err(e),
-                    Err(pipes::Refused::Output(e)) => {
-                        ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
-                        crate::log_warn!("cannot give a job's output to its keeper: {e}");
-                        return spool_failure(&e).resp();
-                    }
+            Some(_) => match start_kept(ctx, &cell, &cmd, job.stdin_open, &mark, join).await {
+                Ok(k) => Ok(Lead::Kept(k)),
+                Err(pipes::Refused::Spawn(e)) => Err(e),
+                Err(pipes::Refused::Output(e)) => {
+                    ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+                    crate::log_warn!("cannot give a job's output to its keeper: {e}");
+                    return spool_failure(&e).resp();
                 }
-            }
+            },
             None => proc::spawn(&mut cmd, join).map(Lead::Proc),
         } {
             Ok(lead) => lead,
@@ -3675,27 +3674,27 @@ async fn pipe_output(
     ctx: &Arc<Ctx>,
     cell: &JobCell,
     mark: &str,
-    out: &std::fs::File,
-    err: &std::fs::File,
 ) -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     let keeper = pipe_keeper(ctx).await?;
     let dir = spool_base(ctx)
         .open_dir(mark)
         .map_err(std::io::Error::from)?;
     let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
-    locked(cell).keeper = Some(keeper.name.clone());
-    keeper.assign(mark, &dir, out, err, run_as).await
+    let limit = {
+        let mut j = locked(cell);
+        j.keeper = Some(keeper.name.clone());
+        j.retain as u64
+    };
+    keeper.assign(mark, &dir, limit, run_as).await
 }
 
-/// Have the keeper of the jobs' pipes start `cmd`, its output in the spool's `out` and `err`, in
-/// `join`'s cgroup.
+/// Have the keeper of the jobs' pipes start `cmd`, its output in a log of the spool, in `join`'s cgroup.
 async fn start_kept(
     ctx: &Arc<Ctx>,
     cell: &JobCell,
     cmd: &std::process::Command,
     stdin_open: bool,
     mark: &str,
-    (out, err): (std::fs::File, std::fs::File),
     join: fence::Join,
 ) -> Result<KeptLead, pipes::Refused> {
     use pipes::Refused::{Output, Spawn};
@@ -3715,12 +3714,17 @@ async fn start_kept(
     })()
     .map_err(Spawn)?;
     fault::io(At::ProcSpawn, Who::Execd, || Ok::<_, std::io::Error>(())).map_err(Spawn)?;
-    locked(cell).keeper = Some(keeper.name.clone());
+    let limit = {
+        let mut j = locked(cell);
+        j.keeper = Some(keeper.name.clone());
+        j.retain as u64
+    };
     let kept = keeper
         .start(
             mark,
             &spec,
-            [dir.as_fd(), out.as_fd(), err.as_fd(), input.as_fd()],
+            limit,
+            [dir.as_fd(), input.as_fd()],
             join.procs.as_ref().map(AsFd::as_fd),
         )
         .await?;
@@ -3834,7 +3838,10 @@ async fn finish_output(ctx: &Arc<Ctx>, cell: &JobCell) {
     let base = spool_base(ctx);
     let (fd, dir) = (base.guard(), base.access().join(&mark));
     let answer = match &own {
-        Some(k) => k.ask(b'C', &mark).await.and_then(pipes::verdict),
+        Some(k) => k
+            .ask(b'C', &mark)
+            .await
+            .and_then(|(v, _)| pipes::verdict(v)),
         None => None,
     };
     let lost = match answer {
