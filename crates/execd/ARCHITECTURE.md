@@ -1531,8 +1531,13 @@ for ten search budgets, then answers what it counted with `more` and a cursor.
 Counting a line allocates and copies nothing that is not new: the line's object is read into buffers used again
 (`logs-query`'s `tree.rs`), of which a chart keeps only the members it names, and a chart that names none parses no
 line. A count takes its answer's room (`rest/held.rs`) when it has counted and made its result, not before: it can
-count for seconds, and pages go on meanwhile. What it counts with is under `logs-query`'s own caps and no budget: a
-chart at every cap holds about 17 MiB, a field list about 3 MiB, and one request counts at a time.
+count for seconds, and pages go on meanwhile.
+
+All of execd's counting holds at most 8 MiB. One request counts at a time, from its first line until its answer is
+made (`rest/held.rs`; another is told `search_busy` if that takes too long), and one count at every cap holds
+under that: cells of 16 bytes, and the distinct values and percentile points in two tables of 8 bytes a slot
+(`logs-query`'s `slots.rs`), given back with the answer. `logs-query`'s `tests/memory.rs` holds it by the
+process's resident memory.
 
 **A read the disk refused** (`Ring::read_checked`) ends the answer: what was given is committed, then an `error` frame
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file

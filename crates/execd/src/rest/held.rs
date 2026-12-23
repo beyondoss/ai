@@ -1,7 +1,7 @@
 //! **One budget for every answer gathered whole before it is sent** (a logs document, a range of a job's output).
 //!
 //! A request takes the most its answer can be before anything of it exists: before anything is read, or, for a
-//! count, whose read makes nothing of the answer and has its own cap, once it is counted ([`place`]). It gives back
+//! count, whose read makes nothing of the answer and has its own cap, once it is counted ([`counting`]). It gives back
 //! what it did not need as soon as the size is known, and holds the rest until the bytes have left execd. With none
 //! to take within the time a search waits for its turn, it is told what a search is told then. A client that takes nothing for
 //! [`body_idle`](super::files::body_idle) is cut off and its bytes come back (`tests/answer_budget.rs`).
@@ -45,11 +45,15 @@ fn free() -> &'static Semaphore {
 }
 
 static SEARCHING: Semaphore = Semaphore::const_new(SEARCHES);
+/// One count at a time holds what it counts with and the result it makes of that: so the bound of one
+/// (`logs-query`'s, `tests/memory.rs` there) is the bound of all.
+static COUNTING: Semaphore = Semaphore::const_new(1);
 
 /// Room taken from the budget for one answer.
 pub(super) struct Room {
     held: Option<SemaphorePermit<'static>>,
-    searching: Option<SemaphorePermit<'static>>,
+    /// A search's place, or the count's: given back when the answer is made.
+    place: Option<SemaphorePermit<'static>>,
 }
 
 impl Room {
@@ -57,7 +61,7 @@ impl Room {
     pub(super) fn none() -> Self {
         Self {
             held: None,
-            searching: None,
+            place: None,
         }
     }
 }
@@ -71,20 +75,20 @@ fn patience() -> Duration {
     knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis)
 }
 
-/// A search's place and no room yet: for a count, which takes its room ([`Room::take`]) when it has counted, so
-/// that the budget is others' while it reads. No more counts run at once than there are places.
-pub(super) async fn place() -> Result<Room, ApiError> {
+/// The count's place and no room yet: a count takes its room ([`Room::take`]) when it has counted, so that the
+/// budget is others' while it reads. One request counts at a time; one that waits holds nothing.
+pub(super) async fn counting() -> Result<Room, ApiError> {
     if cfg!(feature = "mut_answers_unbudgeted") {
         return Ok(Room::none());
     }
-    let searching = tokio::time::timeout(patience(), SEARCHING.acquire())
+    let place = tokio::time::timeout(patience(), COUNTING.acquire())
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or_else(busy)?;
     Ok(Room {
         held: None,
-        searching: Some(searching),
+        place: Some(place),
     })
 }
 
@@ -111,7 +115,7 @@ pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
         return Ok(Room::none());
     }
     let taking = async {
-        let searching = if search {
+        let place = if search {
             Some(SEARCHING.acquire().await.ok()?)
         } else {
             None
@@ -119,7 +123,7 @@ pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
         let held = free().acquire_many(kib.min(budget())).await.ok()?;
         Some(Room {
             held: Some(held),
-            searching,
+            place,
         })
     };
     tokio::time::timeout(patience(), taking)
@@ -148,8 +152,8 @@ impl AsRef<[u8]> for Held {
 pub(super) fn send(call: &Call, mut body: Vec<u8>, start: usize, room: Room) -> Resp {
     body.shrink_to_fit();
     let len = body.len() - start;
-    // The turn's place is for reading; what is held from here is the answer's own size.
-    drop(room.searching);
+    // The place is for reading and making the answer; what is held from here is the answer's own size.
+    drop(room.place);
     let mut held = room.held;
     if let Some(all) = &mut held {
         let spare = all

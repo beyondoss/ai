@@ -56,8 +56,8 @@ pub(crate) async fn serve(call: Call, op: Op) -> Resp {
 /// What a read's lines are counted into. An enum, not a type parameter of the sink: each sink type is a copy of
 /// the whole reader in the binary.
 enum Counts {
-    Fields(FieldCatalog),
-    Chart(Aggregator),
+    Fields(Box<FieldCatalog>),
+    Chart(Box<Aggregator>),
 }
 
 impl Counts {
@@ -91,7 +91,7 @@ pub(super) struct Tally {
     /// The time of the newest line counted, and of the newest output dropped before it could be: 0 for none.
     until: u64,
     reaches_from: u64,
-    /// The place its read holds ([`held`]), here so that it is held while the reader's task runs.
+    /// The place its count holds ([`held`]), here so that it is held while the reader's task runs.
     room: Option<held::Room>,
     /// Line bytes since the last hand.
     pending: usize,
@@ -196,9 +196,9 @@ async fn count(
     into: Counts,
 ) -> Result<(Counts, Counted, held::Room), ApiError> {
     let mut reader = reader(call, query)?;
-    // A count takes the searches' turn, so it takes their place as a search does. Its room it takes when it has
-    // counted ([`take`]): nothing of the answer exists before.
-    let place = held::place().await?;
+    // The one count's place, held until the answer is made. Its room it takes when it has counted ([`take`]):
+    // nothing of the answer exists before.
+    let place = held::counting().await?;
     reader.count(TURNS);
     let sink = gather(reader, false, |caller| {
         Gathered::Count(Box::new(Tally {
@@ -284,7 +284,7 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
         cursor: text("cursor"),
         ..LogsQuery::default()
     };
-    let into = Counts::Fields(FieldCatalog::default());
+    let into = Counts::Fields(Box::default());
     let (into, counted, mut room) = count(call, query, into).await?;
     let found = match into {
         Counts::Fields(catalog) => Some(catalog.finish()),
@@ -448,7 +448,8 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
         cursor,
         ..LogsQuery::default()
     };
-    let (into, mut counted, mut room) = count(&call, query, Counts::Chart(aggregator)).await?;
+    let (into, mut counted, mut room) =
+        count(&call, query, Counts::Chart(Box::new(aggregator))).await?;
     counted.rest = counted.rest.map(|c| format!("{window}{c}"));
     let found = match into {
         Counts::Chart(a) => Some(a.finish()),

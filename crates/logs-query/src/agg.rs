@@ -2,18 +2,19 @@
 //! (`POST /v1/logs/aggregations`). The caller feeds it the lines its query matched.
 //!
 //! What it holds is bounded whatever it is fed: at most [`MAX_GROUPS`] groups and [`MAX_CELLS`]
-//! cells, and between all of them [`MAX_ENTRIES`] distinct values and [`MAX_BINS`] percentile
-//! counters (plus what one value adds past that). Percentiles are `sketches-ddsketch`'s.
+//! cells of 16 bytes, and between all of them [`MAX_ENTRIES`] distinct values and [`MAX_POINTS`]
+//! percentile points, each set in one table of 8 bytes a slot. Percentiles are a DDSketch's, with
+//! `sketches-ddsketch`'s mapping of a value to its bin, but kept as the bins that were hit alone.
 
-use std::collections::HashSet;
 use std::fmt;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher as _, RandomState};
 
-use sketches_ddsketch::{Config, DDSketch};
+use sketches_ddsketch::Config;
 
 use crate::fields::{Doc, Table};
 use crate::level::{LEVEL_KEYS, MESSAGE_KEYS};
 use crate::record::{Meta, clean};
+use crate::slots::Slots;
 use crate::tree::Tree;
 
 pub const MAX_GROUPS: usize = 50;
@@ -21,9 +22,8 @@ pub const MAX_GROUPS: usize = 50;
 pub const MAX_CELLS: usize = 100_000;
 pub const MAX_BUCKETS: usize = 1500;
 pub const MAX_ENTRIES: usize = 100_000;
-/// Percentile counters, 8 bytes each. A sketch takes them 128 at a time, one for each 2% step
-/// between the least and the greatest value it has seen.
-pub const MAX_BINS: usize = 1 << 19;
+/// Percentile points: one for each cell and each 2% step of value the cell has seen.
+pub const MAX_POINTS: usize = 200_000;
 pub const MAX_CALCULATIONS: usize = 8;
 pub const MAX_BREAKDOWNS: usize = 4;
 /// A group's value is kept up to this many bytes.
@@ -32,9 +32,13 @@ pub const GROUP_BYTES: usize = 256;
 const ERROR: f64 = 0.01;
 /// Magnitudes up to this count as 0 in a percentile.
 const ZERO: f64 = 1e-9;
-/// The most counters a sketch may take for one sign: more than lie between [`ZERO`] and the
-/// greatest number there is, so it never folds values together.
+/// More bins than lie between [`ZERO`] and the greatest number there is: the mapping folds none together.
 const SKETCH_BINS: u32 = 40_000;
+/// A point's word is its cell, its bin's place in order, and how many values are in it: these are their bits.
+const COUNT_BITS: u32 = 29;
+const ORDER_BITS: u32 = 18;
+/// Added to a bin's key so that the least there is, that of [`ZERO`], is above nothing.
+const KEY_SHIFT: i64 = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -179,12 +183,54 @@ pub struct AggResult {
     pub capped: Capped,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Cell {
+    /// Lines, or the values a calculation took, or its distinct ones.
     count: u64,
     value: f64,
-    seen: HashSet<u64>,
-    sketch: Option<Box<DDSketch>>,
+}
+
+/// A value's place among the bins of one cell, ascending as values do: negatives by falling magnitude, then zero,
+/// then positives.
+fn order_of(mapping: &Config, v: f64) -> u64 {
+    let key = |v: f64| (i64::from(mapping.key(v)) + KEY_SHIFT).clamp(0, 0xffff) as u64;
+    if v > ZERO {
+        (2 << 16) | key(v)
+    } else if v < -ZERO {
+        0xffff - key(-v)
+    } else {
+        1 << 16
+    }
+}
+
+/// The value a bin stands for.
+fn value_of(mapping: &Config, order: u64) -> f64 {
+    let value = |key: u64| mapping.value((key as i64 - KEY_SHIFT) as i32);
+    match order >> 16 {
+        0 => -value(0xffff - (order & 0xffff)),
+        1 => 0.0,
+        _ => value(order & 0xffff),
+    }
+}
+
+/// The `q`th quantile of one cell's points, in order of value; 0 where there is none.
+fn quantile(mapping: &Config, points: &[u64], q: f64) -> f64 {
+    let count = |word: &u64| word & ((1 << COUNT_BITS) - 1);
+    let total: u64 = points.iter().map(count).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let rank = (q * (total as f64 - 1.0)) as u64;
+    let mut seen = 0;
+    points
+        .iter()
+        .find(|&word| {
+            seen += count(word);
+            seen > rank
+        })
+        .map_or(0.0, |word| {
+            value_of(mapping, (word >> COUNT_BITS) & ((1 << ORDER_BITS) - 1))
+        })
 }
 
 pub struct Aggregator {
@@ -195,10 +241,13 @@ pub struct Aggregator {
     /// Where in `cells` a group is, by its values.
     groups: Table<usize, Vec<String>>,
     /// Per group: its cells, `calculations × buckets`.
-    cells: Vec<Vec<Cell>>,
-    entries: usize,
-    /// Percentile counters held.
-    bins: usize,
+    cells: Vec<Box<[Cell]>>,
+    /// Hashes of a cell and a value it has seen, for the distinct counts.
+    distinct: Slots,
+    hasher: RandomState,
+    /// The percentile points ([`COUNT_BITS`]).
+    points: Slots,
+    mapping: Config,
     capped: Capped,
     /// The members of a line's object the chart reads; `None` for a chart that reads none, whose lines are not
     /// parsed.
@@ -278,8 +327,10 @@ impl Aggregator {
             buckets: buckets as usize,
             groups: Table::default(),
             cells: Vec::new(),
-            entries: 0,
-            bins: 0,
+            distinct: Slots::default(),
+            hasher: RandomState::new(),
+            points: Slots::default(),
+            mapping: Config::new(ERROR, SKETCH_BINS, ZERO),
             capped: Capped::default(),
         })
     }
@@ -356,7 +407,7 @@ impl Aggregator {
             None if self.cells.len() < room => {
                 self.groups.insert(self.key.clone(), self.cells.len());
                 self.cells
-                    .push((0..width).map(|_| Cell::default()).collect());
+                    .push(vec![Cell::default(); width].into_boxed_slice());
                 self.cells.len() - 1
             }
             None => {
@@ -368,25 +419,25 @@ impl Aggregator {
             return;
         };
         for (i, calc) in self.request.calculations.iter().enumerate() {
-            let Some(cell) = cells.get_mut(i * self.buckets + slot) else {
+            let at = i * self.buckets + slot;
+            let Some(cell) = cells.get_mut(at) else {
                 continue;
             };
+            // Which cell of the chart this is, for what all cells keep in one table.
+            let id = (place * width + at) as u64;
             let field = calc.field.as_deref().unwrap_or_default();
             match calc.op {
                 Op::Count => cell.count += 1,
                 Op::CountDistinct => {
-                    let hash = |value: &str| {
-                        let mut h = DefaultHasher::new();
-                        value.hash(&mut h);
-                        h.finish()
-                    };
+                    let hasher = &self.hasher;
+                    let hash = |value: &str| hasher.hash_one((id, value)).max(1);
                     let Some(h) = doc.value(field, &mut self.number, hash) else {
                         continue;
                     };
-                    if !cell.seen.contains(&h) {
-                        if self.entries < MAX_ENTRIES {
-                            cell.seen.insert(h);
-                            self.entries += 1;
+                    if self.distinct.get_mut(h, 0).is_none() {
+                        if self.distinct.len() < MAX_ENTRIES {
+                            self.distinct.insert(h, 0);
+                            cell.count += 1;
                         } else {
                             self.capped.entries = true;
                         }
@@ -397,16 +448,20 @@ impl Aggregator {
                         continue;
                     };
                     if op.quantile().is_some() {
-                        if self.bins >= MAX_BINS {
+                        if self.points.len() >= MAX_POINTS {
                             self.capped.entries = true;
                             continue;
                         }
-                        let sketch = cell.sketch.get_or_insert_with(|| {
-                            Box::new(DDSketch::new(Config::new(ERROR, SKETCH_BINS, ZERO)))
-                        });
-                        let had = sketch.length();
-                        sketch.add(v);
-                        self.bins += sketch.length() - had;
+                        let key = (id << ORDER_BITS) | order_of(&self.mapping, v);
+                        match self.points.get_mut(key, COUNT_BITS) {
+                            Some(word)
+                                if *word & ((1 << COUNT_BITS) - 1) < (1 << COUNT_BITS) - 1 =>
+                            {
+                                *word += 1;
+                            }
+                            Some(_) => {}
+                            None => self.points.insert((key << COUNT_BITS) | 1, COUNT_BITS),
+                        }
                     } else if cell.count == 0 {
                         cell.value = v;
                     } else {
@@ -432,24 +487,36 @@ impl Aggregator {
             .into_iter()
             .map(|(key, place)| {
                 let cells = cells.get_mut(place).map(std::mem::take);
-                (key, cells.unwrap_or_default())
+                (key, place, cells.unwrap_or_default())
             })
             .collect();
         groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if groups.is_empty() {
-            groups.push((
-                vec![String::new(); self.request.breakdowns.len()],
-                Vec::new(),
-            ));
+            let none = vec![String::new(); self.request.breakdowns.len()];
+            groups.push((none, 0, Box::default()));
         }
+        // A point's cell is its high bits: in order, each cell's points are one run, by value.
+        let points = self.points.into_sorted();
+        let width = self.request.calculations.len() * self.buckets;
+        let of_cell = |id: usize| {
+            let cell = |word: &u64| (word >> (COUNT_BITS + ORDER_BITS)) as usize;
+            let from = points.partition_point(|w| cell(w) < id);
+            let to = points.partition_point(|w| cell(w) <= id);
+            points.get(from..to).unwrap_or_default()
+        };
         let mut series = Vec::with_capacity(groups.len() * self.request.calculations.len());
         for (i, calc) in self.request.calculations.iter().enumerate() {
-            for (key, cells) in &groups {
+            for (key, place, cells) in &groups {
                 let values: Vec<f64> = (0..self.buckets)
                     .map(|slot| {
-                        cells
-                            .get(i * self.buckets + slot)
-                            .map_or(0.0, |c| read(calc.op, c))
+                        let at = i * self.buckets + slot;
+                        let Some(cell) = cells.get(at) else {
+                            return 0.0;
+                        };
+                        match calc.op.quantile() {
+                            Some(q) => quantile(&self.mapping, of_cell(place * width + at), q),
+                            None => read(calc.op, cell),
+                        }
                     })
                     .collect();
                 let total = matches!(calc.op, Op::Count | Op::Sum).then(|| values.iter().sum());
@@ -476,17 +543,12 @@ impl Aggregator {
     }
 }
 
+/// A calculation that is not a percentile, of one cell.
 fn read(op: Op, cell: &Cell) -> f64 {
     match op {
-        Op::Count => cell.count as f64,
-        Op::CountDistinct => cell.seen.len() as f64,
+        Op::Count | Op::CountDistinct => cell.count as f64,
         Op::Sum | Op::Max | Op::Min => cell.value,
         Op::Avg if cell.count > 0 => cell.value / cell.count as f64,
-        Op::Avg => 0.0,
-        op => op
-            .quantile()
-            .zip(cell.sketch.as_ref())
-            .and_then(|(q, sketch)| sketch.quantile(q).ok().flatten())
-            .unwrap_or(0.0),
+        _ => 0.0,
     }
 }
