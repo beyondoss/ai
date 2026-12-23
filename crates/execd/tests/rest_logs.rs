@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::Execd;
+use support::contract::is_a;
 use support::http::post;
 use support::points::Points;
 use support::rest::{Rest, assert_error, assert_error_with};
@@ -1097,4 +1098,142 @@ async fn the_rest_of_a_cut_line_is_not_given_after_a_resume() {
     read_on(&get(&rest, &format!("scope=s&cursor={cursor}")).await);
     assert_eq!(stderr, ["whole"]);
     kill_job(a, "lap").await;
+}
+
+/// `real` is a `name` as the document has it, and the document is exact about it: each member it has is typed, so
+/// no other shape passes in its place, no member it does not list is allowed, and each of `always` is required.
+fn exact(name: &str, real: &Value, always: &[&str]) {
+    assert!(is_a(name, real), "not a {name}: {real}");
+    for member in real.as_object().unwrap().keys() {
+        let mut wrong = real.clone();
+        wrong[member] = json!([{}]);
+        assert!(
+            !is_a(name, &wrong),
+            "{name} takes anything as `{member}`: {real}"
+        );
+    }
+    let mut more = real.clone();
+    more["unlisted"] = json!(1);
+    assert!(
+        !is_a(name, &more),
+        "{name} takes a member it does not list: {real}"
+    );
+    for member in always {
+        let mut less = real.clone();
+        assert!(
+            less.as_object_mut().unwrap().remove(*member).is_some(),
+            "no `{member}`: {real}"
+        );
+        // With nothing left it is the heartbeat, which is a frame.
+        if less != json!({}) {
+            assert!(!is_a(name, &less), "{name} does without `{member}`: {real}");
+        }
+    }
+}
+
+/// What an entry of each type always has.
+fn always(entry: &Value) -> &'static [&'static str] {
+    match entry["type"].as_str().unwrap() {
+        "line" => &["type", "t", "job", "run", "stream", "offset", "line"],
+        "exited" => &["type", "t", "job", "run", "code"],
+        "started" | "gap" => &["type", "t", "job", "run"],
+        other => panic!("an entry of an unknown type: {other}"),
+    }
+}
+
+/// The frames of a follow up to the first that `last` takes.
+async fn frames(rest: &Rest, query: &str, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let beat = [("keepalive-ping-interval", "1")];
+    let mut stream = rest
+        .open("GET", &format!("/v1/logs?follow=true&{query}"), &beat, b"")
+        .await;
+    assert_eq!(stream.status, 200);
+    let mut got = Vec::new();
+    loop {
+        let frame = stream.next(Duration::from_secs(30)).await.expect("open");
+        let done = last(&frame);
+        got.push(frame);
+        if done {
+            return got;
+        }
+    }
+}
+
+/// Every type of entry and every kind of frame, as execd writes them, against `LogEntry` and `LogsFrame`.
+#[tokio::test]
+async fn every_entry_and_frame_is_as_the_document_says() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(a, None);
+    // A JSON line with a level and a message, a line over 64 KiB (given in parts) and one over 1 MiB (a search
+    // leaves it out), an exit code and a signal.
+    let script = r#"echo before; echo '{"level":"warn","msg":"hi"}'; echo after >&2;
+        head -c 70000 /dev/zero | tr '\0' x; echo; head -c 2000000 /dev/zero | tr '\0' y; echo; exit 3"#;
+    start_in(a, "s", "web", script).await;
+    start_in(a, "s", "shot", "kill -TERM $$").await;
+    // More than is kept: a gap.
+    let flood = "awk 'BEGIN{p=sprintf(\"%85s\",\"\");for(i=1;i<=150000;i++)print i p}'";
+    start_in(a, "s", "flood", flood).await;
+    ended(a, "s", &["web", "shot", "flood"]).await;
+
+    let mut entries = Vec::new();
+    for q in [
+        "scope=s&job=web&job=shot&since=1h",
+        "scope=s&job=web&since=1h&query=level%3Awarn&context=1",
+        "scope=s&job=flood&limit=5",
+    ] {
+        let doc = get(&rest, q).await;
+        entries.extend(doc["entries"].as_array().unwrap().clone());
+    }
+    for kind in ["line", "started", "exited", "gap"] {
+        assert!(entries.iter().any(|e| e["type"] == kind), "no {kind} entry");
+    }
+    for member in ["level", "message", "match", "partial", "signal", "bytes"] {
+        assert!(
+            entries.iter().any(|e| !e[member].is_null()),
+            "no entry with {member}"
+        );
+    }
+    for e in &entries {
+        exact("LogEntry", e, always(e));
+        exact("LogsFrame", e, always(e));
+    }
+
+    // A tail's first cursor frame says `before`; a heartbeat comes when there is nothing to say; a range that is
+    // over says `end`; a search says what it left out.
+    let mut got = frames(&rest, "scope=s&job=web&tail=3", |f| *f == json!({})).await;
+    got.extend(
+        frames(&rest, "scope=s&job=web&since=1h&until=0s", |f| {
+            f["end"] == true
+        })
+        .await,
+    );
+    got.extend(
+        frames(
+            &rest,
+            "scope=s&job=web&since=1h&until=0s&query=before",
+            |f| f["end"] == true,
+        )
+        .await,
+    );
+    points.fail("ring.read", nix::libc::EIO);
+    got.extend(frames(&rest, "scope=s&job=web&since=1h", |f| !f["error"].is_null()).await);
+    for member in ["before", "end", "skipped_long_lines", "code"] {
+        assert!(
+            got.iter().any(|f| f.get(member).is_some()),
+            "no frame with {member}"
+        );
+    }
+    for f in &got {
+        if !f["type"].is_null() {
+            exact("LogsFrame", f, always(f));
+        } else if !f["cursor"].is_null() {
+            exact("LogsFrame", f, &["cursor"]);
+        } else if !f["error"].is_null() {
+            exact("LogsFrame", f, &["error"]);
+        } else {
+            exact("LogsFrame", f, &[]);
+        }
+    }
 }
