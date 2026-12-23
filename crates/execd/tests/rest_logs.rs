@@ -246,6 +246,25 @@ async fn filters_and_scope_isolate_exactly() {
     assert_eq!(lines_of(&next).len(), 2, "{next}");
 }
 
+/// P10: a long poll far behind answers what the same read without `follow_ms` does, `more` included, never just
+/// its first batch with `more: false`.
+#[tokio::test]
+async fn follow_ms_far_behind_answers_as_a_read_without_it() {
+    let (_execd, rest, a) = rig();
+    start_in(a, "s", "api", &counted("api", 5000, false)).await;
+    ended(a, "s", &["api"]).await;
+    let cursor = get(&rest, "scope=s&limit=1").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let q = format!("scope=s&cursor={cursor}");
+    let plain = get(&rest, &q).await;
+    let polled = get(&rest, &format!("{q}&follow_ms=5000")).await;
+    assert_eq!(plain["more"], true);
+    assert_eq!(lines_of(&polled).len(), lines_of(&plain).len());
+    assert_eq!(polled, plain);
+}
+
 /// `follow_ms` is a long poll: it answers with the first line, and with nothing it waits and gives the cursor back.
 #[tokio::test]
 async fn follow_ms_waits_for_the_next_line() {
