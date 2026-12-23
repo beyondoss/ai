@@ -430,15 +430,6 @@ impl Src {
         }
     }
 
-    /// [`Src::announce_gap`], timed by what the windows read said.
-    fn announce_gap_at_marks(&mut self, closed: u64) {
-        let (born, marks) = (self.born, std::mem::take(&mut self.marks));
-        self.announce_gap(closed, |at| {
-            item_time(marks.time_at(at).unwrap_or(born), born)
-        });
-        self.marks = marks;
-    }
-
     /// Whether a page back still has lines of its matches' context to read past its end.
     pub(super) fn owes_context(&self, context: u64) -> bool {
         (0..2).any(|s| {
@@ -590,7 +581,7 @@ impl Src {
             Cursor::Gap { next, .. } => out = self.lapped(w, out, next).await?,
             // A cursor past the end was refused at the open; the output never shrinks, so this is a job that restarted
             // from nothing. Begin at what it has.
-            Cursor::Ahead => self.rewind(base, self.born),
+            Cursor::Ahead => self.rewind(base, line_key(&self.marks, self.born, base).time),
         }
         let mut progressed = false;
         let stop = end.min(self.until);
@@ -671,7 +662,9 @@ impl Src {
 
     /// Bytes this reader had not read are gone, and the output goes on at `next`.
     async fn lapped(&mut self, w: &Want, out: Guard, next: u64) -> Result<Guard, String> {
-        let (out, starts) = output::line_starts(out, next).await;
+        let Some((out, starts)) = output::line_starts(out, next).await else {
+            return Err(self.unread());
+        };
         let starts = starts.map_err(|_| self.unread())?;
         self.evict(w, next, starts);
         Ok(out)
@@ -746,7 +739,9 @@ impl Src {
             let upto = output::Upto::of(&locked(&self.cell));
             let base = locked(&self.cell).out_base;
             if first {
-                let (guard, at) = output::since(out, upto, since).await;
+                let Some((guard, at)) = output::since(out, upto, since).await else {
+                    return Err(self.unread());
+                };
                 out = guard;
                 let at = at.map_err(|_| self.unread())?.min(upto.end);
                 // At or before what is held: read from the start, where a dropped byte is a gap.
@@ -768,7 +763,9 @@ impl Src {
                     after_newline[s] = Some(a + i as u64 + 1);
                 }
             });
-            let (out, starts) = output::line_starts(out, lo).await;
+            let Some((out, starts)) = output::line_starts(out, lo).await else {
+                return Err(self.unread());
+            };
             let starts = starts.map_err(|_| self.unread())?;
             for (s, (from, done)) in from.iter_mut().zip(&mut done).enumerate() {
                 if *done {
@@ -887,7 +884,7 @@ impl Src {
         let mut dropped = [false; 2];
         // Parts held back to be judged may begin before the one closed first.
         if let Some(first) = parts.iter().map(|p| p.start).min() {
-            self.announce_gap_at_marks(first);
+            self.announce_read_gap(first);
         }
         for p in parts {
             let s = p.stream;
@@ -950,12 +947,22 @@ impl Src {
         Ok(out)
     }
 
+    /// [`Self::announce_gap`], at the time the record read there says.
+    fn announce_read_gap(&mut self, closed: u64) {
+        let marks = std::mem::take(&mut self.marks);
+        let born = self.born;
+        self.announce_gap(closed, |at| {
+            item_time(marks.time_at(at).unwrap_or(born), born)
+        });
+        self.marks = marks;
+    }
+
     /// A line a search leaves out, at its first part: queued in its place, to be counted as the merge passes it, so
     /// a cursor taken before then reads it again and one taken after is past it. Context does not reach across it.
     fn skip_line(&mut self, p: Part) {
         let (s, start) = (p.stream, p.start);
         let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
-        self.announce_gap_at_marks(start);
+        self.announce_read_gap(start);
         let l = Ln {
             stream: s,
             skipped: true,
@@ -1004,7 +1011,7 @@ impl Src {
     fn close(&mut self, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
         let (s, start) = (p.stream, p.start);
         let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
-        self.announce_gap_at_marks(start);
+        self.announce_read_gap(start);
         let (judged, said) = match judged {
             Some((matched, said)) => (Some(matched), Some(said)),
             None => (None, None),

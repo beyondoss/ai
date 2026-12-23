@@ -232,7 +232,9 @@ pub(super) async fn window(
             // Only what is at the base is known to start a line; past it a scan finds a newline first.
             let mut starts = [false; 2];
             if lo == base {
-                let (guard, known) = output::line_starts(out, lo).await;
+                let (guard, known) = output::line_starts(out, lo)
+                    .await
+                    .ok_or_else(|| src.unread())?;
                 out = guard;
                 starts = known.map_err(|_| src.unread())?;
             }
@@ -280,7 +282,9 @@ pub(super) async fn window(
                 )
                 .await?;
             }
-            let (guard, at_end) = output::line_starts(out, end).await;
+            let (guard, at_end) = output::line_starts(out, end)
+                .await
+                .ok_or_else(|| src.unread())?;
             out = guard;
             let at_end = at_end.map_err(|_| src.unread())?;
             for (s, top) in tops.iter_mut().enumerate() {
@@ -336,7 +340,7 @@ pub(super) async fn window(
             return Ok(None);
         }
         let next = window.from + window.data.len() as u64;
-        let opened = open.iter().flatten().map(|o| o.start);
+        let opened = open.iter().flatten().flat_map(|o| [o.start, o.line]);
         let keep: Vec<u64> = opened.chain(first).chain([lo]).collect();
         marks.take(keep, window.marks);
         pieces(
@@ -475,11 +479,12 @@ impl Reader {
                 // No line at or past the end's time is in: the scan begins where those do.
                 let upto = output::Upto { end, ended: sealed };
                 let out = output.clone().lock_owned().await;
-                let past = output::since(out, upto, ceil.time.saturating_add(1))
-                    .await
-                    .1;
+                let past = output::since(out, upto, ceil.time.saturating_add(1)).await;
                 // Refused: the scan begins at the end, and says the error there.
-                top = past.map_or(end, |past| past.clamp(base, end));
+                top = match past {
+                    Some((_, Ok(past))) => past.clamp(base, end),
+                    _ => end,
+                };
             }
             at.push((top, SCAN, [None; 2]));
             if (end > base || !sealed) && !given(&bound, &self.span.floor) {

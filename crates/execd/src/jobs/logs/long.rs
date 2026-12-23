@@ -81,7 +81,7 @@ pub(super) async fn judge(
         lost: line < bounds(&locked(cell)).0,
     };
     let mut at = line.max(bounds(&locked(cell)).0);
-    // When the line's first byte held was read.
+    // When the line's first byte was read.
     let mut time = None;
     loop {
         if whole.ended || whole.text.len() as u64 > LINE_MAX {
@@ -99,7 +99,7 @@ pub(super) async fn judge(
             return Err(());
         };
         out = guard;
-        time = time.or(window.marks.time_at(at));
+        time = time.or(window.marks.time_at(line));
         let output::Window {
             from,
             data,

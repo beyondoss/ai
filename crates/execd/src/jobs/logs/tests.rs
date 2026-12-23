@@ -1420,13 +1420,14 @@ async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
     let ctx = ctx();
     let mut job = named_job("m");
     job.retain = 256 * 1024;
+    job.output = Default::default();
     (job.out_base, job.out_end) = (0, 0);
     let cell: JobCell = Arc::new(Mutex::new(job));
     locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
     let push = |text: String| {
         let mut j = locked(&cell);
-        let at = j.out_end;
-        j.push_at(text.as_bytes(), false, 2_000_000_000 + at * 2_000_000);
+        let ns = 2_000_000_000 + j.out_end * 2_000_000;
+        j.push_at(text.as_bytes(), false, ns);
     };
     let long = 200_000u64;
     push(format!("{}\n", "x".repeat(long as usize)));

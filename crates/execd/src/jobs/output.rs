@@ -74,17 +74,74 @@ const NEAR: u64 = 8 * 1024;
 const PLACES: usize = 40;
 
 /// What reads of a job's log have found, so that the next need not look for it again: records to begin at,
-/// ascending by offset, and, while the job runs, its newest segment held open. Under a lock of its own, taken
-/// for a lookup and never across I/O.
+/// ascending by offset, and, while the job runs and is read, its newest segment held open. Under a lock of its
+/// own, taken for a lookup and never across I/O.
 #[derive(Default)]
 struct Warm {
     hints: Vec<Hint>,
     held: Option<Held>,
+    /// Somebody read since the follower's last look.
+    read: bool,
+    /// The job writes no more, or is being removed: nothing is held again.
+    ended: bool,
+}
+
+/// The most outputs that hold a segment open at once, whatever the jobs and readers. Past it, the one that was
+/// given its segment longest ago lets go, and its next read opens it again.
+const HELD_MAX: usize = if cfg!(feature = "mut_log_held_unbounded") {
+    usize::MAX
+} else {
+    16
+};
+
+/// Who holds a segment, the longest first.
+static HOLDERS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Warm>>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Keep `held` open for the next read of the same output, unless its job has ended.
+fn hold(places: &Places, held: Held) {
+    {
+        let mut warm = locked(places);
+        if warm.ended && !cfg!(feature = "mut_log_held_unbounded") {
+            return;
+        }
+        warm.held = Some(held);
+        warm.read = true;
+    }
+    // Never a `Warm`'s lock held while this one is taken.
+    let mut holders = locked(&HOLDERS);
+    holders.retain(|h| {
+        h.upgrade()
+            .is_some_and(|other| !Arc::ptr_eq(&other, places))
+    });
+    holders.push(Arc::downgrade(places));
+    while holders.len() > HELD_MAX {
+        if let Some(oldest) = holders.remove(0).upgrade() {
+            locked(&oldest).held = None;
+        }
+    }
 }
 
 type Places = Arc<std::sync::Mutex<Warm>>;
 
 impl Warm {
+    /// The follower looked, and stands at `place`. A segment nobody read since the last look, or that is no
+    /// longer the newest, is let go of: retention may delete it, and its disk must come back.
+    fn looked(&mut self, place: Option<Place>) {
+        let at = place.and_then(|p| p.hint()).map(|h| h.number);
+        if !std::mem::take(&mut self.read)
+            || self.held.as_ref().is_some_and(|h| Some(h.number) != at)
+        {
+            self.held = None;
+        }
+    }
+
+    /// The job writes no more.
+    fn end(&mut self) {
+        self.ended = true;
+        self.held = None;
+    }
+
     /// The last record kept at or before `off`.
     fn near(&self, off: u64) -> Option<Hint> {
         let i = self.hints.partition_point(|h| h.off <= off);
@@ -227,19 +284,20 @@ fn read_log(
         Some(p) => reader.follow(&at.dir, p)?,
         None => reader.open(&at.dir, || Ok(upto.ended.then_some(upto.end)))?,
     };
-    let newest = log.newest_held().filter(|_| !upto.ended);
     let from = at_place.unwrap_or_else(|| match near {
         Some(h) => Place::seeded(offset, h),
         None => offset.into(),
     });
+    let newest = log.newest_held().filter(|_| !upto.ended);
     let mut cursor = log.read(from);
     let mut passed = Vec::new();
     let whole = gather(&mut cursor, upto, max, &mut w, &mut passed)?;
     *place = whole.then(|| cursor.place());
     let mut warm = locked(&at.warm);
     passed.into_iter().for_each(|h| warm.note(h));
-    if newest.is_some() {
-        warm.held = newest;
+    drop(warm);
+    if let Some(held) = newest {
+        hold(&at.warm, held);
     }
     Ok(w)
 }
@@ -344,7 +402,8 @@ fn read_held(
         return None;
     }
     let (held, from) = {
-        let warm = locked(&at.warm);
+        let mut warm = locked(&at.warm);
+        warm.read = true;
         let held = warm.held.clone()?;
         let here = |h: &Hint| h.number == held.number && h.off <= offset;
         let from = match place.filter(|p| p.off == offset && p.hint().is_some_and(|h| here(&h))) {
@@ -371,7 +430,13 @@ fn read_held(
     })
 }
 
-/// [`read_log`] off the runtime, holding the output's lock, which is handed back. `None`: it panicked.
+/// No place or no thread for a read: it fails as one the disk refused does.
+fn no_reader() -> std::io::Error {
+    std::io::Error::other("no reader is free")
+}
+
+/// [`read_log`] on a reader thread ([`reads`]), holding the output's lock, which is handed back. `None`: it
+/// panicked.
 pub(crate) async fn read_checked(
     out: Guard,
     upto: Upto,
@@ -412,52 +477,47 @@ pub(crate) async fn window(
     .unwrap_or_else(|_| Some((Err(no_reader()), None)))
 }
 
-/// No place or no thread for a read: it fails as one the disk refused does.
-fn no_reader() -> std::io::Error {
-    std::io::Error::other("no reader is free")
-}
+/// What a question of the log answered, and the lock it was asked under; `None`: the thread that had both
+/// panicked.
+type Answered<T> = Option<(Guard, std::io::Result<T>)>;
 
-/// A question of the log that reads no window, off the runtime. A panic is a refusal.
+/// A question of the log that reads no window, on a reader thread.
 async fn ask<T: Send + 'static>(
     out: Guard,
     ended: Option<u64>,
     f: impl FnOnce(&mut crate::log::read::Log<'_>, &LogAt) -> std::io::Result<T> + Send + 'static,
-) -> (Guard, std::io::Result<Option<T>>) {
+) -> Answered<Option<T>> {
     let at = out.log();
-    let answer = reads::run((), move |()| {
+    reads::run(out, move |out| {
         let answer = at.map(|at| {
             let mut reader = Reader::new();
             let mut log = reader.open(&at.dir, || Ok(ended))?;
             f(&mut log, &at)
         });
-        Some(answer.transpose())
+        Some((out, answer.transpose()))
     })
-    .await;
-    let answer = match answer {
-        Ok(answer) => answer.unwrap_or_else(|| Err(std::io::Error::other("the read panicked"))),
-        Err(()) => Err(no_reader()),
-    };
-    (out, answer)
+    .await
+    .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
 /// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
-pub(crate) async fn line_starts(out: Guard, off: u64) -> (Guard, std::io::Result<[bool; 2]>) {
+pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<[bool; 2]> {
     let (out, answer) = ask(out, None, move |log, at| {
         let near = locked(&at.warm).near(off);
         log.line_starts_near(off, near)
     })
-    .await;
-    (out, answer.map(|a| a.unwrap_or([true; 2])))
+    .await?;
+    Some((out, answer.map(|a| a.unwrap_or([true; 2]))))
 }
 
 /// The offset from which what was read at `ns` or later can be.
-pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> (Guard, std::io::Result<u64>) {
+pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> Answered<u64> {
     let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log, _| {
         // A record says its time in microseconds: the first one at or past `ns`.
         log.first_at(ns.div_ceil(1000))
     })
-    .await;
-    (out, answer.map(|a| a.flatten().unwrap_or(upto.end)))
+    .await?;
+    Some((out, answer.map(|a| a.flatten().unwrap_or(upto.end))))
 }
 
 /// What a look at a running job's log found, kept from one to the next.
@@ -488,9 +548,6 @@ impl Look {
         // Nothing was ever written and nothing is there: a read from 0 finds that without a claim.
         let mut log = reader.follow(&at.dir, place)?;
         self.torn = log.torn();
-        if let Some(held) = log.newest_held() {
-            locked(&at.warm).held = Some(held);
-        }
         self.take_in(at, log.read(place))
     }
 
@@ -544,20 +601,23 @@ impl Look {
     }
 }
 
-/// [`Look::again`] off the runtime.
+/// [`Look::again`] on a reader thread.
 async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
-    let mut theirs = std::mem::take(look);
-    let done = proc::on_kept_thread(move || {
+    let ran = reads::run(std::mem::take(look), move |mut theirs| {
         let done = theirs.again(&at);
-        (theirs, done)
+        Some((theirs, done))
     })
     .await;
-    match done {
-        Some((theirs, done)) => {
+    match ran {
+        Ok(Some((theirs, done))) => {
             *look = theirs;
             done
         }
-        None => Err(std::io::Error::other("the read panicked")),
+        Ok(None) => Err(std::io::Error::other("the read panicked")),
+        Err(theirs) => {
+            *look = theirs;
+            Err(no_reader())
+        }
     }
 }
 
@@ -690,6 +750,7 @@ impl Follower {
             }
             done
         };
+        locked(&self.at.warm).looked(look.place);
         let moved = {
             let mut j = locked(cell);
             j.unseen &= done.is_err();
@@ -704,7 +765,7 @@ impl Follower {
     pub(crate) fn stop(&self) {
         self.done.cancel();
         // A job that will write no more holds no segment open.
-        locked(&self.at.warm).held = None;
+        locked(&self.at.warm).end();
     }
 }
 
@@ -885,7 +946,7 @@ pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
 fn delete(out: &Mutex<Output>) {
     let (spool, files) = {
         let mut o = out.blocking_lock();
-        *locked(&o.warm) = Warm::default();
+        locked(&o.warm).end();
         (o.spool.take(), o.files.clone())
     };
     let _files = files.blocking_lock();
@@ -926,7 +987,7 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
             for out in &outputs {
                 let (spool, files) = {
                     let mut o = out.lock().await;
-                    *locked(&o.warm) = Warm::default();
+                    locked(&o.warm).end();
                     (o.spool.take(), o.files.clone())
                 };
                 let _files = files.lock_owned().await;
@@ -955,7 +1016,7 @@ impl Job {
                 spool.as_fd(),
                 "test",
                 retain,
-                retain.clamp(1, crate::log::format::SEGMENT),
+                (retain / 4).clamp(1, crate::log::format::SEGMENT),
             )
             .unwrap();
             (dir, Some(writer))

@@ -1,4 +1,4 @@
-//! A read of output the disk never answers (`ring.read`, held): what it holds, and what goes on. The places and
+//! A read of output the disk never answers (`log.read`, held): what it holds, and what goes on. The places and
 //! the threads are `src/reads.rs`.
 //!
 //! ```sh
@@ -58,14 +58,22 @@ fn logs(name: &str) -> String {
     format!("/v1/logs?scope=s&job={name}&limit=100")
 }
 
+async fn held(points: &Points, n: usize) {
+    points
+        .until("the reads to be held", |p| p.held("log.read") == n)
+        .await;
+}
+
 /// Start reading `name`'s output and hold the disk read it makes; every later read of the disk goes through.
 async fn hang(points: &Points, a: SocketAddr, name: &'static str) -> tokio::task::JoinHandle<()> {
-    points.hold("ring.read");
+    // A running job's own follower reads its log too: once it has, only this read is left to arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    points.hold("log.read");
     let read = tokio::spawn(async move {
         let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
     });
-    points.reached("ring.read", 1).await;
-    points.pass_new("ring.read");
+    held(points, 1).await;
+    points.pass_new("log.read");
     read
 }
 
@@ -165,8 +173,13 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
         job(a, name, ONE_CHUNK).await;
         ended(a, name).await;
     }
-    let read = hang(&points, a, "first").await;
     let rest = Rest::new(a, None);
+    // What one such read reads of the disk.
+    let before = points.count("log.read");
+    assert_eq!(rest.call("GET", &logs("first"), &[], b"").await.status, 200);
+    let one = points.count("log.read") - before;
+    let read = hang(&points, a, "first").await;
+    let before = points.count("log.read") - 1;
     let refused = rest.call("GET", &logs("second"), &[], b"").await;
     assert_error(&refused, 500, "internal_error");
     assert!(
@@ -185,17 +198,21 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(left);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(points.count("ring.read"), 1, "a read began with no place");
-    points.release("ring.read");
-    read.await.unwrap();
     assert_eq!(
-        points.count("ring.read"),
-        1,
+        points.count("log.read"),
+        before + 1,
+        "a read began with no place"
+    );
+    points.release("log.read");
+    read.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        points.count("log.read"),
+        before + one,
         "the read its caller left was begun"
     );
     let again = rest.call("GET", &logs("second"), &[], b"").await;
     assert_eq!(again.status, 200, "{}", again.json());
-    assert_eq!(points.count("ring.read"), 2);
 }
 
 /// Every place held by a read the disk does not answer: a command runs, a running job is stopped, a further read
@@ -212,14 +229,14 @@ async fn with_every_place_hung_the_rest_goes_on() {
         ended(a, name).await;
     }
     job(a, "sleeper", "exec sleep 300").await;
-    points.hold("ring.read");
+    points.hold("log.read");
     let hung = ["first", "second"].map(|name| {
         tokio::spawn(async move {
             let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
         })
     });
-    points.reached("ring.read", 2).await;
-    points.pass_new("ring.read");
+    held(&points, 2).await;
+    points.pass_new("log.read");
     let r = post(
         a,
         &[],
@@ -254,4 +271,84 @@ async fn with_every_place_hung_the_rest_goes_on() {
         assert!(Instant::now() < deadline, "execd did not end");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The segments execd holds open.
+fn segments(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|to| to.to_string_lossy().contains("/seg."))
+        .count()
+}
+
+async fn job_op(a: SocketAddr, job: Value) -> Value {
+    let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()
+}
+
+async fn rows(a: SocketAddr) -> Vec<Value> {
+    let listed = job_op(a, json!({ "op": "list", "scope": "s" })).await;
+    listed["jobs"].as_array().cloned().unwrap()
+}
+
+/// Read every job named twice: the second read is one that can find its segment held.
+async fn read_all(a: SocketAddr, names: &[String]) {
+    for _ in 0..2 {
+        for id in names {
+            job_op(
+                a,
+                json!({ "op": "read", "scope": "s", "id": id, "offset": 0, "max": 100 }),
+            )
+            .await;
+        }
+    }
+}
+
+/// Descriptors, and the disk under them, do not grow with the programs: a finished one holds no segment however
+/// often it is read, running ones that are read hold a fixed number between them
+/// (`mut_log_held_unbounded` holds one for each), and none once they are over.
+#[tokio::test]
+async fn segments_held_open_do_not_grow_with_the_programs() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let finished: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
+    for name in &finished {
+        job(a, name, "echo done").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while rows(a).await.iter().any(|j| j["state"] != "ended") {
+        assert!(Instant::now() < deadline, "the programs did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    read_all(a, &finished).await;
+    assert_eq!(segments(execd.pid()), 0, "finished programs hold segments");
+
+    let running: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
+    for name in &running {
+        job(a, name, "echo on; exec sleep 300").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rows(a)
+        .await
+        .iter()
+        .any(|j| j["state"] != "ended" && j["outputEnd"] != 3)
+    {
+        assert!(Instant::now() < deadline, "the programs said nothing");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    read_all(a, &running).await;
+    let held = segments(execd.pid());
+    assert!((1..=16).contains(&held), "{held} segments held");
+
+    job_op(
+        a,
+        json!({ "op": "kill", "scope": "s", "ids": running, "grace_ms": 100 }),
+    )
+    .await;
+    for name in &running {
+        ended(a, name).await;
+    }
+    assert_eq!(segments(execd.pid()), 0, "ended programs hold segments");
 }

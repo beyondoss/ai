@@ -3,7 +3,7 @@
 //! that damages an ended job's newest segment; and a power cut that keeps any subset of what was not synced (nothing
 //! of a running job is).
 //!
-//! Every decision is the real kernel's: the reader's answer is `execd_log::read_log` over what it saw, a segment fed a
+//! Every decision is the real kernel's: which segment a listing leaves it with is `newest_step`, the reader's answer is `execd_log::read_log` over what it saw, a segment fed a
 //! record a slice with `next_head`, `list_again` when its newest is gone, and the writer deletes what `retire` says.
 //! The model owns the disk and the order in which the shell looks (`src/lib.rs`, "what the shell owes"): each other
 //! [`Shell`] breaks one rule of it and must turn a property red. A check that holds is equal content by construction
@@ -20,7 +20,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use execd_log::{Block, Listed, Look, Piece, list_again, next_head, read_log, retire};
+use execd_log::{
+    Block, Listed, Look, Newest, Piece, Step, list_again, newest_step, next_head, past_hole,
+    read_log, retire,
+};
 use stateright::{Checker, Model, Property};
 
 const RECORDS: u8 = 6;
@@ -64,15 +67,22 @@ enum At {
         before: u8,
         ever: u8,
     },
-    /// Listed: open the newest.
-    Newest {
-        lo: usize,
-        hi: usize,
-    },
-    /// Holding the newest: open what is below `lo`, down to the first name that is not there.
+    /// Listed: open what is below `lo`, down to the first name that is not there.
     Down {
         lo: usize,
-        hi: usize,
+        top: usize,
+    },
+    /// Looking, from the highest number listed down, for the newest that says something.
+    Newest {
+        lo: usize,
+        at: usize,
+        top: usize,
+    },
+    /// `at` was not there: looking at the newest listed again.
+    Hole {
+        lo: usize,
+        at: usize,
+        top: usize,
     },
     /// Open the first segment at or past `from`, and none past `hi`.
     Open {
@@ -115,6 +125,10 @@ struct State {
     /// The newest segment this read holds open, and the records it could be trusted for when opened.
     newest: Option<(usize, usize)>,
     broke: Option<&'static str>,
+    /// Whether the writer deleted a segment since this read first listed.
+    deleted: bool,
+    /// Whether this read's last listing named anything.
+    named_any: bool,
     gapped: bool,
     held: bool,
     outrun: bool,
@@ -206,6 +220,7 @@ fn write(s: &mut State) {
     let go = retire(&starts, offset(n + 1), LIMIT, 64);
     for &old in &held[..go] {
         s.segs[old].named = false;
+        s.deleted |= s.at != At::Idle;
         s.stable.retain(|&(seg, _)| seg != old);
     }
     // Retention, both sides of it.
@@ -237,6 +252,11 @@ fn reading(shell: Shell, s: &mut State, outrun: bool) {
         s.outrun = true;
         if !refused {
             s.broke = Some("an empty answer that looks like nothing new");
+        }
+        // With nothing deleted the next read finds the same, and the one after: never an answer. (A listing that
+        // names nothing is a client's cursor into a log that is gone: the job's end answers it.)
+        if s.named_any && !s.deleted {
+            s.broke = Some("told it was outrun with nothing deleted");
         }
     }
     let ended = match shell {
@@ -380,6 +400,8 @@ fn idle(s: &mut State) {
     s.owed = false;
     s.refused = false;
     s.listings = 0;
+    s.deleted = false;
+    s.named_any = false;
     s.newest = None;
     s.saved = None;
 }
@@ -397,6 +419,19 @@ fn record(s: &State, k: usize, i: usize) -> Look {
     match s.segs[k].recs.get(i) {
         Some(true) => Look::Seen(len(number(k, i))),
         _ => Look::Nothing,
+    }
+}
+
+/// What a look for the newest that says something finds at `k`.
+fn newest(s: &State, k: usize, refused: bool) -> Newest {
+    if refused {
+        Newest::Failed
+    } else if !s.segs[k].named {
+        Newest::Absent
+    } else if s.segs[k].head {
+        Newest::Says
+    } else {
+        Newest::Silent
     }
 }
 
@@ -442,38 +477,43 @@ impl Log {
         reading(self.shell, s, false);
     }
 
+    fn go(&self, s: &mut State, step: Step, lo: usize, at: usize, top: usize, refused: bool) {
+        match step {
+            Step::Take if refused => self.looked_failed(s, at),
+            Step::Take => {
+                s.newest = Some((at, good(&s.segs[at])));
+                s.at = At::Open { from: lo, hi: top };
+            }
+            Step::Below => {
+                s.at = At::Newest {
+                    lo,
+                    at: at - 1,
+                    top,
+                }
+            }
+            Step::AskTop => s.at = At::Hole { lo, at, top },
+            Step::ListAgain => self.missing(s),
+            Step::Nothing => s.at = At::Open { from: lo, hi: top },
+        }
+    }
+
     fn step(&self, s: &mut State, refused: bool) {
         match s.at {
             At::Idle | At::Listing { .. } => {}
-            At::Newest { lo, hi } => {
-                if refused {
-                    self.looked_failed(s, hi);
-                } else if !s.segs[hi].named {
-                    self.missing(s);
-                } else if !s.segs[hi].head {
-                    // No header yet (or lost to a power cut): the one below was finished before it.
-                    match hi.checked_sub(1) {
-                        Some(below) => {
-                            s.at = At::Newest {
-                                lo: lo.min(below),
-                                hi: below,
-                            }
-                        }
-                        None => reading(self.shell, s, false),
-                    }
-                } else {
-                    s.newest = Some((hi, good(&s.segs[hi])));
-                    s.at = match self.shell {
-                        Shell::TrustsTheListing => At::Open { from: lo, hi },
-                        _ => At::Down { lo, hi },
-                    };
-                }
-            }
-            At::Down { lo, hi } => match lo.checked_sub(1).filter(|&k| s.segs[k].named) {
+            At::Down { lo, top } => match lo.checked_sub(1).filter(|&k| s.segs[k].named) {
                 Some(below) if refused => self.looked_failed(s, below),
-                Some(below) => s.at = At::Down { lo: below, hi },
-                None => s.at = At::Open { from: lo, hi },
+                Some(below) => s.at = At::Down { lo: below, top },
+                None => s.at = At::Newest { lo, at: top, top },
             },
+            At::Newest { lo, at, top } => {
+                let seen = newest(s, at, refused);
+                let step = newest_step(at as u64, lo as u64, top as u64, seen);
+                self.go(s, step, lo, at, top, refused);
+            }
+            At::Hole { lo, at, top } => {
+                let step = past_hole(at as u64, lo as u64, newest(s, top, refused));
+                self.go(s, step, lo, at, top, false);
+            }
             At::Open { from, hi } => {
                 let hi_now = match self.shell {
                     Shell::ReadsOn => s.segs.len().saturating_sub(1),
@@ -552,6 +592,8 @@ impl Model for Log {
             newest: None,
             saved: None,
             broke: None,
+            deleted: false,
+            named_any: false,
             gapped: false,
             held: false,
             outrun: false,
@@ -665,9 +707,18 @@ impl Model for Log {
                     .filter(|&k| found & (1 << k) != 0)
                     .collect();
                 match (named.first(), named.last()) {
-                    (Some(&lo), Some(&hi)) => s.at = At::Newest { lo, hi },
+                    (Some(&lo), Some(&top)) => {
+                        s.named_any = true;
+                        s.at = match self.shell {
+                            Shell::TrustsTheListing => At::Newest { lo, at: top, top },
+                            _ => At::Down { lo, top },
+                        };
+                    }
                     // Nothing listed. A client past the start knows there is output: the newest was missed.
-                    _ if s.pos > 0 => self.missing(&mut s),
+                    _ if s.pos > 0 => {
+                        s.named_any = false;
+                        self.missing(&mut s);
+                    }
                     _ => idle(&mut s),
                 }
             }
@@ -743,7 +794,10 @@ fn a_shell_that_reads_past_what_it_listed_is_caught() {
 fn a_shell_that_takes_the_lowest_name_listed_for_the_oldest_is_caught() {
     caught(
         Shell::TrustsTheListing,
-        &["a gap over bytes that are there"],
+        &[
+            "a gap over bytes that are there",
+            "an empty answer that looks like nothing new",
+        ],
     );
 }
 
