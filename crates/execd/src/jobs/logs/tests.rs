@@ -169,7 +169,7 @@ fn start(ctx: &Arc<Ctx>, i: u64, born: u64, dir: &std::path::Path) -> Modelled {
     job.name = Some(format!("j{i}"));
     job.retain = 64 << 20;
     job.output = Default::default();
-    (job.out_base, job.out_end, job.born) = (0, 0, born);
+    (job.out_base, job.out_end, job.born, job.last_ns) = (0, 0, born, 0);
     let cell: JobCell = Arc::new(Mutex::new(job));
     locked(&ctx.jobs.map).insert(("s".into(), format!("j{i}")), cell.clone());
     Modelled {
@@ -256,6 +256,10 @@ impl Modelled {
             shell_told: true,
         };
         j.end_ns = ns.max(j.last_ns).max(j.born);
+        // Nothing more is written: the writer's descriptors go, so a thousand runs fit under the limit.
+        if let Some((_, writer)) = &mut j.output.try_lock().expect("unshared").test {
+            *writer = None;
+        }
         self.ended = true;
     }
 }
@@ -650,8 +654,9 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     let cursor = r.cursor();
     let (next, _) = read_once(&ctx, Some(cursor), Some(1), None).await;
     let gap = next.iter().find(|v| v["type"] == "gap");
-    // The evicted bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
-    assert_eq!(gap.expect("no gap")["bytes"], base + 6, "{next:?}");
+    // The dropped bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
+    let whole = 6 + (base - 6).div_ceil(64) * 64;
+    assert_eq!(gap.expect("no gap")["bytes"], whole, "{next:?}");
 }
 
 /// P5, P3: a ring that has dropped output, paged back to its start: every line held once, and one gap with

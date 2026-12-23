@@ -50,7 +50,7 @@ pub(crate) struct Output {
     pub files: Arc<Mutex<()>>,
     /// A test's job writes its own log, here.
     #[cfg(test)]
-    pub(crate) test: Option<(tempfile::TempDir, crate::log::write::Writer)>,
+    pub(crate) test: Option<(tempfile::TempDir, Option<crate::log::write::Writer>)>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Output>>;
@@ -301,7 +301,8 @@ pub(crate) async fn line_starts(out: Guard, off: u64) -> (Guard, std::io::Result
 /// The offset from which what was read at `ns` or later can be.
 pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> (Guard, std::io::Result<u64>) {
     let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log| {
-        log.first_at(ns / 1000)
+        // A record says its time in microseconds: the first one at or past `ns`.
+        log.first_at(ns.div_ceil(1000))
     })
     .await;
     (out, answer.map(|a| a.flatten().unwrap_or(upto.end)))
@@ -671,8 +672,9 @@ impl Job {
                 retain.clamp(1, crate::log::format::SEGMENT),
             )
             .unwrap();
-            (dir, writer)
+            (dir, Some(writer))
         });
+        let writer = writer.as_mut().expect("not ended");
         for piece in data.chunks(crate::log::format::RECORD_MAX) {
             let mut frame = vec![0; RECORD];
             frame.extend_from_slice(piece);

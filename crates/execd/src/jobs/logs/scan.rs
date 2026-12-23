@@ -208,10 +208,14 @@ pub(super) async fn window(
             lo = c.saturating_sub(depth).max(base);
             at = lo;
             bottom = lo <= base;
-            let (guard, starts) = output::line_starts(out, lo).await;
-            out = guard;
-            let starts = starts.map_err(|_| src.unread())?;
-            skip = [OUT, ERR].map(|s| !(lo == base && starts[s]));
+            // Only what is at the base is known to start a line; past it a scan finds a newline first.
+            let mut starts = [false; 2];
+            if lo == base {
+                let (guard, known) = output::line_starts(out, lo).await;
+                out = guard;
+                starts = known.map_err(|_| src.unread())?;
+            }
+            skip = starts.map(|s| !s);
             marks = Marks::default();
             first = [lo; 2];
             has = [false; 2];
