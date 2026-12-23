@@ -55,6 +55,7 @@ pub mod log;
 mod notify;
 mod pipes;
 mod proc;
+mod reads;
 mod refused;
 mod rest;
 mod ring;
