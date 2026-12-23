@@ -3,12 +3,13 @@ use super::answer::Stream;
 use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
 use super::entry::written_len;
-use super::lines::{ERR, PART_MAX};
+use super::lines::{ERR, Ln, OUT, PART_MAX};
 use super::long::LEVEL_MAX;
 use super::merge::Reader;
 use super::merge::Round;
 use super::order::ZERO;
 use super::select::Want;
+use super::source::Src;
 use super::*;
 use execd_jobs::logs::AnswerEnd;
 use std::collections::HashMap;
@@ -118,6 +119,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                     at: [1000, 1000],
                     line: [1000, 1000],
                     skip: [false; 2],
+                    seen: [false; 2],
                     exited: false,
                     short: [false; 2],
                     owed: [0; 2],
@@ -1057,6 +1059,89 @@ async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
     let lines: Vec<&str> = got.iter().filter_map(|e| e["line"].as_str()).collect();
     assert!(locked(&job.cell).out_base > 0, "the ring lapped");
     assert_eq!(lines, ["a", "b", "new-ERR"]);
+}
+
+// Inside: only a bug elsewhere leaves a reader with a line past a loss and no gap entered.
+#[tokio::test]
+async fn a_line_past_a_loss_with_no_gap_entered_still_tells_it() {
+    let ctx = ctx();
+    let cell: JobCell = Arc::new(Mutex::new(named_job("m")));
+    let mut src = Src::new(cell, 1, "s".into(), "svc".into(), 1);
+    (src.gap_from, src.lost_at) = (Some(100), [100, 100]);
+    src.ready[OUT].push_back(Ln {
+        stream: OUT,
+        skipped: false,
+        seen: false,
+        start: 500,
+        line: 500,
+        said: None,
+        ns: 7,
+        partial: false,
+        matched: false,
+        cut: false,
+        owed: 0,
+        text: Bytes::from_static(b"after"),
+    });
+    drop(ctx);
+    let (key, bytes) = src.gap_before(OUT).expect("the loss is told");
+    assert_eq!((key.pos, key.time, bytes), (500, 7, Some(400)));
+    assert!(
+        src.gap_before(OUT).is_none(),
+        "told once, the line goes out"
+    );
+}
+
+// Inside: a ring that ends before a position already read is a job that started over, which no request reaches.
+#[tokio::test]
+async fn a_read_that_starts_over_gives_its_gap_before_every_line() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    job.write(
+        &format!("{}\n", "x".repeat(99)).repeat(2_000),
+        false,
+        5_000_000_000,
+    );
+    let cursor = read_once(&ctx, None, None, None).await.1;
+    let mut r = open(
+        &ctx,
+        crate::LogsQuery {
+            scope: Some("s".into()),
+            cursor: Some(cursor),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    // As a follower that has read everything stands: nothing unread is before the last line's time.
+    r.srcs[0].bound.time = 5_000_000_000;
+    // The output starts over, shorter than what was read, lapped, and timed before the last read.
+    let ring = Ring::new(16, dir.path().join("again"), crate::ring::Layout::PerChunk);
+    locked(&job.cell).output = Output::new(ring).shared();
+    let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
+    job.write(
+        &format!("{filler}\nafter-it-started-over\nand-once-more\n"),
+        false,
+        2_000_000_000,
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+    let _ = run(&mut r, false, None, &mut sink).await;
+    drop(sink);
+    let mut got = Vec::new();
+    while let Some(chunk) = rx.recv().await {
+        got.extend_from_slice(&chunk);
+    }
+    let entries: Vec<Value> = got
+        .split(|&b| b == b'\n')
+        .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+        .filter(|f| f.get("type").is_some())
+        .collect();
+    let kinds: Vec<&str> = entries
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["gap", "line", "line"], "{entries:?}");
 }
 
 /// Not a test of anything: what paging finished runs by cursor costs.

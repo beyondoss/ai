@@ -205,6 +205,7 @@ impl Reader {
                     src.resumed = [OUT, ERR].map(|s| mid_line(left.at[s], left.line[s]));
                     src.frag = left.at;
                     src.skip = left.skip;
+                    src.saw = left.seen;
                     src.exited = left.exited;
                     src.ctx.cut = left.short;
                     src.ctx.owed = left.owed.map(|n| n.min(self.want.context));
@@ -338,6 +339,21 @@ impl Reader {
 
     /// The first line ready on stream `stream` of job `i`.
     fn line<A: Answer>(&mut self, out: &mut A, i: usize, stream: usize) {
+        // A line past a loss never goes out ahead of its gap. The keys see to it; this holds to it, so that
+        // whatever breaks that is loud and the loss still told.
+        let early = self.srcs[i].gap_before(stream);
+        if let Some((key, bytes)) = early {
+            let job = &self.srcs[i].job;
+            crate::log_error!(
+                "logs: a line of job {job} was about to be given before the gap ahead of it"
+            );
+            debug_assert!(
+                early.is_none(),
+                "a line of job {job} before its gap: stream {stream}, gap at {}, {bytes:?} bytes",
+                key.pos,
+            );
+            self.event(out, i, "gap", key, None, bytes);
+        }
         let src = &mut self.srcs[i];
         let Some(l) = src.ready[stream].pop_front() else {
             return;

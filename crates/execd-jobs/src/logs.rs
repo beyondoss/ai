@@ -951,6 +951,26 @@ pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
 }
 
 // ---------------------------------------------------------------------------------------------
+// The rest of a cut line.
+// ---------------------------------------------------------------------------------------------
+
+/// LG39, LG39-live: what a cursor keeps of a stream inside the rest of a cut line, `began` being where it began
+/// to skip, `read` how far the reader has read, and `seen` whether a byte of the rest was met: a place, and
+/// `seen`. Every byte of the stream before `read` was looked at and ends no line, so none is read again. A
+/// reader that goes on from there meets none of those bytes, so it must be told there is a rest: one that has
+/// met none and is caught up takes what comes next for a whole line.
+pub fn fragment_resume(began: u64, read: u64, seen: bool) -> (r: (u64, bool))
+    ensures
+        r.0 >= began && r.0 >= read,
+        r.0 == began || r.0 == read,
+        r.1 == seen,
+{
+    let at = if cfg!(feature = "mut_fragment_read_again") || began > read { began } else { read };
+    let seen = !cfg!(feature = "mut_fragment_forgets_seen") && seen;
+    (at, seen)
+}
+
+// ---------------------------------------------------------------------------------------------
 // A loss not yet told.
 // ---------------------------------------------------------------------------------------------
 
@@ -970,6 +990,32 @@ pub fn cursor_before_loss(at: u64, lost: Option<u64>) -> (r: u64)
         Some(from) if from < at => from,
         _ => at,
     }
+}
+
+/// LG38, LG38-live: where a loss ends for a reader: the first byte after it of any line it has seen, `closed`
+/// being the line that ended first and `out` and `err` the lines of each stream still open. A line that began
+/// earlier may end later; were the gap entered at the one that ended, the earlier one would sort before it
+/// and be given ahead of its gap.
+pub fn gap_upto(closed: u64, out: Option<u64>, err: Option<u64>) -> (r: u64)
+    ensures
+        r <= closed,
+        out matches Some(o) ==> r <= o,
+        err matches Some(e) ==> r <= e,
+        r == closed || out == Some(r) || err == Some(r),
+{
+    if cfg!(feature = "mut_gap_at_the_first_line_closed") {
+        return closed;
+    }
+    let mut r = closed;
+    match out {
+        Some(o) if o < r => r = o,
+        _ => {},
+    }
+    match err {
+        Some(e) if e < r => r = e,
+        _ => {},
+    }
+    r
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -119,6 +119,7 @@ impl Reader {
         let left = s.started.then(|| Left {
             at: [OUT, ERR].map(|i| s.pos(&self.want, i)),
             skip: [OUT, ERR].map(|i| s.in_fragment(&self.want, i)),
+            seen: [OUT, ERR].map(|i| s.met_fragment(&self.want, i)),
             exited: s.exited,
             short: [OUT, ERR].map(|i| s.ctx.cut[i] || s.ready[i].iter().any(|l| l.cut)),
             owed: [OUT, ERR].map(|i| s.owed_at(i)),

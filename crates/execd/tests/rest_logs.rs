@@ -747,3 +747,352 @@ async fn a_cursor_never_passes_a_gap_it_has_not_given() {
         .await;
     }
 }
+
+/// P3, LG38: the first line after a loss by offset is not always the first to end: a stderr line begins, a whole
+/// stdout line is written, the stderr line ends. The gap comes before both.
+#[tokio::test]
+async fn a_gap_comes_before_every_line_after_its_loss() {
+    let (_execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    // 1,000 bytes; then filler to byte 131,072, which the ring drops; then 22 bytes of three writes; then
+    // enough more that the ring holds exactly from 131,072.
+    let script = format!(
+        "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; sleep 0.5; \
+         printf 'err-part' >&2; sleep 0.5; echo out-line; sleep 0.5; echo ' end' >&2; sleep 0.5; \
+         awk 'BEGIN{{for(i=1;i<=83886;i++)printf \"%099d\\n\",i; printf \"%085d\\n\",0}}'; sleep 600",
+        go.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 1000).await;
+    let cursor = get(&rest, "scope=s").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 8_519_780).await;
+    let d = get(&rest, &format!("scope=s&limit=10&cursor={cursor}")).await;
+    let got: Vec<(Value, Value)> = d["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|e| {
+            let at = if e["type"] == "gap" {
+                "bytes"
+            } else {
+                "offset"
+            };
+            (e["type"].clone(), e[at].clone())
+        })
+        .collect();
+    assert_eq!(got[0], (json!("gap"), json!(130_072)), "{got:?}");
+    let mut after = [got[1].clone(), got[2].clone()];
+    after.sort_by_key(|e| e.1.as_u64());
+    assert_eq!(
+        after,
+        [
+            (json!("line"), json!(131_072)),
+            (json!("line"), json!(131_080))
+        ]
+    );
+    kill_job(a, "lap").await;
+}
+
+async fn kill_job(a: SocketAddr, name: &str) {
+    let _ = post(
+        a,
+        &[],
+        &json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": [format!("log-{name}")], "remove": true } }),
+    )
+    .await;
+}
+
+/// What happens while a cursor is held at a gap it has not given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meanwhile {
+    Deleted,
+    Ends,
+    Restarts,
+    /// The read asks for stderr, and the run's next lines are stdout's.
+    OtherStream,
+    /// The read's query takes none of the run's next lines.
+    Query,
+}
+
+/// P1, P3: whatever happens to a run while a cursor is held at a gap it has not given, each read gets further,
+/// the gap comes once with its size (none for a deleted run), and no line comes twice.
+#[tokio::test]
+async fn a_held_cursor_gets_past_its_gap_whatever_happens_meanwhile() {
+    use Meanwhile::{Deleted, Ends, OtherStream, Query, Restarts};
+    for case in [Deleted, Ends, Restarts, OtherStream, Query] {
+        let state = tempfile::tempdir().unwrap();
+        let ledger = state.path().join("ledger");
+        let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+        let mut execd = Execd::start(&settings, &[]);
+        let mut a = SocketAddr::V4(execd.addr);
+        let mut rest = Rest::new(a, None);
+        let go = state.path().join("go");
+        let filter = match case {
+            OtherStream => "&stream=stderr",
+            Query => "&query=keep",
+            _ => "",
+        };
+        let to = if case == OtherStream { " >&2" } else { "" };
+        // 10 lines of 100 bytes; told to, 9,000,000 bytes of stdout, and one more line.
+        // The last line comes well after the flood: the two pipes are read in no order between them.
+        let last = if case == OtherStream {
+            "sleep 1; echo last >&2"
+        } else {
+            "sleep 1; echo last"
+        };
+        let script = format!(
+            "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"keep %094d\\n\",i}}'{to}; while [ ! -e {} ]; do sleep 0.02; done; \
+             awk 'BEGIN{{for(i=11;i<=90010;i++)printf \"%099d\\n\",i}}'; {last}; exec sleep 600",
+            go.display()
+        );
+        start_in(a, "s", "lap", &script).await;
+        written(a, "lap", 1000).await;
+        let first = get(&rest, &format!("scope=s{filter}")).await;
+        let mut cursor = first["cursor"].as_str().unwrap().to_owned();
+        let other = format!("awk 'BEGIN{{for(i=1;i<=200;i++)printf \"keep other#%d\\n\",i}}'{to}");
+        start_in(a, "s", "other", &other).await;
+        ended(a, "s", &["other"]).await;
+        std::fs::write(&go, "").unwrap();
+        written(a, "lap", 9_001_005).await;
+        // Ends among `other`'s lines, with the gap read and not given.
+        let held = get(&rest, &format!("scope=s&limit=50&cursor={cursor}{filter}")).await;
+        assert_eq!(of(&held, "gap"), Vec::<Value>::new(), "{case:?}");
+        cursor = held["cursor"].as_str().unwrap().to_owned();
+        match case {
+            Deleted => kill_job(a, "lap").await,
+            Ends => {
+                let _ = post(
+                    a,
+                    &[],
+                    &json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["log-lap"] } }),
+                )
+                .await;
+                ended(a, "s", &["lap"]).await;
+            }
+            Restarts => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                execd.child.kill().unwrap();
+                execd.child.wait().unwrap();
+                execd = Execd::start(&settings, &[]);
+                a = SocketAddr::V4(execd.addr);
+                rest = Rest::new(a, None);
+                written(a, "lap", 9_001_005).await;
+            }
+            OtherStream | Query => {}
+        }
+        let mut entries: Vec<Value> = held["entries"].as_array().unwrap().clone();
+        for read in 0.. {
+            assert!(read < 100, "{case:?}: reading on does not end");
+            let d = get(
+                &rest,
+                &format!("scope=s&limit=10000&cursor={cursor}{filter}"),
+            )
+            .await;
+            entries.extend(d["entries"].as_array().unwrap().clone());
+            let next = d["cursor"].as_str().unwrap().to_owned();
+            if d["more"] != true {
+                break;
+            }
+            assert_ne!(next, cursor, "{case:?}: a read that got nowhere");
+            cursor = next;
+        }
+        let gaps: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e["type"] == "gap" && e["job"] == "lap")
+            .collect();
+        assert_eq!(gaps.len(), 1, "{case:?}: {gaps:?}");
+        let mut seen = std::collections::HashSet::new();
+        for e in entries.iter().filter(|e| e["type"] == "line") {
+            assert!(
+                seen.insert((e["job"].to_string(), e["offset"].as_u64())),
+                "{case:?}: a line twice: {e}"
+            );
+        }
+        let other_lines = entries
+            .iter()
+            .filter(|e| e["job"] == "other" && e["type"] == "line")
+            .count();
+        assert_eq!(other_lines, 200, "{case:?}");
+        let lap: Vec<u64> = entries
+            .iter()
+            .filter(|e| e["job"] == "lap" && e["type"] == "line")
+            .map(|e| e["offset"].as_u64().unwrap())
+            .collect();
+        let bytes = gaps[0]["bytes"].as_u64();
+        match case {
+            Deleted => {
+                assert_eq!((bytes, lap.len()), (None, 0), "{case:?}");
+            }
+            // The first stderr line past the loss is the last written.
+            OtherStream => assert_eq!((bytes, lap), (Some(9_000_000), vec![9_001_000])),
+            // Nothing the query takes is left: the gap still ends at the first line held.
+            Query => assert_eq!((bytes, lap), (Some(588_900), Vec::new())),
+            Ends | Restarts => {
+                assert_eq!(lap.first().copied(), bytes.map(|b| 1000 + b), "{case:?}");
+                assert_eq!(lap.last(), Some(&9_001_000), "{case:?}");
+                assert!(lap.windows(2).all(|w| w[1] == w[0] + 100), "{case:?}");
+            }
+        }
+        if case != Deleted {
+            kill_job(a, "lap").await;
+        }
+        drop(execd);
+    }
+}
+
+/// P1, P3: a line a search leaves out is a line passed: a loss that ends at one is one gap of its size, and one
+/// left out with nothing lost before it says no gap.
+#[tokio::test]
+async fn a_line_left_out_is_passed_and_makes_no_gap() {
+    let (_execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    // 1,000 bytes; then, after filler to byte 131,072 (dropped), a line too long to search, plain lines, another
+    // such line and one the query takes, so that the ring holds exactly from the first long line.
+    let script = format!(
+        "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"keep %094d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; \
+         long() {{ head -c 1200000 /dev/zero | tr '\\0' x; echo; }}; long; \
+         awk 'BEGIN{{for(i=1;i<=59886;i++)printf \"%099d\\n\",i; printf \"%096d\\n\",0}}'; long; echo keep-end; \
+         sleep 600",
+        go.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 1000).await;
+    let first = get(&rest, "scope=s&query=keep").await;
+    let mut cursor = first["cursor"].as_str().unwrap().to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 8_519_780).await;
+    let (mut entries, mut skipped) = (Vec::new(), 0);
+    for read in 0.. {
+        assert!(read < 100, "reading on does not end");
+        let d = get(
+            &rest,
+            &format!("scope=s&query=keep&limit=1&cursor={cursor}"),
+        )
+        .await;
+        entries.extend(d["entries"].as_array().unwrap().clone());
+        skipped += d["skipped_long_lines"].as_u64().unwrap_or(0);
+        cursor = d["cursor"].as_str().unwrap().to_owned();
+        if d["more"] != true {
+            break;
+        }
+    }
+    let got: Vec<(&str, u64)> = entries
+        .iter()
+        .map(|e| {
+            let at = if e["type"] == "gap" {
+                "bytes"
+            } else {
+                "offset"
+            };
+            (e["type"].as_str().unwrap(), e[at].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(got, [("gap", 130_072), ("line", 8_519_771)]);
+    assert_eq!(skipped, 2);
+    kill_job(a, "lap").await;
+}
+
+/// The bytes a process has read, by any call.
+fn bytes_read(pid: u32) -> u64 {
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    let line = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
+    line.parse().unwrap()
+}
+
+/// LG39: a follower behind a silent stream that is skipping the rest of a cut line does not read it all again
+/// with every request.
+#[tokio::test]
+async fn a_lagging_follower_reads_a_cut_lines_rest_once() {
+    let (execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    // stderr writes half a line and no more; stdout then laps the ring.
+    let script = format!(
+        "printf 'keep' >&2; sleep 0.5; echo first; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=90000;i++)printf \"%099d\\n\",i}}'; sleep 600",
+        go.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 10).await;
+    let mut cursor = get(&rest, "scope=s").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 9_000_010).await;
+    // Let execd's own read of the job's output finish.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Some 6 MiB into what is held.
+    for _ in 0..6 {
+        let d = get(&rest, &format!("scope=s&limit=10000&cursor={cursor}")).await;
+        cursor = d["cursor"].as_str().unwrap().to_owned();
+    }
+    let before = bytes_read(execd.child.id());
+    for _ in 0..20 {
+        let d = get(&rest, &format!("scope=s&limit=100&cursor={cursor}")).await;
+        assert_eq!(d["more"], true);
+        cursor = d["cursor"].as_str().unwrap().to_owned();
+    }
+    // 20 answers of 10 KB of output each: a chunk or two a request, not the megabytes behind it.
+    let read = bytes_read(execd.child.id()) - before;
+    assert!(read < 20 * 512 * 1024, "{read} bytes read");
+    kill_job(a, "lap").await;
+}
+
+/// LG11, LG39: the rest of a cut line that a reader has met stays a rest after it resumes, with the stream
+/// silent: what is written of it later is not given as a line.
+#[tokio::test]
+async fn the_rest_of_a_cut_line_is_not_given_after_a_resume() {
+    let (_execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let more = dir.path().join("more");
+    let script = format!(
+        "printf 'head ' >&2; sleep 0.5; echo first; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=90000;i++)printf \"%099d\\n\",i}}'; sleep 0.5; printf 'middle ' >&2; sleep 0.5; \
+         awk 'BEGIN{{for(i=1;i<=2000;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+         echo tail >&2; echo whole >&2; sleep 600",
+        go.display(),
+        more.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 11).await;
+    let mut cursor = get(&rest, "scope=s").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 9_200_018).await;
+    let mut stderr = Vec::new();
+    let mut read_on = |d: &Value| {
+        for l in lines_of(d) {
+            if l["stream"] == "stderr" {
+                stderr.push(l["line"].as_str().unwrap().to_owned());
+            }
+        }
+        d["cursor"].as_str().unwrap().to_owned()
+    };
+    loop {
+        let d = get(&rest, &format!("scope=s&limit=700&cursor={cursor}")).await;
+        cursor = read_on(&d);
+        if d["more"] != true {
+            break;
+        }
+    }
+    // Caught up and resumed once more: nothing of the rest is met here.
+    cursor = read_on(&get(&rest, &format!("scope=s&cursor={cursor}")).await);
+    std::fs::write(&more, "").unwrap();
+    written(a, "lap", 9_200_029).await;
+    read_on(&get(&rest, &format!("scope=s&cursor={cursor}")).await);
+    assert_eq!(stderr, ["whole"]);
+    kill_job(a, "lap").await;
+}
