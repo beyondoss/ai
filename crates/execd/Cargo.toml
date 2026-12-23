@@ -522,6 +522,9 @@ mut_context_keeps_one_less = [
 mut_context_ignores_bytes = [
   "beyond-execd-jobs/mut_context_ignores_bytes",
 ]
+mut_context_lead_by_own_place = [
+  "beyond-execd-jobs/mut_context_lead_by_own_place",
+] # LG34
 mut_page_drops_context = [
   "beyond-execd-jobs/mut_page_drops_context",
 ] # LG33

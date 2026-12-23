@@ -128,6 +128,9 @@ const ZERO: Key = Key {
 /// One line (or part of one) ready for the merge.
 struct Ln {
     stream: usize,
+    /// The cursor's mark says an entry at its place was given.
+    seen: bool,
+
     start: u64,
     ns: u64,
     partial: bool,
@@ -371,6 +374,9 @@ struct Src {
     cut_at: [u64; 2],
     /// The first key among the lines still open: an entry to come that [`Src::next`] may not show.
     opened: Option<Key>,
+    /// [`Src::after`] is where a tail begins, not what was given: a line one of its matches brings from before
+    /// it has not been.
+    by_tail: bool,
     /// The run went away with entries of it still to give.
     owes: bool,
     ready: [VecDeque<Ln>; 2],
@@ -424,6 +430,7 @@ impl Src {
             seek: None,
             page: None,
             owes: false,
+            by_tail: false,
             opened: None,
             cut_at: [u64::MAX; 2],
             ready: [VecDeque::new(), VecDeque::new()],
@@ -507,6 +514,13 @@ impl Src {
             .into_iter()
             .flatten()
             .min_by_key(|&k| Ranked(k, ()))
+    }
+
+    /// Whether a line is one this read is about: the one filter of the forward read and of a tail's scan.
+    fn matches(&self, w: &Want, s: usize, start: u64, key: &Key, text: &[u8]) -> bool {
+        self.span.ending(self.page).holds(key)
+            && page_holds(start, self.cut_at[s])
+            && w.keep(&self.job, self.run, s, key.time, text)
     }
 
     /// The offset of the first line of stream `s` this reader has not been given.
@@ -901,8 +915,9 @@ impl Src {
     fn close(&mut self, t: &Times, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
         let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
         self.announce_gap(start, ns);
-        let l = Ln {
+        let mut l = Ln {
             stream: s,
+            seen: false,
             start,
             ns,
             partial,
@@ -913,10 +928,7 @@ impl Src {
         };
         let key = self.line_key(&l);
         self.bound = mark_advance(self.bound, key);
-        if self.after.is_some_and(|m| given(&key, &m))
-            || !self.span.holds(&key)
-            || !page_holds(start, self.cut_at[s])
-        {
+        if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
             return;
         }
         // Past a page's end a line is no match of this page: it is read only as the context of one.
@@ -925,9 +937,12 @@ impl Src {
             self.ctx.restart(s, 0);
             return;
         }
-        self.fresh = true;
-        let matched = !past && w.keep(&self.job, self.run, s, ns, &l.text);
-        self.ctx.take(w.context, l, matched, &mut self.ready[s]);
+        // What was given is still read through the context, which decides what it brought.
+        l.seen = self.after.is_some_and(|m| given(&key, &m));
+        self.fresh |= !l.seen;
+        let matched = self.matches(w, s, start, &key, &l.text);
+        self.ctx
+            .take(w.context, l, matched, self.by_tail, &mut self.ready[s]);
     }
 
     /// The job ended and its output is all read: an unterminated last line is a line now.
@@ -1347,6 +1362,29 @@ struct Window {
     bottom: bool,
 }
 
+/// A line, or part of one, a tail's scan met: its run, stream, own offset and its line's.
+#[derive(Clone, Copy)]
+struct Found {
+    index: usize,
+    stream: usize,
+    start: u64,
+    line: u64,
+}
+
+/// Offer a line the scan met below `c` to the tail, when it is one the read is about ([`Src::matches`]).
+fn offer(newest: &mut Newest, src: &Src, w: &Want, times: &Times, c: u64, f: Found, text: &[u8]) {
+    let key = line_key(times, src.born, f.start);
+    if f.line < c && src.matches(w, f.stream, f.start, &key, text) {
+        newest.hold(Cand {
+            key,
+            len: text.len() as u64,
+            src: f.index,
+            stream: f.stream,
+            line: f.line,
+        });
+    }
+}
+
 /// Scan `[lo, c)` of a job's output (and past `c` to the end of a line begun before it) for a tail. `end` is
 /// where the job's output ended when the tail began.
 #[allow(clippy::too_many_arguments)]
@@ -1395,19 +1433,13 @@ async fn window(
                 for (s, open) in open.iter_mut().enumerate() {
                     if let Some(o) = open.take() {
                         o.end(&mut |start, line, text, _| {
-                            let key = line_key(times, born, start);
-                            if line < c
-                                && page_holds(start, src.cut_at[s])
-                                && w.keep(&src.job, src.run, s, key.time, &text)
-                            {
-                                newest.hold(Cand {
-                                    key,
-                                    len: text.len() as u64,
-                                    src: index,
-                                    stream: s,
-                                    line,
-                                });
-                            }
+                            let found = Found {
+                                index,
+                                stream: s,
+                                start,
+                                line,
+                            };
+                            offer(&mut newest, src, w, times, c, found, &text);
                         });
                     }
                 }
@@ -1472,19 +1504,13 @@ async fn window(
                 first[s] = a;
             }
             split_lines(&mut open[s], a, piece, &mut |start, line, text, _| {
-                let key = line_key(times, born, start);
-                if line < c
-                    && page_holds(start, src.cut_at[s])
-                    && w.keep(&src.job, src.run, s, key.time, &text)
-                {
-                    newest.hold(Cand {
-                        key,
-                        len: text.len() as u64,
-                        src: index,
-                        stream: s,
-                        line,
-                    });
-                }
+                let found = Found {
+                    index,
+                    stream: s,
+                    start,
+                    line,
+                };
+                offer(&mut newest, src, w, times, c, found, &text);
             });
         });
         at = next;
@@ -2189,6 +2215,7 @@ impl Reader {
             // is one whose scan could not be read.
             if failed[i] || (base > 0 && (bottomed[i] || base == end)) {
                 (src.below, src.at, src.after, src.gone) = ([0; 2], 0, Some(mark), false);
+                src.by_tail = true;
             }
         }
         self.queue();
@@ -2280,13 +2307,8 @@ impl Reader {
                     }
                     continue;
                 }
-                // An untold gap is an entry to come with no key yet. With context, a finished run read part of
-                // the way is named: what is owed or held of it is in its offsets, which the mark does not say.
-                let unread = s.at == 0 && s.below == [0; 2];
-                let sealed = j.k.ended()
-                    && s.gap_from.is_none()
-                    && (self.want.context == 0 || unread || s.next().is_none())
-                    && (s.fin.is_some() || s.ctx.is_clean());
+                // An untold gap is an entry to come with no key yet.
+                let sealed = j.k.ended() && s.gap_from.is_none();
                 (sealed, !j.times_lost)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
@@ -2790,6 +2812,7 @@ mod tests {
                 {
                     let l = Ln {
                         stream: st,
+                        seen: false,
                         start: offset,
                         ns: 0,
                         partial,
@@ -3808,6 +3831,31 @@ mod tests {
             assert_eq!(lines, 64_000);
             assert!(size < 2048, "long names {long}: {size} characters");
         }
+    }
+
+    // Inside: the reread happens only where the scan reaches the first byte a lapped ring holds, which a job's
+    // 8 MiB floor puts at a place a test cannot choose.
+    #[tokio::test]
+    async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = start(&ctx, 0, 1_000, dir.path());
+        let ring = Ring::new(16, dir.path().join("small"), crate::ring::Layout::PerChunk);
+        locked(&job.cell).output = Output::new(ring).shared();
+        // One whole chunk, which the ring drops, and then less than a tail's first step.
+        let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
+        let text = format!("{filler}\nold-ERR\nx1\nx2\nx3\na\nb\nnew-ERR\n");
+        job.write(&text, false, 2_000_000_000);
+        let query = crate::LogsQuery {
+            query: Some("ERR".into()),
+            context: Some(2),
+            tail: Some(1),
+            ..Default::default()
+        };
+        let got = ask(&ctx, query).await.entries;
+        let lines: Vec<&str> = got.iter().filter_map(|e| e["line"].as_str()).collect();
+        assert!(locked(&job.cell).out_base > 0, "the ring lapped");
+        assert_eq!(lines, ["a", "b", "new-ERR"]);
     }
 
     /// Not a test of anything: what paging finished runs by cursor costs.

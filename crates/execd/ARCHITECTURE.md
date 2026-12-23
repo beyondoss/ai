@@ -1337,6 +1337,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG30 every answer ended early says `more` | `answer_more` | `mut_search_stop_not_more` |
 | LG31 context gives exactly the lines within N of a match, each once | `context_step` | `mut_context_after_one_more`, `mut_context_drops_after` |
 | LG32 held lines are the newest N that fit in 256 KiB | `context_keeps` | `mut_context_keeps_one_less`, `mut_context_ignores_bytes` |
+| LG34 after a tail a new match brings every line before it; else each line goes by what was given | `window_owes` | `mut_context_lead_by_own_place` |
 | LG33 a page back reads past its end only the context owed to its matches | `page_reads` | `mut_page_drops_context` |
 | LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                            |
 | L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                   | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`)    |

@@ -650,3 +650,36 @@ async fn a_search_in_a_range_stays_in_it() {
         assert_eq!(texts(&entries(&got)), ["b", "c-ERR", "d"], "{got}");
     }
 }
+
+/// P11 with `context`: however many finished runs are part read, the cursor stays under 2,048 characters, and
+/// what is read on from it is still every line near a match, once.
+#[tokio::test]
+async fn a_cursor_with_context_stays_small_over_many_finished_runs() {
+    let fx = rig();
+    let names: Vec<String> = (0..24).map(|i| format!("{i:060}")).collect();
+    let script = "for i in $(seq 1 60); do if [ $((i%7)) = 0 ]; then echo \"$i ERR\"; else echo $i; fi; \
+                  sleep 0.01; done";
+    for n in &names {
+        fx.start(n, script).await;
+    }
+    fx.ended(&names.iter().map(String::as_str).collect::<Vec<_>>())
+        .await;
+    let p = [("query", "ERR"), ("context", "3")];
+    let (full, _) = fx.all(&[p[0], p[1], ("limit", "10000")], 600_000).await;
+    let (mut got, mut cursor) = (Vec::new(), String::new());
+    loop {
+        let mut q = vec![p[0], p[1], ("limit", "97")];
+        if !cursor.is_empty() {
+            q.push(("cursor", &cursor));
+        }
+        let d = fx.get(&q).await;
+        got.extend(entries(&d));
+        let next = d["cursor"].as_str().unwrap().to_owned();
+        assert!(next.len() < 2048, "{} characters", next.len());
+        if d["more"] != true {
+            break;
+        }
+        cursor = next;
+    }
+    assert_eq!(once(&got), once(&full));
+}

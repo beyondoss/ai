@@ -934,6 +934,21 @@ pub fn context_step(opens: bool, owed: u64, n: u64) -> (r: (ContextStep, u64))
     (ContextStep::Hold, 0)
 }
 
+/// LG34, LG34-live: whether a line a match brings is still to give. `own`: the cursor's mark says an entry at
+/// its place was given; `brought`: the same of the line that brought it (the match, or the line itself after
+/// one). `by_tail`: the mark is where a tail begins, not what a reader was given, so a match it has not given
+/// brings every line, those before the mark too. Else the mark is what was given, and each line goes by its own
+/// place: a run read again from its start gives exactly what it had not.
+pub fn window_owes(by_tail: bool, brought: bool, own: bool) -> (r: bool)
+    ensures
+        r <==> (if by_tail { !brought } else { !own }),
+{
+    if cfg!(feature = "mut_context_lead_by_own_place") {
+        return !own;
+    }
+    if by_tail { !brought } else { !own }
+}
+
 /// The most text of held lines of one stream of one run, in bytes. Above a part of a long line, so the line
 /// just before a match is always held.
 pub const CONTEXT_BYTES: u64 = 262144;

@@ -11,7 +11,7 @@ use execd_jobs::logs::{
     index_cover, index_from, index_load, index_push, item_time, log_stamp, mark_advance,
     mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
     page_ceil, page_cuts, page_holds, page_reads, retain_admit, rewind_owes, search_stops,
-    tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
+    tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -499,4 +499,13 @@ fn a_page_reads_past_its_end_only_for_context_it_owes() {
     assert!(page_reads(false, 0));
     assert!(page_reads(true, 1));
     assert!(!page_reads(true, 0));
+}
+
+/// `mut_context_lead_by_own_place`.
+#[test]
+fn a_line_before_a_match_is_owed_with_the_match() {
+    assert!(window_owes(true, false, true));
+    assert!(!window_owes(true, true, false));
+    assert!(window_owes(false, false, false));
+    assert!(!window_owes(false, false, true));
 }

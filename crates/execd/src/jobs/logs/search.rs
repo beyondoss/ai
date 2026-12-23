@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use execd_jobs::logs::{ContextStep, context_keeps, context_step};
+use execd_jobs::logs::{ContextStep, context_keeps, context_step, window_owes};
 use logs_query::{Meta, Query, summarize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -107,7 +107,14 @@ pub(super) struct Context {
 
 impl Context {
     /// The next line of its stream: into `ready` if it is given now, held if it may be, else dropped.
-    pub fn take(&mut self, n: u64, mut line: Ln, matched: bool, ready: &mut VecDeque<Ln>) {
+    pub fn take(
+        &mut self,
+        n: u64,
+        mut line: Ln,
+        matched: bool,
+        by_tail: bool,
+        ready: &mut VecDeque<Ln>,
+    ) {
         let s = line.stream;
         line.matched = matched && n > 0;
         line.owed = u8::try_from(self.owed[s]).unwrap_or(u8::MAX);
@@ -116,12 +123,22 @@ impl Context {
         match step {
             ContextStep::Open => {
                 line.cut = self.cut[s] && (self.held[s].len() as u64) < n;
-                ready.append(&mut self.held[s]);
+                for before in self.held[s].drain(..) {
+                    if window_owes(by_tail, line.seen, before.seen) {
+                        ready.push_back(before);
+                    }
+                }
                 self.bytes[s] = 0;
                 self.cut[s] = false;
-                ready.push_back(line);
+                if window_owes(by_tail, line.seen, line.seen) {
+                    ready.push_back(line);
+                }
             }
-            ContextStep::Give => ready.push_back(line),
+            ContextStep::Give => {
+                if window_owes(by_tail, line.seen, line.seen) {
+                    ready.push_back(line);
+                }
+            }
             ContextStep::Hold if n == 0 => {}
             ContextStep::Hold => {
                 // Its own copy: a slice would keep the whole chunk it came in.
@@ -147,10 +164,5 @@ impl Context {
         self.held[s].clear();
         self.bytes[s] = 0;
         self.owed[s] = owed;
-    }
-
-    /// Nothing held and nothing owed: a read from here gives what this one would.
-    pub fn is_clean(&self) -> bool {
-        self.held.iter().all(VecDeque::is_empty) && self.owed == [0; 2]
     }
 }
