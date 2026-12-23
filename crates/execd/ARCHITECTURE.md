@@ -1170,7 +1170,15 @@ are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and do
 no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's tail on `IN_MODIFY`: a write reaches the ring
 as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
 wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
-(`FALLOC_FL_PUNCH_HOLE`), so a spool holds what execd has not read plus under 64 KiB per stream.
+(`FALLOC_FL_PUNCH_HOLE`), so between batches a spool holds what execd has not read plus under 64 KiB per stream.
+**Both punches are once a batch** (the spool's read prefix, and the pack's evicted strides): a punch writes its
+range to disk first (ext4), so one a piece made one disk write of 64 KiB, waited for, per 64 KiB of output. During
+a batch up to what it read stays held (2 MiB of spool, as much of pack), and every batch holds a `DISK_WRITERS` turn
+(a hot lane's permit is one, and the batch run on the runtime when no thread can be made keeps its caller's), so all
+jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With under `RECLAIM_ROOM` (128 MiB) free,
+or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
+(`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery cuts the ring to the
+journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
 **A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
 tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
 `READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
@@ -1256,7 +1264,7 @@ dependency: a job needs room to start (`507` when the disk is full, `500` for an
 **One file a job's chunks (`ring/chunks`).** A chunk file a 64 KiB means one inode per 64 KiB of output, and a create plus a close per chunk and an open plus a close per chunk read: 129 names for an 8 MiB job, and a chunk's creation measured at 36-45 us on this host, more than the 7 us it takes to copy the bytes into it (`reports/CAPY-13.md` in the crew's drive counts it). So a job's chunks are one file, at a stride of 72 KiB: chunk _k_'s bytes at `k * 72 KiB` and its 8 KiB of bits at `+ 64 KiB`. A chunk's offset is arithmetic on its index, never a table and never anything a client sends (`ring.rs`, `slot`), and:
 
 - **A chunk's bytes go down first and its bits after them, so the file's length is the record of which chunks are whole.** Chunk _k_ is whole when the length reaches the end of its payload (bits or not); a length that stops inside a payload is a chunk the crash cut short, and it is not counted — its offsets read back as the gap they are, never as zeros. A crash between a chunk's bytes and its bits is the window a chunk file and its sidecar have today: the bytes are there and the labels are missing, which reads as stdout. A chunk the disk refuses takes the file back to where the ring's window starts (`set_len`), so no half-written stride survives it.
-- **Eviction is a punch.** `FALLOC_FL_PUNCH_HOLE` of the chunk's stride frees its blocks and leaves its length, which is the stream's byte count. A hole reads as zeros, so **recovery takes the base from the file's first data byte** (`lseek(SEEK_DATA)`, rounded up to a stride), never from the length alone: a chunk the ring no longer holds is never served as data that never existed. The ring holds one descriptor for it while it writes (so a flush is one `pwrite`, not a create and a close) and drops it when the job ends, so an ended job holds none and a `read` opens the file once, not once a chunk (`Ring::close_pack`).
+- **Eviction is a punch**, of all the strides a batch evicted at once. `FALLOC_FL_PUNCH_HOLE` of the chunk's stride frees its blocks and leaves its length, which is the stream's byte count. A hole reads as zeros, so **recovery takes the base from the file's first data byte** (`lseek(SEEK_DATA)`, rounded up to a stride), never from the length alone: a chunk the ring no longer holds is never served as data that never existed. The ring holds one descriptor for it while it writes (so a flush is one `pwrite`, not a create and a close) and drops it when the job ends, so an ended job holds none and a `read` opens the file once, not once a chunk (`Ring::close_pack`).
 - **The capability is probed once.** Its eviction is a punch, so on a filesystem without `FALLOC_FL_PUNCH_HOLE` (NFS, SMB, some FUSE) the pack would grow with the job's whole output. `spool::punch_hole_supported` asks the jobs directory's filesystem once — a two-page scratch file, one page punched, removed — and remembers the answer per directory; where it says no, the ring writes one file a chunk (and its `.e`), exactly the layout this build had before, with an `unlink` for eviction, and execd logs why at start. There is no flag to ask for the fallback: it is the filesystem's answer, not an operator's.
 - **How each chunk ends is recorded (`ring/chunks.ends`).** One version byte, then two bytes per chunk index (stdout's and stderr's last-byte kind: none, newline, other; `0` is not recorded), one `pwrite` a chunk, never punched. A recovered ring reads it: the chunks held get their endings back and the evicted bytes end as the nearest earlier chunk with a byte of the stream says, so a line at the base is served and a `gap` counts exactly the evicted bytes after a restart too (LOG5; `gap_cuts` decides, the record is only its input). A chunk with no record (a crash between its bytes and its record, a refused write, or the walk running into one) ends mid-line, the old answer. A ring directory an older build wrote has no such file: it recovers with the old behaviour (a fragment-or-line at the base is skipped to the next newline) and logs it. `mut_ring_recovers_blind` (the record not read) turns the ring's `a_recovered_ring_knows_whether_its_base_is_a_line_start` and `job_logs_op`'s `a_line_at_the_ring_edge_is_served_after_a_restart_too` red.
 - **A restart reads what is on disk, whatever this build prefers.** A `ring/chunks` file is the pack; a run of `%010x` files is the per-chunk layout, which a job that spanned an upgrade keeps for its life. Either way the journal's first byte (`floor`) is where the ring has to reach: a pack that stops short of it lost a chunk the journal had advanced past (a machine crash can order the journal's rename before the chunk's bytes; a process crash cannot), and everything before the journal's byte is the gap it was before the crash — the same gap a per-chunk file cut short leaves.
@@ -1558,6 +1566,33 @@ by arriving; execd does nothing for that.
 | a restart of execd with a time index the disk had refused to take                      | that job is read again from the start by a cursor that does not name it: entries may repeat, none is skipped                                      |
 | a restart of execd                                                                     | marks and offsets persist (the ledger, the spool): a resume from a cursor before the crash gives no gap and no duplicate (`tests/job_logs_op.rs`) |
 | a `where` value that is not a string, an unknown `stream`, a cursor that is not ours   | `400` before any byte                                                                                                                             |
+
+The write path, full reads, follow and memory are measured by one script, each sample a fresh execd, binaries
+alternating: `python3 -I benches/logs_perf.py --bin before=<execd> --bin after=<execd>` (`--section`, and `--limit` for
+1 CPU and 512 MiB). Below, **before** is one punch a piece and **after** is the punches once a batch (release, one
+8-CPU ext4 VM, short lines, n=30, MB/s as p50 / p95 of the samples):
+
+| Jobs printing        | Before    | After     | p50           |
+| -------------------- | --------- | --------- | ------------- |
+| 1, 256 MiB           | 92 / 101  | 177 / 198 | 92% faster    |
+| 8, 32 MiB each       | 197 / 226 | 180 / 207 | **9% slower** |
+| 64, 12 MiB each      | 315 / 324 | 290 / 306 | **8% slower** |
+| 1 on 1 CPU, 512 MiB  | 99 / 114  | 139 / 152 | 40% faster    |
+| 8 on 1 CPU, 512 MiB  | 118 / 130 | 127 / 137 | 8% faster     |
+| 64 on 1 CPU, 512 MiB | 126 / 133 | 130 / 137 | 3% faster     |
+
+Many writers at once on idle CPUs got slower; CPU seconds per GB fell by 20 to 30% on 8 CPUs. (The 1 CPU rows were
+taken before the running jobs' budget, P23.) `follow_ms`: a line reaches a reader in 0.55 ms p50, 0.72 ms p95 (2.0 and
+3.9 ms with 50 readers). What bounds a full read is `rest/logs.rs` reading every frame of the op into a JSON value and
+writing it again (about 20 MB/s of output).
+
+| When                                   | What happens to what was not yet punched                                                                                                                                |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| execd dies between a write and a punch | The journal and the chunks hold the bytes; the next punch of the spool starts at 0, and recovery cuts the pack to the journal's end, then applies retention and punches |
+| the disk is nearly full                | Under `RECLAIM_ROOM` free, or unknown, each piece is punched as it goes, as before                                                                                      |
+| a program goes quiet after a burst     | The batch that read the last of it punches at its end: the spool keeps under 64 KiB a stream, the pack nothing evicted                                                  |
+| a batch stops (job gone, read refused) | It punches what it owes on the way out. One that panics leaves it owed, and the retry's batch pays it; a removed job's files go whole                                   |
+| the journal does not take a piece      | The spool is punched only up to the last piece it did take                                                                                                              |
 
 Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs/tests.rs`): the answer is built from chunks of the ring and
 written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.

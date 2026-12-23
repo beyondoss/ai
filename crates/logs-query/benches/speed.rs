@@ -31,6 +31,10 @@ fn main() {
         ("a pattern, any case", "/(?i)err-[0-9]+/"),
         ("a number, every line read", "status:>=500"),
         ("a field value", "method:post"),
+        ("a fuzzy word", "compelted~1"),
+        ("words near each other", "\"request completed\"~3"),
+        ("words near, not found", "\"completed request\"~1"),
+        ("a fuzzy field value", "msg:compelted~"),
     ] {
         let q = parse(query).unwrap();
         let mut best = f64::MAX;
