@@ -311,6 +311,7 @@ impl Reader {
         out.entry(&Entry {
             kind,
             t: &times::rfc3339(key.time),
+            ns: key.time,
             job: &src.job,
             run: src.run,
             code: fin.map(|f| f.code.unwrap_or(-1)),
@@ -327,6 +328,7 @@ impl Reader {
         out.entry(&Entry {
             kind: "gap",
             t: &times::rfc3339(item_time(self.mark.time, at.born())),
+            ns: item_time(self.mark.time, at.born()),
             job: at.job(),
             run: at.run(),
             mark: at.mark(),
@@ -347,7 +349,8 @@ impl Reader {
             return;
         }
         // Lines of one read share its time: the text is made once for a run of them.
-        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
+        let shows = out.shows();
+        if shows && (self.tbuf.0 != l.ns || self.tbuf.1.is_empty()) {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
         // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
@@ -359,6 +362,7 @@ impl Reader {
             out.entry(&Entry {
                 kind: "line",
                 t: &self.tbuf.1,
+                ns: l.ns,
                 job: &src.job,
                 run: src.run,
                 stream: Some(STREAMS[l.stream]),
@@ -375,6 +379,7 @@ impl Reader {
             });
         };
         match &l.said {
+            _ if !shows => give(None, None),
             Some(said) => give(said.level.as_deref(), said.message.as_deref()),
             None => with_summary(&l.text, give),
         }
@@ -468,7 +473,14 @@ impl Reader {
     }
 
     pub(super) fn spent(&self) -> bool {
-        self.want.query.is_some() && self.since.elapsed() >= self.budget
+        self.want.searches() && self.since.elapsed() >= self.budget
+    }
+
+    /// Read for a count, over `turns` of a search's budget: it takes a search's turn, query or none, and holds it
+    /// until it ends, so that one that waits holds nothing it has read.
+    pub(crate) fn count(&mut self, turns: u32) {
+        self.want.counted = true;
+        self.budget = turn::budget() * turns;
     }
 
     /// The range's end has passed: wait out any batch now being written, whose bytes may be timed before it.

@@ -1,0 +1,406 @@
+//! `GET /v1/logs/fields` and `POST /v1/logs/aggregations` (DESIGN.md "Logs"): which fields the lines have, and
+//! counts of them over time. Both are [`logs_query`]'s [`FieldCatalog`] and [`Aggregator`] as a sink of the one
+//! reader ([`Answer`]): each line is counted as the reader gives it, borrowed, and no text of it is written.
+//!
+//! What the query takes, the order, the cursor and what a search leaves out are the reader's, so a count is that
+//! of the lines `GET /v1/logs` gives for the same filters. A counted read is a search's: it takes the turn, query
+//! or none, holds it to its end, and reads for [`TURNS`] budgets. One that is not whole ([`insight_step`]) says
+//! `more: true`, the `cursor` to count the rest from and `counted_until`, the time of the newest line counted.
+//! Nothing is written to disk, and what is held is what [`logs_query`] caps.
+
+use bytes::Bytes;
+use execd_jobs::logs::{InsightStep, insight_step};
+use logs_query::{
+    AggRequest, AggResult, Aggregator, Calculation, FieldCatalog, Fields, Meta, Op as CalcOp,
+    parse_time,
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+
+use super::jobs::json_ok;
+use super::logs::{ended, form_query, gather, number, reader, scope_of};
+use super::{ApiError, Call, Op, Query, decode, read_body};
+use crate::LogsQuery;
+use crate::exec::Cut;
+use crate::http::{self, Resp};
+use crate::jobs::logs::{Answer, Commit, Entry, Failure};
+
+/// How many searches' time budgets one answer reads for before it gives what it has counted.
+// PLACEHOLDER: set with the search limits, from the smallest sandbox.
+const TURNS: u32 = 10;
+
+pub(crate) async fn serve(call: Call, op: Op) -> Resp {
+    let line = http::Line::new("job", "true");
+    let out = match op {
+        Op::LogsFields => fields(&call).await,
+        _ => aggregations(call).await,
+    };
+    let resp = out.unwrap_or_else(ApiError::into_resp);
+    line.done(resp.status().as_u16(), "answered");
+    resp
+}
+
+/// What a read's lines are counted into.
+trait Count: Send + 'static {
+    fn line(&mut self, line: &[u8], meta: &Meta<'_>);
+}
+
+impl Count for Aggregator {
+    fn line(&mut self, line: &[u8], meta: &Meta<'_>) {
+        self.add(line, meta);
+    }
+}
+
+impl Count for FieldCatalog {
+    fn line(&mut self, line: &[u8], _: &Meta<'_>) {
+        self.add(line);
+    }
+}
+
+/// The sink of one counted answer.
+struct Tally<C> {
+    caller: mpsc::Sender<Bytes>,
+    into: C,
+    /// A cursor followed the last entry; a commit said the read stopped early.
+    placed: bool,
+    more: bool,
+    cursor: Option<String>,
+    skipped: u64,
+    /// The time of the newest line counted, and of the newest output dropped before it could be: 0 for none.
+    until: u64,
+    reaches_from: u64,
+    /// Line bytes since the last hand.
+    pending: usize,
+    failed: Option<Failure>,
+}
+
+impl<C: Count> Answer for Tally<C> {
+    fn entry(&mut self, e: &Entry<'_>) {
+        self.placed = false;
+        if e.kind == "gap" {
+            self.reaches_from = self.reaches_from.max(e.ns);
+        }
+        let Some(line) = e.line.as_deref() else {
+            return;
+        };
+        let meta = Meta {
+            job: e.job,
+            run: e.run,
+            stream: e.stream.unwrap_or_default(),
+            time_ms: i64::try_from(e.ns / 1_000_000).unwrap_or(i64::MAX),
+        };
+        self.into.line(line.as_bytes(), &meta);
+        self.until = self.until.max(e.ns);
+        self.pending += line.len();
+    }
+
+    fn shows(&self) -> bool {
+        false
+    }
+
+    fn commit(&mut self, c: Commit) {
+        if c.cursor.is_some() {
+            self.cursor = c.cursor;
+            self.placed = true;
+        }
+        self.more |= c.more;
+        self.skipped += c.skipped_long_lines;
+    }
+
+    fn fail(&mut self, f: Failure) {
+        self.failed = Some(f);
+    }
+
+    fn held(&self) -> usize {
+        // At least one once there is something to commit, so that a batch of empty lines is committed too.
+        self.pending + usize::from(!self.placed)
+    }
+
+    async fn hand(&mut self, _: bool) -> Result<(), Cut> {
+        self.pending = 0;
+        Ok(())
+    }
+
+    fn caller(&self) -> mpsc::Sender<Bytes> {
+        self.caller.clone()
+    }
+
+    // A count is never a follow.
+    async fn quiet(&mut self) -> Result<(), Cut> {
+        std::future::pending().await
+    }
+
+    fn beat(&mut self) {}
+}
+
+/// The members every answer of this kind has, and those only one that is not whole has.
+struct Counted {
+    rest: Option<String>,
+    until: u64,
+    reaches_from: u64,
+    skipped: u64,
+}
+
+impl Counted {
+    fn say(self, doc: &mut Map<String, Value>) {
+        let time = |ns: u64| (ns > 0).then(|| crate::times::rfc3339(ns));
+        doc.insert("reaches_from".into(), json!(time(self.reaches_from)));
+        if self.skipped > 0 {
+            doc.insert("skipped_long_lines".into(), json!(self.skipped));
+        }
+        if let Some(cursor) = self.rest {
+            doc.insert("more".into(), json!(true));
+            doc.insert("cursor".into(), json!(cursor));
+            doc.insert("counted_until".into(), json!(time(self.until)));
+        }
+    }
+}
+
+/// Count what `query` reads into `into`, until it is all read or time is up.
+async fn count<C: Count>(call: &Call, query: LogsQuery, into: C) -> Result<(C, Counted), ApiError> {
+    let mut reader = reader(call, query)?;
+    reader.count(TURNS);
+    let tally = gather(reader, false, |caller| Tally {
+        caller,
+        into,
+        placed: false,
+        more: false,
+        cursor: None,
+        skipped: 0,
+        until: 0,
+        reaches_from: 0,
+        pending: 0,
+        failed: None,
+    })
+    .await?;
+    let mut more = tally.more;
+    match tally.failed {
+        // Another held the turn: with nothing counted, say why.
+        Some(Failure::Busy) if tally.cursor.is_some() => more = true,
+        Some(f) => return Err(ended(f)),
+        None => {}
+    }
+    let rest = match insight_step(tally.placed, more) {
+        InsightStep::Complete => None,
+        InsightStep::Partial => tally.cursor,
+        InsightStep::Broken => {
+            return Err(ApiError::new(
+                500,
+                "internal_error",
+                "the logs read ended without a cursor for its last lines",
+            ));
+        }
+    };
+    let counted = Counted {
+        rest,
+        until: tally.until,
+        reaches_from: tally.reaches_from,
+        skipped: tally.skipped,
+    };
+    Ok((tally.into, counted))
+}
+
+async fn fields(call: &Call) -> Result<Resp, ApiError> {
+    let raw = call.parts.uri.query().map(form_query);
+    let (q, names) = Query::parse_repeating(
+        raw.as_deref(),
+        &[
+            "scope",
+            "all_scopes",
+            "job",
+            "run",
+            "stream",
+            "since",
+            "until",
+            "query",
+            "cursor",
+        ],
+        "job",
+    )?;
+    let text = |k: &str| q.get(k).filter(|v| !v.is_empty()).map(str::to_owned);
+    let query = LogsQuery {
+        scope: scope_of(call, &q)?,
+        names,
+        run: number(&q, "run")?,
+        stream: text("stream"),
+        query: text("query"),
+        since: text("since"),
+        until: text("until"),
+        cursor: text("cursor"),
+        ..LogsQuery::default()
+    };
+    let (catalog, counted) = count(call, query, FieldCatalog::default()).await?;
+    let mut doc = fields_doc(catalog.finish());
+    counted.say(&mut doc);
+    Ok(json_ok(200, &Value::Object(doc)))
+}
+
+fn fields_doc(found: Fields) -> Map<String, Value> {
+    let fields: Vec<Value> = found
+        .fields
+        .into_iter()
+        .map(|f| {
+            let values: Vec<Value> = f
+                .values
+                .into_iter()
+                .map(|(value, count)| json!({ "value": value, "count": count }))
+                .collect();
+            json!({
+                "name": f.name,
+                "type": f.kind.name(),
+                "count": f.count,
+                "values": values,
+                "capped": f.capped,
+            })
+        })
+        .collect();
+    let mut doc = Map::new();
+    doc.insert("fields".into(), Value::Array(fields));
+    doc.insert("capped".into(), json!(found.capped));
+    doc
+}
+
+/// The history API's request (`POST /v1/logs/aggregations`), without the members that name whose logs: here the
+/// address does.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Chart {
+    start: String,
+    end: String,
+    granularity: Option<u64>,
+    query: Option<String>,
+    #[serde(default)]
+    calculations: Option<Vec<Calc>>,
+    #[serde(default)]
+    breakdowns: Option<Vec<String>>,
+    /// The `cursor` of an answer that was not whole.
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Calc {
+    op: String,
+    field: Option<String>,
+}
+
+/// An RFC 3339 time with its zone, in milliseconds.
+fn instant(name: &str, text: &str) -> Result<i64, ApiError> {
+    let b = text.as_bytes();
+    let zoned = b.len() >= 20
+        && matches!(b[10], b'T' | b't')
+        && (matches!(b.last(), Some(b'Z' | b'z')) || matches!(b[b.len() - 6], b'+' | b'-'));
+    zoned
+        .then(|| parse_time(text))
+        .flatten()
+        .map(|t| t.0)
+        .ok_or_else(|| ApiError::invalid_request(format!("`{name}` is an RFC 3339 time")))
+}
+
+/// `2026-12-22T10:00:00Z`, as the history API writes a time.
+fn seconds(ms: i64) -> String {
+    let mut t = super::fsops::rfc3339(ms.div_euclid(1000), 0);
+    t.truncate(19);
+    t.push('Z');
+    t
+}
+
+async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
+    let body = read_body(&mut call).await?;
+    let chart: Chart = decode(&body)?;
+    let q = Query::parse(call.parts.uri.query(), &["scope", "all_scopes"])?;
+    let scope = scope_of(&call, &q)?;
+    let (start_ms, end_ms) = (instant("start", &chart.start)?, instant("end", &chart.end)?);
+    let calculations = chart
+        .calculations
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            let op = CalcOp::parse(&c.op)
+                .ok_or_else(|| ApiError::invalid_request("unknown calculation `op`"))?;
+            let field = c.field.filter(|f| !f.is_empty());
+            Ok(Calculation { op, field })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let aggregator = Aggregator::new(AggRequest {
+        start_ms,
+        end_ms,
+        granularity_s: chart.granularity,
+        calculations,
+        breakdowns: chart.breakdowns.unwrap_or_default(),
+    })
+    .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+    // A cursor goes with its window: the reader's says nothing of `start` and `end`.
+    let window = format!("{start_ms}.{end_ms}.");
+    let cursor = match chart.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => None,
+        Some(c) => Some(
+            c.strip_prefix(&window)
+                .ok_or_else(|| super::jobs::api(crate::refused::Refused::CursorQuery))?
+                .to_owned(),
+        ),
+    };
+    let query = LogsQuery {
+        scope,
+        query: chart.query.filter(|v| !v.trim().is_empty()),
+        since: Some(chart.start),
+        until: Some(chart.end),
+        cursor,
+        ..LogsQuery::default()
+    };
+    let (aggregator, mut counted) = count(&call, query, aggregator).await?;
+    counted.rest = counted.rest.map(|c| format!("{window}{c}"));
+    let mut doc = chart_doc(aggregator.finish(), start_ms, end_ms);
+    counted.say(&mut doc);
+    Ok(json_ok(200, &Value::Object(doc)))
+}
+
+/// A count as the history API writes it: a whole number has no fraction.
+fn whole(v: f64) -> Value {
+    if v.fract() == 0.0 && v.abs() < 9e15 {
+        #[allow(clippy::cast_possible_truncation, reason = "checked whole and small")]
+        return json!(v as i64);
+    }
+    json!(v)
+}
+
+fn chart_doc(chart: AggResult, start_ms: i64, end_ms: i64) -> Map<String, Value> {
+    let series: Vec<Value> = chart
+        .series
+        .into_iter()
+        .map(|s| {
+            let mut calculation = json!({ "op": s.calculation.op.name() });
+            if let Some(field) = s.calculation.field {
+                calculation["field"] = json!(field);
+            }
+            let group: Map<String, Value> =
+                s.group.into_iter().map(|(k, v)| (k, json!(v))).collect();
+            let values: Vec<Value> = s.values.into_iter().map(whole).collect();
+            let mut one = json!({ "calculation": calculation, "group": group, "values": values });
+            if let Some(total) = s.total {
+                one["total"] = whole(total);
+            }
+            one
+        })
+        .collect();
+    let timestamps: Vec<String> = chart.timestamps.into_iter().map(seconds).collect();
+    let mut doc = Map::new();
+    doc.insert("period_start".into(), json!(seconds(start_ms)));
+    doc.insert("period_end".into(), json!(seconds(end_ms)));
+    doc.insert("granularity".into(), json!(chart.granularity_s));
+    doc.insert("timestamps".into(), json!(timestamps));
+    doc.insert("series".into(), Value::Array(series));
+    let capped = chart.capped;
+    if capped != Default::default() {
+        doc.insert(
+            "capped".into(),
+            json!({
+                "lines_dropped": capped.lines_dropped,
+                "entries": capped.entries,
+                "values": capped.values,
+            }),
+        );
+    }
+    doc
+}

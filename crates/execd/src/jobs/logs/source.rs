@@ -537,7 +537,7 @@ impl Src {
         if let Some(since) = self.seek.take() {
             self.seek(w, since).await?;
         }
-        if w.query.is_some() {
+        if w.searches() {
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let out = {

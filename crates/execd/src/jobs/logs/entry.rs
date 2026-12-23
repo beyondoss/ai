@@ -10,6 +10,8 @@ use super::long::LEVEL_MAX;
 pub(crate) struct Entry<'a> {
     pub(crate) kind: &'static str,
     pub(crate) t: &'a str,
+    /// `t` in unix nanoseconds, for a sink that counts; not written.
+    pub(crate) ns: u64,
     pub(crate) job: &'a str,
     pub(crate) run: u64,
     pub(crate) stream: Option<&'static str>,

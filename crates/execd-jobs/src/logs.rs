@@ -22,6 +22,7 @@
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`insight_step`] | whether a chart or a list of fields counted every line, or says it did not |
 //! | [`long_part`] | a search leaves out a line over the cap and counts it once |
 //! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
@@ -1406,6 +1407,40 @@ pub proof fn lemma_context_exact(m: Seq<bool>, from: int, len: int, n: u64, owed
                 assert(r.given =~= s.given);
             },
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Charts and fields: when an answer made by counting a read is whole.
+// ---------------------------------------------------------------------------------------------
+
+/// What an answer counted from a read may say of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum InsightStep {
+    /// Every line was counted.
+    Complete,
+    /// The read stopped early: what was counted is answered, and said not to be all.
+    Partial,
+    /// The read ended with no cursor after its last line: nothing counted can be vouched for.
+    Broken,
+}
+
+/// LG43: `placed`: a cursor followed the last line of the read; `more`: it said the read stopped early.
+///
+/// - LG43: a count is called whole exactly when its read ran to the end.
+/// - LG43-live: a read that ended with its cursor is always answered.
+pub fn insight_step(placed: bool, more: bool) -> (r: InsightStep)
+    ensures
+        r == InsightStep::Complete <==> (placed && !more),
+        r == InsightStep::Partial <==> (placed && more),
+        r == InsightStep::Broken <==> !placed,
+{
+    if !placed {
+        InsightStep::Broken
+    } else if !more || cfg!(feature = "mut_insight_partial_looks_whole") {
+        InsightStep::Complete
+    } else {
+        InsightStep::Partial
     }
 }
 

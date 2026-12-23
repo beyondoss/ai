@@ -549,6 +549,61 @@ With `context`, `limit` counts every line and `tail` counts matches; a tail over
 `all_scopes=true` (no `scope`) reads every scope's jobs, each entry carrying its `scope`. It is `403` unless the
 embedder's `log_grant` allows this request.
 
+## Chart a scope's logs
+
+`POST /v1/logs/aggregations` counts lines, and calculates over a field, in time buckets. The request and answer are the
+history API's, without `sandbox_id`: the address names the sandbox. `scope` and `all_scopes` go in the query string.
+
+```sh
+c "$H/v1/logs/aggregations?scope=s" -d '{
+  "start": "2026-12-22T17:00:00Z", "end": "2026-12-22T17:02:00Z", "granularity": 60,
+  "query": "job:web", "calculations": [{"op": "count"}], "breakdowns": ["level"]}'
+```
+
+```
+{"period_start":"2026-12-22T17:00:00Z","period_end":"2026-12-22T17:02:00Z","granularity":60,
+ "timestamps":["2026-12-22T17:00:00Z","2026-12-22T17:01:00Z"],
+ "series":[{"calculation":{"op":"count"},"group":{"level":"error"},"values":[3,0],"total":3},
+           {"calculation":{"op":"count"},"group":{"level":"info"},"values":[40,2],"total":42}],
+ "reaches_from":null}
+```
+
+`op` is `count` (no `field`), or `count_distinct`, `sum`, `avg`, `max`, `min`, `p50`, `p75`, `p90`, `p95`, `p99` or
+`p999` of a `field`; percentiles are within 1% of a value seen. A count equals the lines the same `query` returns, a part
+of a line over 64 KiB counting as one. `reaches_from` is not null when older output was dropped: what is before it is
+missing from the counts.
+
+A `query` leaves out a line over 1 MiB, as on `GET /v1/logs`, and the answer says how many in `skipped_long_lines`:
+they are not counted. A `query` that is not one is `400 invalid_query`, with `at`.
+
+An answer that ran out of time says `"more":true`, with `cursor` and `counted_until`, the time of the newest line it
+counted. Send the same body with `cursor` for the rest and add the counts and sums. An average, a distinct count or a
+percentile cannot be added: narrow the window or the query instead.
+
+At most 50 groups are kept (lines of further ones are counted in `capped.lines_dropped`). `capped.entries` is true
+when distinct counts passed 100,000 values or percentiles their memory (a percentile series takes more of it the more
+widely its values are spread, in each bucket and group): the numbers are then of what was counted. A group's value is
+cut at 256 bytes (`capped.values`). `capped` is there only when a cap was reached.
+
+## Discover fields
+
+`GET /v1/logs/fields` lists the fields of the lines that are JSON objects. It takes `job`, `run`, `stream`, `scope`,
+`all_scopes`, `since`, `until` and `query`.
+
+```sh
+c "$H/v1/logs/fields?scope=s&job=web"
+```
+
+```
+{"fields":[{"name":"status","type":"number","count":42,"values":[{"value":"200","count":40},{"value":"500","count":2}],
+            "capped":false}],
+ "capped":false,"reaches_from":null}
+```
+
+The fields of a line over 64 KiB are not listed: it is given in parts, and a part is not a JSON object. `type` is `string`, `number`, `boolean` or `mixed`; a field's `values` are its 10 commonest. At most 200 fields are
+listed (`capped`), and 100 distinct values of at most 128 bytes counted for each (the field's `capped`). One that ran out
+of time says `more`, `cursor` and `counted_until`, as above.
+
 ## Files
 
 ### Write a file

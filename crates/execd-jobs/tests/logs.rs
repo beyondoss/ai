@@ -6,14 +6,15 @@
 
 use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
-    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX,
-    LOADED_POOL, LineIs, LongPart, NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES,
-    answer_more, by_mark, context_keeps, context_step, cursor_before_loss, cursor_lists,
-    cursor_resume, demoted_by, gap_cuts, given, in_span, index_cover, index_from, index_load,
-    index_push, item_time, line_is, log_stamp, long_part, mark_advance, mark_raise, mark_restore,
-    mark_take, may_omit, merge_lt, name_start, older_page, over_budget, page_ceil, page_cuts,
-    page_holds, page_reads, part_end, read_piece, retain_admit, rewind_owes, search_stops,
-    tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes, window_owes,
+    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, InsightStep, Key, LINE, LINE_MAX,
+    LOADED_MAX, LOADED_POOL, LineIs, LongPart, NameStart, PIECE_MAX, PIECE_MIN, STARTED,
+    TAIL_BYTES, answer_more, by_mark, context_keeps, context_step, cursor_before_loss,
+    cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span, index_cover, index_from,
+    index_load, index_push, insight_step, item_time, line_is, log_stamp, long_part, mark_advance,
+    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
+    page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece, retain_admit, rewind_owes,
+    search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
+    window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -598,4 +599,13 @@ fn p10_a_search_counts_each_line_it_leaves_out_once() {
     assert_eq!(long_part(true, true, false), LongPart::Drop);
     assert_eq!(long_part(false, true, true), LongPart::Read);
     assert_eq!(long_part(true, false, true), LongPart::Read);
+}
+
+/// LG43, `mut_insight_partial_looks_whole`.
+#[test]
+fn a_count_cut_short_is_never_called_whole() {
+    assert_eq!(insight_step(true, false), InsightStep::Complete);
+    assert_eq!(insight_step(true, true), InsightStep::Partial);
+    assert_eq!(insight_step(false, false), InsightStep::Broken);
+    assert_eq!(insight_step(false, true), InsightStep::Broken);
 }
