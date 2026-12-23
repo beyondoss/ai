@@ -8,6 +8,7 @@ use super::merge::Round;
 use super::order::ZERO;
 use super::select::Want;
 use super::*;
+use execd_jobs::logs::AnswerEnd;
 use std::collections::HashMap;
 
 use execd_jobs::logs::item_time;
@@ -1331,4 +1332,108 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
             .collect::<Vec<_>>()
     };
     assert_eq!(gaps(&got), gaps(&want));
+}
+
+/// No byte is skipped without a gap (#885's promise), whatever is let go of and loaded again: a writer laps the
+/// ring while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
+/// Each line begins where the last ended, or a gap counts at least what lies between; none comes twice.
+#[tokio::test]
+async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
+    // Enough reads that each takes the least piece.
+    let _crowd: Vec<_> = (0..1000).map(|_| super::turn::Live::new()).collect();
+    let (mut gaps, mut overstated) = (0, 0);
+    for seed in 1..=60u64 {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = named_job("m");
+        let ring = Ring::new(
+            192 * 1024,
+            dir.path().join("job"),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        let cell: JobCell = Arc::new(Mutex::new(job));
+        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+        let mut rng = Rng(seed);
+        let mut ns = 2_000_000_000u64;
+        let mut write = |rng: &mut Rng, most: u64| {
+            for _ in 0..rng.below(most) {
+                // Some lines longer than a part.
+                let len = match rng.below(40) {
+                    0 => 70_000 + rng.below(30_000),
+                    1..=4 => 1_000 + rng.below(8_000),
+                    _ => 1 + rng.below(200),
+                };
+                let mut j = locked(&cell);
+                let at = j.output.try_lock().unwrap().ring.end();
+                ns += 2_000_000;
+                j.output.try_lock().unwrap().times.record(at, ns);
+                j.push(format!("{}\n", "x".repeat(len as usize)).as_bytes(), false);
+            }
+        };
+        write(&mut rng, 400);
+        let query = |cursor: Option<String>| crate::LogsQuery {
+            scope: Some("s".into()),
+            cursor,
+            ..Default::default()
+        };
+        let mut r = open(&ctx, query(None), false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+        let (mut got, mut rounds) = (Vec::new(), 0);
+        loop {
+            let round = r.round(&mut out).await;
+            r.cursor_frame(&mut out, false, AnswerEnd::Drained);
+            if out.held() > 0 {
+                let _ = out.hand(false).await;
+                for line in rx.recv().await.unwrap().split(|&b| b == b'\n') {
+                    if !line.is_empty() {
+                        got.push(serde_json::from_slice::<Value>(line).unwrap());
+                    }
+                }
+            }
+            let drained = matches!(round, Round::Drained);
+            rounds += 1;
+            if rounds < 40 {
+                let most = if rng.below(8) == 0 { 2_000 } else { 30 };
+                write(&mut rng, most);
+            } else if drained {
+                break;
+            }
+            r.let_go();
+            if drained || rng.below(4) == 0 {
+                // As a client does: the next answer goes on from the last cursor frame.
+                if let Some(cursor) = got.iter().rev().find_map(|f| f["cursor"].as_str()) {
+                    r = open(&ctx, query(Some(cursor.to_owned())), false).unwrap();
+                }
+            }
+        }
+        let (mut expected, mut told) = (0u64, 0u64);
+        for e in &got {
+            if e["type"] == "gap" {
+                told += e["bytes"].as_u64().expect("a gap's size");
+                gaps += 1;
+            } else if e["type"] == "line" {
+                let at = e["offset"].as_u64().unwrap();
+                assert!(
+                    at >= expected,
+                    "seed {seed}: {at} comes again, {expected} next"
+                );
+                assert!(
+                    at - expected <= told,
+                    "seed {seed}: {} bytes before {at} skipped, a gap told {told}",
+                    at - expected
+                );
+                overstated += u64::from(told > at - expected);
+                let part = e["partial"] == true;
+                expected = at + e["line"].as_str().unwrap().len() as u64 + u64::from(!part);
+                told = 0;
+            }
+        }
+        let end = locked(&cell).out_end;
+        assert_eq!(expected, end, "seed {seed}: the read stops short");
+    }
+    eprintln!("gaps {gaps}, told more than was lost {overstated}");
+    assert!(gaps > 100, "the ring was not lapped: {gaps}");
 }
