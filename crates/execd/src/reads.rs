@@ -109,8 +109,8 @@ fn start(job: Job) -> Option<Job> {
     if spawned.is_ok() {
         return None;
     }
-    let job = locked(&recv).try_recv().ok();
-    job
+    let left = locked(&recv);
+    left.try_recv().ok()
 }
 
 fn work(id: u64, send: &SyncSender<Job>, jobs: &Receiver<Job>) {

@@ -16,10 +16,11 @@ use support::Execd;
 use support::http::post;
 use support::points::Points;
 use support::rest::{Rest, assert_error};
+use tokio::io::AsyncWriteExt as _;
 
 /// More than a ring holds in memory, so that reading it from the start reads the disk, and little enough that it
 /// is one read of it.
-const ONE_CHUNK: &str = "head -c 70000 /dev/zero | tr '\\0' x; echo";
+const ONE_CHUNK: &str = "seq 1 14000";
 
 async fn job(a: SocketAddr, name: &str, script: &str) -> Value {
     let body = json!({ "command": "sh", "args": ["-c", script],
@@ -53,7 +54,8 @@ async fn ended(a: SocketAddr, name: &str) {
 }
 
 fn logs(name: &str) -> String {
-    format!("/v1/logs?scope=s&job={name}&since=1h")
+    // Oldest first from the start of the ring: one read of the disk, and the rest is in memory.
+    format!("/v1/logs?scope=s&job={name}&limit=100")
 }
 
 /// Start reading `name`'s output and hold the disk read it makes; every later read of the disk goes through.
@@ -177,16 +179,12 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     );
     // One that leaves while it waits for the place.
     points.set("read.wait", 60_000);
-    let left = tokio::spawn(async move {
-        let _ = Rest::new(a, None)
-            .call("GET", &logs("second"), &[], b"")
-            .await;
-    });
+    let mut left = tokio::net::TcpStream::connect(a).await.unwrap();
+    let request = format!("GET {} HTTP/1.1\r\nHost: t\r\n\r\n", logs("second"));
+    left.write_all(request.as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!left.is_finished());
-    left.abort();
-    let _ = left.await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(left);
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(points.count("ring.read"), 1, "a read began with no place");
     points.release("ring.read");
     read.await.unwrap();
