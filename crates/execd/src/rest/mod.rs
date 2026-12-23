@@ -22,6 +22,7 @@ pub(crate) mod openapi;
 pub(crate) mod pathlock;
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -195,7 +196,13 @@ pub(crate) async fn route(
         | Op::JobSignal
         | Op::JobStop => jobs::serve(call, op).await,
         Op::Logs => logs::serve(call, op).await,
-        Op::LogsFields | Op::LogsAggregations => insight::serve(call, op).await,
+        // Boxed, and as a `dyn` so that it is not inlined here: its future is by far the largest, and held inline
+        // every request's would be as large.
+        Op::LogsFields | Op::LogsAggregations => {
+            let counted: Pin<Box<dyn Future<Output = Resp> + Send>> =
+                Box::pin(insight::serve(call, op));
+            counted.await
+        }
         Op::FileRead
         | Op::FileWrite
         | Op::FileDelete

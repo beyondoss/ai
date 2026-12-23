@@ -78,6 +78,9 @@ impl Newest {
     }
 }
 
+/// How often a tail looks again at a job that wrote past everything it was about to scan.
+const TAIL_RESCANS: u8 = 3;
+
 /// One step of a tail's scan of a job: the lines of `[lo, c)`.
 pub(super) struct Window {
     pub(super) lines: Vec<Cand>,
@@ -500,9 +503,12 @@ impl Reader {
         let mut newest = Newest::new(want_lines, span);
         // The runs whose bytes went away under the scan.
         let mut unscanned = vec![false; self.srcs.len()];
+        // How often a run was looked at again for that, and whether one still had nothing to show.
+        let mut again = vec![0; self.srcs.len()];
+        let mut outrun = false;
         // The runs whose scan reached the log's first byte.
         let mut bottomed = vec![false; self.srcs.len()];
-        let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
+        let mut tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
         // What the steps met that a search leaves out.
         let mut skipped: Vec<Cand> = Vec::new();
         // Where a search out of time stopped: every line at or after it was read, none before it.
@@ -527,6 +533,27 @@ impl Reader {
             let win = match scanned {
                 Ok(Some(win)) => win,
                 Ok(None) => {
+                    // All that was to be scanned is gone: the job wrote past it. Its newest lines are further on,
+                    // and an empty tail would read as no output. A range that ends is not moved.
+                    let newest_step = c == tops_at[i] && span.ceil.is_none() && !sealed;
+                    if newest_step && again[i] < TAIL_RESCANS {
+                        again[i] += 1;
+                        let cell = self.srcs[i].cell.clone();
+                        output::relook(&self.ctx, &cell).await;
+                        let (now, ended) = {
+                            let j = locked(&cell);
+                            (bounds(&j).1, j.k.ended())
+                        };
+                        if now > end {
+                            self.srcs[i].until = now;
+                            ends[i] = (now, ended);
+                            (tops_at[i], at[i]) = (now, (now, SCAN, [None; 2]));
+                            unread.push(Ranked(bound, i));
+                            continue;
+                        }
+                    }
+                    // Outrun every time: the answer says there is more, and its cursor reads on to it.
+                    outrun |= newest_step;
                     unscanned[i] = true;
                     continue;
                 }
@@ -594,7 +621,7 @@ impl Reader {
             }
         }
         let older = stopped.is_some() || older_page(newest.held.len() as u64, n, newest.cut);
-        self.more = newest.cut || (stopped.is_some() && answer_more(AnswerEnd::Budget));
+        self.more = newest.cut || outrun || (stopped.is_some() && answer_more(AnswerEnd::Budget));
         while newest.held.len() as u64 > n {
             newest.held.pop();
         }

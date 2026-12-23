@@ -29,6 +29,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
+use super::insight::Tally;
 use super::{ApiError, Call, Op, Query, held};
 use crate::LogsQuery;
 use crate::http::{self, Resp};
@@ -344,7 +345,7 @@ impl Document {
 }
 
 /// The sink of one document: the entries a commit followed, and those still waiting for theirs.
-struct Page {
+pub(super) struct Page {
     caller: mpsc::Sender<Bytes>,
     room: Option<held::Room>,
     entries: Vec<u8>,
@@ -420,27 +421,99 @@ impl Answer for Page {
     fn beat(&mut self) {}
 }
 
+/// What a read that does not follow is gathered into: a document or a count. One type for both, so that the
+/// reader is compiled once for them.
+pub(super) enum Gathered {
+    Page(Page),
+    Count(Box<Tally>),
+}
+
+impl Answer for Gathered {
+    fn entry(&mut self, e: &Entry<'_>) {
+        match self {
+            Self::Page(p) => p.entry(e),
+            Self::Count(t) => t.entry(e),
+        }
+    }
+
+    fn shows(&self) -> bool {
+        match self {
+            Self::Page(p) => p.shows(),
+            Self::Count(t) => t.shows(),
+        }
+    }
+
+    fn commit(&mut self, c: Commit) {
+        match self {
+            Self::Page(p) => p.commit(c),
+            Self::Count(t) => t.commit(c),
+        }
+    }
+
+    fn fail(&mut self, f: Failure) {
+        match self {
+            Self::Page(p) => p.fail(f),
+            Self::Count(t) => t.fail(f),
+        }
+    }
+
+    fn held(&self) -> usize {
+        match self {
+            Self::Page(p) => p.held(),
+            Self::Count(t) => t.held(),
+        }
+    }
+
+    async fn hand(&mut self, last: bool) -> Result<(), crate::exec::Cut> {
+        match self {
+            Self::Page(p) => p.hand(last).await,
+            Self::Count(t) => t.hand(last).await,
+        }
+    }
+
+    fn caller(&self) -> mpsc::Sender<Bytes> {
+        match self {
+            Self::Page(p) => p.caller(),
+            Self::Count(t) => t.caller(),
+        }
+    }
+
+    async fn quiet(&mut self) -> Result<(), crate::exec::Cut> {
+        match self {
+            Self::Page(p) => p.quiet().await,
+            Self::Count(t) => t.quiet().await,
+        }
+    }
+
+    fn beat(&mut self) {}
+}
+
 /// Gather a read that does not follow into one document.
 async fn read(reader: Reader, asked: Asked<'_>, room: held::Room) -> Result<Document, ApiError> {
     // The room goes with the page into the reader's task, which goes on for a moment after its caller has left.
-    let page = gather(reader, false, |caller| Page {
-        caller,
-        room: Some(room),
-        entries: vec![0; ROOM],
-        committed: ROOM,
-        handed: ROOM,
-        lines: 0,
-        pending_lines: 0,
-        cursor: asked.cursor.map(str::to_owned),
-        before: None,
-        more: false,
-        skipped: 0,
-        tailing: asked.tail,
-        full: false,
-        busy: false,
-        failed: None,
+    let sink = gather(reader, false, |caller| {
+        Gathered::Page(Page {
+            caller,
+            room: Some(room),
+            entries: vec![0; ROOM],
+            committed: ROOM,
+            handed: ROOM,
+            lines: 0,
+            pending_lines: 0,
+            cursor: asked.cursor.map(str::to_owned),
+            before: None,
+            more: false,
+            skipped: 0,
+            tailing: asked.tail,
+            full: false,
+            busy: false,
+            failed: None,
+        })
     })
     .await?;
+    let Gathered::Page(page) = sink else {
+        return Err(ApiError::new(500, "internal_error", "the logs read failed"));
+    };
     if let Some(f) = page.failed {
         return Err(ended(f));
     }
@@ -474,14 +547,14 @@ async fn read(reader: Reader, asked: Asked<'_>, room: held::Room) -> Result<Docu
 }
 
 /// The sink of a long poll: whether there is an entry to give.
-struct Waiter {
+pub(crate) struct Waiter {
     caller: mpsc::Sender<Bytes>,
     seen: bool,
     failed: Option<Failure>,
 }
 
 impl Waiter {
-    fn new(caller: mpsc::Sender<Bytes>) -> Self {
+    pub(crate) fn new(caller: mpsc::Sender<Bytes>) -> Self {
         Self {
             caller,
             seen: false,
@@ -490,7 +563,7 @@ impl Waiter {
     }
 
     /// `true`: there is an entry. A search that got no turn counts: the read after it says so.
-    fn entry(self) -> Result<bool, ApiError> {
+    pub(crate) fn entry(self) -> Result<bool, ApiError> {
         match self.failed {
             Some(Failure::Busy) => Ok(true),
             Some(f) if !self.seen => Err(ended(f)),
@@ -510,9 +583,13 @@ impl Answer for Waiter {
         self.failed = Some(f);
     }
 
-    // Something to hand over is what ends the wait.
     fn held(&self) -> usize {
         usize::from(self.seen)
+    }
+
+    // The first entry ends the wait: the read after it gives what there is, so none of the rest is read here.
+    fn full(&self) -> bool {
+        self.seen
     }
 
     async fn hand(&mut self, _: bool) -> Result<(), crate::exec::Cut> {

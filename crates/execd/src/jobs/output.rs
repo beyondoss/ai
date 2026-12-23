@@ -905,6 +905,25 @@ pub(crate) async fn catch_up(ctx: &Arc<Ctx>, cell: &JobCell) {
     }
 }
 
+/// Publish what a job's log holds now, whoever watches it: for a reader that found every byte below the published
+/// end gone, which only a newer end can answer.
+pub(crate) async fn relook(ctx: &Ctx, cell: &JobCell) {
+    let out = locked(cell).output.clone();
+    let Some(at) = out.lock().await.log() else {
+        return;
+    };
+    let mut look = Look::default();
+    match look_at(at, &mut look).await {
+        Ok(()) => {
+            let moved = publish(&mut locked(cell), &look);
+            if moved {
+                ctx.jobs.bump_output();
+            }
+        }
+        Err(e) => crate::log_warn!("cannot read a job's output: {e}"),
+    }
+}
+
 /// What a start or a restart finds of a log before the server answers for it.
 pub(crate) enum Looked {
     /// Published. `torn`: its newest segments say nothing.

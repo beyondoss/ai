@@ -158,6 +158,10 @@ struct Modelled {
     ended: bool,
 }
 
+/// The count of readers, which sizes each read's piece, is the process's: the test that crowds it holds this to
+/// write, and a test that bounds what answers cover holds it to read.
+static CROWD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Times stand still, move, or go back, as a clock may.
 struct Rng(u64);
 impl Rng {
@@ -732,6 +736,7 @@ fn absent() -> crate::LogsQuery {
 /// name the run even at its end. It may not end its answer there as if it had got somewhere.
 #[tokio::test]
 async fn a_search_with_context_that_reads_a_run_again_moves_its_cursor() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -764,6 +769,7 @@ async fn a_search_with_context_that_reads_a_run_again_moves_its_cursor() {
 /// moves the cursor, the answers are few, and each match past the mark comes once.
 #[tokio::test]
 async fn a_search_of_a_long_run_read_again_by_the_mark_gets_through_it() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -862,6 +868,7 @@ async fn a_search_of_a_long_run_read_again_by_the_mark_gets_through_it() {
 /// ever: every answer that says there is more moves the cursor.
 #[tokio::test]
 async fn a_skipped_run_whose_output_was_evicted_does_not_hold_the_cursor() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -1111,6 +1118,7 @@ async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
 /// cursor that stays small, having read little more than is held.
 #[tokio::test]
 async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut jobs: Vec<Modelled> = (0..1000)
@@ -1157,6 +1165,7 @@ async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side(
 /// time, still gets through: its cursor names it by offsets.
 #[tokio::test]
 async fn a_search_of_a_run_of_one_time_gets_through_it() {
+    let _shared = CROWD.read().await;
     let ctx = ctx();
     let dir = tempfile::tempdir().unwrap();
     let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
@@ -1962,6 +1971,7 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
 #[tokio::test]
 async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     // Enough reads that each takes the least piece.
+    let _alone = CROWD.write().await;
     let _crowd: Vec<_> = (0..1000).map(|_| super::turn::Live::new()).collect();
     let (mut gaps, mut overstated) = (0, 0);
     for seed in 1..=60u64 {
@@ -2343,6 +2353,32 @@ async fn a_tail_outrun_by_retention_still_gives_only_what_was_asked() {
     assert_eq!(texts(&got, None), want);
 }
 
+/// LG12: a tail whose job wrote past everything it was about to scan, before the job's numbers say so, looks
+/// again and gives the newest lines there are: never an empty tail while there is output.
+#[tokio::test]
+async fn a_tail_whose_scan_was_all_dropped_gives_the_newest_lines() {
+    let query = crate::LogsQuery {
+        tail: Some(5),
+        ..Default::default()
+    };
+    let mut f = following(6 * 1024, query, |job| {
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    // Far more than the log keeps: nothing below the published end is left.
+    for i in 1000..2000 {
+        locked(&f.cell).keep(numbered(i).as_bytes(), false, stamp::now_ns());
+    }
+    f.r.find_tail(5).await;
+    f.r.tail = None;
+    let got = f.drain().await;
+    let want: Vec<String> = (1995..2000)
+        .map(|i| numbered(i).trim_end().to_owned())
+        .collect();
+    assert_eq!(texts(&got, None), want);
+}
+
 /// LG5, LG38: a follower that lost a stream inside a line still being written, and resumes from its cursor with
 /// none of that line held, gives the rest of it, written later, as no line.
 #[tokio::test]
@@ -2626,4 +2662,43 @@ async fn a_search_stopped_after_a_run_is_let_go_of_loses_no_line() {
         let lost: Vec<_> = want.iter().filter(|l| !lines.contains(l)).collect();
         assert_eq!(lines, want, "stopped after {stop}: lost {lost:?}");
     }
+}
+
+/// A long poll's wait asks only whether something new is there: with a long backlog behind its cursor, in one run
+/// or in many, it reads a piece or two of each run and stops. A unit test: what a read took from the rings is seen
+/// nowhere else.
+#[tokio::test]
+async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
+    let _shared = CROWD.read().await;
+    let mut over = Vec::new();
+    for runs in [1u64, 64] {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<Modelled> = (0..runs)
+            .map(|i| start_keeping(&ctx, i, 1_000_000_000 + i, dir.path(), 1 << 20))
+            .collect();
+        let cursor = ask(&ctx, crate::LogsQuery::default()).await.cursor;
+        let piece = format!("{}\n", "x".repeat(99)).repeat(640);
+        for (i, j) in jobs.iter().enumerate() {
+            for n in 0..(1 << 20) / piece.len() as u64 {
+                let ns = 2_000_000_000 + n * 2_000_000 + i as u64;
+                locked(&j.cell).push_at(piece.as_bytes(), false, ns);
+            }
+        }
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            follow: true,
+            cursor,
+            ..Default::default()
+        };
+        let reader = open(&ctx, query, false).unwrap();
+        let (caller, _here) = tokio::sync::mpsc::channel(1);
+        super::source::READ.set(0);
+        // Run where it is called, so that its reads are this thread's.
+        let waited = super::drive(reader, true, None, crate::rest::logs::Waiter::new(caller)).await;
+        let read = super::source::READ.get();
+        assert!(waited.entry().unwrap(), "no entry seen");
+        over.extend((read > runs * (256 << 10)).then_some((runs, read)));
+    }
+    assert!(over.is_empty(), "runs and bytes read: {over:?}");
 }

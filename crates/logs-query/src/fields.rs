@@ -17,7 +17,7 @@ pub const MAX_FIELDS: usize = 200;
 pub const MAX_VALUES: usize = 100;
 pub const VALUE_BYTES: usize = 128;
 /// How many of a field's values are answered.
-const TOP: usize = 10;
+pub const TOP: usize = 10;
 /// Keys a line's JSON cannot be searched under: these names mean something else.
 const TAKEN: [&str; 6] = ["job", "run", "stream", "timestamp", "level", "message"];
 
@@ -298,7 +298,7 @@ impl FieldCatalog {
             .into_iter()
             .map(|(name, seen)| {
                 let mut values: Vec<_> = seen.values.into_iter().collect();
-                values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                values.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 values.truncate(TOP);
                 FieldInfo {
                     name,

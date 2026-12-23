@@ -1410,7 +1410,8 @@ passed through as they are.
 A followed range ends with a cursor frame saying `end`. With no `cursor`, `limit`, `since`, `before` or `tail` it is `tail=100`. Query: `job`
 (repeatable; the op's `names`), `run`, `stream`, `query` (a `+` is a space), `context`, `cursor`, `limit` (lines; default 1000,
 at most 10000), `tail` (at most 10000), `since`, `until`, `before`, `follow` and `follow_ms` (0 to 60000). `follow_ms` is the same read, and only when that has nothing does it follow from
-its cursor until an entry comes, then reads again. The cursor is the last cursor frame the document
+its cursor until an entry comes, then reads again. The wait stops at that first entry (`Answer::full`): it reads none of what
+is behind it. The cursor is the last cursor frame the document
 took: an entry that arrived after it is dropped, never returned, so the next read from `cursor` gives it once. `more` is
 true when the answer stopped at `limit`, at 1 MiB of entries, or because the op's frame said `more`. An `error` frame is `409 conflict`; the op's `400` and
 `403` are `invalid_request` and `forbidden`.
@@ -1451,6 +1452,12 @@ for ten search budgets, then answers what it counted with `more` and a cursor.
 **A read the disk refused** (`output::read_checked`) ends the answer: what was given is committed, then an `error` frame
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
 that is not there is one: its bytes are gone.
+
+**Code layout.** A touched page of the binary brings its 64 KiB neighbourhood into memory, so code that sits between
+the functions a busy sandbox runs is paid for whether or not it is called. The code only the two counting routes call
+(`rest/insight.rs`, `logs-query`'s aggregator and field catalog) is linked into one section after the rest
+(`cold.ld`, passed by `build.rs` on Linux). The names are matched by glob: code renamed out of them costs memory, which
+the `execd memory` check measures, and nothing else.
 
 **Memory.** All reads share `LOADED_POOL` (4 MiB) to load output with: one read of a log takes the reader's share over its
 runs (`read_piece`, 4 to 64 KiB), so a read alone takes 64 KiB and many at once take less. A run is read (one such
