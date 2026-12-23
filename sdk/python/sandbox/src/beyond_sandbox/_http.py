@@ -60,20 +60,21 @@ def parse_url(url: str) -> Target:
     )
 
 
-def build_request(target: Target, headers: list[tuple[str, str]], body: bytes) -> bytes:
+def build_request(target: Target, headers: list[tuple[str, str]], body: bytes | None) -> bytes:
+    """A ``POST`` of a JSON ``body``; with none, a ``GET``."""
     lines = [
-        f"POST {target.path} HTTP/1.1",
+        f"{'GET' if body is None else 'POST'} {target.path} HTTP/1.1",
         f"Host: {target.host_header}",
         "Connection: close",
         "Accept: */*",
-        "Content-Type: application/json",
-        f"Content-Length: {len(body)}",
     ]
+    if body is not None:
+        lines += ["Content-Type: application/json", f"Content-Length: {len(body)}"]
     for name, value in headers:
         if any(c in name + value for c in "\r\n\0"):
             raise InvalidRequestError(f"header {name!r} contains a control character")
         lines.append(f"{name}: {value}")
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body or b"")
 
 
 class ResponseReader:

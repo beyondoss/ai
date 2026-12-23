@@ -570,7 +570,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     );
     // Every way of reading says so, the newest lines and a time range too.
     for q in [
-        "scope=s&tail=10000",
+        "scope=s&tail=5&query=absent",
         "scope=s&since=1h",
         "scope=s&query=web&since=1h",
     ] {

@@ -151,13 +151,13 @@ The tests' director is `tests/support/points.rs`.
 
 ### How much it covers
 
-|                                                 | How                                                                                                  | Complete?                                             |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| **One thing goes wrong**                        | The sweep's first tier: every operation, every point it reaches, every fault there, and from outside | Yes, and the build fails if a combination was not run |
-| **A disk fault, then execd goes**               | The sweep's second tier: each disk fault again, then a kill and restart, and again a power loss      | Yes, the same way                                     |
-| **Two things go wrong, or two operations meet** | Pairs, the least tried first; a run reports what share has been run                                  | No, measured                                          |
-| **Three, and longer histories**                 | Random plans                                                                                         | No                                                    |
-| **Every order of a small protocol**             | The models, not the simulation                                                                       | Yes, within the model's bounds                        |
+|                                                 | How                                                                                                  | Complete?                                                                       |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| **One thing goes wrong**                        | The sweep's first tier: every operation, every point it reaches, every fault there, and from outside | Yes; a point no plan reaches fails the build, a combination not run is reported |
+| **A disk fault, then execd goes**               | The sweep's second tier: each disk fault again, then a kill and restart, and again a power loss      | Yes, the same way                                                               |
+| **Two things go wrong, or two operations meet** | Pairs, the least tried first; a run reports what share has been run                                  | No, measured                                                                    |
+| **Three, and longer histories**                 | Random plans                                                                                         | No                                                                              |
+| **Every order of a small protocol**             | The models, not the simulation                                                                       | Yes, within the model's bounds                                                  |
 
 The first tier is complete over operation x point x fault at that point, and operation x fault from outside (the client
 leaves or reads slowly, execd is killed, restarted or paused, the power is lost, the clock steps). The second is complete

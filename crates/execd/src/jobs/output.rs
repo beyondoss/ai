@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::fault::{self, At, Who};
 use crate::proc;
+use crate::reads;
 use crate::ring::Ring;
 use crate::tail::{Journal, Spool};
 use crate::times::Times;
@@ -167,11 +168,35 @@ pub(crate) async fn read_checked(
         let w = out.window_checked(offset, max);
         return Some((out, w));
     }
-    proc::pooled(move || {
+    if cfg!(feature = "mut_read_thread_per_piece") {
+        return proc::off_runtime(move || {
+            let w = out.window_checked(offset, max);
+            Some((out, w))
+        })
+        .await;
+    }
+    if cfg!(feature = "mut_read_on_runtime_pool") {
+        let read = move || {
+            let w = out.window_checked(offset, max);
+            (out, w)
+        };
+        return tokio::task::spawn_blocking(crate::fault::context::carried_fn(read))
+            .await
+            .ok();
+    }
+    let Some(place) = reads::place().await else {
+        return Some((out, Err(no_reader())));
+    };
+    reads::run(place, move || {
         let w = out.window_checked(offset, max);
         Some((out, w))
     })
     .await
+}
+
+/// Every place for a read is taken: the read fails as one the disk refused does.
+fn no_reader() -> std::io::Error {
+    std::io::Error::other("no reader is free")
 }
 
 /// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go of by
@@ -180,7 +205,10 @@ pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<std::i
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
         return Some(out.window_checked(offset, max));
     }
-    proc::pooled(move || Some(out.window_checked(offset, max))).await
+    let Some(place) = reads::place().await else {
+        return Some(Err(no_reader()));
+    };
+    reads::run(place, move || Some(out.window_checked(offset, max))).await
 }
 
 #[cfg(test)]

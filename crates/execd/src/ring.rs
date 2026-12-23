@@ -917,7 +917,8 @@ impl Ring {
 
     /// Up to `max` bytes from `offset` (or from the oldest byte held, when that is later); where
     /// they start, and the absolute `(from, len)` ranges of them that came from stderr: ascending,
-    /// disjoint, at most [`RANGES_MAX`] (the window is cut before the range that would exceed it).
+    /// disjoint, every one inside the bytes answered (R6), at most [`RANGES_MAX`] (the window is cut before the
+    /// range that would exceed it).
     pub fn read(&self, offset: u64, max: usize) -> Window {
         self.read_checked(offset, max).0
     }

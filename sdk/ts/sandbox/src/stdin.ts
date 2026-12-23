@@ -7,6 +7,7 @@ import {
   StdinClosedError,
   StdinGapError,
   TransportError,
+  withStatus,
 } from "./errors.js";
 import type { SandboxError } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
@@ -36,8 +37,18 @@ const sleep = (ms: number): Promise<void> =>
     (t as { unref?: () => void }).unref?.();
   });
 
-/** The error class of each of the kernel's write faults. One to one. */
 function faultError(
+  fault: WFault,
+  status: number,
+  held: number | undefined,
+  detail: string,
+  id: string,
+): SandboxError {
+  return withStatus(faultClass(fault, status, held, detail, id), status);
+}
+
+/** The error class of each of the kernel's write faults. One to one. */
+function faultClass(
   fault: WFault,
   status: number,
   held: number | undefined,

@@ -22,6 +22,8 @@ pub struct Page {
     pub read: usize,
     /// The endpoint said it ended early with more to give (a search out of time).
     pub more: bool,
+    /// Lines a search left out for their size, as the committed frames count them.
+    pub skipped_long_lines: u64,
 }
 
 /// Frames in, a [`Page`] out.
@@ -61,6 +63,10 @@ impl Collector {
             self.page.read += std::mem::take(&mut self.pending_read);
             self.page.cursor = Some(c.to_string());
             self.page.more = obj.contains_key("more");
+            self.page.skipped_long_lines += obj
+                .get("skipped_long_lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
         } else if obj.contains_key("type") {
             if let Some(line) = obj.get("line") {
                 self.pending_read += 1;
@@ -91,12 +97,16 @@ impl Page {
     /// The tool's result. `more` says a call with the cursor has more to give: the page stopped at its size
     /// or at `limit` lines, not at the end of what exists.
     pub fn into_result(self, scope: &str, more: bool) -> Value {
-        json!({
+        let mut result = json!({
             "scope": scope,
             "entries": self.entries,
             "cursor": self.cursor,
             "more": more,
-        })
+        });
+        if self.skipped_long_lines > 0 {
+            result["skipped_long_lines"] = self.skipped_long_lines.into();
+        }
+        result
     }
 }
 
@@ -175,6 +185,23 @@ mod tests {
         let page = c.finish();
         assert!(page.more);
         assert_eq!(page.cursor.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn lines_left_out_are_counted_by_the_frames_that_committed_them() {
+        let mut c = Collector::new(None);
+        feed(
+            &mut c,
+            vec![
+                json!({"cursor": "a", "skipped_long_lines": 1}),
+                line(1, 0),
+                json!({"cursor": "b", "skipped_long_lines": 2}),
+            ],
+        );
+        let out = c.finish().into_result("", false);
+        assert_eq!(out["skipped_long_lines"], 3);
+        let none = Collector::new(None).finish().into_result("", false);
+        assert!(none.get("skipped_long_lines").is_none());
     }
 
     #[test]
