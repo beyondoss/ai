@@ -25,6 +25,7 @@ vstd = "=0.0.0-2026-11-01-0251"
 verify = true
 
 [features]
+mut_level_forgets_segment = [] # a job over the level is told the level, and keeps up to a segment over it
 mut_window_before_base = [] # a read starts below the oldest byte held (R1)
 mut_read_gives_up_running = [] # a running job's unread output is declared lost (TR4)
 mut_read_never_gives_up = [] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
@@ -71,7 +72,6 @@ mut_page_never_older = [] # a full page says there is nothing older (LG23, liven
 mut_since_excludes_its_time = [] # a line at `since` is left out (LG24)
 mut_until_includes_its_time = [] # a line at `until` is given (LG24)
 mut_span_ignores_ceil = [] # a range or a page gives what is past its end (LG24)
-mut_since_jumps_too_far = [] # a read since a time begins past the first byte of it (LG25)
 mut_cursor_hints_unbounded = [] # a cursor hints every part-read run, whatever its size (LG17)
 mut_page_takes_open_line = [] # a page back gives a line that is the cursor's (LG28)
 mut_page_forgets_open_line = [] # `before` carries no offsets of a run still writing (LG28)

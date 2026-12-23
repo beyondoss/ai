@@ -741,10 +741,11 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
     ctx.jobs.bump_output();
 }
 
-/// The bytes of output job `j` may keep now: what it asked for, or the running jobs' level.
+/// The text job `j`'s writer is told to keep now: what it asked for, or less than the running jobs' level
+/// ([`execd_jobs::running::level_retain`]).
 pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
     let level = ctx.jobs.running.level().load(Ordering::Acquire);
-    (j.retain as u64).min(level)
+    execd_jobs::running::level_retain(j.retain as u64, level, crate::log::format::SEGMENT)
 }
 
 /// [`Output::files`] is all a deletion waits for: the spool goes, and a reader holding a segment finishes.

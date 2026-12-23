@@ -558,14 +558,12 @@ mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not t
 mut_op_in_handler = [] # a job operation runs in its request's handler and is dropped with it (`tests/faults.rs`)
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
-mut_read_thread_per_piece = [] # a thread is made for each piece of output read
-mut_read_on_runtime_pool = [] # output is read on the runtime's blocking pool, which its end waits for
 mut_read_no_place_bound = [] # reads under way are not bounded
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",
 ] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
-mut_job_holds_spool = [] # a job's output goes straight to its spool files, which it can truncate (`crates/execd-sim-run`, catalogue R3)
+mut_level_forgets_segment = ["beyond-execd-jobs/mut_level_forgets_segment"]
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)
