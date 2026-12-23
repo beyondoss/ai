@@ -9,4 +9,4 @@ bounds and what it leaves out in its header.
 there (`honest`).
 
 Mutations, each red in the proof, in `tests/log.rs` and in the model: `mut_retire_under_floor`, `mut_takes_unchecked`,
-`mut_failed_is_nothing`, `mut_gap_silent`.
+`mut_failed_is_nothing`, `mut_gap_silent`, `mut_gone_is_nothing`, `mut_slice_forgets` (the model feeds records one slice each).
