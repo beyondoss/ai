@@ -613,7 +613,7 @@ impl Look {
         let Some(held) = locked(&at.warm).held.clone() else {
             return false;
         };
-        if !place.hint().is_some_and(|h| h.number == held.number) {
+        if place.hint().is_none_or(|h| h.number != held.number) {
             return false;
         }
         HERE.with(|reader| {
