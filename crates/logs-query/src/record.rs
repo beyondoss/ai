@@ -153,6 +153,15 @@ pub(crate) fn named(text: &str, names: &[String]) -> Option<Map<String, Value>> 
     Some(kept)
 }
 
+/// Whether a lookup of one of `names` can reach the member `key`.
+pub(crate) fn reached(key: &str, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        name.strip_prefix(key).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with('.') && !cfg!(feature = "mut_named_forgets_dotted")
+        })
+    })
+}
+
 struct Named<'n>(&'n [String]);
 
 impl<'de> Visitor<'de> for Named<'_> {
@@ -165,13 +174,7 @@ impl<'de> Visitor<'de> for Named<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut kept = Map::new();
         while let Some(Text(key)) = map.next_key()? {
-            let reached = self.0.iter().any(|name| {
-                name.strip_prefix(&*key).is_some_and(|rest| {
-                    rest.is_empty()
-                        || rest.starts_with('.') && !cfg!(feature = "mut_named_forgets_dotted")
-                })
-            });
-            if reached {
+            if reached(&key, self.0) {
                 // A repeated key's last value wins, as in `object`.
                 if !(cfg!(feature = "mut_named_keeps_first") && kept.contains_key(&*key)) {
                     let value = map.next_value()?;
@@ -371,7 +374,7 @@ impl<'de> Visitor<'de> for Member<'_, '_, 'de> {
 
 /// A value read and dropped. Read as `object` reads it, not skipped: the same lines are refused.
 #[derive(Clone, Copy)]
-struct Skip;
+pub(crate) struct Skip;
 
 impl<'de> DeserializeSeed<'de> for Skip {
     type Value = ();

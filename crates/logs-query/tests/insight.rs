@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use logs_query::{
-    AggError, AggRequest, Aggregator, Calculation, FieldCatalog, FieldType, MAX_BINS, MAX_ENTRIES,
-    MAX_FIELDS, MAX_GROUPS, MAX_VALUES, Meta, Op,
+    AggError, AggRequest, Aggregator, Calculation, FieldCatalog, FieldType, MAX_ENTRIES,
+    MAX_FIELDS, MAX_GROUPS, MAX_POINTS, MAX_VALUES, Meta, Op,
 };
 
 fn calc(op: Op, field: &str) -> Calculation {
@@ -112,24 +112,19 @@ fn every_cap_is_said() {
     assert!(out.capped.entries);
     assert_eq!(out.series[0].values[0], MAX_ENTRIES as f64);
 
-    // Values far apart take a sketch some 35,000 counters: the cap is on all of them together.
+    // A point is a cell and a step of value: the cap is on all of them together.
     let ops = vec![calc(Op::P50, "v"), calc(Op::P99, "v")];
     let mut agg = Aggregator::new(req(ops, &["id"])).unwrap();
-    for i in 0..MAX_GROUPS {
-        for v in ["1e-8", "1e300"] {
+    let steps = MAX_POINTS / MAX_GROUPS / 2 + 10;
+    for v in 0..steps {
+        for i in 0..MAX_GROUPS {
+            let v = 1.05_f64.powi(v as i32);
             agg.add(format!(r#"{{"id":{i},"v":{v}}}"#).as_bytes(), &at(0));
         }
     }
     let out = agg.finish();
     assert!(out.capped.entries);
-    let counted = out.series.iter().filter(|s| s.values[0] != 0.0).count();
-    // One more than fit: the sketch whose value crosses the cap is not turned back.
-    let most = MAX_BINS / 35_000 + 2;
-    assert!(
-        (most / 2..=most).contains(&counted),
-        "{counted} of {} sketches",
-        out.series.len()
-    );
+    assert!(out.series.iter().all(|s| s.values[0] != 0.0));
 
     let mut agg = Aggregator::new(req(Vec::new(), &["id", "long"])).unwrap();
     for i in 0..MAX_GROUPS + 7 {
@@ -305,4 +300,105 @@ fn a_long_line_leaves_no_buffer_behind() {
         "{}",
         catalog.line_buffers()
     );
+}
+
+/// A chart reads only the members it names, and finds in them what a read of the whole object finds: a dotted name
+/// as written or one object down, the first value in an array, a key's last value, and the words a `level` and a
+/// `message` may be under. A line that is not an object is its own message.
+#[test]
+fn a_chart_reads_what_it_names_of_a_line() {
+    let mut agg = Aggregator::new(AggRequest {
+        start_ms: 0,
+        end_ms: 60_000,
+        breakdowns: ["user.plan", "status", "level", "message"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..AggRequest::default()
+    })
+    .unwrap();
+    for line in [
+        r#"{"user":{"plan":"pro"},"status":[[200],500],"severity":"ERR","msg":"a","skipped":{"plan":1}}"#,
+        r#"{"user.plan":"free","status":1,"status":2.5,"log":{"level":40},"fields":{"message":"b"}}"#,
+        r#"{"user":[{"x":1},{"plan":null},{"plan":"team"}],"status":true,"message":"\u001b[31mc"}"#,
+        "plain words",
+    ] {
+        agg.add(line.as_bytes(), &at(1));
+    }
+    let groups: Vec<Vec<String>> = agg
+        .finish()
+        .series
+        .into_iter()
+        .map(|s| s.group.into_iter().map(|(_, v)| v).collect())
+        .collect();
+    let of = |v: [&str; 4]| v.map(str::to_owned).to_vec();
+    assert_eq!(
+        groups,
+        [
+            of(["", "", "", "plain words"]),
+            of(["free", "2.5", "warn", "b"]),
+            of(["pro", "200", "error", "a"]),
+            of(["team", "true", "", "c"]),
+        ]
+    );
+}
+
+/// Values are told apart by a 64-bit hash: of the shapes programs print, as many as a chart takes, none is taken
+/// for another.
+#[test]
+fn distinct_values_of_common_shapes_are_all_counted() {
+    // A fixed scramble, for values with no order to them.
+    let spread = |i: u64| {
+        let x = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^ (x >> 29)
+    };
+    type Shape<'a> = (&'a str, Box<dyn Fn(u64) -> String + 'a>);
+    let shapes: [Shape<'_>; 7] = [
+        ("sequential ids", Box::new(|i| format!("\"user-{i:07}\""))),
+        ("numbers", Box::new(|i| i.to_string())),
+        (
+            "uuids",
+            Box::new(|i| {
+                let (a, b) = (spread(i), spread(i << 32 | 7));
+                format!(
+                    "\"{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}\"",
+                    a >> 32,
+                    a & 0xffff,
+                    a >> 16 & 0xfff,
+                    b >> 48 & 0xfff,
+                    b & 0xffff_ffff_ffff
+                )
+            }),
+        ),
+        (
+            "addresses",
+            Box::new(|i| format!("\"10.{}.{}.{}\"", i >> 16, i >> 8 & 255, i & 255)),
+        ),
+        (
+            "paths with one part changing",
+            Box::new(|i| format!("\"/api/v1/users/{i}/orders\"")),
+        ),
+        (
+            "16 bytes, the first 8 differ",
+            Box::new(|i| format!("\"{i:08}abcdefgh\"")),
+        ),
+        (
+            "16 bytes, the last 8 differ",
+            Box::new(|i| format!("\"abcdefgh{i:08}\"")),
+        ),
+    ];
+    for (shape, value) in shapes {
+        let mut agg = Aggregator::new(AggRequest {
+            start_ms: 0,
+            end_ms: 60_000,
+            calculations: vec![calc(Op::CountDistinct, "id")],
+            ..AggRequest::default()
+        })
+        .unwrap();
+        for i in 0..MAX_ENTRIES as u64 {
+            agg.add(format!(r#"{{"id":{}}}"#, value(i)).as_bytes(), &at(0));
+        }
+        let out = agg.finish();
+        assert_eq!(out.series[0].values[0], MAX_ENTRIES as f64, "{shape}");
+        assert!(!out.capped.entries, "{shape}");
+    }
 }
