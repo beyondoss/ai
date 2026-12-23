@@ -95,7 +95,8 @@ pub(super) async fn judge(
             }
             output::Upto::of(&j)
         };
-        let Some((guard, Ok(window))) = output::read_checked(out, upto, at, CHUNK).await else {
+        let Some((guard, Ok(window))) = output::read_checked(out, upto, at, CHUNK, false).await
+        else {
             return Err(());
         };
         out = guard;

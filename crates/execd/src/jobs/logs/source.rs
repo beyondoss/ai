@@ -639,7 +639,7 @@ impl Src {
         let stop = end.min(self.until);
         let out = if self.at < stop {
             let max = usize_of(stop - self.at).min(piece);
-            let (out, mut window) = self.read(out, self.at, max).await?;
+            let (out, window) = self.read_on(out, self.at, max, stop).await?;
             progressed = true;
             // What was there is gone, from here or a hole further on.
             if window.from > self.at {
@@ -653,9 +653,6 @@ impl Src {
                     window.starts
                 };
                 self.evict(w, window.from, starts);
-                window
-                    .data
-                    .truncate(usize_of(stop.saturating_sub(window.from)));
             }
             if window.data.is_empty() {
                 out
@@ -714,9 +711,35 @@ impl Src {
         offset: u64,
         max: usize,
     ) -> Result<(output::Guard, output::Window), String> {
+        self.read_as(out, offset, max, false).await
+    }
+
+    /// [`Src::read`] for a scan that goes forward: a full chunk ends where a record does, which may be past
+    /// [`CHUNK`]. Nothing at or past `stop` is given.
+    pub(super) async fn read_on(
+        &self,
+        out: output::Guard,
+        offset: u64,
+        max: usize,
+        stop: u64,
+    ) -> Result<(output::Guard, output::Window), String> {
+        let (out, mut window) = self.read_as(out, offset, max, max == CHUNK).await?;
+        window
+            .data
+            .truncate(usize_of(stop.saturating_sub(window.from)));
+        Ok((out, window))
+    }
+
+    async fn read_as(
+        &self,
+        out: output::Guard,
+        offset: u64,
+        max: usize,
+        whole_records: bool,
+    ) -> Result<(output::Guard, output::Window), String> {
         let upto = output::Upto::of(&locked(&self.cell));
         self.pin.get_or_init(|| out.pin());
-        match output::read_checked(out, upto, offset, max).await {
+        match output::read_checked(out, upto, offset, max, whole_records).await {
             Some((out, Ok(window))) => {
                 #[cfg(test)]
                 READ.set(READ.get() + window.data.len() as u64);

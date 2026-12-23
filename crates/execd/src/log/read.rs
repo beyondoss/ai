@@ -74,7 +74,7 @@ impl Place {
     }
 }
 
-/// The newest segment of a log, held open: a read of what is in it opens and lists nothing, and takes only what
+/// A segment of a log, the newest or the one last read, held open: a read of what is in it opens and lists nothing, and takes only what
 /// the page cache holds, so it may be made on the runtime.
 #[derive(Clone)]
 pub(crate) struct Held {
@@ -138,7 +138,7 @@ pub struct Log<'r> {
 struct Segment {
     number: u64,
     /// `None`: the newest, which the [`Log`] holds.
-    file: Option<File>,
+    file: Option<Arc<File>>,
     base: u64,
     /// The text offset of the next record.
     off: u64,
@@ -185,6 +185,8 @@ pub struct Cursor<'a> {
     failed: Option<io::Error>,
     /// [`Self::starts`], of the data last given.
     starts: [bool; 2],
+    /// The last segment opened that is not the newest.
+    older: Option<Held>,
 }
 
 impl LogDir {
@@ -591,6 +593,7 @@ impl Log<'_> {
             after: None,
             failed: None,
             starts: [true; 2],
+            older: None,
         }
     }
 
@@ -719,6 +722,11 @@ impl Log<'_> {
 }
 
 impl Cursor<'_> {
+    /// The last segment this read opened that is not the newest ([`Log::newest_held`]), to hold on to.
+    pub(crate) fn older_held(&mut self) -> Option<Held> {
+        self.older.take()
+    }
+
     /// Where the next read goes on from: after the last item given.
     pub fn place(&self) -> Place {
         self.place
@@ -761,6 +769,24 @@ impl Cursor<'_> {
         }
     }
 
+    /// Whether going on would read the segment again: all that the buffer holds has been given. The place is then
+    /// the record to read next, so that a read from it takes nothing twice.
+    pub(crate) fn drained(&mut self) -> bool {
+        if self.piece < self.reader.pieces.len() {
+            return false;
+        }
+        if let Some(seg) = &self.seg {
+            let have = &self.reader.buf[seg.start..seg.filled];
+            if !seg.eof && format::record_size(have).is_some_and(|n| have.len() >= n) {
+                return false;
+            }
+        }
+        if let Some(after) = self.after.take() {
+            self.place.at = Some(after);
+        }
+        true
+    }
+
     /// The next of the kernel's pieces.
     fn give(&mut self) -> Item<'_> {
         let (rec, off, len) = match self.reader.pieces[self.piece] {
@@ -796,7 +822,7 @@ impl Cursor<'_> {
     /// Fill the buffer behind what is left of it.
     fn refill(&mut self, seg: &mut Segment) -> io::Result<()> {
         let Some(dir) = self.dir else { return Ok(()) };
-        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f.as_ref())) else {
+        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f)) else {
             return Ok(());
         };
         let buf = &mut self.reader.buf;
@@ -817,11 +843,18 @@ impl Cursor<'_> {
         let file = match held {
             true => None,
             false => match dir.open(number) {
-                Ok(Some(file)) => Some(file),
+                Ok(Some(file)) => Some(Arc::new(file)),
                 Ok(None) => return self.show(Look::Nothing),
                 Err(e) => return self.fail(e),
             },
         };
+        if let Some(file) = &file {
+            self.older = Some(Held {
+                path: dir.path.clone(),
+                number,
+                file: file.clone(),
+            });
+        }
         let mut seg = Segment {
             number,
             file,
