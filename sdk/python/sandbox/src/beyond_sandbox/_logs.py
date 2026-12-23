@@ -146,7 +146,9 @@ def _entry(v: Any) -> LogEntry:
             code, signal = int(v["code"]), v.get("signal")
             return LogExited(t=t, job=job, run=run, scope=scope, code=code, signal=signal)
         if kind == "gap":
-            return LogGap(t=t, job=job, run=run, scope=scope, bytes=int(v["bytes"]))
+            lost = v.get("bytes")
+            lost = None if lost is None else int(lost)
+            return LogGap(t=t, job=job, run=run, scope=scope, bytes=lost)
     except (KeyError, TypeError, ValueError, AttributeError):
         pass
     raise ProtocolError(f"unreadable log entry: {json.dumps(v)[:200]}")
@@ -287,10 +289,6 @@ def _read(q: Query) -> Op[None]:
 
 
 def _follow(q: Query) -> Op[None]:
-    if q.until is not None:
-        raise InvalidRequestError(
-            "`follow` takes no `until`: read a range that ends without `follow`"
-        )
     remaining = q.limit
     if remaining is not None and remaining <= 0:
         raise InvalidRequestError("`limit` is at least 1")
@@ -348,6 +346,8 @@ def _follow(q: Query) -> Op[None]:
                             return
                     if not pending:
                         yield Emit(_Item(None, cursor, before, truncated))
+                    if frame.get("end") is True:
+                        return  # the range is over: the only end a follow has of its own
                     resume = cursor
                     pending, held = [], 0
         except (TransportError, TimeoutError):
@@ -355,7 +355,7 @@ def _follow(q: Query) -> Op[None]:
             if not connected:
                 raise
         yield Release()
-        # The stream ended (not a follow's own end, it has none): open it again.
+        # The stream ended without saying so: it was dropped, and is opened again.
         if attempts == 0:
             since_ms = K.now_ms()
         attempts += 1

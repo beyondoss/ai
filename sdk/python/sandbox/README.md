@@ -225,9 +225,10 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
 ## Logs
 
 `sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
-`exited` or `gap` (output that was dropped), told apart by `type`. It takes `query`, `job` (one or several), `since`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `since`,
 `until`, `tail`, `limit` (lines in all), `context`, `follow` and `all_scopes`. Without `follow` it reads to the end.
-With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; `close()`, `with`, or
+With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
+ends once that time has passed; `close()`, `with`, or
 dropping the loop's iterator closes it. `logs.cursor` covers what you were given: keep it and pass it back as `cursor`,
 with the same filters. It moves once per batch, so stopping inside a batch gives that batch again. A refusal (`409`,
 `cursor_query_mismatch`) is raised, never answered by starting over. `AsyncSandbox.logs()` is the same, with

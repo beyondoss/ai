@@ -64,10 +64,10 @@ export interface LogExited extends LogBase {
   signal?: number;
 }
 
-/** Output that was dropped before it could be read: `bytes` of it. */
+/** Output that is missing here: `bytes` of it, when the sandbox knows (not for a program that was removed). */
 export interface LogGap extends LogBase {
   type: "gap";
-  bytes: number;
+  bytes?: number;
 }
 
 export type LogEntry = LogLine | LogStarted | LogExited | LogGap;
@@ -79,7 +79,7 @@ export interface LogsOptions {
   job?: string | string[];
   /** `"10m"`, `"2h"`, an RFC 3339 time or a `Date`. Included. */
   since?: string | Date;
-  /** As `since`. Not included, and not with `follow`. */
+  /** As `since`. Not included. A `follow` ends once it has passed. */
   until?: string | Date;
   /** The newest N matching lines. */
   tail?: number;
@@ -221,11 +221,6 @@ export class Logs implements AsyncIterable<LogEntry> {
     scope: string,
     o: LogsOptions,
   ): AsyncGenerator<LogEntry, void, void> {
-    if (o.until !== undefined) {
-      throw new InvalidRequestError(
-        "`follow` takes no `until`: read a range that ends without `follow`",
-      );
-    }
     const k = await Kernel.load();
     const filters = filtersOf(scope, o);
     let remaining = o.limit;
@@ -287,6 +282,8 @@ export class Logs implements AsyncIterable<LogEntry> {
               ) return;
             }
             this.cursor = resume = f.cursor;
+            // The range is over: the only end a follow has of its own.
+            if (f.end) return;
             pending = [];
             held = 0;
           }
@@ -302,7 +299,7 @@ export class Logs implements AsyncIterable<LogEntry> {
         opened?.close();
       }
       if (o.signal?.aborted) return;
-      // The stream ended: a follow has no end of its own, so it is opened again.
+      // The stream ended without saying so: it was dropped, and is opened again.
       if (attempts === 0) since = Date.now();
       attempts++;
       o.onReconnecting?.({ attempts, sinceMs: Date.now() - since });
@@ -435,7 +432,8 @@ function entryOf(v: unknown): LogEntry {
         && typeof e.offset === "number"
         && (e.stream === "stdout" || e.stream === "stderr"))
       || (e.type === "exited" && typeof e.code === "number")
-      || (e.type === "gap" && typeof e.bytes === "number"));
+      || (e.type === "gap"
+        && (e.bytes === undefined || typeof e.bytes === "number")));
   if (!ok) {
     throw new ProtocolError(
       `unreadable log entry: ${JSON.stringify(v)?.slice(0, 200)}`,
@@ -449,6 +447,7 @@ interface LogFrame {
   cursor?: string | undefined;
   before?: string | undefined;
   more?: boolean;
+  end?: boolean;
   error?: unknown;
 }
 
@@ -461,6 +460,7 @@ function frameOf(line: Uint8Array): LogFrame {
     cursor: optional(v.cursor),
     before: optional(v.before),
     more: v.more === true,
+    end: v.end === true,
   };
 }
 

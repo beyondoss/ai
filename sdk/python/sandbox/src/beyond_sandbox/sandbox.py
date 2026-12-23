@@ -148,7 +148,7 @@ class Sandbox:
         ``query`` is what to match, such as ``level:>=warn``. ``job`` names one program or several.
         ``since`` (included) and ``until`` (not) are ``"10m"``, ``"2h"``, an RFC 3339 time or an aware
         ``datetime``. ``tail`` is the newest N lines; ``limit`` stops after N lines. ``context`` adds N
-        lines around each match. Without ``follow`` it reads to the end; with it, it stays open and
+        lines around each match. A ``follow`` ends once ``until`` has passed. Without ``follow`` it reads to the end; with it, it stays open and
         reopens a lost connection where it stopped. ``cursor`` and ``before`` are an earlier read's, with
         the same filters."""
         q = Query(
@@ -287,7 +287,7 @@ class AsyncSandbox:
         ``query`` is what to match, such as ``level:>=warn``. ``job`` names one program or several.
         ``since`` (included) and ``until`` (not) are ``"10m"``, ``"2h"``, an RFC 3339 time or an aware
         ``datetime``. ``tail`` is the newest N lines; ``limit`` stops after N lines. ``context`` adds N
-        lines around each match. Without ``follow`` it reads to the end; with it, it stays open and
+        lines around each match. A ``follow`` ends once ``until`` has passed. Without ``follow`` it reads to the end; with it, it stays open and
         reopens a lost connection where it stopped. ``cursor`` and ``before`` are an earlier read's, with
         the same filters."""
         q = Query(

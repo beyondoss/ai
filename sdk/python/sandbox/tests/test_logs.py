@@ -27,6 +27,7 @@ from beyond_sandbox import (
     InvalidRequestError,
     LogEntry,
     LogExited,
+    LogGap,
     LogLine,
     LogReconnecting,
     NotOfferedError,
@@ -52,6 +53,8 @@ class Conn:
     end: bool = False
     status: int | None = None
     error: object = None
+    #: The range is over: the last cursor frame says so, and the body ends.
+    over: bool = False
 
 
 def cursor_of(at: int, query: str) -> str:
@@ -134,6 +137,8 @@ class Server:
             if tail is not None:
                 at = max(0, size - int(tail))
             body = frames(self.entries, at, query)
+            if conn.over:
+                body += json.dumps({"cursor": cursor_of(size, query), "end": True}) + "\n"
             if conn.error is not None:
                 body += json.dumps({"error": conn.error}) + "\n"
             if conn.cut is not None:
@@ -141,7 +146,7 @@ class Server:
                 return
             send(200, "application/x-ndjson", body)
             h.wfile.flush()
-            if not conn.end and conn.error is None:
+            if not (conn.end or conn.over) and conn.error is None:
                 self.hold(h.connection)
             return
         # One JSON answer. A page is at most 3 entries, whatever `limit` allows.
@@ -346,13 +351,40 @@ def test_a_409_on_a_reconnect_is_raised(serve: Serve) -> None:
     assert len(got) == 3 and len(s.seen) == 2
 
 
-def test_never_reached_fails_at_once_and_until_is_refused(serve: Serve) -> None:
+def test_never_reached_fails_at_once() -> None:
     with pytest.raises(TransportError):
         list(Sandbox(HttpTransport("http://127.0.0.1:1/exec")).logs(follow=True))
-    sb, s = serve(0)
-    with pytest.raises(InvalidRequestError):
-        list(sb.logs(follow=True, until="1m"))
-    assert not s.seen
+
+
+def test_a_follow_ends_when_the_sandbox_says_the_range_is_over(serve: Serve) -> None:
+    sb, s = serve(5, Conn(over=True))
+    logs = sb.logs(follow=True, query="x", until="1m")
+    assert offsets(list(logs)) == list(range(5))
+    assert (len(s.seen), s.seen[0]["until"], logs.cursor) == (1, ["1m"], "c.5.x.")
+
+
+def test_a_cut_just_before_the_end_frame_resumes_then_ends(serve: Serve) -> None:
+    entries = [line(i) for i in range(3)]
+    sent = frames(entries, 0, "x.")
+    # The reconnect has nothing left in the range: only the end frame.
+    sb, s = serve(entries, Conn(over=True, cut=len(sent)), Conn(over=True))
+    assert offsets(list(sb.logs(follow=True, query="x", until="1m"))) == [0, 1, 2]
+    assert [q.get("cursor") for q in s.seen] == [None, ["c.3.x."]]
+    assert s.seen[1]["until"] == ["1m"]
+
+
+def test_resumed_past_until_it_gives_nothing_and_ends(serve: Serve) -> None:
+    sb, s = serve(3, Conn(over=True))
+    logs = sb.logs(follow=True, query="x", until="1m", cursor="c.3.x.")
+    assert list(logs) == []
+    assert (logs.cursor, len(s.seen)) == ("c.3.x.", 1)
+
+
+def test_a_gap_may_not_know_its_size(serve: Serve) -> None:
+    gap = {"type": "gap", "t": T, "job": "web", "run": 1}
+    sb, _ = serve([gap, line(0)])
+    got = list(sb.logs())
+    assert isinstance(got[0], LogGap) and got[0].bytes is None
 
 
 def test_async_reads_pages_follows_through_a_cut_and_closes(serve: Serve) -> None:

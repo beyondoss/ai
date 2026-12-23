@@ -419,9 +419,10 @@ class LogExited(_LogBase):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LogGap(_LogBase):
-    """Output that was dropped before it could be read: ``bytes`` of it."""
+    """Output that is missing here: ``bytes`` of it, when the sandbox knows (not for a program that was
+    removed)."""
 
-    bytes: int
+    bytes: int | None = None
     type: Literal["gap"] = "gap"
 
 

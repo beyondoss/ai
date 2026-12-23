@@ -37,6 +37,8 @@ interface Conn {
   status?: number;
   retryAfter?: number;
   error?: unknown;
+  /** The range is over: the last cursor frame says so, and the body ends. */
+  over?: boolean;
 }
 
 /** A cursor is how many entries were given, and of which query. */
@@ -91,14 +93,20 @@ async function server(
         at = to;
         body += `${JSON.stringify({ cursor: cursorOf(at, query) })}\n`;
       }
+      if (conn.over) {
+        body += `${
+          JSON.stringify({ cursor: cursorOf(at, query), end: true })
+        }\n`;
+      }
       if (conn.error !== undefined) {
         body += `${JSON.stringify({ error: conn.error })}\n`;
       }
       res.writeHead(200, { "content-type": "application/x-ndjson" });
       if (conn.cut !== undefined) {
         res.write(body.slice(0, conn.cut), () => res.socket?.destroy());
-      } else if (conn.end || conn.error !== undefined) res.end(body);
-      else res.write(body);
+      } else if (conn.end || conn.over || conn.error !== undefined) {
+        res.end(body);
+      } else res.write(body);
       return;
     }
     // One JSON answer. A page is at most `batch` entries, whatever `limit` allows.
@@ -380,11 +388,42 @@ describe("logs with follow", () => {
     expect(await failure(all(sb.logs(follow)))).toBeInstanceOf(TransportError);
   });
 
-  it("refuses `until`, which no stream could end on", async () => {
-    const s = await server([]);
-    expect(await failure(all(s.sandbox.logs({ ...follow, until: "1m" }))))
-      .toBeInstanceOf(InvalidRequestError);
-    expect(s.seen).toHaveLength(0);
+  it("ends when the sandbox says the range is over", async () => {
+    const s = await server(lines(0, 5), [{ over: true }]);
+    const logs = s.sandbox.logs({ ...follow, until: "1m" });
+    expect(offsets(await all(logs))).toEqual(range(0, 5));
+    expect(s.seen).toHaveLength(1);
+    expect(s.seen[0]!.get("until")).toBe("1m");
+    expect(logs.cursor).toBe("c.5.x.");
+  });
+
+  it("a cut just before the end frame is a drop: it resumes, then ends", async () => {
+    const log = lines(0, 3);
+    const sent = "{}\n" + log.map((e) => `${JSON.stringify(e)}\n`).join("")
+      + `${JSON.stringify({ cursor: cursorOf(3, "x.") })}\n`;
+    // The reconnect has nothing left in the range: only the end frame.
+    const s = await server(log, [{ over: true, cut: sent.length }, {
+      over: true,
+    }]);
+    expect(offsets(await all(s.sandbox.logs({ ...follow, until: "1m" }))))
+      .toEqual(range(0, 3));
+    expect(s.seen).toHaveLength(2);
+    expect(s.seen[1]!.get("cursor")).toBe("c.3.x.");
+    expect(s.seen[1]!.get("until")).toBe("1m");
+  });
+
+  it("resumed past `until` it gives nothing and ends", async () => {
+    const s = await server(lines(0, 3), [{ over: true }]);
+    const logs = s.sandbox.logs({ ...follow, until: "1m", cursor: "c.3.x." });
+    expect(await all(logs)).toEqual([]);
+    expect(logs.cursor).toBe("c.3.x.");
+    expect(s.seen).toHaveLength(1);
+  });
+
+  it("a gap may not know its size", async () => {
+    const gap = { type: "gap", t: T, job: "web", run: 1 } as const;
+    const s = await server([gap, line(0)]);
+    expect(await all(s.sandbox.logs())).toEqual([gap, line(0)]);
   });
 });
 
