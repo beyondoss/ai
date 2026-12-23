@@ -25,22 +25,32 @@ pub struct Plan {
     pub scenarios: Arc<Vec<(String, Value)>>,
     pub filter: Option<String>,
     pub bins: Binaries,
-    /// Backends started at once.
+    /// Sandboxes running at once.
     pub parallel: usize,
 }
 
-/// Run every driver against every backend. Backends run in parallel (each started once, its drivers
-/// one after another); the cells come back in plan order.
+/// Run every driver against every backend. Each (backend, driver) is its own unit of work on its own
+/// sandbox: the driver's cell, then the relay pairs it leads (A), one after another. Units run in
+/// parallel; the cells come back in plan order. `e2b` and `beyond` are one paid or borrowed sandbox,
+/// so each is one unit that every driver leads in turn.
 pub async fn run(plan: Plan) -> Vec<Cell> {
     let plan = Arc::new(plan);
     let gate = Arc::new(Semaphore::new(plan.parallel.max(1)));
+    let drivers = plan.drivers.len();
     let mut tasks = Vec::new();
     for name in plan.backends.clone() {
-        let (plan, gate) = (plan.clone(), gate.clone());
-        tasks.push(tokio::spawn(async move {
-            let _permit = gate.acquire().await.expect("semaphore open");
-            run_backend(&plan, &name).await
-        }));
+        let leads: Vec<std::ops::Range<usize>> = if matches!(name.as_str(), "e2b" | "beyond") {
+            std::iter::once(0..drivers).collect()
+        } else {
+            (0..drivers).map(|d| d..d + 1).collect()
+        };
+        for lead in leads {
+            let (plan, gate, name) = (plan.clone(), gate.clone(), name.clone());
+            tasks.push(tokio::spawn(async move {
+                let _permit = gate.acquire().await.expect("semaphore open");
+                run_backend(&plan, &name, lead).await
+            }));
+        }
     }
     let mut cells = Vec::new();
     for t in tasks {
@@ -72,15 +82,19 @@ pub async fn run(plan: Plan) -> Vec<Cell> {
     cells
 }
 
-async fn run_backend(plan: &Plan, name: &str) -> Vec<Cell> {
+/// One sandbox: the cells of the drivers in `lead`, then every relay pair they lead.
+async fn run_backend(plan: &Plan, name: &str, lead: std::ops::Range<usize>) -> Vec<Cell> {
     let started = match backends::start(name, &plan.bins).await {
         Ok(s) => s,
         Err(why) => {
-            return plan
-                .drivers
-                .iter()
-                .map(|d| Cell::failed_to_run(&d.name, name, "backend/start", why.clone()))
-                .collect();
+            // Everything this unit would have run is reported: its drivers' cells and their pairs.
+            let mut cells = Vec::new();
+            for da in &plan.drivers[lead] {
+                let failed = |d: &str| Cell::failed_to_run(d, name, "backend/start", why.clone());
+                cells.push(failed(&da.name));
+                cells.extend(plan.drivers.iter().map(|db| failed(&pair_name(da, db))));
+            }
+            return cells;
         }
     };
     let mut cells = Vec::new();
@@ -108,9 +122,20 @@ async fn run_backend(plan: &Plan, name: &str) -> Vec<Cell> {
         }
     };
     let mut opened = Vec::new();
-    for d in &plan.drivers {
+    let mut unopened = Vec::new();
+    for (i, d) in plan.drivers.iter().enumerate() {
+        let leads = lead.contains(&i);
+        // The others are opened only to be a pair's B.
+        if !leads && started.suites.is_some() {
+            continue;
+        }
         let be = open(d).await;
         if be.ops.is_empty() {
+            unopened.push((i, d));
+            // Its own unit reports its cell.
+            if !leads {
+                continue;
+            }
             let why = be
                 .link
                 .call(&serde_json::json!({"id": 0, "op": "hello"}))
@@ -123,22 +148,24 @@ async fn run_backend(plan: &Plan, name: &str) -> Vec<Cell> {
             ));
             continue;
         }
-        cells.extend(
-            leased(
-                &started,
-                &d.name,
-                name,
-                run_cell(plan, &d.name, name, &be, started.suites),
-            )
-            .await,
-        );
-        opened.push((d, be));
+        if leads {
+            cells.extend(
+                leased(
+                    &started,
+                    &d.name,
+                    name,
+                    run_cell(plan, &d.name, name, &be, started.suites),
+                )
+                .await,
+            );
+        }
+        opened.push((i, d, be));
     }
     // Relay: every ordered pair on this one sandbox. Pairs of a driver with itself use a second
     // process of it, and run only the scenarios that ask.
     if started.suites.is_none() {
-        for (da, a) in &opened {
-            for (db, b) in &opened {
+        for (_, da, a) in opened.iter().filter(|(i, ..)| lead.contains(i)) {
+            for (_, db, b) in &opened {
                 let same = da.name == db.name;
                 let second;
                 let b = if same {
@@ -149,7 +176,7 @@ async fn run_backend(plan: &Plan, name: &str) -> Vec<Cell> {
                 };
                 let filter = plan.filter.clone();
                 let keep = move |id: &str| filter.as_deref().is_none_or(|f| glob_match(f, id));
-                let pair = format!("relay:{}>{}", da.name, db.name);
+                let pair = pair_name(da, db);
                 let one = async {
                     let checks =
                         relay::run_pair(&plan.scenarios, a, b, same, started.suites, &keep).await;
@@ -158,8 +185,28 @@ async fn run_backend(plan: &Plan, name: &str) -> Vec<Cell> {
                 cells.extend(leased(&started, &pair, name, one).await);
             }
         }
+        // A pair with a side that never answered did not run.
+        for (i, da) in plan.drivers.iter().enumerate() {
+            if !lead.contains(&i) {
+                continue;
+            }
+            for (j, db) in plan.drivers.iter().enumerate() {
+                if let Some((_, d)) = unopened.iter().find(|(k, _)| *k == i || *k == j) {
+                    cells.push(Cell::failed_to_run(
+                        &pair_name(da, db),
+                        name,
+                        "driver/hello",
+                        format!("{} did not answer `hello`", d.name),
+                    ));
+                }
+            }
+        }
     }
     cells
+}
+
+fn pair_name(a: &Driver, b: &Driver) -> String {
+    format!("relay:{}>{}", a.name, b.name)
 }
 
 async fn run_cell(

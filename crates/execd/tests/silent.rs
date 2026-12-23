@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
 use support::points::Points;
+use support::rest::Rest;
 
 fn addr(e: &Execd) -> SocketAddr {
     SocketAddr::V4(e.addr)
@@ -292,13 +293,43 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
     let out = spool(jobs.path(), &mark).join("out");
     std::fs::remove_file(&out).unwrap();
     std::fs::create_dir(&out).unwrap();
-    let second = Execd::start(&settings, &[]);
+    let mut second = Execd::start(&settings, &[]);
     let (offset, end, data) = read(&second, "j", 0).await;
     assert!(
         end > 0 && offset == end && data.is_empty(),
         "{offset} {end}"
     );
     assert!(second.log().contains(&mark), "{}", second.log());
+
+    // The stream, the REST route and the log each tell it once.
+    let a = post(
+        addr(&second),
+        &[],
+        &json!({"command":"true","job":{"op":"attach","scope":"s","id":"j","offset":0}}),
+    )
+    .await;
+    let frames = a.frames();
+    let gaps: Vec<_> = frames.iter().filter_map(|f| f["gap"].as_u64()).collect();
+    assert_eq!(gaps, [end], "{frames:?}");
+    let rest = Rest::new(addr(&second), None);
+    let doc = rest
+        .call("GET", "/v1/jobs/j/output?scope=s", &[], b"")
+        .await
+        .json();
+    assert_eq!((&doc["offset"], &doc["end"]), (&json!(end), &json!(end)));
+    let doc = rest.call("GET", "/v1/logs?scope=s", &[], b"").await.json();
+    let gaps = doc["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "gap")
+        .count();
+    assert_eq!(gaps, 1, "{doc}");
+
+    second.child.kill().unwrap();
+    second.child.wait().unwrap();
+    let third = Execd::start(&settings, &[]);
+    assert_eq!(read(&third, "j", 0).await, (end, end, Vec::new()));
 }
 
 /// A bearer that was handed over and cannot be read is not "no bearer", which on a loopback address

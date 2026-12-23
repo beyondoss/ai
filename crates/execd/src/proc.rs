@@ -307,21 +307,22 @@ pub(crate) fn adopt_group(pgid: i32) -> Pg {
 
 /// SIGKILL every member of group `pgid`. A group that is already gone is not an error.
 pub(crate) fn kill_group(pg: Pg) {
-    let _no_reaping = no_reaping();
-    signal_held_group(pg, Signal::SIGKILL);
+    signal_held_group(&no_reaping(), pg, Signal::SIGKILL);
 }
+
+type NoReaping = std::sync::RwLockReadGuard<'static, ()>;
 
 /// Keep the reaper from collecting anything until the guard drops (a pass takes [`SPAWNING`]
 /// exclusively): a group that is held now cannot be freed, and a pid found now cannot be reused.
-fn no_reaping() -> std::sync::RwLockReadGuard<'static, ()> {
+fn no_reaping() -> NoReaping {
     SPAWNING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// `sig` to group `pgid` if execd still holds it (J11). The caller holds [`no_reaping`]. A group
+/// `sig` to group `pgid` if execd still holds it (J11), under [`no_reaping`]. A group
 /// that was freed is not ours any more: nothing is sent, and there is nothing of ours to send to.
-fn signal_held_group(pg: Pg, sig: Signal) {
+fn signal_held_group(_: &NoReaping, pg: Pg, sig: Signal) {
     let ours = held_groups()
         .as_ref()
         .is_some_and(|h| job_kernel::may_deliver(h, pg.id, pg.sp));
@@ -671,8 +672,8 @@ async fn job_gone_by_scan(pgid: i32, mark: &str) -> bool {
 /// members outside the group, and a `SIGKILL` is followed by `cgroup.kill`, which leaves the cgroup
 /// empty whatever forked meanwhile (F2); an unfenced job's are what carries its mark.
 pub(crate) fn signal_job(pg: Pg, mark: &str, sig: Signal) {
-    let _no_reaping = no_reaping();
-    signal_held_group(pg, sig);
+    let no_reaping = no_reaping();
+    signal_held_group(&no_reaping, pg, sig);
     let fence = fence::of(mark);
     let plan = job_kernel::fence::kill_plan(fence.is_some(), sig == Signal::SIGKILL);
     let others = match (&fence, plan.from_cgroup) {
@@ -1146,6 +1147,23 @@ mod tests {
         if let Some(h) = held_groups().as_mut() {
             h.freed(pgid);
         }
+        // A live group at a number this spawn does not hold (a reused one): neither sender reaches it.
+        let mut other = std::process::Command::new("sleep");
+        other.arg("30").process_group(0);
+        let mut other = other.spawn().unwrap();
+        let stale = Pg {
+            id: other.id() as i32,
+            sp: pg.sp,
+        };
+        kill_group(stale);
+        signal_job(stale, "no-such-mark", Signal::SIGKILL);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "a group not held was signalled"
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

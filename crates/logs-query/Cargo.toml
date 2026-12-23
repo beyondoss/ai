@@ -16,8 +16,13 @@ workspace = true
 # Few on purpose: Beyond's API links this through its FFI.
 [dependencies]
 memchr = "2"
+# Edit distance for `word~`.
+rapidfuzz = "0.5"
 regex = "1"
+serde.workspace = true
 serde_json.workspace = true
+# The query grammar. Exact: what a query means must not move under a `cargo update`.
+tantivy-query-grammar = "=0.27.0"
 
 [features]
 # Each breaks one rule of RULES.md; `tests/rules.rs` must go red under every one.
@@ -26,7 +31,7 @@ mut_colour_kept = [] # colour codes are matched against
 mut_level_numbers_ignored = [] # pino's 40 is not warn
 mut_missing_matches_range = [] # a line without the field passes a range
 mut_number_text_only = [] # "500" is not compared as a number
-mut_or_binds_tighter = [] # `a b OR c` reads as `a (b OR c)`
+mut_and_chain_optional = [] # in `a b AND c` the chain the library marks `?` is read as optional
 mut_prefilter_trusts_escapes = [] # the text prefilter rejects a line that spells a value with \u
 mut_value_is_substring = [] # `path:/health` matches `/healthz`
 

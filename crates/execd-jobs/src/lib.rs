@@ -58,6 +58,7 @@ pub mod keeper;
 pub mod logs;
 pub mod persist;
 pub mod retire;
+pub mod running;
 pub mod tail;
 
 verus! {
@@ -2047,6 +2048,71 @@ pub fn resume(out: u64, err: u64, jo: u64, je: u64) -> (r: Resume)
     let e = err + je;
     let end = if cfg!(feature = "mut_resume_end_drops_journal") { out + err } else { o + e };
     Resume { out: o, err: e, end }
+}
+
+/// X5, X5-live: where the recovered ring ends before the journal is replayed. `chunk_end`: where the chunk files
+/// end; `from`, `total`: the journal's first ring offset and the bytes it holds. A crash between a chunk's write
+/// and the journal's record leaves chunks holding bytes the journal does not: those bytes were never told to a
+/// client, and are still in the spool files, which give back only what the journal holds. So the chunks from the
+/// journal's first byte on are cut, the journal rebuilds them as far as it goes, and the files are read from
+/// there.
+///
+/// - X5: the ring never goes on from past the journal's end (X2 holds after the replay).
+/// - X5-live: chunks the journal covers are all kept.
+pub fn chunks_kept(chunk_end: u64, from: u64, total: u64) -> (end: u64)
+    requires
+        from as int + total as int <= OFFSET_MAX as int,
+    ensures
+        end <= from + total,
+        chunk_end <= from + total ==> end == chunk_end,
+        chunk_end > from + total ==> end == from,
+{
+    if cfg!(feature = "mut_chunks_past_journal_kept") {
+        return chunk_end;
+    }
+    if chunk_end > from + total {
+        from
+    } else {
+        chunk_end
+    }
+}
+
+/// The step a restart that starts a ring over moves to: the ring's chunk (`execd::ring::FRAME_MAX`).
+pub const COLD_STEP: u64 = 65536;
+
+/// X4, X4-live: where the ring begins when a restart cannot continue the previous one (no journal, or one that
+/// disagrees with the chunks). `out_at`, `err_at`: the first byte each file still holds; `out_len`, `err_len`:
+/// their lengths; `skew`: how far the previous ring's offsets were ahead of its file cursors (0 unless it was
+/// itself started here). The previous ring cannot have told an offset past `skew + out_len + err_len`, as its
+/// end was the bytes consumed plus `skew`.
+///
+/// - X4: the new ring begins on a chunk boundary strictly past that, so no offset goes back and every reader of
+///   the previous ring is told a gap; except when the files replay the previous ring exactly (nothing punched,
+///   one stream only, no skew), which keeps offset 0 and every offset with it.
+/// - X4-live: at most one chunk past it.
+pub fn cold_base(out_at: u64, err_at: u64, out_len: u64, err_len: u64, skew: u64) -> (base: u64)
+    requires
+        out_len as int + err_len as int + skew as int <= OFFSET_MAX as int,
+    ensures
+        (skew == 0 && out_at == 0 && err_at == 0 && (out_len == 0 || err_len == 0)) ==> base == 0,
+        !(skew == 0 && out_at == 0 && err_at == 0 && (out_len == 0 || err_len == 0)) ==> {
+            &&& base % COLD_STEP == 0
+            &&& skew + out_len + err_len < base
+            &&& base <= skew + out_len + err_len + COLD_STEP
+        },
+{
+    if cfg!(feature = "mut_cold_restart_at_zero") {
+        return 0;
+    }
+    if skew == 0 && out_at == 0 && err_at == 0 && (out_len == 0 || err_len == 0) {
+        return 0;
+    }
+    let told = if cfg!(feature = "mut_cold_restart_forgets_skew") {
+        out_len + err_len
+    } else {
+        skew + out_len + err_len
+    };
+    told - told % COLD_STEP + COLD_STEP
 }
 
 /// X3: of a journal record of `len` bytes at ring offset `at`, how many leading bytes are already in

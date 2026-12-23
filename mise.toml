@@ -98,6 +98,21 @@ done
 description = "A terminal's keeper in a release build: 30 idle keepers, each under 1 MiB of Pss (crates/execd/tests/keeper_size.rs, compiled only without debug assertions)."
 run = "cargo test --release -p beyond-execd --locked --test keeper_size -- --nocapture"
 
+[tasks."build:execd-memory"]
+description = "execd as it ships to a sandbox, less the profile-guided step: a static, non-PIE musl release build (what `test:execd-memory` measures)."
+run = """
+t="$(uname -m)-unknown-linux-musl"
+rustup target add "$t" >/dev/null
+cc="CC_$(echo "$t" | tr '-' '_')"
+ln="CARGO_TARGET_$(echo "$t" | tr 'a-z-' 'A-Z_')_LINKER"
+env "$cc=musl-gcc" "$ln=musl-gcc" RUSTFLAGS="${RUSTFLAGS:-} -C relocation-model=static" cargo build --release --locked -p beyond-execd --bin execd --target "$t"
+"""
+
+[tasks."test:execd-memory"]
+description = "execd's memory limit: its Pss idle, after a burst of programs and after log reads (crates/execd/benches/memory.py, the `gate` scenario). Under 30 s once built."
+depends = ["build:execd-memory"]
+run = "python3 -I crates/execd/benches/memory.py --bin target/$(uname -m)-unknown-linux-musl/release/execd --scenarios gate --n 1 --no-thp"
+
 [tasks."test:execd-answer-mutants"]
 description = "Red runs for the list/read answer differential (crates/execd/src/jobs.rs, `answer_tests`): eight mutants of the wire — a field dropped, a key renamed, keys reordered, a value retyped, a number reformatted, a null lost, the `more` count dropped, empty `stderr_ranges` sent — must each turn it red. Green only when every one does."
 run = "python3 crates/execd/scripts/answer-mutants.py"
@@ -150,7 +165,7 @@ done
 description = "The kernels behind execd's loud failures (TR4 to TR6, RT6, NL1, NL2, W4) under each of their mut_* features: every proof must go red (a Verus verification failure, not a build error). Pairs with `verify:kernels`, which must be green without a feature."
 run = '''
 set -u
-for pair in execd-jobs:mut_read_gives_up_running execd-jobs:mut_read_never_gives_up execd-jobs:mut_read_error_is_eof execd-jobs:mut_lease_ignores_wall execd-jobs:mut_lease_ignores_mono execd-jobs:mut_restart_forgets_notify execd-jobs:mut_keep_leaves_notify_lost execd-wire:mut_start_hides_unsaved; do
+for pair in execd-jobs:mut_read_gives_up_running execd-jobs:mut_read_never_gives_up execd-jobs:mut_read_error_is_eof execd-jobs:mut_reclaim_ignores_room execd-jobs:mut_reclaim_never execd-jobs:mut_lease_ignores_wall execd-jobs:mut_lease_ignores_mono execd-jobs:mut_restart_forgets_notify execd-jobs:mut_keep_leaves_notify_lost execd-wire:mut_start_hides_unsaved; do
   c=${pair%:*} m=${pair#*:}
   out=$(KERNEL_CRATES=crates/$c .github/scripts/verify-kernels.sh --features "$m" 2>&1) && { echo "proof stayed green under $m" >&2; exit 1; }
   line=$(grep -E "verification results:: .* [1-9][0-9]* errors" <<<"$out") || { echo "$m: failed without a Verus verification result (build error?)" >&2; exit 1; }
@@ -508,12 +523,13 @@ env "$cc=musl-gcc" "$ln=musl-gcc" cargo build -q -p beyond-execd --target "$t"
 
 [tasks."test:clients"]
 description = "The client conformance matrix: every driver in sdk/conformance/drivers.toml against every backend (local, alpine, debian-runas, readonly, tinydisk). Needs docker for the container backends. BACKENDS overrides the list; extra arguments go to sandbox-matrix (e.g. --filter 'files.*', --verbose)."
-depends = ["build:execd-static"]
 run = """
 set -e
 cargo build -q -p beyond-execd -p beyond-sandbox-conformance
 backends=""
 for b in ${BACKENDS:-local alpine debian-runas readonly tinydisk}; do backends="$backends --backend $b"; done
+# Only the container backends mount the static execd.
+case "$backends" in *alpine* | *debian* | *readonly* | *tinydisk* | *'*'*) mise run build:execd-static ;; esac
 mkdir -p target/sandbox-matrix
 target/debug/sandbox-matrix --registry sdk/conformance/drivers.toml $backends \
   --report target/sandbox-matrix/report.json "$@"

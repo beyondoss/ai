@@ -1,7 +1,7 @@
 //! The `logs` op (ADR 0005, T1b; LOG1 to LOG5, LOG7, LOG8, LOG9 as far as one execd shows them), through the real
 //! binary: a merge of named jobs by time, filters, a cursor that resumes exactly once, a gap when the ring evicted,
 //! the `exited` event, long lines in parts, and a scope's own jobs only. The decisions are `execd_jobs::logs`
-//! (`cursor_resume`, `merge_pick`; Verus), called by `src/jobs/logs.rs`. Without the op every test here fails at its
+//! (`cursor_resume`, `merge_lt`; Verus), called by the reader under `src/jobs/logs`. Without the op every test here fails at its
 //! first request (`unknown job op "logs"`, 400):
 //!
 //! ```sh
@@ -237,10 +237,10 @@ async fn names_and_streams_isolate_exactly() {
     assert_eq!(bad.status, 400);
 }
 
-/// LOG3: `where` matches a top-level field of a JSON line and nothing else (not a line that only says the word, not
-/// a line that is not JSON); `match` is a substring, ANSI escapes ignored and returned.
+/// LOG3: a `field:value` of `query` matches that field of a JSON line and nothing else (not a line that only says the
+/// word, not a line that is not JSON); a word is found in the text, ANSI escapes ignored and returned.
 #[tokio::test]
-async fn where_matches_fields_and_match_ignores_escapes() {
+async fn a_query_matches_fields_and_words_past_escapes() {
     let execd = Execd::start(&[], &[]);
     let a = addr(&execd);
     let script = r#"i=1; while [ $i -le 600 ]; do
@@ -254,7 +254,7 @@ printf 'api#603 \033[31mboom\033[0m\n'
 printf 'api#604 bo\033[1mom\n'"#;
     start(a, "api", script).await;
     ended(a, "s", &["api"]).await;
-    let wh = logs(a, json!({ "scope": "s", "where": { "level": "error" } })).await;
+    let wh = logs(a, json!({ "scope": "s", "query": "level:error" })).await;
     let want: Vec<u64> = (1..=600).filter(|i| i % 97 == 0).collect();
     assert_eq!(numbers(&wh.lines, "api"), want);
     assert!(
@@ -262,11 +262,11 @@ printf 'api#604 bo\033[1mom\n'"#;
             .iter()
             .all(|l| l["line"].as_str().unwrap().contains(r#""level":"error""#))
     );
-    let sub = logs(a, json!({ "scope": "s", "match": "error" })).await;
+    let sub = logs(a, json!({ "scope": "s", "query": "error" })).await;
     let mut want: Vec<u64> = (1..=600).filter(|i| i % 97 == 0 || i % 53 == 0).collect();
     want.extend([601, 602]);
     assert_eq!(numbers(&sub.lines, "api"), want);
-    let esc = logs(a, json!({ "scope": "s", "match": "boom" })).await;
+    let esc = logs(a, json!({ "scope": "s", "query": "boom" })).await;
     assert_eq!(numbers(&esc.lines, "api"), vec![603, 604]);
     let raw = esc.lines[0]["line"].as_str().unwrap();
     assert!(
@@ -274,11 +274,7 @@ printf 'api#604 bo\033[1mom\n'"#;
         "the line keeps its escapes: {raw:?}"
     );
     // Both together: the field and the text.
-    let both = logs(
-        a,
-        json!({ "scope": "s", "where": { "level": "info" }, "match": "error" }),
-    )
-    .await;
+    let both = logs(a, json!({ "scope": "s", "query": "level:info error" })).await;
     let want: Vec<u64> = (1..=600).filter(|i| i % 53 == 0 && i % 97 != 0).collect();
     assert_eq!(numbers(&both.lines, "api"), want);
 }
@@ -589,13 +585,9 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
     // (no gap) or fall behind it (gaps of what it evicted meanwhile); one that starts after sees a still ring.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let last = format!("flood#{TOTAL:07}");
-        let g = logs(
-            a1,
-            json!({ "scope": "s", "names": ["flood"], "match": last }),
-        )
-        .await;
-        if !g.lines.is_empty() {
+        // The newest line, not a search for it: a search stops at its time budget, on a slow machine before it is there.
+        let g = logs(a1, json!({ "scope": "s", "names": ["flood"], "tail": 1 })).await;
+        if numbers(&g.lines, "flood").last() == Some(&TOTAL) {
             break;
         }
         assert!(Instant::now() < deadline, "the flood never finished");
@@ -807,7 +799,7 @@ async fn p11_a_cursor_names_only_the_runs_still_open() {
     let g = logs(a, json!({ "scope": "s" })).await;
     assert_eq!(g.lines.len(), 20);
     let doc = cursor_doc(g.cursor.as_deref().unwrap());
-    assert_eq!(doc["v"], 3);
+    assert_eq!(doc["v"], 4);
     assert_eq!(doc["o"], json!([]), "{doc}");
     start(a, "live", "echo y; exec sleep 60").await;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -905,7 +897,7 @@ async fn p12_silent_and_unnamed_jobs_are_listed() {
     // With no line that matches, the tail is everything kept: the silent failure among it.
     let none = logs(
         a,
-        json!({ "scope": "s", "tail": 5, "match": "no such text" }),
+        json!({ "scope": "s", "tail": 5, "query": "\"no such text\"" }),
     )
     .await;
     let mute = kinds(&none.events, "exited")
@@ -936,7 +928,7 @@ fn entries(body: &str) -> Vec<Value> {
 }
 
 /// P4, P9: `tail: n` is every entry of the read from the oldest of the newest `n` lines on, and everything when
-/// there are fewer than `n` lines; the cursor continues after it.
+/// there are no more than `n` lines; the cursor continues after it.
 #[tokio::test]
 async fn p4_tail_is_the_newest_n_of_the_list() {
     let execd = Execd::start(&[], &[]);
@@ -953,7 +945,7 @@ async fn p4_tail_is_the_newest_n_of_the_list() {
     for n in [1usize, 7, 500, 803, 10_000] {
         let t = logs(a, json!({ "scope": "s", "tail": n })).await;
         newest(&full.lines, &t.lines, n);
-        let from = if n > full.lines.len() {
+        let from = if n >= full.lines.len() {
             0
         } else {
             let oldest = &full.lines[full.lines.len() - n];
@@ -979,9 +971,9 @@ async fn tail_counts_the_lines_that_pass_the_filters() {
     }
     ended(a, "s", &["web", "db"]).await;
     for q in [
-        json!({ "scope": "s", "match": "7" }),
+        json!({ "scope": "s", "query": "7" }),
         json!({ "scope": "s", "stream": "stderr" }),
-        json!({ "scope": "s", "names": ["web"], "match": "#29" }),
+        json!({ "scope": "s", "names": ["web"], "query": "#29" }),
     ] {
         let full = logs(a, q.clone()).await;
         let mut t = q.clone();
@@ -1097,7 +1089,8 @@ async fn tail_of_a_job_that_never_stops_writing_ends() {
 }
 
 /// An evicted range inside the tail is one `gap`, as in a read from the start; one older than every line of the
-/// tail is not said. The tail reaches it exactly when it asks for more lines than are held after it.
+/// tail is not said. The tail reaches it exactly when no older line is left for a page before it to carry it: it
+/// asks for at least the lines held after it.
 #[tokio::test]
 async fn tail_says_a_gap_only_when_it_reaches_it() {
     let execd = Execd::start(&[], &[]);
@@ -1108,7 +1101,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     let script = "awk 'BEGIN{p=\"x\";while(length(p)<4000)p=p p;p=substr(p,1,4000);for(i=1;i<=3750;i++){print p;if(i%50==0)print \"keep#\" i}}'";
     start(a, "flood", script).await;
     ended(a, "s", &["flood"]).await;
-    let q = json!({ "scope": "s", "names": ["flood"], "match": "keep#" });
+    let q = json!({ "scope": "s", "names": ["flood"], "query": "keep#" });
     let one = logs(a, q.clone()).await;
     let held = one.lines.len();
     assert!(held > 20 && held < 75, "{held}");
@@ -1116,7 +1109,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     for (n, told) in [
         (1, false),
         (held - 1, false),
-        (held, false),
+        (held, true),
         (held + 1, true),
     ] {
         let mut t = q.clone();
@@ -1128,7 +1121,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
         assert!(gaps.iter().all(|g| g["bytes"] == lost), "{gaps:?}");
     }
     // Two jobs: the lines lost are newer than `old`'s, so a tail that reaches `old` reaches them.
-    let q = json!({ "scope": "s", "match": "#" });
+    let q = json!({ "scope": "s", "query": "#" });
     let full = logs(a, q.clone()).await;
     let mut t = q.clone();
     t["tail"] = json!(held + 2);
@@ -1141,7 +1134,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     assert!(gap < t.body.find(r#""line":"keep#"#).unwrap());
     let next = logs(
         a,
-        json!({ "scope": "s", "match": "#", "cursor": t.cursor.unwrap() }),
+        json!({ "scope": "s", "query": "#", "cursor": t.cursor.unwrap() }),
     )
     .await;
     assert!(
@@ -1151,7 +1144,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     );
 }
 
-/// The text of a tail is bounded: of long lines, the newest that fit in 4 MiB, and a cursor after them.
+/// The text of a tail is bounded: of long lines, the newest that fit in 1 MiB, and a cursor after them.
 #[tokio::test]
 async fn tail_of_long_lines_is_bounded_in_bytes() {
     let execd = Execd::start(&[], &[]);
@@ -1160,8 +1153,8 @@ async fn tail_of_long_lines_is_bounded_in_bytes() {
     start(a, "web", script).await;
     ended(a, "s", &["web"]).await;
     let t = logs(a, json!({ "scope": "s", "tail": 100 })).await;
-    // 60 000 bytes and a few of number: 69 fit in 4 MiB.
-    exactly("web", &numbers(&t.lines, "web"), 32, 100);
+    // 60 000 bytes and a few of number: 17 fit in 1 MiB.
+    exactly("web", &numbers(&t.lines, "web"), 84, 100);
     assert!(kinds(&t.events, "gap").is_empty(), "{:?}", t.events);
 }
 

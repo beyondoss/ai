@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admit;
 mod answer;
+mod decided;
 mod durable;
 mod exec;
 mod fault;
@@ -125,6 +126,9 @@ pub const JOB_OUTPUT_RETENTION: usize = 8 * 1024 * 1024;
 /// How long an ended job keeps its output before it is dropped and only its status is kept
 /// ([`Retention::output_ms`]).
 pub const ENDED_OUTPUT_MS: u64 = 15 * 60 * 1000;
+
+/// The most output kept over all running jobs ([`Options::running_bytes`]).
+pub const RUNNING_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The most output retained over ended jobs ([`Retention::bytes`]).
 pub const ENDED_BYTES: u64 = 256 * 1024 * 1024;
@@ -311,6 +315,11 @@ pub struct Options {
     pub run_as: Option<RunAs>,
     /// How much of each job's output is kept; see [`JOB_OUTPUT_RETENTION`].
     pub job_output_retention: usize,
+    /// `EXECD_JOBS_RUNNING_BYTES`: the one total for the output kept of all running jobs, apart from the ended
+    /// jobs' budget. A start asking for more than [`Self::job_output_retention`] is refused when it does not
+    /// fit; past the total, the largest keep less, down to an even share. `0`: no total. Default
+    /// [`RUNNING_BYTES`].
+    pub running_bytes: u64,
     /// How long an ended job keeps its output and its entry, and what the ceilings are; see
     /// [`Retention`]. All four off is what execd always did.
     pub retention: Retention,
@@ -417,6 +426,7 @@ impl Options {
             heartbeat: HEARTBEAT_INTERVAL,
             run_as: None,
             job_output_retention: JOB_OUTPUT_RETENTION,
+            running_bytes: RUNNING_BYTES,
             retention: Retention::default(),
             jobs_dir: None,
             state_dir: None,
@@ -451,6 +461,7 @@ impl std::fmt::Debug for Options {
             .field("heartbeat", &self.heartbeat)
             .field("run_as", &self.run_as)
             .field("job_output_retention", &self.job_output_retention)
+            .field("running_bytes", &self.running_bytes)
             .field("retention", &self.retention)
             .field("jobs_dir", &self.jobs_dir)
             .field("state_dir", &self.state_dir)
@@ -712,29 +723,40 @@ pub struct LogsQuery {
     pub run: Option<u64>,
     /// `stdout`, `stderr` or `both` (`None`).
     pub stream: Option<String>,
-    /// Only lines containing this text (ANSI escapes ignored).
-    pub match_: Option<String>,
-    /// Only lines that are JSON objects whose top-level fields have these string values.
-    pub where_: Option<serde_json::Map<String, Value>>,
+    /// Only lines this query takes (`crates/logs-query/RULES.md`). `started`, `exited` and `gap` are given
+    /// whatever it says.
+    pub query: Option<String>,
+    /// With each match, up to this many lines (at most 50) before and after it of its run and stream.
+    pub context: Option<u64>,
     /// Keep the stream open for new lines.
     pub follow: bool,
     /// Where to resume: the text of a `{"cursor":..}` frame an earlier read gave.
     pub cursor: Option<String>,
     /// At most this many lines.
     pub limit: Option<u64>,
-    /// The newest this many lines (1 to 10000; fewer if their text passes 4 MiB), then a cursor that continues
+    /// The newest this many lines (1 to 10000; fewer if their text passes 1 MiB), then a cursor that continues
     /// after them. Not with `cursor` or `limit`.
     pub tail: Option<u64>,
+    /// Only entries from this time, included: `30s`, `10m`, `2h`, `7d` ago, or RFC 3339.
+    pub since: Option<String>,
+    /// Only entries before this time.
+    pub until: Option<String>,
+    /// The page of `tail` (100) lines before an earlier answer: that answer's `before`. Not with `cursor`,
+    /// `limit` or `follow`.
+    pub before: Option<String>,
 }
 
-/// A `logs` query execd refused: `400` (a malformed `stream`, `where` or `cursor`) or `409` (a cursor past a
+/// A `logs` query execd refused: `400` (a malformed `stream`, `query`, `context` or `cursor`) or `409` (a cursor past a
 /// job's end), as the op would answer it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsError {
     pub status: u16,
-    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters.
+    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters;
+    /// `invalid_query`, a `query` that is not one.
     pub code: Option<&'static str>,
     pub message: String,
+    /// Where in the `query` the mistake is, as a count of characters from 0, when that is certain.
+    pub at: Option<usize>,
 }
 
 impl std::fmt::Display for LogsError {
@@ -789,7 +811,7 @@ impl Handle {
     }
 
     /// Bumps whenever [`Self::activity`] may have changed: a request starts or ends, a job is kept,
-    /// a kept job ends, a job is removed. A bump with no subscriber costs a store.
+    /// a kept job ends, a job is removed. Never for output. A bump with no subscriber costs a store.
     pub fn activity_changed(&self) -> tokio::sync::watch::Receiver<u64> {
         self.ctx.activity.subscribe()
     }
@@ -895,10 +917,12 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
     // Fail closed: a named cgroup that cannot be used stops the start, before anything runs.
     let cgroups = fence::Base::open(opts.cgroup_parent.as_deref())?;
     let disk_slots = Arc::new(tokio::sync::Semaphore::new(DISK_WRITERS));
+    let jobs = jobs::Jobs::new(activity.clone(), ledger)
+        .bounded(opts.running_bytes, opts.job_output_retention as u64);
     let ctx = Arc::new(Ctx {
         opts,
         scrub,
-        jobs: jobs::Jobs::new(activity.clone(), ledger),
+        jobs,
         spool,
         cgroups,
         tails: tail::Hub::new()?,

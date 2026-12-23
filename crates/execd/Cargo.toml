@@ -25,6 +25,8 @@ mut_read_gives_up_running = [
 mut_read_never_gives_up = [
   "beyond-execd-jobs/mut_read_never_gives_up",
 ] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
+mut_reclaim_ignores_room = ["beyond-execd-jobs/mut_reclaim_ignores_room"]
+mut_reclaim_never = ["beyond-execd-jobs/mut_reclaim_never"]
 mut_read_error_is_eof = [
   "beyond-execd-jobs/mut_read_error_is_eof",
 ] # a spool that cannot be read lost nothing: its error is the end of the file (TR6)
@@ -71,12 +73,26 @@ mut_retain_below_floor = [
 mut_retain_over_cap = [
   "beyond-execd-jobs/mut_retain_over_cap",
 ] # a retention over the budget is taken (LG3)
+mut_running_share_over = [
+  "beyond-execd-jobs/mut_running_share_over",
+] # what the running jobs keep passes the total (P23)
+mut_running_claim_ignores_others = [
+  "beyond-execd-jobs/mut_running_claim_ignores_others",
+] # a claim that does not fit is taken (P23)
 mut_last_demoted_unstarted = [
   "beyond-execd-jobs/mut_last_demoted_unstarted",
 ] # a run is demoted by a run that never started (LG10)
 mut_index_cover_overdrops = [
   "beyond-execd-jobs/mut_index_cover_overdrops",
 ] # the trim drops the entry that covers the ring's base (LG6)
+mut_index_every_gap = ["beyond-execd-jobs/mut_index_every_gap"] # LG4
+mut_index_forgets_the_second = [
+  "beyond-execd-jobs/mut_index_forgets_the_second",
+] # LG4
+mut_index_sparse_from_start = [
+  "beyond-execd-jobs/mut_index_sparse_from_start",
+] # LG4
+mut_index_load_thins = ["beyond-execd-jobs/mut_index_load_thins"] # LG5
 mut_index_load_keeps_past_end = [
   "beyond-execd-jobs/mut_index_load_keeps_past_end",
 ] # a restart keeps index entries past the ring's end (LG5)
@@ -319,6 +335,13 @@ mut_shutdown_forgets_jobs = [
 mut_shutdown_spares_commands = [
   "beyond-execd-jobs/mut_shutdown_spares_commands",
 ] # execd's shutdown leaves a command's group running (S5)
+mut_chunks_past_journal_kept = [
+  "beyond-execd-jobs/mut_chunks_past_journal_kept",
+] # X5
+mut_cold_restart_at_zero = ["beyond-execd-jobs/mut_cold_restart_at_zero"] # X4
+mut_cold_restart_forgets_skew = [
+  "beyond-execd-jobs/mut_cold_restart_forgets_skew",
+] # X4
 mut_resume_cursor_lags = [
   "beyond-execd-jobs/mut_resume_cursor_lags",
 ] # a restart reads a stream again from its cursor, journalled bytes included (X1; `tests/restart.rs`)
@@ -463,7 +486,10 @@ mut_retention_reaps_keyed = [] # a keyed job's entry, and its key's record (K8),
 mut_attach_registers_late = [] # an attach counts its stream after deciding to stream (the old order)
 mut_attach_ignores_removed = [] # an attach of a job taken after its lookup streams it anyway
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
+mut_logs_search_outlives_caller = [] # a search whose caller left reads on and keeps its turn
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
+mut_logs_search_keeps_turn = [] # a search that cannot end at its budget keeps the turn (`tests/logs_search.rs`)
+mut_logs_stalled_reader_holds = [] # a reader that cannot send keeps the output it loaded (`tests/logs_memory.rs`)
 mut_tail_keeps_one_more = [
   "beyond-execd-jobs/mut_tail_keeps_one_more",
 ] # a tail of n answers n+1 lines (LG12)
@@ -494,12 +520,60 @@ mut_cursor_trusts_lost_times = [
 mut_cursor_lists_done = [
   "beyond-execd-jobs/mut_cursor_lists_done",
 ] # a cursor names every run (LG17)
+mut_search_stops_unprogressed = [
+  "beyond-execd-jobs/mut_search_stops_unprogressed",
+]
+mut_search_stop_drops_runs = [
+  "beyond-execd-jobs/mut_search_stop_drops_runs",
+]
+mut_search_stop_mid_rescan = [
+  "beyond-execd-jobs/mut_search_stop_mid_rescan",
+]
+mut_search_never_stops = [
+  "beyond-execd-jobs/mut_search_never_stops",
+]
+mut_search_stop_not_more = [
+  "beyond-execd-jobs/mut_search_stop_not_more",
+]
+mut_context_after_one_more = [
+  "beyond-execd-jobs/mut_context_after_one_more",
+]
+mut_context_drops_after = [
+  "beyond-execd-jobs/mut_context_drops_after",
+]
+mut_context_keeps_one_less = [
+  "beyond-execd-jobs/mut_context_keeps_one_less",
+]
+mut_context_ignores_bytes = [
+  "beyond-execd-jobs/mut_context_ignores_bytes",
+]
+mut_context_lead_by_own_place = [
+  "beyond-execd-jobs/mut_context_lead_by_own_place",
+] # LG34
+mut_cursor_passes_an_untold_gap = [
+  "beyond-execd-jobs/mut_cursor_passes_an_untold_gap",
+] # LG37
+mut_part_cuts_a_character = [
+  "beyond-execd-jobs/mut_part_cuts_a_character",
+] # LG35
+mut_long_line_unbounded = [
+  "beyond-execd-jobs/mut_long_line_unbounded",
+] # LG36
+mut_long_line_judged_early = [
+  "beyond-execd-jobs/mut_long_line_judged_early",
+] # LG36
+mut_page_drops_context = [
+  "beyond-execd-jobs/mut_page_drops_context",
+] # LG33
 mut_tail_stops_when_full = [
   "beyond-execd-jobs/mut_tail_stops_when_full",
 ] # a tail reads no further run once it has n lines (LG18)
 mut_tail_start_past_oldest = [
   "beyond-execd-jobs/mut_tail_start_past_oldest",
 ] # a tail reads on from past its oldest line (LG19)
+mut_read_piece_whole = [
+  "beyond-execd-jobs/mut_read_piece_whole",
+] # every log read takes whole pieces (`tests/logs_memory.rs`)
 mut_read_holds_every_run = [
   "beyond-execd-jobs/mut_read_holds_every_run",
 ] # a read holds output of every run at once (LG20)
@@ -641,6 +715,8 @@ beyond-execd-jobs = { path = "../execd-jobs", version = "0.1.0" }
 beyond-execd-ring = { path = "../execd-ring", version = "0.1.0" }
 # The heartbeat, the one-shot's first answer and a job's signal scope (`execd::wire_kernel`), written inside `verus!`.
 beyond-execd-wire = { path = "../execd-wire", version = "0.1.0" }
+# The log query language (`query=` of the `logs` op).
+beyond-logs-query = { path = "../logs-query", version = "0.1.0" }
 bytes.workspace = true
 # The jitter draw for a retry's wait (one u32 per failed attempt).
 getrandom = { version = "0.3", features = ["std"] }

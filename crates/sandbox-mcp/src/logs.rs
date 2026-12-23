@@ -20,6 +20,8 @@ pub struct Page {
     pub bytes: usize,
     /// The committed line frames: what the endpoint's `limit` counts.
     pub read: usize,
+    /// The endpoint said it ended early with more to give (a search out of time).
+    pub more: bool,
 }
 
 /// Frames in, a [`Page`] out.
@@ -58,6 +60,7 @@ impl Collector {
             self.page.bytes += std::mem::take(&mut self.pending_bytes);
             self.page.read += std::mem::take(&mut self.pending_read);
             self.page.cursor = Some(c.to_string());
+            self.page.more = obj.contains_key("more");
         } else if obj.contains_key("type") {
             if let Some(line) = obj.get("line") {
                 self.pending_read += 1;
@@ -163,6 +166,15 @@ mod tests {
         feed(&mut c, vec![json!({"cursor": "c"})]);
         assert!(c.full(2));
         assert!(!c.full(3));
+    }
+
+    #[test]
+    fn a_search_that_ran_out_of_time_says_there_is_more() {
+        let mut c = Collector::new(None);
+        feed(&mut c, vec![json!({"cursor": "c1", "more": true})]);
+        let page = c.finish();
+        assert!(page.more);
+        assert_eq!(page.cursor.as_deref(), Some("c1"));
     }
 
     #[test]

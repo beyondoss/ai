@@ -11,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use beyond_agent::tools::fs::FsError;
+use beyond_sandbox::fs::FsError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {

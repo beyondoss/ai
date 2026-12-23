@@ -16,6 +16,7 @@ variables alone ([Configuration](#configuration)).
 | `src/main.rs`                  | the binary: bearer sources and the environment scrub, fail-closed start, subreaper, signals                                                                                                                                                                                                 |
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
+| `src/decided.rs`               | the keepers' state, which only the kernel can write: reads through `Deref`, changes by `step`/`pstep`                                                                                                                                                                                       |
 | `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
 | `src/fault.rs`                 | test points (debug builds only): `point` between two steps, `io` and `write` around every effect; see "Test points"                                                                                                                                                                         |
 | `src/fault/table.rs`           | every point by name, the words it obeys and whether a task or a thread waits there                                                                                                                                                                                                          |
@@ -30,7 +31,7 @@ variables alone ([Configuration](#configuration)).
 | `src/rest/archive/journal.rs`  | the archive apply journal (K5): one file per upload, written before staging, so a crash rolls the apply forward                                                                                                                                                                             |
 | `src/refused.rs`               | what a job op refuses with: one typed value, rendered as the RPC's byte-identical sentence and as REST's status and code (no string matching)                                                                                                                                               |
 | `src/rest/mod.rs`              | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes                                                                                              |
-| `src/rest/logs.rs`             | `GET /v1/logs`: the `logs` op, run through `jobs::serve`, its NDJSON frames gathered into `{entries, cursor, more}`; no second reader                                                                                                                                                       |
+| `src/rest/logs.rs`             | `GET /v1/logs`: the `logs` op's reader into one document `{entries, cursor, more}`: a sink of it, no second reader                                                                                                                                                                          |
 | `src/rest/files.rs`            | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                                                                                                              |
 | `src/rest/fsops.rs`            | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode)                                                                                            |
 | `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: first come, first served among conflicting paths (`file_kernel::LockTable`)                                                                                                                                            |
@@ -40,7 +41,23 @@ variables alone ([Configuration](#configuration)).
 | `src/term.rs`                  | a terminal job's keeper (the process that holds the pty master), its session helper, the keeper's socket frames, and execd's connection to it                                                                                                                                               |
 | `src/exec.rs`                  | one-shot envelope and streams: pumps, the sink, heartbeat, leftovers, timeout, disconnect                                                                                                                                                                                                   |
 | `src/jobs.rs`                  | jobs: the table, the supervisor, job streams                                                                                                                                                                                                                                                |
-| `src/jobs/logs.rs`             | the `logs` op (ADR 0005, T1b): the named jobs' output as lines, in the order of `execd_jobs::logs::merge_lt`, filtered, resumed through `cursor_resume`, followed on the table's change signal; a follower gives its request's count back (`http::Hold`)                                    |
+| `src/jobs/logs.rs`             | the `logs` op (ADR 0005, T1b): the named jobs' output as one list of entries; how a request is read                                                                                                                                                                                         |
+| `src/jobs/logs/long.rs`        | a line longer than a part, judged whole                                                                                                                                                                                                                                                     |
+| `src/jobs/logs/lines.rs`       | lines from bytes: a ring read cut by stream and newline, long lines into parts                                                                                                                                                                                                              |
+| `src/jobs/logs/order.rs`       | where an entry sorts and what a read is between, in the kernel's keys                                                                                                                                                                                                                       |
+| `src/jobs/logs/select.rs`      | whether a line counts: the filters and `query=`                                                                                                                                                                                                                                             |
+| `src/jobs/logs/context.rs`     | the lines around each match (`context`)                                                                                                                                                                                                                                                     |
+| `src/jobs/logs/source.rs`      | one job's ring read into the entries that come next from it                                                                                                                                                                                                                                 |
+| `src/jobs/logs/merge.rs`       | the jobs of a read, their entries written in order                                                                                                                                                                                                                                          |
+| `src/jobs/logs/scan.rs`        | the scan backwards for a tail and a page back                                                                                                                                                                                                                                               |
+| `src/jobs/logs/commit.rs`      | the `cursor` and `before` frames, and when a search may end on them                                                                                                                                                                                                                         |
+| `src/jobs/logs/cursor.rs`      | what `cursor` and `before` hold, written and read                                                                                                                                                                                                                                           |
+| `src/jobs/logs/entry.rs`       | an entry, typed and borrowed, and the one place its JSON is written                                                                                                                                                                                                                         |
+| `src/jobs/logs/answer.rs`      | the sink a read writes to, and the NDJSON one                                                                                                                                                                                                                                               |
+| `src/jobs/logs/drive.rs`       | the loop of one read, until it ends or its caller leaves                                                                                                                                                                                                                                    |
+| `src/jobs/logs/turn.rs`        | a search's time budget, and the turn searches take                                                                                                                                                                                                                                          |
+| `src/jobs/logs/range.rs`       | `since` and `until` as written, resolved once to nanoseconds                                                                                                                                                                                                                                |
+| `src/jobs/budget.rs`           | the running jobs' output budget: their wants and the level each ring reads (`execd_jobs::running`)                                                                                                                                                                                          |
 | `src/jobs/output.rs`           | a job's output and its lock: ring, time index, journal and spool under one owner, never locked with a cell's lock held                                                                                                                                                                      |
 | `src/kept.rs`                  | a job the output keeper starts, with a ledger: the spawn it is sent, how it starts it, and the status it leaves in the spool                                                                                                                                                                |
 | `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and copies them into the spool, and execd's side of it                                                                                                                                                                               |
@@ -592,6 +609,38 @@ A stream is bound to the job it attached to (`bound`): after that job is removed
 
 A client frees a job with `remove`, `kill` with `remove` or `wipe`; a job no client frees is bounded by the retention below.
 
+#### Running jobs: one total
+
+The running jobs keep `Options::running_bytes` (`EXECD_JOBS_RUNNING_BYTES`, 256 MiB; 0: no total) of output between
+them, apart from the ended jobs' budget. A job **wants** 8 MiB (`job_output_retention`) or its start's `retain_bytes`.
+The decisions are `execd_jobs::running` (Verus); `src/jobs/budget.rs` holds the running jobs' wants.
+
+- **A claim.** A start asking for more than 8 MiB is taken only if everything wanted, its own included, fits in the
+  total, else `409 retain_over_budget` naming the most that would (`claim`). A start asking for no more is never
+  refused.
+- **The level.** When the wants pass the total (more defaults than fit, around claims already taken), no job keeps
+  more than the level (`water_level`): max-min fair, so the largest loses first, down to an even share `total / n`,
+  with no floor under it. A claim is honoured when taken and shrinks like any job if later starts crowd it. A ring
+  given a level under its want keeps at most the level, or its unfinished chunk (`ring_retain`, then
+  `execd_ring::evict`). What goes is a gap with its size.
+- **When.** The level is computed when a job starts, ends or is removed, and after a restart, never on a write. A ring
+  reads it at each push. A start that lowers it trims every job holding more before its own command runs
+  (`jobs::shrink`); a job whose output is locked just then (a disk not answering, a read) is trimmed when it is free.
+  A level that rises lets a job keep more from then on; nothing dropped comes back.
+- **The end.** A job that ends gives its want back and its output is the ended budget's.
+
+**The worst case on disk.** `576 MiB + 384 KiB × running jobs + output not yet read`:
+
+- 256 MiB running and 256 MiB ended, × 9/8 for the stderr labels (8 KiB beside each 64 KiB chunk): 576 MiB.
+- Per running job: the chunk being written before the oldest goes (72 KiB), the chunk a job under its want keeps over
+  it (72 KiB), the journal's copy of the unfinished chunk (64 KiB), and the part of each spool file read but not yet a
+  whole 64 KiB to punch (2 × 64 KiB): 336 KiB, and the time index and `chunks.ends` in the rest.
+- What a job has written and the tail has not read sits in its spool, and **nothing bounds it**: it is the tail's lag
+  behind the writers.
+
+The ended budget's own exceptions remain: the sweep leaves a job with a stream open, a callback owed or a sync under
+way, and it runs after the end, so for that moment an ended job's output is in neither total.
+
 #### Ended jobs: retention (`jobs::sweep`)
 
 An ended job a client never removes used to stay until execd exited: up to its 8 MiB of output (plus stderr labels and the unfinished
@@ -757,8 +806,7 @@ seconds (CI kills a test at 180s): `REUSE` (one scope, one id, two jobs, one cli
 operation resolves another scope's job, J3 a removed job never answers again (and a stream never follows a later job of its id),
 J4 an ended job never changes, J5 output offsets only move forward over what is held, J6 a kept job never dies with a held client,
 J7 a job leaves only with its group empty, J8 no signal reaches an ended job, PT1 a patch's `keep`, `seen` and `notify` land together as sent (a `seen` never drops a `notify`; `Ev::Patch`, one event for the RPC's `keep` and `seen` and REST's `PATCH`), PT2 a `DELETE ?mark=` stops and takes only the incarnation named (`Ev::Stop { mark_ok }`, decided with the job's mark under its lock, taken by the cell), PT3 a refused `signal` or `stop` says why (`Act::Refused { why: Ended | Absent }`, `Act::Mismatch`) as the world was, J9 a stream follows the job it attached to, never a later job of its id, J10 a take removes only the job that was checked, never its key's successor, J11 (OS boundary, below), K1 a keyed start never runs a second job for its key and spec, K2 a replay names the job started under its key and spec and a key used for another spec never starts, K3 (liveness, `k = 1`) a retry of a keyed start whose job is in the table is answered with it and a fresh key on a free id starts, K4 a start with no key never replays, L1 an ended job can always be removed, L2 an ended
-job's stream sends its final frame. `production_calls_the_kernel` fails if `jobs.rs` stops calling the kernel or writes job state
-outside it. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
+job's stream sends its final frame. **A client that leaves** is an event of `LEAVES` (and of its variant with REST `DELETE`s, `LEAVES_DELETE`): the
 spawn and the supervisor are two steps, and a `kill` is `SIGTERM`, `SIGKILL` and answer. O1 every spawned job gets a
 supervisor, and O2 an accepted kill ends its job or reports a survivor, both liveness under weak fairness on execd's own
 tasks, checked in every state where execd has no step left; both are red under `mut_op_in_handler`. What the model does not cover of this is in its module doc. **execd dying** at any step of those, an owned operation still finishing and two stops of one job at once included, is `CRASHES`: P1 (a process that runs is a supervised job's), and the kernels' own rows across the restart. What execd promises, and what checks each promise, is [docs/PROMISES.md](docs/PROMISES.md); `crates/execd-sim` judges a run's history by it. `crates/execd-jobs/tests/production.rs` fails if `execd::job_kernel` stops being that crate, a decision leaves its `verus!` block, or a second copy of the state machine appears.
@@ -1124,7 +1172,19 @@ are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and do
 no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's tail on `IN_MODIFY`: a write reaches the ring
 as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
 wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
-(`FALLOC_FL_PUNCH_HOLE`), so a spool holds what execd has not read plus under 64 KiB per stream.
+(`FALLOC_FL_PUNCH_HOLE`), so between batches a spool holds what execd has not read plus under 64 KiB per stream.
+**Both punches are once a batch** (the spool's read prefix, and the pack's evicted strides): a punch writes its
+range to disk first (ext4), so one a piece made one disk write of 64 KiB, waited for, per 64 KiB of output. During
+a batch up to what it read stays held (2 MiB of spool, as much of pack), and every batch holds a `DISK_WRITERS` turn
+(a hot lane's permit is one, and the batch run on the runtime when no thread can be made keeps its caller's), so all
+jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With under `RECLAIM_ROOM` (128 MiB) free,
+or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
+(`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery cuts the ring to the
+journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
+**A chunk the disk will not give back is not a gap.** A `read` or a stream answers every byte before it; one that starts
+at it is refused (`read`, `/output`: `500`, `attach`: a last frame) with `cannot read the output`, and the caller asks again
+from the offset it reached (`tests/faults.rs`). A `read` that finds no byte below the end with no error (a short or
+missing file) is refused the same way; a stream tells those bytes as a gap.
 **A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
 tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
 `READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
@@ -1191,10 +1251,28 @@ A restarted execd takes the chunks, then replays the
 journal, then reads each file from `execd_jobs::resume`: each stream resumes at its cursor plus its journalled bytes (X1), and the
 ring ends at the bytes consumed, `out + err` (X2), so a client's offset names the same byte before and after the restart, with
 the same stderr labels, and `read` at that offset answers the next byte with no gap. A journalled byte a chunk already holds is
-skipped (`replay_skip`, X3), so none is served twice; a crash between a chunk's write and the journal's replacement is that case.
-With no journal, or one that disagrees with the chunks, the ring starts empty and the files are read from what they still hold: a
-gap, logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
+skipped (`replay_skip`, X3), so none is served twice; a crash between the journal's record of a chunk and its replacement
+is that case. A crash between a chunk's write and the journal's record leaves chunks ahead of the journal: they are cut back to
+its first byte (`chunks_kept`, X5; `Ring::cut`), the journal rebuilds what it holds, and the files, which give back only
+what the journal holds, give the rest again. Nothing past the journal's end was told to a client, so no offset moves and
+there is no gap (`mut_chunks_past_journal_kept`).
+With no journal, or one that disagrees with the chunks (`restart_cold`), the ring starts empty at the first chunk boundary past
+every offset the last one can have told (`cold_base`, X4) and the files are read from what they still hold: every reader is
+told one gap, bytes may repeat after it, and no offset goes back. The ring's offsets are then ahead of the file cursors by a
+`skew`, 8 bytes beside the journal, which `rebuild` adds and the next cold restart counts. Where the files replay the last ring
+exactly (nothing punched, one stream only, no skew) offsets stay where they were and there is no gap. A time index that cannot
+be read or written back never costs output: it is removed and the job's times are lost (LG21). Logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
 `mut_resume_replays_chunked` are red); `tests/restart.rs` drives a crash mid-write and compares the answer before and after.
+
+**A pack that cannot be opened for writing at a restart is still recovered**, read through a read-only open, and the next
+chunk opens it again. Recovering nothing would start the output over and delete what the pack holds
+(`tests/restart.rs`).
+
+**After a power cut a file can have a hole where the next read starts.** The punch of what was read is metadata and can
+reach the disk when the journal appends that allowed it did not. A row saved by another boot whose `out` or `err` has a hole
+there is not read further: the ring keeps what the chunks and journal give back, and the output ends in a gap of the bytes
+the files hold past that point (`Tail::holed`; `tests/restart.rs`). No offset moves. On the same boot the page cache holds
+every append, so nothing is checked.
 
 A job's ring chunks therefore live in its spool (`<jobs>/execd-spool-<tag>/<mark>/ring/chunks` with a ledger), and the disk under it is a
 dependency: a job needs room to start (`507` when the disk is full, `500` for any other reason its spool cannot be made), and a job writing to a full disk blocks (above).
@@ -1202,7 +1280,7 @@ dependency: a job needs room to start (`507` when the disk is full, `500` for an
 **One file a job's chunks (`ring/chunks`).** A chunk file a 64 KiB means one inode per 64 KiB of output, and a create plus a close per chunk and an open plus a close per chunk read: 129 names for an 8 MiB job, and a chunk's creation measured at 36-45 us on this host, more than the 7 us it takes to copy the bytes into it (`reports/CAPY-13.md` in the crew's drive counts it). So a job's chunks are one file, at a stride of 72 KiB: chunk _k_'s bytes at `k * 72 KiB` and its 8 KiB of bits at `+ 64 KiB`. A chunk's offset is arithmetic on its index, never a table and never anything a client sends (`ring.rs`, `slot`), and:
 
 - **A chunk's bytes go down first and its bits after them, so the file's length is the record of which chunks are whole.** Chunk _k_ is whole when the length reaches the end of its payload (bits or not); a length that stops inside a payload is a chunk the crash cut short, and it is not counted — its offsets read back as the gap they are, never as zeros. A crash between a chunk's bytes and its bits is the window a chunk file and its sidecar have today: the bytes are there and the labels are missing, which reads as stdout. A chunk the disk refuses takes the file back to where the ring's window starts (`set_len`), so no half-written stride survives it.
-- **Eviction is a punch.** `FALLOC_FL_PUNCH_HOLE` of the chunk's stride frees its blocks and leaves its length, which is the stream's byte count. A hole reads as zeros, so **recovery takes the base from the file's first data byte** (`lseek(SEEK_DATA)`, rounded up to a stride), never from the length alone: a chunk the ring no longer holds is never served as data that never existed. The ring holds one descriptor for it while it writes (so a flush is one `pwrite`, not a create and a close) and drops it when the job ends, so an ended job holds none and a `read` opens the file once, not once a chunk (`Ring::close_pack`).
+- **Eviction is a punch**, of all the strides a batch evicted at once. `FALLOC_FL_PUNCH_HOLE` of the chunk's stride frees its blocks and leaves its length, which is the stream's byte count. A hole reads as zeros, so **recovery takes the base from the file's first data byte** (`lseek(SEEK_DATA)`, rounded up to a stride), never from the length alone: a chunk the ring no longer holds is never served as data that never existed. The ring holds one descriptor for it while it writes (so a flush is one `pwrite`, not a create and a close) and drops it when the job ends, so an ended job holds none and a `read` opens the file once, not once a chunk (`Ring::close_pack`).
 - **The capability is probed once.** Its eviction is a punch, so on a filesystem without `FALLOC_FL_PUNCH_HOLE` (NFS, SMB, some FUSE) the pack would grow with the job's whole output. `spool::punch_hole_supported` asks the jobs directory's filesystem once — a two-page scratch file, one page punched, removed — and remembers the answer per directory; where it says no, the ring writes one file a chunk (and its `.e`), exactly the layout this build had before, with an `unlink` for eviction, and execd logs why at start. There is no flag to ask for the fallback: it is the filesystem's answer, not an operator's.
 - **How each chunk ends is recorded (`ring/chunks.ends`).** One version byte, then two bytes per chunk index (stdout's and stderr's last-byte kind: none, newline, other; `0` is not recorded), one `pwrite` a chunk, never punched. A recovered ring reads it: the chunks held get their endings back and the evicted bytes end as the nearest earlier chunk with a byte of the stream says, so a line at the base is served and a `gap` counts exactly the evicted bytes after a restart too (LOG5; `gap_cuts` decides, the record is only its input). A chunk with no record (a crash between its bytes and its record, a refused write, or the walk running into one) ends mid-line, the old answer. A ring directory an older build wrote has no such file: it recovers with the old behaviour (a fragment-or-line at the base is skipped to the next newline) and logs it. `mut_ring_recovers_blind` (the record not read) turns the ring's `a_recovered_ring_knows_whether_its_base_is_a_line_start` and `job_logs_op`'s `a_line_at_the_ring_edge_is_served_after_a_restart_too` red.
 - **A restart reads what is on disk, whatever this build prefers.** A `ring/chunks` file is the pack; a run of `%010x` files is the per-chunk layout, which a job that spanned an upgrade keeps for its life. Either way the journal's first byte (`floor`) is where the ring has to reach: a pack that stops short of it lost a chunk the journal had advanced past (a machine crash can order the journal's rename before the chunk's bytes; a process crash cannot), and everything before the journal's byte is the gap it was before the crash — the same gap a per-chunk file cut short leaves.
@@ -1246,7 +1324,8 @@ by id. A saved row is durable only once synced ("What a machine crash keeps"). W
 
 **Retention (LG3, L10).** `start` takes `retain_bytes`, the bytes of output this job's ring keeps, from the server's
 retention (`job_output_retention`, 8 MiB: the floor) to the ended-jobs byte budget (`EXECD_JOBS_ENDED_BYTES`, 256 MiB;
-1 GiB when the budget is off), else `400` (`retain_admit`). It is in the ledger, so a restart rebuilds the ring at the
+1 GiB when the budget is off), else `400` (`retain_admit`); above 8 MiB it must also fit beside the running jobs, else
+`409` ("Running jobs: one total"). It is in the ledger, so a restart rebuilds the ring at the
 same size. The last run of a name (`Job::last`: the greatest run of the name in the table, set under the table's lock at
 a start and at recovery) is kept until the next run: `decide` gives it no output deadline, no entry deadline and no
 count reaping (and `next_wake` no deadline to wake for), so its logs outlive the ordinary 15 minutes and a restarted
@@ -1268,8 +1347,13 @@ first byte, unix ns): a line's time is the entry with the greatest offset at or 
 the read that delivered that byte. The record is a 16-byte append to `times` in the job's spool, in the same batch,
 under the same output lock, as the journal's piece, and before it: the order is index, ring, journal, so every byte
 on disk anywhere has its entry on disk or is covered by the one before it. There is no fsync and no second write path:
-at most one `write` per millisecond of output (`INDEX_GAP_NS`; a read within a millisecond of the last indexed one shares
-its entry, so a line is out by less than that, and a burst of tiny writes costs one record, not one each). In memory it
+a read within a millisecond (`INDEX_GAP_NS`) of the last indexed one shares its record, and a line's time, the time
+execd read it, is early by less than that. Once the index holds 65,536 records (`INDEX_DENSE`, 1 MiB) a read takes one
+only if 64 bytes (`INDEX_BYTES`) have been read since the last or a second (`INDEX_WAIT_NS`) has passed, so a time can
+then be early by under a second; eviction brings the count, and the precision, back. So the index of a ring of `R`
+bytes holds at most `65,536 + (R + 64 KiB) / 64` records, and one for each second it spans in which under 64 bytes were
+read: for the 8 MiB ring 197,632 records, 3.02 MiB; for a larger `retain_bytes`, 1 MiB + (`R` + 64 KiB) / 4. The vector
+may have reserved up to twice that, and the file holds up to twice the records before it is folded. In memory it
 is a sorted `Vec` bounded by the ring's window: when the ring evicts, `trim` drops all but the entry that covers the new
 base (`index_cover`), and the file is folded (written aside, renamed) when it holds more than twice the index and 256
 records.
@@ -1287,10 +1371,12 @@ It survives a restart as the ring does (X1-X3): `rebuild` loads the file after t
 through `index_load` cut at the ring's end (an entry for a read whose bytes were not recovered is dropped, and the read
 that returns them indexes it again; a torn record, a repeated one or a clock that stepped back cannot unsort it), and
 writes the result back so what is appended next is in order with it. A job restarted without a journal (`restart_cold`)
-starts an empty index at its empty ring. A job whose output the retention dropped drops its index with the spool.
+starts an empty index at its empty ring. A file that cannot be written back (a full disk) is removed: the lines keep
+their times until the next restart, and the job is one with lost times. No failure of the index drops output. A job whose output the retention dropped drops its index with the spool.
 Proven in Verus (`index_push`, `index_load`, `index_cover`): the index is sorted, offsets strictly increasing and times
-never decreasing, for every input and after any number of restarts; a read a millisecond later and at a later offset is
-never dropped (LG4-live). A write the disk refuses is logged once and stops the file (an append after a short write would
+never decreasing, for every input and after any number of restarts; a read a millisecond on is never dropped while the
+index is under `INDEX_DENSE` records, nor one with 64 new bytes or a second on after (LG4-live); and a restart keeps
+every record of a sorted file (LG5-live). A write the disk refuses is logged once and stops the file (an append after a short write would
 misalign every record after it); the in-memory index goes on, and a restart reads the records that landed.
 
 **Cursor, order and tail (LG7-LG9, LG13-LG20).** `cursor_resume(at, base, end)` is where a read that names an offset
@@ -1302,30 +1388,46 @@ order. A cursor says "every entry up to this key was given" (`given`, `mark_adva
 born with (`log_stamp`: never shared, never earlier than an earlier one), taken under the table's lock as it is inserted,
 so a reader that has seen a stamp has seen every run born before it.
 
-| property                                                                                                                                                                                                                                              | `execd_jobs::logs`                                      | red under                                                                          |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| LG1 a bad name is `400`, a held one `409`                                                                                                                                                                                                             | `name_start`                                            | `mut_name_bad_accepted`, `mut_name_held_admitted`                                  |
-| LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`          |
-| LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live)                                                                                                                                                              | `retain_admit`                                          | `mut_retain_below_floor`, `mut_retain_over_cap`                                    |
-| LG10 a run stops being its name's last exactly when a later run has started                                                                                                                                                                           | `demoted_by`                                            | `mut_last_demoted_unstarted`                                                       |
-| LG4 the index is sorted for every input; a read a millisecond on is taken (live)                                                                                                                                                                      | `index_push`                                            | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`                      |
-| LG5 a restart's index is sorted and ends before the ring's end                                                                                                                                                                                        | `index_load`                                            | `mut_index_load_keeps_past_end`                                                    |
-| LG6 trimming keeps the entry that covers the ring's base                                                                                                                                                                                              | `index_cover`                                           | `mut_index_cover_overdrops`                                                        |
-| LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                         | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`  |
-| LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live)                                                       | `gap_cuts`                                              | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`                            |
-| LG8 the order over (time, run, place, rank) is a strict total order                                                                                                                                                                                   | `merge_lt`, `lemma_key_order`                           | `mut_merge_time_descending`, `mut_merge_ignores_run`                               |
-| LG12 a tail keeps the newest `n` lines that fit in 4 MiB of text (live: all of fewer)                                                                                                                                                                 | `tail_holds`                                            | `mut_tail_keeps_one_more`, `mut_tail_keeps_one_less`, `mut_tail_ignores_bytes`     |
-| LG13 a run's stamp is never at or before an earlier one                                                                                                                                                                                               | `log_stamp`                                             | `mut_log_stamp_follows_clock`                                                      |
-| LG14 no line is timed before its run was born                                                                                                                                                                                                         | `item_time`                                             | `mut_item_time_before_start`                                                       |
-| LG15 the mark says which entries were given and never goes back                                                                                                                                                                                       | `given`, `mark_advance`                                 | `mut_mark_follows_last`                                                            |
-| LG16 a run left out of a cursor resumes exactly                                                                                                                                                                                                       | `may_omit`                                              | `mut_cursor_omits_unsealed`, `mut_cursor_omits_pending`                            |
-| LG17 a cursor names at most the open runs and `HINTS` finished ones                                                                                                                                                                                   | `cursor_lists`                                          | `mut_cursor_lists_done`                                                            |
-| LG18 a tail reads every run that could hold one of its lines                                                                                                                                                                                          | `tail_reads`                                            | `mut_tail_stops_when_full`                                                         |
-| LG19 a full tail reads on from exactly its oldest line                                                                                                                                                                                                | `tail_start`                                            | `mut_tail_start_past_oldest`                                                       |
-| LG21 a run whose time index was refused is never resumed by time                                                                                                                                                                                      | `by_mark`, `may_omit`                                   | `mut_cursor_trusts_lost_times`                                                     |
-| LG20 a read holds the output of at most `LOADED_MAX` runs                                                                                                                                                                                             | `over_budget`                                           | `mut_read_holds_every_run`                                                         |
-| LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                         |
-| L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                   | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`) |
+| property                                                                                                                                                                                                                                              | `execd_jobs::logs`                                      | red under                                                                                                                                           |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| LG1 a bad name is `400`, a held one `409`                                                                                                                                                                                                             | `name_start`                                            | `mut_name_bad_accepted`, `mut_name_held_admitted`                                                                                                   |
+| LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`                                                                           |
+| LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live)                                                                                                                                                              | `retain_admit`                                          | `mut_retain_below_floor`, `mut_retain_over_cap`                                                                                                     |
+| LG10 a run stops being its name's last exactly when a later run has started                                                                                                                                                                           | `demoted_by`                                            | `mut_last_demoted_unstarted`                                                                                                                        |
+| LG4 the index is sorted and bounded; a read is taken (live)                                                                                                                                                                                           | `index_push`                                            | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`, `mut_index_every_gap`, `mut_index_sparse_from_start`, `mut_index_forgets_the_second` |
+| LG5 a restart's index is sorted, ends before the ring's end, and loses no record                                                                                                                                                                      | `index_load`                                            | `mut_index_load_keeps_past_end`, `mut_index_load_thins`                                                                                             |
+| LG6 trimming keeps the entry that covers the ring's base                                                                                                                                                                                              | `index_cover`                                           | `mut_index_cover_overdrops`                                                                                                                         |
+| LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                         | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`                                                                   |
+| LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live)                                                       | `gap_cuts`                                              | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`                                                                                             |
+| LG8 the order over (time, run, place, rank) is a strict total order                                                                                                                                                                                   | `merge_lt`, `lemma_key_order`                           | `mut_merge_time_descending`, `mut_merge_ignores_run`                                                                                                |
+| LG12 a tail keeps the newest `n` lines that fit in 1 MiB of text (live: all of fewer)                                                                                                                                                                 | `tail_holds`                                            | `mut_tail_keeps_one_more`, `mut_tail_keeps_one_less`, `mut_tail_ignores_bytes`                                                                      |
+| LG13 a run's stamp is never at or before an earlier one                                                                                                                                                                                               | `log_stamp`                                             | `mut_log_stamp_follows_clock`                                                                                                                       |
+| LG14 no line is timed before its run was born                                                                                                                                                                                                         | `item_time`                                             | `mut_item_time_before_start`                                                                                                                        |
+| LG15 the mark says which entries were given and never goes back                                                                                                                                                                                       | `given`, `mark_advance`                                 | `mut_mark_follows_last`                                                                                                                             |
+| LG16 a run left out of a cursor resumes exactly                                                                                                                                                                                                       | `may_omit`                                              | `mut_cursor_omits_unsealed`, `mut_cursor_omits_pending`                                                                                             |
+| LG17 a cursor names the open runs, and finished part-read ones only while its text stays under 2,048 characters                                                                                                                                       | `cursor_lists`, `lemma_cursor_bounded`                  | `mut_cursor_lists_done`, `mut_cursor_hints_unbounded`                                                                                               |
+| LG18 a tail reads every run that could hold one of its lines                                                                                                                                                                                          | `tail_reads`                                            | `mut_tail_stops_when_full`                                                                                                                          |
+| LG19 a full tail reads on from exactly its oldest line                                                                                                                                                                                                | `tail_start`                                            | `mut_tail_start_past_oldest`                                                                                                                        |
+| LG21 a run whose time index was refused is never resumed by time                                                                                                                                                                                      | `by_mark`, `may_omit`                                   | `mut_cursor_trusts_lost_times`                                                                                                                      |
+| LG20 a read holds the output of at most `LOADED_MAX` runs                                                                                                                                                                                             | `over_budget`                                           | `mut_read_holds_every_run`                                                                                                                          |
+| LG22 a page back and the read from where it began share no entry and miss none                                                                                                                                                                        | `page_ceil`, `tail_start`                               | `mut_page_loses_the_gap`                                                                                                                            |
+| LG23 a page says there is an older one exactly when there is (live)                                                                                                                                                                                   | `older_page`                                            | `mut_page_older_when_full`, `mut_page_never_older`                                                                                                  |
+| LG24 `since` is in a range and `until` is not                                                                                                                                                                                                         | `time_floor`, `time_ceil`, `in_span`                    | `mut_since_excludes_its_time`, `mut_until_includes_its_time`, `mut_span_ignores_ceil`                                                               |
+| LG25 a read since a time begins at or before the first byte of it                                                                                                                                                                                     | `index_from`                                            | `mut_since_jumps_too_far`                                                                                                                           |
+| LG26 a run gone before its end was given is announced                                                                                                                                                                                                 | `vanished_owes`                                         | `mut_vanished_run_silent`                                                                                                                           |
+| LG27 a reader past a run's end is told of a gap only when bytes were dropped                                                                                                                                                                          | `rewind_owes`                                           | `mut_rewind_always_gaps`                                                                                                                            |
+| LG28 a page back gives no line the first answer left to its cursor                                                                                                                                                                                    | `page_holds`, `page_cuts`                               | `mut_page_takes_open_line`, `mut_page_forgets_open_line`                                                                                            |
+| LG29 a search stops only with its cursor past the one it was given and no progress a cursor would lose (live: then it does stop)                                                                                                                      | `search_stops`                                          | `mut_search_stops_unprogressed`, `mut_search_stop_drops_runs`, `mut_search_stop_mid_rescan`, `mut_search_never_stops`                               |
+| LG30 every answer ended early says `more`                                                                                                                                                                                                             | `answer_more`                                           | `mut_search_stop_not_more`                                                                                                                          |
+| LG31 context gives exactly the lines within N of a match, each once                                                                                                                                                                                   | `context_step`                                          | `mut_context_after_one_more`, `mut_context_drops_after`                                                                                             |
+| LG32 held lines are the newest N that fit in 256 KiB                                                                                                                                                                                                  | `context_keeps`                                         | `mut_context_keeps_one_less`, `mut_context_ignores_bytes`                                                                                           |
+| LG34 after a tail a new match brings every line before it; else each line goes by what was given                                                                                                                                                      | `window_owes`                                           | `mut_context_lead_by_own_place`                                                                                                                     |
+| LG37 a cursor never passes a loss that was not told                                                                                                                                                                                                   | `cursor_before_loss`                                    | `mut_cursor_passes_an_untold_gap`                                                                                                                   |
+| LG35 a part of a long line ends between characters                                                                                                                                                                                                    | `part_end`                                              | `mut_part_cuts_a_character`                                                                                                                         |
+| LG36 a line longer than a part is judged whole, up to `LINE_MAX`                                                                                                                                                                                      | `line_is`                                               | `mut_long_line_unbounded`, `mut_long_line_judged_early`                                                                                             |
+| LG33 a page back reads past its end only the context owed to its matches                                                                                                                                                                              | `page_reads`                                            | `mut_page_drops_context`                                                                                                                            |
+| LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                                                                                          |
+| L10 the last run of a name is kept until the next run has started (`demoted_by`)                                                                                                                                                                      | `decide`, `Job::last`                                   | `mut_retention_drops_last_run`, `mut_last_demoted_unstarted` (`tests/job_logs.rs`)                                                                  |
 
 ```sh
 cargo test -p beyond-execd-jobs --test logs
@@ -1337,9 +1439,10 @@ mise run verify:kernels -- --features mut_cursor_skips_silently                 
 
 ### The `logs` op (L3-L7, L10, ADR 0005; `src/jobs/logs.rs`, `tests/job_logs_op.rs`, `tests/logs_scope.rs`)
 
-`{"job": {"op": "logs", "scope", "names"?, "run"?, "stream"?, "match"?, "where"?, "follow"?, "cursor"?, "limit"?, "tail"?}}` answers NDJSON:
-entry frames, `{"cursor", "before"?}` frames, and the stream's `{}` heartbeat while it follows. An entry is
-`{"type": "line", "t", "job", "run", "stream", "offset", "line", "partial"?}`, or `{"type": "started"|"exited"|"gap", "t", "job",
+`{"job": {"op": "logs", "scope", "names"?, "run"?, "stream"?, "query"?, "context"?, "follow"?, "cursor"?, "limit"?, "tail"?, "since"?, "until"?, "before"?}}` answers NDJSON:
+entry frames, `{"cursor"?, "before"?, "more"?}` frames (a page back ends with `{"before"}`, and with a `cursor` only
+when it was cut short), and the stream's `{}` heartbeat while it follows. An entry is
+`{"type": "line", "t", "job", "run", "stream", "offset", "level"?, "message"?, "match"?, "context_cut"?, "line", "partial"?}`, or `{"type": "started"|"exited"|"gap", "t", "job",
 "run", "code"?, "signal"?, "bytes"?}`. `job` is the job's name, or its id when it has none (`run` 0); `names` selects by
 the same. Every job of the table is read, where its ring and time index are (no second store); a one-shot command is not
 a job, so its output is not there.
@@ -1350,17 +1453,33 @@ come in `(t, run, place, rank)` order, so a run's lines keep their order and an 
 ends after later entries were read (a prompt with no newline does not hold the others back) comes when it ends, with its
 own `t`.
 
+**Back, ranges and gone runs.** A read with no cursor says `before`: null when nothing older is kept, else the place its
+page ends at. `before` reads the `tail` (100) newest lines older than that. A tail searches for one line more than asked,
+which is how it knows there is an older one. `since` and `until` bound the keys of a read; a run is read from where its
+time index says the range can begin, after finding that stream's line start from the chunks' recorded endings, and not
+past its first entry at or after `until`. A cursor and a `before` carry the range as resolved. A cursor names each open
+run with its job, so one that is removed before it was all given is a `gap` with no `bytes`. A run the cursor leaves out
+(finished, everything left of it past the mark) and then removed is not announced. A `before` also carries where the first answer's cursor reads each run still
+writing, so a line not finished then comes from that cursor only (`page_holds`).
+
 **Over REST** (`GET /v1/logs`, `src/rest/logs.rs`, `tests/rest_logs.rs`). The same op, run through `jobs::serve` with the
-request's own scope, its frames gathered into one document `{"entries", "cursor", "more", "before"?}`. Query: `job`
-(repeatable; the op's `names`), `run`, `stream`, `contains` (the op's `match`), `cursor`, `limit` (lines; default 1000,
-at most 10000), `tail` (at most 10000) and `follow_ms` (0 to 60000). The cursor is the last cursor frame the document
+request's own scope, its frames gathered into one document `{"entries", "cursor", "more", "before"?}`, or with `follow=true`
+passed through as they are.
+A followed range ends with a cursor frame saying `end`. With no `cursor`, `limit`, `since`, `before` or `tail` it is `tail=100`. Query: `job`
+(repeatable; the op's `names`), `run`, `stream`, `query` (a `+` is a space), `context`, `cursor`, `limit` (lines; default 1000,
+at most 10000), `tail` (at most 10000), `since`, `until`, `before`, `follow` and `follow_ms` (0 to 60000). `follow_ms` is the same read, and only when that has nothing does it follow from
+its cursor until an entry comes, then reads again. The cursor is the last cursor frame the document
 took: an entry that arrived after it is dropped, never returned, so the next read from `cursor` gives it once. `more` is
-true when the answer stopped at `limit` or at 4 MiB of entries. An `error` frame is `409 conflict`; the op's `400` and
+true when the answer stopped at `limit`, at 1 MiB of entries, or because the op's frame said `more`. An `error` frame is `409 conflict`; the op's `400` and
 `403` are `invalid_request` and `forbidden`.
 
 **Lines.** A line is the bytes of one stream up to a newline, its identity `(job, run, stream, offset of its first byte)`
 (L7); `line` is them as text (a byte that is not UTF-8 is
-U+FFFD). A line over 64 KiB is parts of at most 64 KiB, all but the last `"partial": true`; each part is known inside
+U+FFFD). A line over 64 KiB is parts of at most 64 KiB, cut between characters
+(`part_end`), all but the last `"partial": true`. Such a line is judged whole (`jobs/logs/long.rs`): read from the ring
+once a reader, up to `LINE_MAX` (1 MiB), one at a time in the process, and every part goes by that verdict; a search
+holds none of it back and gives none of it until it has ended (`line_is`); past the cap it is given `"unsearched": true`.
+Context counts it as one line; each part is known inside
 the cursor by the output offset of its own first byte, so a resume between parts is exact however the streams
 interleave. An unterminated last line of a running job is not delivered until it ends or the job does.
 
@@ -1368,29 +1487,66 @@ interleave. An unterminated last line of a running job is not delivered until it
 scanning rings backwards from their ends (8 KiB, then doubling), the runs with the newest output first, and stops when no
 unread line could be newer than the oldest it holds (`tail_reads`); it keeps keys and sizes, not text. From there it
 reads forward as any resume does, so the answer is every entry from the oldest of those lines on, `started` and `exited`
-among them whether or not the job printed; with fewer than `N` lines it is everything kept. Lines past 4 MiB of text are
+among them whether or not the job printed; with fewer than `N` lines it is everything kept. Lines past 1 MiB of text are
 left out, and the cursor frame says where the answer begins (`before`; REST also says `more`). No parameter takes
 `before` yet. One cursor frame ends the whole tail, so a reader cut off has been given nothing. Each job's end is taken
 when the tail begins, so a job that writes without stopping cannot keep it scanning.
 
-**Memory.** A run is read (one 64 KiB ring read under its output lock) only when its next entry could come next, and at
+**The reader and its sinks** (`entry.rs`, `answer.rs`). The reader hands typed entries, borrowed from its own
+buffers, and `Commit`s to an `Answer`: the op's and the library's NDJSON, REST's one document (`rest/logs.rs`, each
+entry written into it once) or a long poll's wait. `Entry::write` is the one place an entry's JSON is written. A
+matching line whose JSON the query read is not read again for its `level` and `message`.
+
+**A read the disk refused** (`Ring::read_checked`) ends the answer: what was given is committed, then an `error` frame
+with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
+that is not there is one: its bytes are gone.
+
+**Memory.** All reads share `LOADED_POOL` (4 MiB) to load output with: one ring read takes the reader's share over its
+runs (`read_piece`, 4 to 64 KiB), so a read alone takes 64 KiB and many at once take less. A run is read (one such
+ring read under its output lock) only when its next entry could come next, and at
 most `LOADED_MAX` runs hold output at once (`over_budget`); another lets go and is read again from its place. A batch is
 about 32 KiB, a tail's candidates are keys, and the cursor is bounded (`lemma_cursor_bounded`). Nothing is written to
-disk. The reader yields to the runtime after every chunk.
+disk. The reader yields to the runtime after every chunk. A reader whose client takes nothing for
+`STALLED` (100 ms) lets go of every run's loaded output (`Reader::give`) and reads it again from its place, so what a
+stuck follower holds does not grow with the programs (`tests/logs_memory.rs`). A REST document is gathered as the
+JSON it is sent as, its entries written once.
 
-**Filters** run when a line closes, before it is queued (`Want::keep`, the one place a line is tested): `stream`;
-`match`, a substring with ANSI escapes removed for the comparison (the line returned keeps them); `where`, `{field:
-"value"}` on the top-level fields of a line that parses as a JSON object. `names` and `run` choose the jobs. `limit` ends
-the answer after that many lines.
+**Filters** run when a line closes, before it is queued (`Want::keep`, the one place a query is tested; `Src::matches` is the one filter of the forward read and the
+tail's scan): `stream`, and
+`query` (`beyond_logs_query`, `crates/logs-query/RULES.md`) on the line's exact bytes and its job, run, stream and time.
+It filters lines only. `names` and `run` choose the jobs. `limit` ends the answer after that many lines.
 
-**The cursor** is URL-safe base64 of `{"v":3,"q":query,"k":[t, run, place, rank],"s":seen,"o":[[born, stdout, stderr, flags]]}`: the
-mark, the greatest stamp seen, and the runs that differ from the mark, each `[born]` (nothing given) or with each
-stream's offset of the first line not yet given (`flags`: bits for an offset inside a skipped fragment, and for the run's end given). A run born after
+**Search budget** (`src/jobs/logs/turn.rs`). An answer of a query reads for `SEARCH_BUDGET`, looked at after each 64 KiB
+chunk; then its cursor frame says `more` (`answer_more`). It stops only once the cursor is past the one it was given,
+every finished run part read fits in the cursor (`cursor_lists`), and no run is inside what its mark says was given
+(`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs are part read. A follow
+says `more` and goes on. A tail out of time stops its backwards scan, answers from where every newer line was read, and
+says `more` and `before` there; the page from it goes on, and stops only below where it began. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
+its client takes no batch for as long as the budget, and while a follow has nothing to read. An answer that is past its budget and cannot end yet (`search_stops`) lets those waiting read first and takes the turn again behind them. One that waits
+`SEARCH_WAIT` gets an `error` frame with `code: search_busy` (REST `503`). `drive` ends the read when the caller
+leaves, whether or not it had anything to write.
+
+**Context** (`context: N`). Each run and stream holds its last N lines not given (`context_keeps`: at most 256 KiB,
+`context_cut` when that shortens a window) and owes the N after a match (`context_step`; `lemma_context_exact`: exactly
+the lines within N of a match, once each, from the start or resumed at any line). Held lines bound the merge like unread
+ones. The cursor's offsets name the oldest held line, its flags the lines owed, so a resume reads them again. Context
+does not cross a gap. A tail reads back N lines before its oldest match of each stream, and records the offsets below
+which a line opens no window.
+
+**The cursor** is URL-safe base64 of `{"v":4,"q":query,"k":[t, run, place, rank],"s":seen,"r":[since, until],"o":[...]}`:
+the mark, the greatest stamp seen, the range as first resolved, and the runs that differ from the mark, each
+`[entry, job, mark, scope]` with `entry` = `[born, run]` (nothing read) or `[born, run, stdout, stderr]` with each
+stream's offset of the first line not yet given or held, then its flags (an offset inside a skipped fragment, the run's
+end given, held lines cut, the context lines owed) and the two quiet offsets where a tail set them. `p` is a page's end,
+on the rest of a page back that was cut short. A `before` is `{"v":4,"q","r","b":key,"o":[[born, stdout, stderr]]}`.
+A run born after
 `seen` is new; any other run not named was given everything at or before the mark. A cursor that is not this
-encoding is `400`; one past a job's end `409`.
+encoding is `400`; one past a job's end `409`. A finished run part read, under `context` too, is named only while the
+text stays under 2,048 characters; a run left out is read again from its start and goes through the context, which
+drops what the mark says was given (`window_owes`).
 
-**Its query.** `q` is `query_hash` of the filters (`scope` or `all_scopes`, `names` as a set, `run`, `stream`, `match`,
-`where`; not `limit`, `tail` or `follow`): a cursor used with others is `400 cursor_query_mismatch`
+**Its query.** `q` is `query_hash` of the filters (`scope` or `all_scopes`, `names` as a set, `run`, `stream`, `query`,
+`context`; not `limit`, `tail` or `follow`): a cursor used with others is `400 cursor_query_mismatch`
 (`Refused::CursorQuery`), for REST, the op and `Handle::logs`.
 
 **Lost times (LG21).** A time-index write the disk refuses removes the `times` file, so a restarted execd knows that
@@ -1401,7 +1557,10 @@ one a cursor does not name is read from the start of its ring (`by_mark`): entri
 next line, whose `bytes` is the distance from where the reader was to the first line it is given (the evicted bytes and
 the fragment of the line cut at the ring's edge, which is dropped). The ring says whether a stream's evicted bytes ended
 on a newline (`Ring::line_start`, kept per chunk and written beside the chunks as `ring/chunks.ends`): when they did, the
-line at the base is served (`gap_cuts`, LG11). Each gap is told once however a read is cut and resumed. A follow whose
+line at the base is served (`gap_cuts`, LG11). A gap is
+entered with the line after it and sorts before that line, so other runs' older entries can fill an answer in between:
+until the gap itself is given, the run's cursor stays where the loss began (`cursor_before_loss`, LG37) and the run is
+never left out of it. Each gap is told once however a read is cut and resumed. A follow whose
 discovery fails ends with an `{"error": ...}` frame.
 
 **Follow** waits on `Jobs::changed`, the signal the tail bumps after every write and every start (the wake-up `attach`
@@ -1442,7 +1601,34 @@ by arriving; execd does nothing for that.
 | a restart of execd                                                                     | marks and offsets persist (the ledger, the spool): a resume from a cursor before the crash gives no gap and no duplicate (`tests/job_logs_op.rs`) |
 | a `where` value that is not a string, an unknown `stream`, a cursor that is not ours   | `400` before any byte                                                                                                                             |
 
-Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs.rs`): the answer is built from chunks of the ring and
+The write path, full reads, follow and memory are measured by one script, each sample a fresh execd, binaries
+alternating: `python3 -I benches/logs_perf.py --bin before=<execd> --bin after=<execd>` (`--section`, and `--limit` for
+1 CPU and 512 MiB). Below, **before** is one punch a piece and **after** is the punches once a batch (release, one
+8-CPU ext4 VM, short lines, n=30, MB/s as p50 / p95 of the samples):
+
+| Jobs printing        | Before    | After     | p50           |
+| -------------------- | --------- | --------- | ------------- |
+| 1, 256 MiB           | 92 / 101  | 177 / 198 | 92% faster    |
+| 8, 32 MiB each       | 197 / 226 | 180 / 207 | **9% slower** |
+| 64, 12 MiB each      | 315 / 324 | 290 / 306 | **8% slower** |
+| 1 on 1 CPU, 512 MiB  | 99 / 114  | 139 / 152 | 40% faster    |
+| 8 on 1 CPU, 512 MiB  | 118 / 130 | 127 / 137 | 8% faster     |
+| 64 on 1 CPU, 512 MiB | 126 / 133 | 130 / 137 | 3% faster     |
+
+Many writers at once on idle CPUs got slower; CPU seconds per GB fell by 20 to 30% on 8 CPUs. (The 1 CPU rows were
+taken before the running jobs' budget, P23.) `follow_ms`: a line reaches a reader in 0.55 ms p50, 0.72 ms p95 (2.0 and
+3.9 ms with 50 readers). What bounds a full read is `rest/logs.rs` reading every frame of the op into a JSON value and
+writing it again (about 20 MB/s of output).
+
+| When                                   | What happens to what was not yet punched                                                                                                                                |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| execd dies between a write and a punch | The journal and the chunks hold the bytes; the next punch of the spool starts at 0, and recovery cuts the pack to the journal's end, then applies retention and punches |
+| the disk is nearly full                | Under `RECLAIM_ROOM` free, or unknown, each piece is punched as it goes, as before                                                                                      |
+| a program goes quiet after a burst     | The batch that read the last of it punches at its end: the spool keeps under 64 KiB a stream, the pack nothing evicted                                                  |
+| a batch stops (job gone, read refused) | It punches what it owes on the way out. One that panics leaves it owed, and the retry's batch pays it; a removed job's files go whole                                   |
+| the journal does not take a piece      | The spool is punched only up to the last piece it did take                                                                                                              |
+
+Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs/tests.rs`): the answer is built from chunks of the ring and
 written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.
 
 **Shutdown.** Two signals stop execd, and they differ in what happens to jobs (service-init sends `SIGTERM` for a sandbox stop and
@@ -1738,7 +1924,7 @@ cold callers. No limit here is invented: each is the spec's, the agent's own, or
 | Leftover wait                 | until a `SIGCHLD`, with a 5 s fallback, while a shell has exited and its group lives                                                                                                                                                                                      | The reaper collects execd's children at once, so the last member of a group is nearly always collected and a waiter is woken for it; the slow tick (a heartbeat period) covers a zombie whose live parent is neither execd nor in the group, and only sets how late that is noticed. Without a subreaper (an embedding host) it polls every 50 ms.                                                                                                                                                                                                                                                                 | the group emptying, the deadline, or the client leaving                           | one `/proc` scan per 5 s tick per waiting stream, only while leftovers live                                                                                                                       |
 | Heartbeat                     | every 5 s of silence, or the request's own `Keepalive-Ping-Interval` (1 to 240 s)                                                                                                                                                                                         | The spec.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | the stream ending                                                                 | one timer per stream                                                                                                                                                                              |
 | Stream lifetime               | the command's `timeout_ms` (a job stream has none)                                                                                                                                                                                                                        | The spec: the endpoint enforces it and kills the group. A request without `timeout_ms`, or one too large to represent, waits 30 years, tokio's own "never".                                                                                                                                                                                                                                                                                                                                                                                                                                                        | the deadline, the client leaving, or the command ending                           | bounded by the clients                                                                                                                                                                            |
-| Job output                    | the last 8 MiB per job (`JOB_OUTPUT_RETENTION`), in whole chunks of 64 KiB **on disk** (`EXECD_JOBS_DIR`), so between 8 MiB and 8 MiB plus one chunk, in one file at a 72 KiB stride a chunk (`ring/chunks`); in memory, one unfinished chunk and one byte per full chunk | The spec: the endpoint keeps at least the last 8 MiB.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | a chunk's eviction; the job's `remove`, `kill` with `remove`, or `wipe`; shutdown | N jobs hold N times 8 MiB of files                                                                                                                                                                |
+| Job output                    | the last 8 MiB per job (`JOB_OUTPUT_RETENTION`), in whole chunks of 64 KiB **on disk** (`EXECD_JOBS_DIR`), so between 8 MiB and 8 MiB plus one chunk, in one file at a 72 KiB stride a chunk (`ring/chunks`); in memory, one unfinished chunk and one byte per full chunk | The spec: the endpoint keeps at least the last 8 MiB.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | a chunk's eviction; the job's `remove`, `kill` with `remove`, or `wipe`; shutdown | 256 MiB over the running jobs ("Running jobs: one total")                                                                                                                                         |
 | Job table                     | one entry per job started and not removed                                                                                                                                                                                                                                 | The agent keeps at most `MAX_YIELDED_JOBS` (4) + `MAX_INTENDED_JOBS` (8) running and `MAX_ENDED_JOBS` (8) ended per session and removes them with the session, so a session holds at most 20 entries. execd adds no second limit; an ended job whose client never removes it stays until execd exits.                                                                                                                                                                                                                                                                                                              | `remove`, `wipe`, `kill` with `remove`                                            | N sessions hold N times 20 entries, 160 MiB of files at the floor                                                                                                                                 |
 | Job `read`                    | at most the output held                                                                                                                                                                                                                                                   | A read cannot ask for more than the ring has.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | the answer being sent                                                             | N answers of at most 8 MiB plus a chunk, base64 encoded                                                                                                                                           |
 | Job tail                      | one task per job                                                                                                                                                                                                                                                          | It reads the job's two spool files into the ring and ends with the job: the group is empty and the files are read to their ends. Its spool holds the unread bytes plus under 64 KiB per stream.                                                                                                                                                                                                                                                                                                                                                                                                                    | as stated                                                                         | 2N tasks for N running jobs                                                                                                                                                                       |

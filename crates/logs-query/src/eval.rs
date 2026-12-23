@@ -11,10 +11,11 @@ use serde_json::{Map, Value};
 
 use crate::level::Level;
 use crate::record::{
-    Meta, any_at, clean, decoded, level_of, looks_like_object, message_of, object,
+    Meta, Summary, any_at, clean, decoded, level_of, looks_like_object, message_of, object,
 };
 use crate::value::{Number, parse_time};
 use crate::view::Piece;
+use crate::words::{Fuzzy, near};
 
 #[derive(Debug)]
 pub(crate) enum Expr {
@@ -60,6 +61,8 @@ pub(crate) enum Pred {
     Equals(Regex, Option<Number>, Vec<Piece>),
     Exists,
     Range(Option<Bound>, Option<Bound>),
+    Fuzzy(Box<Fuzzy>),
+    Near(Vec<String>, u32),
 }
 
 #[derive(Debug)]
@@ -187,6 +190,8 @@ impl Pred {
             },
             Pred::Exists => !matches!(value, Scalar::Null),
             Pred::Range(low, high) => [low, high].into_iter().flatten().all(|b| b.takes(value)),
+            Pred::Fuzzy(fuzzy) => value.text().is_some_and(|t| fuzzy.found(&t)),
+            Pred::Near(phrase, slop) => value.text().is_some_and(|t| near(&t, phrase, *slop)),
         }
     }
 }
@@ -222,16 +227,29 @@ impl Query {
 
     /// Whether the line is one the query asks for.
     pub fn matches(&self, line: &[u8], meta: &Meta<'_>) -> bool {
-        self.decide(line, meta, true)
+        self.decide(line, meta, true).0
+    }
+
+    /// [`Query::matches`], for a caller that shows what it finds: `None` for no match, else the line's
+    /// [`Summary`] where deciding read its JSON, so that it is not read again.
+    pub fn find(&self, line: &[u8], meta: &Meta<'_>) -> Option<Option<Summary>> {
+        let (matched, read) = self.decide(line, meta, true);
+        matched.then(|| read.as_ref().map(Summary::of))
     }
 
     /// The same answer with every JSON line read first. For tests of the prefilter.
     #[doc(hidden)]
     pub fn matches_without_prefilter(&self, line: &[u8], meta: &Meta<'_>) -> bool {
-        self.decide(line, meta, false)
+        self.decide(line, meta, false).0
     }
 
-    fn decide(&self, line: &[u8], meta: &Meta<'_>, prefilter: bool) -> bool {
+    /// The answer, and the line's JSON when it was read to give it.
+    fn decide(
+        &self,
+        line: &[u8],
+        meta: &Meta<'_>,
+        prefilter: bool,
+    ) -> (bool, Option<Map<String, Value>>) {
         let mut line = Line {
             text: clean(line),
             meta: *meta,
@@ -242,12 +260,13 @@ impl Query {
         if (prefilter || !candidate)
             && let Some(answer) = eval(&self.expr, &mut line, &first)
         {
-            return answer;
+            return (answer, None);
         }
         let map = object(&line.text);
         let json = map.as_ref().map_or(Json::Plain, Json::Object);
         // Every term answers once the JSON is read, so this is never unknown.
-        eval(&self.expr, &mut line, &json) == Some(true)
+        let answer = eval(&self.expr, &mut line, &json) == Some(true);
+        (answer, map)
     }
 }
 

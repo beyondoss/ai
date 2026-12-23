@@ -501,6 +501,7 @@ dependencies = [
  "beyond-execd-jobs",
  "beyond-execd-ring",
  "beyond-execd-wire",
+ "beyond-logs-query",
  "beyond-test-support",
  "bytes",
  "getrandom 0.3.4",
@@ -669,8 +670,11 @@ name = "beyond-logs-query"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "rapidfuzz",
  "regex",
+ "serde",
  "serde_json",
+ "tantivy-query-grammar",
 ]
 
 [[package]]
@@ -727,7 +731,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "beyond-agent",
  "beyond-sandbox",
  "beyond-test-support",
  "clap",
@@ -3294,6 +3297,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "ordered-float"
+version = "5.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4158,6 +4170,12 @@ checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
+
+[[package]]
+name = "rapidfuzz"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "270e04e5ea61d40841942bb15e451c29ee1618637bcf97fc7ede5dd4a9b1601b"
 
 [[package]]
 name = "rayon"
@@ -5206,6 +5224,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tantivy-query-grammar"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ef6729a14fc5c5a662ee549a176640743577ef35c70ae7e86f0ca07fa83d161"
+dependencies = [
+ "fnv",
+ "nom",
+ "ordered-float",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

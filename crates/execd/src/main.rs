@@ -277,6 +277,7 @@ async fn run(
     opts.cgroup_parent = cli.cgroup_parent.clone();
     opts.terminals_max = cli.terminals_max;
     opts.retention = cli.retention;
+    opts.running_bytes = cli.running_bytes;
     opts.max_in_flight = match cli.max_streams {
         None => execd::stream_limit(soft_nofile),
         Some(0) => None,
@@ -296,6 +297,14 @@ async fn run(
 
     let listener = tokio::net::TcpListener::bind(&cli.listen).await?;
     let server = execd::serve(listener, opts)?;
+    // Before the `listening` line, so that whoever has read that line has been warned.
+    if !secured {
+        execd::log_warn!(
+            "NO BEARER CONFIGURED: anyone who can reach {} can run commands in this sandbox. \
+             Set EXECD_BEARER_FILE (or EXECD_BEARER) to require one.",
+            server.local_addr()
+        );
+    }
     execd::log_info!(
         "execd {} listening listen={} bearer={secured} run_as={switched}",
         env!("CARGO_PKG_VERSION"),
@@ -316,13 +325,6 @@ async fn run(
         })
     {
         execd::log_warn!("cannot start the stale jobs directory scan: {e}");
-    }
-    if !secured {
-        execd::log_warn!(
-            "NO BEARER CONFIGURED: anyone who can reach {} can run commands in this sandbox. \
-             Set EXECD_BEARER_FILE (or EXECD_BEARER) to require one.",
-            server.local_addr()
-        );
     }
 
     let stop = wait_for_signal().await;

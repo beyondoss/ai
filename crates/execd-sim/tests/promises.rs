@@ -100,6 +100,58 @@ fn p3_served_bytes_are_the_jobs_bytes() {
 }
 
 #[test]
+fn p3_a_ring_started_over_may_repeat_past_its_gap() {
+    // A restart whose journal faulted and could not continue the ring: the same bytes again, a chunk on.
+    let served = |faulted: bool, died: bool| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.output("r1", 0, 0, "1\n2\n", false);
+        if faulted {
+            h.events.push(Event::Injected {
+                id: 1,
+                point: "journal.rewrite".into(),
+                fault: PointFault::Fail,
+            });
+        }
+        if died {
+            h.events.push(Event::Fault(Fault::KillExecd));
+            h.events.push(Event::Fault(Fault::RestartExecd));
+        }
+        h.exited("r1", 0);
+        h.output("r1", 4, 65536, "1\n2\n", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        h
+    };
+    served(true, true).holds();
+    served(true, false).breaks(P3);
+    // A death alone moves no offset.
+    served(false, true).breaks(P3);
+}
+
+#[test]
+fn p3_what_was_said_to_be_gone_is_not_served_after() {
+    let read = |died: bool, again: u64, data: &str| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.output("r1", 0, 2, "2\n", true);
+        if died {
+            h.events.push(Event::Fault(Fault::KillExecd));
+            h.events.push(Event::Fault(Fault::RestartExecd));
+        }
+        h.output("r1", 0, again, data, true);
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        h
+    };
+    read(false, 2, "2\n").holds();
+    read(false, 0, "1\n2\n").breaks(P3);
+    // Another execd may have what the dead one had not read.
+    read(true, 0, "1\n2\n").holds();
+}
+
+#[test]
 fn p4_a_keyed_start_runs_once() {
     let mut h = H::default();
     let lost = h.send(start("r1", Some("k")));
@@ -710,9 +762,56 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
             after_exit: false,
         })
         .collect();
-    h.call(Op::Logs { tail }, Answer::Lines(lines));
+    let answer = Answer::Lines {
+        lines,
+        gaps: Vec::new(),
+        exited: Vec::new(),
+        // What is judged here is each line and their order, not that none is left out.
+        more: true,
+    };
+    h.call(Op::Logs { tail, query: None }, answer);
     h.settle(&[("r1", &[])], &[("r1", Some(0))]);
     h
+}
+
+#[test]
+fn p3_a_log_of_every_line_leaves_none_out_unsaid() {
+    let read = |lines: &[&str], gap: Option<u64>, exited: bool| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n3\n");
+        h.exited("r1", 0);
+        let answer = Answer::Lines {
+            lines: lines
+                .iter()
+                .map(|text| Line {
+                    run: "r1".into(),
+                    stderr: false,
+                    text: (*text).into(),
+                    after_exit: false,
+                })
+                .collect(),
+            gaps: gap.map(|n| ("r1".into(), Some(n))).into_iter().collect(),
+            exited: exited.then(|| "r1".into()).into_iter().collect(),
+            more: false,
+        };
+        h.call(
+            Op::Logs {
+                tail: None,
+                query: None,
+            },
+            answer,
+        );
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        h
+    };
+    read(&["1", "2", "3"], None, true).holds();
+    // Not all read yet.
+    read(&["1", "2"], None, false).holds();
+    read(&["1", "3"], None, false).breaks(P3);
+    read(&["1", "2"], None, true).breaks(P3);
+    read(&["3"], Some(4), true).holds();
+    read(&["3"], Some(2), true).breaks(P3);
 }
 
 #[test]

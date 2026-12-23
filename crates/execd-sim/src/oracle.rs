@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::history::{
-    Answer, Event, Fault, GRANTED, History, Leftover, Meta, Op, PointFault, QUEUED, Row, SYNCED,
-    SYNCING, Witness,
+    Answer, Event, Fault, GRANTED, History, Leftover, Line, Meta, Op, PointFault, QUEUED, Row,
+    SYNCED, SYNCING, Witness,
 };
 use crate::register::{Act, Does, Found, MAX_STATES, search};
 
@@ -111,6 +111,8 @@ struct Index<'h> {
     restarted_only: bool,
     /// Where execd died after a journal append had failed: offsets before and after need not agree.
     relived: Vec<usize>,
+    /// The first fault at a journal point: what can leave a restart with no journal to continue a ring from.
+    journal_fault: Option<usize>,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
     deaths: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
@@ -126,6 +128,7 @@ impl<'h> Index<'h> {
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
         let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
+        let mut journal_fault = None;
         let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
@@ -176,9 +179,11 @@ impl<'h> Index<'h> {
                     if *fault == PointFault::Die {
                         relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
-                    } else {
-                        unjournaled |= point.starts_with("journal.")
-                            && !matches!(fault, PointFault::Hold | PointFault::Leave);
+                    } else if point.starts_with("journal.")
+                        && !matches!(fault, PointFault::Hold | PointFault::Leave)
+                    {
+                        unjournaled = true;
+                        journal_fault.get_or_insert(at);
                     }
                 }
                 Event::Fault(fault) => {
@@ -211,6 +216,7 @@ impl<'h> Index<'h> {
             faulted,
             restarted_only: restarted && !otherwise,
             relived,
+            journal_fault,
             deaths,
             files,
         }
@@ -454,7 +460,7 @@ fn answers(op: &Op, answer: &Answer) -> bool {
             | (Op::Exec { .. }, Answer::Ran { .. })
             | (Op::Get { .. }, Answer::Rows(_))
             | (Op::Wipe, Answer::Stopped { .. })
-            | (Op::Logs { .. }, Answer::Lines(_))
+            | (Op::Logs { .. }, Answer::Lines { .. })
             | (Op::Stat { .. }, Answer::Size(_))
             | (Op::ListDir { .. } | Op::Search { .. }, Answer::Paths(_))
             | (Op::ReadArchive { .. }, Answer::Files(_))
@@ -603,6 +609,9 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
+/// The step a ring starts over on (`execd_jobs::COLD_STEP`; this crate knows nothing of execd).
+const RING_CHUNK: u64 = 65536;
+
 /// P3: every byte served is the byte the job wrote at that offset; what is missing is a declared gap.
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
     let spans: Vec<(&str, Range<usize>)> = ix
@@ -642,6 +651,18 @@ fn served_right(
     total: u64,
     finished: Option<usize>,
 ) -> bool {
+    // execd died with its journal faulted and could not continue the run's ring: the output starts over past every
+    // offset it had told, on a chunk boundary, after a gap, and may repeat what was served before it
+    // (`execd_jobs::cold_base`). A death alone, at any point, moves no offset.
+    let cold = |from: u64, at: usize| {
+        from > 0
+            && from.is_multiple_of(RING_CHUNK)
+            && ix.journal_fault.is_some_and(|f| f < at)
+            && ix.deaths.iter().any(|d| *d < at)
+    };
+    let mut started_over = std::collections::BTreeSet::new();
+    // What an answer said was gone, `[from, to)`, and where it said so: eviction and loss give nothing back.
+    let mut gone: Vec<(u64, u64, usize)> = Vec::new();
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
     let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
@@ -670,6 +691,26 @@ fn served_right(
                 format!("{run}: asked from {asked}, served from {from}"),
             );
         }
+        if cold(*from, at) {
+            started_over.insert(*from);
+        }
+        let upto = from + chunks.iter().map(|k| k.data.len() as u64).sum::<u64>();
+        let back = gone.iter().find(|(lo, hi, told)| {
+            c.sent > *told
+                && !ix.deaths.iter().any(|d| *d > *told && *d < at)
+                && *from < *hi
+                && upto > *lo
+        });
+        if let Some(&(lo, hi, told)) = back {
+            v.accuse(
+                Promise::P3,
+                vec![told, at],
+                format!("{run}: offsets {lo}..{hi} were said to be gone and are served"),
+            );
+        }
+        if from > asked {
+            gone.push((*asked, *from, at));
+        }
         let mut offset = *from;
         for chunk in chunks {
             for &byte in chunk.data.as_bytes() {
@@ -691,6 +732,7 @@ fn served_right(
             && !(from > asked && chunks.is_empty())
             && let Some(exit) = finished
             && offset != total
+            && (offset <= total || started_over.is_empty())
             && !(offset < total
                 && (ix.tail_may_be_lost(run, at)
                     || ix.lost_unsaved(run, at)
@@ -714,6 +756,9 @@ fn served_right(
     while let Some((&offset, &(byte, stderr, at))) = bytes.next() {
         if offset != next {
             whole = false;
+            if started_over.contains(&offset) {
+                cursor = [0; 2];
+            }
         }
         segment[usize::from(stderr)].push(byte);
         if !answers.contains(&at) {
@@ -806,9 +851,25 @@ fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
 /// it wrote them.
 fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
-        let (Op::Logs { tail }, Some((at, Answer::Lines(lines)))) = (c.op, c.answer) else {
+        let (
+            Op::Logs { tail, query },
+            Some((
+                at,
+                Answer::Lines {
+                    lines,
+                    gaps,
+                    exited,
+                    more,
+                },
+            )),
+        ) = (c.op, c.answer)
+        else {
             continue;
         };
+        // Asked for every line, and not told that the answer stops short.
+        if tail.is_none() && query.as_deref().is_none_or(|q| q == "*") && !more {
+            logs_skip_nothing_unsaid(ix, v, (c.sent, at), lines, gaps, exited);
+        }
         if let Some(n) = tail
             && lines.len() > *n as usize
         {
@@ -854,6 +915,82 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// P3, for a read of every line: a run's lines are its first ones, none left out, and all of them once it is said to
+/// have exited. With a gap said they and the gap's bytes are what it wrote. Judged for a run that lived one life
+/// through one execd and was not asked to be removed.
+fn logs_skip_nothing_unsaid(
+    ix: &Index<'_>,
+    v: &mut Verdict,
+    (sent, at): (usize, usize),
+    lines: &[Line],
+    gaps: &[(String, Option<u64>)],
+    exited: &[String],
+) {
+    let runs: BTreeSet<&str> = lines
+        .iter()
+        .map(|l| l.run.as_str())
+        .chain(gaps.iter().map(|g| g.0.as_str()))
+        .chain(exited.iter().map(String::as_str))
+        .collect();
+    for run in runs {
+        // A terminal echoes what it is sent.
+        let terminal = ix
+            .calls
+            .iter()
+            .any(|c| matches!(c.op, Op::Start { run: r, pty: true, .. } if r == run));
+        if terminal
+            || ix.incarnations(run).len() != 1
+            || ix.deaths.iter().any(|d| *d < at)
+            || ix.removal_asked(run)
+            || ix.output_dropped(run)
+        {
+            continue;
+        }
+        let said: Vec<Option<u64>> = gaps.iter().filter(|g| g.0 == run).map(|g| g.1).collect();
+        let ended = exited.iter().any(|e| e == run);
+        let (mut given, mut wrote) = (0, 0);
+        for stderr in [false, true] {
+            let record = ix.wrote(run, stderr);
+            wrote += record.len() as u64;
+            let record: Vec<&[u8]> = record
+                .split_inclusive(|b| *b == b'\n')
+                .map(|l| l.strip_suffix(b"\n").unwrap_or(l))
+                .collect();
+            let got: Vec<&[u8]> = lines
+                .iter()
+                .filter(|l| l.run == run && l.stderr == stderr)
+                .map(|l| l.text.as_bytes())
+                .collect();
+            given += got.iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+            if !said.is_empty() {
+                continue;
+            }
+            let first = got.len() <= record.len() && got.iter().zip(&record).all(|(g, r)| g == r);
+            if !first || (ended && got.len() != record.len()) {
+                v.accuse(
+                    Promise::P3,
+                    vec![sent, at],
+                    format!("{run}: lines left out of a log and no gap said"),
+                );
+                return;
+            }
+        }
+        if let Some(missing) = said.iter().copied().sum::<Option<u64>>()
+            && ended
+            && !said.is_empty()
+            && given + missing != wrote
+        {
+            v.accuse(
+                Promise::P3,
+                vec![sent, at],
+                format!(
+                    "{run}: a log gave {given} bytes and said {missing} are missing of {wrote}"
+                ),
+            );
         }
     }
 }
@@ -1298,7 +1435,9 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
         match c.answer {
             Some((_, Answer::Rows(rows))) => about.extend(rows.iter().map(|r| r.run.as_str())),
             Some((_, Answer::Started { run, .. })) => about.push(run),
-            Some((_, Answer::Lines(lines))) => about.extend(lines.iter().map(|l| l.run.as_str())),
+            Some((_, Answer::Lines { lines, .. })) => {
+                about.extend(lines.iter().map(|l| l.run.as_str()))
+            }
             _ => {}
         }
         for run in about {
