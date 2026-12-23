@@ -70,6 +70,8 @@ pub(crate) struct Reader {
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
     pub(super) moved: bool,
+    /// This read, among those sharing what is loaded.
+    pub(super) live: turn::Live,
     /// A search's turn, while it reads.
     pub(super) turn: Option<turn::Turn>,
     /// When the turn was last taken: it is given up again after as long as the budget.
@@ -133,6 +135,7 @@ impl Reader {
             budget: turn::budget(),
             moved: false,
             turn: None,
+            live: turn::Live::new(),
             held_since: Instant::now(),
             tbuf: (0, String::new()),
             failed: None,
@@ -402,7 +405,9 @@ impl Reader {
             match step {
                 Step::Load => {
                     self.make_room(i);
-                    match self.srcs[i].fill(&self.want).await {
+                    let runs = self.srcs.iter().filter(|s| s.fin.is_none() && !s.dry);
+                    let piece = self.live.piece(runs.count());
+                    match self.srcs[i].fill(&self.want, piece).await {
                         Ok(true) => {}
                         Ok(false) => self.srcs[i].dry = true,
                         Err(why) => {

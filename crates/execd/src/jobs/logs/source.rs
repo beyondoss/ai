@@ -449,7 +449,7 @@ impl Src {
     /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
     /// under it, where its numbers are the ring's.
     /// `Err`: output still held could not be read; nothing of this reader has moved past it.
-    pub(super) async fn fill(&mut self, w: &Want) -> Result<bool, String> {
+    pub(super) async fn fill(&mut self, w: &Want, piece: usize) -> Result<bool, String> {
         if let Some(since) = self.seek.take() {
             self.seek(w, since).await?;
         }
@@ -497,7 +497,7 @@ impl Src {
         let mut progressed = false;
         let stop = end.min(self.until);
         let out = if self.at < stop {
-            let max = usize_of(stop - self.at).min(CHUNK);
+            let max = usize_of(stop - self.at).min(piece);
             let (out, (from, data, ranges)) = self.read(out, self.at, max).await?;
             if data.is_empty() {
                 // The chunk went away under the read: what is left of it is evicted.

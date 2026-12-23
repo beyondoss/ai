@@ -6,13 +6,14 @@
 
 use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
-    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX, LineIs,
-    NameStart, STARTED, TAIL_BYTES, answer_more, by_mark, context_keeps, context_step,
-    cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span, index_cover, index_from,
-    index_load, index_push, item_time, line_is, log_stamp, mark_advance, mark_raise, mark_restore,
-    mark_take, may_omit, merge_lt, name_start, older_page, over_budget, page_ceil, page_cuts,
-    page_holds, page_reads, part_end, retain_admit, rewind_owes, search_stops, tail_holds,
-    tail_reads, tail_start, time_ceil, time_floor, vanished_owes, window_owes,
+    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX,
+    LOADED_POOL, LineIs, NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES, answer_more,
+    by_mark, context_keeps, context_step, cursor_lists, cursor_resume, demoted_by, gap_cuts, given,
+    in_span, index_cover, index_from, index_load, index_push, item_time, line_is, log_stamp,
+    mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page,
+    over_budget, page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece, retain_admit,
+    rewind_owes, search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor,
+    vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -417,6 +418,20 @@ fn p3_a_gap_of_unknown_size_is_owed_only_when_something_was_lost() {
 fn p23_a_read_holds_a_bounded_number_of_runs() {
     assert!(!over_budget(LOADED_MAX - 1));
     assert!(over_budget(LOADED_MAX));
+}
+
+/// LG41, `mut_read_piece_whole`: a read alone takes whole pieces; many reads of many runs share the pool; none
+/// goes below the least.
+#[test]
+fn p23_what_all_reads_load_is_bounded() {
+    let piece = |readers, runs| read_piece(LOADED_POOL, readers, runs);
+    assert_eq!(piece(1, 1), PIECE_MAX);
+    assert_eq!(piece(1, 32), PIECE_MAX);
+    assert_eq!(piece(64, 16), PIECE_MIN);
+    assert_eq!(piece(8, 16), 32 << 10);
+    assert_eq!(piece(2, 1000), 64 << 10);
+    assert_eq!(piece(u64::MAX, u64::MAX), PIECE_MIN);
+    assert_eq!(piece(0, 0), PIECE_MAX);
 }
 
 /// LG10, `mut_last_demoted_unstarted`: a later run that never started demotes nothing; one that did demotes

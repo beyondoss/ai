@@ -896,3 +896,30 @@ async fn a_line_too_long_to_search_is_given_saying_so() {
     assert_eq!(got.last().unwrap()["line"], "needle");
     assert!(got.last().unwrap().get("unsearched").is_none());
 }
+
+/// Pieces of 4 KiB, as many reads of many runs at once make them, give what whole pieces give: lines cut between
+/// reads, a lapped ring, context and a search among them.
+#[tokio::test]
+async fn small_pieces_give_the_same_entries() {
+    let fx = rig();
+    for n in 0..2 {
+        fx.start(
+            &format!("w{n}"),
+            "awk 'BEGIN{for(i=0;i<90000;i++) printf \"%s %093d\\n\", (i%1000==1)?\"needle\":\"hay   \", i}'",
+        )
+        .await;
+    }
+    fx.ended(&["w0", "w1"]).await;
+    for params in [
+        vec![("limit", "10000")],
+        vec![("query", "needle"), ("context", "3"), ("limit", "10000")],
+        vec![("tail", "500")],
+    ] {
+        let (whole, _) = fx.all(&params, 600_000).await;
+        fx.points.set("logs.pool", 0);
+        let (small, _) = fx.all(&params, 600_000).await;
+        fx.points.set("logs.pool", 4 << 20);
+        assert_eq!(once(&small), once(&whole), "{params:?}");
+        assert!(!whole.is_empty());
+    }
+}

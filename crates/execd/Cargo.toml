@@ -568,6 +568,9 @@ mut_tail_stops_when_full = [
 mut_tail_start_past_oldest = [
   "beyond-execd-jobs/mut_tail_start_past_oldest",
 ] # a tail reads on from past its oldest line (LG19)
+mut_read_piece_whole = [
+  "beyond-execd-jobs/mut_read_piece_whole",
+] # every log read takes whole pieces (`tests/logs_memory.rs`)
 mut_read_holds_every_run = [
   "beyond-execd-jobs/mut_read_holds_every_run",
 ] # a read holds output of every run at once (LG20)

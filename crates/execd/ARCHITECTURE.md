@@ -1485,7 +1485,9 @@ matching line whose JSON the query read is not read again for its `level` and `m
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
 that is not there is one: its bytes are gone.
 
-**Memory.** A run is read (one 64 KiB ring read under its output lock) only when its next entry could come next, and at
+**Memory.** All reads share `LOADED_POOL` (4 MiB) to load output with: one ring read takes the reader's share over its
+runs (`read_piece`, 4 to 64 KiB), so a read alone takes 64 KiB and many at once take less. A run is read (one such
+ring read under its output lock) only when its next entry could come next, and at
 most `LOADED_MAX` runs hold output at once (`over_budget`); another lets go and is read again from its place. A batch is
 about 32 KiB, a tail's candidates are keys, and the cursor is bounded (`lemma_cursor_bounded`). Nothing is written to
 disk. The reader yields to the runtime after every chunk. A reader whose client takes nothing for

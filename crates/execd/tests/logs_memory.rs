@@ -3,12 +3,15 @@
 //! ```sh
 //! cargo test -p beyond-execd --test logs_memory
 //! cargo test -p beyond-execd --test logs_memory --features mut_logs_stalled_reader_holds    # red
+//! cargo test -p beyond-execd --test logs_memory --features mut_read_piece_whole             # red
 //! ```
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -21,6 +24,8 @@ const FOLLOWERS: usize = 32;
 /// What all the followers together may add: they add about 7 MiB, and 60 MiB when a stalled reader keeps what
 /// it loaded.
 const LIMIT_KB: u64 = 16 << 10;
+/// And the most they may take on the way, all reading at once: the reads share what they load (`read_piece`).
+const PEAK_KB: u64 = 24 << 10;
 /// The test's build takes glibc's allocator, which keeps what is freed as timing has it. Made to give every large
 /// buffer back when it is freed, what is measured is what is held.
 const GIVES_BACK: [(&str, &str); 2] = [
@@ -85,6 +90,17 @@ async fn a_follower_that_takes_nothing_lets_go_of_what_it_loaded() {
     }
     let pid = execd.child.id();
     let before = settled_kb(pid).await;
+    // The most they hold on the way there, before any has stalled.
+    let done = Arc::new(AtomicBool::new(false));
+    let over = done.clone();
+    let sampler = std::thread::spawn(move || {
+        let mut most = 0;
+        while !over.load(Ordering::Relaxed) {
+            most = most.max(anonymous_kb(pid));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        most
+    });
     let mut followers = Vec::new();
     for _ in 0..FOLLOWERS {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -100,6 +116,13 @@ async fn a_follower_that_takes_nothing_lets_go_of_what_it_loaded() {
         s.peek(&mut [0]).await.unwrap();
     }
     let after = settled_kb(pid).await;
+    done.store(true, Ordering::Relaxed);
+    let peak = sampler.join().unwrap().saturating_sub(before);
+    eprintln!("peak {peak} KiB, held {} KiB", after.saturating_sub(before));
+    assert!(
+        peak < PEAK_KB,
+        "{FOLLOWERS} followers took {peak} KiB at once"
+    );
     assert!(
         after.saturating_sub(before) < LIMIT_KB,
         "{FOLLOWERS} followers added {} KiB (from {before} to {after})",
