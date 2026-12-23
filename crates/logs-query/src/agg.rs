@@ -2,11 +2,14 @@
 //! (`POST /v1/logs/aggregations`). The caller feeds it the lines its query matched.
 //!
 //! What it holds is bounded whatever it is fed: at most [`MAX_GROUPS`] groups and [`MAX_CELLS`]
-//! cells, and [`MAX_ENTRIES`] distinct values and percentile buckets between all of them.
+//! cells, and between all of them [`MAX_ENTRIES`] distinct values and [`MAX_BINS`] percentile
+//! counters (plus what one value adds past that). Percentiles are `sketches-ddsketch`'s.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+use sketches_ddsketch::{Config, DDSketch};
 
 use crate::fields::{Doc, truncate};
 use crate::level::{LEVEL_KEYS, MESSAGE_KEYS};
@@ -17,12 +20,20 @@ pub const MAX_GROUPS: usize = 50;
 pub const MAX_CELLS: usize = 100_000;
 pub const MAX_BUCKETS: usize = 1500;
 pub const MAX_ENTRIES: usize = 100_000;
+/// Percentile counters, 8 bytes each. A sketch takes them 128 at a time, one for each 2% step
+/// between the least and the greatest value it has seen.
+pub const MAX_BINS: usize = 1 << 19;
 pub const MAX_CALCULATIONS: usize = 8;
 pub const MAX_BREAKDOWNS: usize = 4;
 /// A group's value is kept up to this many bytes.
 const GROUP_BYTES: usize = 256;
 /// Percentiles are within this of a value that was seen.
 const ERROR: f64 = 0.01;
+/// Magnitudes up to this count as 0 in a percentile.
+const ZERO: f64 = 1e-9;
+/// The most counters a sketch may take for one sign: more than lie between [`ZERO`] and the
+/// greatest number there is, so it never folds values together.
+const SKETCH_BINS: u32 = 40_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -140,7 +151,7 @@ impl std::error::Error for AggError {}
 pub struct Capped {
     /// Lines left out because their group was one too many.
     pub lines_dropped: u64,
-    /// Distinct counts and percentiles stopped taking new values.
+    /// Distinct counts stopped taking new values, or percentiles any.
     pub entries: bool,
     /// A group's value was cut short.
     pub values: bool,
@@ -167,15 +178,12 @@ pub struct AggResult {
     pub capped: Capped,
 }
 
-/// A percentile bucket, ordered as the values are: sign, then magnitude.
-type Bin = (i8, i32);
-
 #[derive(Default)]
 struct Cell {
     count: u64,
     value: f64,
     seen: HashSet<u64>,
-    bins: BTreeMap<Bin, u64>,
+    sketch: Option<Box<DDSketch>>,
 }
 
 pub struct Aggregator {
@@ -186,6 +194,8 @@ pub struct Aggregator {
     /// Per group: its cells, `calculations × buckets`.
     groups: HashMap<Vec<String>, Vec<Cell>>,
     entries: usize,
+    /// Percentile counters held.
+    bins: usize,
     capped: Capped,
     /// The members of a line's object the chart reads.
     names: Vec<String>,
@@ -252,17 +262,48 @@ impl Aggregator {
             buckets: buckets as usize,
             groups: HashMap::new(),
             entries: 0,
+            bins: 0,
             capped: Capped::default(),
         })
     }
 
     /// Count one line. One outside the window is ignored.
     pub fn add(&mut self, line: &[u8], meta: &Meta<'_>) {
-        if meta.time_ms < self.request.start_ms || meta.time_ms >= self.request.end_ms {
-            return;
+        if self.holds(meta) {
+            let doc = Doc::new(line, meta, &self.names);
+            self.count(meta.time_ms, &doc);
         }
-        let slot = ((meta.time_ms - self.first_ms) / self.step_ms) as usize;
-        let doc = Doc::new(line, meta, &self.names);
+    }
+
+    /// Count a line too long to read fields from, of which its facts and `level` are known. Whether the chart
+    /// groups by or calculates over something that was not known.
+    pub fn add_unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool {
+        if !self.holds(meta) {
+            return false;
+        }
+        self.count(meta.time_ms, &Doc::unread(meta, level));
+        let fields = self
+            .request
+            .calculations
+            .iter()
+            .filter_map(|c| c.field.as_ref());
+        self.request
+            .breakdowns
+            .iter()
+            .chain(fields)
+            .any(|name| match name.as_str() {
+                "job" | "run" | "stream" | "timestamp" => false,
+                "level" => level.is_none(),
+                _ => true,
+            })
+    }
+
+    fn holds(&self, meta: &Meta<'_>) -> bool {
+        meta.time_ms >= self.request.start_ms && meta.time_ms < self.request.end_ms
+    }
+
+    fn count(&mut self, time_ms: i64, doc: &Doc<'_>) {
+        let slot = ((time_ms - self.first_ms) / self.step_ms) as usize;
         let mut key = Vec::with_capacity(self.request.breakdowns.len());
         for field in &self.request.breakdowns {
             let mut value = doc.value(field).unwrap_or_default();
@@ -307,16 +348,16 @@ impl Aggregator {
                         continue;
                     };
                     if op.quantile().is_some() {
-                        let bin = bin_of(v);
-                        if let Some(n) = cell.bins.get_mut(&bin) {
-                            *n += 1;
-                        } else if self.entries < MAX_ENTRIES {
-                            cell.bins.insert(bin, 1);
-                            self.entries += 1;
-                        } else {
+                        if self.bins >= MAX_BINS {
                             self.capped.entries = true;
                             continue;
                         }
+                        let sketch = cell.sketch.get_or_insert_with(|| {
+                            Box::new(DDSketch::new(Config::new(ERROR, SKETCH_BINS, ZERO)))
+                        });
+                        let had = sketch.length();
+                        sketch.add(v);
+                        self.bins += sketch.length() - had;
                     } else if cell.count == 0 {
                         cell.value = v;
                     } else {
@@ -385,38 +426,10 @@ fn read(op: Op, cell: &Cell) -> f64 {
         Op::Sum | Op::Max | Op::Min => cell.value,
         Op::Avg if cell.count > 0 => cell.value / cell.count as f64,
         Op::Avg => 0.0,
-        op => {
-            let Some(q) = op.quantile() else { return 0.0 };
-            // Nearest rank: the smallest value with a `q` share at or below it.
-            let rank = ((q * cell.count as f64).ceil() as u64).max(1);
-            let mut below = 0;
-            for (bin, n) in &cell.bins {
-                below += n;
-                if below >= rank {
-                    return value_of(*bin);
-                }
-            }
-            0.0
-        }
+        op => op
+            .quantile()
+            .zip(cell.sketch.as_ref())
+            .and_then(|(q, sketch)| sketch.quantile(q).ok().flatten())
+            .unwrap_or(0.0),
     }
-}
-
-fn gamma() -> f64 {
-    (1.0 + ERROR) / (1.0 - ERROR)
-}
-
-fn bin_of(v: f64) -> Bin {
-    if v == 0.0 {
-        return (0, 0);
-    }
-    let i = (v.abs().ln() / gamma().ln()).ceil() as i32;
-    if v > 0.0 { (1, i) } else { (-1, -i) }
-}
-
-fn value_of((sign, i): Bin) -> f64 {
-    if sign == 0 {
-        return 0.0;
-    }
-    let magnitude = 2.0 * gamma().powi(i * i32::from(sign)) / (gamma() + 1.0);
-    f64::from(sign) * magnitude
 }

@@ -15,8 +15,8 @@ mod view;
 mod words;
 
 pub use agg::{
-    AggError, AggRequest, AggResult, Aggregator, Calculation, Capped, MAX_BREAKDOWNS, MAX_BUCKETS,
-    MAX_CALCULATIONS, MAX_CELLS, MAX_ENTRIES, MAX_GROUPS, Op, Series,
+    AggError, AggRequest, AggResult, Aggregator, Calculation, Capped, MAX_BINS, MAX_BREAKDOWNS,
+    MAX_BUCKETS, MAX_CALCULATIONS, MAX_CELLS, MAX_ENTRIES, MAX_GROUPS, Op, Series,
 };
 pub use eval::Query;
 pub use fields::{FieldCatalog, FieldInfo, FieldType, Fields, MAX_FIELDS, MAX_VALUES, VALUE_BYTES};

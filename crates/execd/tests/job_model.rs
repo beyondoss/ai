@@ -1749,7 +1749,7 @@ impl Model for Jobs {
                 s.resolved(scope, h);
                 let sim = &s.sims[h];
                 let (from, want) =
-                    execd_ring::window(0, u64::from(sim.base), u64::from(sim.end), 1 << 20);
+                    execd_jobs::window(0, u64::from(sim.base), u64::from(sim.end), 1 << 20);
                 // J5: never before the oldest byte held, and never more than is held after it.
                 if from < u64::from(sim.base) || from + want as u64 != u64::from(sim.end) {
                     s.bad |= V_J5;

@@ -576,8 +576,6 @@ const UNREACHED: &[(&str, &[&str])] = &[
             "keeper.thread",
             "ledger.mkdir",
             "ledger.thread",
-            "spool.probe",
-            "spool.punch_probe",
             "recover.job",
             "recover.loaded",
             "recover.saved",

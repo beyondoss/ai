@@ -93,6 +93,8 @@ const ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/jobs/{id}/signal"),
     ("POST", "/v1/jobs/{id}/stop"),
     ("GET", "/v1/logs"),
+    ("GET", "/v1/logs/fields"),
+    ("POST", "/v1/logs/aggregations"),
     ("GET", "/v1/files"),
     ("PUT", "/v1/files"),
     ("DELETE", "/v1/files"),

@@ -82,6 +82,14 @@ pub const REST: &[(&str, Covers)] = &[
     ("signalJob", By(&[K::Signal])),
     ("stopJob", By(&[K::Stop])),
     ("readLogs", By(&[K::Logs])),
+    (
+        "readLogFields",
+        Excluded("counts what `readLogs`' own reader gives; what fails under it, `readLogs` meets"),
+    ),
+    (
+        "aggregateLogs",
+        Excluded("counts what `readLogs`' own reader gives; what fails under it, `readLogs` meets"),
+    ),
     ("readFile", By(&[K::Read])),
     ("writeFile", By(&[K::Write])),
     ("deleteFile", By(&[K::Delete])),

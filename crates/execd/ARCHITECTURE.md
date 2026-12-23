@@ -37,6 +37,7 @@ variables alone ([Configuration](#configuration)).
 | `src/refused.rs`               | what a job op refuses with: one typed value, rendered as the RPC's byte-identical sentence and as REST's status and code (no string matching)                                                                                                                                               |
 | `src/rest/mod.rs`              | the REST surface's seam: the `/v1` router, the one error shape, strict body decoding, the query parser; `exec.rs`, `jobs.rs`, `files.rs`, `archive.rs`, `openapi.rs` beside it hold the routes                                                                                              |
 | `src/rest/logs.rs`             | `GET /v1/logs`: the `logs` op's reader into one document `{entries, cursor, more}`: a sink of it, no second reader                                                                                                                                                                          |
+| `src/rest/insight.rs`          | `GET /v1/logs/fields`, `POST /v1/logs/aggregations`: `logs_query`'s catalog and aggregator as sinks of the one reader; whether a count is whole is `insight_step`                                                                                                                           |
 | `src/rest/files.rs`            | the file routes' HTTP side: query and header parsing, the path lock, the body in and the answer out, the run-as helper's pipes                                                                                                                                                              |
 | `src/rest/fsops.rs`            | the file operations (`stat`, read, write, delete, list, search) as synchronous functions over `std::fs`, run by whoever holds the identity (a blocking thread, or the run-as helper's `fs` mode)                                                                                            |
 | `src/rest/pathlock.rs`         | the per-path write lock K4 (writes, deletes) and K5 (archive) share: first come, first served among conflicting paths (`file_kernel::LockTable`)                                                                                                                                            |
@@ -66,9 +67,6 @@ variables alone ([Configuration](#configuration)).
 | `src/jobs/output.rs`           | a job's output as execd holds it: reading its log, the follower that publishes a running job's offsets, and its end                                                                                                                                                                         |
 | `src/kept.rs`                  | a job the output keeper starts, with a ledger: the spawn it is sent, how it starts it, and the status it leaves in the spool                                                                                                                                                                |
 | `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and writes them to each job's log, and execd's side of it                                                                                                                                                                            |
-| `src/ring.rs`                  | the store the one log replaced; nothing calls it                                                                                                                                                                                                                                            |
-| `src/times.rs`                 | the time index the one log replaced; nothing calls it                                                                                                                                                                                                                                       |
-| `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
 | `crates/execd-sim`             | the simulator's pure half (not published): plan, history, and the oracle of `docs/PROMISES.md`                                                                                                                                                                                              |
@@ -79,7 +77,6 @@ variables alone ([Configuration](#configuration)).
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
 | `crates/execd-cgroup`          | the `unsafe` steps of the fence: a child writes itself into its cgroup before it execs, a job's in a `pre_exec` closure, a one-shot's as the first step of a `CLONE_VM \| CLONE_VFORK` clone (`spawn_joined`)                                                                               |
 | `src/spool.rs`                 | the jobs directory, each job's spool in it, and stale-directory cleanup                                                                                                                                                                                                                     |
-| `src/tail.rs`                  | the spool files' tail and journal the one log replaced; nothing calls it                                                                                                                                                                                                                    |
 | `src/ledger.rs`                | the jobs ledger: the one typed value kept across a restart of execd — the table as one file and a log of the changes since, appended per life change and folded when it outgrows the table, and each name's run high-water mark (`marks`), which outlives the rows                          |
 | `src/frame.rs`                 | streaming frame encoding                                                                                                                                                                                                                                                                    |
 | `src/answer.rs`                | the `list` and `read` answers, serialized straight into one buffer: their shapes, and how their bytes are pinned                                                                                                                                                                            |
@@ -473,16 +470,10 @@ change and spawn goes through `fault::io` or `fault::write` (`tests/points.rs` f
 a hold can be put on any of them. The two keepers and the file helper are processes of their own that reach the same
 socket, handed on to them where their environment is cleared. `src/fault/table.rs` is the list.
 
-**Output streams.** (`src/ring.rs` does the I/O; which offsets are held, where a read starts, which chunks retention drops and which bytes are stderr are the Verus-proven kernel `crates/execd-ring`, R1 to R6 in its docs, and `ring.rs`'s tests hold the whole to a plain `Vec` under random pushes, reads and refused chunks.) The ring keeps which pipe each byte came from, one bit per byte: an in-memory bitmap for the unfinished tail,
-allocated at the job's first stderr byte, and 8 KiB of bits for each full chunk — in the chunk's stride in the job's pack, or,
-where the jobs directory cannot punch a hole, in a `.e` sidecar (same `0600`, `O_NOFOLLOW`) beside the chunk's own file. Only a
-chunk that holds a stderr byte gets its bits written, and the ring remembers which chunks have any (one byte each, in memory) so a
-stdout-only chunk is one `pread`; a hole where the bits would be is zeros, which is "no stderr", so the memory is an optimisation
-and never a source of truth. Eviction takes the bits with the chunk (the stride is punched, or the sidecar unlinked); bits that
-cannot be written turn the chunk into a gap, so bytes are never read back mislabelled. `read` answers
-`stderr_ranges` (absolute `[from, len]`, ascending, disjoint, at most `RANGES_MAX` = 1024: the window is cut before the range that
-would exceed it, so an alternating writer cannot grow an answer), and a job stream's frames are keyed `stdout` or `stderr` and
-never span a change of stream. Arrival order between the two files is the order the job's tail read them: a buffer from each in turn (see "A job's output is a file").
+**Output streams.** Every record of the log carries the pipe its bytes came from ("One log a job"). `read` answers
+`stderr_ranges` (absolute `[from, len]`, ascending, disjoint, at most 1,024: the window is cut before the range that
+would exceed it, so an alternating writer cannot grow an answer), and a job stream's frames are keyed `stdout` or
+`stderr` and never span a change of stream.
 
 **Stdin.** `start` with `stdin_open` spawns with a piped stdin (default `/dev/null`: a job that reads to EOF must not hang) and
 the answer echoes `stdin: true`. The job holds a `JobStdin`: the pipe behind an async (FIFO) mutex, `written` (a `watch`), a
@@ -593,7 +584,7 @@ before. The two locks stay as they were, and the kernel follows them:
 - one job's (`Job`'s mutex): `State` (`Phase`: `Spawning`, `Running`, `Exited`, `Ended`, one way only; `Claim`: `Held` or `Kept`,
   never back; `seen`; `removed`, final), changed only by `step(&mut State, Ev) -> Act`.
 - output offsets: `follow` (a stream's next frame: gap, data,
-  the shell's exit, the end, or wait; where a read starts is `execd_ring::window`, the ring kernel's). The ring's bytes stay in the shell.
+  the shell's exit, the end, or wait; where a `read` starts is `execd_jobs::window`). The output's bytes stay in the shell.
 
 | event                                | what the kernel decides                                                                                                                                                                                                                     |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -626,11 +617,10 @@ The decisions are `execd_jobs::running` (Verus); `src/jobs/budget.rs` holds the 
   refused.
 - **The level.** When the wants pass the total (more defaults than fit, around claims already taken), no job keeps
   more than the level (`water_level`): max-min fair, so the largest loses first, down to an even share `total / n`,
-  with no floor under it. A claim is honoured when taken and shrinks like any job if later starts crowd it. A ring
-  given a level under its want keeps at most the level, or its unfinished chunk (`ring_retain`, then
-  `execd_ring::evict`). What goes is a gap with its size.
-- **When.** The level is computed when a job starts, ends or is removed, and after a restart, never on a write. A ring
-  reads it at each push. A start that lowers it trims every job holding more before its own command runs
+  with no floor under it. A claim is honoured when taken and shrinks like any job if later starts crowd it. A job's
+  writer takes the level as its limit and keeps at least that much text, and under a segment more
+  (`execd_log::retire`). What goes is a gap with its size.
+- **When.** The level is computed when a job starts, ends or is removed, and after a restart, never on a write. Its writer is told it. A start that lowers it trims every job holding more before its own command runs
   (`jobs::shrink`); a job whose output is locked just then (a disk not answering, a read) is trimmed when it is free.
   A level that rises lets a job keep more from then on; nothing dropped comes back.
 - **The end.** A job that ends gives its want back and its output is the ended budget's.
@@ -1269,9 +1259,6 @@ directories that name it, before the row says ended. A removal and the retention
 (`a_removal_waits_for_an_output_sync_in_flight`, red under `mut_output_sync_unlocked`); reads do not wait for it. With no
 thread to sync on it is a failed sync (logged, counted), never an `fsync` on the runtime.
 
-`src/ring.rs`, `src/tail.rs`, `src/times.rs` and `crates/execd-ring` are the stores this replaced. Nothing calls them;
-they go once `jobs/logs` has settled.
-
 ### A job's name, run, retention and time index (LG1-LG9, ADR 0005)
 
 A job's output is the log store (ADR 0005, L1): what a reader of several jobs needs from execd besides the bytes is a
@@ -1370,6 +1357,7 @@ headers and then records (`Log::first_at`), and a restart reads the same times b
 | LG37 a cursor never passes a loss that was not told                                                                                                                                                                                                   | `cursor_before_loss`                                    | `mut_cursor_passes_an_untold_gap`                                                                                                                   |
 | LG35 a part of a long line ends between characters                                                                                                                                                                                                    | `part_end`                                              | `mut_part_cuts_a_character`                                                                                                                         |
 | LG42 a search leaves out a line over the cap and counts it once                                                                                                                                                                                       | `long_part`                                             | `mut_long_line_silent`                                                                                                                              |
+| LG43 a chart or a list of fields is called whole only when its read ran to the end                                                                                                                                                                    | `insight_step`                                          | `mut_insight_partial_looks_whole`                                                                                                                   |
 | LG36 a line longer than a part is judged whole, up to `LINE_MAX`                                                                                                                                                                                      | `line_is`                                               | `mut_long_line_unbounded`, `mut_long_line_judged_early`                                                                                             |
 | LG33 a page back reads past its end only the context owed to its matches                                                                                                                                                                              | `page_reads`                                            | `mut_page_drops_context`                                                                                                                            |
 | LG9 a job's own lines keep their order in the merge                                                                                                                                                                                                   | `lemma_job_order`                                       | (follows from LG4 and LG8)                                                                                                                          |
@@ -1446,6 +1434,11 @@ when the tail begins, so a job that writes without stopping cannot keep it scann
 buffers, and `Commit`s to an `Answer`: the op's and the library's NDJSON, REST's one document (`rest/logs.rs`, each
 entry written into it once) or a long poll's wait. `Entry::write` is the one place an entry's JSON is written. A
 matching line whose JSON the query read is not read again for its `level` and `message`.
+
+**Charts and fields** (`rest/insight.rs`). A counted read is one more sink: `shows()` is false, so no time text and no
+`level` or `message` are made, and each line is counted borrowed. It takes a search's turn, query or none, and holds it
+to its end (`Reader::count`), so one request counts at a time and those that wait hold nothing they have read. It reads
+for ten search budgets, then answers what it counted with `more` and a cursor.
 
 **A read the disk refused** (`Ring::read_checked`) ends the answer: what was given is committed, then an `error` frame
 with `code: read_failed` (REST `500`), and no cursor moves past the bytes that were not read. They are not a gap. A file
