@@ -276,6 +276,8 @@ impl Marks {
 pub(crate) struct Window {
     pub from: u64,
     pub data: Vec<u8>,
+    /// For each stream, whether its first byte at or after `from` starts a line. Of a window with data.
+    pub starts: [bool; 2],
     /// `(start, length)` of each run of stderr in `data`.
     pub stderr: Vec<(u64, u64)>,
     pub marks: Marks,
@@ -370,7 +372,8 @@ fn gather(
                 if off >= upto.end {
                     break;
                 }
-                if w.data.is_empty() {
+                let first = w.data.is_empty();
+                if first {
                     w.from = off;
                 }
                 let len = w.data.len();
@@ -390,6 +393,9 @@ fn gather(
                 w.marks.0.push((off, time.saturating_mul(1000)));
                 w.data.extend_from_slice(&bytes[..n]);
                 whole = n == bytes.len();
+                if first {
+                    w.starts = cursor.starts();
+                }
                 if w.data.len() >= max {
                     break;
                 }
@@ -526,38 +532,6 @@ async fn ask<T: Send + 'static>(
     })
     .await
     .unwrap_or_else(|out| Some((out, Err(no_reader()))))
-}
-
-/// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line; `None`: that byte
-/// is gone ([`crate::log::read::Log::line_starts`]).
-pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<Option<[bool; 2]>> {
-    if let Some(starts) = out.log().and_then(|at| starts_held(&at, off)) {
-        return Some((out, Ok(Some(starts))));
-    }
-    let (out, answer) = ask(out, None, move |log, at| {
-        let near = locked(&at.warm).near(off);
-        log.line_starts_near(off, near)
-    })
-    .await?;
-    Some((out, answer.map(|a| a.unwrap_or(Some([true; 2])))))
-}
-
-/// [`line_starts`] on the runtime, from the segment held: only from a record kept in that segment, and only
-/// what the page cache holds. `None`: the long way.
-fn starts_held(at: &LogAt, off: u64) -> Option<[bool; 2]> {
-    if cfg!(feature = "mut_log_read_on_thread") {
-        return None;
-    }
-    let (held, near) = {
-        let warm = locked(&at.warm);
-        let held = warm.held.clone()?;
-        let near = warm.near(off).filter(|h| h.number == held.number)?;
-        (held, near)
-    };
-    HERE.with(|reader| {
-        let mut reader = reader.try_borrow_mut().ok()?;
-        reader.held(&held).line_starts_near(off, Some(near)).ok()?
-    })
 }
 
 /// The offset from which what was read at `ns` or later can be.
@@ -1128,10 +1102,26 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
+fn at_of(output: &Shared) -> LogAt {
+    output.try_lock().expect("unshared").log().expect("a log")
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 impl Job {
     /// What a keeper and the follower do, for a test's job: append at `ns`, and publish.
     pub(crate) fn push_at(&mut self, data: &[u8], stderr: bool, ns: u64) {
+        self.keep(data, stderr, ns);
+        assert!(matches!(
+            look_now(self, &at_of(&self.output)),
+            Looked::At { torn: false }
+        ));
+    }
+
+    /// What a keeper does alone: the log has `data`, and may have dropped what was old, before the job's numbers
+    /// say either.
+    pub(crate) fn keep(&mut self, data: &[u8], stderr: bool, ns: u64) {
         use crate::log::format::RECORD;
         use std::os::fd::AsFd as _;
         let retain = self.retain as u64;
@@ -1163,9 +1153,6 @@ impl Job {
                 .append(stream, &mut frame, ns / 1000)
                 .unwrap();
         }
-        let at = o.log().unwrap();
-        drop(o);
-        assert!(matches!(look_now(self, &at), Looked::At { torn: false }));
     }
 
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {

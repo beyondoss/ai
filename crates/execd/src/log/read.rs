@@ -109,7 +109,8 @@ struct Rec {
     off: u64,
     time: u64,
     stream: Stream,
-    mid_before: bool,
+    /// Whether each stream was mid-line before it.
+    mid_before: [bool; 2],
 }
 
 /// A reader's memory, kept from one read to the next: [`Self::held_bytes`] is all of it, whatever it reads.
@@ -197,6 +198,8 @@ pub struct Cursor<'a> {
     /// Where the records of the pieces end, the place's once they are all given.
     after: Option<Hint>,
     failed: Option<io::Error>,
+    /// [`Self::starts`], of the data last given.
+    starts: [bool; 2],
 }
 
 impl LogDir {
@@ -603,6 +606,7 @@ impl Log<'_> {
             done: 0,
             after: None,
             failed: None,
+            starts: [true; 2],
         }
     }
 
@@ -666,82 +670,6 @@ impl Log<'_> {
             }
             at -= 1;
         }
-    }
-
-    /// For each stream, whether its first byte at or after `off` starts a line: what the header of the segment
-    /// `off` is in says, and the records of it before `off`. `None`: the byte at `off` is gone, and nothing
-    /// left says.
-    pub fn line_starts(&mut self, off: u64) -> io::Result<Option<[bool; 2]>> {
-        self.line_starts_near(off, None)
-    }
-
-    /// [`Self::line_starts`], walking from `near`, a record at or before `off`, where its segment is there.
-    pub(crate) fn line_starts_near(
-        &mut self,
-        off: u64,
-        near: Option<Hint>,
-    ) -> io::Result<Option<[bool; 2]>> {
-        let Some((lo, hi)) = self.range else {
-            return Ok(Some([true; 2]));
-        };
-        if let Some(h) = near.filter(|h| h.off <= off && (lo..=hi).contains(&h.number))
-            && self.there(h.number)?
-        {
-            return self.walk_line_starts(h.number, hi, h.mid, Place::seeded(h.off, h), off);
-        }
-        let number = self.last_before(lo, hi, |h| h.off <= off);
-        let head = self.dir.as_ref().map(|d| d.head(number)).transpose()?;
-        match head.flatten() {
-            // Retention took the segment `off` was in: the oldest left speaks of a later byte.
-            Some(head) if head.off > off => Ok(None),
-            Some(head) => self.walk_line_starts(number, hi, head.mid, head.off.into(), off),
-            // Deleted since the listing, or one that says nothing: no line is known to start here.
-            None => Ok(self.there(number)?.then_some([false; 2])),
-        }
-    }
-
-    /// Whether segment `number` can still be read: held, or not deleted.
-    fn there(&self, number: u64) -> io::Result<bool> {
-        if self.newest.as_ref().is_some_and(|n| n.0 == number) {
-            return Ok(true);
-        }
-        let open = self.dir.as_ref().map(|d| d.open(number)).transpose()?;
-        Ok(open.flatten().is_some())
-    }
-
-    fn walk_line_starts(
-        &mut self,
-        number: u64,
-        hi: u64,
-        mut mid: [bool; 2],
-        from: Place,
-        off: u64,
-    ) -> io::Result<Option<[bool; 2]>> {
-        let mut reached = from.off;
-        let mut read = self.cursor(number, hi, from);
-        while let Some(item) = read.next()? {
-            let Item::Data {
-                off: at,
-                stream,
-                bytes,
-                ..
-            } = item
-            else {
-                break;
-            };
-            let before = usize::try_from(off.saturating_sub(at)).unwrap_or(usize::MAX);
-            let before = &bytes[..bytes.len().min(before)];
-            let Some(last) = before.last() else {
-                break;
-            };
-            mid[stream as usize] = *last != b'\n';
-            reached = at + before.len() as u64;
-        }
-        // Short of `off` for a segment retention took under the walk, unless the output just ends there.
-        if reached < off && !self.there(number)? {
-            return Ok(None);
-        }
-        Ok(Some(mid.map(|m| !m)))
     }
 
     /// The offset of the first byte a read from 0 gives; `None` when it gives none.
@@ -878,6 +806,12 @@ impl Cursor<'_> {
     }
 
     /// The next part, or `None` at the end for now. An error stops the read at [`Self::place`].
+    /// Of the [`Item::Data`] just given: for each stream (stdout, stderr), whether its first byte at or after
+    /// the item's offset starts a line. It comes with the bytes, so retention cannot take it from under them.
+    pub fn starts(&self) -> [bool; 2] {
+        self.starts
+    }
+
     #[allow(clippy::should_implement_trait, reason = "it lends its buffer")]
     pub fn next(&mut self) -> io::Result<Option<Item<'_>>> {
         loop {
@@ -945,14 +879,17 @@ impl Cursor<'_> {
         }
         (self.piece, self.done) = (self.piece + 1, 0);
         self.place.off = off + len;
+        let line_start = match at == r.at {
+            true => !r.mid_before[stream],
+            false => self.reader.buf[at - 1] == b'\n',
+        };
+        self.starts = r.mid_before.map(|mid| !mid);
+        self.starts[stream] = line_start;
         Item::Data {
             off,
             stream: r.stream,
             time: r.time,
-            line_start: match at == r.at {
-                true => !r.mid_before,
-                false => self.reader.buf[at - 1] == b'\n',
-            },
+            line_start,
             bytes,
         }
     }
@@ -1073,7 +1010,7 @@ impl Cursor<'_> {
                 off: seg.off,
                 time: r.time,
                 stream: r.stream,
-                mid_before: seg.mid[r.stream as usize],
+                mid_before: seg.mid,
             });
             self.reader.blocks[0].recs.push(Look::Seen(r.len as u64));
             seg.start = at + r.len;

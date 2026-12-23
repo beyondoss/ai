@@ -735,20 +735,15 @@ pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
 // The rest of a cut line.
 // ---------------------------------------------------------------------------------------------
 
-/// LG39, LG39-live: what a cursor keeps of a stream inside the rest of a cut line, `began` being where it began
-/// to skip, `read` how far the reader has read, and `seen` whether a byte of the rest was met: a place, and
-/// `seen`. Every byte of the stream before `read` was looked at and ends no line, so none is read again. A
-/// reader that goes on from there meets none of those bytes, so it must be told there is a rest: one that has
-/// met none and is caught up takes what comes next for a whole line.
-pub fn fragment_resume(began: u64, read: u64, seen: bool) -> (r: (u64, bool))
+/// LG39: what a cursor keeps of a stream inside the rest of a cut line, `began` being where it began to skip
+/// and `read` how far the reader has read. Every byte of the stream before `read` was looked at and ends no
+/// line, so none is read again.
+pub fn fragment_resume(began: u64, read: u64) -> (r: u64)
     ensures
-        r.0 >= began && r.0 >= read,
-        r.0 == began || r.0 == read,
-        r.1 == seen,
+        r >= began && r >= read,
+        r == began || r == read,
 {
-    let at = if cfg!(feature = "mut_fragment_read_again") || began > read { began } else { read };
-    let seen = !cfg!(feature = "mut_fragment_forgets_seen") && seen;
-    (at, seen)
+    if cfg!(feature = "mut_fragment_read_again") || began > read { began } else { read }
 }
 
 // ---------------------------------------------------------------------------------------------

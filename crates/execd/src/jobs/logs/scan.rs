@@ -212,6 +212,8 @@ pub(super) async fn window(
     let mut has = [false; 2];
     let mut tops = [None; 2];
     let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
+    // Whether each stream's next byte, at `at`, starts a line; and where the output is known to be held from.
+    let (mut line_next, mut held) = ([false; 2], 0);
     let mut marks = Marks::default();
     // A search judges a long line once; `unfinished` names the one it can give nothing of yet.
     let mut verdict: [Option<(u64, bool, bool)>; 2] = [None; 2];
@@ -224,26 +226,14 @@ pub(super) async fn window(
         }
         let mut out = output.clone().lock_owned().await;
         src.pin.get_or_init(|| out.pin());
-        let base = bounds(&locked(&src.cell)).0;
+        let base = bounds(&locked(&src.cell)).0.max(held);
         if !begun || at < base {
             // The first chunk, or the output dropped under the scan: begin again at what is held.
             lo = c.saturating_sub(depth).max(base);
             at = lo;
             bottom = lo <= base;
             // Only what is at the base is known to start a line; past it a scan finds a newline first.
-            let mut starts = [false; 2];
-            if lo == base {
-                let (guard, known) = output::line_starts(out, lo)
-                    .await
-                    .ok_or_else(|| src.unread())?;
-                out = guard;
-                // Gone since: the run is read from its start, which tells the gap.
-                let Some(known) = known.map_err(|_| src.unread())? else {
-                    return Ok(None);
-                };
-                starts = known;
-            }
-            skip = starts.map(|s| !s);
+            (skip, line_next) = ([true; 2], [false; 2]);
             marks = Marks::default();
             first = [lo; 2];
             has = [false; 2];
@@ -287,20 +277,13 @@ pub(super) async fn window(
                 )
                 .await?;
             }
-            let (guard, at_end) = output::line_starts(out, end)
-                .await
-                .ok_or_else(|| src.unread())?;
-            out = guard;
-            let Some(at_end) = at_end.map_err(|_| src.unread())? else {
-                return Ok(None);
-            };
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
                     // What is not given is read on from its first byte.
                     Some(o) if unfinished[s] == Some(o.line) => Some(o.line),
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
-                    None if !has[s] && at_end[s] => Some(end),
+                    None if !has[s] && line_next[s] => Some(end),
                     None => None,
                 };
             }
@@ -342,9 +325,20 @@ pub(super) async fn window(
         let max = usize_of(end - at).min(CHUNK);
         let (guard, window) = src.read(out, at, max).await?;
         out = guard;
-        // Nothing, or what was to be read is gone: the run is read from its start.
-        if window.data.is_empty() || window.from > at {
+        // Nothing, or all that was to be scanned is gone: the run is read from its start.
+        if window.data.is_empty() || (window.from > at && window.from >= c) {
             return Ok(None);
+        }
+        // Output dropped under the scan: begin again at what is held, which is further on each time.
+        if window.from > at {
+            (held, begun) = (window.from, false);
+            continue;
+        }
+        if at == lo {
+            line_next = window.starts;
+            if bottom {
+                skip = window.starts.map(|s| !s);
+            }
         }
         let next = window.from + window.data.len() as u64;
         let opened = open.iter().flatten().flat_map(|o| [o.start, o.line]);
@@ -355,6 +349,7 @@ pub(super) async fn window(
             window.data,
             &window.stderr,
             |s, mut a, mut piece| {
+                line_next[s] = piece.ends_with(b"\n");
                 if !w.stream[s] {
                     return;
                 }

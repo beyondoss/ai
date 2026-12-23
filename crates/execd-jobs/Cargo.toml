@@ -92,7 +92,6 @@ mut_context_keeps_one_less = [] # a match is preceded by one line too few (LG32,
 mut_context_ignores_bytes = [] # held lines take any number of bytes (LG32)
 mut_context_lead_by_own_place = [] # a tail loses the lines before its match where it reads a run from its start (LG34)
 mut_fragment_read_again = [] # a stream inside a cut line's rest keeps the place it began to skip, so every read reads it again (LG39)
-mut_fragment_forgets_seen = [] # a cursor forgets that the rest of a cut line was met, so it is given as a line (LG39)
 mut_gap_at_the_first_line_closed = [] # a gap is entered at the first line that ended, behind one that began before it (LG38)
 mut_cursor_passes_an_untold_gap = [] # a cursor goes past a loss the reader has not told (LG37)
 mut_part_cuts_a_character = [] # a long line is cut inside a UTF-8 character (LG35)

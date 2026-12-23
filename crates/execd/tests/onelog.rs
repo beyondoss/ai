@@ -942,26 +942,55 @@ fn a_headerless_newest_over_a_lost_name_still_reads() {
     assert_eq!(log.end().unwrap(), Some(segments[n - 2].1));
 }
 
-/// Retention deletes whole segments while a reader that is behind holds what it read of one. Asked then whether
-/// the byte it holds starts a line, the log no longer knows: the header of the oldest segment left speaks of
-/// that segment's first byte, and a "yes" taken from it serves the tail of a line as a whole one.
+/// What a read gives first says, for both streams, whether they start a line there: from any byte, and from
+/// where the output goes on when retention took the byte asked for. A tail of a line is never said to start one.
 #[test]
-fn a_byte_whose_segment_is_gone_is_not_said_to_start_a_line() {
+fn a_reads_first_bytes_say_whether_each_stream_starts_a_line_there() {
     // Every record in a segment of its own.
     let mut job = Job::new(1 << 20, 1);
-    for data in [&b"ab"[..], b"cd\n", b"ef\n"] {
-        job.put(Stream::Stdout, data);
+    let writes = [
+        (Stream::Stdout, &b"ab"[..]),
+        (Stream::Stderr, b"e\nf"),
+        (Stream::Stdout, b"cd\ng"),
+        (Stream::Stderr, b"h\n"),
+        (Stream::Stdout, b"i\n"),
+    ];
+    for (stream, data) in writes {
+        job.put(stream, data);
     }
+    let all: Vec<(Stream, u8)> = writes
+        .iter()
+        .flat_map(|&(s, data)| data.iter().map(move |&b| (s, b)))
+        .collect();
+    let starts = |off: u64| {
+        [Stream::Stdout, Stream::Stderr].map(|of| {
+            let before = &all[..off as usize];
+            let last = before.iter().rev().find(|b| b.0 == of);
+            last.is_none_or(|b| b.1 == b'\n')
+        })
+    };
     let dir = job.dir();
     let mut reader = Reader::new();
-    let mut log = reader.open(&dir, running).unwrap();
-    // Byte 3 is the `d` of `abcd`: its line began two segments back.
-    assert_eq!(log.line_starts(3).unwrap(), Some([false, true]));
-    for number in [0, 1] {
-        fs::remove_file(dir.join(format!("seg.{number:016x}"))).unwrap();
+    let mut check = |from: u64| {
+        let mut log = reader.open(&dir, running).unwrap();
+        let mut read = log.read(from);
+        loop {
+            match read.next().unwrap().expect("data") {
+                Item::Gap { .. } => {}
+                Item::Data { off, .. } => {
+                    assert_eq!(read.starts(), starts(off), "from {from}, data at {off}");
+                    return off;
+                }
+            }
+        }
+    };
+    for off in 0..all.len() as u64 {
+        assert_eq!(check(off), off);
     }
-    let mut log = reader.open(&dir, running).unwrap();
-    assert_eq!(log.line_starts(3).unwrap(), None);
-    // The oldest byte held is still known.
-    assert_eq!(log.line_starts(5).unwrap(), Some([true, true]));
+    for number in [0u64, 1, 2] {
+        fs::remove_file(dir.join(format!("seg.{number:016x}"))).unwrap();
+        for off in 0..all.len() as u64 {
+            check(off);
+        }
+    }
 }

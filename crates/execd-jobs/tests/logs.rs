@@ -485,11 +485,11 @@ fn a_gap_ends_at_the_first_line_begun_after_it() {
     assert_eq!(gap_upto(100, None, None), 100);
 }
 
-/// `mut_fragment_read_again`, `mut_fragment_forgets_seen`.
+/// `mut_fragment_read_again`.
 #[test]
-fn the_rest_of_a_cut_line_is_read_once_and_remembered() {
-    assert_eq!(fragment_resume(100, 900, true), (900, true));
-    assert_eq!(fragment_resume(900, 100, false), (900, false));
+fn the_rest_of_a_cut_line_is_read_once() {
+    assert_eq!(fragment_resume(100, 900), 900);
+    assert_eq!(fragment_resume(900, 100), 900);
 }
 
 /// LG43, `mut_insight_partial_looks_whole`.

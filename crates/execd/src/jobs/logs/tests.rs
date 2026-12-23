@@ -116,7 +116,6 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                     at: [1000, 1000],
                     line: [1000, 1000],
                     skip: [false; 2],
-                    seen: [false; 2],
                     exited: false,
                     short: [false; 2],
                     owed: [0; 2],
@@ -1524,4 +1523,173 @@ fn a_tail_never_counts_an_entry_short() {
             }
         }
     }
+}
+
+/// A line of 58 bytes that says its number.
+fn numbered(i: u64) -> String {
+    format!("{i:08}{}\n", "y".repeat(50))
+}
+
+/// A follower over a job of the given retention, to be driven a round at a time.
+struct Following {
+    cell: JobCell,
+    r: Reader,
+    out: Stream,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+}
+
+fn following(retain: usize, query: crate::LogsQuery, write: impl FnOnce(&mut Job)) -> Following {
+    let ctx = ctx();
+    let mut job = named_job("m");
+    job.retain = retain;
+    job.output = Default::default();
+    (job.out_base, job.out_end) = (0, 0);
+    write(&mut job);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+    let r = open(&ctx, query, false).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+    Following { cell, r, out, rx }
+}
+
+impl Following {
+    /// Rounds until everything read is delivered; panics on a reader that does not get there.
+    async fn drain(&mut self) -> Vec<Value> {
+        let mut got = Vec::new();
+        // As a follower woken by a write: every run is asked again.
+        self.r.queue();
+        for _ in 0..10_000 {
+            let round = self.r.round(&mut self.out).await;
+            if self.out.held() > 0 {
+                let _ = self.out.hand(false).await;
+                let frames = self.rx.recv().await.unwrap();
+                let lines = frames.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+                got.extend(lines.map(|l| serde_json::from_slice::<Value>(l).unwrap()));
+            }
+            if matches!(round, Round::Drained) {
+                return got;
+            }
+        }
+        panic!("never drained");
+    }
+}
+
+/// The text of each line given, of one stream or both.
+fn texts<'a>(got: &'a [Value], stream: Option<&str>) -> Vec<&'a str> {
+    got.iter()
+        .filter(|e| e["type"] == "line" && stream.is_none_or(|s| e["stream"] == s))
+        .map(|e| e["line"].as_str().unwrap())
+        .collect()
+}
+
+fn whole(line: &str) -> bool {
+    line.len() == 58 && line[..8].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A job that writes several times its retention between any two reads: every read gives a gap and whole lines,
+/// whether or not the job's numbers have caught up with what its log dropped.
+#[tokio::test]
+async fn a_follower_that_is_outwritten_moves_on_every_time() {
+    let mut f = following(16 * 1024, crate::LogsQuery::default(), |job| {
+        job.push(numbered(0).as_bytes(), false);
+    });
+    f.drain().await;
+    let mut n = 1;
+    for turn in 0..20 {
+        let flood = |job: &mut Job, n: &mut u64, seen: bool| {
+            for _ in 0..1000 {
+                let line = numbered(*n);
+                match seen {
+                    true => job.push(line.as_bytes(), false),
+                    false => job.keep(line.as_bytes(), false, 2_000_000_000 + *n),
+                }
+                *n += 1;
+            }
+        };
+        if turn % 2 == 1 {
+            // All the job's numbers know of is gone, and they do not yet say what there is instead.
+            flood(&mut locked(&f.cell), &mut n, false);
+            let early = f.drain().await;
+            assert!(texts(&early, None).iter().all(|l| whole(l)), "{early:?}");
+        }
+        flood(&mut locked(&f.cell), &mut n, true);
+        let got = f.drain().await;
+        let lines = texts(&got, None);
+        assert!(
+            got.iter().any(|e| e["type"] == "gap"),
+            "turn {turn}: no gap"
+        );
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| whole(l)),
+            "turn {turn}: {lines:?}"
+        );
+        assert_eq!(
+            lines.last(),
+            Some(&numbered(n - 1).trim_end()),
+            "turn {turn}"
+        );
+    }
+}
+
+/// A stream inside a line when the log drops its start stays silent for as long as it likes: what it writes of
+/// that line later is never a line.
+#[tokio::test]
+async fn the_rest_of_a_dropped_line_written_later_is_not_a_line() {
+    let mut f = following(16 * 1024, crate::LogsQuery::default(), |job| {
+        job.push(b"a line begun", true);
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    f.drain().await;
+    locked(&f.cell).push(b" and ended\nafter\n", true);
+    let got = f.drain().await;
+    assert_eq!(texts(&got, Some("stderr")), ["after"]);
+}
+
+/// `since`, where one stream has written nothing from there back to where the log begins and is inside a line.
+#[tokio::test]
+async fn since_never_gives_the_rest_of_a_dropped_line() {
+    // Ahead of the log's own start, so that the times written are the times kept.
+    let later = stamp::now_ns() + 3_600_000_000_000;
+    let since = later + 1_000_000;
+    let query = crate::LogsQuery {
+        since: Some(crate::stamp::rfc3339(since)),
+        ..Default::default()
+    };
+    let mut f = following(16 * 1024, query, |job| {
+        job.push_at(b"a line begun", true, later);
+        for i in 0..1000 {
+            job.push_at(numbered(i).as_bytes(), false, later);
+        }
+        job.push_at(b" and ended\nafter\n", true, since + 1_000);
+    });
+    let got = f.drain().await;
+    assert_eq!(texts(&got, Some("stderr")), ["after"]);
+}
+
+/// A tail whose log drops what it was about to scan, before the job's numbers say so: the newest lines asked for,
+/// whole, and no more.
+#[tokio::test]
+async fn a_tail_outrun_by_retention_still_gives_only_what_was_asked() {
+    let query = crate::LogsQuery {
+        tail: Some(5),
+        ..Default::default()
+    };
+    let mut f = following(6 * 1024, query, |job| {
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    for i in 1000..1030 {
+        locked(&f.cell).keep(numbered(i).as_bytes(), false, stamp::now_ns());
+    }
+    f.r.find_tail(5).await;
+    f.r.tail = None;
+    let got = f.drain().await;
+    let want: Vec<String> = (995..1000)
+        .map(|i| numbered(i).trim_end().to_owned())
+        .collect();
+    assert_eq!(texts(&got, None), want);
 }
