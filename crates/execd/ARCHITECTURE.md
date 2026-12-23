@@ -1555,6 +1555,12 @@ by arriving; execd does nothing for that.
 Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs/tests.rs`): the answer is built from chunks of the ring and
 written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.
 
+By the job a person comes to do (watch, open, a crash, jump to a time, scroll back, hunt, context, charts, fields, an
+agent's errors, the view left open): `benches/logs_jtbd.sh` builds the shipped musl binary and the TypeScript SDK, and
+prints for seeded sandboxes the time each takes from the first request to the last byte, its requests, its CPU, what it
+slows the customer's own work, and execd's Pss before, at its peak and a minute after. It needs `sandbox.logs()`
+(`sdk/ts/sandbox`); h and i need a build with the fields and aggregations routes (`INSIGHT_BIN`).
+
 **Shutdown.** Two signals stop execd, and they differ in what happens to jobs (service-init sends `SIGTERM` for a sandbox stop and
 `SIGHUP` for a restart of execd, `workload_signal`). Both stop the accept loop and drop every open connection; the kernel then decides
 each registered group (`job_kernel::shutdown_of(kind, recorded, stop)`, `recorded` is whether there is a ledger).
