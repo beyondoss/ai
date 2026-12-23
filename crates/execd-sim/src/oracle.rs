@@ -111,6 +111,8 @@ struct Index<'h> {
     restarted_only: bool,
     /// Where execd died after a journal append had failed: offsets before and after need not agree.
     relived: Vec<usize>,
+    /// The first fault at a journal point: what can leave a restart with no journal to continue a ring from.
+    journal_fault: Option<usize>,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
     deaths: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
@@ -126,6 +128,7 @@ impl<'h> Index<'h> {
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
         let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
+        let mut journal_fault = None;
         let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
@@ -176,9 +179,11 @@ impl<'h> Index<'h> {
                     if *fault == PointFault::Die {
                         relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
-                    } else {
-                        unjournaled |= point.starts_with("journal.")
-                            && !matches!(fault, PointFault::Hold | PointFault::Leave);
+                    } else if point.starts_with("journal.")
+                        && !matches!(fault, PointFault::Hold | PointFault::Leave)
+                    {
+                        unjournaled = true;
+                        journal_fault.get_or_insert(at);
                     }
                 }
                 Event::Fault(fault) => {
@@ -211,6 +216,7 @@ impl<'h> Index<'h> {
             faulted,
             restarted_only: restarted && !otherwise,
             relived,
+            journal_fault,
             deaths,
             files,
         }
@@ -603,6 +609,9 @@ fn p2_stop_kills(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
+/// The step a ring starts over on (`execd_jobs::COLD_STEP`; this crate knows nothing of execd).
+const RING_CHUNK: u64 = 65536;
+
 /// P3: every byte served is the byte the job wrote at that offset; what is missing is a declared gap.
 fn p3_output(ix: &Index<'_>, v: &mut Verdict) {
     let spans: Vec<(&str, Range<usize>)> = ix
@@ -642,6 +651,16 @@ fn served_right(
     total: u64,
     finished: Option<usize>,
 ) -> bool {
+    // execd died with its journal faulted and could not continue the run's ring: the output starts over past every
+    // offset it had told, on a chunk boundary, after a gap, and may repeat what was served before it
+    // (`execd_jobs::cold_base`). A death alone, at any point, moves no offset.
+    let cold = |from: u64, at: usize| {
+        from > 0
+            && from.is_multiple_of(RING_CHUNK)
+            && ix.journal_fault.is_some_and(|f| f < at)
+            && ix.deaths.iter().any(|d| *d < at)
+    };
+    let mut started_over = std::collections::BTreeSet::new();
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
     let in_life = |at: usize| ix.relived.iter().filter(|d| **d < at).count() == life;
@@ -670,6 +689,9 @@ fn served_right(
                 format!("{run}: asked from {asked}, served from {from}"),
             );
         }
+        if cold(*from, at) {
+            started_over.insert(*from);
+        }
         let mut offset = *from;
         for chunk in chunks {
             for &byte in chunk.data.as_bytes() {
@@ -691,6 +713,7 @@ fn served_right(
             && !(from > asked && chunks.is_empty())
             && let Some(exit) = finished
             && offset != total
+            && (offset <= total || started_over.is_empty())
             && !(offset < total
                 && (ix.tail_may_be_lost(run, at)
                     || ix.lost_unsaved(run, at)
@@ -714,6 +737,9 @@ fn served_right(
     while let Some((&offset, &(byte, stderr, at))) = bytes.next() {
         if offset != next {
             whole = false;
+            if started_over.contains(&offset) {
+                cursor = [0; 2];
+            }
         }
         segment[usize::from(stderr)].push(byte);
         if !answers.contains(&at) {
