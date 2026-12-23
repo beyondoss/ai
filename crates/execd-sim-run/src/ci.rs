@@ -58,7 +58,8 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept
     // time.
     let queue: RefCell<VecDeque<(String, Plan)>> = RefCell::new(plans.into());
     let runs: RefCell<BTreeMap<String, u32>> = RefCell::new(BTreeMap::new());
-    let mut left = Vec::new();
+    // Each combination that did not happen, with why on its last go.
+    let mut left = BTreeMap::new();
     c.each(
         |_| {
             let next = queue.borrow_mut().pop_front();
@@ -74,22 +75,29 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept
                 });
             tally.take(c, &ran);
             if missed {
+                let why = match &ran.result {
+                    Err(e) => format!("the run failed: {e:?}"),
+                    Ok((o, _)) => format!(
+                        "points not reached {:?}, faults not applied {:?}",
+                        o.notes.unreached, o.notes.not_applied
+                    ),
+                };
                 if runs.borrow().get(&ran.name).is_some_and(|n| *n < TRIES) {
                     queue.borrow_mut().push_back((ran.name, ran.plan));
                 } else {
-                    left.push(ran.name);
+                    left.insert(ran.name, why);
                 }
             }
             false
         },
     )
     .await;
-    let mut not_run = left;
     tally.report(swept.elapsed());
     let never = campaign::never_reached(&reach);
-    not_run.sort();
+    let not_run: Vec<String> = left.keys().cloned().collect();
+    let said: Vec<String> = left.iter().map(|(n, why)| format!("{n}: {why}")).collect();
     std::fs::create_dir_all(&c.out)?;
-    std::fs::write(c.out.join("not-run.txt"), not_run.join("\n"))?;
+    std::fs::write(c.out.join("not-run.txt"), said.join("\n"))?;
     let unlisted: Vec<String> = not_run
         .iter()
         .filter(|n| !campaign::late(n))
@@ -99,6 +107,10 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept
         "combinations not run: {} of {total} (not-run.txt)",
         not_run.len()
     );
+    // Every one, with its reason: a new one is noticed.
+    for line in &said {
+        println!("  not run: {line}");
+    }
     println!("not run and at no listed point: {unlisted:?}");
     println!(
         "points no operation reaches ({}): {}",
