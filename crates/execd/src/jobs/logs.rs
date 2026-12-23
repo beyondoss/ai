@@ -410,8 +410,8 @@ struct Src {
     seek: Option<u64>,
     /// A page back: where each stream's lines become the first answer's cursor's ([`page_holds`]).
     cut_at: [u64; 2],
-    /// The key of a line still open that began before the read's end: it is read on for, whatever came after it.
-    late: Option<Key>,
+    /// The first key among the lines still open: an entry to come that [`Src::next`] may not show.
+    opened: Option<Key>,
     /// The run went away with entries of it still to give.
     owes: bool,
     ready: [VecDeque<Ln>; 2],
@@ -459,7 +459,7 @@ impl Src {
             span: Span::default(),
             seek: None,
             owes: false,
-            late: None,
+            opened: None,
             cut_at: [u64::MAX; 2],
             ready: [VecDeque::new(), VecDeque::new()],
             open: [None, None],
@@ -509,10 +509,24 @@ impl Src {
             return best;
         }
         match self.fin {
-            None if !self.dry => Some((self.late.unwrap_or(self.bound), Step::Load)),
+            None if !self.dry => Some((self.late().unwrap_or(self.bound), Step::Load)),
             Some(f) if !self.exited => Some((exit_key(self.born, f.end_ns), Step::Exited)),
             _ => None,
         }
+    }
+
+    /// A line still open that began before the read's end: it is read on for, whatever came after it.
+    fn late(&self) -> Option<Key> {
+        let ceil = self.span.ceil?;
+        self.opened.filter(|k| merge_lt(k, &ceil))
+    }
+
+    /// No entry of the run still to be given sorts before this; `None` when there is none to give.
+    fn pending(&self) -> Option<Key> {
+        [self.next().map(|n| n.0), self.opened]
+            .into_iter()
+            .flatten()
+            .min_by_key(|&k| Ranked(k, ()))
     }
 
     /// The offset of the first line of stream `s` this reader has not been given.
@@ -582,7 +596,7 @@ impl Src {
         if self.gap_from.is_some() || self.skip != [false; 2] {
             return;
         }
-        if let Some((k, _)) = self.next() {
+        if let Some(k) = self.pending() {
             self.bound = k;
         }
         for s in 0..2 {
@@ -597,7 +611,7 @@ impl Src {
             .unwrap_or(self.at);
         self.ready = [VecDeque::new(), VecDeque::new()];
         self.open = [None, None];
-        self.late = None;
+        self.opened = None;
         self.fin = None;
         self.dry = false;
     }
@@ -871,15 +885,13 @@ impl Src {
             self.close(t, w, s, start, text, partial);
         });
         self.open[s] = open;
-        self.late = self.span.ceil.and_then(|c| {
-            self.open
-                .iter()
-                .enumerate()
-                .filter_map(|(s, o)| o.as_ref().filter(|o| page_holds(o.start, self.cut_at[s])))
-                .map(|o| line_key(t, self.born, o.start))
-                .filter(|k| merge_lt(k, &c))
-                .min_by_key(|k| (k.time, k.pos))
-        });
+        self.opened = self
+            .open
+            .iter()
+            .enumerate()
+            .filter_map(|(s, o)| o.as_ref().filter(|o| page_holds(o.start, self.cut_at[s])))
+            .map(|o| line_key(t, self.born, o.start))
+            .min_by_key(|&k| Ranked(k, ()));
     }
 
     /// One line (or part) is whole: time it, drop it if the cursor says it was given, apply the filters, queue it.
@@ -915,6 +927,7 @@ impl Src {
             }
         }
         // No line after it (all of it was dropped): it is told with the end.
+        self.opened = None;
         self.announce_gap(self.at, fin.end_ns);
         self.exited |= !in_span(&exit_key(self.born, fin.end_ns), &self.span.floor, None);
         self.fin = Some(fin);
@@ -2014,7 +2027,7 @@ impl Reader {
     fn all_given(&self) -> bool {
         self.srcs
             .iter()
-            .all(|s| s.gone || s.fin.is_some() || s.late.is_none())
+            .all(|s| s.gone || s.fin.is_some() || s.late().is_none())
     }
 
     /// How long until the range's end has passed, and every read timed before it is made.
@@ -2053,16 +2066,15 @@ impl Reader {
                     }
                     continue;
                 }
-                // An open line or an untold gap is an entry to come that `next` may not show.
-                let sealed =
-                    j.k.ended() && s.gap_from.is_none() && s.open.iter().all(Option::is_none);
+                // An untold gap is an entry to come with no key yet.
+                let sealed = j.k.ended() && s.gap_from.is_none();
                 (sealed, !j.times_lost)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
             if s.after.is_some() && s.at == 0 {
                 continue;
             }
-            let next = s.next().map(|n| n.0);
+            let next = s.pending();
             if may_omit(sealed, timed, next, self.mark) {
                 if s.gave && next.is_some() {
                     spare.push((s, next));
@@ -3259,6 +3271,9 @@ mod tests {
             let mut commits = 0;
             while commits <= cut % 3 {
                 // Several batches a write, so a cut falls inside one read.
+                // Once no read holds the output: nothing is awaited between this and the write.
+                let output = locked(&job.cell).output.clone();
+                drop(output.lock().await);
                 let from = written + 1;
                 written += 100 * (1 + cut % 5);
                 let text: String = (from..=written).map(|n| format!("{n:0400}\n")).collect();
@@ -3286,6 +3301,7 @@ mod tests {
         );
         let got: Vec<u64> = got.iter().map(|l| l.parse().unwrap()).collect();
         let want: Vec<u64> = (1..=written).collect();
+        assert!(written > 1000);
         assert_eq!(got, want);
     }
 
@@ -3447,45 +3463,64 @@ mod tests {
         }
     }
 
-    /// Not a test of anything: what paging finished runs by cursor costs, their output interleaved.
+    /// `runs` finished runs of 2,000 lines each, their output interleaved in time, paged 1,000 lines at a time:
+    /// the lines given, each page's time in ms, and the longest cursor.
+    async fn paged(runs: u64, long: bool) -> (usize, Vec<f64>, usize) {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs: Vec<Modelled> = (0..runs)
+            .map(|i| start(&ctx, i, 1_000 + i, dir.path()))
+            .collect();
+        if long {
+            for (i, j) in jobs.iter().enumerate() {
+                locked(&j.cell).name = Some(format!("{i:064}"));
+            }
+        }
+        let chunk = format!("{}\n", "x".repeat(99)).repeat(100);
+        for c in 0..20u64 {
+            for (i, j) in jobs.iter_mut().enumerate() {
+                j.write(
+                    &chunk,
+                    false,
+                    1_000_000_000 + (c * runs + i as u64) * 2_000_000,
+                );
+            }
+        }
+        for j in &mut jobs {
+            j.end(9_000_000_000_000);
+        }
+        let (mut lines, mut took, mut size, mut cursor) = (0, Vec::new(), 0, None);
+        loop {
+            let start = std::time::Instant::now();
+            let (entries, c) = read_once(&ctx, cursor, Some(1000), None).await;
+            if entries.is_empty() {
+                return (lines, took, size);
+            }
+            took.push(start.elapsed().as_secs_f64() * 1000.0);
+            lines += entries.iter().filter(|e| e["type"] == "line").count();
+            size = size.max(c.len());
+            cursor = Some(c);
+        }
+    }
+
+    /// P11: however many finished runs a paged read is partway through, and however long their names, the cursor
+    /// stays under 2,048 characters, and every line still comes once.
+    #[tokio::test]
+    async fn p11_interleaved_finished_runs_leave_a_cursor_under_2048() {
+        for long in [false, true] {
+            let (lines, _, size) = paged(32, long).await;
+            println!("p11 interleaved long_names={long}: cursor max {size}");
+            assert_eq!(lines, 64_000);
+            assert!(size < 2048, "long names {long}: {size} characters");
+        }
+    }
+
+    /// Not a test of anything: what paging finished runs by cursor costs.
     #[tokio::test]
     #[ignore = "a measurement"]
     async fn paging_cost() {
-        for (runs, long) in [(8u64, false), (32, false), (32, true)] {
-            let ctx = ctx();
-            let dir = tempfile::tempdir().unwrap();
-            let mut jobs: Vec<Modelled> = (0..runs)
-                .map(|i| start(&ctx, i, 1_000 + i, dir.path()))
-                .collect();
-            if long {
-                for (i, j) in jobs.iter().enumerate() {
-                    locked(&j.cell).name = Some(format!("{i:064}"));
-                }
-            }
-            let chunk = format!("{}\n", "x".repeat(99)).repeat(100);
-            for c in 0..20u64 {
-                for (i, j) in jobs.iter_mut().enumerate() {
-                    j.write(
-                        &chunk,
-                        false,
-                        1_000_000_000 + (c * runs + i as u64) * 2_000_000,
-                    );
-                }
-            }
-            for j in &mut jobs {
-                j.end(9_000_000_000_000);
-            }
-            let (mut took, mut size, mut cursor) = (Vec::new(), 0, None);
-            loop {
-                let start = std::time::Instant::now();
-                let (entries, c) = read_once(&ctx, cursor, Some(1000), None).await;
-                if entries.is_empty() {
-                    break;
-                }
-                took.push(start.elapsed().as_secs_f64() * 1000.0);
-                size = size.max(c.len());
-                cursor = Some(c);
-            }
+        for (runs, long) in [(8u64, false), (8, true), (32, false), (32, true)] {
+            let (_, mut took, size) = paged(runs, long).await;
             let total: f64 = took.iter().sum();
             took.sort_by(f64::total_cmp);
             println!(
