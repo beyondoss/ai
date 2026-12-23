@@ -22,16 +22,33 @@ impl Reader {
         self.turn.is_some()
     }
 
-    /// Hand over a batch. A search whose client takes nothing for as long as its budget lets go of the turn.
+    /// Hand over a batch. A reader whose client takes nothing lets go of the output it has loaded, to read it
+    /// again when the client takes more; and a search, after as long as its budget, of the turn.
     pub(super) async fn give<A: Answer>(&mut self, out: &mut A, last: bool) -> Result<(), Cut> {
         let mut hand = std::pin::pin!(out.hand(last));
+        let stalled = STALLED.min(self.budget);
+        if let Ok(sent) = tokio::time::timeout(stalled, &mut hand).await {
+            return sent;
+        }
+        self.let_go();
         if self.turn.is_some() {
-            if let Ok(sent) = tokio::time::timeout(self.budget, &mut hand).await {
+            if let Ok(sent) = tokio::time::timeout(self.budget - stalled, &mut hand).await {
                 return sent;
             }
             self.turn = None;
         }
         hand.await
+    }
+
+    /// No run holds output in memory: what was not given is read again from its place.
+    fn let_go(&mut self) {
+        if cfg!(feature = "mut_logs_stalled_reader_holds") {
+            return;
+        }
+        for s in &mut self.srcs {
+            s.release(&self.want);
+        }
+        self.queue();
     }
 
     /// The next answer of a follow begins: its budget, and the progress it is measured from.
@@ -44,6 +61,10 @@ impl Reader {
         }
     }
 }
+
+/// How long a hand may wait before the client counts as taking nothing. A client that keeps up takes a batch
+/// far sooner, so its reader never reads anything twice.
+const STALLED: Duration = Duration::from_millis(100);
 
 /// Run the query until it ends or its caller leaves: a search whose caller is gone stops where it is, its turn
 /// let go of, whether or not it had anything to write.
@@ -75,7 +96,7 @@ async fn failed<A: Answer>(r: &mut Reader, out: &mut A) -> Result<(), Cut> {
         r.cursor_frame(out, false, AnswerEnd::Drained);
     }
     out.fail(Failure::Read(r.failed.take().unwrap_or_default()));
-    out.hand(true).await
+    r.give(out, true).await
 }
 
 pub(super) async fn run<A: Answer>(
@@ -99,7 +120,7 @@ pub(super) async fn run<A: Answer>(
             // A cursor past a job's end that a follow met on a job it found later: say so, never a quiet 200.
             if !cfg!(feature = "mut_logs_follow_ends_silently") {
                 out.fail(Failure::Refused(why));
-                out.hand(true).await?;
+                r.give(out, true).await?;
             }
             return Ok(());
         }
@@ -136,7 +157,7 @@ pub(super) async fn run<A: Answer>(
                         r.tail_done();
                         r.cursor_frame(out, true, AnswerEnd::Bytes);
                         r.turn = None;
-                        out.hand(true).await?;
+                        r.give(out, true).await?;
                         return Ok(());
                     }
                     r.give(out, false).await?;
@@ -149,16 +170,16 @@ pub(super) async fn run<A: Answer>(
                     // Others waiting go before it reads on.
                     r.turn = None;
                     if !follow {
-                        out.hand(true).await?;
+                        r.give(out, true).await?;
                         return Ok(());
                     }
-                    out.hand(false).await?;
+                    r.give(out, false).await?;
                     r.checkpoint();
                 }
                 Round::Limit => {
                     r.cursor_frame(out, true, AnswerEnd::Limit);
                     r.turn = None;
-                    out.hand(true).await?;
+                    r.give(out, true).await?;
                     return Ok(());
                 }
                 Round::Failed => return failed(r, out).await,
@@ -176,18 +197,18 @@ pub(super) async fn run<A: Answer>(
                 r.cursor_frame(out, true, AnswerEnd::Drained);
             }
             if follow {
-                out.hand(false).await?;
+                r.give(out, false).await?;
                 // Then on from there, as any read: what was written during the tail is next.
                 continue;
             }
-            out.hand(true).await?;
+            r.give(out, true).await?;
             return Ok(());
         }
         // Everything before the end was written, and it has passed: the last cursor frame says so.
         if over && r.all_given() {
             r.range_over = true;
             r.cursor_frame(out, true, AnswerEnd::Drained);
-            out.hand(true).await?;
+            r.give(out, true).await?;
             return Ok(());
         }
         // A follow's first frame says where it stands, even with nothing yet: its range is fixed from here.
@@ -195,7 +216,7 @@ pub(super) async fn run<A: Answer>(
         framed = true;
         behind = false;
         if out.held() > 0 {
-            out.hand(false).await?;
+            r.give(out, false).await?;
         }
         if !follow {
             return Ok(());
@@ -214,7 +235,7 @@ pub(super) async fn run<A: Answer>(
             due = out.quiet() => {
                 due?;
                 out.beat();
-                out.hand(false).await?;
+                r.give(out, false).await?;
             }
         }
         r.checkpoint();
