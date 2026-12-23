@@ -4,6 +4,7 @@ use super::super::*;
 use super::answer::{Answer, Failure};
 use super::lines::{ERR, OUT};
 use super::merge::{Reader, Round};
+use super::source::Src;
 use super::turn;
 use crate::http::Hold;
 use execd_jobs::logs::AnswerEnd;
@@ -34,6 +35,13 @@ impl Reader {
         self.held_since = Instant::now();
     }
 
+    /// A read that holds no output takes no share of what reads load.
+    fn uncount(&mut self) {
+        if !self.srcs.iter().any(Src::loaded) {
+            self.live = None;
+        }
+    }
+
     /// Hand over a batch. A reader whose client takes nothing lets go of the output it has loaded, to read it
     /// again when the client takes more; and a search, after as long as its budget, of the turn.
     pub(super) async fn give<A: Answer>(&mut self, out: &mut A, last: bool) -> Result<(), Cut> {
@@ -52,7 +60,8 @@ impl Reader {
         hand.await
     }
 
-    /// No run holds output in memory: what was not given is read again from its place.
+    /// Runs let go of the output they hold: what was not given is read again from its place. A run with a gap still
+    /// to tell keeps its own, which the gap could not be found again without.
     pub(super) fn let_go(&mut self) {
         if cfg!(feature = "mut_logs_stalled_reader_holds") {
             return;
@@ -61,6 +70,7 @@ impl Reader {
             s.release(&self.want);
         }
         self.queue();
+        self.uncount();
     }
 
     /// The next answer of a follow begins: its budget, and the progress it is measured from.
@@ -239,6 +249,7 @@ pub(super) async fn run<A: Answer>(
         {
             h.release();
         }
+        r.uncount();
         // A range that ends: wake for it, however quiet the jobs are.
         let ends = r.until_over().filter(|_| !over);
         tokio::select! {

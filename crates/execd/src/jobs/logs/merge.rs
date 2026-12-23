@@ -65,14 +65,16 @@ pub(crate) struct Reader {
     pub(super) seen: u64,
     /// The runs found, those with nothing left to give among them.
     pub(super) known: HashSet<u64>,
+    /// Lines a search left out since the last commit, for their size.
+    pub(super) skipped: u64,
     /// Something was written since the last cursor frame.
     pub(super) dirty: bool,
     /// When this answer began, how long a search may read, and whether it has given an entry since.
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
     pub(super) moved: bool,
-    /// This read, among those sharing what is loaded.
-    pub(super) live: turn::Live,
+    /// This read, among those sharing what is loaded: from its first load until it holds nothing.
+    pub(super) live: Option<turn::Live>,
     /// A search's turn, while it reads.
     pub(super) turn: Option<turn::Turn>,
     /// When the turn was last taken: it is given up again after as long as the budget.
@@ -132,11 +134,12 @@ impl Reader {
             cin,
             known: HashSet::new(),
             dirty: false,
+            skipped: 0,
             since: Instant::now(),
             budget: turn::budget(),
             moved: false,
             turn: None,
-            live: turn::Live::new(),
+            live: None,
             held_since: Instant::now(),
             tbuf: (0, String::new()),
             failed: None,
@@ -339,6 +342,10 @@ impl Reader {
         let Some(l) = src.ready[stream].pop_front() else {
             return;
         };
+        if l.skipped {
+            self.skipped += 1;
+            return;
+        }
         // Lines of one read share its time: the text is made once for a run of them.
         if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
@@ -348,7 +355,7 @@ impl Reader {
             Ok(line) => line.into(),
             Err(_) => String::from_utf8_lossy(&l.text),
         };
-        let mut give = |level: Option<&str>, message: Option<&str>, unsearched: bool| {
+        let mut give = |level: Option<&str>, message: Option<&str>| {
             out.entry(&Entry {
                 kind: "line",
                 t: &self.tbuf.1,
@@ -358,9 +365,8 @@ impl Reader {
                 offset: Some(l.start),
                 level,
                 message,
-                matched: l.matched && !unsearched,
+                matched: l.matched,
                 context_cut: l.cut,
-                unsearched,
                 line: Some(line.as_ref().into()),
                 partial: l.partial,
                 mark: src.mark.as_deref(),
@@ -369,12 +375,8 @@ impl Reader {
             });
         };
         match &l.said {
-            Some(said) => give(
-                said.level.as_deref(),
-                said.message.as_deref(),
-                said.unsearched,
-            ),
-            None => with_summary(&l.text, |level, message| give(level, message, false)),
+            Some(said) => give(said.level.as_deref(), said.message.as_deref()),
+            None => with_summary(&l.text, give),
         }
         self.sent += 1;
     }
@@ -411,7 +413,8 @@ impl Reader {
                 Step::Load => {
                     self.make_room(i);
                     let runs = self.srcs.iter().filter(|s| s.fin.is_none() && !s.dry);
-                    let piece = self.live.piece(runs.count());
+                    let runs = runs.count();
+                    let piece = self.live.get_or_insert_with(turn::Live::new).piece(runs);
                     match self.srcs[i].fill(&self.want, piece).await {
                         Ok(true) => {}
                         Ok(false) => self.srcs[i].dry = true,
