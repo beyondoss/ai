@@ -657,11 +657,9 @@ impl Cursor<'_> {
             seg.off = after;
             seg.mid[r.stream as usize] = self.reader.buf[seg.start - 1] != b'\n';
         }
-        if more {
-            if let Look::Seen(next) = execd_log::next_head(head, &self.reader.blocks[0].recs) {
-                seg.off = next;
-                self.seg = Some(seg);
-            }
+        if more && let Look::Seen(next) = execd_log::next_head(head, &self.reader.blocks[0].recs) {
+            seg.off = next;
+            self.seg = Some(seg);
         }
         self.show(Look::Seen(head), first.then_some(mid));
     }
