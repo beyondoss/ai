@@ -191,13 +191,10 @@ impl<'h> Index<'h> {
                     let restart = matches!(fault, Fault::KillExecd | Fault::RestartExecd);
                     restarted |= restart;
                     otherwise |= !restart;
-                    if *fault == Fault::PowerLoss {
+                    if fault.loses_power() {
                         losses.push(at);
                     }
-                    if matches!(
-                        fault,
-                        Fault::KillExecd | Fault::RestartExecd | Fault::PowerLoss
-                    ) {
+                    if fault.ends_execd() || *fault == Fault::RestartExecd {
                         relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
                     }

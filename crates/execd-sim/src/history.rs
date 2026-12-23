@@ -281,9 +281,29 @@ pub enum Fault {
         ms: u64,
     },
     PowerLoss,
+    /// A power loss that keeps what was synced and, by the seed, any part of the rest of execd's own files.
+    PowerCut {
+        seed: u64,
+        /// The files that lose part of what was appended to them, by name; everything else reached the disk.
+        /// Empty: the seed chooses for every file and name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        short: Vec<String>,
+    },
     StepClock {
         secs: i64,
     },
+}
+
+impl Fault {
+    /// Whether the machine goes down with everything on it.
+    pub fn loses_power(&self) -> bool {
+        matches!(self, Self::PowerLoss | Self::PowerCut { .. })
+    }
+
+    /// Whether execd ends.
+    pub fn ends_execd(&self) -> bool {
+        matches!(self, Self::KillExecd) || self.loses_power()
+    }
 }
 
 /// What goes wrong at one point an operation reaches.

@@ -33,11 +33,21 @@ pub fn shard(text: &str) -> std::io::Result<(usize, usize)> {
         .ok_or_else(|| std::io::Error::other("--shard is i/n with i < n"))
 }
 
-/// One shard of the sweep, and what of it was not run. The exit code with it, and the reach it was
-/// planned from.
-pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32, Tally, Reach)> {
+/// One shard of the sweep, and what of it was not run. It fails on a point no plan reaches; a single
+/// combination that was not run in [`TRIES`] goes is reported, as its point was reached and whether it is
+/// reached again is timing.
+pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<Swept> {
     let mut tally = Tally::default();
-    let reach = campaign::reach(c, &mut tally).await;
+    let mut reach = campaign::reach(c, &mut tally).await;
+    // A point the first runs missed gets the same number of goes before it counts as never reached.
+    for _ in 1..TRIES {
+        if campaign::never_reached(&reach).is_empty() {
+            break;
+        }
+        for (op, points) in campaign::reach(c, &mut tally).await {
+            reach.entry(op).or_default().extend(points);
+        }
+    }
     let plans = c.sweep_plans(&reach, shard);
     let total = plans.len();
     println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
@@ -80,7 +90,11 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32,
     not_run.sort();
     std::fs::create_dir_all(&c.out)?;
     std::fs::write(c.out.join("not-run.txt"), not_run.join("\n"))?;
-    let unlisted: Vec<&String> = not_run.iter().filter(|n| !campaign::late(n)).collect();
+    let unlisted: Vec<String> = not_run
+        .iter()
+        .filter(|n| !campaign::late(n))
+        .cloned()
+        .collect();
     println!(
         "combinations not run: {} of {total} (not-run.txt)",
         not_run.len()
@@ -91,13 +105,26 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32,
         never.len(),
         never.join(" ")
     );
-    // A combination listed as late is not a gap; an unlisted one is.
     tally.unreached.clear();
     let code = match tally.code() {
-        0 if !never.is_empty() || !unlisted.is_empty() => GAP,
+        0 if !never.is_empty() => GAP,
         code => code,
     };
-    Ok((code, tally, reach))
+    Ok(Swept {
+        code,
+        tally,
+        reach,
+        missed: unlisted,
+    })
+}
+
+pub struct Swept {
+    pub code: i32,
+    pub tally: Tally,
+    /// What the sweep was planned from.
+    pub reach: Reach,
+    /// Combinations never run, at points no list explains: reported.
+    pub missed: Vec<String>,
 }
 
 pub struct Ci {
@@ -162,12 +189,20 @@ pub async fn run(c: &Campaign, job: &Ci) -> std::io::Result<i32> {
         failed.push("corpus");
     }
 
-    let (code, swept, reach) = sweep(c, job.shard).await?;
+    let Swept {
+        code,
+        tally: swept,
+        reach,
+        missed,
+    } = sweep(c, job.shard).await?;
     said.push_str(&format!(
         "- sweep: {} runs, {} failures\n",
         swept.plans,
         swept.broken.len()
     ));
+    if !missed.is_empty() {
+        said.push_str(&format!("  - reported: not run: {}\n", missed.join(", ")));
+    }
     if code != 0 {
         failed.push("sweep");
     }

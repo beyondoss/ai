@@ -22,6 +22,13 @@ pub(crate) struct Commit {
     /// The answer ends short of what there is to give.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) more: bool,
+    /// Lines a search left out, for their size, since the commit before: each is counted by one commit only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) skipped_long_lines: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Why a read ends with no more to give.

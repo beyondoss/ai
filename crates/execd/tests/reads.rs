@@ -1,0 +1,274 @@
+//! A read of output the disk never answers (`log.read`, held): what it holds, and what goes on. The places and
+//! the threads are `src/reads.rs`.
+//!
+//! ```sh
+//! cargo test -p beyond-execd --test reads
+//! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Execd;
+use support::http::post;
+use support::points::Points;
+use support::rest::{Rest, assert_error};
+use tokio::io::AsyncWriteExt as _;
+
+/// More than a ring holds in memory, so that reading it from the start reads the disk, and little enough that it
+/// is one read of it.
+const ONE_CHUNK: &str = "seq 1 14000";
+
+async fn job(a: SocketAddr, name: &str, script: &str) -> Value {
+    let body = json!({ "command": "sh", "args": ["-c", script],
+                       "job": { "op": "start", "scope": "s", "id": name, "name": name, "hold": false } });
+    let r = post(a, &[], &body).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    Value::Null
+}
+
+async fn state(a: SocketAddr, name: &str) -> String {
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "true", "job": { "op": "list", "scope": "s" } }),
+    )
+    .await;
+    let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+    rows.iter()
+        .find(|j| j["id"] == name)
+        .and_then(|j| j["state"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn ended(a: SocketAddr, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while state(a, name).await != "ended" {
+        assert!(Instant::now() < deadline, "{name} did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn logs(name: &str) -> String {
+    // Oldest first from the start of the ring: one read of the disk, and the rest is in memory.
+    format!("/v1/logs?scope=s&job={name}&limit=100")
+}
+
+async fn held(points: &Points, n: usize) {
+    points
+        .until("the reads to be held", |p| p.held("log.read") == n)
+        .await;
+}
+
+/// Start reading `name`'s output and hold the disk read it makes; every later read of the disk goes through.
+async fn hang(points: &Points, a: SocketAddr, name: &'static str) -> tokio::task::JoinHandle<()> {
+    // A running job's own follower reads its log too: once it has, only this read is left to arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    points.hold("log.read");
+    let read = tokio::spawn(async move {
+        let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
+    });
+    held(points, 1).await;
+    points.pass_new("log.read");
+    read
+}
+
+/// With one job's read hung: another job's output is read, a command runs, a running job is stopped, and the
+/// signal ends execd in its time (`mut_read_on_runtime_pool`: the runtime's end waits for the read).
+async fn goes_on_and_ends(signal: nix::sys::signal::Signal) -> (Execd, i32) {
+    let points = Points::new();
+    let mut execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    job(
+        a,
+        "hung",
+        &format!(
+            "{ONE_CHUNK}; echo $$ > {}; exec sleep 300",
+            pid_file.display()
+        ),
+    )
+    .await;
+    job(a, "other", ONE_CHUNK).await;
+    ended(a, "other").await;
+    job(a, "sleeper", "exec sleep 300").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pid_file.exists() || std::fs::read_to_string(&pid_file).unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let hung: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let read = hang(&points, a, "hung").await;
+    let rest = Rest::new(a, None);
+    let d = rest.call("GET", &logs("other"), &[], b"").await;
+    assert_eq!(d.status, 200);
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", "printf ok"] }),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let stop =
+        json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["sleeper"] } });
+    assert_eq!(post(a, &[], &stop).await.status, 200);
+    ended(a, "sleeper").await;
+    assert!(!read.is_finished(), "the held read answered");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
+        signal,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while execd.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "execd did not end with a read hung"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (execd, hung)
+}
+
+fn alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'))
+}
+
+#[tokio::test]
+async fn a_hung_read_stalls_no_one_else_and_sigterm_ends_the_jobs() {
+    let (_execd, hung) = goes_on_and_ends(nix::sys::signal::Signal::SIGTERM).await;
+    assert!(!alive(hung), "the job whose read hung was not killed");
+}
+
+#[tokio::test]
+async fn a_hung_read_stalls_no_one_else_and_sighup_ends_execd() {
+    let (_execd, hung) = goes_on_and_ends(nix::sys::signal::Signal::SIGHUP).await;
+    // Without a ledger a restart signals its jobs too (S3b); either way execd is gone.
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(hung),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+}
+
+/// With every place taken a read says so and keeps its position (`mut_read_no_place_bound`), and a caller that
+/// leaves while it waits never has its read begun.
+#[tokio::test]
+async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
+    let points = Points::new();
+    points.set("read.places", 1);
+    points.set("read.wait", 300);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    for name in ["first", "second"] {
+        job(a, name, ONE_CHUNK).await;
+        ended(a, name).await;
+    }
+    let rest = Rest::new(a, None);
+    // What one such read reads of the disk.
+    let before = points.count("log.read");
+    assert_eq!(rest.call("GET", &logs("first"), &[], b"").await.status, 200);
+    let one = points.count("log.read") - before;
+    let read = hang(&points, a, "first").await;
+    let before = points.count("log.read") - 1;
+    let refused = rest.call("GET", &logs("second"), &[], b"").await;
+    assert_error(&refused, 500, "internal_error");
+    assert!(
+        refused.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("try again"),
+        "{}",
+        refused.json()
+    );
+    // One that leaves while it waits for the place.
+    points.set("read.wait", 60_000);
+    let mut left = tokio::net::TcpStream::connect(a).await.unwrap();
+    let request = format!("GET {} HTTP/1.1\r\nHost: t\r\n\r\n", logs("second"));
+    left.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(left);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        points.count("log.read"),
+        before + 1,
+        "a read began with no place"
+    );
+    points.release("log.read");
+    read.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        points.count("log.read"),
+        before + one,
+        "the read its caller left was begun"
+    );
+    let again = rest.call("GET", &logs("second"), &[], b"").await;
+    assert_eq!(again.status, 200, "{}", again.json());
+}
+
+/// Every place held by a read the disk does not answer: a command runs, a running job is stopped, a further read
+/// fails after its wait (`mut_read_no_place_bound`), and `SIGTERM` still ends execd.
+#[tokio::test]
+async fn with_every_place_hung_the_rest_goes_on() {
+    let points = Points::new();
+    points.set("read.places", 2);
+    points.set("read.wait", 1000);
+    let mut execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    for name in ["first", "second", "third"] {
+        job(a, name, ONE_CHUNK).await;
+        ended(a, name).await;
+    }
+    job(a, "sleeper", "exec sleep 300").await;
+    points.hold("log.read");
+    let hung = ["first", "second"].map(|name| {
+        tokio::spawn(async move {
+            let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
+        })
+    });
+    held(&points, 2).await;
+    points.pass_new("log.read");
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", "printf ok"] }),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let stop =
+        json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["sleeper"] } });
+    assert_eq!(post(a, &[], &stop).await.status, 200);
+    ended(a, "sleeper").await;
+    let asked = Instant::now();
+    let refused = Rest::new(a, None)
+        .call("GET", &logs("third"), &[], b"")
+        .await;
+    assert_error(&refused, 500, "internal_error");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(1000),
+        "refused without waiting"
+    );
+    assert!(
+        hung.iter().all(|h| !h.is_finished()),
+        "a held read answered"
+    );
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while execd.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "execd did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

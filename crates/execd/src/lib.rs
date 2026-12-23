@@ -55,6 +55,7 @@ pub mod log;
 mod notify;
 mod pipes;
 mod proc;
+mod reads;
 mod refused;
 mod rest;
 // The stores the one log replaced: nothing calls them, and they go once `jobs/logs` has settled.
@@ -726,7 +727,7 @@ pub struct LogsQuery {
     pub cursor: Option<String>,
     /// At most this many lines.
     pub limit: Option<u64>,
-    /// The newest this many lines (1 to 10000; fewer if their text passes 1 MiB), then a cursor that continues
+    /// The newest this many lines (1 to 10000; fewer if their entries would pass about 1 MiB as written), then a cursor that continues
     /// after them. Not with `cursor` or `limit`.
     pub tail: Option<u64>,
     /// Only entries from this time, included: `30s`, `10m`, `2h`, `7d` ago, or RFC 3339.

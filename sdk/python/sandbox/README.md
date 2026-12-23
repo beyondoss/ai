@@ -222,6 +222,44 @@ compiler pinned in `crates/job-client-ffi/toolchain`. A library older than its s
 - A job mark is 1 to 32 hex digits.
 - The wheel is platform-specific and there is no sdist.
 
+## Logs
+
+`sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `since`,
+`until`, `tail`, `limit` (lines in all), `context`, `follow` and `all_scopes`. Without `follow` it reads to the end.
+With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
+ends once that time has passed; `close()`, `with`, or
+dropping the loop's iterator closes it. `logs.cursor` covers what you were given: keep it and pass it back as `cursor`,
+with the same filters. It moves once per batch, so stopping inside a batch gives that batch again. A refusal (`409`,
+`cursor_query_mismatch`) is raised, never answered by starting over. A bad `query` raises
+`InvalidQueryError`, whose `at` (when the sandbox is sure) is the index into your string where it goes wrong. A `tail`
+is read whole before the first entry: past about 4 MiB it gives the newest lines, sets `truncated`, and `before` reads
+the older ones. Searches run one at a time in a
+sandbox: a busy one is waited for (`busy_timeout_ms`, default 30 s) and only then raised, as `SearchBusyError`.
+`skipped_long_lines` counts the lines over 1 MiB a `query` left out. `AsyncSandbox.logs()` is the same, with
+`async for`.
+
+```python
+# Watch for trouble, with crashes in place.
+with sb.logs(query="level:>=warn", since="10m", follow=True) as logs:
+    for e in logs:
+        if e.type == "line":
+            print(e.job, e.line)
+        elif e.type == "exited":
+            print(e.job, "stopped with", e.code)
+
+# The newest 200 lines of two programs.
+for e in sb.logs(job=["api", "worker"], tail=200):
+    if e.type == "line":
+        print(e.line)
+
+# Read what is new since last time.
+logs = sb.logs(cursor=load())
+for e in logs:
+    handle(e)
+save(logs.cursor)
+```
+
 ## Authentication
 
 `token` is a string, or a function that returns one. The function is called on first use and once

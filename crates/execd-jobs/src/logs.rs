@@ -22,6 +22,7 @@
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`long_part`] | a search leaves out a line over the cap and counts it once |
 //! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
 //! | [`context_step`], [`context_keeps`] | which lines around a match are given, each once, and what the held lines may take |
@@ -646,8 +647,8 @@ pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
 // The tail: where a read of the newest lines starts.
 // ---------------------------------------------------------------------------------------------
 
-/// The most line text a tail answers, in bytes. Far above a part of a long line, so the newest line is always
-/// kept.
+/// The most a tail's entries take, in bytes as they are written. Far above a part of a long line, even one written
+/// as escapes (six bytes a byte), so the newest line is always kept.
 pub const TAIL_BYTES: u64 = 1_048_576;
 
 /// LG12, LG12-live: whether a tail of `n` holds a line that `after` newer lines follow, `bytes` being its text
@@ -894,16 +895,23 @@ pub open spec fn holders(runs: u64) -> int {
     if runs == 0 { 1 } else if runs > LOADED_MAX { LOADED_MAX as int } else { runs as int }
 }
 
+/// The pieces `readers` reads over `runs` runs may hold at once.
+pub open spec fn pieces_held(readers: u64, runs: u64) -> int {
+    (if readers == 0 { 1 } else { readers as int }) * holders(runs)
+}
+
 /// LG41: how much one ring read takes, for one of `readers` reads (at least one) over `runs` runs. A read alone
 /// over up to `LOADED_POOL / PIECE_MAX` runs takes [`PIECE_MAX`].
 ///
-/// - LG41: above [`PIECE_MIN`], what every reader may hold at once, `readers` times its runs times a piece, is
-///   within the pool.
+/// - LG41: what every reader may hold at once, `readers` times its runs times a piece, is within the pool, or,
+///   where the pool cannot give each the least piece, `readers` times runs times [`PIECE_MIN`]: 8 MiB for 64 reads
+///   of 32 runs.
 /// - LG41-live: it is never less than [`PIECE_MIN`], so every read gets on.
 pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
     ensures
         PIECE_MIN <= r <= PIECE_MAX,
-        r > PIECE_MIN ==> r as int * ((if readers == 0 { 1 } else { readers as int }) * holders(runs)) <= pool,
+        r as int * pieces_held(readers, runs) <= pool || r as int * pieces_held(readers, runs)
+            == PIECE_MIN as int * pieces_held(readers, runs),
 {
     if cfg!(feature = "mut_read_piece_whole") {
         return PIECE_MAX;
@@ -943,6 +951,26 @@ pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
 }
 
 // ---------------------------------------------------------------------------------------------
+// The rest of a cut line.
+// ---------------------------------------------------------------------------------------------
+
+/// LG39, LG39-live: what a cursor keeps of a stream inside the rest of a cut line, `began` being where it began
+/// to skip, `read` how far the reader has read, and `seen` whether a byte of the rest was met: a place, and
+/// `seen`. Every byte of the stream before `read` was looked at and ends no line, so none is read again. A
+/// reader that goes on from there meets none of those bytes, so it must be told there is a rest: one that has
+/// met none and is caught up takes what comes next for a whole line.
+pub fn fragment_resume(began: u64, read: u64, seen: bool) -> (r: (u64, bool))
+    ensures
+        r.0 >= began && r.0 >= read,
+        r.0 == began || r.0 == read,
+        r.1 == seen,
+{
+    let at = if cfg!(feature = "mut_fragment_read_again") || began > read { began } else { read };
+    let seen = !cfg!(feature = "mut_fragment_forgets_seen") && seen;
+    (at, seen)
+}
+
+// ---------------------------------------------------------------------------------------------
 // A loss not yet told.
 // ---------------------------------------------------------------------------------------------
 
@@ -962,6 +990,32 @@ pub fn cursor_before_loss(at: u64, lost: Option<u64>) -> (r: u64)
         Some(from) if from < at => from,
         _ => at,
     }
+}
+
+/// LG38, LG38-live: where a loss ends for a reader: the first byte after it of any line it has seen, `closed`
+/// being the line that ended first and `out` and `err` the lines of each stream still open. A line that began
+/// earlier may end later; were the gap entered at the one that ended, the earlier one would sort before it
+/// and be given ahead of its gap.
+pub fn gap_upto(closed: u64, out: Option<u64>, err: Option<u64>) -> (r: u64)
+    ensures
+        r <= closed,
+        out matches Some(o) ==> r <= o,
+        err matches Some(e) ==> r <= e,
+        r == closed || out == Some(r) || err == Some(r),
+{
+    if cfg!(feature = "mut_gap_at_the_first_line_closed") {
+        return closed;
+    }
+    let mut r = closed;
+    match out {
+        Some(o) if o < r => r = o,
+        _ => {},
+    }
+    match err {
+        Some(e) if e < r => r = e,
+        _ => {},
+    }
+    r
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1037,7 +1091,7 @@ pub enum LineIs {
     Whole,
     /// It may still grow: a search gives none of it yet.
     Unfinished,
-    /// Past [`LINE_MAX`]: not searched, and given saying so.
+    /// Past [`LINE_MAX`]: not searched ([`long_part`]).
     TooLong,
 }
 
@@ -1059,6 +1113,38 @@ pub fn line_is(len: u64, ended: bool) -> (r: LineIs)
     }
 }
 
+/// What a read does with a part of a line longer than a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongPart {
+    /// It goes on as any part does.
+    Read,
+    /// The line is over the cap and searched for: this part stands for it, and the line is counted.
+    Count,
+    /// The rest of a line already counted.
+    Drop,
+}
+
+/// LG42: what a read does with a part of a long line. `searching`: it has a query. `too_long`: the line is past
+/// [`LINE_MAX`]. `first`: the part begins the line.
+///
+/// - LG42: a read with no query leaves nothing out.
+/// - LG42: a search leaves out a line over the cap, and counts it at its first part only, so at most once.
+/// - LG42-live: and does count it there: nothing is left out uncounted.
+pub fn long_part(searching: bool, too_long: bool, first: bool) -> (r: LongPart)
+    ensures
+        r == LongPart::Read <==> !(searching && too_long),
+        r == LongPart::Count <==> (searching && too_long && first),
+        r == LongPart::Drop <==> (searching && too_long && !first),
+{
+    if !(searching && too_long) {
+        LongPart::Read
+    } else if first && !cfg!(feature = "mut_long_line_silent") {
+        LongPart::Count
+    } else {
+        LongPart::Drop
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // A search's time budget.
 // ---------------------------------------------------------------------------------------------
@@ -1068,6 +1154,9 @@ pub fn line_is(len: u64, ended: bool) -> (r: LineIs)
 /// asking again does not do the same work again. `dropped`: a finished run read part of the way does not fit
 /// in the cursor ([`cursor_lists`]), so it would be read from its start again. `rescanning`: a run
 /// resumed from the mark is still in the part the mark says was given, which no cursor can name.
+///
+/// A tail's backwards scan has neither `dropped` nor `rescanning`, and passes `false` for both: what it gives is a
+/// `before`, which names no finished run to leave out, and going back reads no range twice.
 ///
 /// - LG29: it never stops without progress or over progress a cursor cannot keep, so repeating always ends.
 /// - LG29-live: with the budget spent and none of those in the way, it stops.

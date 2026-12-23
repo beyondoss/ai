@@ -27,7 +27,11 @@ const EXIT_GIVEN: u64 = 4;
 /// Held lines of a stream were let go of for their size (stdout, stderr).
 const SHORT_OUT: u64 = 8;
 const SHORT_ERR: u64 = 16;
-/// Where in the flags the context lines owed on each stream are.
+/// Some of a skipped line's rest was met (stdout, stderr).
+const SEEN_OUT: u64 = 32;
+const SEEN_ERR: u64 = 64;
+/// Where in the flags the context lines owed on each stream are: shifts, not flag values, so the counts sit in
+/// bits 8-15 and 16-23, above the flags.
 const OWED: [u32; 2] = [8, 16];
 
 /// Where a cursor leaves a run that something was read of, per stream (stdout, stderr).
@@ -39,6 +43,8 @@ pub(super) struct Left {
     pub(super) line: [u64; 2],
     /// `at` is inside a line being skipped, whose gap was told.
     pub(super) skip: [bool; 2],
+    /// Some of that line's rest was met.
+    pub(super) seen: [bool; 2],
     pub(super) exited: bool,
     /// Context lines were let go of for their size.
     pub(super) short: [bool; 2],
@@ -70,6 +76,8 @@ impl Named {
             let flags = [
                 (l.skip[0], CUT_OUT),
                 (l.skip[1], CUT_ERR),
+                (l.seen[0], SEEN_OUT),
+                (l.seen[1], SEEN_ERR),
                 (l.exited, EXIT_GIVEN),
                 (l.short[0], SHORT_OUT),
                 (l.short[1], SHORT_ERR),
@@ -125,6 +133,7 @@ impl Named {
                 _ => at,
             },
             skip: [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0),
+            seen: [SEEN_OUT, SEEN_ERR].map(|bit| flags & bit != 0),
             exited: flags & EXIT_GIVEN != 0,
             short: [SHORT_OUT, SHORT_ERR].map(|bit| flags & bit != 0),
             owed: OWED.map(|shift| flags >> shift & 0xff),
