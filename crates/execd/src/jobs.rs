@@ -4461,7 +4461,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                     .then(|| output.spool.as_ref().map(Spool::access))
                     .flatten()
                     .and_then(|dir| pipes::lost_left(&dir));
-                job.out_end = output::lost_end(stated, job.out_end);
+                // Nothing has moved it past the log's end yet: no row saved one.
+                let log_end = job.out_end;
+                output::tell_loss(&mut job, stated, log_end);
             }
         }
         if job.end_ns == 0 && job.k.ended() {

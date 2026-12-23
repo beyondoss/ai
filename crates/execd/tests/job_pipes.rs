@@ -822,3 +822,32 @@ async fn stderr_left_to_gather_is_not_passed_by_stdout_at_the_end() {
         assert_eq!(output(a, &id).await, expected, "run {run}");
     }
 }
+
+/// A gathered pipe is read again about 200 us later, not a millisecond: what `epoll_wait` rounds a wait up to.
+/// Each record is one read, and says when. The limit is generous: the median gap of a flood of small writes is
+/// some 200 us with the keeper's timer, and over 1 ms without.
+#[tokio::test]
+async fn a_gathered_pipe_is_read_again_within_a_fraction_of_a_millisecond() {
+    use execd::log::read::{Item, Reader};
+    let jobs = tempfile::tempdir().unwrap();
+    let execd = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let script = "i=0; while [ $i -lt 30000 ]; do echo a line of output; i=$((i+1)); done";
+    start(a, "g", script).await;
+    ended(a, "g").await;
+    let log_dir = find(jobs.path(), "log").expect("a log");
+    let mut reader = Reader::new();
+    let mut log = reader.open(&log_dir, || Ok(None)).unwrap();
+    let mut read = log.read(0);
+    let mut times = Vec::new();
+    while let Some(item) = read.next().unwrap() {
+        if let Item::Data { time, .. } = item {
+            times.push(time);
+        }
+    }
+    let mut gaps: Vec<u64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() > 50, "{} reads", times.len());
+    gaps.sort_unstable();
+    let median = gaps[gaps.len() / 2];
+    assert!(median < 700, "reads {median} us apart");
+}

@@ -743,7 +743,7 @@ openssl-probe = "0.1"
 # client is built (`rustls-no-provider` has no default).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # `FIONREAD`: how many bytes a pipe holds, as a safe call.
-rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "process", "event", "stdio", "net", "fs", "pipe"] }
+rustix = { version = "1", default-features = false, features = ["std", "pty", "termios", "process", "event", "stdio", "net", "fs", "pipe", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde.workspace = true
 serde_json.workspace = true

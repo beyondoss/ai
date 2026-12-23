@@ -67,6 +67,9 @@ use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
 };
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
+};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -408,6 +411,7 @@ struct Server {
 const LISTENER: u64 = 0;
 const PIPE: u64 = 1 << 63;
 const SIGNALS: u64 = 1 << 62;
+const TIMER: u64 = 1 << 61;
 
 impl Server {
     fn watch(&self, fd: BorrowedFd<'_>, data: u64) -> io::Result<()> {
@@ -899,22 +903,33 @@ fn serve(
     s.watch(first.as_fd(), s.next)?;
     s.conns.insert(s.next, first);
 
+    // A gathering's wait is shorter than the milliseconds `epoll_wait` takes: a timer of the keeper's own,
+    // set for the pipe that is due first.
+    let timer = timerfd_create(
+        TimerfdClockId::Monotonic,
+        TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+    )?;
+    epoll::add(
+        &s.poll,
+        &timer,
+        epoll::EventData::new_u64(TIMER),
+        epoll::EventFlags::IN,
+    )?;
+    let mut set_for = None;
     let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
     while !s.over() {
         let held = s.jobs.values().any(Job::blocked);
-        let due = s
-            .due()
-            .map(|at| at.saturating_duration_since(Instant::now()));
-        let timeout = [held.then_some(RETRY), due]
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|wait| rustix::event::Timespec {
-                tv_sec: 0,
-                // Under a second: a retry's or a gathering's.
-                tv_nsec: wait.subsec_nanos().into(),
-            });
+        let due = s.due();
+        if due != set_for {
+            set_timer(&timer, due)?;
+            set_for = due;
+        }
+        let timeout = held.then(|| rustix::event::Timespec {
+            tv_sec: 0,
+            // Under a second.
+            tv_nsec: RETRY.subsec_nanos().into(),
+        });
         events.clear();
         match epoll::wait(
             &s.poll,
@@ -926,7 +941,11 @@ fn serve(
         }
         for e in &events {
             let data = e.data.u64();
-            if data == LISTENER {
+            if data == TIMER {
+                // Fired: it is set again for the next that waits.
+                let _ = rustix::io::read(&timer, &mut [0u8; 8]);
+                set_for = None;
+            } else if data == LISTENER {
                 if let Ok(c) = rustix::net::accept_with(&listener, SocketFlags::CLOEXEC)
                     && admitted(c.as_fd())
                 {
@@ -964,6 +983,28 @@ fn serve(
             rustix::fs::unlinkat(&base, &name, rustix::fs::AtFlags::empty())
         });
     }
+    Ok(())
+}
+
+/// Fire `timer` at `at`, or never.
+fn set_timer(timer: &OwnedFd, at: Option<Instant>) -> io::Result<()> {
+    // A wait of nothing disarms a timer, so one already due is a nanosecond off.
+    let wait = at.map_or(Duration::ZERO, |at| {
+        at.saturating_duration_since(Instant::now())
+            .max(Duration::from_nanos(1))
+    });
+    let zero = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let value = Itimerspec {
+        it_interval: zero,
+        it_value: rustix::time::Timespec {
+            tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: wait.subsec_nanos().into(),
+        },
+    };
+    timerfd_settime(timer, TimerfdTimerFlags::empty(), &value)?;
     Ok(())
 }
 

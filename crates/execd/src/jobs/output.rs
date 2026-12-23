@@ -523,11 +523,20 @@ pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> bool {
 
 /// Where an ended job's output ends, given where its log does and what was lost: a keeper's verdict that
 /// says further decides, and a loss it gives no end for is of unknown size, one byte. Never a clean end.
-pub(crate) fn lost_end(stated: Option<u64>, log_end: u64) -> u64 {
-    match stated {
+///
+/// **The one place a loss moves an end**, from the log's and never from the end already told: however often it
+/// is applied, at this start or the next, an end once told stays where it is.
+pub(crate) fn tell_loss(j: &mut Job, stated: Option<u64>, log_end: u64) {
+    let end = match stated {
         Some(end) if end > log_end => end,
         _ => log_end.saturating_add(1),
-    }
+    };
+    j.out_end = j.out_end.max(end);
+    crate::log_error!(
+        "a job's output is incomplete mark={} lost_bytes={}: readers see a gap",
+        j.mark,
+        j.out_end - log_end
+    );
 }
 
 /// The job's processes are gone and its keeper has answered: publish where its output ends, once and for good.
@@ -578,13 +587,7 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
         }
         publish(&mut j, &look);
         if lost {
-            let had = j.out_end;
-            j.out_end = lost_end(stated, had);
-            crate::log_error!(
-                "a job's output is incomplete mark={} lost_bytes={}: readers see a gap",
-                j.mark,
-                j.out_end - had
-            );
+            tell_loss(&mut j, stated, look.end);
         }
     }
     ctx.jobs.bump_output();

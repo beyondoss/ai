@@ -1390,3 +1390,45 @@ async fn a_restart_that_cannot_open_the_chunks_for_writing_keeps_them() {
     assert_eq!((from, end), (0, want.len() as u64), "{}", second.log());
     assert!(data == want.as_bytes(), "kept output changed");
 }
+
+/// An end once told never moves. A job lost with its keeper while no execd ran has its loss said by the
+/// restart that finds it, and said the same by every one after: a client that read up to the loss goes on from
+/// its place each time.
+#[tokio::test]
+async fn a_loss_found_by_a_restart_is_the_same_at_every_one_after() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "printf 0123456789; exec sleep 300").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_at(a, "j", 0).await.1.len() < 10 {
+        assert!(Instant::now() < deadline, "nothing was printed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let keeper: i32 = keeper_of(&execd).parse().unwrap();
+    crash(&mut execd);
+    for p in [keeper, i32::try_from(pid).unwrap()] {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    }
+    for restart in 1..=2 {
+        let mut execd = Execd::start(&settings, &[]);
+        let a = SocketAddr::V4(execd.addr);
+        until(a, "j", "ended").await;
+        // The loss is of unknown size: one byte past the last the log holds.
+        for _ in 0..3 {
+            let (from, data, end) = read_at(a, "j", 0).await;
+            assert_eq!(
+                (from, data.as_slice(), end),
+                (0, &b"0123456789"[..], 11),
+                "restart {restart}"
+            );
+            let (from, data, end) = read_at(a, "j", 10).await;
+            assert_eq!((from, data.len(), end), (11, 0, 11), "restart {restart}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        crash(&mut execd);
+    }
+}
