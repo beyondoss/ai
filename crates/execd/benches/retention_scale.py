@@ -106,7 +106,7 @@ def ledger(size):
         r["at"] = now - 2 * 86400 if i < size // 2 else now - 60
         r["started"] = r["at"] - 1
         out.append(r)
-    return {"version": 1, "jobs": out}
+    return {"version": 2, "table": 1, "jobs": out}
 
 
 def start(root, size, extra):

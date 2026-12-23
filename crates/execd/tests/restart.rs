@@ -1020,9 +1020,9 @@ async fn a_ledger_of_another_version_stops_the_start_and_keeps_the_jobs() {
         let path = s.join(name);
         // The first member of the file, and of the log's header line; the log's records are binary.
         let ours = std::fs::read(&path).unwrap();
-        let v1 = b"{\"version\":1";
-        assert!(ours.starts_with(v1), "{name} names no version");
-        let newer = [b"{\"version\":2", &ours[v1.len()..]].concat();
+        let member = b"{\"version\":";
+        assert!(ours.starts_with(member), "{name} names no version");
+        let newer = [member, b"9".as_slice(), &ours[member.len()..]].concat();
         std::fs::write(&path, &newer).unwrap();
 
         let mut next = std::process::Command::new(env!("CARGO_BIN_EXE_execd"))
