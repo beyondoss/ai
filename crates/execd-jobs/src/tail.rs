@@ -1,8 +1,8 @@
 //! Where a job's tail drains: on the shared writer pool, or on a hot lane, a thread of its own that holds a
 //! disk-writer permit while a reader is attached and wakes with no pool hop and no permit wait. The decisions
-//! are pure functions; `execd::jobs` (`Tailing`) calls them (`tests/faults.rs` goes red
-//! under the `mut_tail_lane_*` features). What the
-//! properties say is in `README.md` (TR1 to TR3).
+//! are pure functions; `execd::jobs` (`Tailing`) calls them (`tests/faults.rs` goes red under the
+//! `mut_tail_lane_*` features). What the properties say is in `README.md` (TR1 to TR3, and TR7 for when read
+//! bytes are given back).
 
 use vstd::prelude::*;
 
@@ -96,6 +96,34 @@ pub fn lost_bytes(len: Option<u64>, off: u64) -> (r: u64)
     match len {
         None => 1,
         Some(l) => if l > off { l - off } else { 0 },
+    }
+}
+
+/// Free bytes on the spool's filesystem below which nothing is put off: more than all the batches that run at once
+/// (`execd::DISK_WRITERS`, at a few MiB each) can hold back.
+pub const RECLAIM_ROOM: u64 = 134_217_728;
+
+/// TR7: whether what a tail has read (the spool's prefix, the ring's evicted chunks) is returned to the
+/// filesystem now, or left for the end of the batch. Returning is a hole punch, which writes the range to disk
+/// first: once for a batch's range costs far less than once a piece. `free`: the filesystem's free bytes, `None`
+/// when it cannot say.
+///
+/// - TR7: with less than [`RECLAIM_ROOM`] free, or unknown, nothing is put off, so a chunk is never refused for
+///   room that a punch would have made.
+/// - TR8 (TR7's liveness partner): at the end of a batch it is always now, so nothing read stays held past it.
+pub fn reclaim_now(batch_over: bool, free: Option<u64>) -> (r: bool)
+    ensures
+        r <==> (batch_over || free is None || free->Some_0 < RECLAIM_ROOM),
+{
+    if cfg!(feature = "mut_reclaim_ignores_room") {
+        return batch_over;
+    }
+    if cfg!(feature = "mut_reclaim_never") {
+        return false;
+    }
+    match free {
+        None => true,
+        Some(f) => batch_over || f < RECLAIM_ROOM,
     }
 }
 

@@ -113,6 +113,24 @@ pub enum Predicate {
     /// Inside both ends; at least one is there. A value of another kind than an end never is.
     #[non_exhaustive]
     Range { low: Option<End>, high: Option<End> },
+    /// `word~`: some word of the value within `distance` edits of `word` (a character added,
+    /// dropped or changed, or two neighbours swapped, each one edit). A word is a longest run of
+    /// letters, digits and `_`; compare in any case (simple folding, as elsewhere).
+    #[non_exhaustive]
+    Fuzzy {
+        /// Folded to one case.
+        word: String,
+        distance: u8,
+    },
+    /// `"a b"~3`: these words of the value, near each other. Give each word a place of its own in
+    /// the value's words and subtract its place here: the largest result is at most `slop` above
+    /// the smallest.
+    #[non_exhaustive]
+    Near {
+        /// Folded to one case, never empty.
+        words: Vec<String>,
+        slop: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +204,14 @@ fn predicate(pred: &Pred) -> Predicate {
             pieces: pieces.clone(),
             whole: true,
             number: *number,
+        },
+        Pred::Fuzzy(fuzzy) => Predicate::Fuzzy {
+            word: fuzzy.word.clone(),
+            distance: fuzzy.distance,
+        },
+        Pred::Near(words, slop) => Predicate::Near {
+            words: words.clone(),
+            slop: *slop,
         },
         Pred::Range(low, high) => Predicate::Range {
             low: low.as_ref().map(end),

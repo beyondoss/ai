@@ -25,6 +25,8 @@ mut_read_gives_up_running = [
 mut_read_never_gives_up = [
   "beyond-execd-jobs/mut_read_never_gives_up",
 ] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
+mut_reclaim_ignores_room = ["beyond-execd-jobs/mut_reclaim_ignores_room"]
+mut_reclaim_never = ["beyond-execd-jobs/mut_reclaim_never"]
 mut_read_error_is_eof = [
   "beyond-execd-jobs/mut_read_error_is_eof",
 ] # a spool that cannot be read lost nothing: its error is the end of the file (TR6)

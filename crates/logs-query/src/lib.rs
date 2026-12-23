@@ -11,6 +11,7 @@ mod parse;
 mod record;
 mod value;
 mod view;
+mod words;
 
 pub use agg::{
     AggError, AggRequest, AggResult, Aggregator, Calculation, Capped, MAX_BREAKDOWNS, MAX_BUCKETS,
