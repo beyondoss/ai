@@ -624,9 +624,10 @@ impl Src {
                 cursor_resume(self.at, bounds(&j).0, bounds(&j).1),
                 Cursor::Next(_)
             );
-            if !behind && self.at >= j.out_end && !(self.fin.is_none() && j.k.ended()) {
-                drop(j);
-                self.caught_up();
+            // A stream skipping with no byte met is asked of the ring first ([`Src::caught_up`]).
+            let unsure = (0..2).any(|s| self.skip[s] && !self.saw[s]);
+            let idle = self.at >= j.out_end && !(self.fin.is_none() && j.k.ended());
+            if idle && !behind && !unsure {
                 return Ok(false);
             }
             if !behind && self.at >= self.until && self.at < j.out_end {
@@ -677,7 +678,7 @@ impl Src {
             }
         }
         if self.at >= end {
-            self.caught_up();
+            self.caught_up(&out);
         }
         if self.at >= end && self.fin.is_none() {
             let done = {
@@ -804,7 +805,15 @@ impl Src {
                 (hi, from, first) = (at, [at; 2], false);
                 done = [!w.stream[0], !w.stream[1]];
             }
-            if hi <= base || done == [true; 2] {
+            if done == [true; 2] {
+                break;
+            }
+            if hi <= base {
+                // Nothing held ended a line of a stream still looked for. If what is held of that stream begins
+                // inside a line, no place here is a line's start: read the run from the start, which drops it.
+                if (0..2).any(|s| !done[s] && !out.begins_line(s)) {
+                    return Ok(());
+                }
                 break;
             }
             let lo = ((hi - 1) / CHUNK as u64 * CHUNK as u64).max(base);
@@ -849,11 +858,12 @@ impl Src {
         Ok(())
     }
 
-    /// Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the ring
-    /// holds nothing of it): what it writes next is a whole line, and its cursor is where the reader is.
-    pub(super) fn caught_up(&mut self) {
+    /// Caught up, and a stream that has shown no byte since the eviction, and whose last byte ended a line, has no
+    /// fragment to drop: what it writes next is a whole line, and its cursor is where the reader is. One inside a
+    /// line still has the rest of it to drop, whenever it is written.
+    pub(super) fn caught_up(&mut self, out: &Output) {
         for s in 0..2 {
-            if self.skip[s] && !self.saw[s] {
+            if self.skip[s] && !self.saw[s] && !out.ends_mid_line(s) {
                 self.skip[s] = false;
             }
         }

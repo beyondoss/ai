@@ -1013,17 +1013,16 @@ async fn read_through(
 }
 
 /// The lines among `entries`, each as its job, stream, offset and length, sorted.
-fn lines_given(entries: &[Value]) -> Vec<(usize, bool, u64, usize)> {
+fn lines_given(entries: &[Value]) -> Vec<(usize, bool, u64, String)> {
     let mut lines: Vec<_> = entries
         .iter()
         .filter(|e| e["type"] == "line")
         .map(|e| {
-            let line = e["line"].as_str().unwrap();
             (
                 name_of(e),
                 e["stream"] == "stderr",
                 e["offset"].as_u64().unwrap(),
-                line.len(),
+                e["line"].as_str().unwrap().to_owned(),
             )
         })
         .collect();
@@ -1037,6 +1036,7 @@ fn lines_given(entries: &[Value]) -> Vec<(usize, bool, u64, usize)> {
 /// done, they are the lines one answer gives.
 #[tokio::test]
 async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
+    let mut laps = 0;
     for seed in 0..40u64 {
         let ctx = ctx();
         let dir = tempfile::tempdir().unwrap();
@@ -1064,7 +1064,13 @@ async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
                     }
                     clock += [0, 0, 2_000_000][rng.below(3) as usize];
                     let mut text = String::new();
-                    for _ in 0..=rng.below(6) {
+                    // Where the rings drop output, a write now and then is long enough to fill a chunk or more.
+                    let long = keep < 64 << 20 && rng.below(6) == 0;
+                    for _ in 0..=if long {
+                        500 + rng.below(2000)
+                    } else {
+                        rng.below(6)
+                    } {
                         n += 1;
                         text.push_str(&format!("{n}-{}", "x".repeat(rng.below(60) as usize)));
                         if rng.below(5) != 0 {
@@ -1103,18 +1109,19 @@ async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
         for (i, job) in jobs.iter().enumerate() {
             let lapped = locked(&job.cell).out_base > 0;
             for stderr in [false, true] {
-                let mine: Vec<(u64, usize)> = had
+                let mine: Vec<(u64, &str)> = had
                     .iter()
                     .filter(|l| l.0 == i && l.1 == stderr)
-                    .map(|l| (l.2, l.3))
+                    .map(|l| (l.2, l.3.as_str()))
                     .collect();
-                let mut want: Vec<(u64, usize)> = job
+                let mut want: Vec<(u64, &str)> = job
                     .lines
                     .iter()
                     .filter(|l| l.2 == stderr && l.3.contains('7'))
-                    .map(|l| (l.1, l.3.len()))
+                    .map(|l| (l.1, l.3.as_str()))
                     .collect();
                 want.sort_unstable();
+                laps += usize::from(lapped);
                 if lapped {
                     let mut once = mine.clone();
                     once.dedup();
@@ -1146,6 +1153,7 @@ async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
             );
         }
     }
+    assert!(laps > 0, "no run dropped output");
 }
 
 /// LG29, LG43: a thousand runs that wrote side by side and ended, and a search that matches nothing: it ends, on a
@@ -2247,4 +2255,104 @@ fn a_tail_never_counts_an_entry_short() {
             }
         }
     }
+}
+
+/// LG25: a stream with no byte between the ring's first and the place a time is sought to, and whose first byte
+/// held is inside a line, gives that line's end as no line: neither to a `since` read nor to a run read on by the
+/// mark. The other stream's writes are all the index has there, as when one pipe is read far behind the other.
+#[tokio::test]
+async fn a_stream_silent_up_to_the_sought_place_gives_no_end_of_a_cut_line() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start_keeping(&ctx, 0, 1_000_000_000, dir.path(), 128 << 10);
+    let line = |i: u64| format!("{i:09} {}\n", "x".repeat(89));
+    let mut ns = 2_000_000_000;
+    let mut write = |j: &mut Modelled, text: &str, stderr: bool| {
+        ns += 2_000_000;
+        j.write(text, stderr, ns);
+        ns
+    };
+    // Stdout up to 36 bytes short of the first chunk's end, then a line cut there.
+    for i in 0..655 {
+        write(&mut j, &line(i), false);
+    }
+    write(&mut j, &line(655)[..36], false);
+    // Stderr alone from the chunk's end on; the time sought is that of one of its lines.
+    let mut mark = 0;
+    for i in 0..100 {
+        let at = write(&mut j, &line(i), true);
+        if i == 50 {
+            mark = at;
+        }
+    }
+    write(&mut j, &line(655)[36..], false);
+    let mut i = 0;
+    while locked(&j.cell).out_base == 0 {
+        write(&mut j, &line(656 + i), false);
+        i += 1;
+    }
+    let end_ns = write(&mut j, "last\n", false);
+    j.end(end_ns + 1);
+    assert_eq!(locked(&j.cell).out_base, 64 << 10);
+    let want = |from: u64| {
+        let mut want: Vec<_> = j
+            .lines
+            .iter()
+            .filter(|l| l.0 >= from && l.1 >= 64 << 10)
+            .map(|l| (0, l.2, l.1, l.3.clone()))
+            .collect();
+        want.sort_unstable();
+        want
+    };
+    let since = crate::LogsQuery {
+        since: Some(times::rfc3339(mark)),
+        ..Default::default()
+    };
+    let got = ask(&ctx, since).await.entries;
+    assert_eq!(lines_given(&got), want(mark), "since");
+    let query = crate::LogsQuery::default();
+    let asked = naming_no_run(&ctx, &query, (mark, j.born), j.born);
+    let (got, _) = read_through(&ctx, &query, Some(asked), None, "by the mark").await;
+    // The line at the mark's time sorts after it: it is given.
+    assert_eq!(lines_given(&got), want(mark), "by the mark");
+}
+
+/// LG5, LG38: a follower that lost a stream inside a line still being written, and is caught up with none of it
+/// held, gives the rest of that line, written later, as no line.
+#[tokio::test]
+async fn a_cut_line_written_on_after_a_follower_caught_up_is_not_given() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start_keeping(&ctx, 0, 1_000_000_000, dir.path(), 128 << 10);
+    let line = |i: u64| format!("{i:09} {}\n", "x".repeat(89));
+    let mut ns = 2_000_000_000;
+    let mut write = |j: &mut Modelled, text: &str, stderr: bool| {
+        ns += 2_000_000;
+        j.write(text, stderr, ns);
+    };
+    let query = crate::LogsQuery::default();
+    let first = ask(&ctx, query.clone()).await;
+    for i in 0..655 {
+        write(&mut j, &line(i), false);
+    }
+    write(&mut j, &line(655)[..36], false);
+    let mut i = 0;
+    while locked(&j.cell).out_base == 0 {
+        write(&mut j, &line(i), true);
+        i += 1;
+    }
+    let next = |cursor| crate::LogsQuery {
+        cursor,
+        ..Default::default()
+    };
+    let lapped = ask(&ctx, next(first.cursor)).await;
+    write(&mut j, &line(655)[36..], false);
+    write(&mut j, "after\n", false);
+    let got = ask(&ctx, next(lapped.cursor)).await.entries;
+    let given: Vec<&str> = got
+        .iter()
+        .filter(|e| e["type"] == "line")
+        .map(|e| e["line"].as_str().unwrap())
+        .collect();
+    assert_eq!(given, ["after"]);
 }
