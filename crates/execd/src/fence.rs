@@ -438,6 +438,7 @@ impl Fence {
         self.kill();
         // Gone at once, the usual case.
         if remove(&self.dir).is_ok() {
+            remove_left();
             return;
         }
         // The kill is asynchronous: a directory with a dying member is busy for a moment.
@@ -472,6 +473,23 @@ static REMOVING: AtomicUsize = AtomicUsize::new(0);
 const REMOVE_EVERY: Duration = Duration::from_millis(5);
 const REMOVE_TRIES: u32 = 200;
 
+/// Cgroups that could not be removed. Each is tried again, once, whenever another one is removed, and
+/// by the next start's [`Base::sweep_orphans`]: an execd that lives for weeks does not keep what one
+/// refused `rmdir` left.
+fn left() -> &'static Mutex<Vec<PathBuf>> {
+    static L: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    &L
+}
+
+/// Try those again, after a removal that worked.
+fn remove_left() {
+    if cfg!(feature = "mut_cgroup_left_for_good") {
+        return;
+    }
+    let mut left = locked(left());
+    left.retain(|dir| remove(dir).is_err());
+}
+
 /// `rmdir`; a directory that is gone is removed.
 fn remove(dir: &Path) -> io::Result<()> {
     match fault::io(At::CgroupRmdir, Who::Path(dir), || fs::remove_dir(dir)) {
@@ -490,6 +508,7 @@ fn wait_removed(dir: &Path, mark: &str) {
             if cfg!(feature = "mut_cgroup_leak_silent") {
                 return;
             }
+            locked(left()).push(dir.to_path_buf());
             crate::log_warn!(
                 "cannot remove a job's cgroup; left for the next start mark={mark} dir={}: {e}",
                 dir.display()
@@ -498,6 +517,7 @@ fn wait_removed(dir: &Path, mark: &str) {
         }
         std::thread::sleep(REMOVE_EVERY);
     }
+    remove_left();
 }
 
 /// Until no removal is waiting (each ends within about a second): a stop of execd, whose threads
@@ -581,6 +601,33 @@ impl Drop for Guard<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A cgroup that could not be removed goes with the next one that can. Red under
+    /// `mut_cgroup_left_for_good`.
+    #[test]
+    fn a_cgroup_that_could_not_be_removed_goes_with_a_later_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fence = |name: &str| {
+            let dir = tmp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            Fence {
+                dir,
+                changed: Arc::new(Wake::default()),
+                keeper: std::sync::atomic::AtomicI32::new(0),
+            }
+        };
+        let stuck = fence("job-x-stuck");
+        // A plain directory with a file in it refuses `rmdir`.
+        fs::write(stuck.dir.join("member"), "").unwrap();
+        wait_removed(&stuck.dir, "stuck");
+        assert!(stuck.dir.exists());
+        fs::remove_file(stuck.dir.join("member")).unwrap();
+        // The next removal takes it with it.
+        let next = fence("job-x-next");
+        assert!(remove(&next.dir).is_ok());
+        remove_left();
+        assert!(!stuck.dir.exists(), "left for good");
+    }
 
     /// A one-shot's lease over a cgroup that stays busy (a file in the directory stands for a
     /// member that will not leave): the drop, which runs on the runtime's only thread, returns at
