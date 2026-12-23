@@ -1257,17 +1257,19 @@ fn read_answer(
 /// `read` of the job in `cell`. The mark is checked against this very job, under its lock (M1): another
 /// incarnation's mark finds no job, never the replacement's bytes. A window with no bytes is answered from the
 /// cell alone; one with bytes takes the output's lock and looks again, where the cell's numbers are the ring's.
-/// `None`: the read panicked.
+/// `None`: the read panicked. A read the disk refused with no byte to give is refused, not answered empty: a
+/// caller could not tell that from nothing written yet.
 async fn read_job(
     cell: &JobCell,
     mark: &Option<String>,
     offset: u64,
     max: usize,
-) -> Option<Result<Bytes, serde_json::Error>> {
+) -> Option<Result<Bytes, Refused>> {
     let gone = || Some(Ok(Bytes::from_static(answer::GONE)));
+    let answered = |s, w| read_answer(s, w).map_err(|_| Refused::Failed);
     let empty = |j: &Job| {
         let (from, want) = execd_ring::window(offset, j.out_base, j.out_end, max);
-        (want == 0).then(|| read_answer(status_of(j), (from, Vec::new(), Vec::new())))
+        (want == 0).then(|| answered(status_of(j), (from, Vec::new(), Vec::new())))
     };
     let out = {
         let j = locked(cell);
@@ -1291,8 +1293,10 @@ async fn read_job(
         }
         status_of(&j)
     };
-    let (_out, window) = output::read(out, offset, max).await?;
-    Some(read_answer(status, window))
+    Some(match output::window(out, offset, max).await? {
+        Ok(window) => answered(status, window),
+        Err(_) => Err(Refused::Unreadable),
+    })
 }
 
 /// How long a stop waits for its row to be saved before it signals: an append takes milliseconds, so this is
@@ -2136,7 +2140,7 @@ async fn serve_op(
             };
             match body {
                 Ok(b) => http::json_bytes(200, b),
-                Err(_) => answer::failed(),
+                Err(refused) => refused.resp(),
             }
         }
         "write" => write_stdin(ctx, req, &job, data).await,

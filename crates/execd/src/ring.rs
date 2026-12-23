@@ -21,10 +21,10 @@ use crate::spool;
 use crate::fault::{self, At, Who};
 pub(crate) use kernel::RANGES_MAX;
 
-// The kernel's chunk is execd's frame, and its bits are one per byte.
 /// What [`Ring::read`] answers: where the bytes start, the bytes, and their stderr ranges.
 pub type Window = (u64, Vec<u8>, Vec<(u64, u64)>);
 
+// The kernel's chunk is execd's frame, and its bits are one per byte.
 const _: () = assert!(kernel::CHUNK == FRAME_MAX && kernel::CHUNK == 8 * kernel::CHUNK_BITS);
 
 /// How the bytes of a stream end, for [`Ring::before`]: no byte, a byte that is not a newline (or unknown), a newline.

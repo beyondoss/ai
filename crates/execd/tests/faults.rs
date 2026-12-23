@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::{Answer, post, send};
 use support::points::Points;
+use support::rest::{Rest, assert_error};
 
 const SCOPE: &str = "faults";
 
@@ -1620,5 +1621,78 @@ async fn an_attach_whose_disk_read_is_refused_is_an_error_and_skips_nothing() {
     }
     assert!(data == want.as_bytes()[1000..], "{} bytes", data.len());
     assert_eq!(got[got.len() - 1]["exit_code"], 0, "{got:?}");
+    wipe(&e).await;
+}
+
+/// Every byte before a chunk the disk will not give back is served, and then the refusal: on `attach`, on `read` and
+/// on `/output`. The chunk is bad for real: a directory where its file was, in the one-file-a-chunk layout.
+#[tokio::test]
+async fn the_bytes_before_a_bad_chunk_are_served_and_then_the_read_is_refused() {
+    const CHUNK: usize = 64 * 1024;
+    let points = Points::new();
+    points.fail("spool.punch_probe", nix::libc::EOPNOTSUPP);
+    let jobs = tempfile::tempdir().unwrap();
+    let e = Execd::start(
+        &[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())],
+        &[points.env()],
+    );
+    let started = start_job(&e, "w", "seq 1 60000").await;
+    assert_eq!(started.status, 200);
+    let mark = started.json()["mark"].as_str().unwrap().to_string();
+    until("the job to end", || async {
+        read(&e, "w", 0).await.state == "ended"
+    })
+    .await;
+    let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
+    let good = &want.as_bytes()[..2 * CHUNK];
+    let chunk = std::fs::read_dir(jobs.path())
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join(&mark).join("ring/0000000002"))
+        .find(|p| p.is_file())
+        .expect("the third chunk's file");
+    let aside = chunk.with_extension("aside");
+    std::fs::rename(&chunk, &aside).unwrap();
+    std::fs::create_dir(&chunk).unwrap();
+
+    let attach = json!({
+        "command": "true",
+        "job": { "op": "attach", "scope": SCOPE, "id": "w", "offset": 0 },
+    });
+    let mut data = Vec::new();
+    let got = call(&e, attach).await.frames();
+    for f in got.iter().filter_map(|f| f["stdout"].as_str()) {
+        data.extend(base64::engine::general_purpose::STANDARD.decode(f).unwrap());
+    }
+    assert!(data == good, "{} bytes", data.len());
+    assert!(got.iter().all(|f| f["gap"].is_null()), "{got:?}");
+    assert_eq!(
+        got.last(),
+        Some(&json!({ "error": "cannot read the output" }))
+    );
+
+    let first = read(&e, "w", 0).await;
+    assert!(first.data == good, "{} bytes", first.data.len());
+    let at = good.len() as u64;
+    let refused = call(
+        &e,
+        job_op(json!({ "op": "read", "id": "w", "offset": at, "max": 100 })),
+    )
+    .await;
+    assert_eq!(refused.status, 500);
+    assert_eq!(refused.json(), json!({ "error": "cannot read the output" }));
+    let rest = Rest::new(addr(&e), None);
+    let path = format!("/v1/jobs/w/output?scope={SCOPE}&offset={at}");
+    assert_error(
+        &rest.call("GET", &path, &[], b"").await,
+        500,
+        "internal_error",
+    );
+
+    std::fs::remove_dir(&chunk).unwrap();
+    std::fs::rename(&aside, &chunk).unwrap();
+    let again = read(&e, "w", at).await;
+    assert_eq!(again.from, at);
+    assert!(again.data == want.as_bytes()[good.len()..], "the rest");
     wipe(&e).await;
 }

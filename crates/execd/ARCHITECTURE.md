@@ -1165,8 +1165,9 @@ jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With 
 or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
 (`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery cuts the ring to the
 journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
-**A chunk the disk will not give back is not a gap to a stream.** `attach` ends with `{"error": "cannot read the output"}`
-and the client attaches again from the offset it reached (`tests/faults.rs`). `read` answers the bytes before the failure.
+**A chunk the disk will not give back is not a gap.** A `read` or a stream answers every byte before it; one that starts
+at it is refused (`read`, `/output`: `500`, `attach`: a last frame) with `cannot read the output`, and the caller asks again
+from the offset it reached (`tests/faults.rs`).
 **A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
 tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
 `READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
