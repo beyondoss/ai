@@ -103,3 +103,26 @@ async fn a_filter_that_matches_nothing_fails_the_run() {
     assert!(!cells[0].passes());
     assert_eq!(cells[0].tally.failing, vec!["matrix/empty".to_string()]);
 }
+
+/// A sandbox that does not start fails every cell it would have filled, the relay pairs included.
+#[tokio::test]
+async fn a_backend_that_does_not_start_fails_its_cells_and_pairs() {
+    let driver = |name: &str| Driver {
+        name: name.into(),
+        cmd: "false".into(),
+    };
+    let plan = Plan {
+        drivers: vec![driver("a"), driver("b")],
+        backends: vec!["no-such-backend".into()],
+        scenarios: Arc::new(Vec::new()),
+        filter: None,
+        bins: Binaries::default(),
+        parallel: 1,
+    };
+    let cells = matrix::run(plan).await;
+    let names: BTreeSet<String> = cells.iter().map(|c| c.name()).collect();
+    let want = ["a", "b", "relay:a>a", "relay:a>b", "relay:b>a", "relay:b>b"]
+        .map(|d| format!("{d}__no-such-backend"));
+    assert_eq!(names, BTreeSet::from(want));
+    assert!(cells.iter().all(|c| !c.passes()));
+}

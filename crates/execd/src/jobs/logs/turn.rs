@@ -1,0 +1,41 @@
+//! The time one answer of a search may read, and the turn searches take.
+
+use super::super::*;
+use crate::fault::{self, At, Who};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+/// How long one answer of a search reads before it ends with `more: true` and a cursor to go on from.
+// PLACEHOLDER: the number is set after measuring in the smallest sandbox.
+pub(crate) const SEARCH_BUDGET: Duration = Duration::from_millis(1000);
+
+/// The most one answer of a tail with context writes before it ends with `more: true`: context multiplies what
+/// [`execd_jobs::logs::TAIL_BYTES`] bounds.
+pub(super) const TAIL_ANSWER_BYTES: usize = 8 << 20;
+
+/// How long a search waits for its turn before it is told it cannot be served.
+// PLACEHOLDER: set with [`SEARCH_BUDGET`].
+pub(crate) const SEARCH_WAIT: Duration = Duration::from_secs(5);
+
+/// The `code` of the error frame a search that got no turn ends with.
+pub(crate) const BUSY: &str = "search_busy";
+
+/// Searches run one at a time, in the order they asked: one holds the turn while it reads, and lets go of it
+/// while its client takes nothing and while a follow has nothing to read.
+pub(super) static TURN: Semaphore = Semaphore::const_new(1);
+
+pub(super) type Turn = SemaphorePermit<'static>;
+
+/// The turn, or `None` after [`SEARCH_WAIT`] (a test's `logs.wait`, in ms) of others holding it.
+pub(super) async fn turn() -> Option<Turn> {
+    let wait = fault::knob(At::LogsWait, Who::Execd)
+        .and_then(|v| v.parse().ok())
+        .map_or(SEARCH_WAIT, Duration::from_millis);
+    tokio::time::timeout(wait, TURN.acquire()).await.ok()?.ok()
+}
+
+/// [`SEARCH_BUDGET`], or what a test says (`logs.budget`: ms).
+pub(super) fn budget() -> Duration {
+    fault::knob(At::LogsBudget, Who::Execd)
+        .and_then(|v| v.parse().ok())
+        .map_or(SEARCH_BUDGET, Duration::from_millis)
+}

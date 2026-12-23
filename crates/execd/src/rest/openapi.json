@@ -897,6 +897,19 @@
               "job_not_found"
             ]
           },
+          "500": {
+            "description": "The output is held and the disk would not give it back at `offset`; ask again from there. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
           "503": {
             "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
             "content": {
@@ -1392,7 +1405,7 @@
           "jobs"
         ],
         "summary": "Read a scope's job logs",
-        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 4 MiB is cut to the newest that fit, with `more: true` and `before`.",
+        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 4 MiB is cut to the newest that fit, with `more: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -1447,12 +1460,62 @@
             }
           },
           {
-            "name": "contains",
+            "name": "query",
             "in": "query",
             "required": false,
-            "description": "Only lines containing this text (ANSI escapes ignored).",
+            "description": "Only lines this query takes: words and \"phrases\" (any case), `/regex/`, `field:value` on JSON lines (`level:>=warn`, `status:>=500`), `AND`, `OR`, `-x`. A space means AND. A `+` here is a space. `started`, `exited` and `gap` are always given.",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            }
+          },
+          {
+            "name": "context",
+            "in": "query",
+            "required": false,
+            "description": "With each match, up to this many lines before and after it, of the same run and stream. Matching lines then say `match`.",
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0,
+              "maximum": 50
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Only entries from this time on, the time included: how long ago (`30s`, `10m`, `2h`, `7d`) or an RFC 3339 time with its zone. A relative time is fixed when the first request arrives and carried in the `cursor` and `before`; sent again with them it is accepted and the carried time wins. Read oldest first; with `tail`, the newest inside the range.",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "description": "Only entries before this time, the time excluded. Written as `since` is. With `follow`, the stream ends once this time has passed and everything before it was given. `400` when it is not after `since`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The page of the newest `tail` (default 100) matching lines older than an earlier answer: that answer's `before`, with the same `job`, `run`, `stream`, `query`, `context`, `since`, `until` and scope. Not with `cursor`, `limit` or `follow`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "required": false,
+            "description": "Answer `application/x-ndjson` and keep the connection open: entries as they come, a `{\"cursor\":..}` frame after each batch covering everything before it, `{}` heartbeats, and `{\"error\":..}` if it must stop. Starts from `cursor`, `since` or `tail` (default 100); with a `cursor`, `tail` and `since` are accepted and the cursor wins. With `until`, ends with a cursor frame saying `end` once it has passed. Not with `follow_ms` or `before`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           },
           {
@@ -1468,7 +1531,7 @@
             "name": "tail",
             "in": "query",
             "required": false,
-            "description": "The newest this many lines (1 to 10000) and the entries among them, then a `cursor` after them. Not with `cursor` or `limit`. The whole tail is one document. A part of a long line counts as a line.",
+            "description": "The newest this many lines (1 to 10000) and the entries among them, then a `cursor` after them. With none of `cursor`, `limit`, `since`, `before` or `tail`, the read is `tail=100`. Not with `cursor` (but with `follow`, where the cursor wins) or `limit`. The whole tail is one document. A part of a long line counts as a line.",
             "schema": {
               "type": "integer",
               "minimum": 1,
@@ -1479,10 +1542,9 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "At most this many lines (1 to 10000).",
+            "description": "With `since` or `cursor` (or alone, from the oldest kept): at most this many lines (1 to 10000; 1000 when absent), oldest first.",
             "schema": {
               "type": "integer",
-              "default": 1000,
               "minimum": 1,
               "maximum": 10000
             }
@@ -1491,7 +1553,7 @@
             "name": "follow_ms",
             "in": "query",
             "required": false,
-            "description": "Wait up to this many milliseconds (at most 60000) for new entries.",
+            "description": "The same read, and only when that has nothing to give, wait up to this many milliseconds (at most 60000) for an entry to come.",
             "schema": {
               "type": "integer",
               "default": 0,
@@ -1505,17 +1567,22 @@
         ],
         "responses": {
           "200": {
-            "description": "`LogsPage`.",
+            "description": "`LogsPage`, or with `follow=true` a stream of `LogsFrame` lines.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LogsPage"
                 }
+              },
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogsFrame"
+                }
               }
             }
           },
           "400": {
-            "description": "A malformed number, an unknown query parameter, or a `cursor` or `stream` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream` or `contains` (`cursor_query_mismatch`: start again without it). Error codes: `invalid_request`, `cursor_query_mismatch`.",
+            "description": "A malformed number, an unknown query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is refused says what was expected and at which character. Error codes: `invalid_request`, `cursor_query_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1568,7 +1635,7 @@
             ]
           },
           "503": {
-            "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
+            "description": "Try again: the server is full or retiring, or other searches held the turn too long (searches run one at a time). Error codes: `overloaded`, `retiring`, `search_busy`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1588,7 +1655,8 @@
             },
             "x-error-codes": [
               "overloaded",
-              "retiring"
+              "retiring",
+              "search_busy"
             ]
           }
         }
@@ -4230,15 +4298,16 @@
           "cursor": {
             "type": "string",
             "nullable": true,
-            "description": "Where the next read resumes. `null` only when nothing was read and none was given."
+            "description": "Where the next read resumes. `null` on a page read with `before` (go on from the first answer's `cursor`) unless it was too big for one answer, when it reads the rest of the page; and `null` when nothing was read and none was given."
           },
           "more": {
             "type": "boolean",
-            "description": "The answer stopped at `limit` or its size cap."
+            "description": "The answer stopped at `limit`, its size cap, or a search's time budget (which may be before any line): read again from `cursor`."
           },
           "before": {
             "type": "string",
-            "description": "Where a tail cut by its size cap begins. Present only then; no parameter takes it yet."
+            "nullable": true,
+            "description": "On a read with no `cursor`: where the page before this answer ends, or `null` when nothing older is kept."
           }
         }
       },
@@ -4262,7 +4331,90 @@
           },
           "t": {
             "type": "string",
-            "description": "RFC 3339. `line`: the read that delivered its first byte. `started`: the run's start. `exited`: its end. `gap`: the next line it gives."
+            "description": "RFC 3339. `line`: the read that delivered its first byte. `started`: the run's start. `exited`: its end. `gap`: the next line it gives, or where the reader was when none is left."
+          },
+          "job": {
+            "type": "string",
+            "description": "The job's name, or its id when it has none."
+          },
+          "run": {
+            "type": "integer",
+            "description": "Which run of the name; 0 for an unnamed job."
+          },
+          "stream": {
+            "type": "string",
+            "enum": [
+              "stdout",
+              "stderr"
+            ],
+            "description": "`line`."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "`line`: the offset of its first byte in the job's output, of a part's own for a part. With `job`, `run` and `stream` it identifies the line."
+          },
+          "line": {
+            "type": "string",
+            "description": "`line`: the text, exactly as written."
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "A part of a line longer than 64 KiB; the next part continues it."
+          },
+          "level": {
+            "type": "string",
+            "description": "`line`: a JSON line's level, under the names common loggers use."
+          },
+          "message": {
+            "type": "string",
+            "description": "`line`: a JSON line's message."
+          },
+          "match": {
+            "type": "boolean",
+            "description": "`line`: with `context`, this line matches `query`."
+          },
+          "unsearched": {
+            "type": "boolean",
+            "description": "`line`: with `query`, a part of a line over 1 MiB, which is not searched: it is given whatever was asked."
+          },
+          "context_cut": {
+            "type": "boolean",
+            "description": "`line`: fewer lines than `context` asked come before this match, for their size (256 KiB)."
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "`gap`: the bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
+          },
+          "code": {
+            "type": "integer",
+            "description": "`exited`: the exit code."
+          },
+          "signal": {
+            "type": "integer",
+            "description": "`exited`: the signal that killed the job."
+          },
+          "scope": {
+            "type": "string",
+            "description": "With `all_scopes`: the job's scope."
+          }
+        }
+      },
+      "LogsFrame": {
+        "type": "object",
+        "description": "One NDJSON line of a followed read: an entry (`type` and the members of `LogEntry`), a `cursor` frame, a heartbeat (`{}`) or an `error`.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "line",
+              "started",
+              "exited",
+              "gap"
+            ]
+          },
+          "t": {
+            "type": "string",
+            "description": "RFC 3339. `line`: the read that delivered its first byte. `started`: the run's start. `exited`: its end. `gap`: the next line it gives, or where the reader was when none is left."
           },
           "job": {
             "type": "string",
@@ -4294,7 +4446,7 @@
           },
           "bytes": {
             "type": "integer",
-            "description": "`gap`: the bytes lost."
+            "description": "`gap`: the bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
           },
           "code": {
             "type": "integer",
@@ -4307,6 +4459,27 @@
           "scope": {
             "type": "string",
             "description": "With `all_scopes`: the job's scope."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Covers every entry before this frame."
+          },
+          "before": {
+            "type": "string",
+            "nullable": true,
+            "description": "On the first cursor frame of a read with no `cursor`."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "A tail cut by its size cap."
+          },
+          "error": {
+            "type": "string",
+            "description": "The stream must stop; the body ends."
+          },
+          "end": {
+            "type": "boolean",
+            "description": "On the last cursor frame of a followed range: everything before `until` was given."
           }
         }
       }

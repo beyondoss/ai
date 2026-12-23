@@ -501,6 +501,7 @@ dependencies = [
  "beyond-execd-jobs",
  "beyond-execd-ring",
  "beyond-execd-wire",
+ "beyond-logs-query",
  "beyond-test-support",
  "bytes",
  "getrandom 0.3.4",

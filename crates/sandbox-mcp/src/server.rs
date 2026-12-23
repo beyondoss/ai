@@ -425,8 +425,11 @@ pub struct JobLogsArgs {
     run: Opt<u64>,
     /// `stdout`, `stderr` or `both` (default).
     stream: Opt<String>,
-    /// Keep only lines that contain this text (ANSI escapes ignored for the comparison).
-    contains: Opt<String>,
+    /// Keep only lines this query takes: words and "phrases" (any case), /regex/, field:value on JSON lines
+    /// (level:>=warn, status:>=500), AND, OR, -x. `started`, `exited` and `gap` are always given. A space means AND.
+    query: Opt<String>,
+    /// With each match, up to this many lines (at most 50) before and after it, such as a stack trace.
+    context: Opt<u64>,
     /// Resume after the `cursor` an earlier call with the same filters answered: its lines are not
     /// repeated and none is skipped. Default: from the start of what the sandbox still holds.
     cursor: Opt<String>,
@@ -1729,8 +1732,11 @@ impl SandboxMcp {
         if let Some(run) = a.run.into_inner() {
             job["run"] = json!(run);
         }
-        if let Some(text) = a.contains.into_inner() {
-            job["match"] = json!(text);
+        if let Some(q) = a.query.into_inner() {
+            job["query"] = json!(q);
+        }
+        if let Some(n) = a.context.into_inner() {
+            job["context"] = json!(n);
         }
         if let Some(c) = &cursor {
             job["cursor"] = json!(c);
@@ -1789,7 +1795,7 @@ impl SandboxMcp {
         }
         let page = got.finish();
         // A page the endpoint filled to `limit` has more.
-        let more = cut_short || page.read >= limit;
+        let more = cut_short || page.more || page.read >= limit;
         let mut out = page.into_result(scope.name(), more);
         // A broken answer is told, never swallowed: the cursor still resumes exactly where it was committed.
         if let Some(e) = interrupted {

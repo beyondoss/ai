@@ -9,7 +9,8 @@ name: Cache warm
 # budget, so the repo was over budget and entries churned. Now only a push to main saves (`save-if` in
 # ci.yml is false everywhere else), and pull_request and merge_group runs restore main's entries.
 #
-# The bound: one entry per shared key, so eight (`tests`, `clippy`, `code-mode`, `release`, `execd-arm64-release`, `mcp-events`, `clients`, `execd-memory`). The key
+# The bound: one entry per shared key, so nine (`tests`, `clippy`, `code-mode`, `release`, `execd-arm64-release`, `mcp-events`, `execd-models`,
+# `clients`, `execd-memory`). The key
 # rotates when Cargo.lock, the toolchain or RUSTFLAGS change; the older entry is not used again and
 # is evicted after 7 days unused. Restore falls back to the newest entry of the same shared key, so
 # a PR that changes the lock still starts from a near-complete cache. rust-cache saves only
@@ -57,7 +58,8 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         with:
           tool: nextest
-      # The archive build of ci.yml's `archive` job, minus the archive.
+      # The archive build of ci.yml's `archive` jobs, minus the archive. They narrow targets, not
+      # packages, so the whole workspace builds the same dependencies.
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo nextest run --workspace --locked --profile ci --no-run
   clippy:
@@ -101,6 +103,9 @@ jobs:
     name: warm (release)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -130,6 +135,25 @@ jobs:
           tool: nextest
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo nextest run -p beyond-execd --locked --profile ci --no-run
+  # ci.yml's `execd models` job.
+  execd-models:
+    name: warm (execd models)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          shared-key: execd-models
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          tool: nextest
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo nextest run -p beyond-execd --locked --cargo-profile model --test job_model --test persist_model --no-run
   # ci.yml's `execd memory` job: a musl release build of execd alone.
   execd-memory:
     name: warm (execd memory)
