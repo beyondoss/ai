@@ -227,12 +227,12 @@ impl Reader {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }
-                    src.started = given(&src.bound, &was);
+                    src.started = given(&src.bound.key(), &was);
                     src.gave = src.started;
                     src.after = Some(was);
                     // What was read before the mark's time is all at or before the mark.
                     src.seek = Some(was.time);
-                    src.bound = mark_advance(src.bound, was);
+                    src.bound.read(was);
                 }
                 None => {}
             }
@@ -287,7 +287,7 @@ impl Reader {
             .iter()
             .enumerate()
             .filter(|(i, s)| *i != keep && s.loaded())
-            .map(|(i, s)| (Ranked(s.next().map_or(s.bound, |n| n.0), i), i))
+            .map(|(i, s)| (Ranked(s.next().map_or(s.bound.key(), |n| n.0), i), i))
             .collect();
         if !over_budget(loaded.len()) {
             return;

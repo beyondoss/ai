@@ -9,7 +9,7 @@ use super::merge::Reader;
 use super::merge::Round;
 use super::order::ZERO;
 use super::select::Want;
-use super::source::Src;
+use super::source::{Bound, Src};
 use super::*;
 use execd_jobs::logs::AnswerEnd;
 use std::collections::HashMap;
@@ -1714,7 +1714,10 @@ async fn a_read_that_starts_over_gives_its_gap_before_every_line() {
     )
     .unwrap();
     // As a follower that has read everything stands: nothing unread is before the last line's time.
-    r.srcs[0].bound.time = 5_000_000_000;
+    r.srcs[0].bound = Bound::Read(execd_jobs::logs::Key {
+        time: 5_000_000_000,
+        ..r.srcs[0].bound.key()
+    });
     // The output starts over, shorter than what was read, lapped, and timed before the last read.
     let ring = Ring::new(16, dir.path().join("again"), crate::ring::Layout::PerChunk);
     locked(&job.cell).output = Output::new(ring).shared();
@@ -2355,4 +2358,154 @@ async fn a_cut_line_written_on_after_a_follower_caught_up_is_not_given() {
         .map(|e| e["line"].as_str().unwrap())
         .collect();
     assert_eq!(given, ["after"]);
+}
+
+/// LG5, LG25: runs whose two streams write in long turns that lap their rings, leaving lines unfinished behind
+/// them, read by a follower that falls behind, `since` a time, and by a cursor's mark: whatever a read gives is a
+/// line of a plain list, whole, at its offset, and a follower gives none twice.
+#[tokio::test]
+async fn p1_no_read_of_a_lapped_run_gives_part_of_a_line() {
+    let mut laps = 0;
+    for seed in 0..16u64 {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(seed * 7919 + 11);
+        let mut j = start_keeping(&ctx, 0, 1_000_000_000, dir.path(), 128 << 10);
+        let (mut ns, mut n, mut stderr) = (2_000_000_000u64, 0u64, false);
+        let mut times = Vec::new();
+        let query = crate::LogsQuery::default();
+        let (mut followed, mut read, mut cursor) = (Vec::new(), Vec::new(), None);
+        for _turn in 0..12 {
+            stderr ^= rng.below(4) != 0;
+            // Short turns, and ones that fill a chunk of the ring or more by themselves.
+            let lines = if rng.below(2) == 0 {
+                rng.below(4)
+            } else {
+                700 + rng.below(500)
+            };
+            let mut text = String::new();
+            for _ in 0..lines {
+                n += 1;
+                text.push_str(&format!("{n:09} {}\n", "x".repeat(rng.below(180) as usize)));
+            }
+            if rng.below(2) == 0 {
+                n += 1;
+                text.push_str(&format!("{n:09} {}", "y".repeat(rng.below(120) as usize)));
+            }
+            if text.is_empty() {
+                continue;
+            }
+            // A turn is read from its pipe in pieces, each at its own time.
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                ns += 2_000_000;
+                times.push(ns);
+                let (now, later) = rest.split_at(rest.len().min(1 + rng.below(40_000) as usize));
+                j.write(now, stderr, ns);
+                rest = later;
+            }
+            if rng.below(2) == 0 {
+                loop {
+                    let mut query = query.clone();
+                    query.cursor.clone_from(&cursor);
+                    let a = ask(&ctx, query).await;
+                    followed.extend(a.entries);
+                    cursor = a.cursor;
+                    if !a.more {
+                        break;
+                    }
+                }
+            }
+            if rng.below(3) == 0 {
+                let since = crate::LogsQuery {
+                    since: Some(times::rfc3339(
+                        times[rng.below(times.len() as u64) as usize],
+                    )),
+                    ..Default::default()
+                };
+                read.extend(read_through(&ctx, &since, None, None, "since").await.0);
+            }
+        }
+        j.end(ns + 1);
+        let (rest, _) = read_through(&ctx, &query, cursor, None, "the follower").await;
+        followed.extend(rest);
+        for _ in 0..3 {
+            let mark = times[rng.below(times.len() as u64) as usize];
+            let asked = naming_no_run(&ctx, &query, (mark, j.born), j.born);
+            read.extend(
+                read_through(&ctx, &query, Some(asked), None, "by the mark")
+                    .await
+                    .0,
+            );
+        }
+        laps += usize::from(locked(&j.cell).out_base > 0);
+        let want: std::collections::HashSet<(bool, u64, &str)> =
+            j.lines.iter().map(|l| (l.2, l.1, l.3.as_str())).collect();
+        let followed = lines_given(&followed);
+        for (what, had) in [("followed", &followed), ("read", &lines_given(&read))] {
+            for (_, stderr, at, text) in had {
+                assert!(
+                    want.contains(&(*stderr, *at, text.as_str())),
+                    "seed {seed} {what}: not a line: stderr {stderr} at {at}, {} bytes {:?}",
+                    text.len(),
+                    &text[..text.len().min(20)]
+                );
+            }
+        }
+        let mut once = followed.clone();
+        once.dedup();
+        assert_eq!(
+            once.len(),
+            followed.len(),
+            "seed {seed}: a line followed twice"
+        );
+    }
+    assert!(laps > 8, "too few runs dropped output: {laps}");
+}
+
+/// LG15, LG43: a search over more runs than a read holds output of, stopped at every place it can be and read on:
+/// a run it let go of, to read again, is never one its cursor's mark says was read. Only here can the stop be put
+/// right after the letting go: by the limit, a line at a time.
+#[tokio::test]
+async fn a_search_stopped_after_a_run_is_let_go_of_loses_no_line() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let runs = 80;
+    let mut jobs: Vec<Modelled> = (0..runs)
+        .map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()))
+        .collect();
+    for line in 0..3 {
+        for (i, j) in jobs.iter_mut().enumerate() {
+            let ns = 2_000_000_000 + line * 1_000_000_000 + i as u64 * 2_000_000;
+            j.write(&format!("x {line} of {i}\n"), false, ns);
+        }
+    }
+    for j in &mut jobs {
+        j.end(9_000_000_000);
+    }
+    let query = crate::LogsQuery {
+        query: Some("x".into()),
+        ..Default::default()
+    };
+    let mut want: Vec<String> = jobs
+        .iter()
+        .flat_map(|j| j.lines.iter().map(|l| l.3.clone()))
+        .collect();
+    want.sort_unstable();
+    for stop in 1..=(runs as usize * 3) {
+        let first = crate::LogsQuery {
+            limit: Some(stop as u64),
+            ..query.clone()
+        };
+        let a = ask_reading(&ctx, first, None).await;
+        let mut got = a.entries;
+        if a.more {
+            let (rest, _) = read_through(&ctx, &query, a.cursor, None, "stopped").await;
+            got.extend(rest);
+        }
+        let mut lines: Vec<String> = lines_given(&got).into_iter().map(|l| l.3).collect();
+        lines.sort_unstable();
+        let lost: Vec<_> = want.iter().filter(|l| !lines.contains(l)).collect();
+        assert_eq!(lines, want, "stopped after {stop}: lost {lost:?}");
+    }
 }

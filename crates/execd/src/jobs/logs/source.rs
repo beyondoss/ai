@@ -68,6 +68,38 @@ fn line_key(times: &Times, born: u64, pos: u64) -> Key {
     }
 }
 
+/// Where the entries of a run that are not read yet can sort from, and whether one can be at the key itself.
+#[derive(Clone, Copy)]
+pub(super) enum Bound {
+    /// Read through this key: what is unread sorts after it.
+    Read(Key),
+    /// Still to come from this key on: an entry at it, or after, is to be read, or read again.
+    From(Key),
+}
+
+impl Bound {
+    pub(super) fn key(self) -> Key {
+        match self {
+            Self::Read(k) | Self::From(k) => k,
+        }
+    }
+
+    /// An entry at `k` was read.
+    pub(super) fn read(&mut self, k: Key) {
+        match *self {
+            Self::From(from) if merge_lt(&k, &from) => {}
+            _ => *self = Self::Read(mark_advance(self.key(), k)),
+        }
+    }
+
+    /// The entry at `k`, not given, was let go of.
+    fn let_go(&mut self, k: Key) {
+        if !merge_lt(&self.key(), &k) {
+            *self = Self::From(k);
+        }
+    }
+}
+
 /// What comes next from one job.
 #[derive(Clone, Copy)]
 pub(super) enum Step {
@@ -152,8 +184,7 @@ pub(super) struct Src {
     pub(super) exited: bool,
     /// The job has ended and every byte of its output is read.
     pub(super) fin: Option<Fin>,
-    /// The key no unread entry of the output sorts before.
-    pub(super) bound: Key,
+    pub(super) bound: Bound,
     /// Nothing more to read until the job changes.
     pub(super) dry: bool,
     /// An entry of it has been given, by this read or the cursor's.
@@ -227,7 +258,7 @@ impl Src {
             started: false,
             exited: false,
             fin: None,
-            bound: started_key(born),
+            bound: Bound::Read(started_key(born)),
             dry: false,
             gave: false,
             gone: false,
@@ -246,7 +277,7 @@ impl Src {
     /// The next entry of this job, or what must be read to know it.
     pub(super) fn next(&self) -> Option<(Key, Step)> {
         if self.gone {
-            return self.owes.then_some((self.bound, Step::Lost));
+            return self.owes.then_some((self.bound.key(), Step::Lost));
         }
         if !self.started {
             return Some((started_key(self.born), Step::Started));
@@ -267,7 +298,7 @@ impl Src {
         }
         match self.fin {
             None if !self.dry => {
-                let next = self.late().unwrap_or(self.bound);
+                let next = self.late().unwrap_or(self.bound.key());
                 let at = held.filter(|h| merge_lt(h, &next));
                 Some((at.unwrap_or(next), Step::Load))
             }
@@ -282,24 +313,18 @@ impl Src {
         self.opened.filter(|k| merge_lt(k, &ceil))
     }
 
-    /// No entry of the run still to be given sorts before this; `None` when there is none to give.
-    pub(super) fn pending(&self) -> Option<Key> {
-        [self.next().map(|n| n.0), self.opened]
-            .into_iter()
-            .flatten()
-            .min_by_key(|&k| Ranked(k, ()))
-    }
-
-    /// [`Src::pending`] as a cursor and its mark go by it: what is only still to be read sorts after what was
-    /// ([`after_read`]).
+    /// No entry of the run still to be given sorts before this; `None` when there is none to give. A cursor and its
+    /// mark go by it: what is only still to be read sorts after what was
+    /// ([`after_read`]), and what was let go of is where it was ([`Bound::From`]).
     pub(super) fn to_give(&self) -> Option<Key> {
         let next = self.next().map(|(k, step)| {
             // A held line has not been judged: it is where it is.
             let held = self.held().is_some_and(|h| h == k);
-            if matches!(step, Step::Load) && !held {
-                after_read(k)
-            } else {
-                k
+            match self.bound {
+                Bound::Read(read) if matches!(step, Step::Load) && !held && k == read => {
+                    after_read(k)
+                }
+                _ => k,
             }
         });
         [next, self.opened]
@@ -515,8 +540,13 @@ impl Src {
         if self.gap_from.is_some() || !self.gaps.is_empty() {
             return;
         }
-        if let Some(k) = self.pending() {
-            self.bound = k;
+        // What is let go of unread is still to come.
+        let ready = match self.next() {
+            Some((k, Step::Line(_))) => Some(k),
+            _ => None,
+        };
+        for k in [ready, self.held(), self.opened].into_iter().flatten() {
+            self.bound.let_go(k);
         }
         // A stream skipping an evicted line's fragment holds nothing and keeps its cursor where it is: it asks
         // for nothing to be read again. (Each stream of a lapped ring skips until its next byte.)
@@ -1046,7 +1076,7 @@ impl Src {
             text: Bytes::new(),
         };
         let key = self.line_key(&l);
-        self.bound = mark_advance(self.bound, key);
+        self.bound.read(key);
         let past = self.page.is_some_and(|p| !merge_lt(&key, &p));
         let given = self.after.is_some_and(|m| given(&key, &m));
         if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
@@ -1100,7 +1130,7 @@ impl Src {
             text: p.text,
         };
         let key = self.line_key(&l);
-        self.bound = mark_advance(self.bound, key);
+        self.bound.read(key);
         if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
             return;
         }

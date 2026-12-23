@@ -9,6 +9,7 @@ use super::long::{Judged, judge};
 use super::merge::Reader;
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
+use super::source::Bound;
 use super::source::{CHUNK, Src, bounds, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
@@ -625,13 +626,13 @@ impl Reader {
                 (j.end_ns, bounds(&j).0, j.times_lost)
             };
             src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
-            src.bound = mark_advance(
+            src.bound = Bound::From(mark_advance(
                 started_key(src.born),
                 Key {
                     rank: mark.rank.saturating_add(1),
                     ..mark
                 },
-            );
+            ));
             // Left out of the cursor as given, unless it cannot be resumed by time.
             src.gone |= src.exited && !lost_times;
             // A run whose ring dropped bytes, and whose oldest held is in reach of the page, is read from the
