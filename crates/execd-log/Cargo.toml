@@ -20,6 +20,9 @@ workspace = true
 [dependencies]
 vstd = "=0.0.0-2026-11-01-0251"
 
+[dev-dependencies]
+stateright = "0.31.0"
+
 [package.metadata.verus]
 verify = true
 

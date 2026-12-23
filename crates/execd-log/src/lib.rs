@@ -1,18 +1,28 @@
-//! execd's one log, as pure decisions. A job's output is a log of blocks, numbered for ever, that one process
-//! writes (the output keeper) and another reads (execd) while old blocks' storage is written over.
+//! execd's one log, as pure decisions. A job's output is a log of **segments**, numbered for ever. One process (the
+//! output keeper) appends to the newest, starts the next, and deletes the oldest; a segment is never written over.
+//! Another (execd) reads them. A [`Block`] here is what a reader saw of one segment.
 //!
-//! **The check.** Every header and record carries a checksum over its block number, its text offset and what it
-//! holds. The shell computes it for the block and offset it *expects*, and hands the kernel only the outcome
-//! ([`Look`]). So one outcome covers bytes of a block's earlier life left by a power cut, a writer that wrote over
-//! them while they were read, a torn write and a damaged disk: none of them is taken, at any offset.
+//! **The check.** Every header and record carries a checksum over its segment number, its text offset and what it
+//! holds. The shell computes it for the segment and offset it expects, and hands the kernel only the outcome
+//! ([`Look`]). It is what tells a torn last record, a tail a power cut left as zeros and a damaged disk from output.
+//! A segment is never overwritten, so it guards no reader against the writer.
 //!
-//! **The one assumption** is [`honest`]: what checks for a block and an offset is what the writer wrote there. It
+//! **The one assumption** is [`honest`]: what checks for a segment and an offset is what the writer wrote there. It
 //! is false for one in 2^32 of the candidates that are not (a 32-bit checksum), and a reader tests one candidate a
-//! block before it gives the block up. Every theorem about *content* has it as a hypothesis; nothing else does.
+//! segment before it gives the segment up. Every theorem about *content* has it as a hypothesis; nothing else does.
 //!
-//! **Order of a reader's looks**, which the kernel cannot see and the model must: a block's header is looked at
-//! before the records of the block before it. A later block that is there then proves the earlier one was
-//! finished, so what does not check in it is lost and not still on its way.
+//! **What the shell owes, which the kernel cannot see** (`tests/model.rs` holds it to them):
+//! - It lists the directory first, and looks at nothing past the newest number listed: the writer makes a segment
+//!   only when the one before is finished, so every one below the newest listed was whole before it was looked at.
+//!   What does not check in one is lost and not still on its way.
+//! - It opens each number of that range **by name**: a listing that misses one just made must not read as a gap.
+//! - A segment that is not found was deleted (or lost its name to a power cut): [`Look::Nothing`]. Any other refusal
+//!   to open, read or list is [`Look::Failed`] or [`Listed::Failed`], and is never a reason to delete.
+//! - It holds no segment open while it waits for a client, and one at a time while it reads.
+//!
+//! **Disk.** The writer asks [`retire`] after every record, so the text on disk is at least the limit (L1) and
+//! under the limit and one segment. A reader holds at most the one segment it is reading, deleted or not: with `r`
+//! readers, at most `r` segments more, for as long as one read of a segment takes.
 //!
 //! | | property | function |
 //! |---|---|---|
@@ -22,6 +32,7 @@
 //! | L4 | "could not look" refuses the answer at that place; it is never nothing there, a gap or the end | [`read`] |
 //! | L5 | complete: every record that checks is given, and no gap covers one | [`read`] |
 //! | L6 | with [`honest`], the bytes given are the bytes written, at the offsets they were written | [`lemma_honest`] |
+//! | L7 | a directory that could not be listed refuses; it is never an empty log | [`read_log`] |
 
 // The proofs index `Vec`s; a slice would be one more view to prove through.
 #![allow(clippy::ptr_arg)]
@@ -32,7 +43,7 @@ verus! {
 
 /// What one look at the store answered. The shell judges a header or a record with its checksum, for the block and
 /// offset it expects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Look {
     /// It checks: a header's text offset, or a record's length.
     Seen(u64),
@@ -48,6 +59,13 @@ pub struct Block {
     pub head: Look,
     /// Its records in order, each with its length.
     pub recs: Vec<Look>,
+}
+
+/// What listing a log's directory gave: its segments, oldest first, as looked at.
+pub enum Listed {
+    Seen(Vec<Block>),
+    /// Could not list it. Not the same as a directory that is not there, which holds nothing.
+    Failed,
 }
 
 /// One part of an answer.
@@ -567,6 +585,31 @@ fn records(blocks: &Vec<Block>, b: usize, o: u64, from: u64, pos: u64, ps: &mut 
     (pos, false)
 }
 
+/// L7: [`read`] of what was listed, or a refusal that gives nothing and claims no end.
+pub fn read_log(listed: &Listed, from: u64) -> (a: Answer)
+    ensures
+        tiles(a.pieces@, from as int, a.end as int),
+        listed matches Listed::Failed ==> a.refused && a.pieces@.len() == 0 && a.end == from,
+        listed matches Listed::Seen(blocks) ==> {
+            &&& forall|j: int| 0 <= j < a.pieces@.len() ==> sound(blocks@, #[trigger] a.pieces@[j])
+            &&& a.refused ==> has_failed(blocks@)
+            &&& !a.refused ==> forall|b: int| 0 <= b < blocks@.len() ==> #[trigger] looked(blocks@, b)
+            &&& ordered(blocks@) ==> forall|j: int|
+                0 <= j < a.pieces@.len() ==> clear_of(blocks@, #[trigger] a.pieces@[j])
+            &&& !a.refused && ordered(blocks@) ==> forall|b: int, i: int| #[trigger]
+                kept(blocks@, b, i) && rec_end(blocks@, b, i) > from ==> given(blocks@, a.pieces@, b, i)
+        },
+{
+    match listed {
+        Listed::Seen(blocks) => read(blocks, from),
+        Listed::Failed => Answer {
+            pieces: Vec::new(),
+            end: from,
+            refused: !cfg!(feature = "mut_failed_is_nothing"),
+        },
+    }
+}
+
 /// L2 to L5: what a reader takes of `blocks` (those it looked at, oldest first) from offset `from`. One pass, with
 /// no retry: a reader the writer overtook finds blocks that no longer check, and is told a gap up to the next one
 /// that does. What does not check after the last block that does is the end, for now.
@@ -789,7 +832,7 @@ pub fn retire(starts: &Vec<u64>, end: u64, retain: u64, cap: usize) -> (n: usize
         starts@.len() - n <= cap,
         // Never under the limit, unless the cap is what took it.
         n > 0 ==> end - starts@[n as int] >= retain || starts@.len() - (n - 1) > cap,
-        // All that can go, goes.
+        // All that can go, goes: called after every record, what is held is under the limit and one segment.
         n + 1 < starts@.len() ==> end - starts@[n + 1] < retain,
 {
     let mut n: usize = 0;
