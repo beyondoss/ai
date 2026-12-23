@@ -4171,7 +4171,7 @@ impl Tailing {
         let mut tail = locked(&self.tail);
         let mut gated = false;
         let eager = tail.eager();
-        tail.drain_batch(rounds, eager, |data, stderr| {
+        let drained = tail.drain_batch(rounds, eager, |data, stderr| {
             if !gated {
                 gated = true;
                 fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
@@ -4182,7 +4182,7 @@ impl Tailing {
             // ran after the unlinks could re-create `journal` in a directory `remove_dir_all` had already listed,
             // and leave it behind. The cell itself is locked only to ask and, in the end, to publish.
             let mut out = self.out.blocking_lock();
-            let Some(pushed) = self.push(&mut out, data, stderr) else {
+            let Some(pushed) = self.push(&mut out, data, stderr, eager) else {
                 return Took::Gone;
             };
             if cfg!(feature = "mut_journal_after_let_go") {
@@ -4195,7 +4195,11 @@ impl Tailing {
                 fault::point_blocking(At::JournalBeforeRecord, Who::Mark(&point_mark(&self.cell)));
             }
             self.journal(&mut out, data, stderr, pushed)
-        })
+        });
+        if drained != Drained::Stopped {
+            self.out.blocking_lock().ring.punch_evicted();
+        }
+        drained
     }
 
     /// [`Self::drain_batch`] on the runtime, where no thread can be made. It never blocks on a lock: the output's
@@ -4207,16 +4211,18 @@ impl Tailing {
             if let Ok(mut tail) = self.tail.try_lock() {
                 let mut gated = false;
                 let eager = tail.eager();
-                return tail.drain_batch(rounds, eager, |data, stderr| {
+                let drained = tail.drain_batch(rounds, eager, |data, stderr| {
                     if !gated {
                         gated = true;
                         fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
                     }
-                    match self.push(&mut out, data, stderr) {
+                    match self.push(&mut out, data, stderr, eager) {
                         Some(pushed) => self.journal(&mut out, data, stderr, pushed),
                         None => Took::Gone,
                     }
                 });
+                out.ring.punch_evicted();
+                return drained;
             }
             drop(out);
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4224,7 +4230,7 @@ impl Tailing {
     }
 
     /// A piece into the time index and the ring, if the kernel's `Push` takes it. `None`: the job is gone.
-    fn push(&self, out: &mut Output, data: &[u8], stderr: bool) -> Option<Pushed> {
+    fn push(&self, out: &mut Output, data: &[u8], stderr: bool, eager: bool) -> Option<Pushed> {
         {
             let mut j = locked(&self.cell);
             // A tombstoned job's output was dropped: nothing more of it is kept.
@@ -4237,7 +4243,11 @@ impl Tailing {
         // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
         let (at, base) = (out.ring.end(), out.ring.base);
         out.times.record(at, times::now_ns());
-        out.ring.push(data, stderr);
+        if eager {
+            out.ring.push(data, stderr);
+        } else {
+            out.ring.push_batched(data, stderr);
+        }
         if out.ring.base != base {
             out.times.trim(out.ring.base);
         }
