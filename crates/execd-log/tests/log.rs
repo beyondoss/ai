@@ -135,3 +135,20 @@ fn after_a_gap_the_rest_of_the_lost_line_is_dropped_through_its_newline() {
     // A second gap says again, whatever was being skipped.
     assert_eq!(fragment(Some(false), true, b"x\n"), (0, false));
 }
+
+/// The newest listed, gone, lists again. A number missing below it is stepped past only while the newest listed
+/// still says nothing: else the writer deleted it.
+#[test]
+fn a_number_missing_below_the_newest_listed_is_stepped_past() {
+    use execd_log::{Newest, Step, newest_step, past_hole};
+    assert_eq!(newest_step(5, 2, 5, Newest::Absent), Step::ListAgain);
+    assert_eq!(newest_step(4, 2, 5, Newest::Absent), Step::AskTop);
+    assert_eq!(past_hole(4, 2, Newest::Silent), Step::Below);
+    assert_eq!(past_hole(2, 2, Newest::Silent), Step::Nothing);
+    assert_eq!(past_hole(4, 2, Newest::Says), Step::ListAgain);
+    assert_eq!(past_hole(4, 2, Newest::Absent), Step::ListAgain);
+    assert_eq!(newest_step(5, 2, 5, Newest::Silent), Step::Below);
+    assert_eq!(newest_step(2, 2, 5, Newest::Silent), Step::Nothing);
+    assert_eq!(newest_step(3, 2, 5, Newest::Says), Step::Take);
+    assert_eq!(newest_step(3, 2, 5, Newest::Failed), Step::Take);
+}
