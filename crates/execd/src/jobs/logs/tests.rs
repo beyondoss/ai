@@ -173,10 +173,21 @@ impl Rng {
 }
 
 fn start(ctx: &Arc<Ctx>, i: u64, born: u64, dir: &std::path::Path) -> Modelled {
+    start_keeping(ctx, i, born, dir, 64 << 20)
+}
+
+/// [`start`], a run whose ring keeps `keep` bytes.
+fn start_keeping(
+    ctx: &Arc<Ctx>,
+    i: u64,
+    born: u64,
+    dir: &std::path::Path,
+    keep: usize,
+) -> Modelled {
     let mut job = named_job(&format!("m{i}"));
     job.name = Some(format!("j{i}"));
     let ring = Ring::new(
-        64 << 20,
+        keep,
         dir.join(format!("j{i}")),
         crate::ring::Layout::PerChunk,
     );
@@ -968,6 +979,259 @@ async fn a_search_of_a_running_run_read_by_the_mark_ends_its_answer() {
     assert_ne!(next, asked);
     let doc: CursorDoc = from_token(&next).unwrap();
     assert_eq!(doc.o.len(), 1, "a running run was left out");
+}
+
+/// What a search of `query` gives read on answer by answer until none says more. Every answer that does comes
+/// with a cursor none before it had.
+async fn read_through(
+    ctx: &Arc<Ctx>,
+    query: &crate::LogsQuery,
+    mut cursor: Option<String>,
+    mut rng: Option<&mut Rng>,
+    what: &str,
+) -> (Vec<Value>, usize) {
+    let (mut got, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    for answers in 1.. {
+        let mut query = query.clone();
+        query.cursor.clone_from(&cursor);
+        let mut budget = None;
+        if let Some(rng) = rng.as_deref_mut() {
+            query.limit = [None, Some(1 + rng.below(6)), Some(100)][rng.below(3) as usize];
+            budget = [None, Some(Duration::ZERO)][rng.below(2) as usize];
+        }
+        let a = ask_reading(ctx, query, budget).await;
+        got.extend(a.entries);
+        if !a.more {
+            return (got, answers);
+        }
+        let next = a.cursor.expect("a cursor");
+        assert!(seen.insert(next.clone()), "{what}: a cursor given before");
+        cursor = Some(next);
+        assert!(answers < 20_000, "{what}: reading on does not end");
+    }
+    unreachable!()
+}
+
+/// The lines among `entries`, each as its job, stream, offset and length, sorted.
+fn lines_given(entries: &[Value]) -> Vec<(usize, bool, u64, usize)> {
+    let mut lines: Vec<_> = entries
+        .iter()
+        .filter(|e| e["type"] == "line")
+        .map(|e| {
+            let line = e["line"].as_str().unwrap();
+            (
+                name_of(e),
+                e["stream"] == "stderr",
+                e["offset"].as_u64().unwrap(),
+                line.len(),
+            )
+        })
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// P1, LG29, LG43: searches read on in answers of random sizes, many runs writing and ending between them at
+/// equal times and later ones, some keeping less than they write: together the answers are the matching lines of
+/// a plain list, each once. A run that lost output may miss lines, and no other. With context, on runs that are
+/// done, they are the lines one answer gives.
+#[tokio::test]
+async fn p1_a_search_read_on_in_any_answers_gives_each_match_once() {
+    for seed in 0..40u64 {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(seed * 7919 + 3);
+        let mut clock = 2_000_000_000u64;
+        let mut jobs: Vec<Modelled> = Vec::new();
+        let query = crate::LogsQuery {
+            query: Some("7".into()),
+            ..Default::default()
+        };
+        let (mut got, mut cursor, mut n) = (Vec::new(), None, 0u64);
+        // Some seeds have more runs than a cursor names part read.
+        let most = [3, 8, 45][(seed % 3) as usize];
+        let keep = if seed % 4 == 0 { 1500 } else { 64 << 20 };
+        for _step in 0..250 {
+            match rng.below(10) {
+                0 | 1 if jobs.len() < most => {
+                    let i = jobs.len() as u64;
+                    jobs.push(start_keeping(&ctx, i, 1_000_000_000 + i, dir.path(), keep));
+                }
+                2..=6 if !jobs.is_empty() => {
+                    let j = rng.below(jobs.len() as u64) as usize;
+                    if jobs[j].ended {
+                        continue;
+                    }
+                    clock += [0, 0, 2_000_000][rng.below(3) as usize];
+                    let mut text = String::new();
+                    for _ in 0..=rng.below(6) {
+                        n += 1;
+                        text.push_str(&format!("{n}-{}", "x".repeat(rng.below(60) as usize)));
+                        if rng.below(5) != 0 {
+                            text.push('\n');
+                        }
+                    }
+                    jobs[j].write(&text, rng.below(3) == 0, clock);
+                }
+                7 if !jobs.is_empty() => {
+                    let j = rng.below(jobs.len() as u64) as usize;
+                    if !jobs[j].ended && rng.below(2) == 0 {
+                        jobs[j].end(clock);
+                    }
+                }
+                8 => {
+                    let mut query = query.clone();
+                    query.cursor.clone_from(&cursor);
+                    query.limit = Some(1 + rng.below(8));
+                    let budget = [None, Some(Duration::ZERO)][rng.below(2) as usize];
+                    let a = ask_reading(&ctx, query, budget).await;
+                    got.extend(a.entries);
+                    cursor = a.cursor;
+                }
+                _ => {}
+            }
+        }
+        for j in &mut jobs {
+            if !j.ended {
+                j.end(clock);
+            }
+        }
+        let what = format!("seed {seed}");
+        let (rest, _) = read_through(&ctx, &query, cursor, Some(&mut rng), &what).await;
+        got.extend(rest);
+        let had = lines_given(&got);
+        for (i, job) in jobs.iter().enumerate() {
+            let lapped = locked(&job.cell).out_base > 0;
+            for stderr in [false, true] {
+                let mine: Vec<(u64, usize)> = had
+                    .iter()
+                    .filter(|l| l.0 == i && l.1 == stderr)
+                    .map(|l| (l.2, l.3))
+                    .collect();
+                let mut want: Vec<(u64, usize)> = job
+                    .lines
+                    .iter()
+                    .filter(|l| l.2 == stderr && l.3.contains('7'))
+                    .map(|l| (l.1, l.3.len()))
+                    .collect();
+                want.sort_unstable();
+                if lapped {
+                    let mut once = mine.clone();
+                    once.dedup();
+                    assert_eq!(once, mine, "{what} job {i}: a line twice");
+                    // The rest of a line whose start the ring dropped is not one of the list's.
+                    assert!(
+                        mine.iter().all(|l| want.contains(l)),
+                        "{what} job {i}: {mine:?} not of {want:?}"
+                    );
+                } else {
+                    assert_eq!(mine, want, "{what} job {i} stderr {stderr}");
+                }
+            }
+        }
+        if keep < 64 << 20 {
+            continue;
+        }
+        for context in [1, 3] {
+            let query = crate::LogsQuery {
+                context: Some(context),
+                ..query.clone()
+            };
+            let (whole, _) = read_through(&ctx, &query, None, None, &what).await;
+            let (paged, _) = read_through(&ctx, &query, None, Some(&mut rng), &what).await;
+            assert_eq!(
+                lines_given(&paged),
+                lines_given(&whole),
+                "{what} context {context}"
+            );
+        }
+    }
+}
+
+/// LG29, LG43: a thousand runs that wrote side by side and ended, and a search that matches nothing: it ends, on a
+/// cursor that stays small, having read little more than is held.
+#[tokio::test]
+async fn p11_a_search_nothing_matches_gets_through_a_thousand_runs_side_by_side() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs: Vec<Modelled> = (0..1000)
+        .map(|i| start(&ctx, i, 1_000_000_000 + i, dir.path()))
+        .collect();
+    let chunk = format!("{}\n", "h".repeat(200)).repeat(5);
+    for tick in 0..4 {
+        for j in &mut jobs {
+            j.write(&chunk, false, 2_000_000_000 + tick * 2_000_000);
+        }
+    }
+    let held = 4 * 1000 * chunk.len() as u64;
+    for j in &mut jobs {
+        j.end(3_000_000_000);
+    }
+    let before = super::source::READ.get();
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut answers = 0;
+    loop {
+        let mut query = absent();
+        query.cursor.clone_from(&cursor);
+        let began = std::time::Instant::now();
+        let a = ask(&ctx, query).await;
+        answers += 1;
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "one answer ran on"
+        );
+        let next = a.cursor.expect("a cursor");
+        assert!(next.len() < 2048, "{} characters", next.len());
+        if !a.more {
+            break;
+        }
+        assert!(seen.insert(next.clone()), "a cursor given before");
+        cursor = Some(next);
+        assert!(answers < 100, "reading on does not end");
+    }
+    let read = super::source::READ.get() - before;
+    println!("1000 runs: {answers} answers, {read} bytes read of {held} held");
+    assert!(read < 4 * held, "{read} bytes read of {held} held");
+}
+
+/// LG21, LG43: a run whose time index was lost has one time for all its lines, and a search of it read on in
+/// answers that read for no time still gets through: its cursor names it by offsets.
+#[tokio::test]
+async fn a_search_of_a_run_with_lost_times_gets_through_it() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut j = start(&ctx, 0, 1_000_000_000, dir.path());
+    {
+        let mut job = locked(&j.cell);
+        job.times_lost = true;
+        job.output.try_lock().expect("unshared").times = Times::memory();
+    }
+    for i in 0..3000u64 {
+        let what = if i % 1000 == 7 { "needle" } else { "hay" };
+        // The index takes the first read only: every later one asks for its time.
+        j.write(&format!("{what} {i:060}\n"), false, 2_000_000_000);
+    }
+    j.end(2_000_000_000);
+    let query = crate::LogsQuery {
+        query: Some("needle".into()),
+        ..Default::default()
+    };
+    let mut cursor = None;
+    let mut got = Vec::new();
+    for answers in 0.. {
+        let mut query = query.clone();
+        query.cursor.clone_from(&cursor);
+        let a = ask_reading(&ctx, query, Some(Duration::ZERO)).await;
+        got.extend(a.entries);
+        if !a.more {
+            break;
+        }
+        assert_ne!(a.cursor, cursor);
+        cursor = a.cursor;
+        assert!(answers < 40, "reading on does not end");
+    }
+    assert_eq!(lines_given(&got).len(), 3);
 }
 
 #[tokio::test]

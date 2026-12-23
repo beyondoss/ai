@@ -172,6 +172,10 @@ pub(super) struct Waiting {
     over: bool,
 }
 
+// Every byte of output the reads of a test took from rings: a test's runtime reads on the test's own thread.
+#[cfg(test)]
+thread_local!(pub(super) static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
 /// `(at, line)` when `at` is inside the line that begins at `line`.
 pub(super) fn mid_line(at: u64, line: u64) -> Option<(u64, u64)> {
     (at != line).then_some((at, line))
@@ -713,7 +717,11 @@ impl Src {
         max: usize,
     ) -> Result<(output::Guard, output::Window), String> {
         match output::read_checked(out, offset, max).await {
-            Some((out, Ok(window))) => Ok((out, window)),
+            Some((out, Ok(window))) => {
+                #[cfg(test)]
+                READ.set(READ.get() + window.1.len() as u64);
+                Ok((out, window))
+            }
             _ => Err(self.unread()),
         }
     }
