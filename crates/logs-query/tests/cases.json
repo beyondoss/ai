@@ -1035,6 +1035,87 @@
       "query": "url:(http://a OR http://b)",
       "line": "GET http://b",
       "matches": true
+    },
+    {
+      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known, reported upstream)",
+      "query": "a AND b c AND d",
+      "line": "a b",
+      "matches": true
+    },
+    {
+      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known, reported upstream)",
+      "query": "a AND b c AND d",
+      "line": "a c",
+      "matches": false
+    },
+    {
+      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known, reported upstream)",
+      "query": "a b c d",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "a tilde in a word",
+      "query": "roam~",
+      "line": "roam~ing",
+      "matches": true
+    },
+    {
+      "rule": "an empty phrase",
+      "query": "\"\"",
+      "line": "anything",
+      "matches": true
+    },
+    {
+      "rule": "stars alone",
+      "query": "**",
+      "line": "anything",
+      "matches": true
+    },
+    {
+      "rule": "an open range is there",
+      "query": "a:[* TO *]",
+      "line": "{\"a\":1}",
+      "matches": true
+    },
+    {
+      "rule": "an open range is there",
+      "query": "a:[* TO *]",
+      "line": "{\"b\":1}",
+      "matches": false
+    },
+    {
+      "rule": "one of a set",
+      "query": "job:IN [web api]",
+      "line": "x",
+      "matches": true,
+      "meta": {
+        "job": "api"
+      }
+    },
+    {
+      "rule": "one of a set",
+      "query": "status:IN [502 503]",
+      "line": "{\"status\":503}",
+      "matches": true
+    },
+    {
+      "rule": "one of a set",
+      "query": "status:IN [502 503]",
+      "line": "{\"status\":500}",
+      "matches": false
+    },
+    {
+      "rule": "a wildcard in an address",
+      "query": "http://a*/x",
+      "line": "GET http://abc/x",
+      "matches": true
+    },
+    {
+      "rule": "a single character",
+      "query": "te?t",
+      "line": "test",
+      "matches": true
     }
   ],
   "errors": [
@@ -1185,6 +1266,86 @@
     {
       "query": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "error": "a search can be at most 512 bytes, this one is 513"
+    },
+    {
+      "query": "status:IN []",
+      "error": "status: expected a value inside `IN [...]`"
+    },
+    {
+      "query": "IN [a b]",
+      "error": "`IN` needs a field, as in `status:IN [502 503]`"
+    },
+    {
+      "query": "job:>=",
+      "error": "expected a value after `job:>=`"
+    },
+    {
+      "query": "job:[1 TO z]",
+      "error": "job: expected both ends of the range to be of one kind"
+    },
+    {
+      "query": "stream:>=",
+      "error": "expected a value after `stream:>=`"
+    },
+    {
+      "query": "message:>=",
+      "error": "expected a value after `message:>=`"
+    },
+    {
+      "query": "run:[1 TO x]",
+      "error": "run: expected a number"
+    },
+    {
+      "query": "level:[1 TO loud]",
+      "error": "level: expected a level: trace, debug, info, warn, error or fatal"
+    },
+    {
+      "query": "a:x \"b c\" OR d",
+      "error": "`OR` beside a space can be read two ways: write `a:x (\"b c\" OR d)` or `(a:x \"b c\") OR d`"
+    },
+    {
+      "query": "a:* b OR c",
+      "error": "`OR` beside a space can be read two ways: write `a:* (b OR c)` or `(a:* b) OR c`"
+    },
+    {
+      "query": "/x\\/y/ b OR c",
+      "error": "`OR` beside a space can be read two ways: write `/x\\/y/ (b OR c)` or `(/x\\/y/ b) OR c`"
+    },
+    {
+      "query": "n:/x/ b OR c",
+      "error": "`OR` beside a space can be read two ways: write `n:/x/ (b OR c)` or `(n:/x/ b) OR c`"
+    },
+    {
+      "query": "* b OR c",
+      "error": "`OR` beside a space can be read two ways: write `* (b OR c)` or `(* b) OR c`"
+    },
+    {
+      "query": "n:\"b c\" b OR c",
+      "error": "`OR` beside a space can be read two ways: write `n:\"b c\" (b OR c)` or `(n:\"b c\" b) OR c`"
+    },
+    {
+      "query": "(a -b) c OR d",
+      "error": "`OR` beside a space can be read two ways: write `(a -b) (c OR d)` or `((a -b) c) OR d`"
+    },
+    {
+      "query": "(a OR b) c OR d",
+      "error": "`OR` beside a space can be read two ways: write `(a OR b) (c OR d)` or `((a OR b) c) OR d`"
+    },
+    {
+      "query": "n:[1 TO 2] b OR c",
+      "error": "`OR` beside a space can be read two ways: write `n:[1 TO 2] (b OR c)` or `(n:[1 TO 2] b) OR c`"
+    },
+    {
+      "query": "a^2 b OR c",
+      "error": "`OR` beside a space can be read two ways: write `a (b OR c)` or `(a b) OR c`"
+    },
+    {
+      "query": "status:IN [1 2] b OR c",
+      "error": "`OR` beside a space can be read two ways: write `status: IN [1 2] (b OR c)` or `(status: IN [1 2] b) OR c`"
+    },
+    {
+      "query": "x -y OR z",
+      "error": "`OR` beside a space can be read two ways: write `x (-y OR z)` or `(x -y) OR z`"
     }
   ]
 }
