@@ -193,6 +193,8 @@ struct Director<'p> {
     idle_cgroups: BTreeSet<String>,
     power_losses: u32,
     probes: u32,
+    /// Times every thread came to be held.
+    voided: usize,
     paused: bool,
     calm: bool,
     /// The history is closed: what the commands say from here on is of the director's own teardown.
@@ -269,7 +271,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
     let loses_power = plan
         .steps
         .iter()
-        .any(|s| matches!(s.act, Act::Fault(Fault::PowerLoss)));
+        .any(|s| matches!(&s.act, Act::Fault(f) if f.loses_power()));
     let shadow = loses_power.then(|| machine.shadow().display().to_string());
     let clock = Arc::new(AtomicI64::new(0));
     serve::points(&mut tasks, &points, tx.clone(), shadow, clock.clone())?;
@@ -365,6 +367,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
         idle_cgroups: BTreeSet::new(),
         power_losses: 0,
         probes: 0,
+        voided: 0,
         paused: false,
         calm: false,
         closed: false,
@@ -860,6 +863,15 @@ impl Director<'_> {
                     point,
                     word: a.word,
                 });
+                if self.held.len() >= threads(self.plan) {
+                    // Every thread may be held: a stall from here on is the director's own, for what
+                    // is already being measured too.
+                    self.voided += 1;
+                    self.due.clear();
+                } else if self.held.last().is_some_and(|h| !disk(&h.point)) {
+                    // What this very request still owes, it cannot do while held.
+                    self.due.retain(|d| d.call != of);
+                }
                 // Is execd still answering with this stalled?
                 self.probe();
                 let open: Vec<u32> = self
@@ -928,11 +940,15 @@ impl Director<'_> {
         }
     }
 
+    /// What makes a probe in flight not count: a fault since it was asked, or the director holding every
+    /// thread.
     fn faults(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|e| matches!(e, Event::Fault(_)))
-            .count()
+        self.voided
+            + self
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Fault(_)))
+                .count()
     }
 
     /// `/livez`, a list and a stat of nothing, each timed.
@@ -1036,9 +1052,12 @@ impl Director<'_> {
     }
 
     /// If a disk point is held and call `id` stops or signals a command that runs, note what it must
-    /// still do.
+    /// still do. A call the director holds somewhere else owes nothing while it does.
     fn expect_effect(&mut self, id: u32) {
-        if !self.held.iter().any(|h| disk(&h.point)) || self.due.iter().any(|d| d.call == id) {
+        if !self.held.iter().any(|h| disk(&h.point))
+            || self.held.iter().any(|h| h.step == id && !disk(&h.point))
+            || self.due.iter().any(|d| d.call == id)
+        {
             return;
         }
         let Some(call) = self.calls.get(&id) else {
@@ -1248,7 +1267,9 @@ impl Director<'_> {
             return false;
         }
         // What is held on the disk is let go once what must not wait for it has been seen.
-        if matches!(act, Act::Release { .. })
+        // What the disk is held for is measured before it is given back. Any other held point goes when
+        // the plan says: keeping it would keep the very request or thread the measure waits for.
+        if matches!(act, Act::Release { point, .. } if disk(point))
             && self.held.iter().any(|h| disk(&h.point))
             && (self.probes > 0 || !self.due.is_empty())
         {
@@ -1351,7 +1372,7 @@ impl Director<'_> {
                         self.end(Signal::SIGHUP).await?;
                         self.boot().await?;
                     }
-                    Fault::PowerLoss => {
+                    Fault::PowerLoss | Fault::PowerCut { .. } => {
                         self.events.push(Event::Fault(fault.clone()));
                         self.life.expected = true;
                         let machine = self.machine.clone();
@@ -1360,7 +1381,11 @@ impl Director<'_> {
                             .map_err(std::io::Error::other)?;
                         self.end(Signal::SIGKILL).await?;
                         self.held.clear();
-                        self.machine.power_loss()?;
+                        let torn = match fault {
+                            Fault::PowerCut { seed, short } => Some((*seed, short.as_slice())),
+                            _ => None,
+                        };
+                        self.machine.power_loss(torn)?;
                         for (path, what) in &self.placed {
                             if std::fs::symlink_metadata(machine::on(&self.machine.root(), path))
                                 .is_err()
@@ -1875,11 +1900,15 @@ impl Director<'_> {
         let died = self.events.iter().any(|e| {
             matches!(
                 e,
-                Event::Fault(Fault::KillExecd | Fault::PowerLoss | Fault::RestartExecd)
-                    | Event::Injected {
-                        fault: PointFault::Die,
-                        ..
-                    }
+                Event::Fault(
+                    Fault::KillExecd
+                        | Fault::PowerLoss
+                        | Fault::PowerCut { .. }
+                        | Fault::RestartExecd
+                ) | Event::Injected {
+                    fault: PointFault::Die,
+                    ..
+                }
             )
         });
         if !died {

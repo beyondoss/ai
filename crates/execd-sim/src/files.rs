@@ -214,7 +214,7 @@ pub fn generate_files(seed: u64, table: &PointTable, reach: &Reach, tried: &Cove
 /// A power loss may take `d`, and `l/..` names nothing without it: a plan that loses the power says
 /// each such path plainly.
 fn respell(mut plan: Plan) -> Plan {
-    let lost = |s: &Step| s.act == Act::Fault(Fault::PowerLoss);
+    let lost = |s: &Step| matches!(&s.act, Act::Fault(f) if f.loses_power());
     if !plan.steps.iter().any(lost) {
         return plan;
     }

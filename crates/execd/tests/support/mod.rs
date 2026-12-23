@@ -13,6 +13,24 @@ pub mod stream;
 
 use beyond_test_support::ports;
 
+/// The number a command writes to `path` (`echo $$ > path`), once its line is whole. The file is there before
+/// anything is in it, so a single read of one that exists can find it empty.
+pub async fn number_in<T: std::str::FromStr>(path: &std::path::Path) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if let Some(n) = text.strip_suffix('\n').and_then(|t| t.trim().parse().ok()) {
+            return n;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no number in {}: {text:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// The binary under test.
 pub const BIN: &str = env!("CARGO_BIN_EXE_execd");
 

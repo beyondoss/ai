@@ -340,7 +340,7 @@ impl Build {
     }
 
     fn down(&mut self, after: Vec<After>, fault: Fault) {
-        let down = matches!(fault, Fault::KillExecd | Fault::PowerLoss);
+        let down = fault.ends_execd();
         let id = self.push(after, Act::Fault(fault));
         self.upsets.push(id);
         if down {
@@ -411,7 +411,7 @@ impl Build {
         let Some(kill) = self
             .steps
             .iter()
-            .position(|s| matches!(s.act, Act::Fault(Fault::KillExecd | Fault::PowerLoss)))
+            .position(|s| matches!(&s.act, Act::Fault(f) if f.ends_execd()))
         else {
             return;
         };

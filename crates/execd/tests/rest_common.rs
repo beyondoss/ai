@@ -68,20 +68,6 @@ fn gone(pid: i32) -> bool {
     }
 }
 
-async fn read_pid(path: &Path) -> i32 {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(p) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-        {
-            return p;
-        }
-        assert!(Instant::now() < deadline, "no pid in {}", path.display());
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 async fn wait_gone(pid: i32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !gone(pid) {
@@ -843,7 +829,7 @@ async fn an_h2c_stream_beats_and_hanging_up_kills_the_group() {
         json!({ "stdout": base64::engine::general_purpose::STANDARD.encode("ready\n") }),
         "the first frame is exactly the command's first output"
     );
-    let pid = read_pid(&pidfile).await;
+    let pid = support::number_in::<i32>(&pidfile).await;
     assert!(!gone(pid));
     drop(incoming);
     drop(send);
