@@ -12,28 +12,28 @@
 //! segment before it gives the segment up. Every theorem about *content* has it as a hypothesis; nothing else does.
 //!
 //! **What the shell owes, which the kernel cannot see** (`tests/model.rs` holds it to them):
-//! - It lists the directory first, and looks at nothing past the newest number listed: the writer makes a segment
-//!   only when the one before is finished, so every one below the newest listed was whole before it was looked at.
-//!   What does not check in one is lost and not still on its way.
-//!   A listing is not atomic: it may miss a name made or deleted while it ran, and show one deleted. So the range is
-//!   only a range: it opens each number in it **by name**, and then the numbers **below** its lowest, down to the
-//!   first that is not there. The writer deletes oldest first, so nothing below that one is there either. It lists
-//!   once a read. An empty listing gives an empty answer, which says nothing about the end of the output.
-//! - A segment is handed to [`read`] one at a time, each call from where the last ended.
+//! - It lists the directory and **opens the newest segment listed first**, and keeps it open. One with no header yet is
+//!   stepped down from. One that is not there was deleted since the listing: list again ([`list_again`]), and after
+//!   [`LISTINGS`] answer [`Listed::Outrun`]. An empty listing where `from` is past 0 is the same.
+//! - It looks at nothing past that newest: the writer makes a segment only when the one before is finished, so every
+//!   one below was whole before it was looked at. What does not check in one is lost and not still on its way.
+//! - A listing is not atomic, so the range is only a range: it opens the numbers **below** its lowest, down to the first
+//!   that is not there (the writer deletes oldest first), then each number up to the newest **by name**, one at a time.
 //! - A segment that is not found was deleted (or lost its name to a power cut): [`Look::Nothing`]. Any other refusal
 //!   to open, read or list is [`Look::Failed`] or [`Listed::Failed`], and is never a reason to delete.
-//! - It holds no segment open while it waits for a client, and one at a time while it reads.
+//! - A segment is handed to [`read`] one at a time, in slices if long, the next slice's head [`next_head`].
+//! - For an ended job it appends a block with `head: Gone(end)`, the end its ledger row saved: nothing else would
+//!   tell that the newest segment is damaged or torn. It reads that end **before** it lists: an end saved after the
+//!   listing covers segments the listing does not, and would be told as a gap over bytes that are there.
+//! - It holds no segment open while it waits for a client; two while it reads, the newest and the one it is at.
 //!
-//! **Progress, against a writer that never stops.** L9: a read ends at or past every offset it is told of. A header
-//! tells one; so does [`Look::Gone`], for a segment that is not there but whose end the shell knows. Format 4 knows
-//! that only for an ended job's last offset (the ledger): its names carry numbers alone, so a reader that finds all it
-//! listed deleted answers with nothing and lists again at the next read, and nothing bounds how often. Were the end of
-//! a segment known from its name, every read that listed bytes past `from` would end past `from`, in bytes or an exact
-//! gap, whatever the writer did (`tests/model.rs` judges both).
+//! **Disk.** The writer asks [`retire`] after every record, so the text on disk is at least the limit (L1) and
+//! under the limit and one segment. Each reader pins at most the two it has open, deleted or not.
 //!
-//! **An ended job's end** is not on disk anywhere else: damage or a torn record in the newest segment reads as a shorter
-//! output, and nothing says so. The shell appends a block with `head: Gone(end)`, the end the ledger saved, and the
-//! read says the gap.
+//! **Progress, against a writer that never stops.** A read that opened its newest segment ends at or past where that
+//! one begins (L9) and gives what it held when opened (L5): bytes, or a gap of the exact size up to them and then
+//! bytes. A read that could not open one says so. To be outrun the writer has to write its whole limit between a
+//! listing and the next open, each time.
 //!
 //! **Damage** inside a record is what the checksum catches: the segment is given up from there, and the next header
 //! says how much. **Several readers** share nothing: each lists, opens and keeps its own place; all one does to
@@ -54,6 +54,8 @@
 //! | L8 | an answer ends at or past every record that checks in what it was given | [`read`] |
 //! | L9 | the ranking: an answer ends at or past every header's offset and every gone segment's end | [`read`] |
 //! | L10 | a segment fed in slices: each slice begins where the records before it end | [`next_head`] |
+//! | L11 | after a gap, what is dropped of a stream is the rest of the line it was in, up to its newline | [`fragment`] |
+//! | L12 | a reader the writer outran is told so and keeps its place; never an empty answer | [`read_log`] |
 
 // The proofs index `Vec`s; a slice would be one more view to prove through.
 #![allow(clippy::ptr_arg)]
@@ -90,6 +92,76 @@ pub enum Listed {
     Seen(Vec<Block>),
     /// Could not list it. Not the same as a directory that is not there, which holds nothing.
     Failed,
+    /// The newest segment listed was deleted before it could be opened, [`LISTINGS`] times over: the output is
+    /// written faster than it can be read. Not an empty answer, which would look like nothing new.
+    Outrun,
+}
+
+/// How often one read lists before it answers [`Listed::Outrun`].
+pub const LISTINGS: u8 = 3;
+
+/// Whether a reader whose newest segment was gone lists again, having listed `listed` times of `most`.
+pub fn list_again(listed: u8, most: u8) -> (r: bool)
+    ensures
+        r <==> listed < most,
+{
+    listed < most
+}
+
+/// The first newline of `b`, or its length.
+pub open spec fn newline(b: Seq<u8>, i: int) -> int
+    decreases b.len() - i,
+{
+    if i >= b.len() {
+        b.len() as int
+    } else if b[i] == 10u8 {
+        i
+    } else {
+        newline(b, i + 1)
+    }
+}
+
+/// L11: what of `bytes`, the next of one stream, is the rest of a line whose start was lost, and is dropped. `resumed`:
+/// these are the first bytes of the stream after a gap (or the first a reader is given), and the header of the segment
+/// where output resumes says whether the stream was mid-line there. Otherwise `skipping` is what the last call
+/// answered. Answers how many of the first bytes to drop, and whether the next bytes are still of that line.
+pub fn fragment(resumed: Option<bool>, skipping: bool, bytes: &[u8]) -> (r: (usize, bool))
+    ensures
+        ({
+            let skip = match resumed {
+                Some(mid) => mid,
+                None => skipping,
+            };
+            &&& !skip ==> r.0 == 0 && !r.1
+            &&& skip && newline(bytes@, 0) < bytes@.len() ==> r.0 == newline(bytes@, 0) + 1 && !r.1
+            &&& skip && newline(bytes@, 0) >= bytes@.len() ==> r.0 == bytes@.len() && r.1
+        }),
+{
+    let skip = match resumed {
+        Some(mid) => mid,
+        None => skipping,
+    };
+    if !skip || cfg!(feature = "mut_fragment_kept") {
+        return (0, false);
+    }
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant
+            i <= bytes@.len(),
+            newline(bytes@, 0) == newline(bytes@, i as int),
+            skip == (match resumed {
+                Some(mid) => mid,
+                None => skipping,
+            }),
+            skip,
+        decreases bytes@.len() - i,
+    {
+        if bytes[i] == 10 {
+            return (i + 1, false);
+        }
+        i += 1;
+    }
+    (bytes.len(), !cfg!(feature = "mut_fragment_forgets"))
 }
 
 /// One part of an answer.
@@ -646,6 +718,8 @@ pub fn read_log(listed: &Listed, from: u64) -> (a: Answer)
     ensures
         tiles(a.pieces@, from as int, a.end as int),
         listed matches Listed::Failed ==> a.refused && a.pieces@.len() == 0 && a.end == from,
+        // L12: the place is kept, and the answer says it is an error.
+        listed matches Listed::Outrun ==> a.refused && a.pieces@.len() == 0 && a.end == from,
         listed matches Listed::Seen(blocks) ==> {
             &&& forall|j: int| 0 <= j < a.pieces@.len() ==> sound(blocks@, #[trigger] a.pieces@[j])
             &&& a.refused ==> has_failed(blocks@)
@@ -664,6 +738,11 @@ pub fn read_log(listed: &Listed, from: u64) -> (a: Answer)
             pieces: Vec::new(),
             end: from,
             refused: !cfg!(feature = "mut_failed_is_nothing"),
+        },
+        Listed::Outrun => Answer {
+            pieces: Vec::new(),
+            end: from,
+            refused: !cfg!(feature = "mut_outrun_is_nothing"),
         },
     }
 }

@@ -1,5 +1,8 @@
 //! The kernel's decisions, each red under the `mut_*` feature that removes its guard.
-use execd_log::{Answer, Block, Look, Piece, next_head, read, retire};
+use execd_log::{
+    Answer, Block, LISTINGS, Listed, Look, Piece, fragment, list_again, next_head, read, read_log,
+    retire,
+};
 
 fn block(head: Look, recs: &[Look]) -> Block {
     Block {
@@ -111,4 +114,24 @@ fn an_ended_job_whose_newest_segment_is_damaged_says_the_gap_to_its_saved_end() 
             false
         )
     );
+}
+
+#[test]
+fn a_reader_the_writer_outran_is_refused_and_keeps_its_place() {
+    assert!(list_again(1, LISTINGS) && list_again(2, LISTINGS));
+    assert!(!list_again(LISTINGS, LISTINGS));
+    let a = read_log(&Listed::Outrun, 7);
+    assert_eq!((a.pieces, a.end, a.refused), (vec![], 7, true));
+}
+
+#[test]
+fn after_a_gap_the_rest_of_the_lost_line_is_dropped_through_its_newline() {
+    assert_eq!(fragment(Some(false), false, b"whole\n"), (0, false));
+    assert_eq!(fragment(Some(true), false, b"tail\nnext\n"), (5, false));
+    // No newline yet: the next bytes of the stream are of that line too.
+    assert_eq!(fragment(Some(true), false, b"ta"), (2, true));
+    assert_eq!(fragment(None, true, b"il\nx"), (3, false));
+    assert_eq!(fragment(None, false, b"il\n"), (0, false));
+    // A second gap says again, whatever was being skipped.
+    assert_eq!(fragment(Some(false), true, b"x\n"), (0, false));
 }
