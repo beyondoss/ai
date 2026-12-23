@@ -157,7 +157,7 @@ Charts count the lines the query matched, in the history API's shape, with these
   give their first element.
 - Caps, each said in the answer: 50 groups (fewer when buckets × calculations exceed 100,000 cells),
   100,000 distinct values in all, about 2 million percentile counters in all (a percentile series
-  takes 128 for each 2.5 decades its values span, in each bucket and group), 256 bytes of a group
+  takes 128 for each thirteenfold span of its values, in each bucket and group), 256 bytes of a group
   value. 1,500 buckets, 8
   calculations and 4 breakdowns are refused beyond.
 - Fields: 200 names, 100 values counted for each, none over 128 bytes; the 10 commonest are given.
