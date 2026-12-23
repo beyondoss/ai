@@ -378,7 +378,7 @@ impl Aggregator {
             .map(|i| self.first_ms + i as i64 * self.step_ms)
             .collect();
         let mut groups: Vec<_> = self.groups.into_iter().collect();
-        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if groups.is_empty() {
             groups.push((
                 vec![String::new(); self.request.breakdowns.len()],

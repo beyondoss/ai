@@ -29,6 +29,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
+use super::insight::Tally;
 use super::jobs::json_bytes_ok;
 use super::{ApiError, Call, Op, Query};
 use crate::LogsQuery;
@@ -335,7 +336,7 @@ impl Document {
 }
 
 /// The sink of one document: the entries a commit followed, and those still waiting for theirs.
-struct Page {
+pub(super) struct Page {
     caller: mpsc::Sender<Bytes>,
     entries: Vec<u8>,
     /// How much of `entries` is committed, and how much the reader has been told was taken.
@@ -410,25 +411,97 @@ impl Answer for Page {
     fn beat(&mut self) {}
 }
 
+/// What a read that does not follow is gathered into: a document or a count. One type for both, so that the
+/// reader is compiled once for them.
+pub(super) enum Gathered {
+    Page(Page),
+    Count(Box<Tally>),
+}
+
+impl Answer for Gathered {
+    fn entry(&mut self, e: &Entry<'_>) {
+        match self {
+            Self::Page(p) => p.entry(e),
+            Self::Count(t) => t.entry(e),
+        }
+    }
+
+    fn shows(&self) -> bool {
+        match self {
+            Self::Page(p) => p.shows(),
+            Self::Count(t) => t.shows(),
+        }
+    }
+
+    fn commit(&mut self, c: Commit) {
+        match self {
+            Self::Page(p) => p.commit(c),
+            Self::Count(t) => t.commit(c),
+        }
+    }
+
+    fn fail(&mut self, f: Failure) {
+        match self {
+            Self::Page(p) => p.fail(f),
+            Self::Count(t) => t.fail(f),
+        }
+    }
+
+    fn held(&self) -> usize {
+        match self {
+            Self::Page(p) => p.held(),
+            Self::Count(t) => t.held(),
+        }
+    }
+
+    async fn hand(&mut self, last: bool) -> Result<(), crate::exec::Cut> {
+        match self {
+            Self::Page(p) => p.hand(last).await,
+            Self::Count(t) => t.hand(last).await,
+        }
+    }
+
+    fn caller(&self) -> mpsc::Sender<Bytes> {
+        match self {
+            Self::Page(p) => p.caller(),
+            Self::Count(t) => t.caller(),
+        }
+    }
+
+    async fn quiet(&mut self) -> Result<(), crate::exec::Cut> {
+        match self {
+            Self::Page(p) => p.quiet().await,
+            Self::Count(t) => t.quiet().await,
+        }
+    }
+
+    fn beat(&mut self) {}
+}
+
 /// Gather a read that does not follow into one document.
 async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
-    let page = gather(reader, false, |caller| Page {
-        caller,
-        entries: vec![0; ROOM],
-        committed: ROOM,
-        handed: ROOM,
-        lines: 0,
-        pending_lines: 0,
-        cursor: asked.cursor.map(str::to_owned),
-        before: None,
-        more: false,
-        skipped: 0,
-        tailing: asked.tail,
-        full: false,
-        busy: false,
-        failed: None,
+    let sink = gather(reader, false, |caller| {
+        Gathered::Page(Page {
+            caller,
+            entries: vec![0; ROOM],
+            committed: ROOM,
+            handed: ROOM,
+            lines: 0,
+            pending_lines: 0,
+            cursor: asked.cursor.map(str::to_owned),
+            before: None,
+            more: false,
+            skipped: 0,
+            tailing: asked.tail,
+            full: false,
+            busy: false,
+            failed: None,
+        })
     })
     .await?;
+    let Gathered::Page(page) = sink else {
+        return Err(ApiError::new(500, "internal_error", "the logs read failed"));
+    };
     if let Some(f) = page.failed {
         return Err(ended(f));
     }

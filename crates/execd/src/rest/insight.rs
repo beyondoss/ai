@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::jobs::json_ok;
-use super::logs::{ended, form_query, gather, number, reader, scope_of};
+use super::logs::{Gathered, ended, form_query, gather, number, reader, scope_of};
 use super::{ApiError, Call, Op, Query, decode, read_body};
 use crate::LogsQuery;
 use crate::exec::Cut;
@@ -43,37 +43,34 @@ pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     resp
 }
 
-/// What a read's lines are counted into.
-trait Count: Send + 'static {
-    fn line(&mut self, line: &[u8], meta: &Meta<'_>);
-    /// A line over a part, of which only its facts and `level` are known. Whether the count wanted more of it.
-    fn unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool;
+/// What a read's lines are counted into. An enum, not a type parameter of the sink: each sink type is a copy of
+/// the whole reader in the binary.
+enum Counts {
+    Fields(FieldCatalog),
+    Chart(Aggregator),
 }
 
-impl Count for Aggregator {
+impl Counts {
     fn line(&mut self, line: &[u8], meta: &Meta<'_>) {
-        self.add(line, meta);
+        match self {
+            Self::Fields(c) => c.add(line),
+            Self::Chart(a) => a.add(line, meta),
+        }
     }
 
+    /// A line over a part, of which only its facts and `level` are known. Whether the count wanted more of it.
     fn unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool {
-        self.add_unread(meta, level)
-    }
-}
-
-impl Count for FieldCatalog {
-    fn line(&mut self, line: &[u8], _: &Meta<'_>) {
-        self.add(line);
-    }
-
-    fn unread(&mut self, _: &Meta<'_>, _: Option<&str>) -> bool {
-        true
+        match self {
+            Self::Fields(_) => true,
+            Self::Chart(a) => a.add_unread(meta, level),
+        }
     }
 }
 
 /// The sink of one counted answer.
-struct Tally<C> {
+pub(super) struct Tally {
     caller: mpsc::Sender<Bytes>,
-    into: C,
+    into: Counts,
     /// A cursor followed the last entry; a commit said the read stopped early.
     placed: bool,
     more: bool,
@@ -89,7 +86,7 @@ struct Tally<C> {
     failed: Option<Failure>,
 }
 
-impl<C: Count> Answer for Tally<C> {
+impl Answer for Tally {
     fn entry(&mut self, e: &Entry<'_>) {
         self.placed = false;
         if e.kind == "gap" {
@@ -181,23 +178,29 @@ impl Counted {
 }
 
 /// Count what `query` reads into `into`, until it is all read or time is up.
-async fn count<C: Count>(call: &Call, query: LogsQuery, into: C) -> Result<(C, Counted), ApiError> {
+async fn count(call: &Call, query: LogsQuery, into: Counts) -> Result<(Counts, Counted), ApiError> {
     let mut reader = reader(call, query)?;
     reader.count(TURNS);
-    let tally = gather(reader, false, |caller| Tally {
-        caller,
-        into,
-        placed: false,
-        more: false,
-        cursor: None,
-        skipped: 0,
-        unread: 0,
-        until: 0,
-        reaches_from: 0,
-        pending: 0,
-        failed: None,
+    let sink = gather(reader, false, |caller| {
+        Gathered::Count(Box::new(Tally {
+            caller,
+            into,
+            placed: false,
+            more: false,
+            cursor: None,
+            skipped: 0,
+            unread: 0,
+            until: 0,
+            reaches_from: 0,
+            pending: 0,
+            failed: None,
+        }))
     })
     .await?;
+    let Gathered::Count(tally) = sink else {
+        return Err(ApiError::new(500, "internal_error", "the logs read failed"));
+    };
+    let tally = *tally;
     // Before the step is asked: a read that failed is its error, cursor or none. A counted read holds its turn to
     // its end, so it is busy only before it has counted anything.
     if let Some(f) = tally.failed {
@@ -253,8 +256,12 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
         cursor: text("cursor"),
         ..LogsQuery::default()
     };
-    let (catalog, counted) = count(call, query, FieldCatalog::default()).await?;
-    let mut doc = fields_doc(catalog.finish());
+    let into = Counts::Fields(FieldCatalog::default());
+    let (into, counted) = count(call, query, into).await?;
+    let mut doc = match into {
+        Counts::Fields(catalog) => fields_doc(catalog.finish()),
+        Counts::Chart(_) => Map::new(),
+    };
     counted.say(&mut doc);
     Ok(json_ok(200, &Value::Object(doc)))
 }
@@ -372,9 +379,12 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
         cursor,
         ..LogsQuery::default()
     };
-    let (aggregator, mut counted) = count(&call, query, aggregator).await?;
+    let (into, mut counted) = count(&call, query, Counts::Chart(aggregator)).await?;
     counted.rest = counted.rest.map(|c| format!("{window}{c}"));
-    let mut doc = chart_doc(aggregator.finish(), start_ms, end_ms);
+    let mut doc = match into {
+        Counts::Chart(a) => chart_doc(a.finish(), start_ms, end_ms),
+        Counts::Fields(_) => Map::new(),
+    };
     counted.say(&mut doc);
     Ok(json_ok(200, &Value::Object(doc)))
 }
@@ -397,8 +407,11 @@ fn chart_doc(chart: AggResult, start_ms: i64, end_ms: i64) -> Map<String, Value>
             if let Some(field) = s.calculation.field {
                 calculation["field"] = json!(field);
             }
-            let group: Map<String, Value> =
-                s.group.into_iter().map(|(k, v)| (k, json!(v))).collect();
+            // Inserted one by one: `collect` sorts, with a sort of its own in the binary.
+            let mut group = Map::new();
+            for (k, v) in s.group {
+                group.insert(k, json!(v));
+            }
             let values: Vec<Value> = s.values.into_iter().map(whole).collect();
             let mut one = json!({ "calculation": calculation, "group": group, "values": values });
             if let Some(total) = s.total {

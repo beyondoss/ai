@@ -298,7 +298,7 @@ impl FieldCatalog {
             .into_iter()
             .map(|(name, seen)| {
                 let mut values: Vec<_> = seen.values.into_iter().collect();
-                values.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                values.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 values.truncate(TOP);
                 FieldInfo {
                     name,
