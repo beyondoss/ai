@@ -532,14 +532,22 @@ async fn under_run_as_home_is_configurable_and_shutdown_kills_the_users_jobs() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(listed.len(), 2, "the job never started");
-    let read = post(addr, &[], &json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } })).await.json();
-    use base64::Engine as _;
-    let out = String::from_utf8(
-        base64::engine::general_purpose::STANDARD
-            .decode(read["data"].as_str().unwrap())
-            .unwrap(),
-    )
-    .unwrap();
+    // The job says HOME after its pids: until it has, and execd has read it, there is nothing to compare.
+    let mut out = String::new();
+    for _ in 0..200 {
+        let read = post(addr, &[], &json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } })).await.json();
+        use base64::Engine as _;
+        out = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(read["data"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        if out.ends_with('\n') {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert_eq!(out, "HOME=/tmp\n");
     let alive = |p: u32| std::path::Path::new(&format!("/proc/{p}")).exists();
     assert!(listed.iter().all(|&p| alive(p)));
