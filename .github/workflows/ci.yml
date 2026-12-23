@@ -742,7 +742,8 @@ jobs:
         with:
           shared-key: clients
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: sudo apt-get install -y musl-tools
+      - if: matrix.name == 'containers'
+        run: sudo apt-get install -y musl-tools
       # The Python drivers load the job client's kernel as a native library, built with the pinned compiler.
       - run: rustup toolchain install "$(cat crates/job-client-ffi/toolchain)" --profile minimal
       - name: matrix
