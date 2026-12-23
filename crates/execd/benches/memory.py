@@ -31,6 +31,8 @@ import urllib.request
 # 2026-12-22) plus 10%. The ten: idle 4684 to 4692, after the burst 7224 to 7784, after the reads 7616 to 8156.
 # 2 MiB held on purpose in `main` puts all three over.
 GATE_LIMITS = {"idle": 5161, "after_burst": 8562, "after_reads": 8971}
+# KiB under which a sum is not execd: the lookup missed it.
+GATE_FLOOR = 2048
 ROLLUP = ["Rss", "Pss", "Pss_Anon", "Pss_File", "Private_Dirty", "Anonymous", "AnonHugePages"]
 
 
@@ -235,24 +237,52 @@ def scen_burst(a, srv, root):
 
 
 def processes(binary):
-    """The pids running `binary`: execd and the processes it keeps of itself (one outlives it, by design)."""
+    """The pids running `binary`: execd and the processes it keeps of itself (one outlives it, by design). One
+    that cannot be looked at is an error, not one left out."""
     want, out = os.path.realpath(binary), []
     for d in os.listdir("/proc"):
-        if d.isdigit():
-            try:
-                if os.readlink(f"/proc/{d}/exe") == want:
-                    out.append(int(d))
-            except OSError:
-                pass
+        if not d.isdigit():
+            continue
+        try:
+            if os.readlink(f"/proc/{d}/exe") == want:
+                out.append(int(d))
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # gone, or a kernel thread: neither runs anything
+        except PermissionError:
+            # Another user's, unless it says it is this binary.
+            line = cmdline(int(d))
+            if want in line or "--execd-run-as-helper" in line:
+                raise SystemExit(f"gate: cannot read process {d}, which is this binary's: {line!r}")
     return out
 
 
-def pss_of_all(binary):
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return ""
+
+
+def pss_of_all(binary, server, programs, step):
+    """(KiB of Pss, how many processes) over every process of `binary`. Fails unless the server is among them, and
+    with `programs` running a keeper too, and the sum is one execd could have: a lookup that finds too little
+    must not pass a limit."""
+    pids = processes(binary)
+    if server not in pids:
+        raise SystemExit(f"gate: {step}: the server, pid {server}, is not among the processes counted: {pids}")
+    if programs and not any("--execd-run-as-helper keep" in cmdline(p) for p in pids if p != server):
+        raise SystemExit(f"gate: {step}: programs run and no keeper is among the processes counted: {pids}")
     total = 0
-    for pid in processes(binary):
-        with open(f"/proc/{pid}/smaps_rollup") as f:
-            total += sum(int(line.split()[1]) for line in f if line.startswith("Pss:"))
-    return total
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/smaps_rollup") as f:
+                total += sum(int(line.split()[1]) for line in f if line.startswith("Pss:"))
+        except OSError as e:
+            raise SystemExit(f"gate: {step}: cannot read the memory of process {pid}: {e}")
+    if total < GATE_FLOOR:
+        raise SystemExit(f"gate: {step}: {total} KiB of Pss over {len(pids)} processes is under {GATE_FLOOR}: not a measure")
+    return total, len(pids)
 
 
 def api(port, method, path, body=None):
@@ -268,7 +298,7 @@ def scen_gate(a, srv, root):
         api(srv.port, "POST", "/v1/jobs", {"id": name, "command": "sh", "args": ["-c", script]})
 
     time.sleep(1.0)
-    idle = pss_of_all(a.bin)
+    idle = pss_of_all(a.bin, srv.pid, False, "idle")
     # What a sandbox has running: ten quiet programs and one server that prints.
     for i in range(10):
         start(f"quiet{i}", "exec sleep 600")
@@ -285,13 +315,15 @@ def scen_gate(a, srv, root):
         time.sleep(0.1)
     # The runtime's idle blocking threads are gone after ten seconds: what is left is what stays.
     time.sleep(11.0)
-    burst = pss_of_all(a.bin)
+    burst = pss_of_all(a.bin, srv.pid, True, "after_burst")
     for _ in range(30):
         doc = json.loads(api(srv.port, "GET", "/v1/logs?tail=1000"))
         if len(doc["entries"]) < 1000:
             raise SystemExit(f"gate: a read gave {len(doc['entries'])} entries, not 1000")
     time.sleep(2.0)
-    return {"gate": {"idle": idle, "after_burst": burst, "after_reads": pss_of_all(a.bin)}}
+    reads = pss_of_all(a.bin, srv.pid, True, "after_reads")
+    steps = {"idle": idle, "after_burst": burst, "after_reads": reads}
+    return {"gate": {k: v[0] for k, v in steps.items()}, "gate_processes": {k: v[1] for k, v in steps.items()}}
 
 
 SCEN = {"gate": scen_gate, "idle": scen_idle, "streams": scen_streams, "jobs": scen_jobs, "burst": scen_burst}
@@ -349,7 +381,7 @@ def main():
     print()
     if "gate" in res:
         for k, v in res["gate"].items():
-            print(f"gate: {k}: {v:.0f} KiB of Pss, limit {GATE_LIMITS[k]}{'  OVER' if k in over else ''}")
+            print(f"gate: {k}: {v:.0f} KiB of Pss over {res['gate_processes'][k]:.0f} processes, limit {GATE_LIMITS[k]}{'  OVER' if k in over else ''}")
     if over:
         sys.exit(1)
 

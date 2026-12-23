@@ -719,8 +719,8 @@ jobs:
         if: always()
         run: python3 -I .github/scripts/flaky-report.py "execd-models" target/nextest/ci-model/junit.xml
   # What execd holds in a customer's sandbox, on the static musl release build: Pss idle, after a burst and
-  # after log reads against the limits in crates/execd/benches/memory.py. A job of its own, so the run is no
-  # longer for it. Restore-only cache, written by cache-warm.yml on main.
+  # after log reads against the limits in crates/execd/benches/memory.py. Not the artifact that ships: a release
+  # is profile-guided (release-execd.yml) and this build is not. A job of its own, so the run is no longer for it. Restore-only cache, written by cache-warm.yml on main.
   execd-memory:
     name: execd memory
     needs: changes
