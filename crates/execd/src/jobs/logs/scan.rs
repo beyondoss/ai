@@ -103,6 +103,8 @@ pub(super) struct Found {
     pub(super) stream: usize,
     pub(super) start: u64,
     pub(super) line: u64,
+    /// More of its line follows it.
+    pub(super) partial: bool,
 }
 
 /// Offer a line the scan met below `c` to the tail, when it is one the read is about ([`Src::matches`]).
@@ -125,7 +127,7 @@ pub(super) fn offer(
     {
         newest.hold(Cand {
             key,
-            len: written_len(&src.job, text),
+            len: written_len(&src.job, &src.scope, text, f.start == f.line, f.partial),
             src: f.index,
             stream: f.stream,
             line: f.line,
@@ -245,12 +247,13 @@ pub(super) async fn window(
             if sealed && at >= end {
                 for (s, open) in open.iter_mut().enumerate() {
                     if let Some(o) = open.take() {
-                        o.end(&mut |start, line, text, _| {
+                        o.end(&mut |start, line, text, partial| {
                             let found = Found {
                                 index,
                                 stream: s,
                                 start,
                                 line,
+                                partial,
                             };
                             later.push((found, text));
                         });
@@ -343,6 +346,7 @@ pub(super) async fn window(
                     stream: s,
                     start,
                     line,
+                    partial,
                 };
                 if w.query.is_some() && (partial || start != line) {
                     later.push((found, text));

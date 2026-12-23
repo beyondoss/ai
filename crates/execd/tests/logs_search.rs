@@ -1068,3 +1068,84 @@ async fn pages_back_cut_by_bytes_and_inside_a_long_line_miss_nothing() {
         assert_eq!(once(&paged), once(&all), "tail {tail}");
     }
 }
+
+/// Context does not reach across a line that was left out: the matches just before and just after it bring the
+/// lines on their own side of it, however the read is cut, and it is counted once.
+#[tokio::test]
+async fn context_stops_at_a_line_left_out() {
+    let fx = rig();
+    let huge = "head -c 1100000 /dev/zero | tr '\\0' x; echo";
+    fx.start(
+        "a",
+        &format!("for i in 1 2 3 4 5; do echo p$i; done; echo match-1; {huge}; echo match-2; for i in 1 2 3 4 5; do echo s$i; done"),
+    )
+    .await;
+    fx.ended(&["a"]).await;
+    // After a match, nothing past the line left out.
+    fx.start(
+        "b",
+        &format!("echo q1; echo q2; echo q3; echo match-3; echo r1; {huge}; echo r2; echo r3"),
+    )
+    .await;
+    fx.ended(&["b"]).await;
+    let want = [
+        "match-1", "match-2", "match-3", "p3", "p4", "p5", "q1", "q2", "q3", "r1", "s1", "s2", "s3",
+    ];
+    let sorted = |all: &[Value]| {
+        let mut t = texts(all);
+        t.sort_unstable();
+        t
+    };
+    let params = [("query", "match"), ("context", "3")];
+
+    let one = fx.get(&params).await;
+    assert_eq!(sorted(&entries(&one)), want);
+    assert_eq!(left_out(&one), 2);
+
+    for (limit, budget) in [("1", 600_000), ("10000", 0)] {
+        fx.points.set("logs.budget", budget);
+        let (mut got, mut cursor, mut left) = (Vec::new(), String::new(), 0);
+        for answer in 0.. {
+            assert!(answer < 1000, "reading on does not end");
+            let mut p = params.to_vec();
+            p.push(("limit", limit));
+            if !cursor.is_empty() {
+                p.push(("cursor", &cursor));
+            }
+            let d = fx.get(&p).await;
+            left += left_out(&d);
+            got.extend(entries(&d));
+            if d["more"] != true {
+                break;
+            }
+            cursor = d["cursor"].as_str().unwrap().to_owned();
+        }
+        fx.points.set("logs.budget", 600_000);
+        assert_eq!(sorted(&got), want, "limit {limit}, budget {budget}");
+        assert_eq!(left, 2, "limit {limit}, budget {budget}");
+    }
+
+    // Pages back may give a line of context on both sides of their edge, and none that a read forward does not.
+    for tail in ["1", "2", "3"] {
+        let (mut got, mut left, mut before) = (Vec::new(), 0, String::new());
+        for page in 0.. {
+            assert!(page < 100, "paging back does not end");
+            let mut p = params.to_vec();
+            p.push(("tail", tail));
+            if !before.is_empty() {
+                p.push(("before", &before));
+            }
+            let d = fx.get(&p).await;
+            left += left_out(&d);
+            got.extend(entries(&d));
+            let Some(b) = d["before"].as_str() else {
+                break;
+            };
+            before = b.to_owned();
+        }
+        let mut texts = sorted(&got);
+        texts.dedup();
+        assert_eq!(texts, want, "tail {tail}");
+        assert_eq!(left, 2, "tail {tail}");
+    }
+}

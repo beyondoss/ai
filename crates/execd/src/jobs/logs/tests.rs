@@ -4,6 +4,7 @@ use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
 use super::entry::written_len;
 use super::lines::{ERR, PART_MAX};
+use super::long::LEVEL_MAX;
 use super::merge::Reader;
 use super::merge::Round;
 use super::order::ZERO;
@@ -1511,29 +1512,62 @@ async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
     assert_eq!(next.skipped, 0);
 }
 
-/// A tail counts a line's text as it is written: never less than the escaped text.
+/// A tail's cap counts at least what a line's entry takes as written, whatever the line, and the longest it can
+/// count is within the cap, so the newest line is always kept.
 #[test]
-fn a_tail_counts_text_as_it_is_written() {
-    let every: Vec<u8> = (0..=255).collect();
-    let written = |text: &[u8]| {
-        let mut out = Vec::new();
-        let e = Entry {
-            kind: "line",
-            line: Some(String::from_utf8_lossy(text).into_owned().into()),
-            ..Entry::default()
-        };
-        e.write(Order::Stream, &mut out);
-        out.len() as u64
-    };
-    for text in [
-        &every[..],
-        b"plain",
-        b"\x01\x01",
-        "h\u{e9}".as_bytes(),
-        b"{}",
-    ] {
-        let escaped = written(text) - written(b"");
-        let times = if text.starts_with(b"{") { 2 } else { 1 };
-        assert_eq!(written_len("", text), escaped * times + 128, "{text:?}");
+fn a_tail_never_counts_an_entry_short() {
+    let control = "\u{1}".repeat(PART_MAX);
+    let texts: [Vec<u8>; 8] = [
+        b"plain".to_vec(),
+        (0..=255).collect(),
+        br#"{"level":50,"message":"a \"q\" \u0001 \\","x":1}"#.to_vec(),
+        br#"  {"severity":"WARNING","msg":"leading space"}"#.to_vec(),
+        b"\x1b[31m{\"level\":10,\"msg\":\"colour\"}\x1b[0m".to_vec(),
+        br#"{"log":{"level":30},"fields":{"message":"nested"}}"#.to_vec(),
+        control.clone().into_bytes(),
+        format!("{{{}", "\u{1}".repeat(PART_MAX - 1)).into_bytes(),
+    ];
+    let (job, scope) = ("web", "a \"scope\"\u{1}");
+    for text in &texts {
+        for (first, partial) in [(true, false), (true, true), (false, true), (false, false)] {
+            // What a part says of its line, at the most it can.
+            let (level, message) = match (first, partial) {
+                (true, false) => {
+                    let s = logs_query::summarize(text);
+                    (s.level, s.message)
+                }
+                _ => (
+                    Some(control[..LEVEL_MAX].to_owned()),
+                    first.then(|| control.clone()),
+                ),
+            };
+            let entry = Entry {
+                kind: "line",
+                t: "2026-12-22T17:00:00.000000000Z",
+                job,
+                run: u64::MAX,
+                stream: Some("stdout"),
+                offset: Some(u64::MAX),
+                level: level.as_deref(),
+                message: message.as_deref(),
+                matched: true,
+                context_cut: true,
+                line: Some(String::from_utf8_lossy(text)),
+                partial: true,
+                scope: Some(scope),
+                ..Entry::default()
+            };
+            for order in [Order::Stream, Order::Document] {
+                let mut out = Vec::new();
+                entry.write(order, &mut out);
+                let counted = written_len(job, scope, text, first, partial);
+                assert!(
+                    (out.len() as u64) < counted,
+                    "{} written, {counted} counted, first {first}, partial {partial}",
+                    out.len()
+                );
+                assert!(counted <= execd_jobs::logs::TAIL_BYTES, "{counted}");
+            }
+        }
     }
 }

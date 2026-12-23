@@ -4320,7 +4320,7 @@
           },
           "skipped_long_lines": {
             "type": "integer",
-            "description": "Lines over 1 MiB that the search (`query`) left out, unsearched; absent when none. Each is counted once over all the answers of one read, so their sum is the whole count. A read with no `query` gives such lines and has no count."
+            "description": "Lines over 1 MiB that the search (`query`) left out without searching them; absent when none. Each is counted once over all the answers of one read, so their sum is the whole count. A read with no `query` gives such lines and has no count."
           },
           "before": {
             "type": "string",

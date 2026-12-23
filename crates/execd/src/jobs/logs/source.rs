@@ -946,9 +946,15 @@ impl Src {
         self.bound = mark_advance(self.bound, key);
         let past = self.page.is_some_and(|p| !merge_lt(&key, &p));
         let given = self.after.is_some_and(|m| given(&key, &m));
-        if self.span.holds(&key) && page_holds(start, self.cut_at[s]) && !past && !given {
+        if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
+            return;
+        }
+        // Context stops here whoever counts the line: a page or a resume that does not must give the same lines.
+        self.ctx.restart(s, 0);
+        // Not this answer's to count: past its page, given by an earlier one, or before a tail's oldest match,
+        // where it is read only on the way to the lines of context.
+        if !past && !given && start >= self.ctx.quiet[s] {
             self.fresh = true;
-            self.ctx.restart(s, 0);
             self.ready[s].push_back(l);
         }
     }

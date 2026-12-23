@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 static ONE: Mutex<()> = Mutex::const_new(());
 
 /// The longest `level` carried to a line's other parts.
-const LEVEL_MAX: usize = 64;
+pub(super) const LEVEL_MAX: usize = 64;
 
 /// What the frame of a part of a long line says beside its text.
 pub(super) struct Said {
