@@ -193,3 +193,48 @@ fn fields_with_type_and_commonest_values() {
     assert!(out.capped);
     assert!(out.fields[0].capped);
 }
+
+/// The catalog counts what the line's map holds: a repeated key's last value, members by name (which decides
+/// what gets in once a cap is near), and nothing of a line that is not an object.
+#[test]
+fn fields_are_counted_as_the_lines_object() {
+    let mut catalog = FieldCatalog::default();
+    catalog.add(br#"{"a":1,"a":2,"o":{"z":1},"o":{"y":"s"},"log":{"level":"ERR"}}"#);
+    catalog.add(br#"{"b":1,"c":1e400}"#);
+    catalog.add(br#"{"b":1,}"#);
+    catalog.add(br#"{"e":"\u0041","e\u0041":true,"n":[-1,[2.50,{"k":null}]]}"#);
+    let out = catalog.finish();
+    let got: Vec<_> = out
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.count, f.values.clone()))
+        .collect();
+    let one = |v: &str| vec![(v.to_owned(), 1)];
+    assert_eq!(
+        got,
+        [
+            ("a", 1, one("2")),
+            ("e", 1, one("A")),
+            ("eA", 1, one("true")),
+            ("level", 1, one("error")),
+            ("log.level", 1, one("ERR")),
+            ("n", 2, vec![("-1".to_owned(), 1), ("2.5".to_owned(), 1)]),
+            ("o.y", 1, one("s")),
+        ]
+    );
+
+    // At the cap on names it is the first by name that get in, however the line orders them.
+    let mut catalog = FieldCatalog::default();
+    let members: Vec<String> = (0..=MAX_FIELDS)
+        .rev()
+        .map(|i| format!(r#""k{i:04}":1"#))
+        .collect();
+    catalog.add(format!("{{{}}}", members.join(",")).as_bytes());
+    let out = catalog.finish();
+    assert_eq!(out.fields[0].name, "k0000");
+    assert!(
+        out.fields
+            .iter()
+            .all(|f| f.name != format!("k{MAX_FIELDS:04}"))
+    );
+}
