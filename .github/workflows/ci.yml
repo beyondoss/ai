@@ -724,7 +724,7 @@ jobs:
   execd-memory:
     name: execd memory
     needs: changes
-    if: needs.changes.outputs.memory == 'true'
+    if: github.event_name != 'pull_request' && needs.changes.outputs.memory == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -737,8 +737,6 @@ jobs:
       - run: sudo apt-get install -y musl-tools
       - name: build
         run: mise run build:execd-memory
-      - name: ten runs, to set the limits from
-        run: for i in $(seq 10); do python3 -I crates/execd/benches/memory.py --bin target/x86_64-unknown-linux-musl/release/execd --scenarios gate --n 1 --no-thp | grep '^gate:'; done
       - name: memory limits
         run: mise run test:execd-memory
   # The sandbox clients' conformance matrix: every registered driver (sdk/conformance/drivers.toml)

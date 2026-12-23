@@ -27,8 +27,10 @@ import threading
 import time
 import urllib.request
 
-# KiB of Pss, all execd's processes: the p95 of 10 runs plus 10%.
-GATE_LIMITS = {"idle": 1 << 30, "after_burst": 1 << 30, "after_reads": 1 << 30}
+# KiB of Pss, all execd's processes: the p95 (the highest) of 10 runs on the CI runner (ubuntu-24.04, x86_64,
+# 2026-12-22) plus 10%. The ten: idle 4684 to 4692, after the burst 7224 to 7784, after the reads 7616 to 8156.
+# 2 MiB held on purpose in `main` puts all three over.
+GATE_LIMITS = {"idle": 5161, "after_burst": 8562, "after_reads": 8971}
 ROLLUP = ["Rss", "Pss", "Pss_Anon", "Pss_File", "Private_Dirty", "Anonymous", "AnonHugePages"]
 
 
