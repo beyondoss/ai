@@ -569,16 +569,15 @@ pub fn judged_mark(mark: Key, frontier: Option<Key>) -> (r: Key)
         return f;
     }
     // The key just before `f`: nothing lies between them, so it is at or after `mark`.
-    let r = if f.rank > 0 {
-        Key { rank: (f.rank - 1) as u8, ..f }
+    if f.rank > 0 {
+        Key { rank: f.rank - 1, ..f }
     } else if f.pos > 0 {
-        Key { pos: (f.pos - 1) as u64, rank: u8::MAX, ..f }
+        Key { pos: f.pos - 1, rank: u8::MAX, ..f }
     } else if f.job > 0 {
-        Key { time: f.time, job: (f.job - 1) as u64, pos: u64::MAX, rank: u8::MAX }
+        Key { time: f.time, job: f.job - 1, pos: u64::MAX, rank: u8::MAX }
     } else {
-        Key { time: (f.time - 1) as u64, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
-    };
-    r
+        Key { time: f.time - 1, job: u64::MAX, pos: u64::MAX, rank: u8::MAX }
+    }
 }
 
 /// LG43: whether a line at `k` of a run resumed by the mark `after` (`None`: not resumed by it) is still to
@@ -607,7 +606,7 @@ pub fn after_read(bound: Key) -> (r: Key)
         bound.rank < u8::MAX ==> key_lt(bound, r) && r == (Key { rank: (bound.rank + 1) as u8, ..bound }),
         bound.rank == u8::MAX ==> r == bound,
 {
-    if bound.rank < u8::MAX { Key { rank: (bound.rank + 1) as u8, ..bound } } else { bound }
+    if bound.rank < u8::MAX { Key { rank: bound.rank + 1, ..bound } } else { bound }
 }
 
 /// LG16: whether a cursor may leave a run out: the run can write nothing more (`sealed`), its times can be
