@@ -548,6 +548,7 @@ jobs:
       mcpapps: ${{ steps.diff.outputs.mcpapps }}
       agent: ${{ steps.diff.outputs.agent }}
       sim: ${{ steps.diff.outputs.sim }}
+      memory: ${{ steps.diff.outputs.memory }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -564,6 +565,7 @@ jobs:
           mcpapps=false
           agent=false
           sim=false
+          memory=false
           if [ "$EVENT" = pull_request ] || [ "$EVENT" = workflow_dispatch ] || [ "$EVENT" = merge_group ]; then
             base=${BASE_SHA:-$(git rev-parse origin/main)}
             if git diff --no-renames --name-only "$base"...HEAD | grep -qE '(^|/)Cargo\.toml$|^Cargo\.lock$|^\.cargo/(audit\.toml|config(\.toml)?)$|(^|/)rust-toolchain(\.toml)?$|(^|/)Dockerfile[^/]*$'; then
@@ -584,6 +586,10 @@ jobs:
           if [ -n "${base:-}" ] && git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/execd[^/]*/|^crates/exec-notify/|^\.github/workflows/ci\.yml$'; then
             sim=true
           fi
+          # What execd's binary is built from, its memory limit and how it is built.
+          if [ -n "${base:-}" ] && git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/(execd[^/]*|exec-notify|logs-query)/|^Cargo\.(toml|lock)$|^mise\.toml$|^\.github/workflows/ci\.yml$'; then
+            memory=true
+          fi
           # The agent's MCP client and its apps bridge, the interop check itself, and this workflow.
           if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^crates/agent/src/(tools/mcp|serve/)|^crates/agent/eval/mcp_apps_interop/|^\.github/workflows/ci\.yml$'; then
             mcpapps=true
@@ -598,7 +604,7 @@ jobs:
           # is code. fmt (dprint, module tables) and `changes` still run.
           if [ -n "${base:-}" ]; then
             code=$(git diff --no-renames --name-only "$base"...HEAD | python3 -I .github/scripts/docs-only.py | sed 's/^code=//')
-            if [ "$code" = false ]; then deps=false execd=false clients=false mcpapps=false agent=false sim=false; fi
+            if [ "$code" = false ]; then deps=false execd=false clients=false mcpapps=false agent=false sim=false memory=false; fi
             [ "$code" = false ] || code=true
           fi
           echo "code=$code" >>"$GITHUB_OUTPUT"
@@ -608,6 +614,7 @@ jobs:
           echo "mcpapps=$mcpapps" >>"$GITHUB_OUTPUT"
           echo "agent=$agent" >>"$GITHUB_OUTPUT"
           echo "sim=$sim" >>"$GITHUB_OUTPUT"
+          echo "memory=$memory" >>"$GITHUB_OUTPUT"
   # The simulation (crates/execd/docs/SIMULATION.md): the committed plans, the sweep and fixed seeds,
   # then new seeds for the time left. The committed plans and the sweep block, except on a bound on time.
   # Fixed and new seeds only report (the summary, and the plans in the artifact) until they have been
@@ -711,6 +718,29 @@ jobs:
       - name: report flaky model tests
         if: always()
         run: python3 -I .github/scripts/flaky-report.py "execd-models" target/nextest/ci-model/junit.xml
+  # What execd holds in a customer's sandbox, on the static musl release build: Pss idle, after a burst and
+  # after log reads against the limits in crates/execd/benches/memory.py. A job of its own, so the run is no
+  # longer for it. Restore-only cache, written by cache-warm.yml on main.
+  execd-memory:
+    name: execd memory
+    needs: changes
+    if: needs.changes.outputs.memory == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: execd-memory
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: sudo apt-get install -y musl-tools
+      - name: build
+        run: mise run build:execd-memory
+      - name: ten runs, to set the limits from
+        run: for i in $(seq 10); do python3 -I crates/execd/benches/memory.py --bin target/x86_64-unknown-linux-musl/release/execd --scenarios gate --n 1 --no-thp | grep '^gate:'; done
+      - name: memory limits
+        run: mise run test:execd-memory
   # The sandbox clients' conformance matrix: every registered driver (sdk/conformance/drivers.toml)
   # against execd on this runner, in Alpine (real busybox), in Debian under EXECD_RUN_AS, on a
   # read-only mount, and on a disk that fills. Only when the
@@ -916,14 +946,14 @@ jobs:
   # Mutation testing is not a PR check: a missed mutant is a test gap, not a bug, and the per-PR
   # run added about an hour to every gateway change. The full mutation sweep is weekly (deep.yml).
   # Single required status check. Branch protection can require just `Check`; it stays green only if
-  # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `execd-models`, `clients`, `differential`, `mcp-apps-interop` and `mcp-events-conformance` may be
+  # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `execd-memory`, `execd-models`, `clients`, `differential`, `mcp-apps-interop` and `mcp-events-conformance` may be
   # skipped on any event (each must pass only when it ran: the change touched dependencies / execd), and the heavy jobs (`archive`, `test`, `verus`, `sdk-ts`,
   # `sdk-python`, `gateway-stress`, `build`) may be skipped on a pull_request only (they run in the merge queue, so every commit that
   # reaches main passed them). Cheap (no build), and keeps the required-check name stable.
   Check:
     name: Check
     runs-on: ubuntu-24.04
-    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, execd-models, clients, differential, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
+    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, execd-memory, execd-models, clients, differential, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
     if: always()
     steps:
       - name: Gate on all checks
@@ -931,7 +961,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} execd-models=${{ needs.execd-models.result }} clients=${{ needs.clients.result }} differential=${{ needs.differential.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
+          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} execd-memory=${{ needs.execd-memory.result }} execd-models=${{ needs.execd-models.result }} clients=${{ needs.clients.result }} differential=${{ needs.differential.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
           # The heavy jobs (archive, test, verus, sdk-ts, sdk-python, gateway-stress, build) are skipped on a
           # pull_request and nowhere else: they run once, in the merge queue, on the commit that lands. A skip
           # on the merge queue or a dispatch is a job that never ran, which must not read as green.
@@ -953,6 +983,7 @@ jobs:
             && pr_only "${{ needs.sdk-python.result }}" \
             && { [ "${{ needs.advisories.result }}" = "success" ] || [ "${{ needs.advisories.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
+            && { [ "${{ needs.execd-memory.result }}" = "success" ] || [ "${{ needs.execd-memory.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-models.result }}" = "success" ] || [ "${{ needs.execd-models.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
             && { [ "${{ needs.differential.result }}" = "success" ] || [ "${{ needs.differential.result }}" = "skipped" ]; } \

@@ -5,6 +5,10 @@
         [--scenarios idle,streams,jobs,burst] [--stub] [--style execd|addr|busybox]
 (--stub: `beyond-ai-demo exec-stub`; --style addr: the Rust floor; --style busybox: busybox httpd)
 
+`--scenarios gate` is the merge queue's memory limit (`mise run test:execd-memory`): on fresh servers it takes
+the Pss of every process of the binary idle, after a burst of 16 programs and after 30 reads of their logs,
+and exits 1 when one is over its limit (`GATE_LIMITS`).
+
 Prints one JSON object: per scenario, the median of `--n` fresh servers of smaps_rollup fields in
 KiB (Rss, Pss, Pss_Anon, Pss_File, Private_Dirty, Anonymous, AnonHugePages), VmRSS and the thread
 count, and the THP setting. Standard library only. The server runs with its stdio discarded;
@@ -13,6 +17,7 @@ count, and the THP setting. Standard library only. The server runs with its stdi
 import argparse
 import json
 import os
+import shutil
 import socket
 import statistics
 import subprocess
@@ -20,7 +25,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
+# KiB of Pss, all execd's processes: the p95 of 10 runs plus 10%.
+GATE_LIMITS = {"idle": 1 << 30, "after_burst": 1 << 30, "after_reads": 1 << 30}
 ROLLUP = ["Rss", "Pss", "Pss_Anon", "Pss_File", "Private_Dirty", "Anonymous", "AnonHugePages"]
 
 
@@ -49,6 +57,11 @@ class Server:
         env = dict(os.environ)
         if a.style == "execd" and not a.stub:
             env.update(EXECD_LISTEN=f"127.0.0.1:{self.port}", EXECD_ROOT=root, EXECD_HOME=root)
+            if "gate" in a.scenarios:
+                # A ledger and a jobs directory, as a sandbox has them.
+                for var, name in (("EXECD_STATE_DIR", "state"), ("EXECD_JOBS_DIR", "jobs")):
+                    env[var] = os.path.join(root, name)
+                    os.mkdir(env[var], 0o700)
         for kv in a.env:
             k, v = kv.split("=", 1)
             env[k] = v
@@ -219,7 +232,67 @@ def scen_burst(a, srv, root):
             "burst_after_idle": after_idle, "burst_baseline": base}
 
 
-SCEN = {"idle": scen_idle, "streams": scen_streams, "jobs": scen_jobs, "burst": scen_burst}
+def processes(binary):
+    """The pids running `binary`: execd and the processes it keeps of itself (one outlives it, by design)."""
+    want, out = os.path.realpath(binary), []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if os.readlink(f"/proc/{d}/exe") == want:
+                    out.append(int(d))
+            except OSError:
+                pass
+    return out
+
+
+def pss_of_all(binary):
+    total = 0
+    for pid in processes(binary):
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            total += sum(int(line.split()[1]) for line in f if line.startswith("Pss:"))
+    return total
+
+
+def api(port, method, path, body=None):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read()
+
+
+def scen_gate(a, srv, root):
+    def start(name, script):
+        api(srv.port, "POST", "/v1/jobs", {"id": name, "command": "sh", "args": ["-c", script]})
+
+    time.sleep(1.0)
+    idle = pss_of_all(a.bin)
+    # What a sandbox has running: ten quiet programs and one server that prints.
+    for i in range(10):
+        start(f"quiet{i}", "exec sleep 600")
+    start("server", "while :; do echo 'a normal log line of some length'; sleep 0.02; done")
+    time.sleep(1.0)
+    line = 'printf "{\\"level\\":\\"info\\",\\"status\\":%d,\\"n\\":%d,\\"msg\\":\\"request done in some time\\"}\\n",200+i%4,i'
+    for i in range(16):
+        start(f"burst{i}", f"exec awk 'BEGIN{{for(i=0;i<120000;i++){line}}}'")
+    deadline = time.time() + 60
+    while any(j["state"] == "running" and j["id"].startswith("burst")
+              for j in json.loads(api(srv.port, "GET", "/v1/jobs"))["jobs"]):
+        if time.time() > deadline:
+            raise SystemExit("gate: the burst did not end")
+        time.sleep(0.1)
+    # The runtime's idle blocking threads are gone after ten seconds: what is left is what stays.
+    time.sleep(11.0)
+    burst = pss_of_all(a.bin)
+    for _ in range(30):
+        doc = json.loads(api(srv.port, "GET", "/v1/logs?tail=1000"))
+        if len(doc["entries"]) < 1000:
+            raise SystemExit(f"gate: a read gave {len(doc['entries'])} entries, not 1000")
+    time.sleep(2.0)
+    return {"gate": {"idle": idle, "after_burst": burst, "after_reads": pss_of_all(a.bin)}}
+
+
+SCEN = {"gate": scen_gate, "idle": scen_idle, "streams": scen_streams, "jobs": scen_jobs, "burst": scen_burst}
 
 
 def median_of(runs):
@@ -250,19 +323,33 @@ def main():
         runs = []
         for _ in range(a.n):
             with tempfile.TemporaryDirectory() as root:
-                srv = Server(a, root)
+                run = a
+                if name == "gate":
+                    # A copy of its own: what runs it is this server's and nothing else's.
+                    run = argparse.Namespace(**vars(a))
+                    run.bin = shutil.copy(a.bin, os.path.join(root, "execd"))
+                srv = Server(run, root)
                 try:
-                    runs.append(SCEN[name](a, srv, root))
+                    runs.append(SCEN[name](run, srv, root))
                 finally:
                     srv.close()
+                    if name == "gate":
+                        for pid in processes(run.bin):
+                            os.kill(pid, 9)
         res.update(median_of(runs))
     try:
         thp = open("/sys/kernel/mm/transparent_hugepage/enabled").read().strip()
     except OSError:
         thp = "unknown"
+    over = {k: v for k, v in res.get("gate", {}).items() if v > GATE_LIMITS[k]}
     json.dump({"label": a.label, "bin": a.bin, "env": a.env, "cpus": a.cpus, "n": a.n,
                "thp": thp, "thp_disabled_for_server": a.no_thp, "unit": "KiB (medians)", "results": res}, sys.stdout, indent=1)
     print()
+    if "gate" in res:
+        for k, v in res["gate"].items():
+            print(f"gate: {k}: {v:.0f} KiB of Pss, limit {GATE_LIMITS[k]}{'  OVER' if k in over else ''}")
+    if over:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
