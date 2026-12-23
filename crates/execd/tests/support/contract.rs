@@ -233,6 +233,12 @@ pub fn begin(
     })
 }
 
+/// Whether `v` is a `components/schemas/{name}` of the document.
+pub fn is_a(name: &str, v: &Value) -> bool {
+    let schema = json!({ "$ref": format!("#/components/schemas/{name}") });
+    validator(&format!("/components/schemas/{name}"), &schema).is_valid(v)
+}
+
 impl Contract {
     /// One parsed JSON body or NDJSON frame.
     pub fn value(&self, v: &Value) {

@@ -373,7 +373,9 @@ mut_pipe_done_while_blocked = [
   "beyond-execd-jobs/mut_pipe_done_while_blocked",
 ] # K6-K9
 mut_pipe_never_done = ["beyond-execd-jobs/mut_pipe_never_done"] # K6-K9
-mut_turn_passes_sibling = ["beyond-execd-jobs/mut_turn_passes_sibling"] # tests/turns.rs
+mut_turn_passes_sibling = [
+  "beyond-execd-jobs/mut_turn_passes_sibling",
+] # tests/turns.rs
 mut_pipe_keeper_death_silent = [
   "beyond-execd-jobs/mut_pipe_keeper_death_silent",
 ] # K6-K9
@@ -472,6 +474,9 @@ mut_cursor_lists_done = [
 mut_search_stops_unprogressed = [
   "beyond-execd-jobs/mut_search_stops_unprogressed",
 ]
+mut_stopped_job_adopted = [
+  "beyond-execd-jobs/mut_stopped_job_adopted",
+]
 mut_search_never_stops = [
   "beyond-execd-jobs/mut_search_never_stops",
 ]
@@ -569,7 +574,7 @@ mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including on
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",
 ] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
-mut_level_forgets_segment = ["beyond-execd-jobs/mut_level_forgets_segment"]
+mut_level_below_share = ["beyond-execd-jobs/mut_level_below_share"]
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)

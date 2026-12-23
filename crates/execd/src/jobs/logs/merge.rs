@@ -193,6 +193,7 @@ impl Reader {
             src.mark = self.marks.then(|| j.mark.clone());
             src.span = self.span;
             src.page = self.page;
+            src.over = j.k.ended();
             if let Some(&[_, out, err]) = self.cuts.iter().find(|c| c[0] == born) {
                 src.cut_at = [out, err];
             }

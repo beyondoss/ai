@@ -61,14 +61,6 @@ fn about(from: u64, want: u64) {
     );
 }
 
-/// A job over the level keeps at most the level, from `want` on, and not a segment less.
-fn within(from: u64, want: u64) {
-    assert!(
-        from >= want && from - want <= 320 << 10,
-        "keeps from {from}, not within {want}"
-    );
-}
-
 /// Until `id` has output up to `end`; where it then starts.
 async fn until_end(a: SocketAddr, id: &str, end: u64) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -147,7 +139,7 @@ async fn a_running_job_shrinks_to_its_share_and_grows_again() {
     }
     // Four jobs share 16 MiB, and the start answered only once the idle one had let go.
     let (from, end) = window(a, "big").await;
-    within(from, 4 * MIB);
+    about(from, 4 * MIB);
     assert_eq!(end, 8 * MIB);
     for id in ["x", "y", "z"] {
         remove(a, id).await;
@@ -196,7 +188,7 @@ async fn a_shrunk_jobs_log_says_exactly_what_was_dropped() {
     let gap = next.iter().find(|f| f["type"] == "gap").unwrap();
     let line = next.iter().find(|f| f["type"] == "line").unwrap();
     let from = line["offset"].as_u64().unwrap();
-    within(from, 4 * MIB);
+    about(from, 4 * MIB);
     assert_eq!(gap["bytes"], from - (seen + 64));
 }
 

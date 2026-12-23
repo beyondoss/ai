@@ -25,7 +25,7 @@ vstd = "=0.0.0-2026-11-01-0251"
 verify = true
 
 [features]
-mut_level_forgets_segment = [] # a job over the level is told the level, and keeps up to a segment over it
+mut_level_below_share = [] # a job over the level is told less than the level, and keeps less than its share
 mut_window_before_base = [] # a read starts below the oldest byte held (R1)
 mut_read_gives_up_running = [] # a running job's unread output is declared lost (TR4)
 mut_read_never_gives_up = [] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
@@ -139,7 +139,8 @@ mut_command_output_spool = [] # a command's output goes to a spool file, not the
 mut_shutdown_signals_jobs = [] # execd's shutdown signals every recorded job's group (S3)
 mut_shutdown_orphans_unrecorded = [] # execd's shutdown leaves a job running that no ledger can ever find (S3b)
 mut_term_keeps_jobs = [] # a stop (SIGTERM) leaves ledgered jobs running as a restart does (S6)
-mut_shutdown_forgets_jobs = [] # execd's shutdown empties the ledger of its jobs (S4)
+mut_shutdown_forgets_jobs = [] # execd's shutdown empties the ledger of its jobs (S4, S6)
+mut_stopped_job_adopted = [] # a restart after a stop adopts a job the stop killed, by its group (S6)
 mut_shutdown_spares_commands = [] # execd's shutdown leaves a command's group running with no client (S5)
 mut_stdin_replays = [] # bytes below `written` are applied again (W2)
 mut_stdin_applies_ahead = [] # a write ahead of `written` applies at once instead of waiting (W5)

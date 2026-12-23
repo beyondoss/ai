@@ -2702,3 +2702,25 @@ async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
     }
     assert!(over.is_empty(), "runs and bytes read: {over:?}");
 }
+
+/// A forward read's full chunk ends where a record does, which may be past what it was to stop at: nothing from
+/// there on is given, so a tail's one batch holds no line past the end it was found by.
+#[tokio::test]
+async fn a_read_on_to_a_stop_inside_a_record_gives_nothing_past_it() {
+    use super::source::CHUNK;
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = start(&ctx, 0, 1_000, dir.path());
+    // A short write, then one that nearly fills a read: the second is read whole after the first.
+    job.write(&format!("{}\n", "x".repeat(999)), false, 2_000_000_000);
+    job.write(
+        &format!("{}\n", "x".repeat(CHUNK - 100)),
+        false,
+        2_000_000_001,
+    );
+    let out = locked(&job.cell).output.clone();
+    let out = out.lock_owned().await;
+    let src = Src::new(job.cell.clone(), job.born, "s".into(), "j0".into(), 1);
+    let (_, window) = src.read_on(out, 0, CHUNK, CHUNK as u64).await.unwrap();
+    assert_eq!((window.from, window.data.len()), (0, CHUNK));
+}

@@ -463,8 +463,8 @@ fn gather(
                 whole = n == bytes.len();
                 if first {
                     w.starts = cursor.starts();
-                    // Where these records begin: one long record can be the whole window, and then only its
-                    // end would be kept.
+                    // Where these records begin: one long record can be the whole window, and then only its end
+                    // would be kept.
                     passed.extend(cursor.place().hint());
                 }
                 let full = if whole_records && !cfg!(feature = "mut_log_windows_split") {
@@ -1193,7 +1193,7 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
 /// ([`execd_jobs::running::level_retain`]).
 pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
     let level = ctx.jobs.running.level().load(Ordering::Acquire);
-    execd_jobs::running::level_retain(j.retain as u64, level, crate::log::format::SEGMENT)
+    execd_jobs::running::level_retain(j.retain as u64, level)
 }
 
 /// [`Output::files`] is all a deletion waits for: the spool goes, and a reader holding a segment finishes.

@@ -162,7 +162,7 @@ full disk; any other failure to make the spool is `500`.
 No `EXECD_*` variable reaches the commands execd runs. The startup line logs execd's version.
 
 `GET /livez` (or `/healthz`) answers 200 without authentication, and nothing else is open. `SIGTERM` and `SIGINT` stop execd: every running process
-group, a job's included, is ended (`SIGTERM`, then `SIGKILL` after 300 ms) and execd exits. `SIGHUP` restarts it: with `EXECD_STATE_DIR` the jobs keep running and the next execd adopts them.
+group, a job's included, is ended (`SIGTERM`, then `SIGKILL` after 300 ms) and execd exits, within 3.5 s. With `EXECD_STATE_DIR` the jobs stay listed as ended, with their output, for the next execd. `SIGHUP` restarts it: with `EXECD_STATE_DIR` the jobs keep running and the next execd adopts them.
 
 Without `EXECD_RUN_AS` a command is the same user as execd and can read its memory and any file it owns, the bearer file included.
 With it, and with the token in a root-owned 0600 file, it cannot. `EXECD_ROOT` must be writable by the `EXECD_RUN_AS` user (execd says at

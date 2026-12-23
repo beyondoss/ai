@@ -464,9 +464,10 @@ impl Reader {
             let (base, end, sealed, last_ns, output) = {
                 let j = locked(&src.cell);
                 let output = j.output.clone();
-                (bounds(&j).0, bounds(&j).1, j.k.ended(), j.last_ns, output)
+                src.over = j.k.ended();
+                (bounds(&j).0, bounds(&j).1, src.over, j.last_ns, output)
             };
-            src.until = end;
+            (src.until, src.last_ns) = (end, last_ns);
             ends.push((end, sealed));
             let mut bound = Key {
                 time: if sealed {
@@ -680,8 +681,10 @@ impl Reader {
                 .unwrap_or(end);
             src.started = given(&started_key(src.born), &mark);
             src.gave = src.started;
+            // Its end's stamp is set once, and its oldest byte only says where a gap begins.
             let (end_ns, base) = {
-                let j = locked(&src.cell);
+                let mut j = locked(&src.cell);
+                j.stamp_end();
                 (j.end_ns, bounds(&j).0)
             };
             src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
