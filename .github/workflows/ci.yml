@@ -576,7 +576,7 @@ jobs:
             fi
             # The sandbox clients: their SDKs and shared scenarios, the harness, the reference
             # implementation of the file helpers, and execd (the backend they run against).
-            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^sdk/|^crates/sandbox|^crates/execd/|^crates/agent/src/(exec_endpoint|tools/fs/|tools/exec\.rs)|^crates/agent/tests/sdk_conformance|^\.github/workflows/ci\.yml$'; then
+            if git diff --no-renames --name-only "$base"...HEAD | grep -qE '^sdk/|^crates/sandbox|^crates/execd/|^crates/agent/src/(exec_endpoint|tools/fs/|tools/exec\.rs)|^crates/agent/tests/(sdk_conformance|shellfs_props_env/)|^\.github/workflows/ci\.yml$'; then
               clients=true
             fi
           fi
@@ -734,7 +734,30 @@ jobs:
       - name: matrix
         run: mise run test:clients
         timeout-minutes: 20
-      # Randomized differential testing of the same drivers (fixed seeds and case counts).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sandbox-matrix-report
+          path: target/sandbox-matrix/report.json
+          retention-days: 7
+  # Randomized differential testing of the same drivers (fixed seeds and case counts). Its own
+  # runner: after the matrix in one job it made the queue's slowest check.
+  differential:
+    name: sandbox clients (differential)
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.clients == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      # Restore-only here: cache-warm.yml writes this key on main.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clients
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: sudo apt-get install -y musl-tools
+      - run: rustup toolchain install "$(cat crates/job-client-ffi/toolchain)" --profile minimal
       - name: differential
         run: mise run test:differential
         timeout-minutes: 15
@@ -744,12 +767,6 @@ jobs:
           name: differential-found
           path: target/differential
           if-no-files-found: ignore
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: sandbox-matrix-report
-          path: target/sandbox-matrix/report.json
           retention-days: 7
   # MCP Apps interop (crates/agent/eval/mcp_apps_interop): the real `agent serve` as a host against
   # servers built on the official ext-apps SDK, and the SDK's own view class. The agent's own MCP Apps
@@ -879,14 +896,14 @@ jobs:
   # Mutation testing is not a PR check: a missed mutant is a test gap, not a bug, and the per-PR
   # run added about an hour to every gateway change. The full mutation sweep is weekly (deep.yml).
   # Single required status check. Branch protection can require just `Check`; it stays green only if
-  # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `execd-models`, `clients`, `mcp-apps-interop` and `mcp-events-conformance` may be
+  # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `execd-models`, `clients`, `differential`, `mcp-apps-interop` and `mcp-events-conformance` may be
   # skipped on any event (each must pass only when it ran: the change touched dependencies / execd), and the heavy jobs (`archive`, `test`, `verus`, `sdk-ts`,
   # `sdk-python`, `gateway-stress`, `build`) may be skipped on a pull_request only (they run in the merge queue, so every commit that
   # reaches main passed them). Cheap (no build), and keeps the required-check name stable.
   Check:
     name: Check
     runs-on: ubuntu-24.04
-    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, execd-models, clients, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
+    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, execd-models, clients, differential, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
     if: always()
     steps:
       - name: Gate on all checks
@@ -894,7 +911,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} execd-models=${{ needs.execd-models.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
+          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} execd-models=${{ needs.execd-models.result }} clients=${{ needs.clients.result }} differential=${{ needs.differential.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
           # The heavy jobs (archive, test, verus, sdk-ts, sdk-python, gateway-stress, build) are skipped on a
           # pull_request and nowhere else: they run once, in the merge queue, on the commit that lands. A skip
           # on the merge queue or a dispatch is a job that never ran, which must not read as green.
@@ -918,6 +935,7 @@ jobs:
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-models.result }}" = "success" ] || [ "${{ needs.execd-models.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
+            && { [ "${{ needs.differential.result }}" = "success" ] || [ "${{ needs.differential.result }}" = "skipped" ]; } \
             && { [ "${{ needs.mcp-apps-interop.result }}" = "success" ] || [ "${{ needs.mcp-apps-interop.result }}" = "skipped" ]; } \
             && { [ "${{ needs.mcp-events-conformance.result }}" = "success" ] || [ "${{ needs.mcp-events-conformance.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-simulation.result }}" = "success" ] || [ "${{ needs.execd-simulation.result }}" = "skipped" ]; }

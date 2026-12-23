@@ -425,7 +425,7 @@ pub async fn run_scenario(sc: &Value, be: &Backend) -> Vec<Check> {
 
 /// [`run_scenario`] with a second driver on the same sandbox: steps with `"via": "B"` go to `peer`,
 /// all others to `be`.
-async fn scenario_inner(sc: &Value, be: &Backend, peer: Option<&Backend>) -> Vec<Check> {
+pub async fn run_scenario_via(sc: &Value, be: &Backend, peer: Option<&Backend>) -> Vec<Check> {
     let sid = sc["id"].as_str().unwrap();
     let steps = sc["steps"].as_array().unwrap();
     if peer.is_none() && crate::relay::is_relay(sc) {
@@ -730,16 +730,4 @@ pub fn glob_match(pat: &str, s: &str) -> bool {
         }
     }
     go(pat.as_bytes(), s.as_bytes())
-}
-
-pub async fn run_scenario_via(sc: &Value, be: &Backend, peer: Option<&Backend>) -> Vec<Check> {
-    let t = Instant::now();
-    let checks = scenario_inner(sc, be, peer).await;
-    eprintln!(
-        "TIMING {} {} {}",
-        t.elapsed().as_millis(),
-        be.name,
-        sc["id"].as_str().unwrap_or("")
-    );
-    checks
 }
