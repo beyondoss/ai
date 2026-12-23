@@ -1151,7 +1151,16 @@ execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs
   so a write to the spool that hangs holds them all; it is the same disk each job wrote to itself before.
 - **What a job sees.** `isatty` is false, as before. `/dev/stdout`, `/dev/stderr` and `/proc/self/fd/N` open with `>`, `>>` or
   read-write and erase nothing. `lseek` and `pwrite` on fd 1 fail with `ESPIPE`, as for a one-shot.
-- **Order.** Each stream is in order and labelled; how the two interleave is approximate, as it was with two files.
+- **Order.** Each stream is exact, in order and labelled. Between the two, the log holds the order the keeper read in, and
+  it is fixed once served. **Promised:** a write the keeper read before the program wrote to the other stream keeps its
+  place. **Not promised:** writes that reach both pipes between two of the keeper's reads have no order it can know; the
+  pipe written first (the kernel lists ready pipes in that order: they are watched edge-triggered) is read first and
+  whole, so a later write of it can be read ahead of an earlier write of the other. A pipe left to gather (a burst of
+  small writes) is out of the poll for 200 us and so records no order: it is read before its sibling, always, so what a
+  burst left in it stays ahead of what came after, and bytes it was given after a write to the sibling, before the keeper
+  woke for that write, land ahead of it. Only a stream in a burst gathers (two small reads within 400 us). Red without
+  the sibling-first read: `a_pipe_left_to_gather_is_read_before_its_sibling`; the promise:
+  `stdout_and_stderr_keep_their_order_wherever_the_pipes_can_tell_it`.
 - **Upgrade in place.** A job started by an execd without pipes has no keeper in its row: its stdout is the spool file, the tail
   reads it as before and no keeper is asked. No separate read path exists; the case lasts until the last such job is removed.
 - **Embedding.** The keeper is a process when the binary can be re-exec'd (the host called `helper_main`, or set

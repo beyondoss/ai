@@ -324,7 +324,8 @@ impl Job {
     }
 
     /// Read pipe `i`, which the loop found readable or whose wait is over, and its sibling if that one waits.
-    fn read(&mut self, i: usize, buf: &mut [u8]) {
+    fn read(&mut self, i: usize, buf: &mut [u8]) -> Option<usize> {
+        let mut own = None;
         for k in order(self.wait, i) {
             if (k == i || self.wait[k].is_some())
                 && let Some(n) = {
@@ -334,8 +335,12 @@ impl Job {
             {
                 let now = Instant::now();
                 self.wait[k] = self.gather[k].read(n, now).map(|wait| now + wait);
+                if k == i {
+                    own = Some(n);
+                }
             }
         }
+        own
     }
 
     /// Read what was owed when execd asked.
@@ -425,6 +430,18 @@ impl Server {
     }
 
     /// Watch the pipes that may be read, and no others: a held job's pipe stays full.
+    /// Take pipe `i` of job `id` out of the poll; [`Self::arm`] puts it back, at the end of the list if it has
+    /// something to say.
+    fn disarm(&mut self, id: u64, i: usize) {
+        if let Some(j) = self.jobs.get_mut(&id)
+            && j.armed[i]
+            && let Some(pipe) = j.pipes[i].as_ref()
+        {
+            let _ = epoll::delete(&self.poll, pipe);
+            j.armed[i] = false;
+        }
+    }
+
     fn arm(&mut self, id: u64) {
         let Some(j) = self.jobs.get_mut(&id) else {
             return;
@@ -439,7 +456,9 @@ impl Server {
                     &self.poll,
                     pipe,
                     epoll::EventData::new_u64(PIPE | id << 1 | i as u64),
-                    epoll::EventFlags::IN,
+                    // Edge: a pipe that was read leaves the kernel's list of ready ones, so the list keeps the
+                    // order in which the two were next written. A level-triggered one stays on it, ahead.
+                    epoll::EventFlags::IN | epoll::EventFlags::ET,
                 )
                 .is_ok();
             } else if !want && j.armed[i] {
@@ -969,7 +988,13 @@ fn serve(
             } else if data & PIPE != 0 {
                 let (id, i) = ((data & !PIPE) >> 1, (data & 1) as usize);
                 if let Some(j) = s.jobs.get_mut(&id) {
-                    j.read(i, &mut buf);
+                    // What one read leaves behind is told of by no new event: a full read may have left bytes, a
+                    // closed end its end of file. Taken out and put back in, a pipe still readable is listed again.
+                    let flags = e.flags;
+                    let closed = flags.intersects(epoll::EventFlags::HUP);
+                    if j.read(i, &mut buf) == Some(RECORD_MAX) || closed {
+                        s.disarm(id, i);
+                    }
                     s.answer(id);
                 }
             } else {
