@@ -1145,6 +1145,12 @@ execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs
   so a write to the spool that hangs holds them all; it is the same disk each job wrote to itself before.
 - **What a job sees.** `isatty` is false, as before. `/dev/stdout`, `/dev/stderr` and `/proc/self/fd/N` open with `>`, `>>` or
   read-write and erase nothing. `lseek` and `pwrite` on fd 1 fail with `ESPIPE`, as for a one-shot.
+- **Turns.** A pipe that came back full is read again before the next one, up to eight reads in a turn
+  (`execd_jobs::turn`, proven): a program writing flat out has filled its pipe again by the time the keeper has
+  written what it took, and read once a round, 64 such programs would each take as long as all of them. Before every
+  further read the program's other stream is read, so a turn carries no stdout past a stderr line
+  (`tests/turns.rs`), and a turn ends after 1 ms, so on a slow disk it is one read. A listed pipe waits for at most
+  nine reads of each listed before it.
 - **Order.** Each stream is exact, in order and labelled. Between the two, the log holds the order the keeper read in, and
   it is fixed once served. **Promised:** a write the keeper read before the program wrote to the other stream keeps its
   place. **Not promised:** writes that reach both pipes between two of the keeper's reads have no order it can know; the
