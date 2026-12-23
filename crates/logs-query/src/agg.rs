@@ -22,7 +22,7 @@ pub const MAX_BUCKETS: usize = 1500;
 pub const MAX_ENTRIES: usize = 100_000;
 /// Percentile counters, 8 bytes each. A sketch takes them 128 at a time, one for each 2% step
 /// between the least and the greatest value it has seen.
-pub const MAX_BINS: usize = 1 << 21;
+pub const MAX_BINS: usize = 1 << 19;
 pub const MAX_CALCULATIONS: usize = 8;
 pub const MAX_BREAKDOWNS: usize = 4;
 /// A group's value is kept up to this many bytes.

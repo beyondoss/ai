@@ -156,7 +156,7 @@ Charts count the lines the query matched, in the history API's shape, with these
 - A group or distinct value is the printed text; a line without the field groups under `""`. Arrays
   give their first element.
 - Caps, each said in the answer: 50 groups (fewer when buckets × calculations exceed 100,000 cells),
-  100,000 distinct values in all, about 2 million percentile counters in all (a percentile series
+  100,000 distinct values in all, about half a million percentile counters (4 MiB) in all (a percentile series
   takes 128 for each thirteenfold span of its values, in each bucket and group), 256 bytes of a group
   value. 1,500 buckets, 8
   calculations and 4 breakdowns are refused beyond.
