@@ -83,6 +83,10 @@ mut_last_demoted_unstarted = [
 mut_index_cover_overdrops = [
   "beyond-execd-jobs/mut_index_cover_overdrops",
 ] # the trim drops the entry that covers the ring's base (LG6)
+mut_index_every_gap = ["beyond-execd-jobs/mut_index_every_gap"] # LG4
+mut_index_forgets_the_second = [
+  "beyond-execd-jobs/mut_index_forgets_the_second",
+] # LG4
 mut_index_load_keeps_past_end = [
   "beyond-execd-jobs/mut_index_load_keeps_past_end",
 ] # a restart keeps index entries past the ring's end (LG5)

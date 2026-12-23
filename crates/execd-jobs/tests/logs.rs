@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, EXITED, GAP, HINTS, INDEX_GAP_NS, Key, LINE, LOADED_MAX, NameStart, STARTED,
+    Cursor, EXITED, GAP, HINTS, INDEX_BYTES, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LOADED_MAX, NameStart, STARTED,
     TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, index_cover,
     index_load, index_push, item_time, log_stamp, mark_advance, mark_raise, mark_restore,
     mark_take, may_omit, merge_lt, name_start, over_budget, retain_admit, tail_holds, tail_reads,
@@ -78,13 +78,18 @@ fn the_index_stays_sorted_whatever_is_offered() {
     assert!(!index_push(&mut e, 0, 5_000_000));
     // A clock stepped back: not taken.
     assert!(!index_push(&mut e, 64, 500));
-    // Within the gap: shares the last entry.
+    // Within the gap: shares the last entry, however many bytes on.
     assert!(!index_push(&mut e, 64, 1_000 + INDEX_GAP_NS - 1));
-    // Exactly the gap on: taken (the liveness half).
-    assert!(index_push(&mut e, 64, 1_000 + INDEX_GAP_NS));
-    assert!(index_push(&mut e, 65, 1_000 + 2 * INDEX_GAP_NS));
-    assert!(!index_push(&mut e, 65, 1_000 + 9 * INDEX_GAP_NS));
-    assert!(!index_push(&mut e, 10, 1_000 + 9 * INDEX_GAP_NS));
+    // Exactly the gap and the bytes on: taken (the liveness half).
+    let t = 1_000 + INDEX_GAP_NS;
+    assert!(index_push(&mut e, INDEX_BYTES, t));
+    // Fewer bytes than that, under a second on: shares it (`mut_index_every_gap`).
+    assert!(!index_push(&mut e, 2 * INDEX_BYTES - 1, t + INDEX_WAIT_NS - 1));
+    // A second on: taken however few the bytes (`mut_index_forgets_the_second`).
+    assert!(index_push(&mut e, INDEX_BYTES + 1, t + INDEX_WAIT_NS));
+    let t = t + INDEX_WAIT_NS;
+    assert!(!index_push(&mut e, INDEX_BYTES + 1, t + 9 * INDEX_WAIT_NS));
+    assert!(!index_push(&mut e, 10, t + 9 * INDEX_WAIT_NS));
     assert_eq!(e.len(), 3);
     assert!(sorted(&e));
     // A pseudo-random walk: sorted at every step.

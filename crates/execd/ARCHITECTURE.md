@@ -1301,8 +1301,9 @@ first byte, unix ns): a line's time is the entry with the greatest offset at or 
 the read that delivered that byte. The record is a 16-byte append to `times` in the job's spool, in the same batch,
 under the same output lock, as the journal's piece, and before it: the order is index, ring, journal, so every byte
 on disk anywhere has its entry on disk or is covered by the one before it. There is no fsync and no second write path:
-at most one `write` per millisecond of output (`INDEX_GAP_NS`; a read within a millisecond of the last indexed one shares
-its entry, so a line is out by less than that, and a burst of tiny writes costs one record, not one each). In memory it
+a read takes a record only a millisecond (`INDEX_GAP_NS`) or more after the last one and then only if 64 bytes
+(`INDEX_BYTES`) have been read since it or a second (`INDEX_WAIT_NS`) has passed. So there is at most one record per 64
+bytes of output and one per second, and a line's time, the time execd read it, is early by less than a second. In memory it
 is a sorted `Vec` bounded by the ring's window: when the ring evicts, `trim` drops all but the entry that covers the new
 base (`index_cover`), and the file is folded (written aside, renamed) when it holds more than twice the index and 256
 records.
@@ -1320,10 +1321,11 @@ It survives a restart as the ring does (X1-X3): `rebuild` loads the file after t
 through `index_load` cut at the ring's end (an entry for a read whose bytes were not recovered is dropped, and the read
 that returns them indexes it again; a torn record, a repeated one or a clock that stepped back cannot unsort it), and
 writes the result back so what is appended next is in order with it. A job restarted without a journal (`restart_cold`)
-starts an empty index at its empty ring. A job whose output the retention dropped drops its index with the spool.
+starts an empty index at its empty ring. A file that cannot be written back (a full disk) is removed: the lines keep
+their times until the next restart, and the job is one with lost times. No failure of the index drops output. A job whose output the retention dropped drops its index with the spool.
 Proven in Verus (`index_push`, `index_load`, `index_cover`): the index is sorted, offsets strictly increasing and times
-never decreasing, for every input and after any number of restarts; a read a millisecond later and at a later offset is
-never dropped (LG4-live). A write the disk refuses is logged once and stops the file (an append after a short write would
+never decreasing, for every input and after any number of restarts; a read a millisecond on with 64 new bytes, or a
+second on, is never dropped (LG4-live). A write the disk refuses is logged once and stops the file (an append after a short write would
 misalign every record after it); the in-memory index goes on, and a restart reads the records that landed.
 
 **Cursor, order and tail (LG7-LG9, LG13-LG20).** `cursor_resume(at, base, end)` is where a read that names an offset
@@ -1341,7 +1343,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG2 the run is exactly one more than the name's high-water mark, so a `(scope, name, run)` is never issued twice; the mark only rises: an issued run raises it, a take (remove, sweep) and a restart never lower it; a free name always starts (live) | `name_start`, `mark_raise`, `mark_take`, `mark_restore` | `mut_name_run_reused`, `mut_mark_take_lowers`, `mut_mark_restart_forgets`          |
 | LG3 `retain_bytes` is from the floor to the budget, and every such value is taken (live)                                                                                                                                                              | `retain_admit`                                          | `mut_retain_below_floor`, `mut_retain_over_cap`                                    |
 | LG10 a run stops being its name's last exactly when a later run has started                                                                                                                                                                           | `demoted_by`                                            | `mut_last_demoted_unstarted`                                                       |
-| LG4 the index is sorted for every input; a read a millisecond on is taken (live)                                                                                                                                                                      | `index_push`                                            | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`                      |
+| LG4 the index is sorted; 64 bytes or a second on is taken (live)                                                                                                                                                                                      | `index_push`                                            | `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`, `mut_index_every_gap`, `mut_index_forgets_the_second` |
 | LG5 a restart's index is sorted and ends before the ring's end                                                                                                                                                                                        | `index_load`                                            | `mut_index_load_keeps_past_end`                                                    |
 | LG6 trimming keeps the entry that covers the ring's base                                                                                                                                                                                              | `index_cover`                                           | `mut_index_cover_overdrops`                                                        |
 | LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                         | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`  |
