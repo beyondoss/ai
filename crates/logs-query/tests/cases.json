@@ -1037,19 +1037,19 @@
       "matches": true
     },
     {
-      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known, reported upstream)",
+      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known)",
       "query": "a AND b c AND d",
       "line": "a b",
       "matches": true
     },
     {
-      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known, reported upstream)",
+      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known)",
       "query": "a AND b c AND d",
       "line": "a c",
       "matches": false
     },
     {
-      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known, reported upstream)",
+      "rule": "AND beside a space: the library reads two pairs as either pair, not all four (known)",
       "query": "a b c d",
       "line": "a b",
       "matches": false
@@ -1115,6 +1115,504 @@
       "rule": "a single character",
       "query": "te?t",
       "line": "test",
+      "matches": true
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a && b",
+      "line": "b a",
+      "matches": true
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a && b",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a && b",
+      "line": "a && x",
+      "matches": false
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a && b && c",
+      "line": "c b a",
+      "matches": true
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a && b && c",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "&& is AND",
+      "query": "level:error && status:500",
+      "line": "{\"level\":\"error\",\"status\":500}",
+      "matches": true
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a AND b && c",
+      "line": "a b c",
+      "matches": true
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a AND b && c",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "&& is AND",
+      "query": "a && b AND c",
+      "line": "a b c",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR",
+      "query": "a || b",
+      "line": "b",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR",
+      "query": "a || b",
+      "line": "c",
+      "matches": false
+    },
+    {
+      "rule": "|| is OR",
+      "query": "zz || b",
+      "line": "zz",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR",
+      "query": "status:500 || status:503",
+      "line": "{\"status\":503}",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR, AND binds tighter",
+      "query": "a AND b || c",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR, AND binds tighter",
+      "query": "a AND b || c",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "|| is OR, AND binds tighter",
+      "query": "a || b AND c",
+      "line": "a",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR, AND binds tighter",
+      "query": "a || b AND c",
+      "line": "b",
+      "matches": false
+    },
+    {
+      "rule": "|| is OR",
+      "query": "-a || b",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR",
+      "query": "(a && b) || c",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR",
+      "query": "(a || b) || c",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "! is NOT",
+      "query": "!b",
+      "line": "a",
+      "matches": true
+    },
+    {
+      "rule": "! is NOT",
+      "query": "!b",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "! is NOT",
+      "query": "a !b",
+      "line": "a",
+      "matches": true
+    },
+    {
+      "rule": "! is NOT",
+      "query": "a !b",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "! is NOT",
+      "query": "a || !b",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "! is NOT",
+      "query": "!b*",
+      "line": "a",
+      "matches": true
+    },
+    {
+      "rule": "! is NOT",
+      "query": "!a~",
+      "line": "ab",
+      "matches": false
+    },
+    {
+      "rule": "a quoted or escaped sign is text",
+      "query": "\"&&\"",
+      "line": "a && b",
+      "matches": true
+    },
+    {
+      "rule": "a quoted or escaped sign is text",
+      "query": "\"!b\"",
+      "line": "!b",
+      "matches": true
+    },
+    {
+      "rule": "a quoted or escaped sign is text",
+      "query": "\\!b",
+      "line": "x !b",
+      "matches": true
+    },
+    {
+      "rule": "a quoted or escaped sign is text",
+      "query": "\\!b",
+      "line": "b",
+      "matches": false
+    },
+    {
+      "rule": "glued signs are a word",
+      "query": "a&&b",
+      "line": "a&&b",
+      "matches": true
+    },
+    {
+      "rule": "glued signs are a word",
+      "query": "a&&b",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:err",
+      "line": "{\"err\":1}",
+      "matches": true
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:err",
+      "line": "{\"a\":1}",
+      "matches": false
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:err",
+      "line": "_exists_:err",
+      "matches": false
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:err",
+      "line": "{\"err\":null}",
+      "matches": false
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "-_exists_:err",
+      "line": "plain",
+      "matches": true
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:error.stack",
+      "line": "{\"error\":{\"stack\":\"x\"}}",
+      "matches": true
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:(a OR b)",
+      "line": "{\"b\":1}",
+      "matches": true
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:\"a b\"",
+      "line": "{\"a b\":1}",
+      "matches": true
+    },
+    {
+      "rule": "_exists_ is field:*",
+      "query": "_exists_:level",
+      "line": "{\"severity\":\"warn\"}",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~",
+      "line": "foam",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~",
+      "line": "ROAMS!",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~",
+      "line": "the raom",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~",
+      "line": "ram x",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~",
+      "line": "roaming",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~",
+      "line": "fo",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~1",
+      "line": "foam",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~1",
+      "line": "foams",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~2",
+      "line": "foams",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~0",
+      "line": "a Roam b",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy: one edit of a word",
+      "query": "roam~0",
+      "line": "roams",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy words end at punctuation",
+      "query": "ab~0",
+      "line": "a.b",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy words end at punctuation",
+      "query": "b~0",
+      "line": "a.b",
+      "matches": true
+    },
+    {
+      "rule": "an underscore is part of a word",
+      "query": "b~0",
+      "line": "a_b",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy on a field's words",
+      "query": "msg:conection~1",
+      "line": "{\"msg\":\"lost connection today\"}",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy on a field's words",
+      "query": "msg:conection~1",
+      "line": "{\"other\":\"connection\"}",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy on a field's words",
+      "query": "message:boom~1",
+      "line": "a bom",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy on an array",
+      "query": "tags:web~1",
+      "line": "{\"tags\":[\"x\",\"wep\"]}",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy on the level's name",
+      "query": "level:eror~1",
+      "line": "{\"level\":50}",
+      "matches": true
+    },
+    {
+      "rule": "an escaped tilde is text",
+      "query": "roam\\~",
+      "line": "roam~ x",
+      "matches": true
+    },
+    {
+      "rule": "an escaped tilde is text",
+      "query": "roam\\~",
+      "line": "roam",
+      "matches": false
+    },
+    {
+      "rule": "a quoted tilde is text",
+      "query": "\"roam~\"",
+      "line": "roam~",
+      "matches": true
+    },
+    {
+      "rule": "a tilde elsewhere is text",
+      "query": "~/x",
+      "line": "cd ~/x",
+      "matches": true
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~3",
+      "line": "a x y z b",
+      "matches": true
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~3",
+      "line": "a w x y z b",
+      "matches": false
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~2",
+      "line": "b a",
+      "matches": true
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~1",
+      "line": "b a",
+      "matches": false
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~1",
+      "line": "A, B!",
+      "matches": true
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~3",
+      "line": "ab",
+      "matches": false
+    },
+    {
+      "rule": "near: words within the slop",
+      "query": "\"a b\"~3",
+      "line": "a x",
+      "matches": false
+    },
+    {
+      "rule": "near: a repeated word needs two places",
+      "query": "\"a a\"~1",
+      "line": "a x a",
+      "matches": true
+    },
+    {
+      "rule": "near: a repeated word needs two places",
+      "query": "\"a a\"~5",
+      "line": "a x",
+      "matches": false
+    },
+    {
+      "rule": "near: three words",
+      "query": "\"a b c\"~2",
+      "line": "a x b y c",
+      "matches": true
+    },
+    {
+      "rule": "near: three words",
+      "query": "\"a b c\"~1",
+      "line": "a x b y c",
+      "matches": false
+    },
+    {
+      "rule": "near on a field",
+      "query": "msg:\"lost today\"~1",
+      "line": "{\"msg\":\"lost connection today\"}",
+      "matches": true
+    },
+    {
+      "rule": "near on a field",
+      "query": "msg:\"lost today\"~1",
+      "line": "{\"msg\":\"lost\",\"other\":\"today\"}",
+      "matches": false
+    },
+    {
+      "rule": "a phrase without ~ stays exact",
+      "query": "\"a b\"",
+      "line": "a x b",
+      "matches": false
+    },
+    {
+      "rule": "~0 is the plain phrase",
+      "query": "\"a b\"~0",
+      "line": "xa bx",
+      "matches": true
+    },
+    {
+      "rule": "|| is OR",
+      "query": "zz || b",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "fuzzy and near words match in any case",
+      "query": "ΟΔΟΣ~0",
+      "line": "η οδος",
+      "matches": true
+    },
+    {
+      "rule": "fuzzy and near words match in any case",
+      "query": "\"ΟΔΟΣ ΕΝΑ\"~1",
+      "line": "οδος ενα",
       "matches": true
     }
   ],
@@ -1248,10 +1746,6 @@
       "error": "boost (`^2`) is not supported: quote the text to search for it"
     },
     {
-      "query": "\"a b\"~3",
-      "error": "`~3` (words near each other) is not supported"
-    },
-    {
       "query": ">5",
       "error": "a range needs a field, as in `status:>=500`"
     },
@@ -1346,6 +1840,158 @@
     {
       "query": "x -y OR z",
       "error": "`OR` beside a space can be read two ways: write `x (-y OR z)` or `(x -y) OR z`"
+    },
+    {
+      "query": "error^2",
+      "error": "boost (`^2`) is not supported: quote the text to search for it"
+    },
+    {
+      "query": "a || b || c",
+      "error": "`||` beside other terms can be read two ways: write `OR` in its place"
+    },
+    {
+      "query": "a b || c",
+      "error": "`||` beside other terms can be read two ways: write `OR` in its place"
+    },
+    {
+      "query": "a && b || c",
+      "error": "`||` beside other terms can be read two ways: write `OR` in its place"
+    },
+    {
+      "query": "a OR b || c",
+      "error": "`||` beside other terms can be read two ways: write `OR` in its place"
+    },
+    {
+      "query": "a && b OR c",
+      "error": "`&&` beside `OR` can be read two ways: write `AND` in its place"
+    },
+    {
+      "query": "a AND b && c AND d",
+      "error": "`&&` beside `OR` can be read two ways: write `AND` in its place"
+    },
+    {
+      "query": "&&",
+      "error": "expected a term, found `&&` (quote it to search for the text)"
+    },
+    {
+      "query": "status:||",
+      "error": "expected a term, found `||` (quote it to search for the text)"
+    },
+    {
+      "query": "&& a",
+      "error": "expected a term before `&&`"
+    },
+    {
+      "query": "a &&",
+      "error": "expected a term after `&&`"
+    },
+    {
+      "query": "|| a",
+      "error": "expected a term before `||`"
+    },
+    {
+      "query": "a ||",
+      "error": "expected a term after `||`"
+    },
+    {
+      "query": "a && || b",
+      "error": "expected a term after `&&`"
+    },
+    {
+      "query": "a || a",
+      "error": "expected a term after `||`"
+    },
+    {
+      "query": "! a",
+      "error": "write `!` against what it negates: `!term`, `-term` or `NOT term`"
+    },
+    {
+      "query": "status:!500",
+      "error": "write `-status:500` instead of `!`"
+    },
+    {
+      "query": "status:(!500)",
+      "error": "write `-status:500` instead of `!`"
+    },
+    {
+      "query": "!!a",
+      "error": "expected a term after `!`, found `!a`"
+    },
+    {
+      "query": "_exists_:*",
+      "error": "`_exists_` takes a field's name, as in `_exists_:error`"
+    },
+    {
+      "query": "_exists_:a*",
+      "error": "`_exists_` takes a field's name, as in `_exists_:error`"
+    },
+    {
+      "query": "_exists_:[1 TO 2]",
+      "error": "`_exists_` takes a field's name, as in `_exists_:error`"
+    },
+    {
+      "query": "_exists_:/a/",
+      "error": "`_exists_` takes a field's name, as in `_exists_:error`"
+    },
+    {
+      "query": "_exists_:_exists_",
+      "error": "`_exists_` takes a field's name, as in `_exists_:error`"
+    },
+    {
+      "query": "_exists_:IN [a]",
+      "error": "`_exists_` takes a field's name, as in `_exists_:error`"
+    },
+    {
+      "query": "roam~3",
+      "error": "`~3`: the edit distance is 0, 1 or 2"
+    },
+    {
+      "query": "roam~0.8",
+      "error": "`~0.8`: the edit distance is 0, 1 or 2"
+    },
+    {
+      "query": "ro*m~",
+      "error": "`ro*m~`: a fuzzy term is one word of letters, digits and `_`; quote the text to search for it"
+    },
+    {
+      "query": "a.b~",
+      "error": "`a.b~`: a fuzzy term is one word of letters, digits and `_`; quote the text to search for it"
+    },
+    {
+      "query": "timestamp:2026~",
+      "error": "`2026~`: a fuzzy term is one word of letters, digits and `_`; quote the text to search for it"
+    },
+    {
+      "query": "\"...\"~2",
+      "error": "`\"...\"~2`: expected a phrase of 1 to 16 words"
+    },
+    {
+      "query": "timestamp:\"a b\"~2",
+      "error": "`\"a b\"~2`: expected a phrase of 1 to 16 words"
+    },
+    {
+      "query": "\"w w w w w w w w w w w w w w w w w\"~1",
+      "error": "`\"w w w w w w w w w w w w w w w w w\"~1`: expected a phrase of 1 to 16 words"
+    },
+    {
+      "query": "*:*",
+      "error": "missing space at character 2"
+    },
+    {
+      "query": "(a b c)@2",
+      "error": "missing space at character 8"
+    },
+    {
+      "query": "!status:500",
+      "error": "write `-status:500` instead of `!status:500`"
+    },
+    {
+      "query": "!\"a\"",
+      "error": "the query could not be read (before a phrase or a bracket write `-` or `NOT`, not `!`)"
+    },
+    {
+      "query": "!(a)",
+      "error": "unparsed end of query (before a phrase or a bracket write `-` or `NOT`, not `!`) at character 4"
     }
   ]
 }
