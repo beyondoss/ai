@@ -12,6 +12,7 @@ import {
   TimeoutError,
   TooLargeError,
   TransportError,
+  withStatus,
 } from "./errors.js";
 import { Kernel } from "./kernel/kernel.js";
 import type { KFrame } from "./kernel/kernel.js";
@@ -49,6 +50,8 @@ import {
 export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+/** The most a page of logs may be: past the exec cap, since JSON escaping can grow a 4 MiB tail several times. */
+const LOGS_MAX_BYTES = 32 * 1024 * 1024;
 /** The client's deadline is the command's `timeout_ms` plus this, so the endpoint's verdict wins. */
 const DEADLINE_GRACE_MS = 30_000;
 /** The most a frame line may hold before a newline. */
@@ -288,6 +291,7 @@ export class HttpTransport implements Transport {
     let refreshed = false;
     for (;;) {
       const ex = await this.send(
+        this.url,
         json,
         deadline,
         refreshed,
@@ -321,18 +325,69 @@ export class HttpTransport implements Transport {
       ex.close();
     }
     const msg = `exec endpoint ${this.url} returned ${status}: ${detail}`;
-    if (status === 401 || status === 403) throw new AuthError(msg);
+    if (status === 401 || status === 403) {
+      throw withStatus(new AuthError(msg), status);
+    }
     // 422 + over-cap: the body may be empty (Content-Length over the cap) or truncated, so the
     // excerpt can lack the word "cap" — `over` is then the client's own verdict that the answer
     // was too large (the command ran).
     if (status === 422 && (over || detail.includes("cap"))) {
-      throw new TooLargeError(msg);
+      throw withStatus(new TooLargeError(msg), status);
     }
     throw new EndpointError(msg, status);
   }
 
+  /** `GET v1/logs`, beside the exec URL (see {@link Transport.openLogs}). */
+  async openLogs(
+    query: URLSearchParams,
+    options: { follow: boolean; signal?: AbortSignal },
+  ): Promise<JobOpened> {
+    const url = new URL("v1/logs", this.url);
+    const own = new URL(this.url).searchParams;
+    for (const [k, v] of [...own, ...query]) url.searchParams.append(k, v);
+    const deadline = options.follow ? STREAM_DEADLINE_MS : DEFAULT_TIMEOUT_MS;
+    let ex = await this.send(url.href, null, deadline, false, options.signal);
+    if (ex.res.status === 401 && typeof this.tokenSource === "function") {
+      ex.close();
+      ex = await this.send(url.href, null, deadline, true, options.signal);
+    }
+    const { status, ok } = ex.res;
+    const opened = {
+      status,
+      retryAfterS: Number.parseInt(ex.res.headers.get("retry-after") ?? "", 10)
+        || 0,
+      detail: "",
+    };
+    if (ok && options.follow) {
+      if (!isNdjson(ex.res)) {
+        ex.close();
+        throw new ProtocolError(
+          `exec endpoint ${this.url} answered a follow with something that is not a stream`,
+        );
+      }
+      return {
+        ...opened,
+        lines: this.lines(ex, silenceMs()),
+        close: () => ex.close(),
+      };
+    }
+    try {
+      const body = await this.readBounded(ex, LOGS_MAX_BYTES);
+      return {
+        ...opened,
+        lines: (async function*() {
+          yield body;
+        })(),
+        close: () => {},
+      };
+    } finally {
+      ex.close();
+    }
+  }
+
   private async send(
-    json: string,
+    url: string,
+    json: string | null,
     deadlineMs: number,
     refresh: boolean,
     signal?: AbortSignal,
@@ -370,10 +425,10 @@ export class HttpTransport implements Transport {
       signal?.removeEventListener("abort", onCallerAbort);
     };
     try {
-      res = await this.fetchFn(this.url, {
-        method: "POST",
+      res = await this.fetchFn(url, {
+        method: json === null ? "GET" : "POST",
         headers,
-        body: json,
+        ...(json === null ? {} : { body: json }),
         signal: ctl.signal,
       });
     } catch (e) {

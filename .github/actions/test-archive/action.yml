@@ -1,0 +1,38 @@
+name: test archive
+description: >
+  Download the tests archive of one area and check it against the checksum uploaded with it. The download has arrived cut twice ("premature end" at unpack), so a wrong one is downloaded again, twice, and then the job fails saying so.
+
+inputs:
+  area:
+    description: gateway, agent or rest
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      continue-on-error: true
+      with:
+        name: tests-archive-${{ inputs.area }}
+        path: ${{ runner.temp }}
+    - id: first
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh"
+    - uses: actions/download-artifact@v4
+      if: steps.first.outputs.ok != 'true'
+      continue-on-error: true
+      with:
+        name: tests-archive-${{ inputs.area }}
+        path: ${{ runner.temp }}
+    - id: second
+      if: steps.first.outputs.ok != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh"
+    - uses: actions/download-artifact@v4
+      if: steps.first.outputs.ok != 'true' && steps.second.outputs.ok != 'true'
+      continue-on-error: true
+      with:
+        name: tests-archive-${{ inputs.area }}
+        path: ${{ runner.temp }}
+    - if: steps.first.outputs.ok != 'true' && steps.second.outputs.ok != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/check.sh" last

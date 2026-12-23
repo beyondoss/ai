@@ -2,11 +2,16 @@
 
 use std::borrow::Cow;
 
+use super::lines::PART_MAX;
+use super::long::LEVEL_MAX;
+
 /// A `line`, `started`, `exited` or `gap`. What an entry does not say is `None` or `false`.
 #[derive(Default)]
 pub(crate) struct Entry<'a> {
     pub(crate) kind: &'static str,
     pub(crate) t: &'a str,
+    /// `t` in unix nanoseconds, for a sink that counts; not written.
+    pub(crate) ns: u64,
     pub(crate) job: &'a str,
     pub(crate) run: u64,
     pub(crate) stream: Option<&'static str>,
@@ -19,10 +24,10 @@ pub(crate) struct Entry<'a> {
     pub(crate) matched: bool,
     /// Lines before it were let go of for their size.
     pub(crate) context_cut: bool,
-    /// A part of a line too long to search, given whatever was asked; it says this and not `match`.
-    pub(crate) unsearched: bool,
     pub(crate) line: Option<Cow<'a, str>>,
     pub(crate) partial: bool,
+    /// A part after its line's first, for a sink that counts lines; not written.
+    pub(crate) continued: bool,
     pub(crate) code: Option<i32>,
     pub(crate) signal: Option<i32>,
     /// A `gap`'s size; absent when it is not known.
@@ -75,7 +80,6 @@ impl Entry<'_> {
         number(out, b",\"offset\":", self.offset);
         text(out, b",\"level\":\"", self.level);
         text(out, b",\"message\":\"", self.message);
-        flag(out, b",\"unsearched\":true", self.unsearched);
         flag(out, b",\"match\":true", self.matched);
         flag(out, b",\"context_cut\":true", self.context_cut);
         text(out, b",\"line\":\"", self.line.as_deref());
@@ -123,9 +127,7 @@ impl Entry<'_> {
         out.extend_from_slice(self.t.as_bytes());
         out.extend_from_slice(b"\",\"type\":\"");
         out.extend_from_slice(self.kind.as_bytes());
-        out.push(b'"');
-        flag(out, b",\"unsearched\":true", self.unsearched);
-        out.push(b'}');
+        out.extend_from_slice(b"\"}");
     }
 }
 
@@ -216,4 +218,46 @@ fn push_json_text(out: &mut Vec<u8>, text: &str) {
         }
     }
     out.extend_from_slice(&bytes[run..]);
+}
+
+/// More than a line's entry takes besides its text, job, scope and what a long line adds: every member's name, an
+/// offset and a run of twenty digits each, the time, and a level's name longer than the number it was written as.
+const ENTRY_BYTES: u64 = 256;
+
+/// At least what a line's entry takes as written: what a tail's cap counts, so its answer is never over the cap.
+/// `first` and `partial` say which part of its line this is.
+///
+/// It can only be too high. Text is counted escaped, exactly. The `level` and `message` of a line of one part are
+/// members of its JSON, which escaped again are never longer than they were in it, so text with a `{` counts twice
+/// (more than needed for one that is not an object). A part of a long line says the `level` of the whole line, and
+/// its first part the `message`, from anywhere in it: each is counted at the most it can be, six bytes a byte.
+pub(crate) fn written_len(job: &str, scope: &str, text: &[u8], first: bool, partial: bool) -> u64 {
+    let lossy;
+    let bytes = match std::str::from_utf8(text) {
+        Ok(_) => text,
+        Err(_) => {
+            lossy = String::from_utf8_lossy(text);
+            lossy.as_bytes()
+        }
+    };
+    let escaped: u64 = bytes
+        .iter()
+        .map(|&b| match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum();
+    let said = if first && !partial {
+        if memchr::memchr(b'{', text).is_some() {
+            escaped
+        } else {
+            0
+        }
+    } else {
+        let message = if first { PART_MAX } else { 0 };
+        6 * (LEVEL_MAX + message) as u64
+    };
+    // Neither a job's name nor its id needs escaping; a scope is whatever was asked.
+    escaped + said + ENTRY_BYTES + job.len() as u64 + 6 * scope.len() as u64
 }

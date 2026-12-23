@@ -37,6 +37,7 @@ use crate::log::format::Stream;
 use crate::log::read::{Item, Place, Reader, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
+use crate::reads;
 use crate::spool::Spool;
 use crate::watch::{Hub, Wake};
 
@@ -240,7 +241,8 @@ fn read_log(
     Ok(w)
 }
 
-/// [`read_log`] off the runtime, holding the output's lock, which is handed back. `None`: it panicked.
+/// [`read_log`] on a read thread ([`reads::run`]), holding the output's lock, which is handed back. `None`: it
+/// panicked.
 pub(crate) async fn read_checked(
     out: Guard,
     upto: Upto,
@@ -248,11 +250,26 @@ pub(crate) async fn read_checked(
     max: usize,
 ) -> Option<(Guard, std::io::Result<Window>)> {
     let at = out.log();
-    proc::off_runtime(move || {
+    let read = move |out: Guard| {
+        fault::point_blocking(At::OutputRead, Who::Execd);
         let w = read_log(at.as_ref(), upto, offset, max, &mut None);
         Some((out, w))
-    })
-    .await
+    };
+    if cfg!(feature = "mut_read_thread_per_piece") {
+        return proc::off_runtime(move || read(out)).await;
+    }
+    if cfg!(feature = "mut_read_on_runtime_pool") {
+        let read = crate::fault::context::carried_fn(move || read(out));
+        return tokio::task::spawn_blocking(read).await.ok().flatten();
+    }
+    reads::run(out, read)
+        .await
+        .unwrap_or_else(|out| Some((out, Err(no_reader()))))
+}
+
+/// No place or no thread for a read: it fails as one the disk refused does.
+fn no_reader() -> std::io::Error {
+    std::io::Error::other("no reader is free")
 }
 
 /// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go
@@ -262,15 +279,17 @@ pub(crate) async fn window(
     upto: Upto,
     offset: u64,
     max: usize,
-    mut place: Option<Place>,
+    place: Option<Place>,
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
-    proc::off_runtime(move || {
+    reads::run((out, place), move |(out, mut place)| {
         let _held = out;
+        fault::point_blocking(At::OutputRead, Who::Execd);
         let w = read_log(at.as_ref(), upto, offset, max, &mut place);
         Some((w, place))
     })
     .await
+    .unwrap_or_else(|(_, place)| Some((Err(no_reader()), place)))
 }
 
 /// A question of the log that reads no window, off the runtime. A panic is a refusal.

@@ -4,11 +4,14 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use serde_json::{Map, Value};
 
 use crate::eval::Scalar;
-use crate::record::{Meta, any_at, clean, level_of, message_of, object};
+use crate::level::{LEVEL_KEYS, Level};
+use crate::record::{Meta, any_at, clean, decoded, level_of, message_of, named};
+use crate::tree::{Item, Node, Read, Tree};
 
 pub const MAX_FIELDS: usize = 200;
 pub const MAX_VALUES: usize = 100;
@@ -36,16 +39,30 @@ pub(crate) struct Doc<'a> {
     text: Cow<'a, str>,
     meta: Meta<'a>,
     map: Option<Map<String, Value>>,
+    /// The line's text was not read; its `level`, when known.
+    unread: Option<Option<&'a str>>,
 }
 
 impl<'a> Doc<'a> {
-    pub(crate) fn new(line: &'a [u8], meta: &Meta<'a>) -> Doc<'a> {
+    /// `names`: the fields that will be asked of it, with the keys a `level` and a `message` are taken from.
+    pub(crate) fn new(line: &'a [u8], meta: &Meta<'a>, names: &[String]) -> Doc<'a> {
         let text = clean(line);
-        let map = object(&text);
+        let map = named(&text, names);
         Doc {
             text,
             meta: *meta,
             map,
+            unread: None,
+        }
+    }
+
+    /// A line known by its facts and `level` only: it has no `message` or other field.
+    pub(crate) fn unread(meta: &Meta<'a>, level: Option<&'a str>) -> Doc<'a> {
+        Doc {
+            text: Cow::Borrowed(""),
+            meta: *meta,
+            map: None,
+            unread: Some(level),
         }
     }
 
@@ -56,7 +73,11 @@ impl<'a> Doc<'a> {
             "stream" => text(self.meta.stream),
             "run" => pick(&Scalar::Run(self.meta.run)),
             "timestamp" => pick(&Scalar::Time(self.meta.time_ms)),
-            "level" => text(&level_of(self.map.as_ref()?)?),
+            "level" => match self.unread {
+                Some(level) => text(level?),
+                None => text(&level_of(self.map.as_ref()?)?),
+            },
+            "message" if self.unread.is_some() => None,
             "message" => match &self.map {
                 Some(map) => text(&message_of(map)?),
                 None => text(&self.text),
@@ -137,51 +158,111 @@ struct Seen {
 pub struct FieldCatalog {
     fields: BTreeMap<String, Seen>,
     capped: bool,
+    /// The line being counted, its field's name and its number as text: used again for the next line.
+    tree: Tree,
+    path: String,
+    number: String,
+}
+
+/// The `level` of an object, as [`level_of`](crate::record::level_of) takes it from the map.
+fn level<'a>(line: Read<'a>, object: &[Node]) -> Option<Cow<'a, str>> {
+    let word = |item| match item {
+        Item::Text(span) => Some(Level::text(decoded(line.str(span)))),
+        Item::Unsigned(n) => Some(Level::text(Cow::Owned(n.to_string()))),
+        Item::Signed(n) => Some(Level::text(Cow::Owned(n.to_string()))),
+        _ => None,
+    };
+    LEVEL_KEYS.iter().find_map(|key| {
+        line.member(object, key).and_then(word).or_else(|| {
+            key.match_indices('.').find_map(|(i, _)| {
+                let Item::Object(from, to) = line.member(object, &key[..i])? else {
+                    return None;
+                };
+                line.member(line.nodes(from, to), &key[i + 1..])
+                    .and_then(word)
+            })
+        })
+    })
 }
 
 impl FieldCatalog {
     pub fn add(&mut self, line: &[u8]) {
         let text = clean(line);
-        let Some(map) = object(&text) else {
-            return;
-        };
-        if let Some(level) = level_of(&map) {
-            self.note("level", FieldType::String, &level);
+        // Taken out while the line is counted: what is read from it is borrowed while `self` is written.
+        let mut tree = std::mem::take(&mut self.tree);
+        let mut path = std::mem::take(&mut self.path);
+        if let Some((read, object)) = tree.read(&text) {
+            if let Some(level) = level(read, object) {
+                self.note("level", FieldType::String, &level);
+            }
+            path.clear();
+            self.walk(&mut path, read, object);
         }
-        let mut path = String::new();
-        self.walk(&mut path, &map);
+        tree.give_back();
+        if path.capacity() > VALUE_BYTES * 16 {
+            path = String::new();
+        }
+        self.tree = tree;
+        self.path = path;
     }
 
-    fn walk(&mut self, path: &mut String, map: &Map<String, Value>) {
-        for (key, v) in map {
+    /// The bytes held for reading lines, for the test that a long line's are given back.
+    #[doc(hidden)]
+    pub fn line_buffers(&self) -> usize {
+        self.tree.held() + self.path.capacity() + self.number.capacity()
+    }
+
+    fn walk(&mut self, path: &mut String, line: Read<'_>, object: &[Node]) {
+        for member in object {
             let len = path.len();
             if len > 0 {
                 path.push('.');
             }
-            path.push_str(key);
-            self.value(path, v);
+            path.push_str(line.str(member.key));
+            self.value(path, line, member.item);
             path.truncate(len);
         }
     }
 
-    fn value(&mut self, path: &mut String, v: &Value) {
-        let kind = match v {
-            Value::Null => return,
-            Value::Array(a) => return a.iter().for_each(|e| self.value(path, e)),
-            Value::Object(m) => return self.walk(path, m),
-            Value::String(_) => FieldType::String,
-            Value::Number(_) => FieldType::Number,
-            Value::Bool(_) => FieldType::Boolean,
+    fn value(&mut self, path: &mut String, line: Read<'_>, item: Item) {
+        let number = match item {
+            Item::Null => return,
+            Item::Array(from, to) => {
+                return line
+                    .elements(from, to)
+                    .iter()
+                    .for_each(|&e| self.value(path, line, e));
+            }
+            Item::Object(from, to) => return self.walk(path, line, line.nodes(from, to)),
+            Item::Text(_) | Item::Bool(_) => None,
+            // Written as `serde_json` writes it: that is the text a query matches.
+            Item::Unsigned(n) => Some(serde_json::Number::from(n)),
+            Item::Signed(n) => Some(serde_json::Number::from(n)),
+            Item::Float(n) => serde_json::Number::from_f64(n),
         };
         if TAKEN.contains(&path.as_str()) {
             return;
         }
-        if let Some(text) = Scalar::of(v).text() {
-            self.note(path, kind, &text);
+        match (item, number) {
+            (Item::Text(span), _) => {
+                self.note(path, FieldType::String, &decoded(line.str(span)));
+            }
+            (Item::Bool(b), _) => {
+                self.note(path, FieldType::Boolean, if b { "true" } else { "false" });
+            }
+            (_, Some(n)) => {
+                let mut text = std::mem::take(&mut self.number);
+                text.clear();
+                let _ = write!(text, "{n}");
+                self.note(path, FieldType::Number, &text);
+                self.number = text;
+            }
+            _ => {}
         }
     }
 
     fn note(&mut self, name: &str, kind: FieldType, value: &str) {
+        // Looked up first, added only if new: a name is nearly always there already.
         if !self.fields.contains_key(name) {
             if self.fields.len() >= MAX_FIELDS || name.len() > VALUE_BYTES {
                 self.capped = true;

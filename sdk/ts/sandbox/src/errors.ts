@@ -21,6 +21,8 @@ export type ErrorKind =
 export class SandboxError extends Error {
   readonly kind: ErrorKind;
   readonly detail: string;
+  /** The HTTP status, for errors that came from a non-2xx answer. */
+  status: number | undefined = undefined;
 
   constructor(kind: ErrorKind, detail: string, options?: { cause?: unknown }) {
     super(`${kind}: ${detail}`, options);
@@ -28,6 +30,15 @@ export class SandboxError extends Error {
     this.kind = kind;
     this.detail = detail;
   }
+}
+
+/** `error`, saying which HTTP status it came from (`0`: none did). */
+export function withStatus<E extends SandboxError>(
+  error: E,
+  status: number,
+): E {
+  if (status !== 0) error.status = status;
+  return error;
 }
 
 /** The endpoint could not be reached, or a stream broke. */
@@ -78,6 +89,16 @@ export class EndpointError extends SandboxError {
   constructor(detail: string, status: number, options?: { cause?: unknown }) {
     super("endpoint", detail, options);
     this.status = status;
+  }
+}
+
+/**
+ * Other log searches held the sandbox's one search turn for longer than `busyTimeoutMs` (they run one at a
+ * time). Nothing was lost: read again, from `logs.cursor` when there is one.
+ */
+export class SearchBusyError extends EndpointError {
+  constructor(detail: string, options?: { cause?: unknown }) {
+    super(detail, 503, options);
   }
 }
 
@@ -137,10 +158,17 @@ export class ConflictError extends SandboxError {
   }
 }
 
-/** The search pattern or glob was rejected. */
+/** The search pattern, glob or log query was rejected. */
 export class InvalidQueryError extends SandboxError {
-  constructor(detail: string, options?: { cause?: unknown }) {
+  /**
+   * Where the query goes wrong, when the sandbox is sure: an index into the `query` you sent, in UTF-16 units as
+   * `query.slice(at)` counts them (the sandbox counts characters; this is converted).
+   */
+  readonly at: number | undefined;
+
+  constructor(detail: string, options?: { cause?: unknown; at?: number }) {
     super("invalid_query", detail, options);
+    this.at = options?.at;
   }
 }
 
@@ -271,6 +299,15 @@ export function errorFor(
 ): SandboxError {
   const { cause, status } = options ?? {};
   const o = cause !== undefined ? { cause } : undefined;
+  return withStatus(classFor(kind, detail, status, o), status ?? 0);
+}
+
+function classFor(
+  kind: ErrorKind,
+  detail: string,
+  status: number | undefined,
+  o: { cause: unknown } | undefined,
+): SandboxError {
   switch (kind) {
     case "not_found":
       return new NotFoundError(detail, o);

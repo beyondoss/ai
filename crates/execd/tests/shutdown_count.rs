@@ -54,9 +54,7 @@ async fn shutdown_counts_a_job_group_once_when_its_supervisor_is_late() {
     let mut req = json!({ "command": "sh", "args": ["-c", script], "timeout_ms": 30_000 });
     req["job"] = json!({ "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "t" });
     assert_eq!(post(addr, &[], &req).await.status, 200);
-    while std::fs::read_to_string(&pidfile).map_or(true, |s| s.trim().is_empty()) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let _: u32 = support::number_in(&pidfile).await;
     assert_eq!(server.shutdown().await, 1);
     points.release("end.release");
 }

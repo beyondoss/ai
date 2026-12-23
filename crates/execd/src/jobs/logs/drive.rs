@@ -4,6 +4,7 @@ use super::super::*;
 use super::answer::{Answer, Failure};
 use super::lines::{ERR, OUT};
 use super::merge::{Reader, Round};
+use super::source::Src;
 use super::turn;
 use crate::http::Hold;
 use execd_jobs::logs::AnswerEnd;
@@ -13,7 +14,7 @@ use std::time::Instant;
 impl Reader {
     /// Take the turn a search reads in, if this is one and it has none. `false`: it was not to be had.
     pub(super) async fn take_turn(&mut self) -> bool {
-        if self.want.query.is_none() || self.turn.is_some() {
+        if !self.want.searches() || self.turn.is_some() {
             return true;
         }
         self.turn = turn::turn().await;
@@ -25,13 +26,24 @@ impl Reader {
 
     /// A search past its budget that cannot end its answer yet lets those waiting read first.
     async fn yield_turn(&mut self) {
-        if cfg!(feature = "mut_logs_search_keeps_turn") || self.held_since.elapsed() < self.budget {
+        // A counted read keeps it: another let in now would count beside it.
+        if cfg!(feature = "mut_logs_search_keeps_turn")
+            || self.want.counted
+            || self.held_since.elapsed() < self.budget
+        {
             return;
         }
         self.turn = None;
         self.turn = turn::again().await;
         // Its own clock: the answer's budget stays spent, so it ends as soon as it can.
         self.held_since = Instant::now();
+    }
+
+    /// A read that holds no output takes no share of what reads load.
+    fn uncount(&mut self) {
+        if !self.srcs.iter().any(Src::loaded) {
+            self.live = None;
+        }
     }
 
     /// Hand over a batch. A reader whose client takes nothing lets go of the output it has loaded, to read it
@@ -52,7 +64,8 @@ impl Reader {
         hand.await
     }
 
-    /// No run holds output in memory: what was not given is read again from its place.
+    /// Runs let go of the output they hold: what was not given is read again from its place. A run with a gap still
+    /// to tell keeps its own, which the gap could not be found again without.
     pub(super) fn let_go(&mut self) {
         if cfg!(feature = "mut_logs_stalled_reader_holds") {
             return;
@@ -61,6 +74,7 @@ impl Reader {
             s.release(&self.want);
         }
         self.queue();
+        self.uncount();
     }
 
     /// The next answer of a follow begins: its budget, and the progress it is measured from.
@@ -239,6 +253,7 @@ pub(super) async fn run<A: Answer>(
         {
             h.release();
         }
+        r.uncount();
         // A range that ends: wake for it, however quiet the jobs are.
         let ends = r.until_over().filter(|_| !over);
         tokio::select! {

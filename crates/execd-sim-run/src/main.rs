@@ -216,7 +216,7 @@ async fn go(command: Command) -> std::io::Result<i32> {
         Command::Sweep { at, shard } => {
             let shard = ci::shard(&shard)?;
             let c = campaign(at)?;
-            Ok(ci::sweep(&c, shard).await?.0)
+            Ok(ci::sweep(&c, shard).await?.code)
         }
         Command::Ci {
             at,

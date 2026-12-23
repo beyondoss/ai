@@ -1405,7 +1405,7 @@
           "jobs"
         ],
         "summary": "Read a scope's job logs",
-        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 1 MiB is cut to the newest that fit, with `more: true`.",
+        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose entries would pass about 1 MiB as written is cut to the newest that fit, with `more: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -1671,6 +1671,351 @@
               "overloaded",
               "retiring",
               "search_busy"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/logs/fields": {
+      "get": {
+        "operationId": "readLogFields",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Which fields a scope's logs have",
+        "description": "The fields of the lines that are JSON objects, their type and commonest values, of the lines `GET /v1/logs` would give for the same filters. At most 200 fields, and 100 values of 128 bytes counted per field; `capped` says one was reached. An answer that ran out of time says `more`, `cursor` and `counted_until`: its counts are of what was read.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "name": "all_scopes",
+            "in": "query",
+            "required": false,
+            "description": "Read every scope's jobs, each entry carrying its `scope`. `403` unless the server's embedder grants it to this request; `400` with `scope`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "job",
+            "in": "query",
+            "required": false,
+            "description": "Only this job: its name, or its id when it has none. Repeat for several (default: every job of the scope).",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
+          },
+          {
+            "name": "run",
+            "in": "query",
+            "required": false,
+            "description": "Only this run of the name.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "required": false,
+            "description": "`stdout`, `stderr` or `both`.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stdout",
+                "stderr",
+                "both"
+              ],
+              "default": "both"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "description": "Lines at or after this time: `10m`, `2h` or RFC 3339.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "description": "Lines before this time.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "description": "Only the fields of the lines this query takes.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "From an answer that said `more`: read the rest.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`LogFields`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogFields"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A malformed or unknown parameter or member, a calculation that is refused, a `query` that is not one (`invalid_query`: `error.at` is the mistake's place in it, counted in characters from 0, when that is certain), or a `cursor` made by other filters or another window (`cursor_query_mismatch`: start again without it). Error codes: `invalid_request`, `invalid_query`, `unknown_field`, `cursor_query_mismatch`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_request",
+              "invalid_query",
+              "unknown_field",
+              "cursor_query_mismatch"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "The token may not read logs. Error codes: `forbidden`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "description": "The `cursor` is not a position of these jobs (past a job's end). Error codes: `conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "description": "Kept output could not be read: nothing is counted. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
+          "503": {
+            "description": "Try again: another search is running, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                },
+                "required": true
+              }
+            },
+            "x-error-codes": [
+              "search_busy",
+              "overloaded",
+              "retiring"
+            ]
+          }
+        }
+      }
+    },
+    "/v1/logs/aggregations": {
+      "post": {
+        "operationId": "aggregateLogs",
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Counts and statistics of a scope's logs over time",
+        "description": "The request and answer of the history API's `POST /v1/logs/aggregations`: the address names the sandbox, so there is no `sandbox_id`. A count equals the lines the same `query` returns. `reaches_from` says how far back the kept output goes. An answer that ran out of time says `more`, `cursor` and `counted_until`; send the same body with `cursor` for the rest, and add counts and sums. At most 50 groups (more are left out and counted in `capped.lines_dropped`), 8 calculations, 4 breakdowns and 1500 buckets.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "name": "all_scopes",
+            "in": "query",
+            "required": false,
+            "description": "Read every scope's jobs, each entry carrying its `scope`. `403` unless the server's embedder grants it to this request; `400` with `scope`.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogAggregationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "`LogAggregation`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogAggregation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A malformed or unknown parameter or member, a calculation that is refused, a `query` that is not one (`invalid_query`: `error.at` is the mistake's place in it, counted in characters from 0, when that is certain), or a `cursor` made by other filters or another window (`cursor_query_mismatch`: start again without it). Error codes: `invalid_request`, `invalid_query`, `unknown_field`, `cursor_query_mismatch`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "invalid_request",
+              "invalid_query",
+              "unknown_field",
+              "cursor_query_mismatch"
+            ]
+          },
+          "401": {
+            "description": "Missing or wrong bearer token. Error codes: `unauthorized`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "unauthorized"
+            ]
+          },
+          "403": {
+            "description": "The token may not read logs. Error codes: `forbidden`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "description": "The `cursor` is not a position of these jobs (past a job's end). Error codes: `conflict`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "description": "Kept output could not be read: nothing is counted. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
+          "503": {
+            "description": "Try again: another search is running, or the server is full or retiring. Error codes: `search_busy`, `overloaded`, `retiring`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "example": 1
+                },
+                "required": true
+              }
+            },
+            "x-error-codes": [
+              "search_busy",
+              "overloaded",
+              "retiring"
             ]
           }
         }
@@ -4318,6 +4663,10 @@
             "type": "boolean",
             "description": "The answer stopped at `limit`, its size cap, or a search's time budget (which may be before any line): read again from `cursor`."
           },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "Lines over 1 MiB that the search (`query`) left out without searching them; absent when none. Each is counted once over all the answers of one read, so their sum is the whole count. A read with no `query` gives such lines and has no count."
+          },
           "before": {
             "type": "string",
             "nullable": true,
@@ -4386,10 +4735,6 @@
           "match": {
             "type": "boolean",
             "description": "`line`: with `context`, this line matches `query`."
-          },
-          "unsearched": {
-            "type": "boolean",
-            "description": "`line`: with `query`, a part of a line over 1 MiB, which is not searched: it is given whatever was asked."
           },
           "context_cut": {
             "type": "boolean",
@@ -4474,6 +4819,10 @@
             "type": "string",
             "description": "With `all_scopes`: the job's scope."
           },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "On a `cursor` frame: the lines over 1 MiB that the search left out since the frame before; absent when none."
+          },
           "cursor": {
             "type": "string",
             "description": "Covers every entry before this frame."
@@ -4496,6 +4845,287 @@
             "description": "On the last cursor frame of a followed range: everything before `until` was given."
           }
         }
+      },
+      "LogFields": {
+        "type": "object",
+        "required": [
+          "fields",
+          "capped",
+          "reaches_from"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "type",
+                "count",
+                "values",
+                "capped"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "mixed"
+                  ]
+                },
+                "count": {
+                  "type": "integer"
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "value",
+                      "count"
+                    ],
+                    "properties": {
+                      "value": {
+                        "type": "string"
+                      },
+                      "count": {
+                        "type": "integer"
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "capped": {
+                  "type": "boolean",
+                  "description": "Not every value was counted."
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "capped": {
+            "type": "boolean",
+            "description": "Some field names were left out."
+          },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "Lines over 1 MiB that the `query` left out without searching them: they are not counted. Absent when none, and on an answer with no `query`."
+          },
+          "unread_long_lines": {
+            "type": "integer",
+            "description": "Lines over 64 KiB whose fields this answer wanted and did not read: each is counted once, with its `level` and the facts of its program, and no other field. Absent when none."
+          },
+          "reaches_from": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Where the kept output begins when older output was dropped, else null."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Present, and true, only when not every line was counted."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "With `more`: send it to count the rest."
+          },
+          "counted_until": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "With `more`: the time of the newest line counted."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogCalculation": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "count",
+              "count_distinct",
+              "sum",
+              "avg",
+              "max",
+              "min",
+              "p50",
+              "p75",
+              "p90",
+              "p95",
+              "p99",
+              "p999"
+            ]
+          },
+          "field": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogAggregationRequest": {
+        "type": "object",
+        "required": [
+          "start",
+          "end"
+        ],
+        "properties": {
+          "start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "granularity": {
+            "type": "integer",
+            "minimum": 60
+          },
+          "query": {
+            "type": "string"
+          },
+          "calculations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LogCalculation"
+            },
+            "maxItems": 8
+          },
+          "breakdowns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogAggregation": {
+        "type": "object",
+        "required": [
+          "period_start",
+          "period_end",
+          "granularity",
+          "timestamps",
+          "series",
+          "reaches_from"
+        ],
+        "properties": {
+          "period_start": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "period_end": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "granularity": {
+            "type": "integer"
+          },
+          "timestamps": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "calculation",
+                "group",
+                "values"
+              ],
+              "properties": {
+                "calculation": {
+                  "$ref": "#/components/schemas/LogCalculation"
+                },
+                "group": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                },
+                "values": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "total": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "Lines over 1 MiB that the `query` left out without searching them: they are not counted. Absent when none, and on an answer with no `query`."
+          },
+          "unread_long_lines": {
+            "type": "integer",
+            "description": "Lines over 64 KiB whose fields this answer wanted and did not read: each is counted once, with its `level` and the facts of its program, and no other field. Absent when none."
+          },
+          "reaches_from": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Where the kept output begins when older output was dropped, else null."
+          },
+          "capped": {
+            "type": "object",
+            "description": "Present only when a cap was reached.",
+            "required": [
+              "lines_dropped",
+              "entries",
+              "values"
+            ],
+            "properties": {
+              "lines_dropped": {
+                "type": "integer"
+              },
+              "entries": {
+                "type": "boolean"
+              },
+              "values": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Present, and true, only when not every line was counted."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "With `more`: send it to count the rest."
+          },
+          "counted_until": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "With `more`: the time of the newest line counted."
+          }
+        },
+        "additionalProperties": false
       }
     }
   }

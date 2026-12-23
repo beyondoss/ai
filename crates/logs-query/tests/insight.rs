@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use logs_query::{
-    AggError, AggRequest, Aggregator, Calculation, FieldCatalog, FieldType, MAX_ENTRIES,
+    AggError, AggRequest, Aggregator, Calculation, FieldCatalog, FieldType, MAX_BINS, MAX_ENTRIES,
     MAX_FIELDS, MAX_GROUPS, MAX_VALUES, Meta, Op,
 };
 
@@ -112,6 +112,25 @@ fn every_cap_is_said() {
     assert!(out.capped.entries);
     assert_eq!(out.series[0].values[0], MAX_ENTRIES as f64);
 
+    // Values far apart take a sketch some 35,000 counters: the cap is on all of them together.
+    let ops = vec![calc(Op::P50, "v"), calc(Op::P99, "v")];
+    let mut agg = Aggregator::new(req(ops, &["id"])).unwrap();
+    for i in 0..MAX_GROUPS {
+        for v in ["1e-8", "1e300"] {
+            agg.add(format!(r#"{{"id":{i},"v":{v}}}"#).as_bytes(), &at(0));
+        }
+    }
+    let out = agg.finish();
+    assert!(out.capped.entries);
+    let counted = out.series.iter().filter(|s| s.values[0] != 0.0).count();
+    // One more than fit: the sketch whose value crosses the cap is not turned back.
+    let most = MAX_BINS / 35_000 + 2;
+    assert!(
+        (most / 2..=most).contains(&counted),
+        "{counted} of {} sketches",
+        out.series.len()
+    );
+
     let mut agg = Aggregator::new(req(Vec::new(), &["id", "long"])).unwrap();
     for i in 0..MAX_GROUPS + 7 {
         let long = "x".repeat(1000);
@@ -192,4 +211,98 @@ fn fields_with_type_and_commonest_values() {
     assert_eq!(out.fields.len(), MAX_FIELDS);
     assert!(out.capped);
     assert!(out.fields[0].capped);
+}
+
+/// The catalog counts what the line's map holds: a repeated key's last value, members by name (which decides
+/// what gets in once a cap is near), and nothing of a line that is not an object.
+#[test]
+fn fields_are_counted_as_the_lines_object() {
+    let mut catalog = FieldCatalog::default();
+    catalog.add(br#"{"a":1,"a":2,"o":{"z":1},"o":{"y":"s"},"log":{"level":"ERR"}}"#);
+    catalog.add(br#"{"b":1,"c":1e400}"#);
+    catalog.add(br#"{"b":1,}"#);
+    catalog.add(br#"{"e":"\u0041","e\u0041":true,"n":[-1,[2.50,{"k":null}]]}"#);
+    let out = catalog.finish();
+    let got: Vec<_> = out
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.count, f.values.clone()))
+        .collect();
+    let one = |v: &str| vec![(v.to_owned(), 1)];
+    assert_eq!(
+        got,
+        [
+            ("a", 1, one("2")),
+            ("e", 1, one("A")),
+            ("eA", 1, one("true")),
+            ("level", 1, one("error")),
+            ("log.level", 1, one("ERR")),
+            ("n", 2, vec![("-1".to_owned(), 1), ("2.5".to_owned(), 1)]),
+            ("o.y", 1, one("s")),
+        ]
+    );
+
+    // At the cap on names it is the first by name that get in, however the line orders them.
+    let mut catalog = FieldCatalog::default();
+    let members: Vec<String> = (0..=MAX_FIELDS)
+        .rev()
+        .map(|i| format!(r#""k{i:04}":1"#))
+        .collect();
+    catalog.add(format!("{{{}}}", members.join(",")).as_bytes());
+    let out = catalog.finish();
+    assert_eq!(out.fields[0].name, "k0000");
+    assert!(
+        out.fields
+            .iter()
+            .all(|f| f.name != format!("k{MAX_FIELDS:04}"))
+    );
+}
+
+/// Numbers as `serde_json` reads and writes them, a repeated key's earlier value not counted, a long value said.
+#[test]
+fn fields_count_what_the_full_parse_holds() {
+    let mut catalog = FieldCatalog::default();
+    let long = "x".repeat(200);
+    catalog.add(br#"{"big":9007199254740993,"huge":18446744073709551616,"z":-0,"f":-0.0,"r":"first","r":"last"}"#);
+    catalog.add(format!(r#"{{"long":"{long}"}}"#).as_bytes());
+    // Past the point where repeats are dropped while the line is read.
+    let many: Vec<String> = (0..5000)
+        .map(|i| format!(r#""a":{i},"b{}":1"#, i % 3))
+        .collect();
+    catalog.add(format!("{{{}}}", many.join(",")).as_bytes());
+    let out = catalog.finish();
+    let got: Vec<_> = out
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.count, f.values.clone(), f.capped))
+        .collect();
+    let one = |name, v: &str| (name, 1, vec![(v.to_owned(), 1)], false);
+    assert_eq!(
+        got,
+        [
+            one("a", "4999"),
+            one("b0", "1"),
+            one("b1", "1"),
+            one("b2", "1"),
+            one("big", "9007199254740993"),
+            one("f", "-0.0"),
+            one("huge", "1.8446744073709552e+19"),
+            ("long", 1, vec![], true),
+            one("r", "last"),
+            one("z", "-0.0"),
+        ]
+    );
+}
+
+/// What a long line grew is given back with it.
+#[test]
+fn a_long_line_leaves_no_buffer_behind() {
+    let mut catalog = FieldCatalog::default();
+    let elements = vec!["1"; 500_000].join(",");
+    catalog.add(format!(r#"{{"a":[{elements}],"s":"{}\\n"}}"#, "y".repeat(1 << 20)).as_bytes());
+    assert!(
+        catalog.line_buffers() < 256 << 10,
+        "{}",
+        catalog.line_buffers()
+    );
 }

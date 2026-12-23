@@ -34,7 +34,10 @@ const KEYS: &[&str] = &[
 const PATHS: &[&str] = &[
     "a", "b", "a.b", "status", "severity", "msg", "user.a", "a.b.a",
 ];
-const PATTERNS: &[&str] = &["a+b", "(?i)ab", "^a", "5$", "a.b", "[0-9]{2}", "é|σ"];
+const PATTERNS: &[&str] = &[
+    "a+b", "(?i)ab", "^a", "5$", "a.b", "[0-9]{2}", "é|σ", "ab[0-9]*", "er{2}", "ba|bb", "a-.",
+    "b[ae]a", "ab|",
+];
 const LEVELS: &[(&str, usize)] = &[
     ("trace", 1),
     ("DBG", 2),
@@ -827,4 +830,75 @@ fn built_hostile_queries_come_back() {
     queries.push("a".repeat(MAX_QUERY_BYTES + 1));
     queries.push("/\\w{30}/ ".repeat(56));
     survives(queries);
+}
+
+/// What a match skips (the text prefilter, the members nothing asks for) changes no answer: the same lines as
+/// reading every line whole, over lines broken, repeated and padded the ways a JSON line can be.
+#[test]
+fn skipping_answers_as_reading_everything() {
+    const EXTRA: &[&str] = &[
+        r#""a":1"#,
+        r#""status":502"#,
+        r#""status":"ERR""#,
+        r#""a":{"b":"ab5"}"#,
+        r#""a.b":"abba""#,
+        r#""user":[{"a":"ab"},{"a":2}]"#,
+        r#""msg":"abba""#,
+        r#""msg":"\u0061bba""#,
+        r#""level":40"#,
+        r#""log":{"level":"warn"}"#,
+        r#""zz":1e400"#,
+        r#""zz":123456789012345678901234567890"#,
+        r#""zz":"\ud800""#,
+        r#""zz":-0.0"#,
+        r#""zz":01"#,
+    ];
+    let mut r = Rng(0x5eed_0016);
+    let mut matched = 0;
+    for case in 0..60_000 {
+        let mut text = String::from_utf8(line(&mut r).raw).unwrap();
+        if r.chance(2) && text.starts_with('{') && text.len() > 2 && text.ends_with('}') {
+            for _ in 0..1 + r.below(3) {
+                let extra = r.pick(EXTRA);
+                if r.chance(2) {
+                    text.insert_str(1, &format!("{extra},"));
+                } else {
+                    text.insert_str(text.len() - 1, &format!(",{extra}"));
+                }
+            }
+        }
+        let mut raw = text.into_bytes();
+        if r.chance(8) && !raw.is_empty() {
+            let at = r.below(raw.len());
+            match r.below(3) {
+                0 => raw.truncate(at),
+                1 => raw[at] = r.pick(b"{}[]\",:\\x\xff\x1b"),
+                _ => drop(raw.remove(at)),
+            }
+        }
+        let q = query(&mut r, 0);
+        let rendered = render(&mut r, &q);
+        let Ok(parsed) = parse(&rendered) else {
+            continue;
+        };
+        let meta = Meta {
+            job: "a",
+            run: 1,
+            stream: "stdout",
+            time_ms: 0,
+        };
+        let whole = parsed.matches_without_prefilter(&raw, &meta);
+        matched += u32::from(whole);
+        assert_eq!(
+            parsed.matches(&raw, &meta),
+            whole,
+            "case {case}: `{rendered}` on {}",
+            String::from_utf8_lossy(&raw)
+        );
+        // What a match says of the line is what summarizing it says.
+        if let Some(Some(summary)) = parsed.find(&raw, &meta) {
+            assert_eq!(summary, summarize(&raw), "case {case}: `{rendered}`");
+        }
+    }
+    assert!(matched > 5_000, "{matched} matches");
 }
