@@ -284,6 +284,43 @@ impl<'h> Index<'h> {
             })
     }
 
+    /// Whether `run`'s removal was answered and its row never written, and execd ended before event `now`: the
+    /// one way a removed job comes back (ARCHITECTURE.md, "What a machine crash keeps"). The append was
+    /// refused, no later write of the ledger succeeded, and execd died. Its output went with the removal.
+    fn removal_not_saved(&self, run: &str, now: usize) -> bool {
+        let events = &self.h.events;
+        self.calls.iter().any(|c| {
+            if !(matches!(c.op, Op::Remove { run: r } if r == run) && c.ok()) {
+                return false;
+            }
+            let refused = events.iter().enumerate().find_map(|(at, e)| match e {
+                Event::Injected { id, point, fault }
+                    if *id == c.id && point == "ledger.append" && *fault != PointFault::Hold =>
+                {
+                    Some((
+                        at,
+                        matches!(fault, PointFault::FailStays | PointFault::FullStays),
+                    ))
+                }
+                _ => None,
+            });
+            refused.is_some_and(|(at, stays)| {
+                // Where it dies at the write itself, that is its death.
+                self.deaths
+                    .iter()
+                    .filter(|d| (at..now).contains(*d))
+                    .min()
+                    .is_some_and(|died| {
+                        stays
+                            || !events[at + 1..=*died].iter().any(|e| {
+                                matches!(e, Event::Point { name, .. }
+                                    if name == "ledger.append" || name == "ledger.rename")
+                            })
+                    })
+            })
+        })
+    }
+
     /// Whether a retire accounts for `c` being turned away at `at`. A lease nobody commits runs out
     /// before the run settles.
     fn intake_may_be_shut(&self, c: &Call<'_>, at: usize) -> bool {
@@ -513,6 +550,7 @@ pub fn judge(history: &History) -> Verdict {
     p8_leaks(&ix, &mut v);
     p9_scopes(&ix, &mut v);
     p10_loss(&ix, &mut v);
+    p10_removed(&ix, &mut v);
     p11_reads(&ix, &mut v);
     p11_writes(&ix, &mut v);
     p11_input(&ix, &mut v);
@@ -782,6 +820,9 @@ fn served_right(
                     && chunks.iter().all(|k| k.data.is_empty())
                     && ix.cut_took_tail(run, 0, at))
                     || ix.lost_unsaved(run, at)
+                    || (from > asked
+                        && chunks.iter().all(|k| k.data.is_empty())
+                        && ix.removal_not_saved(run, at))
                     || ix.output_dropped(run)))
         {
             v.accuse(
@@ -1497,6 +1538,53 @@ fn p9_scopes(ix: &Index<'_>, v: &mut Verdict) {
 }
 
 /// P10: a job, its status or the callback it owes is never lost without a caller being told.
+/// P10: a removal answered is kept. After a machine crash it may not be yet (two syncs); after execd alone
+/// ended, only as [`Index::removal_not_saved`] says, and then lost, with its output told as a gap.
+fn p10_removed(ix: &Index<'_>, v: &mut Verdict) {
+    for c in &ix.calls {
+        let (Op::Remove { run }, Some((answered, _))) = (c.op, c.answer) else {
+            continue;
+        };
+        if !c.ok() {
+            continue;
+        }
+        let again = ix
+            .calls
+            .iter()
+            .filter(|s| matches!(s.op, Op::Start { run: r, .. } if r == run) && s.sent > c.sent)
+            .map(|s| s.sent)
+            .min()
+            .unwrap_or(usize::MAX);
+        for l in ix.calls.iter().filter(|l| l.sent > answered) {
+            let Some((at, answer)) = l.answer else {
+                continue;
+            };
+            if at > again || ix.losses.iter().any(|d| (c.sent..at).contains(d)) {
+                continue;
+            }
+            let back = match (l.op, answer) {
+                (_, Answer::Rows(rows)) => rows
+                    .iter()
+                    .find(|r| r.run == *run)
+                    .map(|r| r.ended == Some(-1) && ix.removal_not_saved(run, at)),
+                (Op::Output { run: r, .. }, Answer::Output { chunks, .. }) if r == run => {
+                    let empty = chunks.iter().all(|k| k.data.is_empty());
+                    Some(empty && ix.removal_not_saved(run, at))
+                }
+                _ => None,
+            };
+            if back == Some(false) {
+                v.accuse(
+                    Promise::P10,
+                    vec![answered, at],
+                    format!("{run}: removed, and it is back"),
+                );
+                return;
+            }
+        }
+    }
+}
+
 fn p10_loss(ix: &Index<'_>, v: &mut Verdict) {
     for run in ix.runs() {
         let Some((start, scope)) = ix.started(run) else {

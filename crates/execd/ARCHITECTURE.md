@@ -1049,6 +1049,10 @@ A crash of execd loses nothing the kernel holds. A crash of the machine (power l
 | a running job's output                           | best effort: no periodic `fsync`, so what the kernel had not written back (seconds) is |
 |                                                  | lost                                                                                   |
 
+A removal drops the output whether or not its row can be written (a full disk is why jobs are removed), and the write is
+retried: an execd that dies after a refused write and before one that succeeds brings the job back as lost (`-1`), its
+output told as a gap.
+
 **The ledger's sync** is a thread of its own (`ledger.rs`): every append and fold asks for a pass, the request channel
 holds one, so one pass runs and at most one is pending and any number of changes during a pass cost one more. A pass
 `fdatasync`s the log, then `fsync`s the directory if a name in it changed (and, once, the directory's parent). No start

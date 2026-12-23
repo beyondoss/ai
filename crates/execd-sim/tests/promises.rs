@@ -624,6 +624,44 @@ fn p3_an_end_told_moves_only_where_the_cut_took_it() {
 }
 
 #[test]
+fn p10_a_removed_job_comes_back_only_as_lost_after_its_refused_write() {
+    let back = |refused: bool, wrote: bool, died: bool, code: i32, gap: bool| {
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        let id = h.send(Op::Remove { run: "r1".into() });
+        if refused {
+            h.events.push(Event::Injected {
+                id,
+                point: "ledger.append".into(),
+                fault: PointFault::Fail,
+            });
+        }
+        h.answer(id, Answer::Ok);
+        if wrote {
+            h.point("ledger.append", None);
+        }
+        if died {
+            h.events.push(Event::Fault(Fault::KillExecd));
+        }
+        if gap {
+            h.output("r1", 0, 4, "", true);
+        } else {
+            h.output("r1", 0, 0, "1\n2\n", true);
+        }
+        h.settle(&[("r1", &[])], &[("r1", Some(code))]);
+        h
+    };
+    back(true, false, true, -1, true).holds();
+    back(false, false, true, -1, true).breaks(P10);
+    back(true, true, true, -1, true).breaks(P10);
+    back(true, false, false, -1, true).breaks(P10);
+    back(true, false, true, 0, true).breaks(P10);
+    back(true, false, true, -1, false).breaks(P10);
+}
+
+#[test]
 fn p4_across_a_power_loss() {
     let twice = |durable: bool| {
         let mut h = H::default();
