@@ -4700,7 +4700,108 @@
         }
       },
       "LogEntry": {
+        "description": "One entry of the logs, told apart by `type`.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/LogLine"
+          },
+          {
+            "$ref": "#/components/schemas/LogStarted"
+          },
+          {
+            "$ref": "#/components/schemas/LogExited"
+          },
+          {
+            "$ref": "#/components/schemas/LogGap"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "line": "#/components/schemas/LogLine",
+            "started": "#/components/schemas/LogStarted",
+            "exited": "#/components/schemas/LogExited",
+            "gap": "#/components/schemas/LogGap"
+          }
+        }
+      },
+      "LogLine": {
         "type": "object",
+        "description": "A line a job wrote, or a part of one.",
+        "required": [
+          "type",
+          "t",
+          "job",
+          "run",
+          "stream",
+          "offset",
+          "line"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "line"
+            ]
+          },
+          "t": {
+            "type": "string",
+            "description": "RFC 3339: the read that delivered its first byte."
+          },
+          "job": {
+            "type": "string",
+            "description": "The job's name, or its id when it has none."
+          },
+          "run": {
+            "type": "integer",
+            "description": "Which run of the name; 0 for an unnamed job."
+          },
+          "stream": {
+            "type": "string",
+            "enum": [
+              "stdout",
+              "stderr"
+            ],
+            "description": "`line`."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "The offset of its first byte in the job's output, of a part's own for a part. With `job`, `run` and `stream` it identifies the line."
+          },
+          "line": {
+            "type": "string",
+            "description": "The text, exactly as written."
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "A part of a line longer than 64 KiB; the next part continues it."
+          },
+          "level": {
+            "type": "string",
+            "description": "A JSON line's level, under the names common loggers use."
+          },
+          "message": {
+            "type": "string",
+            "description": "A JSON line's message."
+          },
+          "match": {
+            "type": "boolean",
+            "description": "With `context`, this line matches `query`."
+          },
+          "context_cut": {
+            "type": "boolean",
+            "description": "Fewer lines than `context` asked come before this match, for their size (256 KiB)."
+          },
+          "scope": {
+            "type": "string",
+            "description": "With `all_scopes`: the job's scope."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogStarted": {
+        "type": "object",
+        "description": "A run started.",
         "required": [
           "type",
           "t",
@@ -4711,15 +4812,12 @@
           "type": {
             "type": "string",
             "enum": [
-              "line",
-              "started",
-              "exited",
-              "gap"
+              "started"
             ]
           },
           "t": {
             "type": "string",
-            "description": "RFC 3339. `line`: the read that delivered its first byte. `started`: the run's start. `exited`: its end. `gap`: the next line it gives, or where the reader was when none is left."
+            "description": "RFC 3339: the run's start."
           },
           "job": {
             "type": "string",
@@ -4728,77 +4826,34 @@
           "run": {
             "type": "integer",
             "description": "Which run of the name; 0 for an unnamed job."
-          },
-          "stream": {
-            "type": "string",
-            "enum": [
-              "stdout",
-              "stderr"
-            ],
-            "description": "`line`."
-          },
-          "offset": {
-            "type": "integer",
-            "description": "`line`: the offset of its first byte in the job's output, of a part's own for a part. With `job`, `run` and `stream` it identifies the line."
-          },
-          "line": {
-            "type": "string",
-            "description": "`line`: the text, exactly as written."
-          },
-          "partial": {
-            "type": "boolean",
-            "description": "A part of a line longer than 64 KiB; the next part continues it."
-          },
-          "level": {
-            "type": "string",
-            "description": "`line`: a JSON line's level, under the names common loggers use."
-          },
-          "message": {
-            "type": "string",
-            "description": "`line`: a JSON line's message."
-          },
-          "match": {
-            "type": "boolean",
-            "description": "`line`: with `context`, this line matches `query`."
-          },
-          "context_cut": {
-            "type": "boolean",
-            "description": "`line`: fewer lines than `context` asked come before this match, for their size (256 KiB)."
-          },
-          "bytes": {
-            "type": "integer",
-            "description": "`gap`: the bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
-          },
-          "code": {
-            "type": "integer",
-            "description": "`exited`: the exit code."
-          },
-          "signal": {
-            "type": "integer",
-            "description": "`exited`: the signal that killed the job."
           },
           "scope": {
             "type": "string",
             "description": "With `all_scopes`: the job's scope."
           }
-        }
+        },
+        "additionalProperties": false
       },
-      "LogsFrame": {
+      "LogExited": {
         "type": "object",
-        "description": "One NDJSON line of a followed read: an entry (`type` and the members of `LogEntry`), a `cursor` frame, a heartbeat (`{}`) or an `error`.",
+        "description": "A run ended.",
+        "required": [
+          "type",
+          "t",
+          "job",
+          "run",
+          "code"
+        ],
         "properties": {
           "type": {
             "type": "string",
             "enum": [
-              "line",
-              "started",
-              "exited",
-              "gap"
+              "exited"
             ]
           },
           "t": {
             "type": "string",
-            "description": "RFC 3339. `line`: the read that delivered its first byte. `started`: the run's start. `exited`: its end. `gap`: the next line it gives, or where the reader was when none is left."
+            "description": "RFC 3339: the run's end."
           },
           "job": {
             "type": "string",
@@ -4808,68 +4863,136 @@
             "type": "integer",
             "description": "Which run of the name; 0 for an unnamed job."
           },
-          "stream": {
-            "type": "string",
-            "enum": [
-              "stdout",
-              "stderr"
-            ],
-            "description": "`line`."
-          },
-          "offset": {
-            "type": "integer",
-            "description": "`line`: the offset of its first byte in the job's output, of a part's own for a part. With `job`, `run` and `stream` it identifies the line."
-          },
-          "line": {
-            "type": "string",
-            "description": "`line`: the text, exactly as written."
-          },
-          "partial": {
-            "type": "boolean",
-            "description": "A part of a line longer than 64 KiB; the next part continues it."
-          },
-          "bytes": {
-            "type": "integer",
-            "description": "`gap`: the bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
-          },
           "code": {
             "type": "integer",
-            "description": "`exited`: the exit code."
+            "description": "The exit code; -1 when none is known."
           },
           "signal": {
             "type": "integer",
-            "description": "`exited`: the signal that killed the job."
+            "description": "The signal that killed the job."
           },
           "scope": {
             "type": "string",
             "description": "With `all_scopes`: the job's scope."
-          },
-          "skipped_long_lines": {
-            "type": "integer",
-            "description": "On a `cursor` frame: the lines over 1 MiB that the search left out since the frame before; absent when none."
-          },
-          "cursor": {
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogGap": {
+        "type": "object",
+        "description": "Output that was lost before it could be read.",
+        "required": [
+          "type",
+          "t",
+          "job",
+          "run"
+        ],
+        "properties": {
+          "type": {
             "type": "string",
-            "description": "Covers every entry before this frame."
+            "enum": [
+              "gap"
+            ]
           },
+          "t": {
+            "type": "string",
+            "description": "RFC 3339: the next line it gives, or where the reader was when none is left."
+          },
+          "job": {
+            "type": "string",
+            "description": "The job's name, or its id when it has none."
+          },
+          "run": {
+            "type": "integer",
+            "description": "Which run of the name; 0 for an unnamed job."
+          },
+          "bytes": {
+            "type": "integer",
+            "description": "The bytes lost, exact. Absent only when the run was deleted or removed from the job table while you were partway through it."
+          },
+          "scope": {
+            "type": "string",
+            "description": "With `all_scopes`: the job's scope."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LogsFrame": {
+        "description": "One NDJSON line of a followed read: an entry, a cursor frame, a heartbeat or an error.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/LogEntry"
+          },
+          {
+            "$ref": "#/components/schemas/LogsCursorFrame"
+          },
+          {
+            "$ref": "#/components/schemas/LogsHeartbeat"
+          },
+          {
+            "$ref": "#/components/schemas/LogsErrorFrame"
+          }
+        ]
+      },
+      "LogsCursorFrame": {
+        "type": "object",
+        "description": "Commits the entries before it.",
+        "required": [
+          "cursor"
+        ],
+        "properties": {
           "before": {
             "type": "string",
             "nullable": true,
             "description": "On the first cursor frame of a read with no `cursor`."
           },
-          "more": {
-            "type": "boolean",
-            "description": "A tail cut by its size cap."
-          },
-          "error": {
+          "cursor": {
             "type": "string",
-            "description": "The stream must stop; the body ends."
+            "description": "Covers every entry before this frame."
           },
           "end": {
             "type": "boolean",
             "description": "On the last cursor frame of a followed range: everything before `until` was given."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "The answer ends short of what there is to give."
+          },
+          "skipped_long_lines": {
+            "type": "integer",
+            "description": "On a `cursor` frame: the lines over 1 MiB that the search left out since the frame before; absent when none."
           }
-        }
+        },
+        "additionalProperties": false
+      },
+      "LogsHeartbeat": {
+        "type": "object",
+        "description": "`{}`: the stream is alive and has nothing to say.",
+        "required": [],
+        "properties": {},
+        "additionalProperties": false
+      },
+      "LogsErrorFrame": {
+        "type": "object",
+        "description": "The stream stops here.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The stream must stop; the body ends."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "search_busy",
+              "read_failed"
+            ],
+            "description": "Absent when the `cursor` is not a position of these jobs."
+          }
+        },
+        "additionalProperties": false
       },
       "LogFields": {
         "type": "object",
