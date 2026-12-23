@@ -269,7 +269,7 @@ async fn drive(plan: &Plan, cfg: &Config, machine: Arc<Machine>) -> std::io::Res
     let loses_power = plan
         .steps
         .iter()
-        .any(|s| matches!(s.act, Act::Fault(Fault::PowerLoss)));
+        .any(|s| matches!(&s.act, Act::Fault(f) if f.loses_power()));
     let shadow = loses_power.then(|| machine.shadow().display().to_string());
     let clock = Arc::new(AtomicI64::new(0));
     serve::points(&mut tasks, &points, tx.clone(), shadow, clock.clone())?;
@@ -1351,7 +1351,7 @@ impl Director<'_> {
                         self.end(Signal::SIGHUP).await?;
                         self.boot().await?;
                     }
-                    Fault::PowerLoss => {
+                    Fault::PowerLoss | Fault::PowerCut { .. } => {
                         self.events.push(Event::Fault(fault.clone()));
                         self.life.expected = true;
                         let machine = self.machine.clone();
@@ -1360,7 +1360,11 @@ impl Director<'_> {
                             .map_err(std::io::Error::other)?;
                         self.end(Signal::SIGKILL).await?;
                         self.held.clear();
-                        self.machine.power_loss()?;
+                        let torn = match fault {
+                            Fault::PowerCut { seed, short } => Some((*seed, short.as_slice())),
+                            _ => None,
+                        };
+                        self.machine.power_loss(torn)?;
                         for (path, what) in &self.placed {
                             if std::fs::symlink_metadata(machine::on(&self.machine.root(), path))
                                 .is_err()
@@ -1875,11 +1879,15 @@ impl Director<'_> {
         let died = self.events.iter().any(|e| {
             matches!(
                 e,
-                Event::Fault(Fault::KillExecd | Fault::PowerLoss | Fault::RestartExecd)
-                    | Event::Injected {
-                        fault: PointFault::Die,
-                        ..
-                    }
+                Event::Fault(
+                    Fault::KillExecd
+                        | Fault::PowerLoss
+                        | Fault::PowerCut { .. }
+                        | Fault::RestartExecd
+                ) | Event::Injected {
+                    fault: PointFault::Die,
+                    ..
+                }
             )
         });
         if !died {

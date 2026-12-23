@@ -147,7 +147,7 @@ pub(crate) fn outside_of(fault: &Fault) -> Outside {
         Fault::KillExecd => Outside::KillExecd,
         Fault::RestartExecd => Outside::RestartExecd,
         Fault::PauseExecd { .. } => Outside::PauseExecd,
-        Fault::PowerLoss => Outside::PowerLoss,
+        Fault::PowerLoss | Fault::PowerCut { .. } => Outside::PowerLoss,
         Fault::StepClock { .. } => Outside::StepClock,
     }
 }
@@ -193,7 +193,7 @@ pub fn strikes(plan: &Plan) -> Vec<(u32, Combo)> {
             }
             Act::Fault(Fault::RestartExecd) if down > 0 => down -= 1,
             Act::Fault(fault) => {
-                down += u32::from(matches!(fault, Fault::KillExecd | Fault::PowerLoss));
+                down += u32::from(fault.ends_execd());
                 if let Some(call) = anchor {
                     push(call, Strike::Outside(outside_of(fault)));
                 }
