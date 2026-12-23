@@ -236,6 +236,11 @@ impl Points {
         self.rule(point, DIE, Rule::ThenDie(Arc::new(act)));
     }
 
+    /// The point goes again, and whoever it holds stays held.
+    pub fn pass_new(&self, point: &str) {
+        locked(&self.state).rules.remove(point);
+    }
+
     /// The point goes again, and whoever it holds is let go.
     pub fn release(&self, point: &str) {
         let held = {

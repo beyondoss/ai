@@ -1579,3 +1579,46 @@ async fn a_keep_the_ledger_did_not_take_says_it_is_not_saved() {
     assert_eq!(a.json(), json!({ "saved": false }));
     wipe(&e).await;
 }
+
+/// A read of kept output the disk refused ends `attach` with an error, not a gap: the bytes are still held, and an
+/// `attach` from the same offset gets them all.
+#[tokio::test]
+async fn an_attach_whose_disk_read_is_refused_is_an_error_and_skips_nothing() {
+    let points = Points::new();
+    let e = Execd::start(&[], &[points.env()]);
+    assert_eq!(start_job(&e, "w", "seq 1 60000").await.status, 200);
+    until("the job to end", || async {
+        read(&e, "w", 0).await.state == "ended"
+    })
+    .await;
+    let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
+    let attach = json!({
+        "command": "true",
+        "job": { "op": "attach", "scope": SCOPE, "id": "w", "offset": 1000 },
+    });
+    let frames =
+        |a: Answer| -> Vec<Value> { a.frames().into_iter().filter(|f| *f != json!({})).collect() };
+
+    points.fail("ring.read", nix::libc::EIO);
+    let got = frames(call(&e, attach.clone()).await);
+    assert_eq!(
+        got[1..],
+        [json!({ "error": "cannot read the output" })],
+        "{got:?}"
+    );
+
+    points.pass_new("ring.read");
+    let got = frames(call(&e, attach).await);
+    let mut data = Vec::new();
+    for f in &got[1..got.len() - 1] {
+        let text = f["stdout"].as_str().unwrap_or_else(|| panic!("{f}"));
+        data.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap(),
+        );
+    }
+    assert!(data == want.as_bytes()[1000..], "{} bytes", data.len());
+    assert_eq!(got[got.len() - 1]["exit_code"], 0, "{got:?}");
+    wipe(&e).await;
+}

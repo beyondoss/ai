@@ -4899,6 +4899,20 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             Some((t, j)) => (Some(t), Some(j)),
             None => (None, None),
         };
+        // A power cut can keep the punch of a spool file and lose the journal appends that allowed it (the
+        // punch is metadata, the appends are data nothing synced): what would be read next is a hole. Only after
+        // a boot: until then the page cache holds every append, and some filesystems keep real zeros as holes.
+        let holed = match &tail {
+            Some(t) if !same_boot && t.holed() => {
+                let bytes = t.unread(true);
+                crate::log_error!(
+                    "a job's output is incomplete after a power cut mark={} lost_bytes={bytes}: readers see a gap",
+                    e.mark
+                );
+                bytes
+            }
+            _ => 0,
+        };
         // Output the ledger names and nothing can open is output lost, not a job that printed
         // nothing. A loss already recorded is kept, and its files are not read again.
         let unopened =
@@ -4912,7 +4926,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 );
                 e.lost.max(kernel::tail::lost_bytes(None, 0))
             }
-            (false, false) => e.lost,
+            (false, false) => e.lost.max(holed),
         };
         let tail = tail.filter(|_| lost == 0);
         // `lost` is kept (the files are not read again, at this restart or the next), and adds to the
@@ -5575,7 +5589,9 @@ async fn follow(
                             }
                         }
                     };
-                    let Some(window) = read else {
+                    // A read the disk refused is not a gap: the bytes are still held, and a client that attaches
+                    // again from where it is gets them.
+                    let Some(Ok(window)) = read else {
                         let _ = sink
                             .put_final(frame::json(&json!({ "error": "cannot read the output" })))
                             .await;
