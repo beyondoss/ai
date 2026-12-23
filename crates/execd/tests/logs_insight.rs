@@ -198,6 +198,24 @@ async fn a_charts_counts_are_the_lines_of_the_same_query() {
     drop(fx.execd);
 }
 
+/// A chart's end part way into a millisecond keeps the lines of that millisecond before it: a line's time is
+/// finer than the aggregator counts in.
+#[tokio::test]
+async fn a_charts_end_part_way_into_a_millisecond_keeps_its_lines() {
+    let fx = rig();
+    fx.run("web", "echo one").await;
+    let lines = fx.lines("").await;
+    // A nanosecond after the line.
+    let t = lines[0]["t"].as_str().unwrap().strip_suffix('Z').unwrap();
+    let (second, fraction) = t.split_once('.').unwrap_or((t, ""));
+    let nanos: u32 = format!("{fraction:0<9}").parse().unwrap();
+    let end = format!("{second}.{:09}Z", nanos + 1);
+    assert_eq!(fx.lines(&format!("until={end}")).await.len(), 1);
+    let d = fx.chart(json!({ "end": end })).await;
+    assert_eq!(d["series"][0]["total"], 1, "{d}");
+    drop(fx.execd);
+}
+
 /// Percentiles of a field by another, within the 1% the rules give them.
 #[tokio::test]
 async fn percentiles_by_path_are_of_the_lines_behind_them() {

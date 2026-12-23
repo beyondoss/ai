@@ -341,7 +341,10 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
     let chart: Chart = decode(&body)?;
     let q = Query::parse(call.parts.uri.query(), &["scope", "all_scopes"])?;
     let scope = scope_of(&call, &q)?;
-    let (start_ms, end_ms) = (instant("start", &chart.start)?, instant("end", &chart.end)?);
+    let start_ms = instant("start", &chart.start)?;
+    // The reader holds lines to the window exactly; the aggregator counts in whole milliseconds, so an end part
+    // way into one is rounded up.
+    let end_ms = instant("end", &chart.end)? + i64::from(past_millisecond(&chart.end));
     let calculations = chart
         .calculations
         .unwrap_or_default()
@@ -396,6 +399,16 @@ fn whole(v: f64) -> Value {
         return json!(v as i64);
     }
     json!(v)
+}
+
+/// Whether an RFC 3339 time has a part finer than a millisecond.
+fn past_millisecond(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(_, rest)| {
+        rest.bytes()
+            .take_while(u8::is_ascii_digit)
+            .skip(3)
+            .any(|d| d != b'0')
+    })
 }
 
 fn chart_doc(chart: AggResult, start_ms: i64, end_ms: i64) -> Map<String, Value> {
