@@ -18,6 +18,10 @@ use support::http::post;
 use support::points::Points;
 use support::rest::{Rest, assert_error, assert_error_with};
 
+/// What a cursor at byte 1,000 has lost when the last 8 MiB begin at byte 351,000 or so: at least 256 KiB less than
+/// that, a segment, and no more than to the line after it.
+const LOST_BY_700K: std::ops::RangeInclusive<u64> = 70_000..=350_200;
+
 async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
     let r = post(
         a,
@@ -755,13 +759,14 @@ async fn a_gap_comes_before_every_line_after_its_loss() {
     let (_execd, rest, a) = rig();
     let dir = tempfile::tempdir().unwrap();
     let go = dir.path().join("go");
-    // 1,000 bytes; then filler to byte 131,072, which the ring drops; then 22 bytes of three writes; then
-    // enough more that the ring holds exactly from 131,072.
+    // 1,000 bytes; then filler to byte 701,000; then 22 bytes of three writes; then enough more that the last
+    // 8 MiB begin 350,000 bytes before those writes. The log drops whole segments, so the loss ends somewhere
+    // in the filler below that.
     let script = format!(
         "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
-         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; sleep 0.5; \
+         awk 'BEGIN{{for(i=1;i<=7000;i++)printf \"%099d\\n\",i}}'; sleep 0.5; \
          printf 'err-part' >&2; sleep 0.5; echo out-line; sleep 0.5; echo ' end' >&2; sleep 0.5; \
-         awk 'BEGIN{{for(i=1;i<=83886;i++)printf \"%099d\\n\",i; printf \"%085d\\n\",0}}'; sleep 600",
+         awk 'BEGIN{{for(i=1;i<=80385;i++)printf \"%099d\\n\",i; printf \"%085d\\n\",0}}'; sleep 600",
         go.display()
     );
     start_in(a, "s", "lap", &script).await;
@@ -771,32 +776,18 @@ async fn a_gap_comes_before_every_line_after_its_loss() {
         .unwrap()
         .to_owned();
     std::fs::write(&go, "").unwrap();
-    written(a, "lap", 8_519_780).await;
-    let d = get(&rest, &format!("scope=s&limit=10&cursor={cursor}")).await;
-    let got: Vec<(Value, Value)> = d["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .take(3)
-        .map(|e| {
-            let at = if e["type"] == "gap" {
-                "bytes"
-            } else {
-                "offset"
-            };
-            (e["type"].clone(), e[at].clone())
-        })
-        .collect();
-    assert_eq!(got[0], (json!("gap"), json!(130_072)), "{got:?}");
-    let mut after = [got[1].clone(), got[2].clone()];
-    after.sort_by_key(|e| e.1.as_u64());
-    assert_eq!(
-        after,
-        [
-            (json!("line"), json!(131_072)),
-            (json!("line"), json!(131_080))
-        ]
-    );
+    written(a, "lap", 8_739_608).await;
+    let d = get(&rest, &format!("scope=s&limit=10000&cursor={cursor}")).await;
+    let got = d["entries"].as_array().unwrap();
+    assert_eq!(got[0]["type"], "gap", "{}", got[0]);
+    let lost = got[0]["bytes"].as_u64().unwrap();
+    assert!(LOST_BY_700K.contains(&lost), "{lost}");
+    assert_eq!(got[1]["offset"].as_u64(), Some(1000 + lost), "{}", got[1]);
+    assert!(got[1..].iter().all(|e| e["type"] == "line"), "one gap");
+    // The stderr line begins before the stdout one and ends after it: both are given, after the gap.
+    for at in [701_000, 701_008] {
+        assert!(got.iter().any(|e| e["offset"] == at), "no line at {at}");
+    }
     kill_job(a, "lap").await;
 }
 
@@ -933,7 +924,12 @@ async fn a_held_cursor_gets_past_its_gap_whatever_happens_meanwhile() {
             // The first stderr line past the loss is the last written.
             OtherStream => assert_eq!((bytes, lap), (Some(9_000_000), vec![9_001_000])),
             // Nothing the query takes is left: the gap still ends at the first line held.
-            Query => assert_eq!((bytes, lap), (Some(588_900), Vec::new())),
+            Query => {
+                // The last 8 MiB begin at byte 612,397: the loss ends at a segment's start below that.
+                let lost = bytes.expect("a count");
+                assert!((340_000..=611_500).contains(&lost), "{lost}");
+                assert_eq!(lap, Vec::<u64>::new());
+            }
             Ends | Restarts => {
                 assert_eq!(lap.first().copied(), bytes.map(|b| 1000 + b), "{case:?}");
                 assert_eq!(lap.last(), Some(&9_001_000), "{case:?}");
@@ -954,13 +950,14 @@ async fn a_line_left_out_is_passed_and_makes_no_gap() {
     let (_execd, rest, a) = rig();
     let dir = tempfile::tempdir().unwrap();
     let go = dir.path().join("go");
-    // 1,000 bytes; then, after filler to byte 131,072 (dropped), a line too long to search, plain lines, another
-    // such line and one the query takes, so that the ring holds exactly from the first long line.
+    // 1,000 bytes; then, after filler to byte 701,000, a line too long to search, plain lines, another such line
+    // and one the query takes, so that the last 8 MiB begin 350,000 bytes before the first long line. The log
+    // drops whole segments, so the loss ends somewhere in the filler below that.
     let script = format!(
         "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"keep %094d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
-         awk 'BEGIN{{for(i=1;i<=1300;i++)printf \"%099d\\n\",i; printf \"%071d\\n\",0}}'; \
+         awk 'BEGIN{{for(i=1;i<=7000;i++)printf \"%099d\\n\",i}}'; \
          long() {{ head -c 1200000 /dev/zero | tr '\\0' x; echo; }}; long; \
-         awk 'BEGIN{{for(i=1;i<=59886;i++)printf \"%099d\\n\",i; printf \"%096d\\n\",0}}'; long; echo keep-end; \
+         awk 'BEGIN{{for(i=1;i<=56386;i++)printf \"%099d\\n\",i; printf \"%096d\\n\",0}}'; long; echo keep-end; \
          sleep 600",
         go.display()
     );
@@ -969,7 +966,7 @@ async fn a_line_left_out_is_passed_and_makes_no_gap() {
     let first = get(&rest, "scope=s&query=keep").await;
     let mut cursor = first["cursor"].as_str().unwrap().to_owned();
     std::fs::write(&go, "").unwrap();
-    written(a, "lap", 8_519_780).await;
+    written(a, "lap", 8_739_708).await;
     let (mut entries, mut skipped) = (Vec::new(), 0);
     for read in 0.. {
         assert!(read < 100, "reading on does not end");
@@ -996,7 +993,10 @@ async fn a_line_left_out_is_passed_and_makes_no_gap() {
             (e["type"].as_str().unwrap(), e[at].as_u64().unwrap())
         })
         .collect();
-    assert_eq!(got, [("gap", 130_072), ("line", 8_519_771)]);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].0, "gap", "{got:?}");
+    assert!(LOST_BY_700K.contains(&got[0].1), "{got:?}");
+    assert_eq!(got[1], ("line", 8_739_699));
     assert_eq!(skipped, 2);
     kill_job(a, "lap").await;
 }
