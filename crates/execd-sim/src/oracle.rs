@@ -111,6 +111,8 @@ struct Index<'h> {
     restarted_only: bool,
     /// Where execd died after a journal append had failed: offsets before and after need not agree.
     relived: Vec<usize>,
+    /// The first fault at a journal point: what can leave a restart with no journal to continue a ring from.
+    journal_fault: Option<usize>,
     /// Where execd was ended, or ended: nothing it was doing goes on past one.
     deaths: Vec<usize>,
     /// What a sent path names on disk, where a witness saw it name something else.
@@ -126,6 +128,7 @@ impl<'h> Index<'h> {
         let (mut points, mut losses, mut faulted) = (Vec::new(), Vec::new(), None);
         let mut files = BTreeMap::new();
         let (mut unjournaled, mut relived, mut deaths) = (false, Vec::new(), Vec::new());
+        let mut journal_fault = None;
         let (mut restarted, mut otherwise) = (false, false);
         for (at, event) in h.events.iter().enumerate() {
             match event {
@@ -176,9 +179,11 @@ impl<'h> Index<'h> {
                     if *fault == PointFault::Die {
                         relived.extend(unjournaled.then_some(at));
                         deaths.push(at);
-                    } else {
-                        unjournaled |= point.starts_with("journal.")
-                            && !matches!(fault, PointFault::Hold | PointFault::Leave);
+                    } else if point.starts_with("journal.")
+                        && !matches!(fault, PointFault::Hold | PointFault::Leave)
+                    {
+                        unjournaled = true;
+                        journal_fault.get_or_insert(at);
                     }
                 }
                 Event::Fault(fault) => {
@@ -211,6 +216,7 @@ impl<'h> Index<'h> {
             faulted,
             restarted_only: restarted && !otherwise,
             relived,
+            journal_fault,
             deaths,
             files,
         }
@@ -645,10 +651,14 @@ fn served_right(
     total: u64,
     finished: Option<usize>,
 ) -> bool {
-    // execd died and could not continue the run's ring: the output starts over past every offset it had told,
-    // on a chunk boundary, after a gap, and may repeat what was served before it (`execd_jobs::cold_base`).
+    // execd died with its journal faulted and could not continue the run's ring: the output starts over past every
+    // offset it had told, on a chunk boundary, after a gap, and may repeat what was served before it
+    // (`execd_jobs::cold_base`). A death alone, at any point, moves no offset.
     let cold = |from: u64, at: usize| {
-        from > 0 && from.is_multiple_of(RING_CHUNK) && ix.deaths.iter().any(|d| *d < at)
+        from > 0
+            && from.is_multiple_of(RING_CHUNK)
+            && ix.journal_fault.is_some_and(|f| f < at)
+            && ix.deaths.iter().any(|d| *d < at)
     };
     let mut started_over = std::collections::BTreeSet::new();
     // Every byte served, by offset, with the answer that first served it.
