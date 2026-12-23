@@ -1036,62 +1036,6 @@ async fn a_line_past_a_loss_with_no_gap_entered_still_tells_it() {
     );
 }
 
-// Inside: a ring that ends before a position already read is a job that started over, which no request reaches.
-#[tokio::test]
-async fn a_read_that_starts_over_gives_its_gap_before_every_line() {
-    let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
-    let mut job = start(&ctx, 0, 1_000, dir.path());
-    job.write(
-        &format!("{}\n", "x".repeat(99)).repeat(2_000),
-        false,
-        5_000_000_000,
-    );
-    let cursor = read_once(&ctx, None, None, None).await.1;
-    let mut r = open(
-        &ctx,
-        crate::LogsQuery {
-            scope: Some("s".into()),
-            cursor: Some(cursor),
-            ..Default::default()
-        },
-        false,
-    )
-    .unwrap();
-    // As a follower that has read everything stands: nothing unread is before the last line's time.
-    r.srcs[0].bound.time = 5_000_000_000;
-    // The output starts over, shorter than what was read, lapped, and timed before the last read.
-    {
-        let mut j = locked(&job.cell);
-        (j.output, j.retain) = (crate::jobs::output::Output::default().shared(), 16);
-        (j.out_base, j.out_end) = (0, 0);
-    }
-    let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
-    job.write(
-        &format!("{filler}\nafter-it-started-over\nand-once-more\n"),
-        false,
-        2_000_000_000,
-    );
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-    let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
-    let _ = run(&mut r, false, None, &mut sink).await;
-    drop(sink);
-    let mut got = Vec::new();
-    while let Some(chunk) = rx.recv().await {
-        got.extend_from_slice(&chunk);
-    }
-    let entries: Vec<Value> = got
-        .split(|&b| b == b'\n')
-        .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
-        .filter(|f| f.get("type").is_some())
-        .collect();
-    let kinds: Vec<&str> = entries
-        .iter()
-        .map(|e| e["type"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["gap", "line", "line"], "{entries:?}");
-}
-
 /// Not a test of anything: what paging finished runs by cursor costs.
 #[tokio::test]
 #[ignore = "a measurement"]
@@ -1479,13 +1423,14 @@ async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
     let ctx = ctx();
     let mut job = named_job("m");
     job.retain = 256 * 1024;
+    job.output = Default::default();
     (job.out_base, job.out_end) = (0, 0);
     let cell: JobCell = Arc::new(Mutex::new(job));
     locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
     let push = |text: String| {
         let mut j = locked(&cell);
-        let at = j.out_end;
-        j.push_at(text.as_bytes(), false, 2_000_000_000 + at * 2_000_000);
+        let ns = 2_000_000_000 + j.out_end * 2_000_000;
+        j.push_at(text.as_bytes(), false, ns);
     };
     let long = 200_000u64;
     push(format!("{}\n", "x".repeat(long as usize)));

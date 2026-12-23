@@ -1,4 +1,4 @@
-//! A read of output the disk never answers (`output.read`, held): what it holds, and what goes on. The places and
+//! A read of output the disk never answers (`log.read`, held): what it holds, and what goes on. The places and
 //! the threads are `src/reads.rs`.
 //!
 //! ```sh
@@ -58,14 +58,22 @@ fn logs(name: &str) -> String {
     format!("/v1/logs?scope=s&job={name}&limit=100")
 }
 
+async fn held(points: &Points, n: usize) {
+    points
+        .until("the reads to be held", |p| p.held("log.read") == n)
+        .await;
+}
+
 /// Start reading `name`'s output and hold the disk read it makes; every later read of the disk goes through.
 async fn hang(points: &Points, a: SocketAddr, name: &'static str) -> tokio::task::JoinHandle<()> {
-    points.hold("output.read");
+    // A running job's own follower reads its log too: once it has, only this read is left to arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    points.hold("log.read");
     let read = tokio::spawn(async move {
         let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
     });
-    points.reached("output.read", 1).await;
-    points.pass_new("output.read");
+    held(points, 1).await;
+    points.pass_new("log.read");
     read
 }
 
@@ -165,8 +173,13 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
         job(a, name, ONE_CHUNK).await;
         ended(a, name).await;
     }
-    let read = hang(&points, a, "first").await;
     let rest = Rest::new(a, None);
+    // What one such read reads of the disk.
+    let before = points.count("log.read");
+    assert_eq!(rest.call("GET", &logs("first"), &[], b"").await.status, 200);
+    let one = points.count("log.read") - before;
+    let read = hang(&points, a, "first").await;
+    let before = points.count("log.read") - 1;
     let refused = rest.call("GET", &logs("second"), &[], b"").await;
     assert_error(&refused, 500, "internal_error");
     assert!(
@@ -185,17 +198,21 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(left);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(points.count("output.read"), 1, "a read began with no place");
-    points.release("output.read");
-    read.await.unwrap();
     assert_eq!(
-        points.count("output.read"),
-        1,
+        points.count("log.read"),
+        before + 1,
+        "a read began with no place"
+    );
+    points.release("log.read");
+    read.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        points.count("log.read"),
+        before + one,
         "the read its caller left was begun"
     );
     let again = rest.call("GET", &logs("second"), &[], b"").await;
     assert_eq!(again.status, 200, "{}", again.json());
-    assert_eq!(points.count("output.read"), 2);
 }
 
 /// Every place held by a read the disk does not answer: a command runs, a running job is stopped, a further read
@@ -212,14 +229,14 @@ async fn with_every_place_hung_the_rest_goes_on() {
         ended(a, name).await;
     }
     job(a, "sleeper", "exec sleep 300").await;
-    points.hold("output.read");
+    points.hold("log.read");
     let hung = ["first", "second"].map(|name| {
         tokio::spawn(async move {
             let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
         })
     });
-    points.reached("output.read", 2).await;
-    points.pass_new("output.read");
+    held(&points, 2).await;
+    points.pass_new("log.read");
     let r = post(
         a,
         &[],

@@ -402,19 +402,17 @@ impl Src {
     }
 
     /// The gap, told once a line after it has ended. It is entered at the first line in offset order, that one or
-    /// one still open ([`gap_upto`]), at `when` or that line's time, so it sorts before all of them.
+    /// one still open ([`gap_upto`]), at the time `time` gives for it, so it sorts before all of them.
     /// From here a skipping stream's cursor is where the ring began, with `cut` set, not the offset before
     /// the gap.
-    pub(super) fn announce_gap(&mut self, closed: u64, when: Option<u64>) {
+    pub(super) fn announce_gap(&mut self, closed: u64, time: impl Fn(u64) -> u64) {
         let Some(from) = self.gap_from.take() else {
             return;
         };
         let open = |s: usize| self.open[s].as_ref().map(|o| o.start);
         let upto = gap_upto(closed, open(OUT), open(ERR));
         let key = Key {
-            time: when.unwrap_or_else(|| {
-                item_time(self.marks.time_at(upto).unwrap_or(self.born), self.born)
-            }),
+            time: time(upto),
             job: self.born,
             pos: upto,
             rank: GAP,
@@ -664,7 +662,9 @@ impl Src {
 
     /// Bytes this reader had not read are gone, and the output goes on at `next`.
     async fn lapped(&mut self, w: &Want, out: Guard, next: u64) -> Result<Guard, String> {
-        let (out, starts) = output::line_starts(out, next).await;
+        let Some((out, starts)) = output::line_starts(out, next).await else {
+            return Err(self.unread());
+        };
         let starts = starts.map_err(|_| self.unread())?;
         self.evict(w, next, starts);
         Ok(out)
@@ -739,7 +739,9 @@ impl Src {
             let upto = output::Upto::of(&locked(&self.cell));
             let base = locked(&self.cell).out_base;
             if first {
-                let (guard, at) = output::since(out, upto, since).await;
+                let Some((guard, at)) = output::since(out, upto, since).await else {
+                    return Err(self.unread());
+                };
                 out = guard;
                 let at = at.map_err(|_| self.unread())?.min(upto.end);
                 // At or before what is held: read from the start, where a dropped byte is a gap.
@@ -761,7 +763,9 @@ impl Src {
                     after_newline[s] = Some(a + i as u64 + 1);
                 }
             });
-            let (out, starts) = output::line_starts(out, lo).await;
+            let Some((out, starts)) = output::line_starts(out, lo).await else {
+                return Err(self.unread());
+            };
             let starts = starts.map_err(|_| self.unread())?;
             for (s, (from, done)) in from.iter_mut().zip(&mut done).enumerate() {
                 if *done {
@@ -880,7 +884,7 @@ impl Src {
         let mut dropped = [false; 2];
         // Parts held back to be judged may begin before the one closed first.
         if let Some(first) = parts.iter().map(|p| p.start).min() {
-            self.announce_gap(first, None);
+            self.announce_read_gap(first);
         }
         for p in parts {
             let s = p.stream;
@@ -943,12 +947,22 @@ impl Src {
         Ok(out)
     }
 
+    /// [`Self::announce_gap`], at the time the record read there says.
+    fn announce_read_gap(&mut self, closed: u64) {
+        let marks = std::mem::take(&mut self.marks);
+        let born = self.born;
+        self.announce_gap(closed, |at| {
+            item_time(marks.time_at(at).unwrap_or(born), born)
+        });
+        self.marks = marks;
+    }
+
     /// A line a search leaves out, at its first part: queued in its place, to be counted as the merge passes it, so
     /// a cursor taken before then reads it again and one taken after is past it. Context does not reach across it.
     fn skip_line(&mut self, p: Part) {
         let (s, start) = (p.stream, p.start);
         let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
-        self.announce_gap(start, None);
+        self.announce_read_gap(start);
         let l = Ln {
             stream: s,
             skipped: true,
@@ -996,8 +1010,8 @@ impl Src {
     /// `judged`: the verdict on its line and what it says, for a part of a long one.
     fn close(&mut self, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
         let (s, start) = (p.stream, p.start);
-        self.announce_gap(start, None);
         let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
+        self.announce_read_gap(start);
         let (judged, said) = match judged {
             Some((matched, said)) => (Some(matched), Some(said)),
             None => (None, None),
@@ -1074,7 +1088,7 @@ impl Src {
         }
         // No line after it (all of it was dropped): it is told with the end.
         self.opened = None;
-        self.announce_gap(self.at, Some(fin.end_ns));
+        self.announce_gap(self.at, |_| fin.end_ns);
         self.exited |= !in_span(&exit_key(self.born, fin.end_ns), &self.span.floor, None);
         self.fin = Some(fin);
     }

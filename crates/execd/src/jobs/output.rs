@@ -241,7 +241,12 @@ fn read_log(
     Ok(w)
 }
 
-/// [`read_log`] on a read thread ([`reads::run`]), holding the output's lock, which is handed back. `None`: it
+/// No place or no thread for a read: it fails as one the disk refused does.
+fn no_reader() -> std::io::Error {
+    std::io::Error::other("no reader is free")
+}
+
+/// [`read_log`] on a reader thread ([`reads`]), holding the output's lock, which is handed back. `None`: it
 /// panicked.
 pub(crate) async fn read_checked(
     out: Guard,
@@ -250,26 +255,12 @@ pub(crate) async fn read_checked(
     max: usize,
 ) -> Option<(Guard, std::io::Result<Window>)> {
     let at = out.log();
-    let read = move |out: Guard| {
-        fault::point_blocking(At::OutputRead, Who::Execd);
+    reads::run(out, move |out| {
         let w = read_log(at.as_ref(), upto, offset, max, &mut None);
         Some((out, w))
-    };
-    if cfg!(feature = "mut_read_thread_per_piece") {
-        return proc::off_runtime(move || read(out)).await;
-    }
-    if cfg!(feature = "mut_read_on_runtime_pool") {
-        let read = crate::fault::context::carried_fn(move || read(out));
-        return tokio::task::spawn_blocking(read).await.ok().flatten();
-    }
-    reads::run(out, read)
-        .await
-        .unwrap_or_else(|out| Some((out, Err(no_reader()))))
-}
-
-/// No place or no thread for a read: it fails as one the disk refused does.
-fn no_reader() -> std::io::Error {
-    std::io::Error::other("no reader is free")
+    })
+    .await
+    .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
 /// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go
@@ -279,53 +270,55 @@ pub(crate) async fn window(
     upto: Upto,
     offset: u64,
     max: usize,
-    place: Option<Place>,
+    mut place: Option<Place>,
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
-    reads::run((out, place), move |(out, mut place)| {
+    reads::run(out, move |out| {
         let _held = out;
-        fault::point_blocking(At::OutputRead, Who::Execd);
         let w = read_log(at.as_ref(), upto, offset, max, &mut place);
         Some((w, place))
     })
     .await
-    .unwrap_or_else(|(_, place)| Some((Err(no_reader()), place)))
+    .unwrap_or_else(|_| Some((Err(no_reader()), None)))
 }
 
-/// A question of the log that reads no window, off the runtime. A panic is a refusal.
+/// What a question of the log answered, and the lock it was asked under; `None`: the thread that had both
+/// panicked.
+type Answered<T> = Option<(Guard, std::io::Result<T>)>;
+
+/// A question of the log that reads no window, on a reader thread.
 async fn ask<T: Send + 'static>(
     out: Guard,
     ended: Option<u64>,
     f: impl FnOnce(&mut crate::log::read::Log<'_>) -> std::io::Result<T> + Send + 'static,
-) -> (Guard, std::io::Result<Option<T>>) {
+) -> Answered<Option<T>> {
     let at = out.log();
-    let answer = proc::off_runtime(move || {
+    reads::run(out, move |out| {
         let answer = at.map(|at| {
             let mut reader = Reader::new();
             let mut log = reader.open(&at.dir, || Ok(ended))?;
             f(&mut log)
         });
-        Some(answer.transpose())
+        Some((out, answer.transpose()))
     })
-    .await;
-    let answer = answer.unwrap_or_else(|| Err(std::io::Error::other("the read panicked")));
-    (out, answer)
+    .await
+    .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
 /// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
-pub(crate) async fn line_starts(out: Guard, off: u64) -> (Guard, std::io::Result<[bool; 2]>) {
-    let (out, answer) = ask(out, None, move |log| log.line_starts(off)).await;
-    (out, answer.map(|a| a.unwrap_or([true; 2])))
+pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<[bool; 2]> {
+    let (out, answer) = ask(out, None, move |log| log.line_starts(off)).await?;
+    Some((out, answer.map(|a| a.unwrap_or([true; 2]))))
 }
 
 /// The offset from which what was read at `ns` or later can be.
-pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> (Guard, std::io::Result<u64>) {
+pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> Answered<u64> {
     let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log| {
         // A record says its time in microseconds: the first one at or past `ns`.
         log.first_at(ns.div_ceil(1000))
     })
-    .await;
-    (out, answer.map(|a| a.flatten().unwrap_or(upto.end)))
+    .await?;
+    Some((out, answer.map(|a| a.flatten().unwrap_or(upto.end))))
 }
 
 /// What a look at a running job's log found, kept from one to the next.
@@ -377,20 +370,23 @@ impl Look {
     }
 }
 
-/// [`Look::again`] off the runtime.
+/// [`Look::again`] on a reader thread.
 async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
-    let mut theirs = std::mem::take(look);
-    let done = proc::off_runtime(move || {
+    let ran = reads::run(std::mem::take(look), move |mut theirs| {
         let done = theirs.again(&at);
         Some((theirs, done))
     })
     .await;
-    match done {
-        Some((theirs, done)) => {
+    match ran {
+        Ok(Some((theirs, done))) => {
             *look = theirs;
             done
         }
-        None => Err(std::io::Error::other("the read panicked")),
+        Ok(None) => Err(std::io::Error::other("the read panicked")),
+        Err(theirs) => {
+            *look = theirs;
+            Err(no_reader())
+        }
     }
 }
 
@@ -765,7 +761,7 @@ impl Job {
                 spool.as_fd(),
                 "test",
                 retain,
-                retain.clamp(1, crate::log::format::SEGMENT),
+                (retain / 4).clamp(1, crate::log::format::SEGMENT),
             )
             .unwrap();
             (dir, Some(writer))

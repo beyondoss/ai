@@ -78,11 +78,9 @@ pub(super) async fn judge(
     let mut whole = Whole {
         text: Vec::with_capacity(usize::try_from(LINE_MAX).unwrap_or(0) + CHUNK),
         ended: false,
-        lost: false,
+        lost: line < bounds(&locked(cell)).0,
     };
-    let base = bounds(&locked(cell)).0;
-    let mut at = line.max(base);
-    whole.lost = line < base;
+    let mut at = line.max(bounds(&locked(cell)).0);
     // When the line's first byte was read.
     let mut time = None;
     loop {

@@ -178,7 +178,6 @@ points! {
     LogList "log.list" EFFECT Blocking "log/read.rs: a log listed";
     LogOpen "log.open" EFFECT Blocking "log/read.rs: a segment opened";
     LogRead "log.read" EFFECT Blocking "log/read.rs: a segment read";
-    OutputRead "output.read" EFFECT Blocking "jobs/output.rs: a window of a job's log read for a caller";
     OutputThread "output.thread" EFFECT Blocking "jobs/output.rs: a thread for a job's output";
     SyncThread "sync.thread" EFFECT Blocking "durable.rs: one fsync's thread";
     FilesMkdir "files.mkdir" EFFECT Blocking "rest/fsops.rs: a missing parent";
