@@ -14,6 +14,7 @@ use execd_jobs::logs::{
     vanished_owes,
 };
 use logs_query::with_summary;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
@@ -342,7 +343,11 @@ impl Reader {
         if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
-        let line = String::from_utf8_lossy(&l.text);
+        // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
+        let line: Cow<'_, str> = match std::str::from_utf8(&l.text) {
+            Ok(line) => line.into(),
+            Err(_) => String::from_utf8_lossy(&l.text),
+        };
         let mut give = |level: Option<&str>, message: Option<&str>, unsearched: bool| {
             out.entry(&Entry {
                 kind: "line",
