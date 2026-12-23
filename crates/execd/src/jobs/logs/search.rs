@@ -109,11 +109,9 @@ impl Context {
     /// The next line of its stream: into `ready` if it is given now, held if it may be, else dropped.
     pub fn take(&mut self, n: u64, mut line: Ln, matched: bool, ready: &mut VecDeque<Ln>) {
         let s = line.stream;
-        // A match below `quiet` is another answer's: it opens no window here and is not marked.
-        let opens = matched && line.start >= self.quiet[s];
-        line.matched = opens && n > 0;
+        line.matched = matched && n > 0;
         line.owed = u8::try_from(self.owed[s]).unwrap_or(u8::MAX);
-        let (step, owed) = context_step(opens, self.owed[s], n);
+        let (step, owed) = context_step(matched && line.start >= self.quiet[s], self.owed[s], n);
         self.owed[s] = owed;
         match step {
             ContextStep::Open => {

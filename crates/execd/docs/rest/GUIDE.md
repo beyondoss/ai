@@ -476,7 +476,7 @@ A read with no `cursor` says `before`. Give it back to get the page before it: `
 new `before`, until it is `null` and nothing older is kept. Every kept line comes once. Output dropped at the oldest end
 is one `gap` in the last page. A line a program had not finished at your first answer comes from the cursor, not from a page. A page has a `null` `cursor`: to read on, use the `cursor` of your first answer. With `query`,
 a page is the matches before that place; with `context`, each comes with all its lines, so two pages can share a
-context line, never a match. A page too big for one answer says `more: true` and a `cursor` that gives the rest.
+line (tell lines apart by `job`, `run`, `stream` and `offset`). A page too big for one answer says `more: true` and a `cursor` that gives the rest.
 
 ```sh
 c "$H/v1/logs?scope=s&job=web&before=$BEFORE"

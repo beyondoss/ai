@@ -288,7 +288,9 @@ async fn a_long_poll_of_a_search_gets_past_the_backlog() {
     fx.start("api", &format!("{}; echo needle", json_lines("api", 8000)))
         .await;
     fx.ended(&["api"]).await;
-    let (all, answers) = fx.all(&[("query", "needle"), ("follow_ms", "1")], 0).await;
+    // `limit`: oldest first. With neither it is the newest 100 matches, which go back with `before`.
+    let p = [("query", "needle"), ("limit", "10000"), ("follow_ms", "1")];
+    let (all, answers) = fx.all(&p, 0).await;
     assert_eq!(texts(&all), ["needle"]);
     assert!(answers > 3, "{answers}");
 }
@@ -535,4 +537,116 @@ async fn a_search_stops_when_its_caller_leaves() {
         texts(&entries(&fx.get(&[("query", "needle")]).await)),
         ["needle"]
     );
+}
+
+impl Fx {
+    /// Every entry of the newest matches of `params` and of each page before them, and the pages: each page is
+    /// read to its end where it was cut short.
+    async fn back(&self, params: &[(&str, &str)], budget: u64) -> Vec<Vec<Value>> {
+        self.points.set("logs.budget", budget);
+        let (mut pages, mut before) = (Vec::new(), None::<String>);
+        loop {
+            let mut p = params.to_vec();
+            if let Some(b) = &before {
+                p.push(("before", b));
+            }
+            let d = self.get(&p).await;
+            pages.push(entries(&d));
+            assert!(pages.len() < 20_000, "going back does not end");
+            let next = d["before"].as_str().map(str::to_owned);
+            if next.is_none() {
+                break;
+            }
+            assert_ne!(next, before, "a page that got nowhere");
+            before = next;
+        }
+        self.points.set("logs.budget", 600_000);
+        pages
+    }
+}
+
+/// What tells one line from another.
+fn ids(entries: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = lines(entries)
+        .iter()
+        .map(|l| format!("{} {} {}", l["job"], l["stream"], l["offset"]))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A search scrolls back with `before`, out of time or not: every match once, and none skipped.
+#[tokio::test]
+async fn a_search_goes_back_to_every_match_once() {
+    let fx = rig();
+    fx.start("web", &sparse("web")).await;
+    fx.start("db", &sparse("db")).await;
+    fx.ended(&["web", "db"]).await;
+    let (all, _) = fx
+        .all(&[("query", "ERR"), ("limit", "10000")], 600_000)
+        .await;
+    for (tail, budget) in [("1", 600_000), ("7", 600_000), ("7", 0), ("10000", 0)] {
+        let pages = fx.back(&[("query", "ERR"), ("tail", tail)], budget).await;
+        let got: Vec<Value> = pages.concat();
+        assert_eq!(ids(&got), ids(&all), "tail {tail}, budget {budget}");
+    }
+}
+
+/// LG33, `mut_page_drops_context`: pages back with context give each match every line around it, those that lie
+/// in a newer page too, and nothing that no match reaches.
+#[tokio::test]
+async fn pages_back_give_each_match_all_its_context() {
+    let fx = rig();
+    fx.start("web", &sparse("web")).await;
+    fx.start("db", &sparse("db")).await;
+    fx.ended(&["web", "db"]).await;
+    let (all, _) = fx
+        .all(
+            &[("query", "ERR"), ("context", "8"), ("limit", "10000")],
+            600_000,
+        )
+        .await;
+    for tail in ["1", "3", "50"] {
+        let pages = fx
+            .back(
+                &[("query", "ERR"), ("context", "8"), ("tail", tail)],
+                600_000,
+            )
+            .await;
+        let mut got = ids(&pages.concat());
+        got.dedup();
+        assert_eq!(got, ids(&all), "tail {tail}");
+    }
+}
+
+/// A range holds for a search and its context: no line outside it, going back through it too.
+#[tokio::test]
+async fn a_search_in_a_range_stays_in_it() {
+    let fx = rig();
+    fx.start(
+        "web",
+        "echo a-ERR; sleep 0.3; echo b; echo c-ERR; echo d; sleep 0.3; echo e-ERR",
+    )
+    .await;
+    fx.ended(&["web"]).await;
+    let (all, _) = fx.all(&[("limit", "100")], 600_000).await;
+    let t = |line: &str| {
+        lines(&all).iter().find(|l| l["line"] == line).unwrap()["t"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (since, until) = (t("b"), t("e-ERR"));
+    let p = [
+        ("query", "ERR"),
+        ("context", "5"),
+        ("since", since.as_str()),
+        ("until", until.as_str()),
+    ];
+    for extra in [("limit", "100"), ("tail", "1")] {
+        let mut p = p.to_vec();
+        p.push(extra);
+        let got = fx.get(&p).await;
+        assert_eq!(texts(&entries(&got)), ["b", "c-ERR", "d"], "{got}");
+    }
 }

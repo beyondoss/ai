@@ -2098,7 +2098,7 @@ impl Reader {
                 && search_stops(
                     true,
                     match self.page {
-                        Some(p) => merge_lt(&b, &p),
+                        Some(p) => merge_lt(&page_ceil(Key { rank: LINE, ..b }), &p),
                         None => scanned_any(&at, &ends),
                     },
                     false,
