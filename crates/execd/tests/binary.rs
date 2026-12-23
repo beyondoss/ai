@@ -68,15 +68,7 @@ async fn sigterm_kills_every_running_group_and_exits_cleanly() {
         "job": { "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "" },
     });
     assert_eq!(post(addr, &[], &req).await.status, 200);
-    let pid: u32 = loop {
-        if let Some(p) = std::fs::read_to_string(&pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-        {
-            break p;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let pid: u32 = support::number_in(&pidfile).await;
     let proc = format!("/proc/{pid}");
     assert!(std::path::Path::new(&proc).exists());
     std::process::Command::new("kill")

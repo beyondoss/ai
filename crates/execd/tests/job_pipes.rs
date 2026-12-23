@@ -713,11 +713,7 @@ async fn an_end_found_with_a_lost_keeper_is_told_only_with_the_loss() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let pid: i32 = std::fs::read_to_string(&shell)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid: i32 = support::number_in(&shell).await;
     let keeper = keeper_of(&first);
     first.child.kill().unwrap();
     first.child.wait().unwrap();
