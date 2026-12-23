@@ -129,6 +129,8 @@ pub(super) async fn run<A: Answer>(
 ) -> Result<(), Cut> {
     let ctx = r.ctx.clone();
     let mut changed = ctx.jobs.changed.subscribe();
+    // The first answer says the newest line there is when it was asked: later ones are told by the subscription.
+    super::super::output::fresh(&ctx, r.srcs.iter().map(|s| s.cell.clone())).await;
     let mut framed = false;
     // A follow of a search says when it first catches up, so a long poll knows its cursor is past the backlog.
     let mut behind = follow && r.want.query.is_some();
@@ -252,6 +254,7 @@ pub(super) async fn run<A: Answer>(
         r.uncount();
         // A range that ends: wake for it, however quiet the jobs are.
         let ends = r.until_over().filter(|_| !over);
+        super::super::output::awaited(r.srcs.iter().map(|s| &s.cell));
         tokio::select! {
             _ = changed.changed() => {}
             () = tokio::time::sleep(ends.unwrap_or_default().min(Duration::from_secs(3600))), if ends.is_some() => {}

@@ -25,6 +25,9 @@ use crate::proc::locked;
 
 /// The most reads under way at once.
 const PLACES: usize = 64;
+/// The most of them that may be followers' looks ([`look`]): a look stuck on a hung disk never takes the places
+/// readers are served from.
+const LOOKS: usize = 16;
 /// How long a read waits for a place.
 const PLACE_WAIT: Duration = Duration::from_secs(5);
 /// Threads kept waiting for the next read, and for how long.
@@ -105,6 +108,31 @@ pub(crate) async fn run<S: Send + 'static, T: Default + Send + 'static>(
     });
     let _ = worker.send(job);
     Ok(rx.await.unwrap_or_default())
+}
+
+/// [`run`] for a follower's look, which holds one of [`LOOKS`] while it does.
+pub(crate) async fn look<S: Send + 'static, T: Default + Send + 'static>(
+    state: S,
+    look: impl FnOnce(S) -> T + Send + 'static,
+) -> Result<T, S> {
+    static FREE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    // A quarter of the places at most, so that looks hung on a disk never take a reader's last one.
+    let free = FREE
+        .get_or_init(|| {
+            let places =
+                knob(At::ReadPlaces).map_or(PLACES, |n| usize::try_from(n).unwrap_or(PLACES));
+            Arc::new(Semaphore::new(LOOKS.min(places / 4).max(1)))
+        })
+        .clone();
+    let wait = knob(At::ReadWait).map_or(PLACE_WAIT, Duration::from_millis);
+    let Ok(Ok(share)) = tokio::time::timeout(wait, free.acquire_owned()).await else {
+        return Err(state);
+    };
+    run(state, move |state| {
+        let _share = share;
+        look(state)
+    })
+    .await
 }
 
 /// A new thread, waiting for its first read; `None` where none can be made.
