@@ -19,35 +19,109 @@ pub(super) fn query_hash(scope: Option<&str>, w: &Want) -> u64 {
     })
 }
 
-/// The cursor's fourth member in a run's entry: an offset is inside a line being skipped (stdout, stderr), and
-/// the run's end was given.
-pub(super) const CUT_OUT: u64 = 1;
-
-pub(super) const CUT_ERR: u64 = 2;
-
-pub(super) const EXIT_GIVEN: u64 = 4;
-
+/// The flags of a run's entry: an offset is inside a line being skipped (stdout, stderr), and the run's end
+/// was given.
+const CUT_OUT: u64 = 1;
+const CUT_ERR: u64 = 2;
+const EXIT_GIVEN: u64 = 4;
 /// Held lines of a stream were let go of for their size (stdout, stderr).
-pub(super) const SHORT_OUT: u64 = 8;
-
-pub(super) const SHORT_ERR: u64 = 16;
-
+const SHORT_OUT: u64 = 8;
+const SHORT_ERR: u64 = 16;
 /// Where in the flags the context lines owed on each stream are.
-pub(super) const OWED: [u32; 2] = [8, 16];
+const OWED: [u32; 2] = [8, 16];
 
-/// A run a cursor names: `[born, run]`, or `[born, run, stdout, stderr]` with a fifth member of flags when any
-/// is set; then its job, and what the entries of this read also carry (its mark and scope, else empty), so that
-/// a run that is gone can still be named.
+/// Where a cursor leaves a run that something was read of, per stream (stdout, stderr).
+#[derive(Clone, Copy)]
+pub(super) struct Left {
+    /// The offset of the first line not given.
+    pub(super) at: [u64; 2],
+    /// `at` is inside a line being skipped, whose gap was told.
+    pub(super) skip: [bool; 2],
+    pub(super) exited: bool,
+    /// Context lines were let go of for their size.
+    pub(super) short: [bool; 2],
+    /// Context lines still owed after a match.
+    pub(super) owed: [u64; 2],
+    /// The offset below which a line opens no context window.
+    pub(super) quiet: [u64; 2],
+}
+
+/// A run a cursor names: `[born, run]`, or `[born, run, stdout, stderr]`, with flags as a fifth member when any
+/// is set and then the two `quiet` offsets when they are past `at`; then its job, and what the entries of this
+/// read also carry (its mark and scope, else empty), so that a run that is gone can still be named.
 #[derive(Clone, Serialize, De)]
-pub(super) struct Named(
-    pub(super) Vec<u64>,
-    pub(super) String,
-    pub(super) String,
-    pub(super) String,
-);
+pub(super) struct Named(Vec<u64>, String, String, String);
 
-/// A search adds two numbers after the flags: the offsets below which a line opens no context window.
-///
+impl Named {
+    pub(super) fn new(
+        born: u64,
+        run: u64,
+        left: Option<Left>,
+        job: String,
+        mark: String,
+        scope: String,
+    ) -> Self {
+        let mut n = vec![born, run];
+        if let Some(l) = left {
+            n.extend(l.at);
+            let flags = [
+                (l.skip[0], CUT_OUT),
+                (l.skip[1], CUT_ERR),
+                (l.exited, EXIT_GIVEN),
+                (l.short[0], SHORT_OUT),
+                (l.short[1], SHORT_ERR),
+            ]
+            .iter()
+            .fold(0, |f, &(set, bit)| if set { f | bit } else { f });
+            let flags = flags | l.owed[0] << OWED[0] | l.owed[1] << OWED[1];
+            let quieted = l.quiet[0] > l.at[0] || l.quiet[1] > l.at[1];
+            if flags != 0 || quieted {
+                n.push(flags);
+            }
+            if quieted {
+                n.extend(l.quiet);
+            }
+        }
+        Self(n, job, mark, scope)
+    }
+
+    /// The stamp the run was born with: what it is known by.
+    pub(super) fn born(&self) -> u64 {
+        self.0[0]
+    }
+
+    pub(super) fn run(&self) -> u64 {
+        self.0[1]
+    }
+
+    pub(super) fn job(&self) -> &str {
+        &self.1
+    }
+
+    pub(super) fn mark(&self) -> Option<&str> {
+        (!self.2.is_empty()).then_some(&self.2)
+    }
+
+    pub(super) fn scope(&self) -> Option<&str> {
+        (!self.3.is_empty()).then_some(&self.3)
+    }
+
+    /// Where it was left; `None` when nothing of it was read.
+    pub(super) fn left(&self) -> Option<Left> {
+        let n = &self.0;
+        let at = [*n.get(2)?, *n.get(3)?];
+        let flags = n.get(4).copied().unwrap_or(0);
+        Some(Left {
+            at,
+            skip: [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0),
+            exited: flags & EXIT_GIVEN != 0,
+            short: [SHORT_OUT, SHORT_ERR].map(|bit| flags & bit != 0),
+            owed: OWED.map(|shift| flags >> shift & 0xff),
+            quiet: [5, 6].map(|i| n.get(i).copied().unwrap_or(0)),
+        })
+    }
+}
+
 /// The cursor on the wire: its query ([`query_hash`]), the mark, the greatest stamp seen, the range as resolved
 /// (`[since, until]`, 0 and `u64::MAX` for none), the runs that differ from the mark, and for a page back that
 /// was cut short, where the page ends.
@@ -119,7 +193,7 @@ pub(super) fn decode_cursor(text: &str) -> Option<Given> {
         if !matches!(e.0.len(), 2 | 4 | 5 | 7) {
             return None;
         }
-        open.insert(e.0[0], e);
+        open.insert(e.born(), e);
     }
     (doc.v == 4).then_some(Given {
         query: doc.q,

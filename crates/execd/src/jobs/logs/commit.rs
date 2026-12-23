@@ -1,10 +1,7 @@
 //! What commits an answer: the cursor and `before` of what was written, and when a search may end on them.
 
 use super::super::*;
-use super::cursor::{
-    CUT_ERR, CUT_OUT, CursorDoc, EXIT_GIVEN, Named, OWED, PlaceDoc, SHORT_ERR, SHORT_OUT, to_token,
-    wire_key,
-};
+use super::cursor::{CursorDoc, Left, Named, PlaceDoc, to_token, wire_key};
 use super::lines::{ERR, OUT};
 use super::merge::Reader;
 use super::source::Src;
@@ -118,47 +115,21 @@ impl Reader {
 
     /// A run as a cursor names it.
     pub(super) fn named(&self, s: &Src) -> Named {
-        let mut n = vec![s.born, s.run];
-        if s.started {
-            n.push(s.pos(&self.want, OUT));
-            n.push(s.pos(&self.want, ERR));
-            let flags = [
-                (s.cut(&self.want, OUT), CUT_OUT),
-                (s.cut(&self.want, ERR), CUT_ERR),
-                (s.exited, EXIT_GIVEN),
-                (
-                    s.ctx.cut[OUT] || s.ready[OUT].iter().any(|l| l.cut),
-                    SHORT_OUT,
-                ),
-                (
-                    s.ctx.cut[ERR] || s.ready[ERR].iter().any(|l| l.cut),
-                    SHORT_ERR,
-                ),
-            ]
-            .iter()
-            .fold(0, |f, &(set, bit)| if set { f | bit } else { f });
-            let flags = flags | s.owed_at(OUT) << OWED[OUT] | s.owed_at(ERR) << OWED[ERR];
-            let quiet = [OUT, ERR].map(|i| s.ctx.quiet[i]);
-            let quieted = [OUT, ERR]
-                .into_iter()
-                .any(|i| quiet[i] > s.pos(&self.want, i));
-            if flags != 0 || quieted {
-                n.push(flags);
-            }
-            if quieted {
-                n.extend(quiet);
-            }
-        }
-        Named(
-            n,
-            s.job.clone(),
-            s.mark.clone().unwrap_or_default(),
-            if self.scope.is_none() {
-                s.scope.clone()
-            } else {
-                String::new()
-            },
-        )
+        let left = s.started.then(|| Left {
+            at: [OUT, ERR].map(|i| s.pos(&self.want, i)),
+            skip: [OUT, ERR].map(|i| s.in_fragment(&self.want, i)),
+            exited: s.exited,
+            short: [OUT, ERR].map(|i| s.ctx.cut[i] || s.ready[i].iter().any(|l| l.cut)),
+            owed: [OUT, ERR].map(|i| s.owed_at(i)),
+            quiet: s.ctx.quiet,
+        });
+        let scope = if self.scope.is_none() {
+            s.scope.clone()
+        } else {
+            String::new()
+        };
+        let mark = s.mark.clone().unwrap_or_default();
+        Named::new(s.born, s.run, left, s.job.clone(), mark, scope)
     }
 
     /// End a batch: the cursor frame that names what it gave, and whether the answer ends here with more to give.
@@ -177,14 +148,14 @@ impl Reader {
         let mut f = serde_json::Map::new();
         if let Some(c) = cursor {
             f.insert("cursor".into(), c.into());
-            if self.end {
+            if self.range_over {
                 f.insert("end".into(), true.into());
             }
         }
         if let Some(b) = self.before.take() {
             f.insert("before".into(), b.map_or(Value::Null, Value::from));
         }
-        if std::mem::take(&mut self.cut) | answer_more(end) {
+        if std::mem::take(&mut self.more) | answer_more(end) {
             f.insert("more".into(), true.into());
         }
         let _ = serde_json::to_writer(&mut *out, &f);

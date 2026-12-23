@@ -14,11 +14,18 @@ pub(super) struct Want {
 }
 
 impl Want {
-    /// Whether a line matches. The one place a line is tested.
+    /// Whether the query takes the line of `job`'s `run` on stream `s`, read at `ns`: its exact bytes and its
+    /// facts. With no query every line does.
     pub(super) fn keep(&self, job: &str, run: u64, s: usize, ns: u64, text: &[u8]) -> bool {
-        self.query
-            .as_ref()
-            .is_none_or(|(_, q)| matches(q, job, run, s, ns, text))
+        self.query.as_ref().is_none_or(|(_, q)| {
+            let meta = Meta {
+                job,
+                run,
+                stream: STREAMS[s],
+                time_ms: i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX),
+            };
+            q.matches(text, &meta)
+        })
     }
 }
 
@@ -31,15 +38,4 @@ pub(super) fn parse(text: Option<&str>) -> Result<Option<(String, Query)>, Strin
         Ok(q) => Ok(Some((text.to_owned(), q))),
         Err(e) => Err(e.to_string()),
     }
-}
-
-/// Whether the query takes the line of `job`'s `run` on stream `s`, read at `ns`: its exact bytes and its facts.
-pub(super) fn matches(q: &Query, job: &str, run: u64, s: usize, ns: u64, text: &[u8]) -> bool {
-    let meta = Meta {
-        job,
-        run,
-        stream: STREAMS[s],
-        time_ms: i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX),
-    };
-    q.matches(text, &meta)
 }

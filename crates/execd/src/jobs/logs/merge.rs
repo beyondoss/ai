@@ -1,9 +1,7 @@
 //! The merge: the jobs of a read, and their entries written in order.
 
 use super::super::*;
-use super::cursor::{
-    CUT_ERR, CUT_OUT, EXIT_GIVEN, Given, Named, OWED, SHORT_ERR, SHORT_OUT, query_hash,
-};
+use super::cursor::{Given, Named, query_hash};
 use super::frames::{EventFrame, line_tail, write_line};
 use super::lines::{ERR, OUT};
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
@@ -47,11 +45,11 @@ pub(super) struct Reader {
     /// The runs still writing at the first answer, which `before` hands from page to page.
     pub(super) cuts: Vec<[u64; 3]>,
     /// A follow of a range whose end has passed: the next cursor frame is the last.
-    pub(super) end: bool,
+    pub(super) range_over: bool,
     /// What the next frame says of what is older: a token, or that nothing is.
     pub(super) before: Option<Option<String>>,
-    /// A tail cut by its byte cap: the next frame says `more`.
-    pub(super) cut: bool,
+    /// A tail stopped short (its bytes, a search's budget): the next frame says `more`.
+    pub(super) more: bool,
     /// Runs the cursor names that are gone and not yet told.
     pub(super) vanished: Vec<Named>,
     pub(super) srcs: Vec<Src>,
@@ -111,11 +109,11 @@ impl Reader {
             page: None,
             // An answer that began without a cursor says where it can be scrolled back from.
             before: cin.mark.is_none().then_some(None),
-            cut: false,
+            more: false,
             vanished: Vec::new(),
             place: None,
             cuts: Vec::new(),
-            end: false,
+            range_over: false,
             srcs: Vec::new(),
             heap: BinaryHeap::new(),
             mark: cin.mark.unwrap_or(ZERO),
@@ -186,18 +184,17 @@ impl Reader {
             );
             self.known.insert(born);
             self.seen = self.seen.max(born);
-            match self.cin.open.get(&born).map(|at| &at.0) {
-                Some(e) if e.len() >= 4 => {
+            match self.cin.open.get(&born).map(Named::left) {
+                Some(Some(left)) => {
                     src.started = true;
                     src.gave = true;
-                    src.below = [e[2], e[3]];
-                    src.frag = src.below;
-                    let flags = e.get(4).copied().unwrap_or(0);
-                    src.skip = [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0);
-                    src.exited = flags & EXIT_GIVEN != 0;
-                    src.ctx.cut = [SHORT_OUT, SHORT_ERR].map(|bit| flags & bit != 0);
-                    src.ctx.owed = OWED.map(|at| (flags >> at & 0xff).min(self.want.context));
-                    src.ctx.quiet = [5, 6].map(|i| e.get(i).copied().unwrap_or(0));
+                    src.below = left.at;
+                    src.frag = left.at;
+                    src.skip = left.skip;
+                    src.exited = left.exited;
+                    src.ctx.cut = left.short;
+                    src.ctx.owed = left.owed.map(|n| n.min(self.want.context));
+                    src.ctx.quiet = left.quiet;
                     for s in 0..2 {
                         if self.want.stream[s] && src.below[s] > j.out_end {
                             return Err(format!(
@@ -242,14 +239,14 @@ impl Reader {
         // What the cursor names and is no longer here (taken, so it is found once).
         // Once: a run this reader has found and then loses is told by its own reader.
         for (born, at) in std::mem::take(&mut self.cin.open) {
-            let given = at.0.get(4).is_some_and(|f| f & EXIT_GIVEN != 0);
+            let given = at.left().is_some_and(|l| l.exited);
             if !there.contains(&born) && !self.known.contains(&born) && vanished_owes(given) {
                 self.vanished.push(at);
             } else {
                 self.cin.open.insert(born, at);
             }
         }
-        self.vanished.sort_by_key(|at| Reverse(at.0[0]));
+        self.vanished.sort_by_key(|at| Reverse(at.born()));
         self.queue();
         Ok(())
     }
@@ -314,17 +311,16 @@ impl Reader {
 
     /// A run that is gone, told once: a `gap` with no size, timed where the reader was.
     pub(super) fn vanished_event(&mut self, out: &mut Vec<u8>, at: &Named) {
-        let Named(n, job, mark, scope) = at;
         let f = EventFrame {
             r#type: "gap",
-            t: times::rfc3339(item_time(self.mark.time, n[0])),
-            job,
-            run: n[1],
+            t: times::rfc3339(item_time(self.mark.time, at.born())),
+            job: at.job(),
+            run: at.run(),
             code: None,
             signal: None,
             bytes: None,
-            mark: (!mark.is_empty()).then_some(mark.as_str()),
-            scope: (!scope.is_empty()).then_some(scope.as_str()),
+            mark: at.mark(),
+            scope: at.scope(),
         };
         let _ = serde_json::to_writer(&mut *out, &f);
         out.push(b'\n');

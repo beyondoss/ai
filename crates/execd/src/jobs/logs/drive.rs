@@ -166,7 +166,7 @@ pub(super) async fn run(
         }
         // Everything before the end was written, and it has passed: the last cursor frame says so.
         if over && r.all_given() {
-            r.end = true;
+            r.range_over = true;
             r.cursor_frame(&mut out, true, AnswerEnd::Drained);
             sink.put_final(take(&mut out)).await?;
             return Ok(());

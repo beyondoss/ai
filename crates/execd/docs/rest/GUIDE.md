@@ -456,7 +456,7 @@ not kept, so it is not here.
 
 `job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `query` select. `limit` counts lines,
 oldest first, 1000 by default with `cursor` or `since` and at most 10000; `more:true` means the answer stopped early, so read again from `cursor`. `follow_ms=N`
-waits up to N ms (at most 60000) for the next entry; with nothing it answers empty and the cursor you sent. A `cursor` belongs to its
+is the same read, and only when that has nothing waits up to N ms (at most 60000) for the next entry; with nothing it answers empty and the cursor you sent. A `cursor` belongs to its
 query: send it with the same `scope` or `all_scopes`, `job`s (in any order), `run`, `stream`, `query` and `context` (`limit` and
 `follow_ms` may differ). With other filters it is `400 cursor_query_mismatch`: start again without it. One that is not a
 position of these jobs is `409 conflict` (or `400` if it is not one this route gave).

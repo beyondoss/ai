@@ -258,7 +258,7 @@ impl Src {
 
     /// Whether stream `s`'s offset is inside a fragment being skipped whose gap has been told: a cursor taken now
     /// says so, so a resume neither serves the fragment nor tells the gap again.
-    pub(super) fn cut(&self, w: &Want, s: usize) -> bool {
+    pub(super) fn in_fragment(&self, w: &Want, s: usize) -> bool {
         w.stream[s] && self.skip[s] && self.gap_from.is_none()
     }
 

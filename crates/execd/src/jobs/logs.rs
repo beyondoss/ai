@@ -3,8 +3,18 @@
 //! ([`crate::ring::Ring`]) and its time index ([`crate::times::Times`]) where they are, under the job's output lock
 //! ([`super::output`]).
 //!
+//! The parts, each using only those before it:
+//!
+//! - `lines`: bytes into lines. `order`: the keys entries sort by. `turn`: a search's budget.
+//! - `select`: whether a line counts. `context`: the lines around a match. `frames`: an entry's text.
+//! - `source`: one job's ring as the entries that come next from it. `cursor`: what `cursor` and `before` hold.
+//! - `merge`: the jobs of a read, written in order. `scan`: backwards, to where a tail begins. `commit`: the
+//!   `cursor` and `before` frames. `drive`: the loop. Here: the entry points and how a request is read.
+//!
+//! A new kind of answer over the same lines takes `source` and `merge` and leaves the reader alone.
+//!
 //! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline (L7). Every job of the scope is
-//! read, a named one under its name and an unnamed one under its id; a one-shot command is not a job. A line over [`PART_MAX`] is split into parts of at most that many
+//! read, a named one under its name and an unnamed one under its id; a one-shot command is not a job. A line over [`lines::PART_MAX`] is split into parts of at most that many
 //! bytes, each its own offset, all but the last marked `partial` (never cut short, never dropped). A line's time
 //! is the time of the read that delivered its first byte ([`crate::times::Times::time_at`]). The text is the
 //! raw bytes as UTF-8 text (a byte that is not UTF-8 is U+FFFD); a match ignores ANSI escapes and the line keeps
@@ -13,14 +23,15 @@
 //! **One list.** A read is one list of entries: `line`, `started` (the run's start), `exited` (its end) and `gap`
 //! (the time of the next line it gives). Each has a key `(time, run, place, rank)` ([`execd_jobs::logs::Key`]),
 //! and a read is the entries in key order ([`execd_jobs::logs::merge_lt`]), so each run's own lines keep their
-//! order and an exit never sorts before the run's last line. A run is read (one ring read of [`CHUNK`] bytes under
+//! order and an exit never sorts before the run's last line. A run is read (one ring read of [`source::CHUNK`] bytes under
 //! its lock) only when its next entry could come next, and at most [`execd_jobs::logs::LOADED_MAX`] runs hold
 //! output at once: another is let go of and read again from its place. A line is held back only until it ends: an
 //! unterminated last line of a running job is not delivered (the cursor stays before it), and is delivered when it
 //! ends or when the job does. A line that ends after later ones were read comes then, out of time order.
 //!
 //! **The cursor** is opaque: URL-safe base64 of
-//! `{"v":4,"k":mark,"s":seen,"o":[[[born, run, stdout, stderr, cut], job, mark, scope]]}`.
+//! `{"v":4,"q":query,"k":mark,"s":seen,"r":range,"o":[[[born, run, stdout, stderr, flags], job, mark, scope]]}`,
+//! and `p`, a page's end, when it is the rest of a page back that was cut short (`cursor::Named`).
 //! It says "every entry up to `k` was given" ([`execd_jobs::logs::given`]); `o` names only the runs that differ:
 //! those still writing, and those with an entry at or before the mark still to come
 //! ([`execd_jobs::logs::may_omit`]). A run is known by the stamp it was born with; one born after `s` is new. So a
@@ -44,7 +55,8 @@
 //! ([`execd_jobs::logs::older_page`]), else null. A read given `before` is a tail of what comes before that place
 //! ([`execd_jobs::logs::page_ceil`]): pages share no entry and miss none, and the gap at the oldest end is in the
 //! last. A line a run had not finished at the first answer is the cursor's alone: `before` carries where that
-//! cursor reads such runs on ([`execd_jobs::logs::page_holds`]). A page ends with a `before` frame and no cursor: what comes next is the first answer's cursor.
+//! cursor reads such runs on ([`execd_jobs::logs::page_holds`]). A page ends with a `before` frame and no cursor: what comes next is the first answer's cursor. A page
+//! too big for one answer also gives a cursor, which reads the rest of it.
 //!
 //! **A time range** (`since`, `until`; [`range`]) is the entries between two keys
 //! ([`execd_jobs::logs::in_span`]), and `before` a second upper one. A run is read from where its time index says
@@ -59,11 +71,12 @@
 //! **A followed range** (`follow` with `until`) ends with a cursor frame saying `end` once `until` has passed
 //! and everything before it was given, a line begun before it having ended.
 //!
-//! **Search** (`jobs/logs/search.rs`): `query` filters lines only; `started`, `exited` and `gap` are always
-//! given for the runs the request selects. `context: N` gives the N lines before and after each match, of the
-//! same run and stream; a line before a match that came out long ago comes with it, with its own earlier `t`.
-//! A search reads for [`search::SEARCH_BUDGET`] an answer: then its cursor frame says `more: true`, once that
-//! cursor is past the one it was given ([`execd_jobs::logs::search_stops`]). A follow says so and goes on.
+//! **Search** (`select`, `context`, `turn`): `query` filters lines only; `started`, `exited` and `gap` are
+//! always given for the runs the request selects. `context: N` gives the N lines before and after each match,
+//! of the same run and stream; a line before a match that came out long ago comes with it, with its own earlier
+//! `t`. A page back gives each of its matches all its lines ([`execd_jobs::logs::page_reads`]). A search reads
+//! for [`turn::SEARCH_BUDGET`] an answer: then its frame says `more: true`, once that cursor is past the one it
+//! was given ([`execd_jobs::logs::search_stops`]). A follow says so and goes on.
 //!
 //! **Follow** waits on the table's change signal (the tail bumps it when it has written, the same wake-up
 //! `attach` waits on): no polling. A follower is not activity (L5): once it has caught up it gives its request's
@@ -173,7 +186,9 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
         Some("stderr") => [false, true],
         Some(_) => return Err(bad(400, "stream is stdout, stderr or both")),
     };
-    let cin = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
+    let cursor = q.cursor.as_deref().filter(|c| !c.is_empty());
+    let resumed = cursor.is_some();
+    let cin = match cursor {
         None => Given::default(),
         Some(c) => {
             decode_cursor(c).ok_or_else(|| bad(400, "cursor is not one this endpoint gave"))?
@@ -188,14 +203,12 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
         ));
     }
     // A follower that reconnects sends its first request again with the cursor: the cursor wins.
-    let tail = q
-        .tail
-        .filter(|_| !(q.follow && q.cursor.as_deref().is_some_and(|c| !c.is_empty())));
+    let tail = q.tail.filter(|_| !(q.follow && resumed));
     if let Some(n) = tail {
         if !(1..=TAIL_MAX).contains(&n) {
             return Err(bad(400, &format!("tail is 1 to {TAIL_MAX}")));
         }
-        if q.cursor.as_deref().is_some_and(|c| !c.is_empty()) {
+        if resumed {
             return Err(bad(400, "tail does not take a cursor: it gives one"));
         }
         if q.limit.is_some_and(|l| l > 0) {
@@ -215,7 +228,6 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
         context,
     };
     let limit = q.limit.filter(|&n| n > 0);
-    let resumed = q.cursor.as_deref().is_some_and(|c| !c.is_empty());
     let place = match q.before.as_deref().filter(|b| !b.is_empty()) {
         None => None,
         Some(_) if resumed => return Err(bad(400, "before does not take a cursor")),

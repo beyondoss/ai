@@ -1,4 +1,4 @@
-use super::cursor::{Given, Named, query_hash};
+use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
 use super::frames::{line_head, line_tail, write_line};
 use super::lines::{ERR, Ln, OUT, PART_MAX, STREAMS};
@@ -192,8 +192,17 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
         page: None,
         open: HashMap::from([(
             born,
-            Named(
-                vec![born, 1, 1000, 1000],
+            Named::new(
+                born,
+                1,
+                Some(Left {
+                    at: [1000, 1000],
+                    skip: [false; 2],
+                    exited: false,
+                    short: [false; 2],
+                    owed: [0; 2],
+                    quiet: [0; 2],
+                }),
                 "svc".into(),
                 String::new(),
                 String::new(),

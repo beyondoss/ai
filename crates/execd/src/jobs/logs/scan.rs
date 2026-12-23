@@ -428,7 +428,7 @@ impl Reader {
             }
         }
         let older = stopped.is_some() || older_page(newest.held.len() as u64, n, newest.cut);
-        self.cut = newest.cut || (stopped.is_some() && answer_more(AnswerEnd::Budget));
+        self.more = newest.cut || (stopped.is_some() && answer_more(AnswerEnd::Budget));
         while newest.held.len() as u64 > n {
             newest.held.pop();
         }
