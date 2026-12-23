@@ -1,0 +1,322 @@
+//! No thread that serves waits on a spawn (`proc::spawn`, `proc::spawn_oneshot`): a child's `exec` reads
+//! the program from disk, and takes as long as that does. Each test holds the spawn at its point, where
+//! the real call is, and looks at what the rest of execd does meanwhile. Run as root, so that commands
+//! are born into a cgroup, which is the other spawn.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::Execd;
+use support::http::{Answer, request, send};
+use support::points::Points;
+use tokio::io::AsyncWriteExt as _;
+
+/// The two spawns: a fork, and a child born into a cgroup.
+const SPAWNS: [&str; 2] = ["proc.spawn", "proc.spawn_oneshot"];
+
+/// The spawns under way at once (`proc::SPAWNS_AT_ONCE`).
+const AT_ONCE: usize = 8;
+
+fn director() -> (Points, Execd) {
+    let points = Points::new();
+    let e = Execd::start_as_root(&[], &[points.env()]);
+    (points, e)
+}
+
+fn hold(points: &Points) {
+    SPAWNS.iter().for_each(|p| points.hold(p));
+}
+
+fn release(points: &Points) {
+    SPAWNS.iter().for_each(|p| points.release(p));
+}
+
+fn held(points: &Points) -> usize {
+    SPAWNS.iter().map(|p| points.held(p)).sum()
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn serves(addr: SocketAddr, what: &str) {
+    let a = tokio::time::timeout(
+        Duration::from_secs(2),
+        send(addr, "GET", "/livez", &[], b""),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("livez is not answered while {what} is being spawned"));
+    assert_eq!(a.status, 200);
+}
+
+fn tar_of_one_file() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f"), b"x").unwrap();
+    let out = std::process::Command::new("tar")
+        .args(["-cf", "-", "f"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+/// Live processes whose command line is exactly `cmd`.
+fn running(cmd: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let line = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+            let words: Vec<_> = line
+                .split(|&b| b == 0)
+                .filter(|w| !w.is_empty())
+                .map(String::from_utf8_lossy)
+                .collect();
+            words.join(" ") == cmd
+        })
+        .count()
+}
+
+fn body(v: &Value) -> Vec<u8> {
+    v.to_string().into_bytes()
+}
+
+/// Every way a request starts a process.
+#[tokio::test]
+async fn livez_is_answered_while_any_request_spawns() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    let tar = tar_of_one_file();
+    let paths: [(&str, &str, &str, Vec<u8>, u16); 6] = [
+        (
+            "exec",
+            "POST",
+            "/v1/exec",
+            body(&json!({"command": "true"})),
+            200,
+        ),
+        (
+            "a streamed exec",
+            "POST",
+            "/v1/exec",
+            body(&json!({"command": "true", "stream": true})),
+            200,
+        ),
+        (
+            "a job",
+            "POST",
+            "/v1/jobs",
+            body(&json!({"id": "j", "command": "true"})),
+            201,
+        ),
+        (
+            "a terminal",
+            "POST",
+            "/v1/jobs",
+            body(&json!({"id": "t", "command": "true", "pty": {"cols": 80, "rows": 24}})),
+            201,
+        ),
+        ("an upload", "PUT", "/v1/files/archive?path=up", tar, 204),
+        (
+            "a download",
+            "GET",
+            "/v1/files/archive?path=up",
+            Vec::new(),
+            200,
+        ),
+    ];
+    for (what, method, path, sent, status) in paths {
+        hold(&points);
+        let kind: &[(&str, &str)] = if method == "PUT" {
+            &[("Content-Type", "application/x-tar")]
+        } else {
+            &[]
+        };
+        let asked = tokio::spawn(async move { send(addr, method, path, kind, &sent).await });
+        until(what, || held(&points) > 0).await;
+        serves(addr, what).await;
+        release(&points);
+        let a: Answer = asked.await.unwrap();
+        assert_eq!(
+            a.status,
+            status,
+            "{what}: {}",
+            String::from_utf8_lossy(&a.body)
+        );
+    }
+}
+
+/// The child is born after its request is gone: it is killed, its cgroup is not lent on before it is in
+/// it, and execd goes on.
+#[tokio::test]
+async fn a_command_whose_client_left_while_it_was_born_is_killed() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    hold(&points);
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    sock.write_all(&request(
+        "POST",
+        "/v1/exec",
+        &[],
+        &body(&json!({"command": "sleep", "args": ["1234.25"]})),
+    ))
+    .await
+    .unwrap();
+    until("the spawn", || held(&points) == 1).await;
+    drop(sock);
+    // Execd has seen the client go: it has answered another request since.
+    serves(addr, "a command").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release(&points);
+    until("the command to be gone", || running("sleep 1234.25") == 0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(running("sleep 1234.25"), 0);
+    let a = send(
+        addr,
+        "POST",
+        "/v1/exec",
+        &[],
+        &body(&json!({"command": "true"})),
+    )
+    .await;
+    assert_eq!(a.json()["exit_code"], 0, "{}", a.json());
+}
+
+/// However many ask, only so many threads spawn; the rest wait and are all served.
+#[tokio::test]
+async fn a_burst_of_spawns_has_a_bounded_number_of_threads() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    let threads = || {
+        std::fs::read_dir(format!("/proc/{}/task", e.pid()))
+            .unwrap()
+            .count()
+    };
+    let idle = threads();
+    hold(&points);
+    let asked: Vec<_> = (0..64)
+        .map(|_| {
+            tokio::spawn(async move {
+                send(
+                    addr,
+                    "POST",
+                    "/v1/exec",
+                    &[],
+                    &body(&json!({"command": "true"})),
+                )
+                .await
+            })
+        })
+        .collect();
+    until("the spawns", || held(&points) >= AT_ONCE).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    serves(addr, "64 commands").await;
+    assert_eq!(held(&points), AT_ONCE);
+    assert!(
+        threads() <= idle + AT_ONCE,
+        "{idle} threads idle, {} now",
+        threads()
+    );
+    release(&points);
+    for a in asked {
+        let a = a.await.unwrap();
+        assert_eq!(a.status, 200);
+        assert_eq!(a.json()["exit_code"], 0, "{}", a.json());
+    }
+}
+
+/// A thread spawning for a client that has left still counts: leaving does not make room for another.
+#[tokio::test]
+async fn clients_that_leave_do_not_raise_the_number_of_spawns_at_once() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    hold(&points);
+    let ask = body(&json!({"command": "true"}));
+    let mut first = Vec::new();
+    for _ in 0..AT_ONCE {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(&request("POST", "/v1/exec", &[], &ask))
+            .await
+            .unwrap();
+        first.push(sock);
+    }
+    until("the spawns", || held(&points) == AT_ONCE).await;
+    drop(first);
+    serves(addr, "commands").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = tokio::spawn(async move { send(addr, "POST", "/v1/exec", &[], &ask).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(held(&points), AT_ONCE);
+    release(&points);
+    assert_eq!(next.await.unwrap().json()["exit_code"], 0);
+}
+
+/// A job asked to stop while its process is being born dies with it.
+#[tokio::test]
+async fn a_job_stopped_while_it_is_born_does_not_outlive_the_stop() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    hold(&points);
+    let start = tokio::spawn(async move {
+        send(
+            addr,
+            "POST",
+            "/v1/jobs",
+            &[],
+            &body(&json!({"id": "j", "command": "sleep", "args": ["1234.5"]})),
+        )
+        .await
+    });
+    until("the spawn", || held(&points) == 1).await;
+    let stop = tokio::spawn(async move {
+        send(
+            addr,
+            "POST",
+            "/v1/jobs/j/stop",
+            &[],
+            &body(&json!({"grace_ms": 100})),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release(&points);
+    assert_eq!(start.await.unwrap().status, 201);
+    assert_eq!(stop.await.unwrap().status, 200);
+    until("the job to be gone", || running("sleep 1234.5") == 0).await;
+}
+
+/// A shutdown waits for the child being born and ends it with the rest.
+#[tokio::test]
+async fn a_shutdown_while_a_command_is_born_leaves_nothing() {
+    let (points, e) = director();
+    let addr = SocketAddr::V4(e.addr);
+    hold(&points);
+    let _asked = tokio::spawn(async move {
+        support::http::try_post(addr, &[], &json!({"command": "sleep", "args": ["1234.75"]})).await
+    });
+    until("the spawn", || held(&points) == 1).await;
+    let ok = std::process::Command::new("sudo")
+        .args(["-n", "kill", "-TERM", &e.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release(&points);
+    let pid = e.pid();
+    until("execd to stop", || {
+        !std::path::Path::new(&format!("/proc/{pid}")).exists()
+            || std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .is_ok_and(|s| s.contains("State:\tZ"))
+    })
+    .await;
+    until("the command to be gone", || running("sleep 1234.75") == 0).await;
+}

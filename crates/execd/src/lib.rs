@@ -850,6 +850,8 @@ impl Handle {
         } else {
             0
         };
+        // A child whose spawn is under way is in no group yet. Not for a spawn that is stuck.
+        let _ = tokio::time::timeout(Duration::from_secs(5), proc::births_over()).await;
         let killed = ended + self.ctx.groups.shutdown(stop);
         if self
             .ctx

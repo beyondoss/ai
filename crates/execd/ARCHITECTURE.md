@@ -945,9 +945,9 @@ cargo test -p beyond-execd --features <mut> --test job_model the_mutation   # ea
 A group's number is free for any process the moment its last member is collected, and execd is the subreaper, so the reaper
 can collect it between the kernel's decision to signal (`Ev::Signal`, `Ev::Stop`, `Ev::Disconnect`) and the `kill` by number
 (the pump drain, the `kill` grace wait). Signalling it then would hit a group that is not the job's. So the numbers execd
-holds are a kernel ledger (`job_kernel::Held`, keyed by the number and the spawn): a spawn inserts its group under
-`SPAWNING` shared; each reaper pass, still under `SPAWNING` exclusive, frees every held number whose group no longer exists;
-every send by number (`proc::signal_job`, `proc::kill_group`) checks `may_deliver` under `SPAWNING` shared, so the group
+holds are a kernel ledger (`job_kernel::Held`, keyed by the number and the spawn): a spawn inserts its group as soon as
+the child exists; each reaper pass, under `REAPING` exclusive, frees every held number whose group no longer exists;
+every send by number (`proc::signal_job`, `proc::kill_group`) checks `may_deliver` under `REAPING` shared, so the group
 cannot be freed between the check and the `kill`. A refusal means the group is gone and nothing is left to signal
 (J11-live: a group with a member is always held). `tests/os_model.rs` model-checks the real ledger against an OS actor
 (about 500 states, under a second); its first version keyed the ledger by number only and the model found a stale decision
@@ -1912,20 +1912,23 @@ each and a job's `trap` running on each.
   the subreaper (the binary) the pass is `waitpid(-1)`, so an adopted orphan is reaped the moment it exits and a pid not in the
   table is an orphan, reaped and forgotten; elsewhere (a host that embeds `execd::serve` and owns other children) the pass
   collects only the pids in the table, so it never takes another's exit status. A pass makes a few `waitpid` calls and reads
-  nothing from `/proc`, whatever the host's process count and however many short processes a build starts. Every spawn holds
-  the `SPAWNING` lock shared from before the child exists until its pid is in the table; a pass holds it exclusively. So a pass
-  sees every spawn entirely before it (the child is in the table, and its status goes to its waiter) or entirely after it (the
-  child does not exist yet); the pid lookup is inside the pass because a pid is reused as soon as it is collected. Spawns do
-  not wait for each other; with one thread the lock is never contended, and it stays for a host that runs `execd::serve` on a
-  multi-thread runtime.
-  `std::sync::RwLock` has no writer preference, so in a host that embeds `execd::serve` in a multi-thread runtime, many
-  concurrent spawns can delay a reaper pass; that is liveness only, and impossible in the shipped one-thread binary.
+  nothing from `/proc`, whatever the host's process count and however many short processes a build starts. A spawn may not
+  have entered its child in the table yet, so a pass collects a pid it does not know (`waitpid(-1)`) only while no spawn is
+  under way (`BIRTHS` held exclusively); while one is, the pass collects the pids in the table and leaves the rest. The table is
+  locked from the `waitpid` to the delivery, because a pid is reused as soon as it is collected. Where spawns have overlapped
+  for 200 ms (`ORPHANS_WAIT`) the reaper asks for `BIRTHS`, which is fair, so new spawns wait for those under way; it gives up
+  after another 200 ms, so a spawn stuck on a disk delays orphans and nothing else.
+- **Spawns are off the serving thread.** A spawn takes as long as the child's `exec`, which reads the program from disk:
+  measured on one busy CPU, tens of milliseconds, and as long as the disk on a stuck one. So `proc::spawn` and
+  `proc::spawn_oneshot` run on a thread of their own that ends with them (`proc::off_runtime`), at most `SPAWNS_AT_ONCE` = 8
+  at once; the rest wait their turn. What a spawn needs to outlive its caller goes with it: a one-shot's cgroup lease is given
+  back only after the child is born, and a child whose caller is gone by then is killed (`proc::Born`). A shutdown waits for
+  the spawns under way (5 s at most) before it decides each group's fate. No child has a parent-death signal, which would be
+  tied to the thread that made it.
 - **Runtime.** One thread: a tokio `current_thread` runtime. execd moves bytes between sockets and pipes and waits on timers and
   child exits; the little CPU work it has (copying, base64) is about 1 GB/s on one core, more than a sandbox's commands write.
   `EXECD_WORKER_THREADS` sets it: unset or `1` is one thread, `0` one worker per CPU, `N` N workers. The reaper's `waitpid` passes
-  run inline, since they take microseconds; only a scan of `/proc` goes to the blocking pool. The spawn and reap locks are
-  still needed (a host can embed `execd::serve` in a multi-thread runtime, as the test mock does) and cost two uncontended
-  atomics per spawn.
+  run inline, since they take microseconds; a scan of `/proc` and a spawn go to threads of their own.
 - **Shutdown.** `SIGTERM` or `SIGINT` (a stop) stops the accept loop, drops every open connection (which drops every in-flight
   handler, and with it the guard that kills that handler's group), ends every job (`SIGTERM`, then `SIGKILL` after 300 ms) and
   kills every command, ledger or not, and exits. `SIGHUP` (a restart) decides every group by `job_kernel::shutdown_of`: commands

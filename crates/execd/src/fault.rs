@@ -229,6 +229,19 @@ pub(crate) fn point_blocking(at: At, who: Who<'_>) {
     let _ = (at, who);
 }
 
+/// [`io`] for an effect that is made somewhere else than here (by the keeper, by a child about to be
+/// spawned): the point may fail it, and a hold at it holds no thread.
+#[inline(always)]
+pub(crate) async fn elsewhere(at: At, who: Who<'_>) -> std::io::Result<()> {
+    #[cfg(debug_assertions)]
+    if let channel::Reply::Fail(errno) = live::reach_async(at, who, None).await {
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (at, who);
+    Ok(())
+}
+
 /// An effect: a failed one does not happen.
 #[inline(always)]
 pub(crate) fn io<T, E: Injected>(

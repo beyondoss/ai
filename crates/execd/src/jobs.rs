@@ -2855,7 +2855,7 @@ async fn launch_term(
         .stdout(Stdio::from(out))
         .stderr(Stdio::inherit());
     // The keeper is born in the job's cgroup, and so is the session it starts.
-    let mut keeper = proc::spawn(&mut k, join).map_err(|e| {
+    let mut keeper = proc::spawn(&mut k, join).await.map_err(|e| {
         crate::log_warn!("cannot start a terminal's keeper: {e}");
         Refused::StartFailed("cannot start the terminal".into())
     })?;
@@ -3102,7 +3102,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         Stdio::null()
     });
     let mark = locked(&cell).mark.clone();
-    fault::point_blocking(At::StartReserved, Who::Mark(&mark));
+    fault::point(At::StartReserved, Who::Mark(&mark)).await;
     cmd.env(proc::JOB_MARK_ENV, &mark);
     // The job's cgroup, which its first process is born into (`crate::fence`): every process it
     // ever starts is the job's wherever it goes. Where one cannot be made the job runs unfenced,
@@ -3264,7 +3264,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                     }
                 }
             }
-            None => proc::spawn(&mut cmd, join).map(Lead::Proc),
+            None => proc::spawn(&mut cmd, join).await.map(Lead::Proc),
         } {
             Ok(lead) => lead,
             Err(e) => {
@@ -3283,7 +3283,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     // The child has its own copies of the write ends; execd holds none.
     drop(cmd);
     // Spawned, the group not yet saved (K11).
-    fault::point_blocking(At::StartSpawned, Who::Mark(&mark));
+    fault::point(At::StartSpawned, Who::Mark(&mark)).await;
     let (pgid, pg) = match &lead {
         Lead::Proc(p) => (p.pgid, p.pg()),
         // The session leads a group of its own, which a keeper started: held as an adopted one.
@@ -3326,7 +3326,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     }
     ctx.jobs.bump_activity();
     let written = ctx.save_jobs().await;
-    fault::point_blocking(At::StartSaved, Who::Mark(&mark));
+    fault::point(At::StartSaved, Who::Mark(&mark)).await;
     let unsaved = crate::wire_kernel::unsaved_start(ctx.jobs.ledger.enabled(), written);
 
     let tail = tail.map(|t| Tailing::start(ctx, &cell, t));
@@ -3378,7 +3378,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         }
     }
 
-    fault::point_blocking(At::StartSupervised, Who::Mark(&mark));
+    fault::point(At::StartSupervised, Who::Mark(&mark)).await;
     let opened = job.stdin_open || pty.is_some();
     let fenced = locked(&cell).fence.is_some();
     let named = {
@@ -3714,7 +3714,9 @@ async fn start_kept(
         Ok((r, Some(tokio::process::ChildStdin::from_std(w)?)))
     })()
     .map_err(Spawn)?;
-    fault::io(At::ProcSpawn, Who::Execd, || Ok::<_, std::io::Error>(())).map_err(Spawn)?;
+    fault::elsewhere(At::ProcSpawn, Who::Execd)
+        .await
+        .map_err(Spawn)?;
     locked(cell).keeper = Some(keeper.name.clone());
     let kept = keeper
         .start(
@@ -4509,7 +4511,7 @@ async fn supervise_after(
     }
     // The group is empty: what its pipes still held goes to the files, and then the tail reads them to
     // their ends.
-    fault::point_blocking(At::EndGroupEmpty, Who::Mark(&mark));
+    fault::point(At::EndGroupEmpty, Who::Mark(&mark)).await;
     finish_output(ctx, cell).await;
     if let Some((t, task)) = tail {
         finish_tail((t, task)).await;
@@ -4519,7 +4521,7 @@ async fn supervise_after(
         out.lock().await.close();
     }
     drop(exits);
-    fault::point_blocking(At::EndOutputFinished, Who::Mark(&mark));
+    fault::point(At::EndOutputFinished, Who::Mark(&mark)).await;
     // Nothing is left in the job's cgroup: it goes.
     fence::release(&mark);
     if cfg!(feature = "mut_end_waits_for_output_sync") {
@@ -4605,7 +4607,7 @@ fn point_mark(cell: &JobCell) -> String {
 /// crash then loses the job and says so, rather than ending it over output that is gone.
 async fn settle(ctx: &Arc<Ctx>, cell: &JobCell) {
     let kept = sync_output(ctx, cell).await;
-    fault::point_blocking(At::EndOutputSynced, Who::Mark(&point_mark(cell)));
+    fault::point(At::EndOutputSynced, Who::Mark(&point_mark(cell))).await;
     let held = {
         let mut j = locked(cell);
         j.unvouched |= !kept;
@@ -4614,7 +4616,7 @@ async fn settle(ctx: &Arc<Ctx>, cell: &JobCell) {
     if held {
         ctx.save_jobs().await;
     }
-    fault::point_blocking(At::EndSaved, Who::Mark(&point_mark(cell)));
+    fault::point(At::EndSaved, Who::Mark(&point_mark(cell))).await;
     // The end is what makes a job a candidate for the retention (a deadline, or the count ceiling, which
     // has no clock): look when nothing else is owed.
     ctx.jobs.wake_retention();

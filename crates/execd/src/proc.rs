@@ -45,22 +45,36 @@ use crate::wire_kernel as wire;
 /// goes down.
 static CHILDREN: Mutex<Option<HashMap<u32, oneshot::Sender<ExitStatus>>>> = Mutex::new(None);
 
-/// Held shared across every spawn, from before the child exists until it is in [`CHILDREN`]; held
-/// exclusively by the reaper for the whole of one pass. Spawns do not exclude each other; the pass
-/// excludes them all, and lasts only as long as its `waitpid` calls.
-///
-/// **Why a child's status is never lost.** The reaper collects a pid only while it holds this lock
-/// exclusively, and looks the pid up in [`CHILDREN`] before it lets go. A spawn holds the lock
-/// shared from before it creates the child to after the insert. So at any pass, every spawn is
-/// entirely before it (its child is in `CHILDREN`, and its status goes to its waiter) or entirely
-/// after it (no such child exists yet, so the pass cannot collect it). The lookup also happens
-/// inside the pass because a pid is reused as soon as it is collected: a later spawn may register
-/// the same number, and must not be handed this status.
-static SPAWNING: RwLock<()> = RwLock::new(());
+/// Held exclusively by a pass of the reaper while it collects and frees groups, and shared by whoever
+/// signals by number, so what it names cannot be freed under it. Never held across a spawn: a spawn
+/// takes as long as its `exec`, which reads the program from disk.
+static REAPING: RwLock<()> = RwLock::new(());
 
-/// The groups execd holds (J11): inserted by a spawn under [`SPAWNING`] shared, taken out by the
-/// reaper in the pass that collected the group's last member (under [`SPAWNING`] exclusive). A
-/// signal by number reads it under [`SPAWNING`] shared, so the group cannot be freed between the
+/// Held shared by every spawn, from before the child exists until its starter has it back; exclusively
+/// by a pass that collects children it does not know (`waitpid(-1)`). Async, so that no thread that
+/// serves waits on it, and fair, so that a pass asking for it gets it.
+///
+/// **Why a child's status is never lost.** A pass collects a pid it does not know only while it holds
+/// this exclusively, when every child of a spawn is in [`CHILDREN`]; meanwhile it collects only pids
+/// it finds there. It holds [`CHILDREN`] from the `waitpid` to the delivery, because a pid is reused
+/// as soon as it is collected: a later spawn may register the same number, and must not be handed this
+/// status.
+static BIRTHS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// A spawn has ended: its child is in [`CHILDREN`], and may have exited before it was.
+static BORN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The spawns at once, each on a thread of its own that ends with it. A spawn waits on a disk more than
+/// on a CPU, so a few run together; more wait, which bounds the threads.
+const SPAWNS_AT_ONCE: usize = 8;
+static SPAWNERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SPAWNS_AT_ONCE);
+
+/// How long the orphans wait for a moment with no spawn under way before the reaper asks for one.
+const ORPHANS_WAIT: Duration = Duration::from_millis(200);
+
+/// The groups execd holds (J11): inserted by a spawn under [`REAPING`] shared, taken out by the
+/// reaper in the pass that collected the group's last member (under [`REAPING`] exclusive). A
+/// signal by number reads it under [`REAPING`] shared, so the group cannot be freed between the
 /// check and the `kill`, and a freed number (any process may carry it now) is never signalled.
 static OWNED_GROUPS: Mutex<Option<job_kernel::Held>> = Mutex::new(None);
 
@@ -164,7 +178,7 @@ impl Proc {
 }
 
 /// The child `pid`, leading group `pgid`, is execd's: its status goes down the returned channel, and
-/// its group is held. Called with [`SPAWNING`] held shared.
+/// its group is held. Called with [`BIRTHS`] held shared.
 fn register(pid: u32, pgid: i32) -> (oneshot::Receiver<ExitStatus>, u64) {
     let (tx, exit) = oneshot::channel();
     children().as_mut().map(|m| m.insert(pid, tx));
@@ -191,23 +205,119 @@ pub(crate) fn probe_join(join: &Join) -> io::Result<()> {
     }
 }
 
+/// A child that is in [`CHILDREN`] and whose starter does not have it yet. Dropped as it is (the request
+/// that asked for it is gone), its group is killed, and the reaper collects it.
+struct Born {
+    pg: Pg,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+    /// Taken by the [`Proc`] made of it.
+    exit: Option<oneshot::Receiver<ExitStatus>>,
+}
+
+impl Drop for Born {
+    fn drop(&mut self) {
+        if self.exit.is_some() {
+            kill_group(self.pg);
+        }
+    }
+}
+
+impl Born {
+    /// On the runtime, whose reactor the pipes join. A failure drops `self`, which kills the child.
+    fn into_proc(mut self) -> io::Result<Proc> {
+        let stdin = self
+            .stdin
+            .take()
+            .map(tokio::process::ChildStdin::from_std)
+            .transpose()?;
+        let stdout = self
+            .stdout
+            .take()
+            .map(tokio::process::ChildStdout::from_std)
+            .transpose()?;
+        let stderr = self
+            .stderr
+            .take()
+            .map(tokio::process::ChildStderr::from_std)
+            .transpose()?;
+        let exit = self
+            .exit
+            .take()
+            .ok_or_else(|| io::Error::other("a child taken twice"))?;
+        Ok(Proc {
+            stdin,
+            stdout,
+            stderr,
+            pgid: self.pg.id,
+            sp: self.pg.sp,
+            exit,
+            done: None,
+        })
+    }
+}
+
+/// One spawn's share of [`BIRTHS`].
+struct Birth(Option<tokio::sync::RwLockReadGuard<'static, ()>>);
+
+impl Drop for Birth {
+    fn drop(&mut self) {
+        self.0 = None;
+        BORN.notify_one();
+    }
+}
+
+/// `make`, a spawn, on a thread that is not one that serves ([`off_runtime`]): the caller waits for the
+/// child's `exec` and nobody else does. `hold` is what must outlive the child's birth (the lease of the
+/// cgroup it is born into): a caller that is gone by then leaves it to the thread, which drops it after
+/// the child is killed.
+async fn born<K: Send + 'static>(
+    hold: K,
+    make: impl FnOnce() -> io::Result<Born> + Send + 'static,
+) -> io::Result<(Proc, K)> {
+    // Never closed: the permit is there. It goes with the thread, which may outlive the caller.
+    let permit = SPAWNERS.acquire().await;
+    let birth = Birth(Some(BIRTHS.read().await));
+    // The fields drop in order: the child (killed), what it was born into, its share of the births.
+    let made = off_runtime(move || Some((make(), hold, birth, permit))).await;
+    let (made, hold, _birth, _permit) =
+        made.ok_or_else(|| io::Error::other("the spawn did not finish"))?;
+    Ok((made?.into_proc()?, hold))
+}
+
+/// Wait until every spawn under way has handed its child over: what a shutdown does before it decides
+/// each group's fate.
+pub(crate) async fn births_over() {
+    drop(BIRTHS.write().await);
+}
+
 /// Spawn `cmd`'s program as a one-shot's child, leading a new process group, in `join`'s cgroup
 /// before it runs anything ([`execd_cgroup::spawn_joined`], which unlike [`spawn`] copies no page
 /// tables). `cmd`'s stdout and stderr are pipes and its stdin is one with `stdin_piped`, else
 /// `/dev/null`: `cmd` must say the same, for the case with no cgroup, which is [`spawn`].
-pub(crate) fn spawn_oneshot(
+pub(crate) async fn spawn_oneshot<K: Send + 'static>(
     cmd: &mut std::process::Command,
     join: Join,
     stdin_piped: bool,
-) -> io::Result<Proc> {
-    let Some(procs) = &join.procs else {
-        return spawn(cmd, join);
-    };
-    let _spawning = SPAWNING
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    hold: K,
+) -> io::Result<(Proc, K)> {
+    let mut cmd = take(cmd);
+    born(hold, move || match &join.procs {
+        None => fork_exec(&mut cmd, join),
+        Some(procs) => vfork_joined(&cmd, procs, join.reset_oom, stdin_piped),
+    })
+    .await
+}
+
+fn vfork_joined(
+    cmd: &std::process::Command,
+    procs: &std::fs::File,
+    reset_oom: bool,
+    stdin_piped: bool,
+) -> io::Result<Born> {
     let c = fault::io(At::ProcSpawnOneshot, Who::Execd, || {
-        execd_cgroup::spawn_joined(cmd, procs, join.reset_oom, stdin_piped)
+        execd_cgroup::spawn_joined(cmd, procs, reset_oom, stdin_piped)
     })?;
     // Pids are below 2^22: this holds. If it did not, the child is in a cgroup that is killed
     // when the lease is given back, and the caller is told.
@@ -215,39 +325,36 @@ pub(crate) fn spawn_oneshot(
         return Err(io::Error::other(format!("pid {} is out of range", c.pid)));
     };
     let (exit, sp) = register(c.pid, pgid);
-    // A failure here leaves a registered child, which the reaper collects once the lease's kill
-    // has ended it.
-    let stdin = c
-        .stdin
-        .map(tokio::process::ChildStdin::from_std)
-        .transpose()?;
-    Ok(Proc {
-        stdin,
-        stdout: Some(tokio::process::ChildStdout::from_std(c.stdout)?),
-        stderr: Some(tokio::process::ChildStderr::from_std(c.stderr)?),
-        pgid,
-        sp,
-        exit,
-        done: None,
+    Ok(Born {
+        pg: Pg { id: pgid, sp },
+        stdin: c.stdin,
+        stdout: Some(c.stdout),
+        stderr: Some(c.stderr),
+        exit: Some(exit),
     })
+}
+
+/// The command in `cmd`, which is left empty: its descriptors (a job's pipes) go with it, and close
+/// where the spawn ends.
+fn take(cmd: &mut std::process::Command) -> std::process::Command {
+    std::mem::replace(cmd, std::process::Command::new(""))
 }
 
 /// Spawn `cmd` as the leader of a new process group, in `join`'s cgroup before it runs anything.
 /// With [`spawn_oneshot`], the only way execd starts a process for a caller (`tests/spawn_sites.rs`
 /// holds that), and both take the [`Join`] that says where it is born.
-///
-/// [`SPAWNING`] is held shared across the spawn, so the reaper cannot collect the child before it
-/// is registered, and concurrent spawns do not wait for each other.
-pub(crate) fn spawn(cmd: &mut std::process::Command, join: Join) -> io::Result<Proc> {
+pub(crate) async fn spawn(cmd: &mut std::process::Command, join: Join) -> io::Result<Proc> {
+    let mut cmd = take(cmd);
+    let (proc, ()) = born((), move || fork_exec(&mut cmd, join)).await?;
+    Ok(proc)
+}
+
+fn fork_exec(cmd: &mut std::process::Command, join: Join) -> io::Result<Born> {
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0);
     if join.procs.is_some() || join.reset_oom {
         execd_cgroup::enter_on_spawn(cmd, join.procs, join.reset_oom);
     }
-    // Poison is recovered, as for every lock here: a panic elsewhere must not stop a spawn.
-    let _spawning = SPAWNING
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut child = fault::io(At::ProcSpawn, Who::Execd, || cmd.spawn())?;
     let pid = child.id();
     // A pid that is not an i32 cannot name a group; 0 would mean our own. Not registered, so
@@ -258,41 +365,13 @@ pub(crate) fn spawn(cmd: &mut std::process::Command, join: Join) -> io::Result<P
         return Err(io::Error::other(format!("pid {pid} is out of range")));
     };
     let (exit, sp) = register(pid, pgid);
-    let pipes = (|| -> io::Result<_> {
-        Ok((
-            child
-                .stdin
-                .take()
-                .map(tokio::process::ChildStdin::from_std)
-                .transpose()?,
-            child
-                .stdout
-                .take()
-                .map(tokio::process::ChildStdout::from_std)
-                .transpose()?,
-            child
-                .stderr
-                .take()
-                .map(tokio::process::ChildStderr::from_std)
-                .transpose()?,
-        ))
-    })();
-    match pipes {
-        Ok((stdin, stdout, stderr)) => Ok(Proc {
-            stdin,
-            stdout,
-            stderr,
-            pgid,
-            sp,
-            exit,
-            done: None,
-        }),
-        Err(e) => {
-            // Registered, so the reaper collects it once it is dead.
-            let _ = child.kill();
-            Err(e)
-        }
-    }
+    Ok(Born {
+        pg: Pg { id: pgid, sp },
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+        exit: Some(exit),
+    })
 }
 
 /// Take hold of a group a previous execd started (a restart's adoption), as a spawn of this one's:
@@ -312,10 +391,10 @@ pub(crate) fn kill_group(pg: Pg) {
 
 type NoReaping = std::sync::RwLockReadGuard<'static, ()>;
 
-/// Keep the reaper from collecting anything until the guard drops (a pass takes [`SPAWNING`]
+/// Keep the reaper from collecting anything until the guard drops (a pass takes [`REAPING`]
 /// exclusively): a group that is held now cannot be freed, and a pid found now cannot be reused.
 fn no_reaping() -> NoReaping {
-    SPAWNING
+    REAPING
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -865,7 +944,7 @@ pub(crate) fn orphan_reaped() {
 /// Stop holding `pg` if it is gone: its last member was collected by another process than this one,
 /// so no pass of the reaper may come to free it (J11).
 pub(crate) fn free_if_gone(pg: Pg) {
-    let _exclusive = SPAWNING
+    let _exclusive = REAPING
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !group_exists(pg.id)
@@ -877,11 +956,12 @@ pub(crate) fn free_if_gone(pg: Pg) {
 
 /// One pass of the reaper: collect what has exited and hand each status to its waiter. How many
 /// children it collected.
-fn sweep() -> usize {
+/// `orphans`: no spawn is under way ([`BIRTHS`]), so a child that is not in [`CHILDREN`] is nobody's.
+fn sweep(orphans: bool) -> usize {
     let mut delivered = Vec::new();
     let mut n = 0;
     {
-        let _exclusive = SPAWNING
+        let _exclusive = REAPING
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut table = children();
@@ -906,7 +986,7 @@ fn sweep() -> usize {
             }
             true
         };
-        if SUBREAPER.load(Ordering::Relaxed) {
+        if orphans && SUBREAPER.load(Ordering::Relaxed) {
             // Every child, execd's commands and the orphans it adopted alike.
             loop {
                 match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
@@ -959,10 +1039,31 @@ pub(crate) fn start_reaper(
 ) -> io::Result<tokio::task::JoinHandle<()>> {
     let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
     Ok(tokio::spawn(async move {
+        // Since when a pass has left the orphans for later.
+        let mut owed: Option<tokio::time::Instant> = None;
         loop {
-            sweep();
+            match BIRTHS.try_write() {
+                Ok(_quiet) => {
+                    sweep(true);
+                    owed = None;
+                }
+                Err(_) => {
+                    sweep(false);
+                    let since = owed.get_or_insert_with(tokio::time::Instant::now);
+                    if since.elapsed() >= ORPHANS_WAIT {
+                        // Spawns have overlapped all along: hold new ones back until those under way
+                        // are over. Given up on if one of them is stuck.
+                        if let Ok(_quiet) = tokio::time::timeout(ORPHANS_WAIT, BIRTHS.write()).await
+                        {
+                            sweep(true);
+                        }
+                        owed = None;
+                    }
+                }
+            }
             tokio::select! {
                 _ = sigchld.recv() => {}
+                () = BORN.notified() => {}
                 () = stop.cancelled() => return,
             }
         }
@@ -1105,8 +1206,9 @@ mod tests {
 
     /// J11 on the real reaper: a group is held from its spawn until the pass that collects its last
     /// member, and a signal by number after that pass reaches nothing (its number is any process's).
-    #[test]
-    fn a_group_is_held_until_the_reaper_collects_it_and_never_signalled_after() {
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // One thread, and `forking` is for other tests' threads.
+    async fn a_group_is_held_until_the_reaper_collects_it_and_never_signalled_after() {
         let _forking = forking();
         let held_now = |pg: Pg| {
             // Under the exclusion that keeps the reaper out, as a signal checks it.
@@ -1121,6 +1223,7 @@ mod tests {
             &mut cmd,
             fence::Base::open(None).unwrap().join(None).unwrap(),
         )
+        .await
         .unwrap();
         let pgid = proc.pgid;
         let pg = proc.pg();
@@ -1128,7 +1231,7 @@ mod tests {
         kill_group(pg);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while held_now(pg) {
-            sweep();
+            sweep(true);
             assert!(
                 std::time::Instant::now() < deadline,
                 "the group was never freed"

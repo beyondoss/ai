@@ -416,7 +416,7 @@ pub(super) async fn run_cmd(
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut p = proc::spawn(&mut cmd, ctx.cgroups.join(None)?)?;
+    let mut p = proc::spawn(&mut cmd, ctx.cgroups.join(None)?).await?;
     let _kill = Kill(p.pg());
     let err = p.stderr.take();
     let text = async {
@@ -437,7 +437,8 @@ pub(super) async fn apply(ctx: &Ctx, steps: &[Step]) -> Result<(), ApplyError> {
         .unwrap_or(CHUNK);
     for chunk in steps.chunks(run) {
         fault::point(At::UploadStep, Who::Execd).await;
-        fault::io(At::UploadApply, Who::Execd, || Ok::<_, std::io::Error>(()))
+        fault::elsewhere(At::UploadApply, Who::Execd)
+            .await
             .map_err(ApplyError::Spawn)?;
         match run_cmd(ctx, apply_command(ctx, chunk)).await {
             Ok((st, _)) if st.success() => {}

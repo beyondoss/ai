@@ -442,13 +442,14 @@ fn launch(
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            let spawned = ctx
-                .cgroups
-                .join(None)
-                .and_then(|join| proc::spawn(&mut cmd, join));
+            let join = ctx.cgroups.join(None);
             tokio::spawn(async move {
                 let _guard = guard;
                 let _held = held;
+                let spawned = match join {
+                    Ok(join) => proc::spawn(&mut cmd, join).await,
+                    Err(e) => Err(e),
+                };
                 let (Some(head_tx), tx) = (out.head, out.tx) else {
                     return;
                 };

@@ -222,11 +222,9 @@ async fn get(call: Call) -> Result<Resp, ApiError> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = call
-        .ctx
-        .cgroups
-        .join(None)
-        .and_then(|join| proc::spawn(&mut cmd, join))
+    let join = call.ctx.cgroups.join(None).map_err(|e| io_error(&e))?;
+    let mut child = proc::spawn(&mut cmd, join)
+        .await
         .map_err(|e| io_error(&e))?;
     let kill = Kill(child.pg());
     let (Some(mut out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
@@ -489,10 +487,9 @@ async fn stage_body(call: &mut Call, ctx: &Ctx, stage: &Path) -> Result<(), ApiE
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut child = ctx
-        .cgroups
-        .join(None)
-        .and_then(|join| proc::spawn(&mut cmd, join))
+    let join = ctx.cgroups.join(None).map_err(|e| io_error(&e))?;
+    let mut child = proc::spawn(&mut cmd, join)
+        .await
         .map_err(|e| io_error(&e))?;
     let kill = Kill(child.pg());
     let (Some(mut stdin), Some(err)) = (child.stdin.take(), child.stderr.take()) else {
