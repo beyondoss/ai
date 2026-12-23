@@ -69,10 +69,11 @@ pub(crate) struct Reader {
     pub(super) skipped: u64,
     /// Something was written since the last cursor frame.
     pub(super) dirty: bool,
-    /// When this answer began, how long a search may read, and whether it has given an entry since.
+    /// When this answer began, and how long a search may read.
     pub(super) since: Instant,
     pub(super) budget: std::time::Duration,
-    pub(super) moved: bool,
+    /// The mark of the cursor this answer began from.
+    pub(super) asked: Key,
     /// This read, among those sharing what is loaded: from its first load until it holds nothing.
     pub(super) live: Option<turn::Live>,
     /// A search's turn, while it reads.
@@ -137,7 +138,7 @@ impl Reader {
             skipped: 0,
             since: Instant::now(),
             budget: turn::budget(),
-            moved: false,
+            asked: ZERO,
             turn: None,
             live: None,
             held_since: Instant::now(),
@@ -152,6 +153,7 @@ impl Reader {
         self.span = Span::new(times);
         self.page = before.or(self.cin.page);
         self.mark = self.cin.mark.unwrap_or(self.span.floor);
+        self.asked = self.mark;
         self
     }
 
@@ -225,14 +227,12 @@ impl Reader {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }
-                    src.started = given(&src.bound, &was);
+                    src.started = given(&src.bound.key(), &was);
                     src.gave = src.started;
                     src.after = Some(was);
-                    let past = Key {
-                        rank: was.rank.saturating_add(1),
-                        ..was
-                    };
-                    src.bound = mark_advance(src.bound, past);
+                    // What was read before the mark's time is all at or before the mark.
+                    src.seek = Some(was.time);
+                    src.bound.read(was);
                 }
                 None => {}
             }
@@ -240,7 +240,7 @@ impl Reader {
             src.started |= given(&started_key(born), &self.span.floor);
             src.exited |= j.k.ended() && given(&exit_key(born, j.end_ns), &self.span.floor);
             if self.times[0] > 0 && src.below == [0; 2] && src.skip == [false; 2] {
-                src.seek = Some(self.times[0]);
+                src.seek = src.seek.max(Some(self.times[0]));
             }
             src.at = (0..2)
                 .filter(|&s| self.want.stream[s])
@@ -287,7 +287,7 @@ impl Reader {
             .iter()
             .enumerate()
             .filter(|(i, s)| *i != keep && s.loaded())
-            .map(|(i, s)| (Ranked(s.next().map_or(s.bound, |n| n.0), i), i))
+            .map(|(i, s)| (Ranked(s.next().map_or(s.bound.key(), |n| n.0), i), i))
             .collect();
         if !over_budget(loaded.len()) {
             return;
@@ -465,7 +465,6 @@ impl Reader {
                 self.srcs[i].gave = true;
                 self.mark = mark_advance(self.mark, key);
                 self.dirty = true;
-                self.moved = true;
             }
             if let Some((k, _)) = self.srcs[i].next() {
                 self.heap.push(Reverse(Ranked(k, i)));
