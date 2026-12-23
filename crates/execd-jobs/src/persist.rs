@@ -56,6 +56,34 @@ pub fn load_repair(torn: bool, unreadable: bool) -> (r: bool)
     true
 }
 
+/// PS9: whether a log's records are applied over the table there: only the one its header names. Length and
+/// checksum say what is in a table, not which it is: the number does, so a table that holds what an earlier
+/// one did is still another table.
+pub fn log_names(named: u64, named_len: u64, named_crc: u32, table: u64, len: u64, crc: u32) -> (r: bool)
+    ensures
+        r == (named == table && named_len == len && named_crc == crc),
+{
+    if cfg!(feature = "mut_ledger_ignores_base") {
+        return true;
+    }
+    named == table && named_len == len && named_crc == crc
+}
+
+/// PS9: the number of the next table written whole: past every number that may be on disk (`used`).
+pub fn next_table(used: u64) -> (r: u64)
+    ensures
+        used < u64::MAX ==> r > used,
+{
+    if cfg!(feature = "mut_ledger_reuses_table_number") {
+        return used;
+    }
+    if used == u64::MAX {
+        used
+    } else {
+        used + 1
+    }
+}
+
 /// PS3: whether a change written to the ledger is then synced.
 pub fn sync_runs() -> (r: bool)
     ensures
