@@ -10,9 +10,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::Execd;
 use support::http::{post, try_post};
 use support::points::Points;
+use support::{Disk, Execd};
 
 async fn job(addr: SocketAddr, op: Value) -> Value {
     let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
@@ -1067,4 +1067,127 @@ async fn a_ledger_of_another_version_stops_the_start_and_keeps_the_jobs() {
     )
     .await;
     until(a, "live", "ended").await;
+}
+
+/// A scope's log: its lines, its gaps and the cursor after it.
+async fn log_of(addr: SocketAddr, cursor: Option<&str>) -> (Vec<String>, usize, String) {
+    let mut op = json!({ "op": "logs", "scope": "s" });
+    if let Some(c) = cursor {
+        op["cursor"] = json!(c);
+    }
+    let a = post(addr, &[], &json!({ "command": "true", "job": op })).await;
+    assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
+    let (mut lines, mut gaps, mut next) = (Vec::new(), 0, None);
+    for f in a.frames() {
+        match (f["type"].as_str(), f["cursor"].as_str()) {
+            (Some("line"), _) => lines.push(f["line"].as_str().unwrap().to_string()),
+            (Some("gap"), _) => gaps += 1,
+            (_, Some(c)) => next = Some(c.to_string()),
+            _ => {}
+        }
+    }
+    (lines, gaps, next.expect("a log with no cursor"))
+}
+
+/// A restart on a full disk deletes nothing: what the ring held is there after it, at the same offsets, as is
+/// every line. (The time index cannot be written back; that costs the lines' times at most.)
+#[tokio::test]
+async fn a_restart_on_a_full_disk_keeps_every_line_of_kept_output() {
+    let disk = Disk::mount(16 * 1024);
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [
+        ("EXECD_JOBS_DIR", disk.0.path().to_str().unwrap()),
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+    ];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    // Several ring chunks, so most of it is no longer in the spool files.
+    start(
+        a1,
+        "j",
+        "awk 'BEGIN{for(i=1;i<=30000;i++) printf \"line-%07d\\n\", i}'; exec sleep 300",
+    )
+    .await;
+    let want: String = (1..=30_000).map(|i| format!("line-{i:07}\n")).collect();
+    assert!(output_of(a1, "j", want.len()).await.0 == want.as_bytes());
+    let fill = disk.fill();
+    crash(&mut first);
+
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let (data, from) = output_of(a2, "j", want.len()).await;
+    assert_eq!(from, 0, "{}", second.log());
+    assert!(data == want.as_bytes(), "kept output changed");
+    let (lines, gaps, _) = log_of(a2, None).await;
+    assert_eq!((lines.len(), gaps), (30_000, 0), "{}", second.log());
+    assert!(lines.iter().map(String::as_str).eq(want.lines()));
+    std::fs::remove_file(fill).unwrap();
+}
+
+/// The journal of the job whose mark is `mark`, under the jobs directory.
+fn journal_of(jobs: &std::path::Path, mark: &str) -> std::path::PathBuf {
+    std::fs::read_dir(jobs)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join(mark).join("journal"))
+        .find(|p| p.exists())
+        .unwrap_or_else(|| panic!("no journal for {mark} under {jobs:?}"))
+}
+
+/// A restart that finds no journal reads again what the files hold, after one gap: no offset goes back, an old
+/// cursor is told the gap and skips no line. So again after a second such restart, and a good restart between
+/// them changes nothing. Red under `mut_cold_restart_at_zero` and `mut_cold_restart_forgets_skew`.
+#[tokio::test]
+async fn a_missing_journal_is_one_gap_and_no_offset_goes_back() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = root.path().join("ledger");
+    let jobs = root.path().join("jobs");
+    std::fs::create_dir(&jobs).unwrap();
+    let settings = [
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+    ];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let body = json!({
+        "command": "sh", "args": ["-c", "echo one; sleep 0.1; echo two >&2; sleep 0.1; echo three; exec sleep 300"],
+        "job": { "op": "start", "scope": "s", "id": "j", "hold": false },
+    });
+    let started = post(a, &[], &body).await;
+    let mark = started.json()["mark"].as_str().unwrap().to_string();
+    let (data, from) = output_of(a, "j", 14).await;
+    let mut end = from + data.len() as u64;
+    let (lines, gaps, mut cursor) = log_of(a, None).await;
+    assert_eq!((lines.join(" "), gaps), ("one two three".to_string(), 0));
+
+    for _ in 0..2 {
+        crash(&mut execd);
+        std::fs::remove_file(journal_of(&jobs, &mark)).unwrap();
+        execd = Execd::start(&settings, &[]);
+        let a = SocketAddr::V4(execd.addr);
+        let (data, from) = output_of(a, "j", 14).await;
+        assert!(from > end, "offset went back: {from} <= {end}");
+        let (lines, gaps, next) = log_of(a, Some(&cursor)).await;
+        assert_eq!(gaps, 1, "an old cursor is told: {lines:?}");
+        for l in ["one", "two", "three"] {
+            assert!(lines.iter().any(|x| x == l), "{l} skipped: {lines:?}");
+        }
+        let (lines, gaps, _) = log_of(a, None).await;
+        assert_eq!((lines.len(), gaps), (3, 1), "{lines:?}");
+
+        // A restart that has its journal keeps all of it.
+        crash(&mut execd);
+        execd = Execd::start(&settings, &[]);
+        let a = SocketAddr::V4(execd.addr);
+        assert_eq!(output_of(a, "j", 14).await, (data.clone(), from));
+        let (lines, gaps, _) = log_of(a, None).await;
+        assert_eq!((lines.len(), gaps), (3, 1), "{lines:?}");
+        (end, cursor) = (from + data.len() as u64, next);
+    }
+    job(
+        SocketAddr::V4(execd.addr),
+        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
+    )
+    .await;
 }

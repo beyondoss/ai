@@ -325,6 +325,10 @@ mut_shutdown_forgets_jobs = [
 mut_shutdown_spares_commands = [
   "beyond-execd-jobs/mut_shutdown_spares_commands",
 ] # execd's shutdown leaves a command's group running (S5)
+mut_cold_restart_at_zero = ["beyond-execd-jobs/mut_cold_restart_at_zero"] # X4
+mut_cold_restart_forgets_skew = [
+  "beyond-execd-jobs/mut_cold_restart_forgets_skew",
+] # X4
 mut_resume_cursor_lags = [
   "beyond-execd-jobs/mut_resume_cursor_lags",
 ] # a restart reads a stream again from its cursor, journalled bytes included (X1; `tests/restart.rs`)

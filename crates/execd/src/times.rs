@@ -93,7 +93,15 @@ impl Times {
     /// A restarted job's: what the file held, sorted and cut at `end` (the ring's end after its recovery), written
     /// back so the file is what the index is (a stale tail or a torn record would misorder what is appended
     /// after it).
-    pub fn load(dir: &Path, hold: Arc<OwnedFd>, end: u64) -> io::Result<Self> {
+    ///
+    /// It never fails: an index costs a line its time, and no failure of it may cost a line. A file that
+    /// cannot be read or written back is removed and the times are lost ([`Times::stopped`]).
+    pub fn load(dir: &Path, hold: Arc<OwnedFd>, end: u64) -> Self {
+        let gone = |entries: Vec<(u64, u64)>| Self {
+            entries,
+            lost: true,
+            ..Self::memory()
+        };
         let raw: Vec<(u64, u64)> = match fs::read(dir.join(FILE)) {
             Ok(bytes) => bytes
                 .chunks_exact(RECORD)
@@ -106,15 +114,23 @@ impl Times {
                 .collect(),
             // A refused write takes the file away ([`Disk::fail`]): these times are lost, and stay so (no file
             // is made again).
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    lost: true,
-                    ..Self::memory()
-                });
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return gone(Vec::new()),
+            Err(e) => {
+                crate::log_warn!("cannot read a job's time index; its lines' times are lost: {e}");
+                unlink(&dir.join(FILE));
+                return gone(Vec::new());
             }
-            Err(e) => return Err(e),
         };
-        Self::at(dir, hold, &index_load(&raw, end))
+        let entries = index_load(&raw, end);
+        Self::at(dir, hold, &entries).unwrap_or_else(|e| {
+            crate::log_warn!(
+                "cannot write a job's time index back; its lines keep their times until the next restart: {e}"
+            );
+            // Short of what is read from here on, the old file would time those lines earlier, unsaid.
+            unlink(&dir.join("times.new"));
+            unlink(&dir.join(FILE));
+            gone(entries)
+        })
     }
 
     fn at(dir: &Path, hold: Arc<OwnedFd>, entries: &[(u64, u64)]) -> io::Result<Self> {
@@ -221,15 +237,20 @@ impl Disk {
             self.stopped = true;
             // A file short of the index would time later lines earlier after a restart, unsaid: it goes, and
             // its absence says so. An unlink needs no space.
-            let file = self.dir.join(FILE);
-            if let Err(e) = fault::io(At::TimesUnlink, Who::Path(&file), || fs::remove_file(&file))
-            {
-                crate::log_error!("cannot remove a job's short time index: {e}");
-            }
+            unlink(&self.dir.join(FILE));
             crate::log_warn!(
                 "cannot write a job's time index ({what}); its lines read after a restart take the last recorded time: {e}"
             );
         }
+    }
+}
+
+/// Remove a short or unreadable index, or a rewrite's leftover.
+fn unlink(file: &Path) {
+    if let Err(e) = fault::io(At::TimesUnlink, Who::Path(file), || fs::remove_file(file))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        crate::log_error!("cannot remove a job's short time index: {e}");
     }
 }
 

@@ -4842,7 +4842,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         }
         let rebuilt = spool
             .as_ref()
-            .and_then(|sp| rebuild(ctx, sp, retain).or_else(|| restart_cold(ctx, sp, retain)));
+            .map(|sp| rebuild(ctx, sp, retain).map_or_else(|| restart_cold(ctx, sp, retain), Ok));
         // A job whose output the previous execd dropped keeps its offsets, so a client's reads never
         // go backwards; one whose spool the ledger still names is rebuilt from it; anything else
         // starts empty (S2).
@@ -4855,9 +4855,15 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             spool.is_some(),
         );
         let (out, tail, times) = match (rebuilt, e.out) {
-            (Some((ring, tail, journal, times)), None) => (ring, Some((tail, journal)), times),
+            (Some(Ok((ring, tail, journal, times))), None) => (ring, Some((tail, journal)), times),
             (_, Some(end)) => (
                 Ring::evicted(retain, ctx.spool.new_job(), end),
+                None,
+                Times::memory(),
+            ),
+            // The spool cannot be continued: its offsets are still never told a second time.
+            (Some(Err(at)), None) => (
+                Ring::evicted(retain, ctx.spool.new_job(), at),
                 None,
                 Times::memory(),
             ),
@@ -5107,7 +5113,8 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
 /// starts after a gap.
 fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Journal, Times)> {
     let (start, pieces) = Journal::load(&sp.access())?;
-    let from = start[0].checked_add(start[1])?;
+    let skew = Journal::skew(&sp.access())?;
+    let from = start[0].checked_add(start[1])?.checked_add(skew)?;
     let total: u64 = pieces.iter().map(|p| p.1.len() as u64).sum();
     let (jo, je) = pieces.iter().fold((0u64, 0u64), |(o, e), (err, d)| {
         if *err {
@@ -5141,7 +5148,7 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
     }
     let r = kernel::resume(start[0], start[1], jo, je);
     // X2: the ring ends at the bytes consumed.
-    if ring.end() != r.end {
+    if Some(ring.end()) != r.end.checked_add(skew) {
         return None;
     }
     let journal = Journal::resume(
@@ -5155,27 +5162,61 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
     let tail = Tail::open(&ctx.tails, sp, Start::At([r.out, r.err])).ok()?;
     // The time index, cut at the ring's end: the entries of reads whose bytes were not recovered go, and the
     // read that returns them is indexed again (LG5).
-    let times = Times::load(&sp.access(), sp.guard(), ring.end()).ok()?;
+    let times = Times::load(&sp.access(), sp.guard(), ring.end());
     Some((ring, tail, journal, times))
 }
 
-/// [`rebuild`]'s way out: the ring starts empty, and the job's files are read from what they still
-/// hold (a gap, and bytes may repeat, but none is lost). Logged: this is the offsets moving.
-fn restart_cold(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Journal, Times)> {
+/// [`rebuild`]'s way out: the previous ring cannot be continued, so the job's files are read from what they
+/// still hold, into a ring that starts past every offset the previous one can have told
+/// ([`kernel::cold_base`]): a reader is told one gap, and no offset goes back. Bytes may repeat after the gap;
+/// none the files still hold is lost. `Err`: not even that could be set up; the offset the job's output is
+/// lost from.
+fn restart_cold(
+    ctx: &Arc<Ctx>,
+    sp: &Spool,
+    retain: usize,
+) -> Result<(Ring, Tail, Journal, Times), u64> {
     crate::log_warn!(
         "a job's journal is missing or does not agree with its chunks; its output restarts with a gap dir={}",
         sp.dir().display()
     );
+    let dir = sp.access();
+    let skew = Journal::skew(&dir).unwrap_or_else(|| {
+        crate::log_error!("cannot read a job's offset skew dir={}", sp.dir().display());
+        0
+    });
+    // Append-only, and punched without shrinking: at least what was ever read of each.
+    let cap = kernel::OFFSET_MAX / 4;
+    let len =
+        ["out", "err"].map(|n| std::fs::metadata(dir.join(n)).map_or(0, |m| m.len().min(cap)));
+    let base_at = |at: [u64; 2]| kernel::cold_base(at[0], at[1], len[0], len[1], skew.min(cap));
+    let tail = Tail::open(&ctx.tails, sp, Start::Data).map_err(|_| base_at(len))?;
+    let at = tail.offsets();
+    let base = base_at(at);
+    let fail = |e: std::io::Error| {
+        crate::log_error!(
+            "cannot restart a job's output dir={}: {e}",
+            sp.dir().display()
+        );
+        base
+    };
+    // The old journal goes before anything changes: a crash from here on finds none, and comes back here.
+    Journal::remove(&dir).map_err(fail)?;
     let mark = sp.dir().file_name().and_then(|n| n.to_str());
     crate::spool::remove_tree(&sp.ring_dir(), mark.unwrap_or("-"));
-    let tail = Tail::open(&ctx.tails, sp, Start::Data).ok()?;
-    let journal = Journal::create(&sp.access(), sp.guard(), tail.offsets(), Vec::new(), 0).ok()?;
-    let ring = Ring::new(retain, sp.ring_dir(), ctx.ring_layout())
-        .holding(sp.guard())
-        .kept();
-    // The ring starts empty at offset 0: no recorded read names an offset it holds.
-    let times = Times::load(&sp.access(), sp.guard(), 0).ok()?;
-    Some((ring, tail, journal, times))
+    Journal::set_skew(&dir, base.saturating_sub(at[0].saturating_add(at[1]))).map_err(fail)?;
+    let journal = Journal::resume(&dir, sp.guard(), at, Vec::new(), 0).map_err(fail)?;
+    let ring = Ring::cold(
+        retain,
+        sp.ring_dir(),
+        base,
+        at.map(|o| o == 0),
+        ctx.ring_layout(),
+    )
+    .holding(sp.guard());
+    // No recorded read names an offset the new ring holds.
+    let times = Times::load(&dir, sp.guard(), 0);
+    Ok((ring, tail, journal, times))
 }
 
 fn saved_pgid(e: &Entry) -> i32 {

@@ -25,6 +25,7 @@ pub(crate) use kernel::RANGES_MAX;
 const _: () = assert!(kernel::CHUNK == FRAME_MAX && kernel::CHUNK == 8 * kernel::CHUNK_BITS);
 
 /// How the bytes of a stream end, for [`Ring::before`]: no byte, a byte that is not a newline (or unknown), a newline.
+const _: () = assert!(execd_jobs::COLD_STEP == FRAME_MAX as u64);
 const NONE: u8 = 0;
 const MID: u8 = 1;
 const NL: u8 = 2;
@@ -222,6 +223,26 @@ impl Ring {
     pub fn kept(mut self) -> Self {
         self.keep = true;
         self
+    }
+
+    /// The ring of a restart that cannot continue the previous one: nothing held, its first byte at `base`
+    /// (a chunk boundary past every offset ever told, [`execd_jobs::cold_base`]), so every reader is told one
+    /// gap. `whole`, per stream: the first byte it will be given begins a line. It is recorded as how the
+    /// chunk before `base` ends, so this ring and the ones recovered from it answer the same.
+    pub fn cold(retain: usize, dir: PathBuf, base: u64, whole: [bool; 2], prefer: Layout) -> Self {
+        let mut ring = Self::new(retain, dir, prefer).kept();
+        if base == 0 {
+            return ring;
+        }
+        ring.made = spool::make_job_dir(&ring.dir).is_ok();
+        if ring.made {
+            let ends = whole.map(|w| if w { NL } else { MID });
+            ring.record_ends(base / FRAME_MAX as u64 - 1, ends);
+            ring.ends_file = None;
+        }
+        ring.base = base;
+        ring.recovered();
+        ring
     }
 
     /// A ring over the chunks a previous execd left in `dir`, in the layout they are in: one file
