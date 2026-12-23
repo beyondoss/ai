@@ -711,6 +711,20 @@ pub fn in_span(k: &Key, floor: &Key, ceil: Option<Key>) -> (r: bool)
     }
 }
 
+/// `r` is where a read since `ns` begins, `i` being the first entry at or after `ns` (or the count).
+pub open spec fn index_first(s: Seq<(u64, u64)>, ns: u64, i: int, r: u64) -> bool {
+    &&& 0 <= i <= s.len()
+    &&& forall|j: int| 0 <= j < i ==> (#[trigger] s[j]).1 < ns
+    &&& i < s.len() ==> s[i].1 >= ns
+    &&& r == (if i == s.len() {
+        u64::MAX
+    } else if i == 0 {
+        0u64
+    } else {
+        s[i].0
+    })
+}
+
 /// LG25: where in a run's output a read `since` a time begins, from its time index: the offset of the first
 /// entry at or after `ns`. Every byte before it was read before `ns`, so none of it is scanned. 0 when the first
 /// entry is already at or after `ns` (nothing is skipped), `u64::MAX` when none is (only the run's end can be).
@@ -718,15 +732,7 @@ pub fn index_from(entries: &[(u64, u64)], ns: u64) -> (r: u64)
     requires
         index_wf(entries@),
     ensures
-        exists|i: int|
-            0 <= i <= entries@.len() && (forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).1 < ns) && (i
-                < entries@.len() ==> entries@[i].1 >= ns) && r == (if i == entries@.len() {
-                u64::MAX
-            } else if i == 0 {
-                0u64
-            } else {
-                entries@[i].0
-            }),
+        exists|i: int| #[trigger] index_first(entries@, ns, i, r),
 {
     let mut i: usize = 0;
     while i < entries.len() && entries[i].1 < ns
@@ -737,16 +743,18 @@ pub fn index_from(entries: &[(u64, u64)], ns: u64) -> (r: u64)
     {
         i += 1;
     }
-    if cfg!(feature = "mut_since_jumps_too_far") && i + 1 < entries.len() {
+    if cfg!(feature = "mut_since_jumps_too_far") && i < entries.len() && i + 1 < entries.len() {
         return entries[i + 1].0;
     }
-    if i == entries.len() {
+    let r = if i == entries.len() {
         u64::MAX
     } else if i == 0 {
         0
     } else {
         entries[i].0
-    }
+    };
+    assert(index_first(entries@, ns, i as int, r));
+    r
 }
 
 // ---------------------------------------------------------------------------------------------

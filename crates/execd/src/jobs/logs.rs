@@ -803,9 +803,9 @@ impl Src {
             drop(out);
             tokio::task::yield_now().await;
         }
-        for s in 0..2 {
-            if w.stream[s] {
-                self.below[s] = from[s];
+        for ((below, from), want) in self.below.iter_mut().zip(from).zip(w.stream) {
+            if want {
+                *below = from;
             }
         }
         self.at = (0..2)
