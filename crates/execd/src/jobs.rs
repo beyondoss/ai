@@ -4410,6 +4410,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             pipes_lost |= saved.is_none();
         }
         let gone = gone && saved.is_none();
+        // A lost job whose row names no spool: what it wrote is not known.
+        pipes_lost |=
+            !tombstoned && saved.is_none() && kernel::loses_unsaid(how, &state, e.spool.is_some());
         // A running job takes its share once it is in the table.
         let runs = !state.ended();
         // A row from before the stamps has only its seconds.

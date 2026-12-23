@@ -415,6 +415,13 @@ async fn a_keyed_start_claimed_and_never_saved_is_lost_and_its_retry_never_spawn
     assert_eq!(l["jobs"][0]["id"], "lost", "{l}");
     assert_eq!(l["jobs"][0]["state"], "ended");
     assert_eq!(l["jobs"][0]["code"], -1);
+    // Its command may have run: its output is a gap of unknown size, never a clean, empty end.
+    let out = job(a, json!({"op":"read","scope":"s","id":"lost","offset":0})).await;
+    assert_eq!(
+        (&out["end"], &out["data"]),
+        (&json!(1), &json!("")),
+        "{out}"
+    );
     // The retry is answered by it, however often it comes, and nothing runs.
     for _ in 0..2 {
         let (s, v) = start(a, "lost", Some("intent"), &sc, json!({})).await;

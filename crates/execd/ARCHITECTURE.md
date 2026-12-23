@@ -988,6 +988,8 @@ process, and the group number may be an unrelated group's, so a different boot's
 A job's spool follows the table: every job `recover` brings back, running or restored ended (a job lost at a memory-loss wake,
 `-1`, included), keeps it (`keeps_spool`; red under `mut_lost_job_drops_output`), so its output is read like any ended job's until
 the retention drops it; only a dropped job's spool is swept (`Spool::retain`).
+A job that comes back lost and whose row names no spool (a keyed start's claim, saved before the row that names one) may
+have run and written, so its reader is told a gap of unknown size (`loses_unsaid`; red under `mut_claim_says_nothing_lost`).
 
 A file that is there and **cannot be read** stops the start with an error: read as empty, every job it names would be killed as
 nobody's and its output deleted. A file or a log that names another version also stops the start and changes nothing: another execd wrote it (a change of
