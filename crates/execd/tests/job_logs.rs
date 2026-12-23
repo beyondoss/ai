@@ -1,6 +1,6 @@
 //! What a job's output needs to be read as a log (ADR 0005, T1a), driven through the real binary: a job's `name`
-//! and `run`, its own `retain_bytes`, the last run of a name kept until the next, and the time index in its spool
-//! (written with the ring's own writes, surviving a restart of execd). The decisions are `execd_jobs::logs`
+//! and `run`, its own `retain_bytes`, the last run of a name kept until the next, and a line's time across
+//! a restart of execd. The decisions are `execd_jobs::logs`
 //! (Verus; `crates/execd-jobs/tests/logs.rs` holds each `mut_*` red); each test here names the feature that turns
 //! it red:
 //!
@@ -13,7 +13,6 @@
 mod support;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -415,125 +414,58 @@ async fn a_start_that_fails_leaves_the_run_before_it_the_last() {
     kill(a, "web3").await;
 }
 
-/// The spool directory of the job whose mark is `mark`, under the jobs directory.
-fn spool_of(jobs: &Path, mark: &str) -> PathBuf {
-    for e in std::fs::read_dir(jobs).unwrap().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with("execd-spool-") && e.path().join(mark).is_dir() {
-            return e.path().join(mark);
-        }
-    }
-    panic!("no spool for {mark} under {jobs:?}");
+/// The seconds into its day of an RFC 3339 UTC time.
+fn seconds(t: &str) -> f64 {
+    let of = |r: std::ops::Range<usize>| t[r].parse::<f64>().unwrap();
+    of(11..13) * 3600.0 + of(14..16) * 60.0 + t[17..t.len() - 1].parse::<f64>().unwrap()
 }
 
-/// The records of a job's `times` file: (ring offset, unix ns).
-fn times_of(spool: &Path) -> Vec<(u64, u64)> {
-    std::fs::read(spool.join("times"))
-        .unwrap_or_default()
-        .chunks_exact(16)
-        .map(|r| {
-            (
-                u64::from_le_bytes(r[..8].try_into().unwrap()),
-                u64::from_le_bytes(r[8..].try_into().unwrap()),
-            )
+/// The `t` of each line of the scope `s`.
+async fn times(a: SocketAddr) -> Vec<(String, String)> {
+    let r = op(a, json!({ "op": "logs", "scope": "s" })).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.frames()
+        .iter()
+        .filter(|f| f["type"] == "line")
+        .map(|f| {
+            let of = |k: &str| f[k].as_str().unwrap().to_string();
+            (of("line"), of("t"))
         })
         .collect()
 }
 
-fn now_ns() -> u64 {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    )
-    .unwrap()
-}
-
-fn sorted(t: &[(u64, u64)]) -> bool {
-    t.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
-}
-
-/// LG4, LG5: the tail records (offset, unix ns) for what it reads, in the job's spool, in order, and a restart
-/// of execd (a crash, with the job writing through it) keeps what was there and continues it in order. The
-/// decisions behind it (`mut_index_offsets_not_strict`, `mut_index_time_may_decrease`,
-/// `mut_index_load_keeps_past_end`) are red in `crates/execd-jobs/tests/logs.rs` and in Verus; this is the
-/// file, written and read back through the real binary.
+/// A line's `t` is when execd read it: two short lines 300 ms apart have times that far apart, and a restart of
+/// execd gives every line the `t` it had. Red under `mut_index_sparse_from_start`.
 #[tokio::test]
-async fn the_time_index_is_written_with_the_output_and_survives_a_restart() {
-    let root = tempfile::tempdir().unwrap();
-    let state = root.path().join("state");
-    let jobs = root.path().join("jobs");
-    std::fs::create_dir(&jobs).unwrap();
-    let flag = root.path().join("go");
-    let settings = [
-        ("EXECD_STATE_DIR", state.to_str().unwrap()),
-        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
-    ];
+async fn a_lines_time_survives_a_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let settings = [("EXECD_STATE_DIR", state.path().to_str().unwrap())];
     let mut first = Execd::start(&settings, &[]);
     let a1 = addr(&first);
-    // A line every 20 ms; after the flag, 60 more.
-    let script = format!(
-        "i=0; while [ $i -lt 25 ]; do echo before-$i; i=$((i+1)); sleep 0.02; done; \
-         while [ ! -e {} ]; do sleep 0.05; done; i=0; while [ $i -lt 60 ]; do echo after-$i; i=$((i+1)); sleep 0.02; done; exec sleep 300",
-        flag.display()
-    );
-    let t0 = now_ns();
-    let r = start_with(a1, "t", &script, json!({ "name": "timed" })).await;
-    let mark = r.json()["mark"].as_str().unwrap().to_string();
-    // Wait for the first lines to be indexed.
-    let spool = spool_of(&jobs, &mark);
+    let r = start_with(
+        a1,
+        "t",
+        "echo a-line-of-20-bytes; sleep 0.3; echo b-line-of-20-bytes; exec sleep 300",
+        json!({}),
+    )
+    .await;
+    assert_eq!(r.status, 200);
     let deadline = Instant::now() + Duration::from_secs(10);
     let before = loop {
-        let t = times_of(&spool);
-        if t.len() >= 5 {
+        let t = times(a1).await;
+        if t.len() == 2 {
             break t;
         }
-        assert!(Instant::now() < deadline, "no index: {t:?}");
+        assert!(Instant::now() < deadline, "no second line: {t:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert!(sorted(&before), "{before:?}");
-    assert_eq!(before[0].0, 0, "the first read starts at offset 0");
-    let t1 = now_ns();
-    assert!(
-        before.iter().all(|e| e.1 >= t0 && e.1 <= t1),
-        "a time outside the run: {before:?} not in {t0}..{t1}"
-    );
-    // The reads are a line apart: roughly one per 20 ms, never one per byte.
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let all_before = times_of(&spool);
-    assert!(
-        all_before.len() >= 10 && all_before.len() <= 40,
-        "{}",
-        all_before.len()
-    );
+    // Under the 300 ms slept, by what delivering the first line may have cost.
+    let apart = (seconds(&before[1].1) - seconds(&before[0].1)).rem_euclid(86_400.0);
+    assert!((0.25..10.0).contains(&apart), "{apart} s apart: {before:?}");
     first.child.kill().unwrap();
     first.child.wait().unwrap();
-    std::fs::write(&flag, b"").unwrap();
-    // The job writes while no execd runs.
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let second = Execd::start(&settings, &[]);
     let a2 = addr(&second);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let after = loop {
-        let t = times_of(&spool);
-        let r = row(a2, "t").await;
-        if t.len() > all_before.len() + 3
-            && r.is_some_and(|r| r["outputEnd"].as_u64().unwrap() > 300)
-        {
-            break t;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no index after the restart: {t:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert!(sorted(&after), "{after:?}");
-    // What was recorded before is still there, entry for entry.
-    assert_eq!(&after[..all_before.len()], &all_before[..]);
-    // And the entries are inside the output the job has.
-    let end = row(a2, "t").await.unwrap()["outputEnd"].as_u64().unwrap();
-    assert!(after.iter().all(|e| e.0 < end), "{after:?} past {end}");
+    assert_eq!(times(a2).await, before);
     kill(a2, "t").await;
 }

@@ -6,12 +6,13 @@
 
 use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
-    INDEX_GAP_NS, Key, LINE, LOADED_MAX, NameStart, STARTED, TAIL_BYTES, answer_more, by_mark,
-    context_keeps, context_step, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span,
-    index_cover, index_from, index_load, index_push, item_time, log_stamp, mark_advance,
-    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
-    page_ceil, page_cuts, page_holds, page_reads, retain_admit, rewind_owes, search_stops,
-    tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes, window_owes,
+    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LOADED_MAX, NameStart,
+    STARTED, TAIL_BYTES, answer_more, by_mark, context_keeps, context_step, cursor_lists,
+    cursor_resume, demoted_by, gap_cuts, given, in_span, index_cover, index_from, index_load,
+    index_push, item_time, log_stamp, mark_advance, mark_raise, mark_restore, mark_take, may_omit,
+    merge_lt, name_start, older_page, over_budget, page_ceil, page_cuts, page_holds, page_reads,
+    retain_admit, rewind_owes, search_stops, tail_holds, tail_reads, tail_start, time_ceil,
+    time_floor, vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -82,11 +83,11 @@ fn the_index_stays_sorted_whatever_is_offered() {
     assert!(!index_push(&mut e, 64, 500));
     // Within the gap: shares the last entry.
     assert!(!index_push(&mut e, 64, 1_000 + INDEX_GAP_NS - 1));
-    // Exactly the gap on: taken (the liveness half).
-    assert!(index_push(&mut e, 64, 1_000 + INDEX_GAP_NS));
-    assert!(index_push(&mut e, 65, 1_000 + 2 * INDEX_GAP_NS));
-    assert!(!index_push(&mut e, 65, 1_000 + 9 * INDEX_GAP_NS));
-    assert!(!index_push(&mut e, 10, 1_000 + 9 * INDEX_GAP_NS));
+    // Exactly the gap on: taken, however few the bytes (the liveness half; `mut_index_sparse_from_start`).
+    assert!(index_push(&mut e, 1, 1_000 + INDEX_GAP_NS));
+    assert!(index_push(&mut e, 2, 1_000 + 2 * INDEX_GAP_NS));
+    assert!(!index_push(&mut e, 2, 1_000 + 9 * INDEX_GAP_NS));
+    assert!(!index_push(&mut e, 1, 1_000 + 9 * INDEX_GAP_NS));
     assert_eq!(e.len(), 3);
     assert!(sorted(&e));
     // A pseudo-random walk: sorted at every step.
@@ -99,6 +100,46 @@ fn the_index_stays_sorted_whatever_is_offered() {
         index_push(&mut e, x % 5000, (x >> 20) % 50_000_000);
         assert!(sorted(&e), "{e:?}");
     }
+}
+
+/// `mut_index_every_gap`, `mut_index_forgets_the_second`: a program printing two bytes every millisecond keeps
+/// its index under the bound, a full index still times a slow trickle, and every read is indexed again once
+/// eviction has emptied it.
+#[test]
+fn a_full_index_takes_fewer_entries_until_it_is_trimmed() {
+    let window = (8 << 20) + (64 << 10);
+    let step = 64 << 10;
+    let bound = INDEX_DENSE as u64 + (window + step) / INDEX_BYTES + 1;
+    let mut e = Vec::new();
+    for i in 0..6_000_000u64 {
+        index_push(&mut e, 2 * i, i * INDEX_GAP_NS);
+        if (2 * i).is_multiple_of(step) {
+            let k = index_cover(&e, (2 * i).saturating_sub(window));
+            e.drain(..k);
+            assert!(e.len() as u64 <= bound, "{} entries at read {i}", e.len());
+        }
+    }
+    assert!(e.len() >= INDEX_DENSE);
+    let (off, t) = e[e.len() - 1];
+    assert!(!index_push(
+        &mut e,
+        off + INDEX_BYTES - 1,
+        t + INDEX_WAIT_NS - 1
+    ));
+    assert!(index_push(&mut e, off + 1, t + INDEX_WAIT_NS));
+    let (off, t) = e[e.len() - 1];
+    assert!(index_push(&mut e, off + INDEX_BYTES, t + INDEX_GAP_NS));
+    let (off, t) = e[e.len() - 1];
+    let k = index_cover(&e, off);
+    e.drain(..k);
+    assert!(index_push(&mut e, off + 1, t + INDEX_GAP_NS));
+}
+
+/// `mut_index_load_thins`: a restart keeps every record the running server kept, however close together.
+#[test]
+fn a_restart_keeps_every_record_of_a_sorted_index() {
+    let raw: Vec<(u64, u64)> = (0..100).map(|i| (i, 10 + i)).collect();
+    assert_eq!(index_load(&raw, 100), raw);
 }
 
 /// `mut_index_load_keeps_past_end`: a restart indexes only what the ring got back, in order, however the

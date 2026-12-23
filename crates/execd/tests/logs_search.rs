@@ -202,7 +202,13 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
         "{}",
         r.json()
     );
-    for p in [("context", "51"), ("contains", "a")] {
+    // Refused with no position to name: too long.
+    let long = "a".repeat(600);
+    for p in [
+        ("context", "51"),
+        ("contains", "a"),
+        ("query", long.as_str()),
+    ] {
         let r = fx.rest.call("GET", &url(&[p]), &[], b"").await;
         assert_error(&r, 400, "invalid_request");
     }

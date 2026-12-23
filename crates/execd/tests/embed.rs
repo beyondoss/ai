@@ -529,6 +529,57 @@ async fn activity_changed_fires_for_each_transition() {
     server.shutdown().await;
 }
 
+/// A kept job that prints is not activity: a host that lets idle machines sleep would never let one with a chatty
+/// server sleep.
+#[tokio::test]
+async fn a_kept_jobs_output_is_not_activity() {
+    let (server, dir) = start(|_| {}).await;
+    let addr = server.local_addr();
+    let count = dir.path().join("count");
+    let script = format!(
+        "i=0; while :; do i=$((i+1)); echo line $i; echo $i > {}; sleep 0.05; done",
+        count.display()
+    );
+    let start = job_req(
+        json!({ "op": "start", "scope": "s", "id": "j", "hold": false, "label": "" }),
+        Some(("sh", &["-c", &script])),
+    );
+    assert_eq!(post(addr, &[], &start).await.status, 200);
+    let printed = || {
+        std::fs::read_to_string(&count)
+            .ok()
+            .and_then(|n| n.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    until("the first lines", || {
+        printed() >= 5 && server.activity().in_flight == 0
+    })
+    .await;
+    let mut rx = server.activity_changed();
+    rx.mark_unchanged();
+    let mut output = server
+        .logs(execd::LogsQuery {
+            scope: Some("s".into()),
+            follow: true,
+            ..execd::LogsQuery::default()
+        })
+        .unwrap();
+    let last = format!("line {}\"", printed() + 20);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // A follower is still woken by every line.
+        while let Some(batch) = output.recv().await {
+            if String::from_utf8_lossy(&batch).contains(&last) {
+                return;
+            }
+        }
+        panic!("the follow ended");
+    })
+    .await
+    .expect("the follower saw the lines");
+    assert!(!rx.has_changed().unwrap(), "output moved the activity view");
+    server.shutdown().await;
+}
+
 /// A host that lets idle machines sleep reads each kept terminal from `activity()`: its group, its
 /// slave's device number, whether anyone is attached, and the job's members (its group plus the marked
 /// processes that left it, the set `kill` signals).

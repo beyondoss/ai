@@ -10,7 +10,7 @@
 //!
 //! **Order of writes.** A read's entry is written *before* the ring takes its bytes and the journal its piece,
 //! so every byte on disk anywhere (a chunk, the journal) has its entry on disk, or is covered by the entry
-//! before it (a read within a millisecond of the last shares its entry). A crash between the entry and the
+//! before it (a read soon after the last may share its entry, [`index_push`]). A crash between the entry and the
 //! bytes leaves an entry the ring did not get back; [`Times::load`] cuts it.
 //!
 //! **What is decided where.** Whether a read takes an entry, and that the index stays sorted (offsets strictly
@@ -93,7 +93,15 @@ impl Times {
     /// A restarted job's: what the file held, sorted and cut at `end` (the ring's end after its recovery), written
     /// back so the file is what the index is (a stale tail or a torn record would misorder what is appended
     /// after it).
-    pub fn load(dir: &Path, hold: Arc<OwnedFd>, end: u64) -> io::Result<Self> {
+    ///
+    /// It never fails: an index costs a line its time, and no failure of it may cost a line. A file that
+    /// cannot be read or written back is removed and the times are lost ([`Times::stopped`]).
+    pub fn load(dir: &Path, hold: Arc<OwnedFd>, end: u64) -> Self {
+        let gone = |entries: Vec<(u64, u64)>| Self {
+            entries,
+            lost: true,
+            ..Self::memory()
+        };
         let raw: Vec<(u64, u64)> = match fs::read(dir.join(FILE)) {
             Ok(bytes) => bytes
                 .chunks_exact(RECORD)
@@ -106,15 +114,23 @@ impl Times {
                 .collect(),
             // A refused write takes the file away ([`Disk::fail`]): these times are lost, and stay so (no file
             // is made again).
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    lost: true,
-                    ..Self::memory()
-                });
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return gone(Vec::new()),
+            Err(e) => {
+                crate::log_warn!("cannot read a job's time index; its lines' times are lost: {e}");
+                unlink(&dir.join(FILE));
+                return gone(Vec::new());
             }
-            Err(e) => return Err(e),
         };
-        Self::at(dir, hold, &index_load(&raw, end))
+        let entries = index_load(&raw, end);
+        Self::at(dir, hold, &entries).unwrap_or_else(|e| {
+            crate::log_warn!(
+                "cannot write a job's time index back; its lines keep their times until the next restart: {e}"
+            );
+            // Short of what is read from here on, the old file would time those lines earlier, unsaid.
+            unlink(&dir.join("times.new"));
+            unlink(&dir.join(FILE));
+            gone(entries)
+        })
     }
 
     fn at(dir: &Path, hold: Arc<OwnedFd>, entries: &[(u64, u64)]) -> io::Result<Self> {
@@ -226,15 +242,20 @@ impl Disk {
             self.stopped = true;
             // A file short of the index would time later lines earlier after a restart, unsaid: it goes, and
             // its absence says so. An unlink needs no space.
-            let file = self.dir.join(FILE);
-            if let Err(e) = fault::io(At::TimesUnlink, Who::Path(&file), || fs::remove_file(&file))
-            {
-                crate::log_error!("cannot remove a job's short time index: {e}");
-            }
+            unlink(&self.dir.join(FILE));
             crate::log_warn!(
                 "cannot write a job's time index ({what}); its lines read after a restart take the last recorded time: {e}"
             );
         }
+    }
+}
+
+/// Remove a short or unreadable index, or a rewrite's leftover.
+fn unlink(file: &Path) {
+    if let Err(e) = fault::io(At::TimesUnlink, Who::Path(file), || fs::remove_file(file))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        crate::log_error!("cannot remove a job's short time index: {e}");
     }
 }
 
@@ -296,81 +317,7 @@ mod tests {
             .collect()
     }
 
-    /// A line's time is the read that delivered its first byte; reads within a millisecond share an entry.
-    #[test]
-    fn a_lines_time_is_the_read_that_delivered_its_first_byte() {
-        let (_b, _j, sp) = spool();
-        let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
-        t.record(0, 10 * MS);
-        t.record(100, 10 * MS + 1);
-        t.record(200, 20 * MS);
-        t.record(300, 40 * MS);
-        assert_eq!(t.entries(), &[(0, 10 * MS), (200, 20 * MS), (300, 40 * MS)]);
-        assert_eq!(t.time_at(0), Some(10 * MS));
-        assert_eq!(t.time_at(150), Some(10 * MS));
-        assert_eq!(t.time_at(200), Some(20 * MS));
-        assert_eq!(t.time_at(299), Some(20 * MS));
-        assert_eq!(t.time_at(10_000), Some(40 * MS));
-        assert_eq!(Times::memory().time_at(5), None);
-    }
-
-    /// The file is the index: a restart reads back what was recorded, and what is recorded after it is in order
-    /// with it, so a second restart reads all of it (X1 to X3 for the index).
-    #[test]
-    fn a_restart_reads_back_the_index_and_continues_it() {
-        let (_b, _j, sp) = spool();
-        let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
-        for i in 0..50u64 {
-            t.record(i * 100, (i + 1) * 10 * MS);
-        }
-        let before = t.entries().to_vec();
-        assert_eq!(file(&sp), before);
-        drop(t);
-        let mut t = Times::load(&sp.access(), sp.guard(), 5000).unwrap();
-        assert_eq!(t.entries(), before);
-        // The clock after the restart is later; offsets continue.
-        t.record(5000, 1_000 * MS);
-        t.record(5100, 1_000 * MS + 5);
-        t.record(5200, 1_002 * MS);
-        drop(t);
-        let t = Times::load(&sp.access(), sp.guard(), 6000).unwrap();
-        assert_eq!(t.entries().len(), 52);
-        assert_eq!(t.time_at(5150), Some(1_000 * MS));
-        assert_eq!(t.time_at(5200), Some(1_002 * MS));
-        assert!(
-            t.entries()
-                .windows(2)
-                .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
-        );
-    }
-
-    /// An entry whose bytes the ring did not get back is cut, and so is a torn record, and the file is rewritten
-    /// so what is appended after it stays in order.
-    #[test]
-    fn a_restart_cuts_what_the_ring_did_not_get_back() {
-        let (_b, _j, sp) = spool();
-        let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
-        for i in 0..10u64 {
-            t.record(i * 100, (i + 1) * 10 * MS);
-        }
-        drop(t);
-        // A torn record at the end.
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(sp.access().join(FILE))
-            .unwrap();
-        f.write_all(&[7; 9]).unwrap();
-        drop(f);
-        let mut t = Times::load(&sp.access(), sp.guard(), 450).unwrap();
-        assert_eq!(t.entries().len(), 5);
-        assert_eq!(file(&sp), t.entries());
-        t.record(450, 500 * MS);
-        drop(t);
-        let t = Times::load(&sp.access(), sp.guard(), 10_000).unwrap();
-        assert_eq!(t.entries().len(), 6);
-        assert_eq!(t.time_at(450), Some(500 * MS));
-    }
-
+    // In here because the file's fold cannot be seen from outside.
     /// The index follows the ring's window: entries below the base go (all but the covering one), and the file
     /// is folded when it is much larger than the index.
     #[test]
@@ -378,37 +325,26 @@ mod tests {
         let (_b, _j, sp) = spool();
         let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
         for i in 0..2000u64 {
-            t.record(i * 10, (i + 1) * 2 * MS);
+            t.record(i * 100, (i + 1) * 2 * MS);
         }
         assert_eq!(t.entries().len(), 2000);
         assert_eq!(file(&sp).len(), 2000);
-        t.trim(10_005);
-        // The entry at 10_000 covers the base.
-        assert_eq!(t.entries()[0].0, 10_000);
+        t.trim(100_050);
+        // The entry at 100_000 covers the base.
+        assert_eq!(t.entries()[0].0, 100_000);
         assert_eq!(t.entries().len(), 1000);
-        assert_eq!(t.time_at(10_005), Some(1001 * 2 * MS));
+        assert_eq!(t.time_at(100_050), Some(1001 * 2 * MS));
         // 1000 records for an index of 1000: no fold yet; once the window has moved on, the file folds.
         assert_eq!(file(&sp).len(), 2000);
-        t.trim(19_900);
+        t.trim(199_000);
         assert_eq!(t.entries().len(), 10);
         assert_eq!(file(&sp), t.entries());
         // Appending after a fold goes to the new file.
-        t.record(20_000, 5000 * MS);
+        t.record(200_000, 5000 * MS);
         assert_eq!(file(&sp).len(), 11);
     }
 
-    /// A job whose output was dropped keeps nothing.
-    #[test]
-    fn dropped_output_drops_its_index() {
-        let (_b, _j, sp) = spool();
-        let mut t = Times::create(&sp.access(), sp.guard()).unwrap();
-        t.record(0, MS);
-        t.drop_all();
-        t.record(10, 5 * MS);
-        assert_eq!(t.time_at(10), Some(5 * MS));
-        assert_eq!(file(&sp), vec![(0, MS)]);
-    }
-
+    // In here because no client can tell: the flag only changes which runs a cursor names.
     /// A job whose index the disk refused is known as such after every restart, not only the first.
     #[test]
     fn a_refused_index_stays_known_across_restarts() {
@@ -423,11 +359,7 @@ mod tests {
         t.lost = true;
         drop(t);
         for _ in 0..2 {
-            assert!(
-                Times::load(&sp.access(), sp.guard(), 100)
-                    .unwrap()
-                    .stopped()
-            );
+            assert!(Times::load(&sp.access(), sp.guard(), 100).stopped());
         }
     }
 }
