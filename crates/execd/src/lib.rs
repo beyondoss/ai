@@ -734,7 +734,7 @@ pub struct LogsQuery {
     pub cursor: Option<String>,
     /// At most this many lines.
     pub limit: Option<u64>,
-    /// The newest this many lines (1 to 10000; fewer if their text passes 4 MiB), then a cursor that continues
+    /// The newest this many lines (1 to 10000; fewer if their text passes 1 MiB), then a cursor that continues
     /// after them. Not with `cursor` or `limit`.
     pub tail: Option<u64>,
     /// Only entries from this time, included: `30s`, `10m`, `2h`, `7d` ago, or RFC 3339.
@@ -751,9 +751,12 @@ pub struct LogsQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsError {
     pub status: u16,
-    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters.
+    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters;
+    /// `invalid_query`, a `query` that is not one.
     pub code: Option<&'static str>,
     pub message: String,
+    /// Where in the `query` the mistake is, as a count of characters from 0, when that is certain.
+    pub at: Option<usize>,
 }
 
 impl std::fmt::Display for LogsError {

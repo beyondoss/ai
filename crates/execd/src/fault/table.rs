@@ -110,6 +110,7 @@ points! {
     SearchBudget "search.budget" KNOB Blocking "rest/fsops.rs: `<bytes>:<entries>`, or `off`";
     LogsBudget "logs.budget" KNOB Blocking "jobs/logs/turn.rs: how long one answer of a log search reads, in ms";
     LogsWait "logs.wait" KNOB Blocking "jobs/logs/turn.rs: how long a log search waits for its turn, in ms";
+    LogsPool "logs.pool" KNOB Blocking "jobs/logs/turn.rs: the bytes all log reads share to load output with";
     LogsChunk "logs.chunk" STEP Async "jobs/logs/scan.rs: a search holds the turn and is about to read on";
     LedgerForceFold "ledger.force_fold" KNOB Blocking "ledger.rs: fold at this write, whatever the log's size";
     UploadChunk "upload.chunk_steps" KNOB Blocking "rest/archive/journal.rs: how many apply steps a run takes";

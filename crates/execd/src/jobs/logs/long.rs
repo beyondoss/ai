@@ -4,7 +4,7 @@
 use super::super::output::{Guard, Output};
 use super::super::*;
 use super::lines::{PART_MAX, pieces};
-use super::source::CHUNK;
+use super::source::{CHUNK, bounds};
 use execd_jobs::logs::{LINE_MAX, LineIs, line_is};
 use logs_query::summarize;
 use tokio::sync::Mutex;
@@ -49,6 +49,7 @@ struct Whole {
 }
 
 /// Judge the line of stream `s` that begins at `line`. `keep` is the query, over the line's time and its text.
+/// `Err`: output still held could not be read.
 pub(super) async fn judge(
     mut out: Guard,
     cell: &JobCell,
@@ -56,33 +57,43 @@ pub(super) async fn judge(
     line: u64,
     time: impl Fn(&Output) -> u64,
     keep: impl FnOnce(u64, &[u8]) -> bool,
-) -> (Guard, Judged) {
-    let shared = locked(cell).output.clone();
-    let one = ONE.lock().await;
+) -> Result<(Guard, Judged), ()> {
+    // The turn is never waited for with the output held: that job writes on while another's long line is judged.
+    // So whoever has the turn may wait for any output.
+    let one = match ONE.try_lock() {
+        Ok(one) => one,
+        Err(_) => {
+            let shared = locked(cell).output.clone();
+            drop(out);
+            let one = ONE.lock().await;
+            out = shared.lock_owned().await;
+            one
+        }
+    };
     let mut whole = Whole {
         text: Vec::with_capacity(usize::try_from(LINE_MAX).unwrap_or(0) + CHUNK),
         ended: false,
-        lost: line < out.ring.base,
+        lost: line < out.first(),
     };
     let mut at = line;
-    let held = loop {
+    loop {
         if whole.lost || whole.ended || whole.text.len() as u64 > LINE_MAX {
-            break Some(out);
+            break;
         }
-        if at >= out.ring.end() {
+        if at >= out.past() {
             let j = locked(cell);
-            whole.ended = j.k.ended() && at >= j.out_end;
+            whole.ended = j.k.ended() && at >= bounds(&j).1;
             drop(j);
-            break Some(out);
+            break;
         }
-        let Some((guard, (from, data, ranges))) = output::read(out, at, CHUNK).await else {
-            whole.lost = true;
-            break None;
+        let Some((guard, Ok((from, data, ranges)))) = output::read_checked(out, at, CHUNK).await
+        else {
+            return Err(());
         };
         out = guard;
         if from != at || data.is_empty() {
             whole.lost = true;
-            break Some(out);
+            break;
         }
         at = from + data.len() as u64;
         pieces(from, data, &ranges, |stream, _, piece| {
@@ -96,7 +107,7 @@ pub(super) async fn judge(
                 .extend_from_slice(&piece[..end.unwrap_or(piece.len())]);
         });
         tokio::task::yield_now().await;
-    };
+    }
     let len = whole.text.len() as u64;
     let is = if whole.lost {
         LineIs::TooLong
@@ -109,25 +120,20 @@ pub(super) async fn judge(
         unsearched: true,
         level: None,
     };
-    let judged = match (is, &held) {
-        (LineIs::Unfinished, _) => Judged::Unfinished { len },
-        (LineIs::Whole, Some(out)) => {
+    let judged = match is {
+        LineIs::Unfinished => Judged::Unfinished { len },
+        LineIs::Whole => {
             let said = summarize(&whole.text);
             let verdict = Verdict {
                 line,
-                matched: keep(time(out), &whole.text),
+                matched: keep(time(&out), &whole.text),
                 unsearched: false,
                 level: said.level.filter(|l| l.len() <= LEVEL_MAX),
             };
             Judged::Line(verdict, said.message.filter(|m| m.len() <= PART_MAX))
         }
-        _ => Judged::Line(unsearched(line), None),
+        LineIs::TooLong => Judged::Line(unsearched(line), None),
     };
     drop((whole, one));
-    // Taken again only once the turn to judge is let go of: whoever holds this lock may be waiting for it.
-    let out = match held {
-        Some(out) => out,
-        None => shared.lock_owned().await,
-    };
-    (out, judged)
+    Ok((out, judged))
 }

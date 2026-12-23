@@ -1619,7 +1619,11 @@
   "errors": [
     {
       "query": "status:>=",
-      "error": "expected a value after `status:>=`"
+      "error": "expected a value after `status:>=` at character 10"
+    },
+    {
+      "query": "a status:< ",
+      "error": "expected a value after `status:<` at character 11"
     },
     {
       "query": "status:",
@@ -1719,7 +1723,7 @@
     },
     {
       "query": "é status:>=",
-      "error": "expected a value after `status:>=`"
+      "error": "expected a value after `status:>=` at character 12"
     },
     {
       "query": "a b OR c",
@@ -1771,7 +1775,7 @@
     },
     {
       "query": "job:>=",
-      "error": "expected a value after `job:>=`"
+      "error": "expected a value after `job:>=` at character 7"
     },
     {
       "query": "job:[1 TO z]",
@@ -1779,11 +1783,11 @@
     },
     {
       "query": "stream:>=",
-      "error": "expected a value after `stream:>=`"
+      "error": "expected a value after `stream:>=` at character 10"
     },
     {
       "query": "message:>=",
-      "error": "expected a value after `message:>=`"
+      "error": "expected a value after `message:>=` at character 11"
     },
     {
       "query": "run:[1 TO x]",

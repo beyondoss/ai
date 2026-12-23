@@ -1,15 +1,16 @@
 //! `GET /v1/logs` (DESIGN.md "Logs"): the RPC's `logs` op, answered as one JSON document, or with `follow=true`
 //! as the op's own NDJSON stream.
 //!
-//! There is one reader: [`crate::jobs`]'s `logs` op (`jobs/logs.rs`). This handler turns the query into the
-//! request the RPC would have read, runs it through [`crate::jobs::serve`], and gathers the frames it streams
-//! into `{entries, cursor, more}`, `entries` being the frames in the order they came. The order, the filters, the
-//! cursor and what an entry says are the RPC's; nothing is decided here beyond the bounds of one document.
+//! There is one reader: the `logs` op's (`jobs/logs.rs`). This handler turns the query into its
+//! [`crate::LogsQuery`] and is one of its sinks ([`Answer`]): a [`Page`] writes each entry into the document as
+//! the reader gives it. The order, the filters, the cursor and what an entry says are the reader's; nothing is
+//! decided here beyond the bounds of one document.
 //!
-//! **The cursor** is the RPC's: the cursor frame after a batch names exactly what the batch gave, so an entry
-//! that arrived after the last cursor frame is dropped, never returned, and the next read from `cursor` gives it
-//! (no gap, no duplicate). `more`
-//! is true when the answer stopped at `limit` or at [`MAX_BYTES`]: read again from `cursor`.
+//! **The cursor** is the reader's: the commit after a batch names exactly what the batch gave, so an entry given
+//! after the last commit is dropped, never returned, and the next read from `cursor` gives it (no gap, no
+//! duplicate). A read the disk refused is `500`, and the cursor it was asked with still reads. `more`
+//! is true when the answer is not all there is: it stopped at `limit` or at [`MAX_BYTES`], the reader's commit said
+//! so (a search out of time, a tail cut at its bytes), or another search held the turn part way through.
 //!
 //! `follow_ms` is a long poll: it is the same read, and only when that has nothing to give does it wait, up to
 //! that long, for an entry to come, and then read again. So a poll that is behind answers as a read without it.
@@ -26,13 +27,16 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::mpsc;
 
-use serde_json::{Value, json};
-
-use super::jobs::{Answer, answer, bare, json_ok, rpc};
+use super::jobs::json_bytes_ok;
 use super::{ApiError, Call, Op, Query};
-use crate::http::{Body, Request, Resp};
-use crate::jobs::logs::turn;
+use crate::LogsQuery;
+use crate::http::{self, Resp};
+use crate::jobs::logs::{
+    Answer, BUSY_WHY, Commit, Entry, Failure, NOT_GRANTED, Order, Reader, drive, open, refused,
+    stream, turn,
+};
 
 /// Lines of a read that names no place to read from.
 const DEFAULT_TAIL: u64 = 100;
@@ -42,13 +46,13 @@ const MAX_LIMIT: u64 = 10_000;
 /// The longest `follow_ms`: under every idle limit of a connection (`execd_wire::HEARTBEAT_MS` is its beat).
 const MAX_FOLLOW_MS: u64 = 60_000;
 /// A document stops at the first cursor frame past this many bytes of entries.
-const MAX_BYTES: usize = 4 << 20;
+const MAX_BYTES: usize = 1 << 20;
 
 pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
-    match run(&call).await {
-        Ok(r) => r,
-        Err(e) => e.into_resp(),
-    }
+    let line = http::Line::new("job", "true");
+    let resp = run(&call).await.unwrap_or_else(ApiError::into_resp);
+    line.done(resp.status().as_u16(), "answered");
+    resp
 }
 
 /// The query string with a `+` in `query` read as the space a form sends it for (`curl --data-urlencode`).
@@ -73,12 +77,8 @@ fn number(q: &Query, key: &str) -> Result<Option<u64>, ApiError> {
         .transpose()
 }
 
-/// What the RPC refused, in the REST error shape: its sentence is the message.
-fn refusal(status: u16, doc: &Value) -> ApiError {
-    let message = doc
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("the logs read was refused");
+/// What the reader refused at the open, in the REST error shape: its sentence is the message.
+fn refusal(status: u16, message: &str) -> ApiError {
     match status {
         400 => ApiError::invalid_request(message),
         403 => ApiError::new(403, "forbidden", message),
@@ -91,11 +91,34 @@ fn refusal(status: u16, doc: &Value) -> ApiError {
     }
 }
 
-/// The frames a read has committed (a cursor frame followed them), or still waiting for theirs.
-#[derive(Default)]
-struct Frames {
-    entries: Vec<Value>,
-    bytes: usize,
+/// The reader of `query`, or its refusal.
+fn reader(call: &Call, query: LogsQuery) -> Result<Reader, ApiError> {
+    open(&call.ctx, query, false).map_err(|e| match refused(&e) {
+        Some(r) => super::jobs::api(r),
+        None => refusal(e.status, &e.message),
+    })
+}
+
+/// The error a read that could not go on is.
+fn ended(f: Failure) -> ApiError {
+    match f {
+        Failure::Refused(why) => ApiError::new(409, "conflict", why),
+        Failure::Busy => ApiError::new(503, turn::BUSY, BUSY_WHY).retry_after(1),
+        Failure::Read(why) => ApiError::new(500, "internal_error", why),
+    }
+}
+
+/// Run a read into `out` on a task of its own, to its end or until this request is dropped.
+async fn gather<A: Answer>(
+    reader: Reader,
+    follow: bool,
+    out: impl FnOnce(mpsc::Sender<Bytes>) -> A,
+) -> Result<A, ApiError> {
+    // Its receiver lives as long as this request: the reader stops when it goes.
+    let (caller, _here) = mpsc::channel(1);
+    tokio::spawn(drive(reader, follow, None, out(caller)))
+        .await
+        .map_err(|_| ApiError::new(500, "internal_error", "the logs read failed"))
 }
 
 async fn run(call: &Call) -> Result<Resp, ApiError> {
@@ -167,7 +190,26 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "`all_scopes` reads every scope: it takes no `scope`",
         ));
     }
-    // The op refuses the read unless it is granted. Asked once, from this request's own headers, as for the RPC.
+    let text = |k: &str| q.get(k).map(str::to_owned);
+    let number_of = |k: &str| number(&q, k);
+    let query = LogsQuery {
+        scope: (!all_scopes).then(|| q.get("scope").unwrap_or("").to_owned()),
+        names: jobs.clone(),
+        run: number_of("run")?,
+        stream: text("stream"),
+        query: text("query"),
+        context: number_of("context")?,
+        follow,
+        cursor: text("cursor"),
+        // A tail, a page back and a stream have no default limit; one that is given goes to the reader, which
+        // refuses the pairs it does not take.
+        limit: ((tail.is_none() && !page && !follow) || q.get("limit").is_some()).then_some(limit),
+        tail,
+        since: text("since"),
+        until: text("until"),
+        before: text("before"),
+    };
+    // Asked once, from this request's own headers, as for the RPC.
     let granted = all_scopes
         && (cfg!(feature = "mut_rest_logs_grants_all")
             || call
@@ -176,42 +218,13 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 .log_grant
                 .as_ref()
                 .is_some_and(|grant| grant(&call.parts.headers)));
-    let base = || {
-        let mut base = bare();
-        base.log_granted = granted;
-        base
-    };
-    let mut job = json!({
-        "op": "logs",
-        "scope": q.get("scope").unwrap_or(""),
-        "follow": follow,
-        "all_scopes": all_scopes,
-    });
-    // A tail, a page back and a stream have no default limit; one that is given goes to the op, which refuses
-    // the pairs it does not take.
-    if (tail.is_none() && !page && !follow) || q.get("limit").is_some() {
-        job["limit"] = json!(limit);
-    }
-    if let Some(n) = tail {
-        job["tail"] = json!(n);
-    }
-    if !jobs.is_empty() {
-        job["names"] = json!(jobs);
-    }
-    for key in [
-        "run", "stream", "query", "context", "cursor", "since", "until", "before",
-    ] {
-        let Some(v) = q.get(key) else { continue };
-        job[key] = if key == "run" || key == "context" {
-            json!(number(&q, key)?)
-        } else {
-            json!(v)
-        };
+    if all_scopes && !granted {
+        return Err(refusal(403, NOT_GRANTED));
     }
     if follow {
-        let mut stream = base();
-        stream.hold = call.hold.clone();
-        return op(call, stream, job).await;
+        let reader = reader(call, query)?;
+        let beat = http::beat_of(&call.parts.headers, call.ctx.opts.heartbeat);
+        return Ok(stream(reader, true, call.hold.clone(), beat));
     }
     // A read with no `cursor` also says what is older.
     let sent = q.get("cursor").filter(|c| !c.is_empty());
@@ -220,52 +233,35 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         tail: tail.is_some() || page,
         limit: (tail.is_none() && !page).then_some(limit),
     };
-    let mut doc = read(op(call, base(), job.clone()).await?, asked).await?;
-    if follow_ms > 0 && doc.entries.is_empty() && !doc.more {
-        job["follow"] = json!(true);
-        job["cursor"] = json!(doc.cursor);
-        if let Some(j) = job.as_object_mut() {
-            j.remove("tail");
-        }
+    let mut doc = read(reader(call, query.clone())?, asked).await?;
+    if follow_ms > 0 && doc.entries.len() == ROOM && !doc.more {
+        let mut poll = LogsQuery {
+            follow: true,
+            cursor: doc.cursor.clone(),
+            tail: None,
+            ..query
+        };
         let wait = Duration::from_millis(follow_ms);
-        let coming = op(call, base(), job.clone()).await?;
-        let woke = tokio::time::timeout(wait, has_entry(coming)).await;
-        if let Ok(entry) = woke
-            && entry?
+        let coming = gather(reader(call, poll.clone())?, true, Waiter::new);
+        if let Ok(woke) = tokio::time::timeout(wait, coming).await
+            && woke?.entry()?
         {
-            job["follow"] = json!(false);
-            job["limit"] = json!(limit);
+            poll.follow = false;
+            poll.limit = Some(limit);
             let asked = Asked {
                 cursor: doc.cursor.as_deref(),
                 tail: false,
                 limit: Some(limit),
             };
-            let next = read(op(call, base(), job).await?, asked).await?;
+            let next = read(reader(call, poll)?, asked).await?;
             doc = Document {
                 before: doc.before,
                 ..next
             };
         }
     }
-    let mut body = json!({
-        "entries": doc.entries,
-        "cursor": doc.cursor,
-        "more": doc.more,
-    });
     // A read on from a cursor scrolls forward: it has no `before`.
-    if sent.is_none() {
-        body["before"] = doc.before;
-    }
-    Ok(json_ok(200, &body))
-}
-
-/// Run one `logs` request: the op's stream of frames, or what it refused.
-async fn op(call: &Call, base: Request, job: Value) -> Result<Resp, ApiError> {
-    match answer(rpc(call, base, job).await) {
-        Answer::Stream(resp) => Ok(resp),
-        Answer::Refused(r) => Err(super::jobs::api(r)),
-        Answer::Doc(status, doc) => Err(refusal(status, &doc)),
-    }
+    Ok(json_bytes_ok(200, doc.body(sent.is_none())))
 }
 
 /// What one document is read with.
@@ -278,127 +274,229 @@ struct Asked<'a> {
 }
 
 struct Document {
-    entries: Vec<Value>,
+    /// [`ROOM`] bytes, then the entries' JSON, each followed by a comma.
+    entries: Vec<u8>,
     cursor: Option<String>,
-    before: Value,
+    before: Option<String>,
     more: bool,
 }
 
-/// The next frame of the op's stream that is not the heartbeat's `{}`, and its size.
-struct Stream {
-    rx: tokio::sync::mpsc::Receiver<Bytes>,
-    buf: Vec<u8>,
-}
+/// Kept free before the entries for what goes in front of them, so that the body is the entries where they are.
+const ROOM: usize = 4 << 10;
 
-impl Stream {
-    fn new(resp: Resp) -> Result<Self, ApiError> {
-        let Body::Stream(rx) = resp.into_body() else {
-            return Err(ApiError::new(500, "internal_error", "unexpected body"));
-        };
-        Ok(Self {
-            rx,
-            buf: Vec::new(),
-        })
-    }
-
-    async fn next(&mut self) -> Result<Option<(Value, usize)>, ApiError> {
-        loop {
-            if let Some(nl) = memchr::memchr(b'\n', &self.buf) {
-                let raw: Vec<u8> = self.buf.drain(..=nl).collect();
-                let frame = serde_json::from_slice(&raw).map_err(|_| {
-                    ApiError::new(
-                        500,
-                        "internal_error",
-                        "the logs op sent a frame that is not JSON",
-                    )
-                })?;
-                return Ok(Some((frame, raw.len())));
+impl Document {
+    /// `{"before"?,"cursor","entries","more"}`, around the entries as they were written.
+    fn body(self, with_before: bool) -> Bytes {
+        let mut head = Vec::with_capacity(ROOM);
+        head.push(b'{');
+        // Writing to memory does not fail.
+        if with_before {
+            head.extend_from_slice(b"\"before\":");
+            let _ = serde_json::to_writer(&mut head, &self.before);
+            head.push(b',');
+        }
+        head.extend_from_slice(b"\"cursor\":");
+        let _ = serde_json::to_writer(&mut head, &self.cursor);
+        head.extend_from_slice(b",\"entries\":[");
+        let mut out = self.entries;
+        if out.len() > ROOM && out.ends_with(b",") {
+            out.pop();
+        }
+        out.extend_from_slice(b"],\"more\":");
+        out.extend_from_slice(if self.more { b"true}" } else { b"false}" });
+        // Tokens longer than the room are not expected; they cost a copy, not the answer.
+        let start = match ROOM.checked_sub(head.len()) {
+            Some(start) => {
+                out[start..ROOM].copy_from_slice(&head);
+                start
             }
-            let Some(chunk) = self.rx.recv().await else {
-                return Ok(None);
-            };
-            self.buf.extend_from_slice(&chunk);
-        }
+            None => {
+                out.splice(..ROOM, head);
+                0
+            }
+        };
+        Bytes::from(out).slice(start..)
     }
 }
 
-/// An `error` frame's sentence, and whether it is that another search holds the turn.
-fn error(frame: &Value) -> Option<(&str, bool)> {
-    let why = frame.get("error").and_then(Value::as_str)?;
-    let busy = frame.get("code").and_then(Value::as_str) == Some(turn::BUSY);
-    Some((why, busy))
+/// The sink of one document: the entries a commit followed, and those still waiting for theirs.
+struct Page {
+    caller: mpsc::Sender<Bytes>,
+    entries: Vec<u8>,
+    /// How much of `entries` is committed, and how much the reader has been told was taken.
+    committed: usize,
+    handed: usize,
+    lines: u64,
+    pending_lines: u64,
+    cursor: Option<String>,
+    before: Option<String>,
+    more: bool,
+    /// The first commit ends a tail or a page, however big.
+    tailing: bool,
+    /// No more is wanted.
+    full: bool,
+    /// Another search held the turn.
+    busy: bool,
+    failed: Option<Failure>,
 }
 
-/// Wait for a follow to have an entry to give (`true`) or to end with none. A search that got no turn counts:
-/// the read after it says so.
-async fn has_entry(resp: Resp) -> Result<bool, ApiError> {
-    let mut stream = Stream::new(resp)?;
-    while let Some((frame, _)) = stream.next().await? {
-        match error(&frame) {
-            Some((why, false)) => return Err(ApiError::new(409, "conflict", why)),
-            Some((_, true)) => return Ok(true),
-            None if frame.get("type").is_some() => return Ok(true),
-            None => {}
+impl Answer for Page {
+    fn entry(&mut self, e: &Entry<'_>) {
+        e.write(Order::Document, &mut self.entries);
+        self.entries.push(b',');
+        self.pending_lines += u64::from(e.kind == "line");
+    }
+
+    fn commit(&mut self, c: Commit) {
+        if let Some(cursor) = c.cursor {
+            self.cursor = Some(cursor);
+        }
+        if let Some(before) = c.before {
+            self.before = before;
+        }
+        self.more |= c.more;
+        self.committed = self.entries.len();
+        self.lines += std::mem::take(&mut self.pending_lines);
+        if !std::mem::take(&mut self.tailing) && self.committed - ROOM >= MAX_BYTES {
+            (self.more, self.full) = (true, true);
         }
     }
-    Ok(false)
+
+    fn fail(&mut self, f: Failure) {
+        match f {
+            Failure::Busy => self.busy = true,
+            f => self.failed = Some(f),
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.entries.len() - self.handed
+    }
+
+    async fn hand(&mut self, _: bool) -> Result<(), crate::exec::Cut> {
+        self.handed = self.entries.len();
+        if self.full {
+            return Err(crate::exec::Cut::Gone);
+        }
+        Ok(())
+    }
+
+    fn caller(&self) -> mpsc::Sender<Bytes> {
+        self.caller.clone()
+    }
+
+    // A document is never a follow.
+    async fn quiet(&mut self) -> Result<(), crate::exec::Cut> {
+        std::future::pending().await
+    }
+
+    fn beat(&mut self) {}
 }
 
 /// Gather a read that does not follow into one document.
-async fn read(resp: Resp, asked: Asked<'_>) -> Result<Document, ApiError> {
-    let mut stream = Stream::new(resp)?;
-    let (mut done, mut pending) = (Frames::default(), Frames::default());
-    let mut cursor = asked.cursor.map(str::to_owned);
-    let mut more = false;
-    let mut before = Value::Null;
-    let mut tailing = asked.tail;
-    while let Some((frame, len)) = stream.next().await? {
-        if let Some((why, busy)) = error(&frame) {
-            if !busy {
-                return Err(ApiError::new(409, "conflict", why));
-            }
-            // With nothing to give, say why; else give what was read, and that there is more.
-            if done.entries.is_empty() && before.is_null() {
-                return Err(ApiError::new(503, turn::BUSY, why).retry_after(1));
-            }
-            more = true;
-            break;
-        }
-        // A frame that commits what came before it: a cursor, or a page back's `before`.
-        if frame.get("cursor").is_some() || frame.get("before").is_some() {
-            if let Some(c) = frame.get("cursor").and_then(Value::as_str) {
-                cursor = Some(c.to_owned());
-            }
-            if let Some(b) = frame.get("before") {
-                before = b.clone();
-            }
-            more |= frame.get("more").is_some();
-            done.entries.append(&mut pending.entries);
-            done.bytes += pending.bytes;
-            pending.bytes = 0;
-            if !std::mem::take(&mut tailing) && done.bytes >= MAX_BYTES {
-                more = true;
-                break;
-            }
-        } else if frame.get("type").is_some() {
-            pending.bytes += len;
-            pending.entries.push(frame);
-        }
+async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
+    let page = gather(reader, false, |caller| Page {
+        caller,
+        entries: vec![0; ROOM],
+        committed: ROOM,
+        handed: ROOM,
+        lines: 0,
+        pending_lines: 0,
+        cursor: asked.cursor.map(str::to_owned),
+        before: None,
+        more: false,
+        tailing: asked.tail,
+        full: false,
+        busy: false,
+        failed: None,
+    })
+    .await?;
+    if let Some(f) = page.failed {
+        return Err(ended(f));
     }
-    // The stream ended with frames no cursor followed: the op broke its contract.
-    if !more && !pending.entries.is_empty() {
+    let mut more = page.more;
+    let mut entries = page.entries;
+    if page.busy {
+        // With nothing to give, say why; else give what was read, and that there is more.
+        if page.committed == ROOM && page.before.is_none() {
+            return Err(ended(Failure::Busy));
+        }
+        more = true;
+    }
+    // Entries no commit followed: the reader broke its contract.
+    if !more && entries.len() > page.committed {
         return Err(ApiError::new(
             500,
             "internal_error",
             "the logs op ended without a cursor for its last frames",
         ));
     }
-    let lines = done.entries.iter().filter(|e| e["type"] == "line").count() as u64;
-    more |= asked.limit.is_some_and(|limit| lines >= limit);
+    entries.truncate(page.committed);
+    more |= asked.limit.is_some_and(|limit| page.lines >= limit);
     Ok(Document {
-        entries: done.entries,
-        cursor,
-        before,
+        entries,
+        cursor: page.cursor,
+        before: page.before,
         more,
     })
+}
+
+/// The sink of a long poll: whether there is an entry to give.
+struct Waiter {
+    caller: mpsc::Sender<Bytes>,
+    seen: bool,
+    failed: Option<Failure>,
+}
+
+impl Waiter {
+    fn new(caller: mpsc::Sender<Bytes>) -> Self {
+        Self {
+            caller,
+            seen: false,
+            failed: None,
+        }
+    }
+
+    /// `true`: there is an entry. A search that got no turn counts: the read after it says so.
+    fn entry(self) -> Result<bool, ApiError> {
+        match self.failed {
+            Some(Failure::Busy) => Ok(true),
+            Some(f) if !self.seen => Err(ended(f)),
+            _ => Ok(self.seen),
+        }
+    }
+}
+
+impl Answer for Waiter {
+    fn entry(&mut self, _: &Entry<'_>) {
+        self.seen = true;
+    }
+
+    fn commit(&mut self, _: Commit) {}
+
+    fn fail(&mut self, f: Failure) {
+        self.failed = Some(f);
+    }
+
+    // Something to hand over is what ends the wait.
+    fn held(&self) -> usize {
+        usize::from(self.seen)
+    }
+
+    async fn hand(&mut self, _: bool) -> Result<(), crate::exec::Cut> {
+        if self.seen {
+            return Err(crate::exec::Cut::Gone);
+        }
+        Ok(())
+    }
+
+    fn caller(&self) -> mpsc::Sender<Bytes> {
+        self.caller.clone()
+    }
+
+    async fn quiet(&mut self) -> Result<(), crate::exec::Cut> {
+        std::future::pending().await
+    }
+
+    fn beat(&mut self) {}
 }

@@ -467,7 +467,7 @@ write a job's times to disk (a full disk) and was then restarted, a cursor may g
 skips it.
 
 `tail=N` (1 to 10000) answers the newest N lines, the entries among them (up to now), and a cursor after them: the first
-read of a log view. With fewer than N lines it is everything kept. It gives at most 4 MiB of line text; when that cuts
+read of a log view. With fewer than N lines it is everything kept. It gives at most 1 MiB of line text; when that cuts
 it short, `more` is true. It takes neither `cursor` nor `limit`.
 
 ```sh
@@ -519,13 +519,18 @@ c -G "$H/v1/logs" -d scope=s --data-urlencode 'query=level:>=warn status:>=500 -
 
 A word or `"phrase"` is found anywhere in the line, any case. `field:value` reads a JSON line's field (`level:error`,
 `status:>=500`, `user.plan:pro`, `duration_ms:[500 TO *]`), `/regex/` matches as written, a space or `AND` is both,
-`OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A mistake is `400` with what was expected:
-`missing keyword TO at character 11`, the character named where it is known. A JSON line's entry also says its `level` and `message`.
+`OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A query that is not one, or is over 512 bytes, is `400 invalid_query` with what was
+expected: `missing keyword TO at character 11`, the character (counted from 1) named where it is known. The error object
+then also has `at`, the same place counted from 0 in Unicode characters of the query as sent; it is absent when the
+place is not certain. A JSON line's entry also says its `level` and `message`.
 
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
 matched whole, and all its parts are given or none; its `level` is on every part and its `message` (up to 64 KiB) on
 the first. While it is still being written a search gives none of it. A line over 1 MiB is not searched: its parts are
 given whatever you ask, each with `"unsearched":true`.
+
+Output that is still kept but cannot be read from disk is `500 internal_error` (on the stream, an `error` frame with
+`code: read_failed`), never a `gap`: the same `cursor` reads it once the disk answers.
 
 Searches run one at a time in a sandbox: another waits its turn, and one that waited too long is `503 search_busy`
 (send it again). A search stops when its caller leaves.
@@ -537,7 +542,7 @@ answers the matches it found, `more: true` and `before`: give it back to search 
 `context=N` (at most 50) adds the N lines before and after each match, of the same run and stream; windows merge and a
 line comes once. Matching lines say `"match": true`. A line before a match can be older than entries already given, and
 comes with its own `t`. `context_cut: true` on a match says the lines before it were over 256 KiB and fewer are given.
-With `context`, `limit` counts every line and `tail` counts matches; a tail over 8 MiB answers `more: true`, and its
+With `context`, `limit` counts every line and `tail` counts matches; a tail over 1 MiB answers `more: true`, and its
 `cursor` gives the rest.
 
 `all_scopes=true` (no `scope`) reads every scope's jobs, each entry carrying its `scope`. It is `403` unless the
@@ -740,6 +745,7 @@ Every code, what it means, and what to do. The status is fixed per code.
 | status | code                               | meaning                                                                                                                          | do                                                              |
 | ------ | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | 400    | `invalid_request`                  | malformed JSON, a wrong type, a bad number or header, `kept:false`, an out-of-range `limit`                                      | fix the request; the `message` names the member                 |
+| 400    | `invalid_query`                    | a logs `query` that is not one, or is over 512 bytes; `at` says where when certain                                               | fix the query                                                   |
 | 400    | `unknown_field`                    | a JSON member execd does not know                                                                                                | remove or correct it                                            |
 | 400    | `invalid_job_id`                   | the `id` is not 1 to 64 characters of `[0-9a-z_-]`                                                                               | pick another id                                                 |
 | 400    | `invalid_idempotency_key`          | the key is empty or over 128 bytes                                                                                               | send a shorter key                                              |

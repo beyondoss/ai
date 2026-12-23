@@ -24,7 +24,8 @@ pub(super) struct Ln {
     pub(super) start: u64,
     /// Where the line it is a part of begins.
     pub(super) line: u64,
-    /// What a part of a long line says; `None`: the line is this one part, which says for itself.
+    /// What a part of a long line says, or what the query read of a line of one part; `None`: the line is this one
+    /// part, which says for itself. Boxed: most have none, and many wait.
     pub(super) said: Option<Box<Said>>,
     pub(super) ns: u64,
     pub(super) partial: bool,

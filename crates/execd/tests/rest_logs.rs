@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
-use support::rest::{Rest, assert_error};
+use support::points::Points;
+use support::rest::{Rest, assert_error, assert_error_with};
 
 async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
     let r = post(
@@ -388,8 +389,8 @@ async fn a_tail_past_the_byte_cap_keeps_the_newest_lines_and_says_so() {
     ended(a, "s", &["web"]).await;
     let doc = get(&rest, "scope=s&tail=100").await;
     let got = numbers(&lines_of(&doc), "web#");
-    // 60 000 bytes and a few of number: 69 fit in 4 MiB, and their JSON is past the cap of a page.
-    assert_eq!(got, (32..=100).collect::<Vec<_>>());
+    // 60 000 bytes and a few of number: 17 fit in 1 MiB.
+    assert_eq!(got, (84..=100).collect::<Vec<_>>());
     assert_eq!(doc["more"], true);
     assert!(doc["before"].is_string(), "{}", doc["cursor"]);
     let r = rest
@@ -428,7 +429,7 @@ async fn p5_paging_back_from_the_newest_while_a_program_prints() {
         assert!(Instant::now() < deadline, "{doc}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let mut got = numbers(&lines_of(&first), "web#");
+    let mut got = numbers(&lines_of(&first), "web");
     assert_eq!(got.len(), 100);
     let mut started = of(&first, "started").len();
     let mut before = first["before"].clone();
@@ -540,6 +541,99 @@ async fn follow_streams_entries_cursors_and_heartbeats() {
     assert_eq!(stream.status, 200);
     let first = stream.next(Duration::from_secs(20)).await.expect("open");
     assert!(first["cursor"].is_string(), "nothing given again: {first}");
+}
+
+/// A read the disk refused ends the answer with an error and loses nothing: the cursor still reads what it did
+/// before, and no gap is told for bytes that are still there.
+#[tokio::test]
+async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(a, None);
+    start_in(a, "s", "web", &counted("web", 20_000, false)).await;
+    ended(a, "s", &["web"]).await;
+    let first = get(&rest, "scope=s&since=1h&limit=100").await;
+    assert_eq!(
+        numbers(&lines_of(&first), "web"),
+        (1..=100).collect::<Vec<_>>()
+    );
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = format!("scope=s&limit=100&cursor={cursor}");
+
+    points.fail("ring.read", nix::libc::EIO);
+    let on = format!("/v1/logs?{next}");
+    assert_error(
+        &rest.call("GET", &on, &[], b"").await,
+        500,
+        "internal_error",
+    );
+    // Every way of reading says so, the newest lines and a time range too.
+    for q in [
+        "scope=s&tail=10000",
+        "scope=s&since=1h",
+        "scope=s&query=web&since=1h",
+    ] {
+        let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
+        assert_error(&r, 500, "internal_error");
+    }
+    // The op's stream ends on the error, with no entry and no cursor past what could not be read.
+    let job = json!({ "op": "logs", "scope": "s", "cursor": cursor });
+    let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+    let frames: Vec<Value> = r
+        .body
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["code"], "read_failed", "{frames:?}");
+
+    points.pass_new("ring.read");
+    let again = get(&rest, &next).await;
+    assert!(of(&again, "gap").is_empty(), "{again}");
+    assert_eq!(
+        numbers(&lines_of(&again), "web"),
+        (101..=200).collect::<Vec<_>>()
+    );
+}
+
+/// A query that is refused is `invalid_query`, with `at` (from 0, in characters of the query as sent) where the
+/// place is certain: on a read, a follow's open and the op. A bad parameter that is not the query stays
+/// `invalid_request`.
+#[tokio::test]
+async fn a_refused_query_says_it_is_the_query_and_where() {
+    let (_execd, rest, a) = rig();
+    let long = "a".repeat(513);
+    let cases = [
+        ("status%3A%3E%3D", "status:>=", Some(9)),
+        ("%C3%A9%20status%3A%3E%3D", "\u{e9} status:>=", Some(11)),
+        ("a%20AND", "a AND", None),
+        (long.as_str(), long.as_str(), None),
+    ];
+    for (sent, query, at) in cases {
+        for path in [
+            format!("/v1/logs?query={sent}"),
+            format!("/v1/logs?follow=true&query={sent}"),
+        ] {
+            let r = rest.call("GET", &path, &[], b"").await;
+            match at {
+                Some(at) => assert_error_with(&r, 400, "invalid_query", &[("at", json!(at))]),
+                None => assert_error(&r, 400, "invalid_query"),
+            }
+        }
+        let job = json!({ "op": "logs", "scope": "", "query": query });
+        let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+        let body = r.json();
+        assert_eq!(
+            (r.status, body["code"].as_str(), body["at"].as_u64()),
+            (400, Some("invalid_query"), at),
+            "{body}"
+        );
+        assert!(body["error"].is_string(), "{body}");
+    }
+    let r = rest.call("GET", "/v1/logs?limit=0", &[], b"").await;
+    assert_error(&r, 400, "invalid_request");
 }
 
 /// Wait until the job has written `end` bytes.
