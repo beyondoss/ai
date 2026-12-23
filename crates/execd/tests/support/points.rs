@@ -253,6 +253,14 @@ impl Points {
         }
     }
 
+    /// Those held at `point` go, and the next to arrive is held.
+    pub fn step(&self, point: &str) {
+        let held = locked(&self.state).held.remove(point).unwrap_or_default();
+        for to in held {
+            say(to, "go");
+        }
+    }
+
     /// Every rule gone, everything held let go.
     pub fn clear(&self) {
         let held: Vec<UnixStream> = {

@@ -3,14 +3,13 @@
 //! Bounded: [`MAX_FIELDS`] names, [`MAX_VALUES`] distinct values each, none over [`VALUE_BYTES`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
-
-use serde_json::{Map, Value};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::eval::Scalar;
-use crate::level::{LEVEL_KEYS, Level};
-use crate::record::{Meta, any_at, clean, decoded, level_of, message_of, named};
+use crate::level::{LEVEL_KEYS, Level, MESSAGE_KEYS};
+use crate::record::{Meta, clean, decoded};
 use crate::tree::{Item, Node, Read, Tree};
 
 pub const MAX_FIELDS: usize = 200;
@@ -21,53 +20,44 @@ pub const TOP: usize = 10;
 /// Keys a line's JSON cannot be searched under: these names mean something else.
 const TAKEN: [&str; 6] = ["job", "run", "stream", "timestamp", "level", "message"];
 
-/// Cut `s` to at most `max` bytes; whether it was cut.
-pub(crate) fn truncate(s: &mut String, max: usize) -> bool {
-    if s.len() <= max {
-        return false;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    true
-}
-
-/// A line's values by name, for counting.
+/// A line a chart counts: its facts, and what of its object was read, borrowed from the line and from `Tree`.
 pub(crate) struct Doc<'a> {
-    text: Cow<'a, str>,
+    text: &'a str,
     meta: Meta<'a>,
-    map: Option<Map<String, Value>>,
-    /// The line's text was not read; its `level`, when known.
+    json: Option<(Read<'a>, &'a [Node])>,
+    /// A line too long to read: the level known of it, and nothing else of its text.
     unread: Option<Option<&'a str>>,
 }
 
 impl<'a> Doc<'a> {
-    /// `names`: the fields that will be asked of it, with the keys a `level` and a `message` are taken from.
-    pub(crate) fn new(line: &'a [u8], meta: &Meta<'a>, names: &[String]) -> Doc<'a> {
-        let text = clean(line);
-        let map = named(&text, names);
+    /// `text` is the cleaned line. `names`: the members of its object to read; `None` to read none.
+    pub(crate) fn new(
+        text: &'a str,
+        meta: &Meta<'a>,
+        tree: &'a mut Tree,
+        names: Option<&[String]>,
+    ) -> Doc<'a> {
+        let json = names.and_then(|names| tree.read_only(text, Some(names)));
         Doc {
             text,
             meta: *meta,
-            map,
+            json,
             unread: None,
         }
     }
 
-    /// A line known by its facts and `level` only: it has no `message` or other field.
     pub(crate) fn unread(meta: &Meta<'a>, level: Option<&'a str>) -> Doc<'a> {
         Doc {
-            text: Cow::Borrowed(""),
+            text: "",
             meta: *meta,
-            map: None,
+            json: None,
             unread: Some(level),
         }
     }
 
-    fn scalar<T>(&self, name: &str, pick: impl Fn(&Scalar<'_>) -> Option<T>) -> Option<T> {
-        let text = |s: &str| pick(&Scalar::Text(Cow::Borrowed(s)));
+    /// What `pick` takes from the first value named `name` that it takes anything from.
+    fn scalar<T>(&self, name: &str, mut pick: impl FnMut(&Scalar<'_>) -> Option<T>) -> Option<T> {
+        let mut text = |s: &str| pick(&Scalar::Text(Cow::Borrowed(s)));
         match name {
             "job" => text(self.meta.job),
             "stream" => text(self.meta.stream),
@@ -75,20 +65,37 @@ impl<'a> Doc<'a> {
             "timestamp" => pick(&Scalar::Time(self.meta.time_ms)),
             "level" => match self.unread {
                 Some(level) => text(level?),
-                None => text(&level_of(self.map.as_ref()?)?),
+                None => {
+                    let (line, object) = self.json?;
+                    text(&level(line, object)?)
+                }
             },
             "message" if self.unread.is_some() => None,
-            "message" => match &self.map {
-                Some(map) => text(&message_of(map)?),
-                None => text(&self.text),
+            "message" => match self.json {
+                Some((line, object)) => text(&message(line, object)?),
+                None => text(self.text),
             },
             _ => {
+                let (line, object) = self.json?;
                 let mut found = None;
                 // The first value that is one: not inside an array, not null, not an object.
-                let map = self.map.as_ref()?;
-                any_at(map, name, &mut |v| {
-                    if !matches!(v, Value::Null) {
-                        found = pick(&Scalar::of(v));
+                any_at(line, object, name, &mut |item| {
+                    let number = match item {
+                        Item::Text(span) => {
+                            found = pick(&Scalar::Text(decoded(line.str(span))));
+                            None
+                        }
+                        Item::Bool(b) => {
+                            found = pick(&Scalar::Bool(b));
+                            None
+                        }
+                        Item::Unsigned(n) => Some(serde_json::Number::from(n)),
+                        Item::Signed(n) => Some(serde_json::Number::from(n)),
+                        Item::Float(n) => serde_json::Number::from_f64(n),
+                        Item::Null | Item::Array(..) | Item::Object(..) => None,
+                    };
+                    if let Some(n) = number {
+                        found = pick(&Scalar::Number(&n));
                     }
                     found.is_some()
                 });
@@ -97,13 +104,106 @@ impl<'a> Doc<'a> {
         }
     }
 
-    pub(crate) fn value(&self, name: &str) -> Option<String> {
-        self.scalar(name, |s| s.text().map(Cow::into_owned))
+    /// Give `look` the text of the value named `name`. Nothing is allocated: a string is lent from the line, and
+    /// a number is written into `number`.
+    pub(crate) fn value<R>(
+        &self,
+        name: &str,
+        number: &mut String,
+        look: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
+        let mut look = Some(look);
+        self.scalar(name, |scalar| {
+            number.clear();
+            let text = match scalar {
+                Scalar::Text(s) => s.as_ref(),
+                Scalar::Number(n) => {
+                    let _ = write!(number, "{n}");
+                    number.as_str()
+                }
+                Scalar::Run(n) => {
+                    let _ = write!(number, "{n}");
+                    number.as_str()
+                }
+                Scalar::Time(t) => {
+                    let _ = write!(number, "{t}");
+                    number.as_str()
+                }
+                Scalar::Bool(true) => "true",
+                Scalar::Bool(false) => "false",
+                Scalar::Null => "null",
+                Scalar::Object => return None,
+            };
+            look.take().map(|look| look(text))
+        })
     }
 
     pub(crate) fn number(&self, name: &str) -> Option<f64> {
         self.scalar(name, |s| s.number().map(|n| n.as_f64()))
     }
+}
+
+/// [`any_at`](crate::record::any_at) over a line read into a [`Tree`].
+fn any_at(line: Read<'_>, object: &[Node], name: &str, f: &mut dyn FnMut(Item) -> bool) -> bool {
+    if line
+        .member(object, name)
+        .is_some_and(|v| any_element(line, v, f))
+    {
+        return true;
+    }
+    name.match_indices('.').any(|(i, _)| {
+        line.member(object, &name[..i])
+            .is_some_and(|v| any_below(line, v, &name[i + 1..], f))
+    })
+}
+
+fn any_below(line: Read<'_>, v: Item, rest: &str, f: &mut dyn FnMut(Item) -> bool) -> bool {
+    match v {
+        Item::Object(from, to) => any_at(line, line.nodes(from, to), rest, f),
+        Item::Array(from, to) => line
+            .elements(from, to)
+            .iter()
+            .any(|&e| any_below(line, e, rest, f)),
+        _ => false,
+    }
+}
+
+fn any_element(line: Read<'_>, v: Item, f: &mut dyn FnMut(Item) -> bool) -> bool {
+    match v {
+        Item::Array(from, to) => line
+            .elements(from, to)
+            .iter()
+            .any(|&e| any_element(line, e, f)),
+        v => f(v),
+    }
+}
+
+/// [`message_of`](crate::record::message_of) over a line read into a [`Tree`].
+fn message<'a>(line: Read<'a>, object: &[Node]) -> Option<Cow<'a, str>> {
+    MESSAGE_KEYS.iter().find_map(|key| {
+        first_under(line, object, key, |item| match item {
+            Item::Text(span) => Some(decoded(line.str(span))),
+            _ => None,
+        })
+    })
+}
+
+/// What `pick` takes from the member `key`, or else from one object down where `key` is dotted.
+fn first_under<'a>(
+    line: Read<'a>,
+    object: &[Node],
+    key: &str,
+    pick: impl Fn(Item) -> Option<Cow<'a, str>>,
+) -> Option<Cow<'a, str>> {
+    line.member(object, key).and_then(&pick).or_else(|| {
+        key.match_indices('.').find_map(|(i, _)| {
+            let Item::Object(from, to) = line.member(object, &key[..i])? else {
+                return None;
+            };
+            line.member(line.nodes(from, to), &key[i + 1..])
+                .and_then(&pick)
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,13 +250,54 @@ pub struct Fields {
 struct Seen {
     kind: FieldType,
     count: u64,
-    values: HashMap<String, u64>,
+    values: Table<u64>,
     capped: bool,
+}
+
+/// A table by a short string or a few. The hash is cheap and not keyed: a table holds at most [`MAX_VALUES`],
+/// [`MAX_FIELDS`] or a chart's [`MAX_GROUPS`](crate::MAX_GROUPS) entries, so strings made to collide cost at most that many comparisons.
+pub(crate) type Table<V, K = String> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
+/// A multiply and a rotate for each eight bytes.
+#[derive(Default)]
+pub(crate) struct Quick(u64);
+
+impl Quick {
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.mix(u64::from_le_bytes(*word));
+        }
+        if !rest.is_empty() {
+            let word = rest.iter().rev().fold(0, |w, &b| w << 8 | u64::from(b));
+            self.mix(word);
+        }
+    }
+
+    fn write_u8(&mut self, byte: u8) {
+        self.mix(byte.into());
+    }
+
+    fn finish(&self) -> u64 {
+        // The high bits are the well mixed ones, and a table takes its place from the low ones.
+        self.0.rotate_left(26)
+    }
 }
 
 #[derive(Default)]
 pub struct FieldCatalog {
-    fields: BTreeMap<String, Seen>,
+    /// Each field's name and what is held of it, as first seen.
+    fields: Vec<(String, Seen)>,
+    /// Where in `fields` a name is.
+    places: Table<usize>,
+    /// The place after the last one counted: lines of a shape name their fields in one order.
+    next: usize,
     capped: bool,
     /// The line being counted, its field's name and its number as text: used again for the next line.
     tree: Tree,
@@ -165,6 +306,7 @@ pub struct FieldCatalog {
 }
 
 /// The `level` of an object, as [`level_of`](crate::record::level_of) takes it from the map.
+/// [`level_of`](crate::record::level_of) over a line read into a [`Tree`].
 fn level<'a>(line: Read<'a>, object: &[Node]) -> Option<Cow<'a, str>> {
     let word = |item| match item {
         Item::Text(span) => Some(Level::text(decoded(line.str(span)))),
@@ -172,17 +314,9 @@ fn level<'a>(line: Read<'a>, object: &[Node]) -> Option<Cow<'a, str>> {
         Item::Signed(n) => Some(Level::text(Cow::Owned(n.to_string()))),
         _ => None,
     };
-    LEVEL_KEYS.iter().find_map(|key| {
-        line.member(object, key).and_then(word).or_else(|| {
-            key.match_indices('.').find_map(|(i, _)| {
-                let Item::Object(from, to) = line.member(object, &key[..i])? else {
-                    return None;
-                };
-                line.member(line.nodes(from, to), &key[i + 1..])
-                    .and_then(word)
-            })
-        })
-    })
+    LEVEL_KEYS
+        .iter()
+        .find_map(|key| first_under(line, object, key, word))
 }
 
 impl FieldCatalog {
@@ -191,12 +325,16 @@ impl FieldCatalog {
         // Taken out while the line is counted: what is read from it is borrowed while `self` is written.
         let mut tree = std::mem::take(&mut self.tree);
         let mut path = std::mem::take(&mut self.path);
+        self.next = 0;
         if let Some((read, object)) = tree.read(&text) {
             if let Some(level) = level(read, object) {
                 self.note("level", FieldType::String, &level);
             }
             path.clear();
-            self.walk(&mut path, read, object);
+            for member in object {
+                let name = read.str(member.key);
+                self.value(&mut path, Some(name), read, member.item);
+            }
         }
         tree.give_back();
         if path.capacity() > VALUE_BYTES * 16 {
@@ -219,42 +357,51 @@ impl FieldCatalog {
                 path.push('.');
             }
             path.push_str(line.str(member.key));
-            self.value(path, line, member.item);
+            self.value(path, None, line, member.item);
             path.truncate(len);
         }
     }
 
-    fn value(&mut self, path: &mut String, line: Read<'_>, item: Item) {
+    /// `own`: the name of a member of the line's own object, which is lent from the line; one further down is named
+    /// by `path`.
+    fn value(&mut self, path: &mut String, own: Option<&str>, line: Read<'_>, item: Item) {
         let number = match item {
             Item::Null => return,
             Item::Array(from, to) => {
                 return line
                     .elements(from, to)
                     .iter()
-                    .for_each(|&e| self.value(path, line, e));
+                    .for_each(|&e| self.value(path, own, line, e));
             }
-            Item::Object(from, to) => return self.walk(path, line, line.nodes(from, to)),
+            Item::Object(from, to) => {
+                let len = path.len();
+                path.push_str(own.unwrap_or_default());
+                self.walk(path, line, line.nodes(from, to));
+                path.truncate(len);
+                return;
+            }
             Item::Text(_) | Item::Bool(_) => None,
             // Written as `serde_json` writes it: that is the text a query matches.
             Item::Unsigned(n) => Some(serde_json::Number::from(n)),
             Item::Signed(n) => Some(serde_json::Number::from(n)),
             Item::Float(n) => serde_json::Number::from_f64(n),
         };
-        if TAKEN.contains(&path.as_str()) {
+        let name = own.unwrap_or(path);
+        if TAKEN.contains(&name) {
             return;
         }
         match (item, number) {
             (Item::Text(span), _) => {
-                self.note(path, FieldType::String, &decoded(line.str(span)));
+                self.note(name, FieldType::String, &decoded(line.str(span)));
             }
             (Item::Bool(b), _) => {
-                self.note(path, FieldType::Boolean, if b { "true" } else { "false" });
+                self.note(name, FieldType::Boolean, if b { "true" } else { "false" });
             }
             (_, Some(n)) => {
                 let mut text = std::mem::take(&mut self.number);
                 text.clear();
                 let _ = write!(text, "{n}");
-                self.note(path, FieldType::Number, &text);
+                self.note(name, FieldType::Number, &text);
                 self.number = text;
             }
             _ => {}
@@ -262,21 +409,29 @@ impl FieldCatalog {
     }
 
     fn note(&mut self, name: &str, kind: FieldType, value: &str) {
-        // Looked up first, added only if new: a name is nearly always there already.
-        if !self.fields.contains_key(name) {
-            if self.fields.len() >= MAX_FIELDS || name.len() > VALUE_BYTES {
-                self.capped = true;
-                return;
-            }
-            let seen = Seen {
-                kind,
-                count: 0,
-                values: HashMap::new(),
-                capped: false,
-            };
-            self.fields.insert(name.to_owned(), seen);
-        }
-        let Some(seen) = self.fields.get_mut(name) else {
+        let place = match self.fields.get(self.next) {
+            Some((expected, _)) if expected == name => self.next,
+            _ => match self.places.get(name) {
+                Some(&place) => place,
+                None => {
+                    if self.fields.len() >= MAX_FIELDS || name.len() > VALUE_BYTES {
+                        self.capped = true;
+                        return;
+                    }
+                    let seen = Seen {
+                        kind,
+                        count: 0,
+                        values: Table::default(),
+                        capped: false,
+                    };
+                    self.places.insert(name.to_owned(), self.fields.len());
+                    self.fields.push((name.to_owned(), seen));
+                    self.fields.len() - 1
+                }
+            },
+        };
+        self.next = place + 1;
+        let Some((_, seen)) = self.fields.get_mut(place) else {
             return;
         };
         seen.count += 1;
@@ -292,7 +447,8 @@ impl FieldCatalog {
         }
     }
 
-    pub fn finish(self) -> Fields {
+    pub fn finish(mut self) -> Fields {
+        self.fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let fields = self
             .fields
             .into_iter()

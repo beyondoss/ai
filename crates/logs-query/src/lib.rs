@@ -9,14 +9,15 @@ mod fields;
 mod level;
 mod parse;
 mod record;
+mod slots;
 mod tree;
 mod value;
 mod view;
 mod words;
 
 pub use agg::{
-    AggError, AggRequest, AggResult, Aggregator, Calculation, Capped, GROUP_BYTES, MAX_BINS,
-    MAX_BREAKDOWNS, MAX_BUCKETS, MAX_CALCULATIONS, MAX_CELLS, MAX_ENTRIES, MAX_GROUPS, Op, Series,
+    AggError, AggRequest, AggResult, Aggregator, Calculation, Capped, GROUP_BYTES, MAX_BREAKDOWNS,
+    MAX_BUCKETS, MAX_CALCULATIONS, MAX_CELLS, MAX_ENTRIES, MAX_GROUPS, MAX_POINTS, Op, Series,
 };
 pub use eval::Query;
 pub use fields::{
