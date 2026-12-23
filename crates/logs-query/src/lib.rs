@@ -19,7 +19,7 @@ pub use agg::{
 pub use eval::Query;
 pub use fields::{FieldCatalog, FieldInfo, FieldType, Fields, MAX_FIELDS, MAX_VALUES, VALUE_BYTES};
 pub use level::Level;
-pub use parse::{MAX_DEPTH, MAX_QUERY_BYTES, MAX_TERMS, ParseError, parse};
+pub use parse::{MAX_QUERY_BYTES, ParseError, parse};
 pub use record::{Meta, Summary, summarize};
 pub use value::{Number, parse_time};
 pub use view::{End, Field, Node, Piece, Predicate, Term, Value};

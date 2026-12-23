@@ -91,24 +91,6 @@
       "matches": true
     },
     {
-      "rule": "phrase keeps other backslashes",
-      "query": "\"C:\\new\"",
-      "line": "open C:\\new",
-      "matches": true
-    },
-    {
-      "rule": "an apostrophe is a character",
-      "query": "can't",
-      "line": "can't stop",
-      "matches": true
-    },
-    {
-      "rule": "square brackets are characters",
-      "query": "[error]",
-      "line": "[ERROR] boom",
-      "matches": true
-    },
-    {
       "rule": "wildcard run",
       "query": "time*out",
       "line": "time ran out",
@@ -797,24 +779,6 @@
       "matches": true
     },
     {
-      "rule": "and binds tighter than or",
-      "query": "a b OR c",
-      "line": "c",
-      "matches": true
-    },
-    {
-      "rule": "and binds tighter than or",
-      "query": "a b OR c",
-      "line": "a",
-      "matches": false
-    },
-    {
-      "rule": "and binds tighter than or",
-      "query": "c OR a b",
-      "line": "c",
-      "matches": true
-    },
-    {
       "rule": "brackets",
       "query": "a (b OR c)",
       "line": "a c",
@@ -909,132 +873,318 @@
       "query": "name:\"//x\"",
       "line": "name://x",
       "matches": false
+    },
+    {
+      "rule": "a backslash in quotes is dropped before any character",
+      "query": "\"C:\\new\"",
+      "line": "open C:new",
+      "matches": true
+    },
+    {
+      "rule": "a backslash in quotes is dropped before any character",
+      "query": "\"C:\\new\"",
+      "line": "open C:\\new",
+      "matches": false
+    },
+    {
+      "rule": "a backslash in quotes is dropped before any character",
+      "query": "\"C:\\\\new\"",
+      "line": "open C:\\new",
+      "matches": true
+    },
+    {
+      "rule": "single quotes are quotes",
+      "query": "'a b'",
+      "line": "x a b",
+      "matches": true
+    },
+    {
+      "rule": "a prefix after a phrase",
+      "query": "\"conn\"*",
+      "line": "connected",
+      "matches": true
+    },
+    {
+      "rule": "a prefix after a phrase",
+      "query": "path:\"/api\"*",
+      "line": "{\"path\":\"/api/x\"}",
+      "matches": true
+    },
+    {
+      "rule": "and binds tighter than or",
+      "query": "a AND b OR c",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "and binds tighter than or",
+      "query": "a AND b OR c",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "and binds tighter than or",
+      "query": "c OR a AND b",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "brackets",
+      "query": "(a b) OR c",
+      "line": "c",
+      "matches": true
+    },
+    {
+      "rule": "brackets",
+      "query": "(a b) OR c",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "a space beside AND is AND",
+      "query": "a b AND c",
+      "line": "a",
+      "matches": false
+    },
+    {
+      "rule": "a space beside AND is AND",
+      "query": "a b AND c",
+      "line": "a b c",
+      "matches": true
+    },
+    {
+      "rule": "a space beside AND is AND",
+      "query": "level:error AND status:500 -path:/health",
+      "line": "{\"level\":\"error\",\"status\":500,\"path\":\"/x\"}",
+      "matches": true
+    },
+    {
+      "rule": "two AND chains joined by a space read as OR (the library's tree has no difference)",
+      "query": "b AND c d AND e",
+      "line": "b c",
+      "matches": true
+    },
+    {
+      "rule": "plus means must",
+      "query": "+a -b",
+      "line": "a",
+      "matches": true
+    },
+    {
+      "rule": "plus means must",
+      "query": "+a -b",
+      "line": "a b",
+      "matches": false
+    },
+    {
+      "rule": "a set",
+      "query": "status:IN [502 503]",
+      "line": "{\"status\":503}",
+      "matches": true
+    },
+    {
+      "rule": "a set",
+      "query": "status:IN [502 503]",
+      "line": "{\"status\":500}",
+      "matches": false
+    },
+    {
+      "rule": "a colon after digits is a field",
+      "query": "10:02",
+      "line": "{\"10\":\"02\"}",
+      "matches": true
+    },
+    {
+      "rule": "a colon after digits is a field",
+      "query": "10:02",
+      "line": "at 10:02",
+      "matches": false
+    },
+    {
+      "rule": "a space after the colon is allowed",
+      "query": "status: 500",
+      "line": "{\"status\":500}",
+      "matches": true
+    },
+    {
+      "rule": "a space after the colon is allowed",
+      "query": "Error: boom",
+      "line": "Error: boom",
+      "matches": false
+    },
+    {
+      "rule": "the inner field wins",
+      "query": "a:(b:c)",
+      "line": "{\"b\":\"c\"}",
+      "matches": true
+    },
+    {
+      "rule": "a value with a colon is quoted",
+      "query": "timestamp:\"1970-01-01T00:00Z\"",
+      "line": "x",
+      "matches": true
+    },
+    {
+      "rule": "two slashes are text",
+      "query": "//",
+      "line": "a//b",
+      "matches": true
+    },
+    {
+      "rule": "an address inside a field's brackets is still text",
+      "query": "url:(http://a OR http://b)",
+      "line": "GET http://b",
+      "matches": true
     }
   ],
   "errors": [
     {
       "query": "status:>=",
-      "error": "expected a value after \"status:>=\" at character 10"
+      "error": "expected a value after `status:>=`"
     },
     {
       "query": "status:",
-      "error": "expected a value after \"status:\" at character 8"
-    },
-    {
-      "query": "status: 500",
-      "error": "expected a value after \"status:\" at character 8"
+      "error": "expected word at character 8"
     },
     {
       "query": "a AND",
-      "error": "expected a term after AND at character 6"
+      "error": "the query could not be read"
     },
     {
       "query": "a OR",
-      "error": "expected a term after OR at character 5"
+      "error": "the query could not be read"
     },
     {
       "query": "OR a",
-      "error": "expected a term before the operator (quote it to search for the word) at character 1"
+      "error": "Found unexpected boolean operator before term at character 5"
     },
     {
       "query": "a AND OR b",
-      "error": "expected a term after AND at character 7"
+      "error": "the query could not be read"
     },
     {
       "query": "NOT",
-      "error": "expected a term after NOT at character 4"
+      "error": "parsed keyword NOT as term. It should be quoted at character 1"
     },
     {
       "query": "- a",
-      "error": "expected a term after `-` (quote it to search for the text) at character 2"
+      "error": "the query could not be read"
     },
     {
       "query": "--verbose",
-      "error": "expected a term after `-` (quote it to search for the text) at character 2"
+      "error": "the query could not be read"
     },
     {
       "query": "x \"abc",
-      "error": "expected `\"` to close the quote at character 3 at character 7"
+      "error": "missing delimiter \\\" at character 7"
     },
     {
       "query": "(a OR b",
-      "error": "expected `)` to close the `(` at character 1 at character 8"
+      "error": "expected ')' at character 8"
     },
     {
       "query": "a)",
-      "error": "found `)` with no `(` before it at character 2"
+      "error": "unparsed end of query at character 2"
     },
     {
       "query": "()",
-      "error": "expected a term after `(` at character 2"
+      "error": "expected word at character 2"
     },
     {
       "query": "foo(bar)",
-      "error": "expected a space before `(` (quote the text to search for it) at character 4"
+      "error": "unparsed end of query at character 8"
     },
     {
       "query": "a\"b\"",
-      "error": "expected a space before `\"` (quote the text to search for it) at character 2"
+      "error": "the query could not be read"
     },
     {
       "query": "a\\",
-      "error": "expected a character after `\\` at character 3"
-    },
-    {
-      "query": "//",
-      "error": "expected a pattern between the slashes at character 1"
+      "error": "the query could not be read"
     },
     {
       "query": "x /(/",
-      "error": "expected a valid pattern (unclosed group) at character 3"
+      "error": "expected a valid pattern (unclosed group) in `/(/`"
     },
     {
       "query": "status:[1 5]",
-      "error": "expected TO between the ends of the range at character 11"
+      "error": "missing keyword TO at character 11"
     },
     {
       "query": "status:[1 TO 5",
-      "error": "expected `]` or `}` to end the range at character 15"
+      "error": "missing range delimiter at character 15"
     },
     {
       "query": "status:[1 TO ]",
-      "error": "expected a value or `*` as an end of the range at character 14"
+      "error": "expected word at character 14"
     },
     {
       "query": "status:[1 TO z]",
-      "error": "expected both ends of the range to be of one kind at character 8"
+      "error": "status: expected both ends of the range to be of one kind"
     },
     {
       "query": "duration:>1s",
-      "error": "expected a number or a time, found `1s` at character 11"
+      "error": "duration: expected a number or a time, found `1s`"
     },
     {
       "query": "level:>=loud",
-      "error": "expected a level: trace, debug, info, warn, error or fatal at character 9"
+      "error": "level: expected a level: trace, debug, info, warn, error or fatal"
     },
     {
       "query": "timestamp:10m",
-      "error": "expected a time like 2026-12-22T03:02:00Z at character 11"
+      "error": "timestamp: expected a time like 2026-12-22T03:02:00Z"
     },
     {
       "query": "run:>x",
-      "error": "expected a number at character 6"
-    },
-    {
-      "query": "a:(b:c)",
-      "error": "expected a value inside `field:(...)`, found another field at character 4"
+      "error": "run: expected a number"
     },
     {
       "query": "é status:>=",
-      "error": "expected a value after \"status:>=\" at character 12"
+      "error": "expected a value after `status:>=`"
     },
     {
-      "query": "(((((((((((((((((((((((((((((((((a)))))))))))))))))))))))))))))))))",
-      "error": "expected at most 32 nested brackets and negations, found more at character 34"
+      "query": "a b OR c",
+      "error": "`OR` beside a space can be read two ways: write `a (b OR c)` or `(a b) OR c`"
     },
     {
-      "query": "a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
-      "error": "expected at most 64 terms, found more at character 129"
+      "query": "c OR a b",
+      "error": "`OR` beside a space can be read two ways: write `b (c OR a)` or `c OR (a b)`"
+    },
+    {
+      "query": "x OR y -c",
+      "error": "`OR` beside a space can be read two ways: write `-c (x OR y)` or `x OR (y -c)`"
+    },
+    {
+      "query": "can't",
+      "error": "the query could not be read"
+    },
+    {
+      "query": "[error]",
+      "error": "missing space at character 7"
+    },
+    {
+      "query": "a^2",
+      "error": "boost (`^2`) is not supported: quote the text to search for it"
+    },
+    {
+      "query": "\"a b\"~3",
+      "error": "`~3` (words near each other) is not supported"
+    },
+    {
+      "query": ">5",
+      "error": "a range needs a field, as in `status:>=500`"
+    },
+    {
+      "query": "10:02:03",
+      "error": "parsed possible invalid field as term at character 4"
+    },
+    {
+      "query": "IN",
+      "error": "the query could not be read"
+    },
+    {
+      "query": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": "a search can be at most 512 bytes, this one is 513"
     }
   ]
 }

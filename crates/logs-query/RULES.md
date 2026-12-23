@@ -1,6 +1,7 @@
 # The log query rules
 
-What a query means. execd and log history both follow these; where code and this file disagree, the
+What a query means. It is Lucene's syntax as [`tantivy-query-grammar`](https://crates.io/crates/tantivy-query-grammar)
+reads it, with the meaning given here. execd and log history both follow these; where code and this file disagree, the
 code is wrong. `tests/cases.json` holds the examples as cases any implementation can run.
 
 ## A line
@@ -31,19 +32,24 @@ raw line, keys and punctuation included, not the decoded values.
 | JSON escapes             | a word sees the raw text; `message:` and other fields see the decoded value                                                            | `message:"say \"hi\""`                                                               |
 | wildcards                | in an unquoted word `*` is any run of characters, `?` is one                                                                           | `time*out`, `v?`                                                                     |
 | `*` alone                | every line                                                                                                                             | `*`                                                                                  |
-| escaping                 | `\x` in a word is the character `x`. In quotes only `\"` and `\\` are escapes; any other `\` is itself                                 | `a\*b`, `"C:\new"`                                                                   |
+| quotes                   | `"..."` or `'...'` is exact text                                                                                                       | `'connection refused'`                                                               |
+| a prefix                 | `*` after a phrase: anything may follow (it matters for a field's whole value)                                                         | `path:"/api"*`                                                                       |
+| escaping in quotes       | `\` before any character is that character                                                                                             | `"C:\\new"` is `C:\new`; `"C:\new"` is `C:new`                                       |
+| escaping in a word       | `\` before punctuation is that character; a literal backslash before `*` needs quotes                                                  | `a\*b`                                                                               |
 | `/pattern/`              | a regular expression ([Rust syntax](https://docs.rs/regex/latest/regex/#syntax)), found anywhere; case matters unless it starts `(?i)` | `/ERR-[0-9]+/`                                                                       |
-| what is a pattern        | the term starts with `/` and the next unescaped `/` ends it. Otherwise it is a word                                                    | `/health` and `/api/*` are words; `/tmp/` is a pattern; write `"/tmp/"` for the text |
+| what is a pattern        | the term starts with `/` and an unescaped `/` followed by a space, `)` or the end closes it. Otherwise it is a word                    | `/health` and `/api/*` are words; `/tmp/` is a pattern; write `"/tmp/"` for the text |
 | a slash inside a pattern | `\/`                                                                                                                                   | `/a\/b/`                                                                             |
-| ordinary characters      | `'`, `~`, `^`, `+`, `[`, `]`, `{`, `}` in a word are themselves: no fuzzy, boost or `+term`                                            | `[error]`                                                                            |
+| not in a bare word       | `:` `'` `"` `[` `]` `{` `}` `(` `)` `^`: quote the text                                                                                | `"can't"`, `"[error]"`                                                               |
 
 ## Fields
 
-`name:value`, with no space after the colon. A name starts with a letter, `_` or `@`, and goes on
-with letters, digits, `_ . - @` or `\x`. Names are case-sensitive; values are not.
+`name:value` (a space after the colon is allowed). Names are case-sensitive; values are not. A
+value holding `:` or another character a bare word cannot is quoted: `addr:"localhost:80"`.
+A word with a colon is a field, also `10:02`.
 
 A term with `//` right after its colon is an address, not a field: `http://api.local/x`,
-`postgres://db` and `-s3://bucket` search the text, as words do. For a field whose value starts with
+`postgres://db` and `-s3://bucket` search the text, as words do, also inside another field's
+brackets. A scheme with `+` (`git+ssh://`) has to be quoted. For a field whose value starts with
 `//`, quote the value: `name:"//x"`.
 
 | Case                      | Rule                                                                                                                        | Example                                                                     |
@@ -61,6 +67,9 @@ A term with `//` right after its colon is an address, not a field: `http://api.l
 
 `job`, `run`, `stream` and `timestamp` are the facts about the line, never JSON keys. A program with
 no name has its id as `job`.
+
+A set is another spelling: `status:IN [502 503]`. A field named inside another's brackets wins:
+`a:(b:c)` is `b:c`, as in Lucene.
 
 ## `level` and `message`
 
@@ -101,23 +110,29 @@ In plain text it is the whole line. Unlike other fields, `message:x` finds `x` a
 
 ## Joining terms
 
-| Case             | Rule                                                                   |
-| ---------------- | ---------------------------------------------------------------------- |
-| a space or `AND` | both                                                                   |
-| `OR`             | either                                                                 |
-| `-x` or `NOT x`  | not                                                                    |
-| precedence       | `-`/`NOT`, then space and `AND`, then `OR`: `a b OR c` is `(a b) OR c` |
-| brackets         | `a (b OR c)`                                                           |
-| operators        | capitals only; `and` is a word                                         |
-| an empty query   | every line                                                             |
+| Case              | Rule                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| a space or `AND`  | both. `+x` is `x`                                                                       |
+| `OR`              | either                                                                                  |
+| `-x` or `NOT x`   | not                                                                                     |
+| precedence        | `-`/`NOT`, then `AND`, then `OR`: `a AND b OR c` is `(a AND b) OR c`                    |
+| `OR` with a space | refused, as it can be read two ways: `a b OR c` is written `(a b) OR c` or `a (b OR c)` |
+| brackets          | `a (b OR c)`                                                                            |
+| operators         | capitals only; `and` is a word                                                          |
+| an empty query    | every line                                                                              |
+
+One shape reads other than it looks: two `AND` chains joined by a space, `a AND b c AND d`, are read
+as `(a AND b) OR (c AND d)`. The library gives the two the same tree. Write brackets or `AND`
+throughout.
 
 ## Refused
 
-A query is refused, never partly run, with what was expected and at which character (counted from 1):
-`expected a value after "status:>=" at character 10`. Among others: a missing term, bracket or quote;
-`(` or `"` against a word; `name:` with nothing after it (quote it to search for the text); `--x`.
+A query is refused, never partly run, with what was wrong and, where the library says, at which
+character (counted from 1): `missing keyword TO at character 11`. Where it says nothing: `the query
+could not be read`. Also refused: boost (`^2`), words near each other (`"a b"~3`), a range with no
+field, `name:>=` with nothing after it, and `IN` as a bare word.
 
-Limits: 4096 bytes, 32 levels of brackets and negations, 64 terms, 256 KiB compiled per pattern.
+Limits: 512 bytes, 256 KiB compiled per pattern.
 
 ## Charts and fields
 

@@ -198,7 +198,11 @@ enum Query {
 }
 
 fn pieces(r: &mut Rng) -> Vec<Piece> {
-    let mut p: Vec<Piece> = word(r, 4).chars().map(Piece::Char).collect();
+    // No backslash: unquoted, the library reads `\\*` and `\*` as one. Phrases carry it.
+    let mut p: Vec<Piece> = word(r, 4)
+        .chars()
+        .map(|c| Piece::Char(if c == '\\' { 'b' } else { c }))
+        .collect();
     if r.chance(5) {
         let at = r.below(p.len() + 1);
         p.insert(at, if r.chance(2) { Piece::Star } else { Piece::One });
@@ -266,6 +270,14 @@ fn escaped(p: &[Piece]) -> String {
     out
 }
 
+/// A side of `AND`.
+fn operand(r: &mut Rng, q: &Query) -> String {
+    match q {
+        Query::Or(_) | Query::And(_) => format!("({})", render(r, q)),
+        _ => render(r, q),
+    }
+}
+
 fn render(r: &mut Rng, q: &Query) -> String {
     match q {
         Query::Atom(a) => match a {
@@ -293,18 +305,23 @@ fn render(r: &mut Rng, q: &Query) -> String {
         }
         Query::And(all) => {
             let join = if r.chance(2) { " " } else { " AND " };
-            let parts: Vec<String> = all
+            let parts: Vec<String> = all.iter().map(|q| operand(r, q)).collect();
+            parts.join(join)
+        }
+        // An `And` spelled with `AND` under an `Or` needs no brackets: that is the precedence
+        // being checked. Spelled with a space it does: beside `OR` that is refused.
+        Query::Or(any) => {
+            let parts: Vec<String> = any
                 .iter()
                 .map(|q| match q {
-                    Query::Or(_) => format!("({})", render(r, q)),
+                    Query::And(all) if r.chance(2) => {
+                        let parts: Vec<String> = all.iter().map(|q| operand(r, q)).collect();
+                        parts.join(" AND ")
+                    }
+                    Query::And(_) => format!("({})", render(r, q)),
                     _ => render(r, q),
                 })
                 .collect();
-            parts.join(join)
-        }
-        // An `And` under an `Or` needs no brackets: that is the precedence being checked.
-        Query::Or(any) => {
-            let parts: Vec<String> = any.iter().map(|q| render(r, q)).collect();
             parts.join(" OR ")
         }
     }
@@ -513,7 +530,6 @@ fn random_queries_agree_with_the_rules() {
         }
         let parsed = match parse(&text) {
             Ok(p) => p,
-            Err(e) if e.message.contains("terms") => continue,
             Err(e) => panic!("{text:?}: {e}"),
         };
         for _ in 0..40 {
@@ -593,10 +609,12 @@ const SYNTAX: &[&str] = &[
     ".",
 ];
 
-/// Parse and, if taken, match; on a small stack, so that a query cannot be saved by a large one.
+/// Parse and, if taken, match, on the smallest stack a search runs on: execd's threads have 2 MiB.
+/// A debug build's frames are about five times larger, so its thread is given that much more.
 fn survives(queries: Vec<String>) {
+    let stack = if cfg!(debug_assertions) { 10 } else { 2 };
     std::thread::Builder::new()
-        .stack_size(512 * 1024)
+        .stack_size(stack << 20)
         .spawn(move || {
             let deep = format!("{}1{}", "{\"a\":".repeat(126), "}".repeat(126));
             let lines: [&[u8]; 4] = [
@@ -610,7 +628,10 @@ fn survives(queries: Vec<String>) {
                     Ok(parsed) => lines.iter().for_each(|l| {
                         parsed.matches(l, &Meta::default());
                     }),
-                    Err(e) => assert!(e.at >= 1 && e.at <= q.chars().count() + 1, "{q:?}: {e}"),
+                    Err(e) => assert!(
+                        e.at.is_none_or(|at| at >= 1 && at <= q.chars().count() + 1),
+                        "{q:?}: {e}"
+                    ),
                 }
             }
         })
@@ -628,23 +649,44 @@ fn random_hostile_queries_come_back() {
     survives(queries);
 }
 
+/// Nesting is what the library recurses on: these, at the length limit, both as the strict parser
+/// takes them and as the lenient one is asked about them.
 #[test]
 fn built_hostile_queries_come_back() {
     let mut queries = Vec::new();
-    for unit in [
-        "(", "-", "NOT ", "a:(", "a ", "a OR ", "\"", "\\", "/", "[", "a:[", "*a", "?", "(a) ",
+    for (open, close) in [
+        ("(", ")"),
+        ("a:(", ")"),
+        ("(a ", ")"),
+        ("-(", ")"),
+        ("+(", ")"),
+        ("NOT (", ")"),
+        ("(a OR ", ")"),
+        ("a AND (", ")"),
+        ("(\"", "\")"),
+        ("(/", "/)"),
+        ("NOT ", ""),
+        ("-", ""),
+        ("[", "]"),
+        ("a:[", "]"),
+        ("a:IN [", "]"),
+        ("\"", ""),
+        ("\\", ""),
+        ("a ", ""),
+        ("a OR ", ""),
     ] {
-        for n in [1, 31, 32, 33, 64, 65, 2000] {
-            queries.push(unit.repeat(n));
-            queries.push(unit.repeat(n) + "a");
-        }
+        let opened = |n: usize| open.repeat(n);
+        let n = MAX_QUERY_BYTES / open.len();
+        queries.push(opened(n));
+        queries.push(opened((MAX_QUERY_BYTES - 1) / open.len()) + "a");
+        let n = (MAX_QUERY_BYTES - 1) / (open.len() + close.len()).max(1);
+        queries.push(opened(n) + "a" + &close.repeat(n));
     }
-    queries.push(format!("/{}a{}/", "(".repeat(2000), ")".repeat(2000)));
+    queries.push(format!("/{}a{}/", "(".repeat(250), ")".repeat(250)));
     queries.push("/\\w{1000}{1000}/".to_owned());
     queries.push(format!("/a{}/", "{100}".repeat(50)));
     queries.push("a".repeat(MAX_QUERY_BYTES));
     queries.push("a".repeat(MAX_QUERY_BYTES + 1));
-    queries.push("*a".repeat(MAX_QUERY_BYTES / 2));
-    queries.push("/\\w{50}/ ".repeat(64));
+    queries.push("/\\w{30}/ ".repeat(56));
     survives(queries);
 }
