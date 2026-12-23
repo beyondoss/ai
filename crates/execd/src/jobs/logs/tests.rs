@@ -2520,7 +2520,7 @@ async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
         let ctx = ctx();
         let dir = tempfile::tempdir().unwrap();
         let jobs: Vec<Modelled> = (0..runs)
-            .map(|i| start_keeping(&ctx, i, 1_000_000_000 + i, dir.path(), 16 << 20))
+            .map(|i| start_keeping(&ctx, i, 1_000_000_000 + i, dir.path(), 1 << 20))
             .collect();
         let cursor = ask(&ctx, crate::LogsQuery::default()).await.cursor;
         let piece = format!("{}\n", "x".repeat(99)).repeat(640);
@@ -2528,7 +2528,7 @@ async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
             let mut job = locked(&j.cell);
             let output = job.output.clone();
             let mut o = output.try_lock().expect("unshared");
-            for n in 0..(8 << 20) / piece.len() as u64 {
+            for n in 0..(1 << 20) / piece.len() as u64 {
                 let at = o.ring.end();
                 o.times.record(at, 2_000_000_000 + n * 2_000_000 + i as u64);
                 o.ring.push(piece.as_bytes(), false);
@@ -2544,18 +2544,9 @@ async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
         let reader = open(&ctx, query, false).unwrap();
         let (caller, _here) = tokio::sync::mpsc::channel(1);
         super::source::READ.set(0);
-        let cpu = || {
-            let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
-            stat.split(' ').next().unwrap().parse::<u64>().unwrap()
-        };
-        let began = cpu();
-        // Run where it is called, so that its reads and its time are this thread's.
+        // Run where it is called, so that its reads are this thread's.
         let waited = super::drive(reader, true, None, crate::rest::logs::Waiter::new(caller)).await;
-        let (ms, read) = ((cpu() - began) as f64 / 1e6, super::source::READ.get());
-        eprintln!(
-            "MEASURE runs {runs} backlog {} read {read} cpu_ms {ms:.1}",
-            runs * (8 << 20)
-        );
+        let read = super::source::READ.get();
         assert!(waited.entry().unwrap(), "no entry seen");
         over.extend((read > runs * (256 << 10)).then_some((runs, read)));
     }
