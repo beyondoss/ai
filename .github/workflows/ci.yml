@@ -217,7 +217,7 @@ jobs:
           # crate lands here by default. The verify `*_live` binaries are in this set but list no
           # cells without VERIFY_LIVE=1 (they spend real money), so they run zero tests here; they
           # run under the `verify` tasks, not in PR CI.
-          # job_model is not here: it runs in a release build in `execd (arm64)` (see there).
+          # job_model is not here: it runs optimized in `execd models` (see there).
           - name: workspace-rest
             filter: not (package(beyond-gateway) or package(beyond-agent)) and not (package(beyond-execd) and binary(=job_model))
             extra: ""
@@ -684,23 +684,37 @@ jobs:
       - name: test
         run: cargo nextest run -p beyond-execd --locked --profile ci -E 'not (binary(=job_model) | binary(=persist_model))'
         timeout-minutes: 15
-      # The job-table model (tests/job_model.rs) explores millions of states (faithful_keyed: 6.7M
-      # unique), about ten minutes a test in a debug build: past `ci`'s 180s kill. A release build
-      # checks the same model, unchanged, several times faster. It is a pure model of the job-table
-      # kernel, so one architecture is enough, and this job runs exactly when that kernel changes.
-      - name: job-table and ledger models (release)
-        run: cargo nextest run -p beyond-execd --locked --release --profile ci-model -E 'binary(=job_model) | binary(=persist_model)'
-        # A cold cache spends 18 of these minutes compiling.
-        timeout-minutes: 45
-      - name: report flaky model tests
-        if: always()
-        run: python3 -I .github/scripts/flaky-report.py "execd-arm64-model" target/nextest/ci-model/junit.xml
       - name: report flaky tests
         if: always()
         run: python3 -I .github/scripts/flaky-report.py "execd-arm64" target/nextest/ci/junit.xml
       - name: what was left running
         if: always()
         run: ps -eo pid,etime,rss,args | grep -E "execd|agent|gateway" | grep -v grep || echo "  none"
+  # The job-table and ledger models explore millions of states (faithful_keyed: 6.7M unique), about ten
+  # minutes a test in a debug build: past `ci`'s 180s kill. The `model` profile checks the same models,
+  # unchanged, several times faster. They are pure models of the kernels, so one architecture is enough. Only
+  # their two binaries are built: every execd test binary at that profile is what made this slow.
+  execd-models:
+    name: execd models
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.execd == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: execd-models
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: models
+        run: cargo nextest run -p beyond-execd --locked --cargo-profile model --profile ci-model --test job_model --test persist_model
+      - name: report flaky model tests
+        if: always()
+        run: python3 -I .github/scripts/flaky-report.py "execd-models" target/nextest/ci-model/junit.xml
   # The sandbox clients' conformance matrix: every registered driver (sdk/conformance/drivers.toml)
   # against execd on this runner, in Alpine (real busybox), in Debian under EXECD_RUN_AS, on a
   # read-only mount, and on a disk that fills. Only when the
@@ -869,14 +883,14 @@ jobs:
   # Mutation testing is not a PR check: a missed mutant is a test gap, not a bug, and the per-PR
   # run added about an hour to every gateway change. The full mutation sweep is weekly (deep.yml).
   # Single required status check. Branch protection can require just `Check`; it stays green only if
-  # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `clients`, `mcp-apps-interop` and `mcp-events-conformance` may be
+  # every parallel job above did. Two kinds of skip are allowed: `advisories`, `execd-arm64`, `execd-models`, `clients`, `mcp-apps-interop` and `mcp-events-conformance` may be
   # skipped on any event (each must pass only when it ran: the change touched dependencies / execd), and the heavy jobs (`archive`, `test`, `verus`, `sdk-ts`,
   # `sdk-python`, `gateway-stress`, `build`) may be skipped on a pull_request only (they run in the merge queue, so every commit that
   # reaches main passed them). Cheap (no build), and keeps the required-check name stable.
   Check:
     name: Check
     runs-on: ubuntu-24.04
-    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, clients, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
+    needs: [fmt, clippy, verus, archive, test, gateway-stress, build, changes, advisories, execd-arm64, execd-models, clients, mcp-apps-interop, sdk-ts, sdk-python, mcp-events-conformance, execd-simulation]
     if: always()
     steps:
       - name: Gate on all checks
@@ -884,7 +898,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
-          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
+          echo "event=$EVENT code=$CODE fmt=${{ needs.fmt.result }} clippy=${{ needs.clippy.result }} verus=${{ needs.verus.result }} archive=${{ needs.archive.result }} test=${{ needs.test.result }} gateway-stress=${{ needs.gateway-stress.result }} build=${{ needs.build.result }} changes=${{ needs.changes.result }} advisories=${{ needs.advisories.result }} execd-arm64=${{ needs.execd-arm64.result }} execd-models=${{ needs.execd-models.result }} clients=${{ needs.clients.result }} mcp-apps-interop=${{ needs.mcp-apps-interop.result }} sdk-ts=${{ needs.sdk-ts.result }} sdk-python=${{ needs.sdk-python.result }} mcp-events-conformance=${{ needs.mcp-events-conformance.result }} execd-simulation=${{ needs.execd-simulation.result }}"
           # The heavy jobs (archive, test, verus, sdk-ts, sdk-python, gateway-stress, build) are skipped on a
           # pull_request and nowhere else: they run once, in the merge queue, on the commit that lands. A skip
           # on the merge queue or a dispatch is a job that never ran, which must not read as green.
@@ -906,6 +920,7 @@ jobs:
             && pr_only "${{ needs.sdk-python.result }}" \
             && { [ "${{ needs.advisories.result }}" = "success" ] || [ "${{ needs.advisories.result }}" = "skipped" ]; } \
             && { [ "${{ needs.execd-arm64.result }}" = "success" ] || [ "${{ needs.execd-arm64.result }}" = "skipped" ]; } \
+            && { [ "${{ needs.execd-models.result }}" = "success" ] || [ "${{ needs.execd-models.result }}" = "skipped" ]; } \
             && { [ "${{ needs.clients.result }}" = "success" ] || [ "${{ needs.clients.result }}" = "skipped" ]; } \
             && { [ "${{ needs.mcp-apps-interop.result }}" = "success" ] || [ "${{ needs.mcp-apps-interop.result }}" = "skipped" ]; } \
             && { [ "${{ needs.mcp-events-conformance.result }}" = "success" ] || [ "${{ needs.mcp-events-conformance.result }}" = "skipped" ]; } \
