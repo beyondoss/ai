@@ -131,7 +131,7 @@ table says so), and a row is the RPC `list` row plus `notify` (`{"url"}` or `nul
 512-ended-row bound leaves out. Three routes call the kernel's functions instead of an RPC op: `PATCH` is `jobs::patch_job` (one
 `Ev::Patch`, an absent `notify` is left alone, `null` clears), `signal` is `jobs::signal_job` (`204` when sent, `409 job_ended`
 when the kernel refused as ended, `409 job_starting` with `Retry-After: 1` when the kernel refused it as absent (the row exists, the process is not spawned yet: `Refused::Starting`, not rendered by the RPC, whose `signal` skips the id), `404` when the table has no job) and `DELETE` is `jobs::delete_job` (the
-mark is checked against the very job stopped and taken, under its lock). A stop of a job still spawning (S1) is owed, never lost or refused: the kernel records it (`Ev::Stop` answers `Act::StopOwed`), the spawn that follows answers it with `Kill{marked}` before the job runs on, and `kill`, `wipe`, `DELETE` and `stop_all` wait (`await_owed`: the job has ended or left the table; the grace plus 10 s at most, then `survivors` with no pids) so each answers as for a running job. A start whose handler is dropped before its spawn (its client hung up, or the server is stopping) takes its row out (`ClaimGuard`), since nothing would ever spawn it.
+mark is checked against the very job stopped and taken, under its lock). A stop of a job still spawning (S1) is owed, never lost or refused: the kernel records it (`Ev::Stop` answers `Act::StopOwed`), the spawn that follows answers it with `Kill{marked}` before the job runs on, and `kill`, `wipe`, `DELETE` and `stop_all` wait (`await_owed`: the job has ended or left the table; the grace plus 10 s at most, then `survivors` with no pids; `stop_all` no longer than the stop's deadline allows) so each answers as for a running job. A start whose handler is dropped before its spawn (its client hung up, or the server is stopping) takes its row out (`ClaimGuard`), since nothing would ever spawn it.
 
 ### Files (`rest/files.rs`, `rest/fsops.rs`, `file_kernel.rs`, `rest/pathlock.rs`)
 
@@ -1319,8 +1319,7 @@ take, `Map::take`, calls `mark_take`, which returns the mark it was given), not 
 a record's row carries its run, so replaying a `Put` raises it, and a fold writes the marks whole). `jobs::recover`
 seeds `Map::marks` from `Ledger::marks`, which `mark_restore` makes at least the saved mark and at least the runs of the
 rows the files hold. It lives where the job table's durable state lives, so it survives every event the table does
-(`SIGHUP`, a crash, `SIGTERM`: `forget` empties the rows and keeps the marks), and the output files, which a stop
-removes, do not outlive it. Without `EXECD_STATE_DIR` no ledger exists, nothing of the table survives a restart, and a
+(`SIGHUP`, a crash, `SIGTERM`). Without `EXECD_STATE_DIR` no ledger exists, nothing of the table survives a restart, and a
 restart begins at run 1. The mark is one number per `(scope, name)` ever used, and is not bounded by the table; a
 bound that keeps uniqueness is a per-scope floor (raise it to the evicted mark, start unknown names above it), not
 done. `name` and `run` are in the ledger, so a restart puts a running job's name back (still held) and the next start
@@ -1689,8 +1688,26 @@ slows the customer's own work, and execd's Pss before, at its peak and a minute 
 each registered group (`job_kernel::shutdown_of(kind, recorded, stop)`, `recorded` is whether there is a ledger).
 
 **A stop (`SIGTERM`, `SIGINT`) ends every group (S6)**, a job's included, with or without a ledger: jobs get `SIGTERM`, then `SIGKILL` after
-a 300 ms grace (`JOB_STOP_GRACE`), commands are killed, and the ledger is emptied so the next execd adopts nothing.
+a 300 ms grace (`JOB_STOP_GRACE`) and commands are killed. With a ledger each job's end (its code or signal) is recorded,
+its output synced as at any end, and its row, its name's mark and its output files stay under the normal retention, so
+`/v1/jobs` and `/v1/logs` answer them after the stop. Without a ledger nothing is kept.
 `mut_term_keeps_jobs` (a stop that behaves as a restart) fails Verus and `tests/restart.rs::a_sigterm_to_execd_ends_every_job_even_with_a_ledger`.
+
+The whole stop has one deadline, `STOP_DEADLINE` (3.5 s), under the 5 s a sandbox's supervisor gives before `SIGKILL`
+(`jobs::record_stopped`). In order, cheapest first: the ends the supervisors see are appended to the ledger, which waits for
+no `fsync` and is tried even when the deadline has passed; then the wait for each output's sync, then the ledger whole and
+synced; last, the jobs' cgroups are removed (`jobs::release_stopped`, what is left is the next start's to sweep).
+
+Who syncs: an output only by its job's supervisor, as at any end (`jobs::settle`: the job's spool files, journal and ring
+chunks, then its row as ended); the stop waits for those and syncs only the ledger. A supervisor that is late leaves a row
+that does not say ended. Its output is what the spool and the pipes' keeper hold: the next execd reads it to the end and
+syncs it, and bytes that nothing holds any more are served as a gap (`lost`), never silently missing. Cut off at any moment, the ledger is one the next
+start reads: every row written after the kills is marked `halted`, and the next execd adopts none of them, on any boot, so it
+signals no reused pid (`execd_jobs::alive_in_boot`). A job whose end is not in its row has
+the status left in its spool, else the lost one (`-1`), and is never listed running: while the next execd still reads its
+output its row says `exited` ("Its end is told with its final offset"). A row
+whose output was not synced in time says so as at any end ("What a machine crash keeps"): the same boot keeps its status, another
+boot says lost. A process that survived `SIGKILL` (stuck in the kernel) is not adopted either.
 
 **A restart (`SIGHUP`)** decides as follows (`Handle::restart`); `SIGHUP` for the workload's own commands is unchanged (they start with `SIG_DFL`):
 

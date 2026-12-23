@@ -29,7 +29,7 @@
 //! table also keeps, for every `(scope, name)` that ever had a saved row, the greatest run it ever had (its
 //! high-water mark, `execd_jobs::logs::mark_raise`), and it only rises. [`FILE`] holds it (`marks`); a record of
 //! [`LOG`] carries a run in its row, so replaying one raises it. It outlives the rows, a retention sweep, a
-//! restart and the server's stop (`forget` empties the rows, never the marks), so a name's next run is never
+//! restart and the server's stop, so a name's next run is never
 //! one that was issued.
 //!
 //! **What a machine crash can lose.** A change is in the page cache when [`Ledger::save`] returns, and a thread of the
@@ -162,6 +162,9 @@ pub(crate) struct Entry {
     /// A stop of it was accepted (`State::stop_owed`): a restart that finds its group alive carries it out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stop: bool,
+    /// A stop of execd killed every group before this row was written (S6): a restart adopts nothing of it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub halted: bool,
 }
 
 /// The kernel's id of this boot (`/proc/sys/kernel/random/boot_id`), read once; `EXECD_BOOT_ID` stands in for
@@ -449,6 +452,7 @@ impl Entry {
             kept,
             seen: k.seen,
             stop: k.stop_owed,
+            halted: false,
             started: k.started,
             born: 0,
             end_ns: 0,
@@ -655,10 +659,6 @@ struct Log {
     /// The log on disk is not to be appended to until a fold rewrites it: a record was cut short, a
     /// write failed, or the log names a file that is not the one there.
     repair: bool,
-    /// [`Ledger::forget`] ran: the server is stopping and has ended every job. Nothing writes the
-    /// ledger again, so a save that was already on its way (a job's end, seen after the forget) cannot
-    /// put the table back for the next execd to find.
-    forgotten: bool,
     /// The marks of the names' runs ([`Marks`]): never lowered, kept when the rows are gone.
     marks: Marks,
 }
@@ -675,7 +675,6 @@ impl Log {
             crc: 0,
             table: 0,
             repair: true,
-            forgotten: false,
             marks: Marks::default(),
         }
     }
@@ -795,9 +794,6 @@ impl Ledger {
     pub fn save(&self, snapshot: impl FnOnce() -> Vec<Entry>) -> bool {
         let Some(dir) = &self.dir else { return true };
         let mut st = crate::proc::locked(&self.state);
-        if st.forgotten {
-            return false;
-        }
         let rows = snapshot();
         st.marks.note(&rows);
         // The rows the log does not have as they now are, and the ones it has that the table does not.
@@ -859,23 +855,9 @@ impl Ledger {
     pub fn save_whole(&self, snapshot: impl FnOnce() -> Vec<Entry>) {
         let Some(dir) = &self.dir else { return };
         let mut st = crate::proc::locked(&self.state);
-        if st.forgotten {
-            return;
-        }
         let rows = snapshot();
         st.marks.note(&rows);
         self.whole(dir, &mut st, false, &rows);
-    }
-
-    /// The server is going away and kills every group: the table is empty, and both files say so.
-    pub fn forget(&self) {
-        let Some(dir) = &self.dir else { return };
-        let mut st = crate::proc::locked(&self.state);
-        st.forgotten = true;
-        self.whole(dir, &mut st, false, &[]);
-        // Nothing writes the ledger again, so there is nothing to retry.
-        self.syncs.unwritten.store(false, Ordering::Release);
-        self.syncs.unsynced.store(false, Ordering::Release);
     }
 
     /// [`Self::save`] for a keyed start's claim (K10): the file is written, synced, renamed and its directory synced,
@@ -888,10 +870,6 @@ impl Ledger {
             return Persist::Durable;
         };
         let mut st = crate::proc::locked(&self.state);
-        if st.forgotten {
-            // A start that reached here as the server stopped: its claim is not kept, so it is refused.
-            return Persist::Failed;
-        }
         let rows = snapshot();
         st.marks.note(&rows);
         let written = fault::io(At::LedgerClaim, Who::Path(dir), || {
@@ -1379,22 +1357,6 @@ mod tests {
         assert_eq!(number(LOG), 10);
     }
 
-    /// A stop that ended every job leaves the ledger empty, and a save already on its way (a job's end
-    /// seen after the stop's forget) does not put the table back. Red when `forget` does not close the
-    /// ledger: the next execd would adopt a job the stop ended.
-    #[test]
-    fn a_save_after_the_stops_forget_leaves_the_ledger_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = Ledger::at(dir.path());
-        ledger.save(|| vec![row("a")]);
-        assert_eq!(ledger.load().unwrap().len(), 1);
-        ledger.forget();
-        ledger.save(|| vec![row("a")]);
-        ledger.save_whole(|| vec![row("a")]);
-        assert_eq!(ledger.claim(|| vec![row("a")]), Persist::Failed);
-        assert!(Ledger::at(dir.path()).load().unwrap().is_empty());
-    }
-
     fn named(id: &str, name: &str, run: u64) -> Entry {
         let mut e = row(id);
         e.name = Some(name.into());
@@ -1402,8 +1364,8 @@ mod tests {
         e
     }
 
-    /// A name's mark outlives its rows: saved by a record, folded into the file, and kept by the stop that
-    /// empties the table. Red under `mut_mark_restart_forgets` (a load continues from the rows it holds).
+    /// A name's mark outlives its rows: saved by a record and folded into the file. Red under
+    /// `mut_mark_restart_forgets` (a load continues from the rows it holds).
     #[test]
     fn a_mark_outlives_the_rows_of_its_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -1415,9 +1377,8 @@ mod tests {
         let l = Ledger::at(dir.path());
         assert!(l.load().unwrap().is_empty());
         assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
-        // A fold writes the marks into the file; the stop keeps them.
+        // A fold writes the marks into the file.
         l.save_whole(Vec::new);
-        l.forget();
         let l = Ledger::at(dir.path());
         assert!(l.load().unwrap().is_empty());
         assert_eq!(l.marks(), [("s".to_string(), "web".to_string(), 2)]);
