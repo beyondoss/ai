@@ -197,3 +197,61 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     assert_eq!(again.status, 200, "{}", again.json());
     assert_eq!(points.count("ring.read"), 2);
 }
+
+/// Every place held by a read the disk does not answer: a command runs, a running job is stopped, a further read
+/// fails after its wait (`mut_read_no_place_bound`), and `SIGTERM` still ends execd.
+#[tokio::test]
+async fn with_every_place_hung_the_rest_goes_on() {
+    let points = Points::new();
+    points.set("read.places", 2);
+    points.set("read.wait", 1000);
+    let mut execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    for name in ["first", "second", "third"] {
+        job(a, name, ONE_CHUNK).await;
+        ended(a, name).await;
+    }
+    job(a, "sleeper", "exec sleep 300").await;
+    points.hold("ring.read");
+    let hung = ["first", "second"].map(|name| {
+        tokio::spawn(async move {
+            let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
+        })
+    });
+    points.reached("ring.read", 2).await;
+    points.pass_new("ring.read");
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", "printf ok"] }),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let stop =
+        json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["sleeper"] } });
+    assert_eq!(post(a, &[], &stop).await.status, 200);
+    ended(a, "sleeper").await;
+    let asked = Instant::now();
+    let refused = Rest::new(a, None)
+        .call("GET", &logs("third"), &[], b"")
+        .await;
+    assert_error(&refused, 500, "internal_error");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(1000),
+        "refused without waiting"
+    );
+    assert!(
+        hung.iter().all(|h| !h.is_finished()),
+        "a held read answered"
+    );
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while execd.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "execd did not end");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

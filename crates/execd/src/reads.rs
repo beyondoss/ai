@@ -10,14 +10,15 @@
 //!
 //! **Bounded** by [`PLACES`]. A read holds its job's output lock from before it asks for a place until the disk
 //! answers, so a job has at most one place, and a disk that hangs for some jobs leaves the others theirs. A read
-//! that gets none within [`PLACE_WAIT`] fails as one the disk refused does: nothing is moved past, try again.
+//! that gets none within [`PLACE_WAIT`], or no thread, fails as one the disk refused does: nothing is moved past,
+//! try again. It is never made on the runtime.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 
 use crate::fault::{self, At, Who};
 use crate::proc::locked;
@@ -30,45 +31,71 @@ const PLACE_WAIT: Duration = Duration::from_secs(5);
 const IDLE_MAX: usize = 4;
 const IDLE_FOR: Duration = Duration::from_secs(10);
 
-/// One read's right to a thread.
-pub(crate) type Place = OwnedSemaphorePermit;
-
 fn knob(at: At) -> Option<u64> {
     fault::knob(at, Who::Execd).and_then(|v| v.parse().ok())
 }
 
-/// A place, or `None` after [`PLACE_WAIT`] of others holding all of them.
-pub(crate) async fn place() -> Option<Place> {
+fn places() -> Arc<Semaphore> {
     static FREE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let free = FREE.get_or_init(|| {
+    FREE.get_or_init(|| {
         let places = if cfg!(feature = "mut_read_no_place_bound") {
             Semaphore::MAX_PERMITS
         } else {
             knob(At::ReadPlaces).map_or(PLACES, |n| usize::try_from(n).unwrap_or(PLACES))
         };
         Arc::new(Semaphore::new(places))
-    });
-    let wait = knob(At::ReadWait).map_or(PLACE_WAIT, Duration::from_millis);
-    tokio::time::timeout(wait, free.clone().acquire_owned())
-        .await
-        .ok()?
-        .ok()
+    })
+    .clone()
 }
 
 type Job = Box<dyn FnOnce() + Send>;
 
 /// The threads waiting for a read, by a number of their own.
 static IDLE: Mutex<Vec<(u64, SyncSender<Job>)>> = Mutex::new(Vec::new());
+/// The threads there are, and word that one of them is free or gone.
+static LIVE: AtomicU64 = AtomicU64::new(0);
+static FREED: Notify = Notify::const_new();
 
-/// Run `read` on a kept thread, holding `place` until it returns. It is not begun for a caller that has left by
-/// the time a thread has it. Where no thread can be had it runs here, on the runtime. `T::default()` if it
-/// panics.
-pub(crate) async fn run<T: Default + Send + 'static>(
-    place: Place,
-    read: impl FnOnce() -> T + Send + 'static,
-) -> T {
+/// A kept thread, or a new one. Where none can be made, one of those there are when it is free, within `wait`;
+/// `None` where there is none.
+async fn thread(wait: Duration) -> Option<SyncSender<Job>> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let freed = FREED.notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        let idle = locked(&IDLE).pop();
+        if let Some((_, worker)) = idle {
+            return Some(worker);
+        }
+        if let Some(worker) = start() {
+            return Some(worker);
+        }
+        if LIVE.load(Ordering::SeqCst) == 0
+            || tokio::time::timeout_at(deadline, freed).await.is_err()
+        {
+            return None;
+        }
+    }
+}
+
+/// Run `read` of `state` on a thread of its own, never on the runtime: a disk that hangs would hang execd. `Err`
+/// gives `state` back with nothing read: no place or no thread came within [`PLACE_WAIT`]. It is not begun for a
+/// caller that has left by the time a thread has it. `T::default()` if it panics.
+pub(crate) async fn run<S: Send + 'static, T: Default + Send + 'static>(
+    state: S,
+    read: impl FnOnce(S) -> T + Send + 'static,
+) -> Result<T, S> {
+    let wait = knob(At::ReadWait).map_or(PLACE_WAIT, Duration::from_millis);
+    let Ok(Ok(place)) = tokio::time::timeout(wait, places().acquire_owned()).await else {
+        return Err(state);
+    };
+    let Some(worker) = thread(wait).await else {
+        return Err(state);
+    };
+    // Nothing is awaited between a thread's being taken and its being given the job.
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let read = crate::fault::context::carried_fn(read);
+    let read = crate::fault::context::carried_fn(move || read(state));
     let job: Job = Box::new(move || {
         if !tx.is_closed() {
             let out = read();
@@ -76,44 +103,38 @@ pub(crate) async fn run<T: Default + Send + 'static>(
             let _ = tx.send(out);
         }
     });
-    let idle = locked(&IDLE).pop();
-    let left = match idle {
-        Some((_, worker)) => worker.send(job).err().map(|e| e.0),
-        None => Some(job),
-    };
-    if let Some(job) = left
-        && let Some(job) = start(job)
-    {
-        job();
-    }
-    rx.await.unwrap_or_default()
+    let _ = worker.send(job);
+    Ok(rx.await.unwrap_or_default())
 }
 
-/// A new thread for `job`; `job` back where none can be made.
-fn start(job: Job) -> Option<Job> {
+/// A new thread, waiting for its first read; `None` where none can be made.
+fn start() -> Option<SyncSender<Job>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let (send, recv) = sync_channel::<Job>(1);
-    // The job goes through the channel, so that it is still here if the thread is not made.
-    if let Err(e) = send.send(job) {
-        return Some(e.0);
-    }
-    let recv = Arc::new(Mutex::new(recv));
-    let theirs = recv.clone();
-    let spawned = fault::io(At::ProcThread, Who::Execd, || {
+    let back = send.clone();
+    fault::io(At::ProcThread, Who::Execd, || {
         std::thread::Builder::new()
             .name("execd-read".into())
             .stack_size(256 << 10)
-            .spawn(move || work(id, &send, &locked(&theirs)))
-    });
-    if spawned.is_ok() {
-        return None;
-    }
-    let left = locked(&recv);
-    left.try_recv().ok()
+            .spawn(move || work(id, &back, &recv))
+    })
+    .ok()?;
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    Some(send)
 }
 
+/// One thread's reads, until it has been idle for [`IDLE_FOR`] or enough others are.
 fn work(id: u64, send: &SyncSender<Job>, jobs: &Receiver<Job>) {
+    /// Counts the thread out however it ends, a read that panics among them.
+    struct Gone;
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+            FREED.notify_waiters();
+        }
+    }
+    let _gone = Gone;
     let mut next = jobs.recv().ok();
     while let Some(job) = next {
         job();
@@ -124,6 +145,7 @@ fn work(id: u64, send: &SyncSender<Job>, jobs: &Receiver<Job>) {
             }
             idle.push((id, send.clone()));
         }
+        FREED.notify_waiters();
         next = jobs.recv_timeout(IDLE_FOR).ok().or_else(|| {
             let mut idle = locked(&IDLE);
             match idle.iter().position(|w| w.0 == id) {

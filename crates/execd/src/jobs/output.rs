@@ -184,17 +184,15 @@ pub(crate) async fn read_checked(
             .await
             .ok();
     }
-    let Some(place) = reads::place().await else {
-        return Some((out, Err(no_reader())));
-    };
-    reads::run(place, move || {
+    reads::run(out, move |out| {
         let w = out.window_checked(offset, max);
         Some((out, w))
     })
     .await
+    .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
-/// Every place for a read is taken: the read fails as one the disk refused does.
+/// No place or no thread for a read: it fails as one the disk refused does.
 fn no_reader() -> std::io::Error {
     std::io::Error::other("no reader is free")
 }
@@ -205,10 +203,9 @@ pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<std::i
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
         return Some(out.window_checked(offset, max));
     }
-    let Some(place) = reads::place().await else {
-        return Some(Err(no_reader()));
-    };
-    reads::run(place, move || Some(out.window_checked(offset, max))).await
+    reads::run(out, move |out| Some(out.window_checked(offset, max)))
+        .await
+        .unwrap_or_else(|_| Some(Err(no_reader())))
 }
 
 #[cfg(test)]

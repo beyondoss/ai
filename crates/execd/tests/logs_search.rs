@@ -1180,16 +1180,17 @@ async fn a_search_reads_on_a_thread_that_stays() {
     assert!(kept >= 1, "no thread stayed after the reads");
 }
 
-/// Where no thread can be had for a read, it is made where the search runs, and the answer is the same.
+/// Where no thread can be made, a read goes to one that is kept; with none it fails, to be tried again. It is
+/// never made on the runtime, which a disk that hangs would hang.
 #[tokio::test]
-async fn a_search_answers_when_no_thread_can_be_made() {
+async fn with_no_thread_for_a_read_it_takes_a_kept_one_or_says_try_again() {
     let fx = rig();
     fx.start("api", &json_lines("api", 20_000)).await;
     fx.ended(&["api"]).await;
     let params = [("query", "level:error"), ("limit", "10000")];
-    // Before any read, so that there is no kept thread to use.
     fx.points.fail("proc.thread", 11);
-    let (without, _) = fx.all(&params, 600_000).await;
+    let r = fx.rest.call("GET", &url(&params), &[], b"").await;
+    assert_error(&r, 500, "internal_error");
     assert!(
         fx.points.count("proc.thread") > 0,
         "the point was not reached"
@@ -1197,5 +1198,8 @@ async fn a_search_answers_when_no_thread_can_be_made() {
     fx.points.clear();
     let (with, _) = fx.all(&params, 600_000).await;
     assert!(!with.is_empty());
-    assert_eq!(with, without);
+    // The thread that read is kept: no other is needed.
+    fx.points.fail("proc.thread", 11);
+    let (kept, _) = fx.all(&params, 600_000).await;
+    assert_eq!(with, kept);
 }

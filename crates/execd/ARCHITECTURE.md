@@ -1219,7 +1219,8 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
   such read, and a stream of that job keeps sending heartbeats while it waits. It takes nothing of the runtime's blocking pool (the
   archive, the journal and the listener), and no stop or restart waits for it. With every place taken, a read fails after 5 s as one
   the disk refused does, and nothing is moved past. A caller that leaves while its read waits never has it begun. Where no thread can
-  be had, the read is made on the runtime (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_thread_per_piece`,
+  be made, a read takes a kept one when it is free, and with none it fails the same way: it is never made on the runtime, which a
+  disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_thread_per_piece`,
   `mut_read_on_runtime_pool`, `mut_read_no_place_bound`).
 - A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
