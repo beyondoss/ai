@@ -572,7 +572,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     for q in [
         "scope=s&tail=10000",
         "scope=s&since=1h",
-        "scope=s&query=web",
+        "scope=s&query=web&since=1h",
     ] {
         let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
         assert_error(&r, 500, "internal_error");
