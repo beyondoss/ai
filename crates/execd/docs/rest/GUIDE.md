@@ -520,7 +520,7 @@ c -G "$H/v1/logs" -d scope=s --data-urlencode 'query=level:>=warn status:>=500 -
 A word or `"phrase"` is found anywhere in the line, any case. `field:value` reads a JSON line's field (`level:error`,
 `status:>=500`, `user.plan:pro`, `duration_ms:[500 TO *]`), `/regex/` matches as written, a space or `AND` is both,
 `OR` either, `-x` not. The exact rules are `crates/logs-query/RULES.md`. A mistake is `400` with what was expected:
-`expected a value after "status:>=" at character 10`. A JSON line's entry also says its `level` and `message`.
+`missing keyword TO at character 11`, the character named where it is known. A JSON line's entry also says its `level` and `message`.
 
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
 matched part by part.

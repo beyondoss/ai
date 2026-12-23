@@ -194,7 +194,7 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
     fx.ended(&["web"]).await;
     let r = fx
         .rest
-        .call("GET", &url(&[("query", "status:>=")]), &[], b"")
+        .call("GET", &url(&[("query", "name:[1 TO 2")]), &[], b"")
         .await;
     assert_error(&r, 400, "invalid_request");
     assert!(
