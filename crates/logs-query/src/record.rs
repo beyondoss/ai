@@ -1,8 +1,11 @@
 //! A line as the rules see it: cleaned text, the facts about it, and its JSON if it is an object.
 
 use std::borrow::Cow;
+use std::fmt;
 
 use memchr::memchr;
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use crate::level::{LEVEL_KEYS, Level, MESSAGE_KEYS};
@@ -30,7 +33,7 @@ pub struct Summary {
 /// The `level` and `message` of a line. A plain line has neither to show: its text is the message.
 pub fn summarize(line: &[u8]) -> Summary {
     let text = clean(line);
-    object(&text).as_ref().map(Summary::of).unwrap_or_default()
+    named(&text).as_ref().map(Summary::of).unwrap_or_default()
 }
 
 impl Summary {
@@ -112,6 +115,142 @@ pub(crate) fn object(text: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(text).ok()
 }
 
+/// [`object`] with only what a [`Summary`] can be taken from: the line is read whole, so it is an object exactly
+/// when `object` says so, and nothing else of it is kept. Every entry a read gives is summarized, so this is what
+/// a plain read pays for a JSON line.
+fn named(text: &str) -> Option<Map<String, Value>> {
+    if !looks_like_object(text) {
+        return None;
+    }
+    let mut json = serde_json::Deserializer::from_str(text);
+    let read = Keep::Top.deserialize(&mut json).ok()?;
+    json.end().ok()?;
+    match read {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// What of a value is kept.
+#[derive(Clone, Copy)]
+enum Keep<'k> {
+    /// The line's object: its members that [`LEVEL_KEYS`] and [`MESSAGE_KEYS`] name, or begin.
+    Top,
+    /// A member they name or begin: a string or a number as it is, and of an object the members that finish a
+    /// name `member.` begins.
+    Member(&'k str),
+    /// The same, one object down: only a string or a number.
+    Scalar,
+    /// Read, and dropped.
+    Nothing,
+}
+
+impl Keep<'_> {
+    fn keys() -> impl Iterator<Item = &'static str> {
+        LEVEL_KEYS.into_iter().chain(MESSAGE_KEYS)
+    }
+
+    /// What to keep of the member `key` of an object kept this way; `None`: nothing.
+    fn member<'a>(self, key: &'a str) -> Option<Keep<'a>>
+    where
+        Self: 'a,
+    {
+        let under = |name: &str| {
+            name.strip_prefix(key)
+                .and_then(|n| n.strip_prefix('.'))
+                .is_some()
+        };
+        match self {
+            Keep::Top => Self::keys()
+                .any(|k| k == key || under(k))
+                .then_some(Keep::Member(key)),
+            Keep::Member(of) => Self::keys()
+                .any(|k| k.strip_prefix(of).and_then(|n| n.strip_prefix('.')) == Some(key))
+                .then_some(Keep::Scalar),
+            Keep::Scalar | Keep::Nothing => None,
+        }
+    }
+
+    fn scalar(self, v: impl Into<Value>) -> Value {
+        match self {
+            Keep::Member(_) | Keep::Scalar => v.into(),
+            Keep::Top | Keep::Nothing => Value::Null,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Keep<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Keep<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(self.scalar(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(self.scalar(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(self.scalar(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(match self {
+            Keep::Member(_) | Keep::Scalar => Value::String(v.to_owned()),
+            Keep::Top | Keep::Nothing => Value::Null,
+        })
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        while seq.next_element_seed(Keep::Nothing)?.is_some() {}
+        Ok(Value::Null)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(Text(key)) = map.next_key()? {
+            match self.member(&key) {
+                Some(keep) => {
+                    let v = map.next_value_seed(keep)?;
+                    // A repeated key's last value wins, as in `object`.
+                    kept.insert(key.into_owned(), v);
+                }
+                None => {
+                    map.next_value_seed(Keep::Nothing)?;
+                }
+            }
+        }
+        Ok(match self {
+            Keep::Top | Keep::Member(_) => Value::Object(kept),
+            Keep::Scalar | Keep::Nothing => Value::Null,
+        })
+    }
+}
+
+/// A key, borrowed where the line spells it without escapes.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
 /// A decoded string as it is matched.
 pub(crate) fn decoded(s: &str) -> Cow<'_, str> {
     match strip_colour(s.as_bytes()) {
@@ -182,4 +321,70 @@ pub(crate) fn level_of(map: &Map<String, Value>) -> Option<Cow<'_, str>> {
 
 pub(crate) fn message_of(map: &Map<String, Value>) -> Option<Cow<'_, str>> {
     first_of(map, &MESSAGE_KEYS, |v| v.as_str().map(decoded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `summarize` keeps less than it reads; it says what reading the whole object says, and nothing of a line
+    /// that is not one.
+    #[test]
+    fn a_summary_is_that_of_the_whole_object() {
+        let deep = format!(
+            r#"{{"level":"info","a":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let mut lines: Vec<String> = [
+            r#"{"level":"info","msg":"a"}"#,
+            r#"{"l\u0065vel":"warn","message":"a\nb","x":{"level":"no"}}"#,
+            r#"{"log":{"level":40,"other":1},"fields":{"message":"in"}}"#,
+            r#"{"log.level":"error","fields.message":"dotted"}"#,
+            r#"{"level":"info","level":{"a":1},"msg":"x","msg":[1]}"#,
+            r#"{"log":{"level":"a"},"log":2,"fields":{"message":"b"},"fields":{}}"#,
+            r#"{"level":1.5,"severity":true,"lvl":-3,"message":7,"msg":null,"event":"e"}"#,
+            r#"{"msg":"\u001b[31mred"}"#,
+            r#"{"level":"info","x":"\ud800"}"#,
+            r#"{"level":"info","x":1e400}"#,
+            r#"{"level":"info",}"#,
+            r#"{"level":"info"} {"a":1}"#,
+            r#"{"level":"info""#,
+            "plain",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        lines.push(deep);
+        // Every pair of the keys and shapes, so that order and repetition are covered.
+        let keys = [
+            "level",
+            "log",
+            "log.level",
+            "fields",
+            "message",
+            "severity",
+            "zz",
+        ];
+        let values = [
+            r#""s""#,
+            "3",
+            "[1,{}]",
+            r#"{"level":"n","message":"m"}"#,
+            "null",
+        ];
+        for a in keys {
+            for b in keys {
+                for v in values {
+                    for w in values {
+                        lines.push(format!(r#"{{"{a}":{v},"{b}":{w}}}"#));
+                    }
+                }
+            }
+        }
+        for line in lines {
+            let text = clean(line.as_bytes());
+            let whole = object(&text).as_ref().map(Summary::of).unwrap_or_default();
+            assert_eq!(summarize(line.as_bytes()), whole, "{line}");
+        }
+    }
 }

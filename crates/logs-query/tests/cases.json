@@ -1040,7 +1040,11 @@
   "errors": [
     {
       "query": "status:>=",
-      "error": "expected a value after `status:>=`"
+      "error": "expected a value after `status:>=` at character 10"
+    },
+    {
+      "query": "a status:< ",
+      "error": "expected a value after `status:<` at character 11"
     },
     {
       "query": "status:",
@@ -1140,7 +1144,7 @@
     },
     {
       "query": "é status:>=",
-      "error": "expected a value after `status:>=`"
+      "error": "expected a value after `status:>=` at character 12"
     },
     {
       "query": "a b OR c",

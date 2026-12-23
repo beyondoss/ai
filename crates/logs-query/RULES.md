@@ -128,7 +128,9 @@ throughout.
 ## Refused
 
 A query is refused, never partly run, with what was wrong and, where the library says, at which
-character (counted from 1): `missing keyword TO at character 11`. Where it says nothing: `the query
+character (counted from 1): `missing keyword TO at character 11`. A comparison with nothing after
+it at the end of the query names the end: `expected a value after ... at character 10` for
+`status:>=`. Where it says nothing: `the query
 could not be read`. Also refused: boost (`^2`), words near each other (`"a b"~3`), a range with no
 field, `name:>=` with nothing after it, and `IN` as a bare word.
 
