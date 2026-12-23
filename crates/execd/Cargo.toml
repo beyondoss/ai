@@ -305,6 +305,7 @@ mut_recover_reends_ended = [
 mut_adopted_status_lost = [
   "beyond-execd-jobs/mut_adopted_status_lost",
 ]
+mut_claim_says_nothing_lost = ["beyond-execd-jobs/mut_claim_says_nothing_lost"]
 mut_recover_forgets_shell_status = [
   "beyond-execd-jobs/mut_recover_forgets_shell_status",
 ] # a restart ends a job whose shell had exited with the lost-status code (R3)

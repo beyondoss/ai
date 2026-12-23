@@ -4942,6 +4942,10 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 );
                 e.lost.max(kernel::tail::lost_bytes(None, 0))
             }
+            // A lost job whose row names no spool: what it wrote is not known.
+            (false, false) if kernel::loses_unsaid(how, &state, e.spool.is_some()) => {
+                e.lost.max(kernel::tail::lost_bytes(None, 0))
+            }
             (false, false) => e.lost.max(holed),
         };
         let tail = tail.filter(|_| lost == 0);
