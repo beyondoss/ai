@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Generic, Sequence, TypeGuard, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import _kernel as K
 from .errors import (
@@ -43,6 +43,8 @@ from .models import (
 KILL_GRACE_MS = 300
 #: The response body cap (FILES-OVER-EXEC.md section 2).
 DEFAULT_MAX_RESPONSE = 16 * 1024 * 1024
+#: The most a page of logs may be: past the exec cap, since JSON escaping can grow a 4 MiB tail several times.
+LOGS_MAX_RESPONSE = 32 * 1024 * 1024
 #: Grace added to ``timeout_ms`` for the whole exchange, so the endpoint's own timeout report wins.
 GRACE_S = 30.0
 #: An exec stream with no frame (not even a heartbeat) for this long is a dead connection. (A job
@@ -140,6 +142,13 @@ def too_large(url: str, cap: int) -> TooLargeError:
         "command ran, but its output is too large to return; narrow it (e.g. pipe through "
         "`head`) rather than re-running it unchanged"
     )
+
+
+def logs_url(url: str, params: Sequence[tuple[str, str]]) -> str:
+    """``GET v1/logs`` beside the exec URL, keeping the URL's own query."""
+    own = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    at = urlsplit(urljoin(url, "v1/logs"))
+    return urlunsplit(at._replace(query=urlencode([*own, *params])))
 
 
 def e2b_sandbox_id(url: str) -> str:

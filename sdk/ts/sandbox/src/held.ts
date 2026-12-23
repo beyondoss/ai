@@ -13,6 +13,7 @@ import {
   SessionEndedError,
   TimeoutError,
   TransportError,
+  withStatus,
 } from "./errors.js";
 import type { SandboxError } from "./errors.js";
 import { decodeJobLine } from "./http.js";
@@ -65,8 +66,17 @@ const randomKey = (): bigint => {
   return b[0] ?? 0n;
 };
 
-/** The error class of each of the kernel's faults. One to one. */
 function faultError(
+  fault: Fault,
+  status: number,
+  detail: string,
+  id: string,
+): SandboxError {
+  return withStatus(faultClass(fault, status, detail, id), status);
+}
+
+/** The error class of each of the kernel's faults. One to one. */
+function faultClass(
   fault: Fault,
   status: number,
   detail: string,
