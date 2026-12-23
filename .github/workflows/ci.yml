@@ -632,12 +632,13 @@ jobs:
         with:
           shared-key: tests
           save-if: false
-      # main's execd first, in the same target directory: the second build then compiles only what differs.
+      # In a target directory of its own: in a shared one cargo takes main's build of a crate this commit changed for
+      # current (same package, files older than the artifact), and the simulation would test main's code.
       - name: build main's execd
         run: |
           git worktree add "$RUNNER_TEMP/main" origin/main
-          CARGO_TARGET_DIR="$PWD/target" cargo build --locked -p beyond-execd --manifest-path "$RUNNER_TEMP/main/Cargo.toml"
-          cp target/debug/execd "$RUNNER_TEMP/execd-main"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/main-target" cargo build --locked -p beyond-execd --manifest-path "$RUNNER_TEMP/main/Cargo.toml"
+          cp "$RUNNER_TEMP/main-target/debug/execd" "$RUNNER_TEMP/execd-main"
         timeout-minutes: 10
       - name: build
         run: cargo build --locked -p beyond-execd -p beyond-execd-sim-run

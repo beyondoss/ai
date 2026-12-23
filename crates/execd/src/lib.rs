@@ -48,6 +48,7 @@ pub use execd_jobs as job_kernel;
 #[doc(hidden)]
 pub use execd_wire as wire_kernel;
 mod jobs;
+mod kept;
 mod ledger;
 pub mod log;
 mod notify;

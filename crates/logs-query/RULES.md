@@ -42,6 +42,10 @@ raw line, keys and punctuation included, not the decoded values.
 `name:value`, with no space after the colon. A name starts with a letter, `_` or `@`, and goes on
 with letters, digits, `_ . - @` or `\x`. Names are case-sensitive; values are not.
 
+A term with `//` right after its colon is an address, not a field: `http://api.local/x`,
+`postgres://db` and `-s3://bucket` search the text, as words do. For a field whose value starts with
+`//`, quote the value: `name:"//x"`.
+
 | Case                      | Rule                                                                                                                        | Example                                                                     |
 | ------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | the value                 | the whole value, any case                                                                                                   | `path:/health` does not match `/healthz`                                    |

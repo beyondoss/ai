@@ -132,7 +132,12 @@
       "line": "a*b",
       "matches": true
     },
-    { "rule": "star alone", "query": "*", "line": "anything", "matches": true },
+    {
+      "rule": "star alone",
+      "query": "*",
+      "line": "anything",
+      "matches": true
+    },
     {
       "rule": "empty query",
       "query": "  ",
@@ -492,63 +497,82 @@
       "query": "job:web",
       "line": "x",
       "matches": true,
-      "meta": { "job": "web" }
+      "meta": {
+        "job": "web"
+      }
     },
     {
       "rule": "job is never a JSON key",
       "query": "job:web",
       "line": "{\"job\":\"web\"}",
       "matches": false,
-      "meta": { "job": "api" }
+      "meta": {
+        "job": "api"
+      }
     },
     {
       "rule": "stream",
       "query": "job:web stream:stderr",
       "line": "x",
       "matches": true,
-      "meta": { "job": "web", "stream": "stderr" }
+      "meta": {
+        "job": "web",
+        "stream": "stderr"
+      }
     },
     {
       "rule": "run",
       "query": "run:>2",
       "line": "x",
       "matches": true,
-      "meta": { "run": 3 }
+      "meta": {
+        "run": 3
+      }
     },
     {
       "rule": "a time range",
       "query": "timestamp:[2026-12-22T03:00Z TO 2026-12-22T03:05Z]",
       "line": "x",
       "matches": true,
-      "meta": { "t": "2026-12-22T03:05:59.999Z" }
+      "meta": {
+        "t": "2026-12-22T03:05:59.999Z"
+      }
     },
     {
       "rule": "a time range",
       "query": "timestamp:[2026-12-22T03:00Z TO 2026-12-22T03:05Z]",
       "line": "x",
       "matches": false,
-      "meta": { "t": "2026-12-22T03:06:00Z" }
+      "meta": {
+        "t": "2026-12-22T03:06:00Z"
+      }
     },
     {
       "rule": "a time range, open end",
       "query": "timestamp:{2026-12-22T03:00Z TO *]",
       "line": "x",
       "matches": false,
-      "meta": { "t": "2026-12-22T03:00:30Z" }
+      "meta": {
+        "t": "2026-12-22T03:00:30Z"
+      }
     },
     {
       "rule": "a day",
       "query": "timestamp:2026-12-22",
       "line": "x",
       "matches": true,
-      "meta": { "t": "2026-12-22T23:59:59Z" }
+      "meta": {
+        "t": "2026-12-22T23:59:59Z"
+      }
     },
     {
       "rule": "an offset",
       "query": "timestamp:>=2026-12-22T03:00:00+01:00",
       "line": "x",
       "matches": true,
-      "meta": { "t": "2026-12-22T02:00:00Z" }
+      "meta": {
+        "t": "2026-12-22T02:00:00Z"
+      }
     },
     {
       "rule": "a time in a field",
@@ -814,7 +838,78 @@
       "line": "b a",
       "matches": true
     },
-    { "rule": "negated group", "query": "-(a b)", "line": "a", "matches": true }
+    {
+      "rule": "negated group",
+      "query": "-(a b)",
+      "line": "a",
+      "matches": true
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "http://api.local/x",
+      "line": "GET http://api.local/x 200",
+      "matches": true
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "http://api.local/x",
+      "line": "{\"url\":\"http://api.local/x\"}",
+      "matches": true
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "postgres://db",
+      "line": "dial postgres://db:5432 failed",
+      "matches": true
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "s3://bucket",
+      "line": "{\"http\":\"//bucket\"}",
+      "matches": false
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "http://api.local/x",
+      "line": "GET http://api.local/y 200",
+      "matches": false
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "-http://api.local/x",
+      "line": "GET http://api.local/x 200",
+      "matches": false
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "-http://api.local/x",
+      "line": "GET /health 200",
+      "matches": true
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "(s3://bucket OR timeout) put",
+      "line": "put s3://bucket/key",
+      "matches": true
+    },
+    {
+      "rule": "an address is text, not a field",
+      "query": "url:(http://a OR http://b)",
+      "line": "{\"url\":\"http://b\"}",
+      "matches": true
+    },
+    {
+      "rule": "a quoted value may start with slashes",
+      "query": "name:\"//x\"",
+      "line": "{\"name\":\"//x\"}",
+      "matches": true
+    },
+    {
+      "rule": "a quoted value may start with slashes",
+      "query": "name:\"//x\"",
+      "line": "name://x",
+      "matches": false
+    }
   ],
   "errors": [
     {
@@ -829,8 +924,14 @@
       "query": "status: 500",
       "error": "expected a value after \"status:\" at character 8"
     },
-    { "query": "a AND", "error": "expected a term after AND at character 6" },
-    { "query": "a OR", "error": "expected a term after OR at character 5" },
+    {
+      "query": "a AND",
+      "error": "expected a term after AND at character 6"
+    },
+    {
+      "query": "a OR",
+      "error": "expected a term after OR at character 5"
+    },
     {
       "query": "OR a",
       "error": "expected a term before the operator (quote it to search for the word) at character 1"
@@ -839,7 +940,10 @@
       "query": "a AND OR b",
       "error": "expected a term after AND at character 7"
     },
-    { "query": "NOT", "error": "expected a term after NOT at character 4" },
+    {
+      "query": "NOT",
+      "error": "expected a term after NOT at character 4"
+    },
     {
       "query": "- a",
       "error": "expected a term after `-` (quote it to search for the text) at character 2"
@@ -860,7 +964,10 @@
       "query": "a)",
       "error": "found `)` with no `(` before it at character 2"
     },
-    { "query": "()", "error": "expected a term after `(` at character 2" },
+    {
+      "query": "()",
+      "error": "expected a term after `(` at character 2"
+    },
     {
       "query": "foo(bar)",
       "error": "expected a space before `(` (quote the text to search for it) at character 4"
@@ -909,7 +1016,10 @@
       "query": "timestamp:10m",
       "error": "expected a time like 2026-12-22T03:02:00Z at character 11"
     },
-    { "query": "run:>x", "error": "expected a number at character 6" },
+    {
+      "query": "run:>x",
+      "error": "expected a number at character 6"
+    },
     {
       "query": "a:(b:c)",
       "error": "expected a value inside `field:(...)`, found another field at character 4"
