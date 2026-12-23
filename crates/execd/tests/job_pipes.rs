@@ -738,3 +738,70 @@ async fn an_end_found_with_a_lost_keeper_is_told_only_with_the_loss() {
     ended(a2, "w").await;
     assert!(lost(a2, "w").await);
 }
+
+/// The keeper's verdict on a really full disk is a name, which takes no block: where the output ended, so
+/// that a reader of the log gives the kept bytes and then a gap of exactly the rest.
+#[tokio::test]
+async fn a_lost_end_on_a_full_disk_is_told_to_the_byte() {
+    use execd::log::read::{Item, Reader};
+    let disk = Disk::mount(8 * 1024);
+    let flags = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let go = flags.path().join("go");
+    let execd = Execd::start(
+        &[
+            ("EXECD_JOBS_DIR", disk.0.path().to_str().unwrap()),
+            ("EXECD_STATE_DIR", state.path().to_str().unwrap()),
+        ],
+        &[],
+    );
+    let a = SocketAddr::V4(execd.addr);
+    let script = format!(
+        "head -c 1000 /dev/zero | tr '\\0' a; {}; head -c 30000 /dev/zero | tr '\\0' b",
+        wait_for(&go)
+    );
+    start(a, "f", &script).await;
+    // The first bytes are in the log before the disk is filled.
+    let segment = || find(disk.0.path(), "seg.0000000000000000");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while segment().is_none_or(|p| std::fs::metadata(p).unwrap().len() < 1000) {
+        assert!(Instant::now() < deadline, "nothing was written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _fill = disk.fill();
+    std::fs::write(&go, b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let name = format!("lost.{:016x}", 31_000);
+    let verdict = loop {
+        if let Some(found) = find(disk.0.path(), &name) {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "no verdict {name}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let log_dir = verdict.parent().unwrap().join("log");
+    let mut reader = Reader::new();
+    let mut log = reader.open(&log_dir, || Ok(Some(31_000))).unwrap();
+    let mut read = log.read(0);
+    let (mut kept, mut gaps) = (Vec::new(), Vec::new());
+    while let Some(item) = read.next().unwrap() {
+        match item {
+            Item::Data { bytes, .. } => kept.extend_from_slice(bytes),
+            Item::Gap { from, to } => gaps.push((from, to)),
+        }
+    }
+    assert_eq!((kept, gaps), (vec![b'a'; 1000], vec![(1000, 31_000)]));
+}
+
+/// The first entry named `name` under `dir`.
+fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        if e.file_name() == name {
+            return Some(e.path());
+        }
+        e.file_type()
+            .ok()?
+            .is_dir()
+            .then(|| find(&e.path(), name))?
+    })
+}

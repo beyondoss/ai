@@ -79,7 +79,7 @@ use crate::proc::locked;
 
 /// The helper mode.
 pub(crate) const KEEP_PIPES: &str = "keep-pipes";
-/// In a job's spool: the keeper's verdict, `whole` empty or `lost` holding where the output ended.
+/// In a job's spool: the keeper's verdict, an empty file: `whole`, or `lost.<where the output ended, 16 hex>`.
 const WHOLE: &str = "whole";
 const LOST: &str = "lost";
 /// The most descriptors of a message (`X`).
@@ -226,25 +226,20 @@ impl Job {
             self.end = log.end();
         }
         // A verdict that cannot be left is heard by the execd that asks, and by no later one, which
-        // then says lost: never the other way round. A lost one holds where the output ended.
+        // then says lost, size unknown: never the other way round. Where a lost one's output ended is in
+        // its name, which needs no block of a full disk.
         if self.leaves {
+            let name = match lost {
+                true => format!("{LOST}.{:016x}", self.end),
+                false => WHOLE.to_string(),
+            };
             let left = fault::io(At::KeeperVerdict, Who::Mark(&self.mark), || {
                 rustix::fs::openat(
                     &self.dir,
-                    if lost { LOST } else { WHOLE },
+                    name.as_str(),
                     OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::from_raw_mode(0o600),
                 )
-            });
-            let left = left.and_then(|fd| match lost {
-                true => fault::write(
-                    At::KeeperVerdict,
-                    Who::Mark(&self.mark),
-                    &self.end.to_le_bytes(),
-                    |b| rustix::io::write(&fd, b),
-                )
-                .map(drop),
-                false => Ok(()),
             });
             if let Err(e) = left
                 && e != Errno::NOENT
@@ -1395,11 +1390,21 @@ async fn recv_async(sock: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<Optio
 
 /// The verdict a keeper left in the spool.
 fn left(dir: &Path) -> Option<bool> {
-    if dir.join(LOST).exists() {
+    if lost_left(dir).is_some() {
         Some(true)
     } else {
         dir.join(WHOLE).exists().then_some(false)
     }
+}
+
+/// Where a keeper that lost some of the output said it ended, from the verdict it left in `dir`. `None`
+/// with output lost (the keeper's word is missing): a gap of unknown size, never a clean end.
+pub(crate) fn lost_left(dir: &Path) -> Option<u64> {
+    std::fs::read_dir(dir).ok()?.find_map(|entry| {
+        let name = entry.ok()?.file_name();
+        let end = name.to_str()?.strip_prefix(LOST)?.strip_prefix('.')?;
+        u64::from_str_radix(end, 16).ok()
+    })
 }
 
 /// What a keeper this execd did not start said, over its socket in `base`.
