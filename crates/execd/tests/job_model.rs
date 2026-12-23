@@ -2374,8 +2374,15 @@ impl Model for Jobs {
     }
 }
 
+/// The checker on every core: the faithful runs explore the whole space, so what they find and count does
+/// not depend on the order.
+fn whole(m: Jobs) -> impl Checker<Jobs> {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    m.checker().threads(cores).spawn_bfs().join()
+}
+
 fn check(m: Jobs) {
-    let checker = m.checker().spawn_bfs().join();
+    let checker = whole(m);
     println!(
         "{} states, {} unique",
         checker.state_count(),
@@ -2537,12 +2544,12 @@ fn faithful_terminal() {
 /// Regression (J9, found by this model in the code before it): a stream looked its job up by
 /// `(scope, id)` on every frame, so a stream attached to a removed job went on with a later job
 /// of the same id and its disconnect killed that job. It now goes on only with the job it attached
-/// to: after a removal and a restart of its id, the REUSE run has no such state.
+/// to: after a removal and a restart of its id, the REUSE run has no such state. [`faithful_reuse`] is
+/// that run and checks every property; here, only that J9 is still one of them.
 #[test]
 fn a_stream_never_follows_a_successor() {
-    let checker = REUSE.checker().spawn_bfs().join();
     let name = "J9: a stream follows the job it attached to, not a later job of its id";
-    assert!(checker.discovery(name).is_none(), "J9 is red");
+    assert!(REUSE.properties().iter().any(|p| p.name == name));
     // The kernel's rule, on its own: a lookup that finds another job finds nothing.
     assert_eq!(
         kernel::bound(Some(2usize), false).filter(|_| !cfg!(feature = "mut_stream_follows_key")),

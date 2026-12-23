@@ -1,13 +1,14 @@
 //! The scan backwards: where the newest lines of a read begin.
 
 use super::super::output::Guard;
+use super::super::output::Output;
 use super::super::*;
 use super::lines::{ERR, OUT, Open, pieces, split_lines, usize_of};
 use super::long::{Judged, judge};
 use super::merge::Reader;
-use super::order::{Ranked, Span, ZERO, exit_key, line_key, started_key};
+use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{CHUNK, Src, mid_line};
+use super::source::{CHUNK, Src, bounds, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
     AnswerEnd, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
@@ -107,13 +108,13 @@ pub(super) fn offer(
     newest: &mut Newest,
     src: &Src,
     w: &Want,
-    times: &Times,
+    held: &Output,
     c: u64,
     f: Found,
     text: &[u8],
     judged: Option<bool>,
 ) {
-    let key = line_key(times, src.born, f.start);
+    let key = held.line_key(src.born, f.start);
     if f.line < c
         && src
             .matches(w, f.stream, f.start, &key, text, judged)
@@ -154,7 +155,7 @@ async fn judged_offer(
             &src.cell,
             s,
             line,
-            |out| line_key(&out.times, born, line).time,
+            |out| out.line_key(born, line).time,
             |time, text| w.keep(&src.job, src.run, s, time, text).is_some(),
         )
         .await
@@ -169,7 +170,7 @@ async fn judged_offer(
         }
     }
     let judged = verdict[s].filter(|v| v.0 == f.line).map(|v| v.1);
-    offer(newest, src, w, &out.times, c, f, text, judged);
+    offer(newest, src, w, &out, c, f, text, judged);
     Ok(out)
 }
 
@@ -205,13 +206,13 @@ pub(super) async fn window(
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let mut out = output.clone().lock_owned().await;
-        let base = out.ring.base;
+        let base = out.first();
         if !begun || at < base {
             // The first chunk, or the ring evicted under the scan: begin again at what is held.
             lo = c.saturating_sub(depth).max(base);
             at = lo;
             bottom = lo <= base;
-            skip = [OUT, ERR].map(|s| !(lo == base && out.ring.line_start(s == ERR)));
+            skip = [OUT, ERR].map(|s| !(lo == base && out.begins_line(s)));
             first = [lo; 2];
             has = [false; 2];
             open = [None, None];
@@ -250,14 +251,13 @@ pub(super) async fn window(
                 )
                 .await?;
             }
-            let times = &out.times;
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
                     // What is not given is read on from its first byte.
                     Some(o) if unfinished[s] == Some(o.line) => Some(o.line),
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
-                    None if !has[s] && !out.ring.open_line(s == ERR) => Some(end),
+                    None if !has[s] && !out.ends_mid_line(s) => Some(end),
                     None => None,
                 };
             }
@@ -276,7 +276,7 @@ pub(super) async fn window(
                         .min(c),
                 )
             };
-            at_from.push(from.map_or(0, |f| line_key(times, born, f).time));
+            at_from.push(from.map_or(0, |f| out.line_key(born, f).time));
             return Ok(Some(Window {
                 lines: newest
                     .held
@@ -298,7 +298,6 @@ pub(super) async fn window(
             return Ok(None);
         }
         let next = from + data.len() as u64;
-        let times = &out.times;
         pieces(from, data, &ranges, |s, mut a, mut piece| {
             if !w.stream[s] {
                 return;
@@ -323,7 +322,7 @@ pub(super) async fn window(
                 if w.query.is_some() && (partial || start != line) {
                     later.push((found, text));
                 } else {
-                    offer(&mut newest, src, w, times, c, found, &text, None);
+                    offer(&mut newest, src, w, &out, c, found, &text, None);
                 }
             });
         });
@@ -405,7 +404,7 @@ impl Reader {
             let (base, end, sealed, last_ns, output) = {
                 let j = locked(&src.cell);
                 let output = j.output.clone();
-                (j.out_base, j.out_end, j.k.ended(), j.last_ns, output)
+                (bounds(&j).0, bounds(&j).1, j.k.ended(), j.last_ns, output)
             };
             src.until = end;
             ends.push((end, sealed));
@@ -425,7 +424,7 @@ impl Reader {
                     bound = ceil;
                 }
                 // No line at or past the end's time is in: the scan begins where those do.
-                let past = output.lock().await.times.since(ceil.time.saturating_add(1));
+                let past = output.lock().await.since(ceil.time.saturating_add(1));
                 top = past.clamp(base, end);
             }
             at.push((top, SCAN, [None; 2]));
@@ -588,7 +587,7 @@ impl Reader {
             src.gave = src.started;
             let (end_ns, base, lost_times) = {
                 let j = locked(&src.cell);
-                (j.end_ns, j.out_base, j.times_lost)
+                (j.end_ns, bounds(&j).0, j.times_lost)
             };
             src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
             src.bound = mark_advance(

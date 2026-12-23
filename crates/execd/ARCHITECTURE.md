@@ -16,6 +16,7 @@ variables alone ([Configuration](#configuration)).
 | `src/main.rs`                  | the binary: bearer sources and the environment scrub, fail-closed start, subreaper, signals                                                                                                                                                                                                 |
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
+| `src/decided.rs`               | the keepers' state, which only the kernel can write: reads through `Deref`, changes by `step`/`pstep`                                                                                                                                                                                       |
 | `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
 | `src/fault.rs`                 | test points (debug builds only): `point` between two steps, `io` and `write` around every effect; see "Test points"                                                                                                                                                                         |
 | `src/fault/table.rs`           | every point by name, the words it obeys and whether a task or a thread waits there                                                                                                                                                                                                          |
@@ -1180,6 +1181,10 @@ jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With 
 or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
 (`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery cuts the ring to the
 journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
+**A chunk the disk will not give back is not a gap.** A `read` or a stream answers every byte before it; one that starts
+at it is refused (`read`, `/output`: `500`, `attach`: a last frame) with `cannot read the output`, and the caller asks again
+from the offset it reached (`tests/faults.rs`). A `read` that finds no byte below the end with no error (a short or
+missing file) is refused the same way; a stream tells those bytes as a gap.
 **A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
 tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
 `READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
@@ -1258,6 +1263,16 @@ told one gap, bytes may repeat after it, and no offset goes back. The ring's off
 exactly (nothing punched, one stream only, no skew) offsets stay where they were and there is no gap. A time index that cannot
 be read or written back never costs output: it is removed and the job's times are lost (LG21). Logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
 `mut_resume_replays_chunked` are red); `tests/restart.rs` drives a crash mid-write and compares the answer before and after.
+
+**A pack that cannot be opened for writing at a restart is still recovered**, read through a read-only open, and the next
+chunk opens it again. Recovering nothing would start the output over and delete what the pack holds
+(`tests/restart.rs`).
+
+**After a power cut a file can have a hole where the next read starts.** The punch of what was read is metadata and can
+reach the disk when the journal appends that allowed it did not. A row saved by another boot whose `out` or `err` has a hole
+there is not read further: the ring keeps what the chunks and journal give back, and the output ends in a gap of the bytes
+the files hold past that point (`Tail::holed`; `tests/restart.rs`). No offset moves. On the same boot the page cache holds
+every append, so nothing is checked.
 
 A job's ring chunks therefore live in its spool (`<jobs>/execd-spool-<tag>/<mark>/ring/chunks` with a ledger), and the disk under it is a
 dependency: a job needs room to start (`507` when the disk is full, `500` for any other reason its spool cannot be made), and a job writing to a full disk blocks (above).
@@ -1385,7 +1400,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG7 a cursor resumes exactly, or says exactly what was lost; none at or below the end is refused (live)                                                                                                                                               | `cursor_resume`                                         | `mut_cursor_duplicates`, `mut_cursor_skips_silently`, `mut_cursor_gap_off_by_one`                                                                   |
 | LG11 a line that begins at the ring's first byte is served and a cut fragment never is: a read skips to a newline exactly when bytes were evicted and the first byte held begins no line (live)                                                       | `gap_cuts`                                              | `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`                                                                                             |
 | LG8 the order over (time, run, place, rank) is a strict total order                                                                                                                                                                                   | `merge_lt`, `lemma_key_order`                           | `mut_merge_time_descending`, `mut_merge_ignores_run`                                                                                                |
-| LG12 a tail keeps the newest `n` lines that fit in 4 MiB of text (live: all of fewer)                                                                                                                                                                 | `tail_holds`                                            | `mut_tail_keeps_one_more`, `mut_tail_keeps_one_less`, `mut_tail_ignores_bytes`                                                                      |
+| LG12 a tail keeps the newest `n` lines that fit in 1 MiB of text (live: all of fewer)                                                                                                                                                                 | `tail_holds`                                            | `mut_tail_keeps_one_more`, `mut_tail_keeps_one_less`, `mut_tail_ignores_bytes`                                                                      |
 | LG13 a run's stamp is never at or before an earlier one                                                                                                                                                                                               | `log_stamp`                                             | `mut_log_stamp_follows_clock`                                                                                                                       |
 | LG14 no line is timed before its run was born                                                                                                                                                                                                         | `item_time`                                             | `mut_item_time_before_start`                                                                                                                        |
 | LG15 the mark says which entries were given and never goes back                                                                                                                                                                                       | `given`, `mark_advance`                                 | `mut_mark_follows_last`                                                                                                                             |
@@ -1407,6 +1422,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG31 context gives exactly the lines within N of a match, each once                                                                                                                                                                                   | `context_step`                                          | `mut_context_after_one_more`, `mut_context_drops_after`                                                                                             |
 | LG32 held lines are the newest N that fit in 256 KiB                                                                                                                                                                                                  | `context_keeps`                                         | `mut_context_keeps_one_less`, `mut_context_ignores_bytes`                                                                                           |
 | LG34 after a tail a new match brings every line before it; else each line goes by what was given                                                                                                                                                      | `window_owes`                                           | `mut_context_lead_by_own_place`                                                                                                                     |
+| LG37 a cursor never passes a loss that was not told                                                                                                                                                                                                   | `cursor_before_loss`                                    | `mut_cursor_passes_an_untold_gap`                                                                                                                   |
 | LG35 a part of a long line ends between characters                                                                                                                                                                                                    | `part_end`                                              | `mut_part_cuts_a_character`                                                                                                                         |
 | LG36 a line longer than a part is judged whole, up to `LINE_MAX`                                                                                                                                                                                      | `line_is`                                               | `mut_long_line_unbounded`, `mut_long_line_judged_early`                                                                                             |
 | LG33 a page back reads past its end only the context owed to its matches                                                                                                                                                                              | `page_reads`                                            | `mut_page_drops_context`                                                                                                                            |
@@ -1454,7 +1470,7 @@ A followed range ends with a cursor frame saying `end`. With no `cursor`, `limit
 at most 10000), `tail` (at most 10000), `since`, `until`, `before`, `follow` and `follow_ms` (0 to 60000). `follow_ms` is the same read, and only when that has nothing does it follow from
 its cursor until an entry comes, then reads again. The cursor is the last cursor frame the document
 took: an entry that arrived after it is dropped, never returned, so the next read from `cursor` gives it once. `more` is
-true when the answer stopped at `limit`, at 4 MiB of entries, or because the op's frame said `more`. An `error` frame is `409 conflict`; the op's `400` and
+true when the answer stopped at `limit`, at 1 MiB of entries, or because the op's frame said `more`. An `error` frame is `409 conflict`; the op's `400` and
 `403` are `invalid_request` and `forbidden`.
 
 **Lines.** A line is the bytes of one stream up to a newline, its identity `(job, run, stream, offset of its first byte)`
@@ -1471,7 +1487,7 @@ interleave. An unterminated last line of a running job is not delivered until it
 scanning rings backwards from their ends (8 KiB, then doubling), the runs with the newest output first, and stops when no
 unread line could be newer than the oldest it holds (`tail_reads`); it keeps keys and sizes, not text. From there it
 reads forward as any resume does, so the answer is every entry from the oldest of those lines on, `started` and `exited`
-among them whether or not the job printed; with fewer than `N` lines it is everything kept. Lines past 4 MiB of text are
+among them whether or not the job printed; with fewer than `N` lines it is everything kept. Lines past 1 MiB of text are
 left out, and the cursor frame says where the answer begins (`before`; REST also says `more`). No parameter takes
 `before` yet. One cursor frame ends the whole tail, so a reader cut off has been given nothing. Each job's end is taken
 when the tail begins, so a job that writes without stopping cannot keep it scanning.
@@ -1541,7 +1557,10 @@ one a cursor does not name is read from the start of its ring (`by_mark`): entri
 next line, whose `bytes` is the distance from where the reader was to the first line it is given (the evicted bytes and
 the fragment of the line cut at the ring's edge, which is dropped). The ring says whether a stream's evicted bytes ended
 on a newline (`Ring::line_start`, kept per chunk and written beside the chunks as `ring/chunks.ends`): when they did, the
-line at the base is served (`gap_cuts`, LG11). Each gap is told once however a read is cut and resumed. A follow whose
+line at the base is served (`gap_cuts`, LG11). A gap is
+entered with the line after it and sorts before that line, so other runs' older entries can fill an answer in between:
+until the gap itself is given, the run's cursor stays where the loss began (`cursor_before_loss`, LG37) and the run is
+never left out of it. Each gap is told once however a read is cut and resumed. A follow whose
 discovery fails ends with an `{"error": ...}` frame.
 
 **Follow** waits on `Jobs::changed`, the signal the tail bumps after every write and every start (the wake-up `attach`

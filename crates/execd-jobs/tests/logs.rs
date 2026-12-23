@@ -8,12 +8,12 @@ use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
     INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX,
     LOADED_POOL, LineIs, NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES, answer_more,
-    by_mark, context_keeps, context_step, cursor_lists, cursor_resume, demoted_by, gap_cuts, given,
-    in_span, index_cover, index_from, index_load, index_push, item_time, line_is, log_stamp,
-    mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page,
-    over_budget, page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece, retain_admit,
-    rewind_owes, search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor,
-    vanished_owes, window_owes,
+    by_mark, context_keeps, context_step, cursor_before_loss, cursor_lists, cursor_resume,
+    demoted_by, gap_cuts, given, in_span, index_cover, index_from, index_load, index_push,
+    item_time, line_is, log_stamp, mark_advance, mark_raise, mark_restore, mark_take, may_omit,
+    merge_lt, name_start, older_page, over_budget, page_ceil, page_cuts, page_holds, page_reads,
+    part_end, read_piece, retain_admit, rewind_owes, search_stops, tail_holds, tail_reads,
+    tail_start, time_ceil, time_floor, vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -581,4 +581,12 @@ fn a_long_line_is_judged_whole_up_to_its_cap() {
     assert_eq!(line_is(LINE_MAX, true), LineIs::Whole);
     assert_eq!(line_is(LINE_MAX + 1, true), LineIs::TooLong);
     assert_eq!(line_is(LINE_MAX, false), LineIs::Unfinished);
+}
+
+/// `mut_cursor_passes_an_untold_gap`.
+#[test]
+fn a_cursor_stops_before_a_loss_it_has_not_told() {
+    assert_eq!(cursor_before_loss(500, Some(100)), 100);
+    assert_eq!(cursor_before_loss(50, Some(100)), 50);
+    assert_eq!(cursor_before_loss(500, None), 500);
 }

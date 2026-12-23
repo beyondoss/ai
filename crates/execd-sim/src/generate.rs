@@ -191,6 +191,7 @@ impl World {
             },
             K::Logs => Op::Logs {
                 tail: rng.one_in(2).then(|| 1 + rng.below(20) as u32),
+                query: None,
             },
             K::Write => {
                 let path = path(rng);

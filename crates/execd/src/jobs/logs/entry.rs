@@ -53,11 +53,15 @@ impl Entry<'_> {
         }
     }
 
-    #[inline]
     fn stream_order(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(b"{\"type\":\"");
-        out.extend_from_slice(self.kind.as_bytes());
-        out.extend_from_slice(b"\",\"t\":\"");
+        // Nearly every entry is a line: its opening is one copy of a known length.
+        if self.kind == "line" {
+            out.extend_from_slice(b"{\"type\":\"line\",\"t\":\"");
+        } else {
+            out.extend_from_slice(b"{\"type\":\"");
+            out.extend_from_slice(self.kind.as_bytes());
+            out.extend_from_slice(b"\",\"t\":\"");
+        }
         out.extend_from_slice(self.t.as_bytes());
         out.extend_from_slice(b"\",\"job\":\"");
         push_json_text(out, self.job);
@@ -125,8 +129,9 @@ impl Entry<'_> {
     }
 }
 
-/// A string member, `head` being all before its contents.
-#[inline]
+/// A string member, `head` being all before its contents. These are always inlined: a head of known length is
+/// then a few stores, where a call to `memcpy` for each took a tenth of a full read.
+#[inline(always)]
 fn text(out: &mut Vec<u8>, head: &[u8], value: Option<&str>) {
     let Some(value) = value else { return };
     out.extend_from_slice(head);
@@ -134,13 +139,14 @@ fn text(out: &mut Vec<u8>, head: &[u8], value: Option<&str>) {
     out.push(b'"');
 }
 
-#[inline]
+#[inline(always)]
 fn number(out: &mut Vec<u8>, head: &[u8], value: Option<u64>) {
     let Some(value) = value else { return };
     out.extend_from_slice(head);
     push_u64(out, value);
 }
 
+#[inline(always)]
 fn signed(out: &mut Vec<u8>, head: &[u8], value: Option<i32>) {
     let Some(value) = value else { return };
     out.extend_from_slice(head);
@@ -150,7 +156,7 @@ fn signed(out: &mut Vec<u8>, head: &[u8], value: Option<i32>) {
     push_u64(out, u64::from(value.unsigned_abs()));
 }
 
-#[inline]
+#[inline(always)]
 fn flag(out: &mut Vec<u8>, whole: &[u8], set: bool) {
     if set {
         out.extend_from_slice(whole);
