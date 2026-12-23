@@ -993,7 +993,10 @@ the retention drops it; only a dropped job's spool is swept (`Spool::retain`).
 
 A file that is there and **cannot be read** stops the start with an error: read as empty, every job it names would be killed as
 nobody's and its output deleted. A file or a log that names another version also stops the start and changes nothing: another execd wrote it (a change of
-either format changes its version). A file that does not parse is read as empty (logged at ERROR); a log of a file that is not the one there (a fold renamed its file and died
+either format changes its version). A file that does not parse is renamed with its log to `*.unreadable` (logged at ERROR) and the
+start begins with an empty table and **leaves every spool alone**; a later start with a good ledger sweeps what that one
+does not name (`a_ledger_that_does_not_parse_is_set_aside_and_deletes_nothing`). Refusing to start would leave a sandbox
+that does not answer, which is worse than lost logs. A log of a file that is not the one there (a fold renamed its file and died
 before its log) is dropped, which costs nothing because the file it names already holds those records.
 
 **The job's parent outlives execd (R6).** With a ledger, execd does not start a job: it sends the output keeper the
