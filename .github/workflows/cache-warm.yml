@@ -52,7 +52,7 @@ jobs:
         id: cache
         with:
           shared-key: tests
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - uses: taiki-e/install-action@v2
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -76,7 +76,7 @@ jobs:
         id: cache
         with:
           shared-key: clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       # Both invocations of ci.yml's `clippy` job: the default graph and the `code-mode` one.
       - if: steps.cache.outputs.cache-hit != 'true'
         run: mise check:rs
@@ -93,7 +93,7 @@ jobs:
         id: cache
         with:
           shared-key: code-mode
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - uses: taiki-e/install-action@v2
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -115,7 +115,7 @@ jobs:
         id: cache
         with:
           shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - if: steps.cache.outputs.cache-hit != 'true'
         run: mise build:rs:release
   # ci.yml's `execd-arm64` job: native arm64, so its own key (artifacts are per architecture).
@@ -130,7 +130,7 @@ jobs:
         id: cache
         with:
           shared-key: execd-arm64-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - uses: taiki-e/install-action@v2
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -149,7 +149,7 @@ jobs:
         id: cache
         with:
           shared-key: execd-models
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - uses: taiki-e/install-action@v2
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -169,6 +169,6 @@ jobs:
         id: cache
         with:
           shared-key: mcp-events
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo build -p beyond-agent
