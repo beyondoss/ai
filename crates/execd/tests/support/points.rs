@@ -190,6 +190,11 @@ impl Points {
     /// Every arrival from here fails with `errno`.
     pub fn fail(&self, point: &str, errno: i32) {
         self.word(point, FAIL, format!("fail {errno}"));
+        // A disk that refuses a log's reads refuses the ones made on the runtime too, though they have a point of
+        // their own: a director that holds `log.read` must not hold the runtime.
+        if point == "log.read" {
+            self.word("log.nowait", FAIL, format!("fail {errno}"));
+        }
     }
 
     /// Every arrival from here kills the process.
@@ -239,6 +244,9 @@ impl Points {
     /// The point goes again, and whoever it holds stays held.
     pub fn pass_new(&self, point: &str) {
         locked(&self.state).rules.remove(point);
+        if point == "log.read" {
+            locked(&self.state).rules.remove("log.nowait");
+        }
     }
 
     /// The point goes again, and whoever it holds is let go.

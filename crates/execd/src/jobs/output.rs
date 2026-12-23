@@ -443,6 +443,13 @@ thread_local! {
     static HERE: std::cell::RefCell<Reader> = std::cell::RefCell::default();
 }
 
+/// Whether a read on the runtime ended for want of a disk read, which a thread then makes: the page cache does
+/// not hold it, or the file system cannot say. Any other failure is the caller's.
+fn owes_the_disk(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Unsupported, WouldBlock};
+    cfg!(feature = "mut_log_nowait_swallowed") || matches!(e.kind(), WouldBlock | Unsupported)
+}
+
 /// [`read_log`] where it is asked for, on the runtime: of the segment held, from a place in it, and only what
 /// the page cache holds, so that no disk is waited for. `None`: it takes more than that.
 fn read_held(
@@ -452,7 +459,7 @@ fn read_held(
     max: usize,
     whole_records: bool,
     place: &mut Option<Place>,
-) -> Option<Window> {
+) -> Option<std::io::Result<Window>> {
     let at = at?;
     if cfg!(feature = "mut_log_read_on_thread") {
         return None;
@@ -487,7 +494,11 @@ fn read_held(
             ..Window::default()
         };
         let mut passed = Vec::new();
-        let whole = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed).ok()?;
+        let whole = match gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed) {
+            Ok(whole) => whole,
+            Err(e) if owes_the_disk(&e) => return None,
+            Err(e) => return Some(Err(e)),
+        };
         // Short: the segment ends here, or a gap, or a disk read is owed. The long way says which.
         let least = if whole_records { max / 2 } else { max };
         if w.from != offset || w.data.len() < least {
@@ -500,7 +511,7 @@ fn read_held(
             let mut warm = locked(&at.warm);
             passed.into_iter().for_each(|h| warm.note(h));
         }
-        Some(w)
+        Some(Ok(w))
     })
 }
 
@@ -522,7 +533,7 @@ pub(crate) async fn read_checked(
     if let Some(w) = read_held(at.as_ref(), upto, offset, max, whole_records, &mut None) {
         // A search that stays on the runtime still lets the others run.
         tokio::task::yield_now().await;
-        return Some((out, Ok(w)));
+        return Some((out, w));
     }
     reads::run(out, move |out| {
         let w = read_log(at.as_ref(), upto, offset, max, whole_records, &mut None);
@@ -543,7 +554,7 @@ pub(crate) async fn window(
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
     if let Some(w) = read_held(at.as_ref(), upto, offset, max, false, &mut place) {
-        return Some((Ok(w), place));
+        return Some((w, place));
     }
     reads::run(out, move |out| {
         let _held = out;
@@ -581,7 +592,7 @@ async fn ask<T: Send + 'static>(
 /// is gone ([`crate::log::read::Log::line_starts`]).
 pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<Option<[bool; 2]>> {
     if let Some(starts) = out.log().and_then(|at| starts_held(&at, off)) {
-        return Some((out, Ok(Some(starts))));
+        return Some((out, starts.map(Some)));
     }
     let (out, answer) = ask(out, None, move |log, at| {
         let near = locked(&at.warm).near(off);
@@ -593,7 +604,7 @@ pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<Option<[bool; 
 
 /// [`line_starts`] on the runtime, from the segment held: only from a record kept in that segment, and only
 /// what the page cache holds. `None`: the long way.
-fn starts_held(at: &LogAt, off: u64) -> Option<[bool; 2]> {
+fn starts_held(at: &LogAt, off: u64) -> Option<std::io::Result<[bool; 2]>> {
     if cfg!(feature = "mut_log_read_on_thread") {
         return None;
     }
@@ -605,7 +616,11 @@ fn starts_held(at: &LogAt, off: u64) -> Option<[bool; 2]> {
     };
     HERE.with(|reader| {
         let mut reader = reader.try_borrow_mut().ok()?;
-        reader.held(&held).line_starts_near(off, Some(near)).ok()?
+        match reader.held(&held).line_starts_near(off, Some(near)) {
+            Ok(starts) => starts.map(Ok),
+            Err(e) if owes_the_disk(&e) => None,
+            Err(e) => Some(Err(e)),
+        }
     })
 }
 

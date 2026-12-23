@@ -465,3 +465,23 @@ async fn a_search_reads_a_record_once_each_way() {
     let read = (read_bytes(execd.pid()) - before) >> 10;
     assert!(read < (kib as u64) * 5 / 2, "{read} KiB read of {kib}");
 }
+
+/// A read made on the runtime that the disk refuses is the caller's error, as one made on a thread is: only a read
+/// the page cache does not hold goes on to a thread (`mut_log_nowait_swallowed`: it is read again, and answers 200).
+#[tokio::test]
+async fn a_refused_read_on_the_runtime_is_an_error() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    job(a, "live", "echo one; exec sleep 300").await;
+    let rest = Rest::new(a, None);
+    let get = || rest.call("GET", "/v1/jobs/live/output?scope=s", &[], b"");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !get().await.body.windows(3).any(|w| w == b"b25") {
+        assert!(Instant::now() < deadline, "the job said nothing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    points.fail("log.nowait", nix::libc::EIO);
+    let r = get().await;
+    assert_eq!(r.status, 500, "{}", r.json());
+}
