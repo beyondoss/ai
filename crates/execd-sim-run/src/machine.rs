@@ -100,7 +100,10 @@ impl Machine {
         Ok(())
     }
 
-    /// Record the whole disk as durable: what the director made, and what a power loss left.
+    /// Record the whole disk as durable: what the director made before execd first started, and what a power
+    /// loss left. While execd runs, only its own syncs add to what is recorded: every `fsync` it and its keepers
+    /// make goes through `fault::sync` (`durable.rs`'s two, and the upload journal's), which copies the file's
+    /// bytes or the directory's names there.
     pub fn record(&self) -> io::Result<()> {
         record(&self.disk(), &self.shadow())
     }
@@ -121,7 +124,7 @@ impl Machine {
             for d in ["state", "jobs"] {
                 let dir = self.disk().join(d);
                 let key = shadow_key(&fs::metadata(&dir)?);
-                cut.dir(&dir, &key, 0)?;
+                cut.dir(&dir, &key, d)?;
             }
         }
         let to = self.dir.join("survived");
@@ -401,8 +404,9 @@ struct Synced {
 /// short, empty, or as the last sync had it, and a log's segment with a page of zeros. It is harsher than ext4 on
 /// purpose.
 ///
-/// A choice is by the seed, the depth and a file's name, so a plan's cut repeats; a directory's name is not
-/// used, as a job's is made at random.
+/// A choice is by the seed and the whole path, so two jobs' files, and two segments, have fates of their own,
+/// and a plan's cut repeats. A job's directory is named at random, so a directory stands in the path as its
+/// place among its siblings by when it was made.
 struct Cut<'a> {
     seed: u64,
     /// Not empty: only these files lose anything, each cut short; every other change reached the disk.
@@ -411,14 +415,9 @@ struct Cut<'a> {
 }
 
 impl Cut<'_> {
-    fn roll(&self, depth: u32, name: &str, what: &str) -> u64 {
+    fn roll(&self, path: &str, what: &str) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ self.seed;
-        for b in name
-            .bytes()
-            .chain([b'/'])
-            .chain(what.bytes())
-            .chain(depth.to_le_bytes())
-        {
+        for b in path.bytes().chain([0]).chain(what.bytes()) {
             h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
         }
         // splitmix64's last step: the low bits of the sum above follow the seed's too closely.
@@ -449,7 +448,7 @@ impl Cut<'_> {
     }
 
     /// Tear the live directory `at`, whose last sync is recorded under `key`.
-    fn dir(&self, at: &Path, key: &str, depth: u32) -> io::Result<()> {
+    fn dir(&self, at: &Path, key: &str, stable: &str) -> io::Result<()> {
         let synced = self.listing(key);
         let mut live = BTreeMap::new();
         for e in fs::read_dir(at)? {
@@ -463,17 +462,32 @@ impl Cut<'_> {
             }
         }
         let names: BTreeSet<String> = synced.keys().chain(live.keys()).cloned().collect();
+        let mut made: Vec<(u128, &String)> = names
+            .iter()
+            .filter_map(|name| {
+                let now = live.get(name).filter(|m| m.is_dir()).map(shadow_key);
+                let was = synced.get(name).filter(|w| w.dir).map(|w| w.key.clone());
+                let born = |key: String| key.rsplit('-').next()?.parse::<u128>().ok();
+                Some((was.into_iter().chain(now).filter_map(born).min()?, name))
+            })
+            .collect();
+        made.sort();
+        let places: BTreeMap<String, String> = made
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, name))| (name.clone(), format!("{stable}/{i}")))
+            .collect();
         for name in names {
+            let own = places
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| format!("{stable}/{name}"));
             let path = at.join(&name);
             let now = live.get(&name).map(|m| (m.is_dir(), shadow_key(m)));
             let was = synced.get(&name);
             if self.short.is_empty() && was.map(|w| &w.key) != now.as_ref().map(|n| &n.1) {
                 // Not what the directory's last sync named: that reached the disk, or the change did.
-                let as_tree = now
-                    .as_ref()
-                    .map_or_else(|| was.is_some_and(|w| w.dir), |n| n.0);
-                let by = if as_tree { "" } else { name.as_str() };
-                if self.roll(depth, by, "name").is_multiple_of(2) {
+                if self.roll(&own, "name").is_multiple_of(2) {
                     if now.is_some() {
                         discard(&path)?;
                     }
@@ -484,8 +498,8 @@ impl Cut<'_> {
                 }
             }
             match now {
-                Some((true, key)) => self.dir(&path, &key, depth + 1)?,
-                Some((false, key)) => self.file(&path, &self.bytes(&key), depth, &name)?,
+                Some((true, key)) => self.dir(&path, &key, &own)?,
+                Some((false, key)) => self.file(&path, &self.bytes(&key), &own, &name)?,
                 None => {}
             }
         }
@@ -504,7 +518,7 @@ impl Cut<'_> {
     }
 
     /// A file whose name survived: what was synced of it is `synced`.
-    fn file(&self, at: &Path, synced: &[u8], depth: u32, name: &str) -> io::Result<()> {
+    fn file(&self, at: &Path, synced: &[u8], own: &str, name: &str) -> io::Result<()> {
         let live = fs::read(at)?;
         if live == synced {
             return Ok(());
@@ -512,7 +526,7 @@ impl Cut<'_> {
         let common = live.iter().zip(synced).take_while(|(a, b)| a == b).count();
         // Every byte of the file as it is may have reached the disk.
         let fate = match self.short {
-            [] => self.roll(depth, name, "data") % 8,
+            [] => self.roll(own, "data") % 8,
             short if short.iter().any(|s| s == name) => 2,
             _ => return Ok(()),
         };
@@ -527,7 +541,7 @@ impl Cut<'_> {
             // sync is one or the other.
             2 | 3 if live.len() >= synced.len() => {
                 let rest = (live.len() - common) as u64;
-                let len = common as u64 + self.roll(depth, name, "len") % (rest + 1);
+                let len = common as u64 + self.roll(own, "len") % (rest + 1);
                 fs::OpenOptions::new().write(true).open(at)?.set_len(len)?;
             }
             // A page of zeros only where a checksum can tell: the one log's segments. Elsewhere the rule of
@@ -539,8 +553,8 @@ impl Cut<'_> {
                         live.get(i * PAGE..end(&live)) != synced.get(i * PAGE..end(synced))
                     })
                     .collect();
-                let Some(&page) = changed
-                    .get((self.roll(depth, name, "page") % changed.len().max(1) as u64) as usize)
+                let Some(&page) =
+                    changed.get((self.roll(own, "page") % changed.len().max(1) as u64) as usize)
                 else {
                     return Ok(());
                 };
@@ -735,4 +749,51 @@ pub fn stuck_threads(pid: u32) -> Vec<Leftover> {
                 .then(|| Leftover::Thread(format!("blocked in {wchan}")))
         })
         .collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Every seed keeps a synced file under its synced name, and the synced start of one appended to since;
+    /// what was never synced has a fate of its own in each job's directory.
+    #[test]
+    fn what_was_synced_survives_every_cut() {
+        let top = std::env::temp_dir().join(format!("execd-sim-cut-{}", std::process::id()));
+        let (mut lost, mut mixed) = (false, false);
+        for seed in 0..200 {
+            let (disk, shadow) = (top.join("disk"), top.join("shadow"));
+            let _ = fs::remove_dir_all(&top);
+            fs::create_dir_all(&shadow).unwrap();
+            let jobs = [disk.join("jobs/b7"), disk.join("jobs/2f")];
+            for job in &jobs {
+                fs::create_dir_all(job).unwrap();
+                fs::write(job.join("saved"), b"whole").unwrap();
+                fs::write(job.join("seg.0"), b"synced").unwrap();
+            }
+            record(&disk, &shadow).unwrap();
+            for job in &jobs {
+                fs::write(job.join("seg.0"), b"synced and more").unwrap();
+                fs::write(job.join("seg.1"), b"never synced").unwrap();
+            }
+            let cut = Cut {
+                seed,
+                short: &[],
+                shadow,
+            };
+            let key = shadow_key(&fs::metadata(&disk).unwrap());
+            cut.dir(&disk, &key, "").unwrap();
+            for job in &jobs {
+                assert_eq!(fs::read(job.join("saved")).unwrap(), b"whole", "{seed}");
+                let seg = fs::read(job.join("seg.0")).unwrap();
+                assert!(seg.starts_with(b"synced"), "{seed}: {seg:?}");
+            }
+            let [a, b] = jobs.map(|job| fs::read(job.join("seg.1")).ok());
+            lost |= a.is_none();
+            mixed |= a != b;
+        }
+        fs::remove_dir_all(&top).unwrap();
+        assert!(lost && mixed);
+    }
 }

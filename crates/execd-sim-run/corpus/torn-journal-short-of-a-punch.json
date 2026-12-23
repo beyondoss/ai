@@ -740,7 +740,7 @@
       "act": {
         "fault": {
           "power_cut": {
-            "seed": 8,
+            "seed": 7,
             "short": [
               "journal"
             ]
