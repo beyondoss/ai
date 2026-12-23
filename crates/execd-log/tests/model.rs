@@ -14,8 +14,10 @@
 //! **The listing** is any set of names holding every one there from its start to its end, and no other than those
 //! there at some time in between: all a `readdir` may answer, whatever its order.
 //!
-//! **Progress** is judged a read at a time: a read the writer was fair to (the segment holding the newest record at
-//! its listing was not deleted before it was opened) ends at or past that record. So no bound on the writer is used.
+//! **Progress** is judged a read at a time, so no bound on the writer is used. For any writer, a read ends at or past
+//! where the newest segment it listed begins, and past its end if that was gone: among them the reader that finds all
+//! it listed deleted. A read the writer was fair to (the segment holding the newest record at its listing was not
+//! deleted before it was opened) ends at or past that record.
 //!
 //! **Not covered.** A record split over segments, and a line over records (the format is not settled). Damage and a
 //! torn write inside a record: the checksum's, which this takes as given. More than one reader: they share nothing.
@@ -23,7 +25,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use execd_log::{Block, Listed, Look, Piece, read_log, retire};
+use execd_log::{Block, Listed, Look, Piece, next_head, read_log, retire};
 use stateright::{Checker, Model, Property};
 
 const RECORDS: u8 = 6;
@@ -101,12 +103,15 @@ struct State {
     stable: Vec<(usize, usize)>,
     /// Whether this read was refused a look.
     refused: bool,
+    /// The newest name this read's listing answered with.
+    newest: Option<usize>,
     /// Whether the newest record there when this read listed has been there to open since.
     fair: bool,
     target: Option<(usize, usize)>,
     broke: Option<&'static str>,
     gapped: bool,
     held: bool,
+    outrun: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -137,14 +142,15 @@ enum Shell {
     ReadsOn,
     /// Takes the lowest name listed for the oldest segment.
     TrustsTheListing,
+    /// Begins a segment's next slice where the last answer ended.
+    SlicesFromTheAnswer,
 }
 
 struct Log {
     shell: Shell,
-}
-
-fn first_named(segs: &[Seg], from: usize, hi: usize) -> Option<usize> {
-    (from..=hi).find(|&k| segs.get(k).is_some_and(|s| s.named))
+    /// Whether a segment's name says where it ends, so that one that is not there is [`Look::Gone`]. Format 4's names
+    /// do not: it is [`Look::Nothing`].
+    offsets: bool,
 }
 
 /// The names in the directory, a bit a segment.
@@ -202,28 +208,42 @@ fn write(s: &mut State) {
     }
 }
 
-fn answer(s: &mut State) {
-    // One segment at a time, each call from where the last ended.
+fn answer(shell: Shell, offsets: bool, s: &mut State) {
+    // A segment at a time and a record at a time within it, each call from where the last ended.
     let (mut pieces, mut end, mut refused) = (Vec::new(), s.pos, false);
-    for (index, seen) in s.seen.iter().enumerate() {
-        let block = Block {
-            head: seen.head,
-            recs: seen.recs.clone(),
-        };
-        let a = read_log(&Listed::Seen(vec![block]), end);
-        pieces.extend(a.pieces.into_iter().map(|p| match p {
-            Piece::Data { rec, off, len, .. } => Piece::Data {
-                block: index,
-                rec,
-                off,
-                len,
-            },
-            gap => gap,
-        }));
-        end = a.end;
-        refused = a.refused;
-        if refused {
-            break;
+    'all: for (index, seen) in s.seen.iter().enumerate() {
+        let mut head = seen.head;
+        for slice in 0..seen.recs.len().max(1) {
+            let recs: Vec<Look> = seen.recs.get(slice).copied().into_iter().collect();
+            let a = read_log(
+                &Listed::Seen(vec![Block {
+                    head,
+                    recs: recs.clone(),
+                }]),
+                end,
+            );
+            pieces.extend(a.pieces.into_iter().map(|p| match p {
+                Piece::Data { off, len, .. } => Piece::Data {
+                    block: index,
+                    rec: slice,
+                    off,
+                    len,
+                },
+                gap => gap,
+            }));
+            end = a.end;
+            refused = a.refused;
+            if refused {
+                break 'all;
+            }
+            let Look::Seen(at) = head else { break };
+            head = match shell {
+                Shell::SlicesFromTheAnswer => Look::Seen(end),
+                _ => next_head(at, &recs),
+            };
+            if head == Look::Nothing {
+                break;
+            }
         }
     }
     let mut upto = s.pos;
@@ -260,7 +280,7 @@ fn answer(s: &mut State) {
                 if there {
                     s.broke = Some("a gap over bytes that are there");
                 }
-                if !(0..s.segs.len()).any(|k| offset(number(k, 0)) == to) {
+                if !(0..=s.segs.len()).any(|k| offset(number(k, 0)) == to) {
                     s.broke = Some("a gap that is not of the exact size");
                 }
                 (from, to)
@@ -293,9 +313,36 @@ fn answer(s: &mut State) {
         let n = number(seg, rec);
         offset(n) + len(n)
     };
-    // The ranking: a fair read ends at or past the newest record there when it listed.
+    // The ranking, for any writer: every segment below the newest name listed was whole, so the read ends at or
+    // past where that one begins, and past its end if it was gone.
+    if offsets && !refused {
+        // A newest segment that is there with no header (a power cut) says nothing of where it begins.
+        let said = |hi: usize| {
+            s.segs[hi].head
+                || s.seen
+                    .iter()
+                    .any(|seen| seen.seg == hi && matches!(seen.head, Look::Gone(_)))
+        };
+        let owed = s.newest.filter(|&hi| said(hi)).map(|hi| {
+            let gone = s
+                .seen
+                .iter()
+                .any(|seen| seen.seg == hi && matches!(seen.head, Look::Gone(_)));
+            offset(number(hi + usize::from(gone), 0))
+        });
+        if owed.is_some_and(|to| end < to) {
+            s.broke = Some("a read did not get past what its listing showed");
+        }
+    }
+    // With a writer that was fair to it, it ends at or past the newest record there when it listed.
     if s.fair && !refused && s.target.is_some_and(|t| end < past(t)) {
         s.broke = Some("a fair read did not reach what was there when it listed");
+    }
+    if !s.seen.is_empty()
+        && s.seen.iter().all(|seen| matches!(seen.head, Look::Gone(_)))
+        && end > s.pos
+    {
+        s.outrun = true;
     }
     s.pos = end;
     idle(s);
@@ -308,6 +355,7 @@ fn idle(s: &mut State) {
     s.refused = false;
     s.fair = false;
     s.target = None;
+    s.newest = None;
 }
 
 /// What a look at the header of `k` answers.
@@ -327,6 +375,10 @@ fn record(s: &State, k: usize, i: usize) -> Look {
 }
 
 impl Log {
+    fn done(&self, s: &mut State) {
+        answer(self.shell, self.offsets, s);
+    }
+
     fn step(&self, s: &mut State, refused: bool) {
         match s.at {
             At::Idle | At::Listing { .. } => {}
@@ -338,19 +390,35 @@ impl Log {
                         head: Look::Failed,
                         recs: Vec::new(),
                     });
-                    answer(s);
+                    self.done(s);
                 }
                 Some(below) => s.at = At::Down { lo: below, hi },
                 None => s.at = At::Open { from: lo, hi },
             },
             At::Open { from, hi } => {
                 let hi_now = match self.shell {
-                    Shell::Right | Shell::TrustsTheListing => hi,
                     Shell::ReadsOn => s.segs.len().saturating_sub(1),
+                    _ => hi,
                 };
-                let Some(cur) = first_named(&s.segs, from, hi_now) else {
-                    return answer(s);
-                };
+                // By number, the next of the range.
+                let cur = from;
+                if cur > hi_now {
+                    return self.done(s);
+                }
+                if !refused && !s.segs[cur].named {
+                    // Not there: its bytes ended where the next begins, which its number says.
+                    s.seen.push(Seen {
+                        seg: cur,
+                        head: if self.offsets {
+                            Look::Gone(offset(number(cur + 1, 0)))
+                        } else {
+                            Look::Nothing
+                        },
+                        recs: Vec::new(),
+                    });
+                    s.at = At::Open { from: cur + 1, hi };
+                    return;
+                }
                 // Opened by name and its header looked at; what it holds stays, whatever is deleted.
                 let head = if refused {
                     s.refused = true;
@@ -366,7 +434,8 @@ impl Log {
                 match head {
                     Look::Seen(_) => s.at = At::Look { cur, hi },
                     Look::Nothing => s.at = At::Open { from: cur + 1, hi },
-                    Look::Failed => answer(s),
+                    Look::Gone(_) => unreachable!("a header that was opened"),
+                    Look::Failed => self.done(s),
                 }
             }
             At::Look { cur, hi } => {
@@ -384,8 +453,8 @@ impl Log {
                 // The first that does not check, or is refused, ends what is looked at of this segment.
                 match look {
                     Look::Seen(_) => {}
-                    Look::Nothing => s.at = At::Open { from: cur + 1, hi },
-                    Look::Failed => answer(s),
+                    Look::Nothing | Look::Gone(_) => s.at = At::Open { from: cur + 1, hi },
+                    Look::Failed => self.done(s),
                 }
             }
         }
@@ -410,11 +479,13 @@ impl Model for Log {
             seen: Vec::new(),
             stable: Vec::new(),
             refused: false,
+            newest: None,
             fair: false,
             target: None,
             broke: None,
             gapped: false,
             held: false,
+            outrun: false,
         }]
     }
 
@@ -522,6 +593,7 @@ impl Model for Log {
                 let named: Vec<usize> = (0..s.segs.len())
                     .filter(|&k| found & (1 << k) != 0)
                     .collect();
+                s.newest = named.last().copied();
                 match (named.first(), named.last()) {
                     (Some(&lo), Some(&hi)) => {
                         s.at = match self.shell {
@@ -559,6 +631,10 @@ impl Model for Log {
             }),
             // That the model gets where it is meant to.
             Property::sometimes("a gap is told", |_, s: &State| s.gapped),
+            // Everything a read listed was deleted before it opened any of it, and it still got further.
+            Property::sometimes("all that was listed is gone", |m: &Log, s: &State| {
+                !m.offsets || (s.outrun && s.pos > 0)
+            }),
             Property::sometimes(
                 "a deleted segment is read through its handle",
                 |_, s: &State| s.held,
@@ -574,10 +650,10 @@ impl Model for Log {
     }
 }
 
-#[test]
-fn every_state_gives_kept_bytes_at_their_offsets_or_says_the_gap() {
+fn holds(offsets: bool) {
     let done = Log {
         shell: Shell::Right,
+        offsets,
     }
     .checker()
     .threads(4)
@@ -587,9 +663,43 @@ fn every_state_gives_kept_bytes_at_their_offsets_or_says_the_gap() {
     done.assert_properties();
 }
 
+#[test]
+fn every_state_of_format_4_gives_kept_bytes_at_their_offsets_or_says_the_gap() {
+    holds(false);
+}
+
+/// With names that say where a segment ends, progress needs nothing of the writer.
+#[test]
+fn every_state_with_offsets_in_names_also_gets_past_what_was_listed() {
+    holds(true);
+}
+
+#[test]
+fn a_shell_that_begins_a_slice_where_the_answer_ended_is_caught() {
+    let done = Log {
+        shell: Shell::SlicesFromTheAnswer,
+        offsets: false,
+    }
+    .checker()
+    .threads(4)
+    .spawn_bfs()
+    .join();
+    let path = done
+        .discovery("what a reader is told is true")
+        .expect("a counterexample");
+    println!("why: {:?}", path.last_state().broke);
+}
+
 /// The two things the shell owes about a listing: what either breaks is told as a gap over bytes that are there.
 fn caught(shell: Shell) {
-    let done = Log { shell }.checker().threads(4).spawn_bfs().join();
+    let done = Log {
+        shell,
+        offsets: false,
+    }
+    .checker()
+    .threads(4)
+    .spawn_bfs()
+    .join();
     let path = done
         .discovery("what a reader is told is true")
         .expect("a counterexample");

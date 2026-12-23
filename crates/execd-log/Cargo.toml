@@ -32,4 +32,5 @@ mut_retire_under_floor = [] # a block is dropped that the text limit still needs
 mut_takes_unchecked = [] # a record that did not check is taken, and what follows it trusted
 mut_failed_is_nothing = [] # "could not look" reads as nothing there
 mut_gap_silent = [] # a reader moves past lost bytes and says nothing
-mut_roll_ignores_age = [] # a record goes into a segment too old for its header to say when it was read
+mut_gone_is_nothing = [] # a segment known to be gone moves the reader nowhere
+mut_slice_forgets = [] # a slice's records do not move where the next begins

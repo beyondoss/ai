@@ -1,5 +1,5 @@
 //! The kernel's decisions, each red under the `mut_*` feature that removes its guard.
-use execd_log::{Answer, Block, DELTA_END, Look, Piece, read, retire, roll};
+use execd_log::{Answer, Block, Look, Piece, next_head, read, retire};
 
 fn block(head: Look, recs: &[Look]) -> Block {
     Block {
@@ -17,7 +17,7 @@ fn data(block: usize, rec: usize, off: u64, len: u64) -> Piece {
     }
 }
 
-use Look::{Failed, Nothing, Seen};
+use Look::{Failed, Gone, Nothing, Seen};
 
 fn answered(blocks: Vec<Block>, from: u64) -> (Vec<Piece>, u64, bool) {
     let Answer {
@@ -75,10 +75,40 @@ fn retention_never_goes_under_the_limit_but_for_the_cap() {
 }
 
 #[test]
-fn a_segment_is_finished_when_full_or_too_old_to_say_the_time() {
-    assert!(roll(None, 100, 5));
-    assert!(!roll(Some((99, 5)), 100, 5));
-    assert!(roll(Some((100, 5)), 100, 5));
-    assert!(!roll(Some((0, 5)), 100, 5 + DELTA_END - 1));
-    assert!(roll(Some((0, 5)), 100, 5 + DELTA_END));
+fn segments_that_are_gone_say_the_gap_with_no_header_left_to_read() {
+    let blocks = vec![block(Gone(64), &[]), block(Gone(128), &[])];
+    let gap = |from, to| Piece::Gap { from, to };
+    assert_eq!(
+        answered(blocks, 10),
+        (vec![gap(10, 64), gap(64, 128)], 128, false)
+    );
+}
+
+#[test]
+fn a_slice_begins_where_the_records_before_it_end_not_where_the_answer_does() {
+    // Read from 15: the first slice, records 0..10, gives nothing and leaves the answer at 15.
+    let first = vec![Seen(10)];
+    assert_eq!(
+        answered(vec![block(Seen(0), &first)], 15),
+        (vec![], 15, false)
+    );
+    assert_eq!(next_head(0, &first), Seen(10));
+    assert_eq!(
+        answered(vec![block(Seen(10), &[Seen(10)])], 15),
+        (vec![data(0, 0, 15, 5)], 20, false)
+    );
+    assert_eq!(next_head(10, &vec![Seen(1), Nothing]), Nothing);
+}
+
+#[test]
+fn an_ended_job_whose_newest_segment_is_damaged_says_the_gap_to_its_saved_end() {
+    let blocks = vec![block(Seen(0), &[Seen(10), Nothing]), block(Gone(30), &[])];
+    assert_eq!(
+        answered(blocks, 0),
+        (
+            vec![data(0, 0, 0, 10), Piece::Gap { from: 10, to: 30 }],
+            30,
+            false
+        )
+    );
 }
