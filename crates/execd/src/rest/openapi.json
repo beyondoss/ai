@@ -4360,6 +4360,10 @@
             "type": "boolean",
             "description": "`line`: with `context`, this line matches `query`."
           },
+          "unsearched": {
+            "type": "boolean",
+            "description": "`line`: with `query`, a part of a line over 1 MiB, which is not searched: it is given whatever was asked."
+          },
           "context_cut": {
             "type": "boolean",
             "description": "`line`: fewer lines than `context` asked come before this match, for their size (256 KiB)."

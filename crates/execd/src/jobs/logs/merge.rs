@@ -6,7 +6,7 @@ use super::frames::{EventFrame, line_tail, write_line};
 use super::lines::{ERR, OUT};
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{Fin, Src, Step};
+use super::source::{Fin, Src, Step, mid_line};
 use super::turn;
 use execd_jobs::logs::{
     INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
@@ -189,6 +189,7 @@ impl Reader {
                     src.started = true;
                     src.gave = true;
                     src.below = left.at;
+                    src.resumed = [OUT, ERR].map(|s| mid_line(left.at[s], left.line[s]));
                     src.frag = left.at;
                     src.skip = left.skip;
                     src.exited = left.exited;
@@ -351,7 +352,7 @@ impl Reader {
             // Past a page's end only the context owed to its matches is given.
             if self.page.is_some_and(|p| !merge_lt(&key, &p))
                 && !matches!(step, Step::Line(_) | Step::Lost)
-                && !(matches!(step, Step::Load) && self.srcs[i].ctx.owed != [0; 2])
+                && !(matches!(step, Step::Load) && self.srcs[i].owes_context(self.want.context))
             {
                 continue;
             }

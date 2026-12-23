@@ -117,17 +117,26 @@ pub(super) fn write_line(out: &mut Vec<u8>, t: &str, head: &[u8], l: &Ln, tail: 
 /// What a line's frame says beside the line: its `level` and `message` where it has them, `match` where context
 /// was asked and it is one, `context_cut` where lines before it were let go of for their size.
 pub(super) fn write_members(out: &mut Vec<u8>, l: &Ln) {
-    let said = summarize(&l.text);
+    let own;
+    let (level, message, unsearched) = match &l.said {
+        Some(said) => (&said.level, &said.message, said.unsearched),
+        None => {
+            own = summarize(&l.text);
+            (&own.level, &own.message, false)
+        }
+    };
     for (key, value) in [
-        (&b",\"level\":"[..], said.level),
-        (&b",\"message\":"[..], said.message),
+        (&b",\"level\":"[..], level),
+        (&b",\"message\":"[..], message),
     ] {
         if let Some(v) = value {
             out.extend_from_slice(key);
-            let _ = serde_json::to_writer(&mut *out, &v);
+            let _ = serde_json::to_writer(&mut *out, v);
         }
     }
-    if l.matched {
+    if unsearched {
+        out.extend_from_slice(b",\"unsearched\":true");
+    } else if l.matched {
         out.extend_from_slice(b",\"match\":true");
     }
     if l.cut {

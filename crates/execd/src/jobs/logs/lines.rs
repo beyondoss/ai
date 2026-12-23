@@ -2,6 +2,9 @@
 
 use super::super::*;
 use bytes::Buf;
+use execd_jobs::logs::part_end;
+
+use super::long::Said;
 
 /// The longest text of one line frame: longer lines are parts, all but the last marked `partial`.
 pub(crate) const PART_MAX: usize = 64 * 1024;
@@ -19,6 +22,10 @@ pub(super) struct Ln {
     pub(super) seen: bool,
 
     pub(super) start: u64,
+    /// Where the line it is a part of begins.
+    pub(super) line: u64,
+    /// What a part of a long line says; `None`: the line is this one part, which says for itself.
+    pub(super) said: Option<Box<Said>>,
     pub(super) ns: u64,
     pub(super) partial: bool,
     /// It matches, and `context` was asked.
@@ -28,6 +35,29 @@ pub(super) struct Ln {
     /// The context lines still owed when it was read: where a resume from it stands.
     pub(super) owed: u8,
     pub(super) text: Bytes,
+}
+
+/// A part as it was cut from a read, before it is judged.
+pub(super) struct Part {
+    pub(super) stream: usize,
+    pub(super) start: u64,
+    pub(super) line: u64,
+    pub(super) text: Bytes,
+    pub(super) partial: bool,
+}
+
+impl Part {
+    /// Its line is more than this one part.
+    pub(super) fn long(&self) -> bool {
+        self.partial || self.start != self.line
+    }
+}
+
+/// The offset of byte `i` of a buffer whose offsets jump where `at` says.
+fn offset_in(at: &[(usize, u64)], i: usize) -> u64 {
+    let run = at.partition_point(|&(from, _)| from <= i);
+    let (from, offset) = at[run.saturating_sub(1)];
+    offset + (i - from) as u64
 }
 
 /// A line of a stream that has not ended yet.
@@ -63,22 +93,17 @@ impl Open {
 
     /// The output offset of `buf[i]`.
     pub(super) fn offset_of(&self, i: usize) -> u64 {
-        let run = self.at.partition_point(|&(from, _)| from <= i);
-        let (from, offset) = self.at[run.saturating_sub(1)];
-        offset + (i - from) as u64
+        offset_in(&self.at, i)
     }
 
-    /// Take the first [`PART_MAX`] bytes off: they are given.
+    /// Take the first part off: it is given.
     pub(super) fn take_part(&mut self) -> Vec<u8> {
-        let next = self.offset_of(PART_MAX);
-        let rest = self.buf.split_off(PART_MAX);
-        let later = self.at.partition_point(|&(from, _)| from <= PART_MAX);
+        let n = part_end(&self.buf, PART_MAX);
+        let next = self.offset_of(n);
+        let rest = self.buf.split_off(n);
+        let later = self.at.partition_point(|&(from, _)| from <= n);
         self.at = std::iter::once((0, next))
-            .chain(
-                self.at[later..]
-                    .iter()
-                    .map(|&(from, o)| (from - PART_MAX, o)),
-            )
+            .chain(self.at[later..].iter().map(|&(from, o)| (from - n, o)))
             .collect();
         self.start = next;
         std::mem::replace(&mut self.buf, rest)
@@ -86,10 +111,13 @@ impl Open {
 
     /// Its parts, as a line that has ended.
     pub(super) fn end(self, emit: &mut impl FnMut(u64, u64, Bytes, bool)) {
-        let offsets: Vec<u64> = (0..self.buf.len().div_ceil(PART_MAX).max(1))
-            .map(|n| self.offset_of(n * PART_MAX))
-            .collect();
-        emit_parts(self.line, Bytes::from(self.buf), |n| offsets[n], emit);
+        let at = self.at;
+        emit_parts(
+            self.line,
+            Bytes::from(self.buf),
+            |i| offset_in(&at, i),
+            emit,
+        );
     }
 }
 
@@ -121,31 +149,27 @@ pub(super) fn split_lines(
                 o.push(a, &part);
                 o.end(emit);
             }
-            None => emit_parts(a, part, |n| a + (n * PART_MAX) as u64, emit),
+            None => emit_parts(a, part, |i| a + i as u64, emit),
         }
         a += i as u64 + 1;
     }
 }
 
-/// A whole line (its newline gone) starting at `line`, in parts when over [`PART_MAX`]; `at(n)` is where part
-/// `n` begins.
+/// A whole line (its newline gone) starting at `line`, in parts when over [`PART_MAX`]; `at(i)` is the offset of
+/// its byte `i`.
 pub(super) fn emit_parts(
     line: u64,
     text: Bytes,
     at: impl Fn(usize) -> u64,
     emit: &mut impl FnMut(u64, u64, Bytes, bool),
 ) {
-    if text.len() <= PART_MAX {
-        emit(at(0), line, text, false);
-        return;
-    }
     let mut off = 0;
-    while off < text.len() {
-        let n = (text.len() - off).min(PART_MAX);
-        let last = off + n == text.len();
-        emit(at(off / PART_MAX), line, text.slice(off..off + n), !last);
+    while text.len() - off > PART_MAX {
+        let n = part_end(&text[off..], PART_MAX);
+        emit(at(off), line, text.slice(off..off + n), true);
         off += n;
     }
+    emit(at(off), line, text.slice(off..), false);
 }
 
 /// The pieces of a ring read by stream: `(stream, offset, bytes)` in offset order.

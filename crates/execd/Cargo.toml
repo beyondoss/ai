@@ -546,6 +546,15 @@ mut_context_ignores_bytes = [
 mut_context_lead_by_own_place = [
   "beyond-execd-jobs/mut_context_lead_by_own_place",
 ] # LG34
+mut_part_cuts_a_character = [
+  "beyond-execd-jobs/mut_part_cuts_a_character",
+] # LG35
+mut_long_line_unbounded = [
+  "beyond-execd-jobs/mut_long_line_unbounded",
+] # LG36
+mut_long_line_judged_early = [
+  "beyond-execd-jobs/mut_long_line_judged_early",
+] # LG36
 mut_page_drops_context = [
   "beyond-execd-jobs/mut_page_drops_context",
 ] # LG33

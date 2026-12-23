@@ -121,6 +121,7 @@ impl Reader {
             exited: s.exited,
             short: [OUT, ERR].map(|i| s.ctx.cut[i] || s.ready[i].iter().any(|l| l.cut)),
             owed: [OUT, ERR].map(|i| s.owed_at(i)),
+            line: [OUT, ERR].map(|i| s.line_of(&self.want, i)),
             quiet: s.ctx.quiet,
         });
         let scope = if self.scope.is_none() {

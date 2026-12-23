@@ -33,8 +33,10 @@ const OWED: [u32; 2] = [8, 16];
 /// Where a cursor leaves a run that something was read of, per stream (stdout, stderr).
 #[derive(Clone, Copy)]
 pub(super) struct Left {
-    /// The offset of the first line not given.
+    /// The offset of the first line, or part of one, not given.
     pub(super) at: [u64; 2],
+    /// Where the line `at` is in begins.
+    pub(super) line: [u64; 2],
     /// `at` is inside a line being skipped, whose gap was told.
     pub(super) skip: [bool; 2],
     pub(super) exited: bool,
@@ -47,7 +49,8 @@ pub(super) struct Left {
 }
 
 /// A run a cursor names: `[born, run]`, or `[born, run, stdout, stderr]`, with flags as a fifth member when any
-/// is set and then the two `quiet` offsets when they are past `at`; then its job, and what the entries of this
+/// is set, then the two `quiet` offsets when they are past `at`, then the two `line` offsets when an `at` is
+/// inside a long line; then its job, and what the entries of this
 /// read also carry (its mark and scope, else empty), so that a run that is gone can still be named.
 #[derive(Clone, Serialize, De)]
 pub(super) struct Named(Vec<u64>, String, String, String);
@@ -75,11 +78,15 @@ impl Named {
             .fold(0, |f, &(set, bit)| if set { f | bit } else { f });
             let flags = flags | l.owed[0] << OWED[0] | l.owed[1] << OWED[1];
             let quieted = l.quiet[0] > l.at[0] || l.quiet[1] > l.at[1];
-            if flags != 0 || quieted {
+            let inside = l.line != l.at;
+            if flags != 0 || quieted || inside {
                 n.push(flags);
             }
-            if quieted {
+            if quieted || inside {
                 n.extend(l.quiet);
+            }
+            if inside {
+                n.extend(l.line);
             }
         }
         Self(n, job, mark, scope)
@@ -113,6 +120,10 @@ impl Named {
         let flags = n.get(4).copied().unwrap_or(0);
         Some(Left {
             at,
+            line: match (n.get(7), n.get(8)) {
+                (Some(&out), Some(&err)) => [out, err],
+                _ => at,
+            },
             skip: [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0),
             exited: flags & EXIT_GIVEN != 0,
             short: [SHORT_OUT, SHORT_ERR].map(|bit| flags & bit != 0),
@@ -190,7 +201,7 @@ pub(super) fn decode_cursor(text: &str) -> Option<Given> {
     let doc: CursorDoc = from_token(text)?;
     let mut open = HashMap::new();
     for e in doc.o {
-        if !matches!(e.0.len(), 2 | 4 | 5 | 7) {
+        if !matches!(e.0.len(), 2 | 4 | 5 | 7 | 9) {
             return None;
         }
         open.insert(e.born(), e);

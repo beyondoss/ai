@@ -81,6 +81,8 @@ fn a_line_frame_is_what_serde_writes() {
                     stream: st,
                     seen: false,
                     start: offset,
+                    line: offset,
+                    said: None,
                     ns: 0,
                     partial,
                     matched: false,
@@ -197,6 +199,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                 1,
                 Some(Left {
                     at: [1000, 1000],
+                    line: [1000, 1000],
                     skip: [false; 2],
                     exited: false,
                     short: [false; 2],

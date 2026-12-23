@@ -1,13 +1,16 @@
 //! One job's source: its ring read into the entries that come next from it.
 
+use super::super::output::Guard;
 use super::super::output::Output;
 use super::super::*;
 use super::context;
 use super::frames::line_head;
-use super::lines::{ERR, Ln, OUT, Open, STREAMS, pieces, split_lines, usize_of};
+use super::lines::{ERR, Ln, OUT, Open, Part, STREAMS, pieces, split_lines, usize_of};
+use super::long::{Judged, Said, Verdict, judge};
 use super::order::{Ranked, Span, exit_key, line_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
+use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
     Cursor, GAP, Key, LINE, cursor_resume, gap_cuts, given, in_span, item_time, mark_advance,
     merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
@@ -73,6 +76,12 @@ pub(super) struct Src {
     /// [`Src::after`] is where a tail begins, not what was given: a line one of its matches brings from before
     /// it has not been.
     pub(super) by_tail: bool,
+    /// Where a stream was read on from inside a line, and where that line begins.
+    pub(super) resumed: [Option<(u64, u64)>; 2],
+    /// The verdict on the long line a stream is in.
+    pub(super) verdict: [Option<Verdict>; 2],
+    /// A stream inside a long line a search cannot judge yet: none of it is held, or given.
+    pub(super) waiting: [Option<Waiting>; 2],
     /// The run went away with entries of it still to give.
     pub(super) owes: bool,
     pub(super) ready: [VecDeque<Ln>; 2],
@@ -107,6 +116,31 @@ pub(super) struct Src {
     pub(super) gone: bool,
 }
 
+/// A long line still being written that a search waits on.
+pub(super) struct Waiting {
+    /// The first byte of it not given.
+    start: u64,
+    line: u64,
+    /// Its bytes so far.
+    len: u64,
+    /// It ended, or outgrew [`LINE_MAX`]: it is read again from `start`.
+    over: bool,
+}
+
+/// `(at, line)` when `at` is inside the line that begins at `line`.
+pub(super) fn mid_line(at: u64, line: u64) -> Option<(u64, u64)> {
+    (at != line).then_some((at, line))
+}
+
+/// Where the line a read cut as beginning at `line` begins: a read from inside one cuts from where it began
+/// reading.
+fn true_line(resumed: Option<(u64, u64)>, line: u64) -> u64 {
+    match resumed {
+        Some((at, of)) if at == line => of,
+        _ => line,
+    }
+}
+
 impl Src {
     pub(super) fn new(cell: JobCell, born: u64, scope: String, job: String, run: u64) -> Self {
         Self {
@@ -125,6 +159,9 @@ impl Src {
             span: Span::default(),
             seek: None,
             page: None,
+            resumed: [None; 2],
+            verdict: [None, None],
+            waiting: [None, None],
             owes: false,
             by_tail: false,
             opened: None,
@@ -213,10 +250,19 @@ impl Src {
     }
 
     /// Whether a line is one this read is about: the one filter of the forward read and of a tail's scan.
-    pub(super) fn matches(&self, w: &Want, s: usize, start: u64, key: &Key, text: &[u8]) -> bool {
+    /// `judged` is the verdict on a long line, whose part `text` is not asked itself.
+    pub(super) fn matches(
+        &self,
+        w: &Want,
+        s: usize,
+        start: u64,
+        key: &Key,
+        text: &[u8],
+        judged: Option<bool>,
+    ) -> bool {
         self.span.ending(self.page).holds(key)
             && page_holds(start, self.cut_at[s])
-            && w.keep(&self.job, self.run, s, key.time, text)
+            && judged.unwrap_or_else(|| w.keep(&self.job, self.run, s, key.time, text))
     }
 
     /// The offset of the first line of stream `s` this reader has not been given.
@@ -241,10 +287,31 @@ impl Src {
         if let Some(l) = self.ctx.held[s].front() {
             return l.start;
         }
+        if let Some(wait) = &self.waiting[s] {
+            return wait.start;
+        }
         if let Some(o) = &self.open[s] {
             return o.start;
         }
         self.at.max(self.below[s])
+    }
+
+    /// Where the line at [`Src::pos`] begins.
+    pub(super) fn line_of(&self, w: &Want, s: usize) -> u64 {
+        let pos = self.pos(w, s);
+        if !w.stream[s] || self.gap_from.is_some() || self.skip[s] {
+            return pos;
+        }
+        if let Some(l) = self.ready[s].front().or_else(|| self.ctx.held[s].front()) {
+            return l.line;
+        }
+        if let Some(wait) = &self.waiting[s] {
+            return wait.line;
+        }
+        match &self.open[s] {
+            Some(o) => true_line(self.resumed[s], o.line),
+            None => true_line(self.resumed[s], pos),
+        }
     }
 
     /// The context lines owed at [`Src::pos`].
@@ -287,6 +354,16 @@ impl Src {
         }
     }
 
+    /// Whether a page back still has lines of its matches' context to read past its end.
+    pub(super) fn owes_context(&self, context: u64) -> bool {
+        (0..2).any(|s| {
+            let open = self.open[s]
+                .as_ref()
+                .map(|o| true_line(self.resumed[s], o.line));
+            self.ctx.owed[s] > 0 || context > 0 && open.is_some_and(|line| self.ctx.takes(s, line))
+        })
+    }
+
     /// Whether it holds output in memory.
     pub(super) fn loaded(&self) -> bool {
         self.ready.iter().any(|r| !r.is_empty())
@@ -306,7 +383,10 @@ impl Src {
         for s in 0..2 {
             if w.stream[s] {
                 let owed = self.owed_at(s);
-                self.below[s] = self.pos(w, s);
+                let (at, line) = (self.pos(w, s), self.line_of(w, s));
+                self.below[s] = at;
+                self.resumed[s] = mid_line(at, line);
+                (self.waiting[s], self.verdict[s]) = (None, None);
                 self.ctx.cut[s] |= self.ready[s].iter().any(|l| l.cut);
                 self.ctx.restart(s, owed);
             }
@@ -341,6 +421,7 @@ impl Src {
             }
             let p = had[s];
             self.open[s] = None;
+            (self.waiting[s], self.verdict[s]) = (None, None);
             if p < next {
                 // Context does not reach across a gap.
                 self.ctx.restart(s, 0);
@@ -426,14 +507,23 @@ impl Src {
             if data.is_empty() {
                 // The chunk went away under the read: what is left of it is evicted.
                 self.evict(w, end, [false; 2]);
+                progressed = true;
+                out
             } else {
-                self.feed(&out.times, w, from, data, &ranges);
+                let parts = self.feed(&out.times, w, from, data, &ranges);
+                progressed = true;
+                let out = self.judged(w, out, parts).await;
+                self.note_open(&out.times);
+                out
             }
-            progressed = true;
-            out
         } else {
             out
         };
+        for s in 0..2 {
+            if self.waiting[s].as_ref().is_some_and(|wait| wait.over) {
+                self.read_again(s);
+            }
+        }
         if self.at >= end {
             self.caught_up();
         }
@@ -451,11 +541,34 @@ impl Src {
                 })
             };
             if let Some(fin) = done {
-                self.finish(&out.times, w, fin);
+                if self.waiting.iter().any(Option::is_some) {
+                    // No more can come: what was waited on can be judged.
+                    for s in 0..2 {
+                        self.read_again(s);
+                    }
+                } else {
+                    let parts = self.last_parts();
+                    self.judged(w, out, parts).await;
+                    self.finish(fin);
+                }
                 progressed = true;
             }
         }
         progressed
+    }
+
+    /// Read a stream again from where the long line it waited on was not given. The other stream is not read
+    /// again.
+    fn read_again(&mut self, s: usize) {
+        let Some(wait) = self.waiting[s].take() else {
+            return;
+        };
+        self.below[1 - s] = self.below[1 - s].max(self.at);
+        self.below[s] = wait.start;
+        self.resumed[s] = mid_line(wait.start, wait.line);
+        self.verdict[s] = None;
+        self.at = wait.start;
+        self.dry = false;
     }
 
     /// The run is gone: what of it was not given never will be, and the reader is told.
@@ -470,6 +583,7 @@ impl Src {
     pub(super) fn rewind(&mut self, base: u64) {
         self.ready = [VecDeque::new(), VecDeque::new()];
         self.open = [None, None];
+        (self.waiting, self.verdict, self.resumed) = ([None, None], [None, None], [None; 2]);
         self.skip = [false; 2];
         self.gap_from = None;
         self.below = [base; 2];
@@ -561,6 +675,7 @@ impl Src {
         }
     }
 
+    /// Take in a read. A part of a long line, and what was cut after it, is handed back to be judged first.
     pub(super) fn feed(
         &mut self,
         t: &Times,
@@ -568,16 +683,26 @@ impl Src {
         from: u64,
         data: Vec<u8>,
         ranges: &[(u64, u64)],
-    ) {
+    ) -> Vec<Part> {
         let end = from + data.len() as u64;
+        let mut later = Vec::new();
         pieces(from, data, ranges, |s, a, piece| {
-            self.segment(t, w, s, a, piece);
+            self.segment(t, w, s, a, piece, &mut later);
         });
         self.at = end;
+        later
     }
 
     /// `data`, the bytes of stream `s` from offset `a`.
-    pub(super) fn segment(&mut self, t: &Times, w: &Want, s: usize, mut a: u64, mut data: Bytes) {
+    fn segment(
+        &mut self,
+        t: &Times,
+        w: &Want,
+        s: usize,
+        mut a: u64,
+        mut data: Bytes,
+        later: &mut Vec<Part>,
+    ) {
         if !w.stream[s] || data.is_empty() {
             return;
         }
@@ -588,6 +713,11 @@ impl Src {
         if a < self.below[s] {
             data = data.slice(usize_of(self.below[s] - a)..);
             a = self.below[s];
+        }
+        if let Some(wait) = &mut self.waiting[s] {
+            wait.len += data.len() as u64;
+            wait.over |= memchr::memchr(b'\n', &data).is_some() || wait.len > LINE_MAX;
+            return;
         }
         if self.skip[s] {
             self.saw[s] = true;
@@ -600,42 +730,121 @@ impl Src {
                 }
             }
         }
+        let resumed = self.resumed[s];
         let mut open = self.open[s].take();
-        split_lines(&mut open, a, data, &mut |start, _, text, partial| {
-            self.close(t, w, s, start, text, partial);
+        split_lines(&mut open, a, data, &mut |start, line, text, partial| {
+            let part = Part {
+                stream: s,
+                start,
+                line: true_line(resumed, line),
+                text,
+                partial,
+            };
+            if later.is_empty() && !part.long() {
+                self.close(t, w, part, None);
+            } else {
+                later.push(part);
+            }
         });
         self.open[s] = open;
-        self.opened = self
-            .open
-            .iter()
+    }
+
+    /// Close the parts a read left, judging each long line once.
+    async fn judged(&mut self, w: &Want, mut out: Guard, parts: Vec<Part>) -> Guard {
+        let mut dropped = [false; 2];
+        for p in parts {
+            let s = p.stream;
+            if dropped[s] {
+                continue;
+            }
+            if !p.long() {
+                self.close(&out.times, w, p, None);
+                continue;
+            }
+            let mut message = None;
+            if self.verdict[s].as_ref().is_none_or(|v| v.line != p.line) {
+                let (born, job, run, line) = (self.born, &self.job, self.run, p.line);
+                let (guard, judged) = judge(
+                    out,
+                    &self.cell,
+                    s,
+                    line,
+                    |out| line_key(&out.times, born, line).time,
+                    |time, text| w.keep(job, run, s, time, text),
+                )
+                .await;
+                out = guard;
+                self.verdict[s] = Some(match judged {
+                    Judged::Line(verdict, said) => {
+                        message = said;
+                        verdict
+                    }
+                    Judged::Unfinished { len } if w.query.is_some() => {
+                        self.waiting[s] = Some(Waiting {
+                            start: p.start,
+                            line,
+                            len,
+                            over: false,
+                        });
+                        self.open[s] = None;
+                        dropped[s] = true;
+                        continue;
+                    }
+                    Judged::Unfinished { .. } => Verdict {
+                        line,
+                        matched: true,
+                        unsearched: false,
+                        level: None,
+                    },
+                });
+            }
+            let said = self.verdict[s].as_ref().map(|v| {
+                let said = Said {
+                    level: v.level.clone(),
+                    message: message.filter(|_| p.start == p.line),
+                    unsearched: v.unsearched && w.query.is_some(),
+                };
+                (v.matched, Box::new(said))
+            });
+            self.close(&out.times, w, p, said);
+        }
+        out
+    }
+
+    /// The first key among the lines still to be read on for.
+    fn note_open(&mut self, t: &Times) {
+        let open = self.open.iter().map(|o| o.as_ref().map(|o| o.start));
+        let waiting = self.waiting.iter().map(|w| w.as_ref().map(|w| w.start));
+        self.opened = open
+            .zip(waiting)
             .enumerate()
-            .filter_map(|(s, o)| o.as_ref().filter(|o| page_holds(o.start, self.cut_at[s])))
-            .map(|o| line_key(t, self.born, o.start))
+            .filter_map(|(s, (o, w))| o.or(w).filter(|&start| page_holds(start, self.cut_at[s])))
+            .map(|start| line_key(t, self.born, start))
             .min_by_key(|&k| Ranked(k, ()));
     }
 
     /// One line (or part) is whole: time it, drop it if the cursor says it was given, apply the filters, queue it.
-    pub(super) fn close(
-        &mut self,
-        t: &Times,
-        w: &Want,
-        s: usize,
-        start: u64,
-        text: Bytes,
-        partial: bool,
-    ) {
+    /// `judged`: the verdict on its line and what it says, for a part of a long one.
+    fn close(&mut self, t: &Times, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
+        let (s, start) = (p.stream, p.start);
         let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
         self.announce_gap(start, ns);
+        let (judged, said) = match judged {
+            Some((matched, said)) => (Some(matched), Some(said)),
+            None => (None, None),
+        };
         let mut l = Ln {
             stream: s,
             seen: false,
             start,
+            line: p.line,
+            said,
             ns,
-            partial,
+            partial: p.partial,
             matched: false,
             cut: false,
             owed: 0,
-            text,
+            text: p.text,
         };
         let key = self.line_key(&l);
         self.bound = mark_advance(self.bound, key);
@@ -644,27 +853,41 @@ impl Src {
         }
         // Past a page's end a line is no match of this page: it is read only as the context of one.
         let past = self.page.is_some_and(|p| !merge_lt(&key, &p));
-        if !page_reads(past, self.ctx.owed[s]) {
+        // With context, the rest of a line this page already takes goes with it.
+        if !(page_reads(past, self.ctx.owed[s]) || w.context > 0 && self.ctx.takes(s, l.line)) {
             self.ctx.restart(s, 0);
             return;
         }
         // What was given is still read through the context, which decides what it brought.
         l.seen = self.after.is_some_and(|m| given(&key, &m));
         self.fresh |= !l.seen;
-        let matched = self.matches(w, s, start, &key, &l.text);
+        let matched = self.matches(w, s, start, &key, &l.text, judged);
         self.ctx
             .take(w.context, l, matched, self.by_tail, &mut self.ready[s]);
     }
 
-    /// The job ended and its output is all read: an unterminated last line is a line now.
-    pub(super) fn finish(&mut self, t: &Times, w: &Want, fin: Fin) {
+    /// The parts of the unterminated last lines of a job that has ended: they are lines now.
+    fn last_parts(&mut self) -> Vec<Part> {
+        let mut parts = Vec::new();
         for s in 0..2 {
             if let Some(o) = self.open[s].take() {
-                o.end(&mut |start, _, text, partial| {
-                    self.close(t, w, s, start, text, partial);
+                let resumed = self.resumed[s];
+                o.end(&mut |start, line, text, partial| {
+                    parts.push(Part {
+                        stream: s,
+                        start,
+                        line: true_line(resumed, line),
+                        text,
+                        partial,
+                    });
                 });
             }
         }
+        parts
+    }
+
+    /// The job ended and its output is all read and closed.
+    fn finish(&mut self, fin: Fin) {
         // No match can come now: nothing held is owed.
         for s in 0..2 {
             self.ctx.restart(s, 0);
