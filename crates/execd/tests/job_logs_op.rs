@@ -585,13 +585,9 @@ async fn a_line_at_the_ring_edge_is_served_after_a_restart_too() {
     // (no gap) or fall behind it (gaps of what it evicted meanwhile); one that starts after sees a still ring.
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let last = format!("flood#{TOTAL:07}");
-        let g = logs(
-            a1,
-            json!({ "scope": "s", "names": ["flood"], "query": last }),
-        )
-        .await;
-        if !g.lines.is_empty() {
+        // The newest line, not a search for it: a search stops at its time budget, on a slow machine before it is there.
+        let g = logs(a1, json!({ "scope": "s", "names": ["flood"], "tail": 1 })).await;
+        if numbers(&g.lines, "flood").last() == Some(&TOTAL) {
             break;
         }
         assert!(Instant::now() < deadline, "the flood never finished");
