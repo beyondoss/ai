@@ -787,7 +787,7 @@ fn served_right(
             && let Some(exit) = finished
             && offset != total
             && !(offset < total
-                && ((from > &asked
+                && ((*from > asked
                     && chunks.iter().all(|k| k.data.is_empty())
                     && ix.cut_took_tail(run, at))
                     || ix.lost_unsaved(run, at)
