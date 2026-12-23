@@ -185,6 +185,30 @@ pub fn keeps_record(how: Recovery) -> (r: bool)
     }
 }
 
+pub open spec fn unsaid_spec(how: Recovery, s: State, names_spool: bool) -> bool {
+    how is Restore && s.phase is Ended && s.phase->Ended_code == -1i32 && !names_spool
+}
+
+/// L-gap: a job that comes back lost and whose row names no spool (a keyed start's claim, saved before the row
+/// that names one: a crash came between) may have run and written, and nothing can say what. Its reader is told a
+/// gap of unknown size, never a clean end. A start refused for want of its claim leaves no row to ask about.
+pub fn loses_unsaid(how: Recovery, s: &State, names_spool: bool) -> (r: bool)
+    ensures
+        r == unsaid_spec(how, *s, names_spool),
+{
+    if cfg!(feature = "mut_claim_says_nothing_lost") {
+        return false;
+    }
+    let lost = match s.phase {
+        Phase::Ended { code, .. } => code == -1i32,
+        _ => false,
+    };
+    match how {
+        Recovery::Restore => lost && !names_spool,
+        _ => false,
+    }
+}
+
 /// L-out: a restarted execd keeps the output spool of every job it brings back, running (adopted) or as it
 /// ended (restored, a job lost at a memory-loss wake included, code -1): its files are the job's output, read
 /// through `logs` and history like any ended job's, until the retention drops it. Only a job `recover` drops has
