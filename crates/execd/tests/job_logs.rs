@@ -414,6 +414,12 @@ async fn a_start_that_fails_leaves_the_run_before_it_the_last() {
     kill(a, "web3").await;
 }
 
+/// The seconds into its day of an RFC 3339 UTC time.
+fn seconds(t: &str) -> f64 {
+    let of = |r: std::ops::Range<usize>| t[r].parse::<f64>().unwrap();
+    of(11..13) * 3600.0 + of(14..16) * 60.0 + t[17..t.len() - 1].parse::<f64>().unwrap()
+}
+
 /// The `t` of each line of the scope `s`.
 async fn times(a: SocketAddr) -> Vec<(String, String)> {
     let r = op(a, json!({ "op": "logs", "scope": "s" })).await;
@@ -428,8 +434,8 @@ async fn times(a: SocketAddr) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A line's `t` is when execd read it (two lines over a second apart have their own), and a restart of execd
-/// gives every line the `t` it had.
+/// A line's `t` is when execd read it: two short lines 300 ms apart have times that far apart, and a restart of
+/// execd gives every line the `t` it had. Red under `mut_index_sparse_from_start`.
 #[tokio::test]
 async fn a_lines_time_survives_a_restart() {
     let state = tempfile::tempdir().unwrap();
@@ -439,7 +445,7 @@ async fn a_lines_time_survives_a_restart() {
     let r = start_with(
         a1,
         "t",
-        "echo a; sleep 1.2; echo b; exec sleep 300",
+        "echo a-line-of-20-bytes; sleep 0.3; echo b-line-of-20-bytes; exec sleep 300",
         json!({}),
     )
     .await;
@@ -453,8 +459,9 @@ async fn a_lines_time_survives_a_restart() {
         assert!(Instant::now() < deadline, "no second line: {t:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    // RFC 3339 in one zone and width: the text order is the time order.
-    assert!(before[0].1 < before[1].1, "{before:?}");
+    // Under the 300 ms slept, by what delivering the first line may have cost.
+    let apart = (seconds(&before[1].1) - seconds(&before[0].1)).rem_euclid(86_400.0);
+    assert!((0.25..10.0).contains(&apart), "{apart} s apart: {before:?}");
     first.child.kill().unwrap();
     first.child.wait().unwrap();
     let second = Execd::start(&settings, &[]);

@@ -10,7 +10,7 @@
 //!
 //! **Order of writes.** A read's entry is written *before* the ring takes its bytes and the journal its piece,
 //! so every byte on disk anywhere (a chunk, the journal) has its entry on disk, or is covered by the entry
-//! before it (a read soon after the last and few bytes on shares its entry, [`index_push`]). A crash between the entry and the
+//! before it (a read soon after the last may share its entry, [`index_push`]). A crash between the entry and the
 //! bytes leaves an entry the ring did not get back; [`Times::load`] cuts it.
 //!
 //! **What is decided where.** Whether a read takes an entry, and that the index stays sorted (offsets strictly

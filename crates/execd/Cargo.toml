@@ -87,6 +87,10 @@ mut_index_every_gap = ["beyond-execd-jobs/mut_index_every_gap"] # LG4
 mut_index_forgets_the_second = [
   "beyond-execd-jobs/mut_index_forgets_the_second",
 ] # LG4
+mut_index_sparse_from_start = [
+  "beyond-execd-jobs/mut_index_sparse_from_start",
+] # LG4
+mut_index_load_thins = ["beyond-execd-jobs/mut_index_load_thins"] # LG5
 mut_index_load_keeps_past_end = [
   "beyond-execd-jobs/mut_index_load_keeps_past_end",
 ] # a restart keeps index entries past the ring's end (LG5)

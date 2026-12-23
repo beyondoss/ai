@@ -5162,7 +5162,9 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
     let tail = Tail::open(&ctx.tails, sp, Start::At([r.out, r.err])).ok()?;
     // The time index, cut at the ring's end: the entries of reads whose bytes were not recovered go, and the
     // read that returns them is indexed again (LG5).
-    let times = Times::load(&sp.access(), sp.guard(), ring.end());
+    let mut times = Times::load(&sp.access(), sp.guard(), ring.end());
+    // The file may hold records the running server had trimmed and not yet folded.
+    times.trim(ring.base);
     Some((ring, tail, journal, times))
 }
 

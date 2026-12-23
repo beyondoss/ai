@@ -72,8 +72,9 @@ P7's bound.
 About a job's output. A gap is an answer that starts past the offset asked.
 
 A log line's `t` is when execd **read** the line's first byte, not when the program wrote it: output that waited (execd
-down or behind) is stamped when it was read, and a line may share the time of a read less than a second before it
-(`index_push`).
+down or behind) is stamped when it was read, and a line may share the time of a read less than a millisecond before it.
+It can be up to a **second** early only while the job's time index holds 65,536 entries or more, that is, while the
+output it keeps was read in that many separate milliseconds; eviction brings the precision back (`index_push`).
 
 | Assumes                                             | Enforced by                                                                                                                                                                       | Shown false by                                                                                                                                                                                                                                 |
 | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

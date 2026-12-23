@@ -139,11 +139,14 @@ pub fn demoted_by(old_run: u64, new_run: u64, new_started: bool) -> (r: bool)
 /// A read within this many ns of the last indexed one shares its entry.
 pub const INDEX_GAP_NS: u64 = 1_000_000;
 
-/// A later read takes an entry only once this many bytes have been read since the last one ...
+/// The entries (1 MiB of them) an index holds before it takes fewer: below this, every read [`INDEX_GAP_NS`] on.
+pub const INDEX_DENSE: usize = 65_536;
+
+/// At [`INDEX_DENSE`] entries and over, a later read takes one only once this many bytes have been read since
+/// the last ...
 pub const INDEX_BYTES: u64 = 64;
 
-/// ... or this many ns have passed: so the index is at most an entry per [`INDEX_BYTES`] of output and one per
-/// second, and a line's time is out by less than this.
+/// ... or this many ns have passed.
 pub const INDEX_WAIT_NS: u64 = 1_000_000_000;
 
 /// The index is sorted: offsets strictly increase and times never decrease.
@@ -151,19 +154,22 @@ pub open spec fn index_wf(s: Seq<(u64, u64)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < s.len() ==> (#[trigger] s[i]).0 < (#[trigger] s[j]).0 && s[i].1 <= s[j].1
 }
 
-/// Whether a read at `off` at time `ns` takes a new entry after the last one.
-pub open spec fn index_takes(last: (u64, u64), off: u64, ns: u64) -> bool {
-    off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (off - last.0 >= INDEX_BYTES || ns - last.1
-        >= INDEX_WAIT_NS)
+/// Whether a read at `off` at time `ns` takes a new entry after `last`, the last of `len`.
+pub open spec fn index_takes(len: int, last: (u64, u64), off: u64, ns: u64) -> bool {
+    off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (len < INDEX_DENSE || off - last.0 >= INDEX_BYTES
+        || ns - last.1 >= INDEX_WAIT_NS)
 }
 
 /// LG4, LG4-live: the tail read the bytes at ring offset `off` at time `ns`. The entry is appended exactly when
 /// the index is empty or the read is a later offset, no earlier in time, at least [`INDEX_GAP_NS`] after the
-/// last entry, and either [`INDEX_BYTES`] of output or [`INDEX_WAIT_NS`] on from it (LG4-live: such a read is
-/// never dropped). So a later read that takes none is less than [`INDEX_WAIT_NS`] after the entry that covers
-/// it: that is the most a line's time is out by. The index stays sorted whatever `off` and `ns` are, so
-/// a replay after a restart (an offset already indexed) and a clock stepped back are both no-ops, never an
-/// entry out of order.
+/// last entry, and, once the index holds [`INDEX_DENSE`] entries, [`INDEX_BYTES`] of output or
+/// [`INDEX_WAIT_NS`] on from it (LG4-live: such a read is never dropped). So a line's time, that of the entry
+/// that covers it, is early by under [`INDEX_GAP_NS`] while the index is under [`INDEX_DENSE`] entries and by
+/// under [`INDEX_WAIT_NS`] otherwise. Every entry taken past [`INDEX_DENSE`] is [`INDEX_BYTES`] or
+/// [`INDEX_WAIT_NS`] on from the one before, so an index trimmed to a window of `w` bytes holds at most
+/// `INDEX_DENSE + w / INDEX_BYTES` entries and one for each second in which fewer than [`INDEX_BYTES`] were
+/// read. The index stays sorted whatever `off` and `ns` are, so a replay after a restart (an offset already
+/// indexed) and a clock stepped back are both no-ops, never an entry out of order.
 pub fn index_push(entries: &mut Vec<(u64, u64)>, off: u64, ns: u64) -> (pushed: bool)
     requires
         index_wf(old(entries)@),
@@ -171,9 +177,18 @@ pub fn index_push(entries: &mut Vec<(u64, u64)>, off: u64, ns: u64) -> (pushed: 
         index_wf(final(entries)@),
         pushed ==> final(entries)@ == old(entries)@.push((off, ns)),
         !pushed ==> final(entries)@ == old(entries)@,
-        pushed <==> (old(entries)@.len() == 0 || index_takes(old(entries)@[old(entries)@.len() - 1], off, ns)),
+        pushed <==> (old(entries)@.len() == 0 || index_takes(old(entries)@.len() as int,
+            old(entries)@[old(entries)@.len() - 1], off, ns)),
+        // Bounded: past the dense entries, only a read well on from the last takes one.
+        pushed && old(entries)@.len() >= INDEX_DENSE ==> off - old(entries)@[old(entries)@.len() - 1].0 >= INDEX_BYTES
+            || ns - old(entries)@[old(entries)@.len() - 1].1 >= INDEX_WAIT_NS,
+        // Precise: a later read that takes none is this close to the entry that covers it.
         !pushed && off > old(entries)@[old(entries)@.len() - 1].0 && ns >= old(entries)@[old(entries)@.len() - 1].1
-            ==> ns - old(entries)@[old(entries)@.len() - 1].1 < INDEX_WAIT_NS,
+            ==> ns - old(entries)@[old(entries)@.len() - 1].1 < (if old(entries)@.len() < INDEX_DENSE {
+            INDEX_GAP_NS
+        } else {
+            INDEX_WAIT_NS
+        }),
 {
     let n = entries.len();
     let take = if n == 0 {
@@ -186,11 +201,15 @@ pub fn index_push(entries: &mut Vec<(u64, u64)>, off: u64, ns: u64) -> (pushed: 
             off > last.0
         } else if cfg!(feature = "mut_index_every_gap") {
             off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS
-        } else if cfg!(feature = "mut_index_forgets_the_second") {
-            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && off - last.0 >= INDEX_BYTES
-        } else {
+        } else if cfg!(feature = "mut_index_sparse_from_start") {
             off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (off - last.0 >= INDEX_BYTES || ns
                 - last.1 >= INDEX_WAIT_NS)
+        } else if cfg!(feature = "mut_index_forgets_the_second") {
+            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (n < INDEX_DENSE || off - last.0
+                >= INDEX_BYTES)
+        } else {
+            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (n < INDEX_DENSE || off - last.0
+                >= INDEX_BYTES || ns - last.1 >= INDEX_WAIT_NS)
         }
     };
     if take {
@@ -207,29 +226,63 @@ pub fn index_push(entries: &mut Vec<(u64, u64)>, off: u64, ns: u64) -> (pushed: 
     take
 }
 
-/// LG5: the index a restarted execd continues is what the file held, taken in order through [`index_push`]
-/// and cut at `end`, the ring's end after recovery (a record of a read whose bytes were not recovered names an
-/// offset the ring has not got, and the read that returns them indexes it again). Sorted, whatever the file
-/// held (a torn tail, a repeated record, a clock that stepped back), and nothing at or past `end`.
+/// LG5, LG5-live: the index a restarted execd continues is the file's records that keep it sorted, cut at
+/// `end`, the ring's end after recovery (a record of a read whose bytes were not recovered names an offset the
+/// ring has not got, and the read that returns them indexes it again). Sorted, whatever the file held (a torn
+/// tail, a repeated record, a clock that stepped back), and nothing at or past `end`; and a file that is sorted
+/// and inside the ring comes back whole, so no line's time changes at a restart.
 pub fn index_load(raw: &[(u64, u64)], end: u64) -> (r: Vec<(u64, u64)>)
     ensures
         index_wf(r@),
         forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i]).0 < end,
+        index_wf(raw@) && (forall|i: int| 0 <= i < raw@.len() ==> (#[trigger] raw@[i]).0 < end) ==> r@ == raw@,
 {
     let mut r: Vec<(u64, u64)> = Vec::new();
     let mut i = 0;
+    let ghost whole = index_wf(raw@) && (forall|i: int| 0 <= i < raw@.len() ==> (#[trigger] raw@[i]).0 < end);
     while i < raw.len()
         invariant
             i <= raw@.len(),
             index_wf(r@),
             forall|k: int| 0 <= k < r@.len() ==> (#[trigger] r@[k]).0 < end,
+            whole == (index_wf(raw@) && (forall|i: int| 0 <= i < raw@.len() ==> (#[trigger] raw@[i]).0 < end)),
+            whole ==> r@ == raw@.subrange(0, i as int),
         decreases raw@.len() - i,
     {
         let e = raw[i];
-        if e.0 < end || cfg!(feature = "mut_index_load_keeps_past_end") {
-            index_push(&mut r, e.0, e.1);
+        proof {
+            if whole && i > 0 {
+                assert(raw@[i - 1].0 < raw@[i as int].0);
+            }
+        }
+        if cfg!(feature = "mut_index_load_thins") {
+            if e.0 < end {
+                index_push(&mut r, e.0, e.1);
+            }
+        } else if (e.0 < end || cfg!(feature = "mut_index_load_keeps_past_end")) && (r.len() == 0 || (e.0 > r[r.len()
+            - 1].0 && e.1 >= r[r.len() - 1].1)) {
+            let ghost before = r@;
+            r.push(e);
+            proof {
+                assert forall|a: int, b: int| 0 <= a < b < r@.len() implies (#[trigger] r@[a]).0 < (#[trigger] r@[b]).0
+                    && r@[a].1 <= r@[b].1 by {
+                    if b == before.len() && a < before.len() - 1 {
+                        assert(before[a].0 < before[before.len() - 1].0);
+                    }
+                }
+            }
         }
         i += 1;
+        proof {
+            if whole {
+                assert(r@ =~= raw@.subrange(0, i as int));
+            }
+        }
+    }
+    proof {
+        if whole {
+            assert(raw@.subrange(0, raw@.len() as int) =~= raw@);
+        }
     }
     r
 }
