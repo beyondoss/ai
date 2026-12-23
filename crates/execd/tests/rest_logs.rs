@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
 use support::points::Points;
-use support::rest::{Rest, assert_error};
+use support::rest::{Rest, assert_error, assert_error_with};
 
 async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
     let r = post(
@@ -617,8 +617,10 @@ async fn a_refused_query_says_it_is_the_query_and_where() {
             format!("/v1/logs?follow=true&query={sent}"),
         ] {
             let r = rest.call("GET", &path, &[], b"").await;
-            assert_error(&r, 400, "invalid_query");
-            assert_eq!(r.json()["error"]["at"].as_u64(), at, "{path}");
+            match at {
+                Some(at) => assert_error_with(&r, 400, "invalid_query", &[("at", json!(at))]),
+                None => assert_error(&r, 400, "invalid_query"),
+            }
         }
         let job = json!({ "op": "logs", "scope": "", "query": query });
         let r = post(a, &[], &json!({ "command": "true", "job": job })).await;

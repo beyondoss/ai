@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
 use support::points::Points;
-use support::rest::{Rest, assert_error};
+use support::rest::{Rest, assert_error, assert_error_with};
 
 struct Fx {
     execd: Execd,
@@ -196,7 +196,7 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
         .rest
         .call("GET", &url(&[("query", "name:[1 TO 2")]), &[], b"")
         .await;
-    assert_error(&r, 400, "invalid_query");
+    assert_error_with(&r, 400, "invalid_query", &[("at", json!(12))]);
     assert!(
         r.json()["error"].to_string().contains("at character "),
         "{}",
