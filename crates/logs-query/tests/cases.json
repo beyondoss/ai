@@ -1,6 +1,36 @@
 {
   "cases": [
     {
+      "rule": "an integer beyond 2^53, exactly",
+      "query": "id:9007199254740993",
+      "line": "{\"id\":9007199254740993}",
+      "matches": true
+    },
+    {
+      "rule": "an integer beyond 2^53, not its neighbour",
+      "query": "id:9007199254740992",
+      "line": "{\"id\":9007199254740993}",
+      "matches": false
+    },
+    {
+      "rule": "minus zero",
+      "query": "n:0",
+      "line": "{\"n\":-0}",
+      "matches": true
+    },
+    {
+      "rule": "a repeated key, the text only in the earlier value",
+      "query": "msg:needle",
+      "line": "{\"msg\":\"needle\",\"msg\":\"hay\"}",
+      "matches": false
+    },
+    {
+      "rule": "a repeated key, a pattern only in the earlier value",
+      "query": "msg:/need/",
+      "line": "{\"msg\":\"needle\",\"msg\":\"hay\"}",
+      "matches": false
+    },
+    {
       "rule": "a pattern on a level read from a synonym",
       "query": "level:/error/",
       "line": "{\"level\":\"severe\"}",

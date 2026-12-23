@@ -9,6 +9,7 @@ mod fields;
 mod level;
 mod parse;
 mod record;
+mod tree;
 mod value;
 mod view;
 mod words;

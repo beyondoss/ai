@@ -39,6 +39,8 @@ mut_prefilter_takes_one_prefix = [] # a pattern with several beginnings is requi
 mut_prefilter_requires_a_derived_name = [] # `level:/error/` is required of a line that says `severe`
 mut_named_forgets_dotted = [] # `user.plan` does not keep `user`
 mut_named_keeps_first = [] # a repeated key keeps its first value
+mut_fields_in_line_order = [] # members are counted as the line spells them, not by name
+mut_fields_counts_every_repeat = [] # every value of a repeated key is counted
 mut_value_is_substring = [] # `path:/health` matches `/healthz`
 
 [[bench]]
