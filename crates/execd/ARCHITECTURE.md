@@ -1424,7 +1424,8 @@ request's own scope, its frames gathered into one document `{"entries", "cursor"
 passed through as they are.
 A followed range ends with a cursor frame saying `end`. With no `cursor`, `limit`, `since`, `before` or `tail` it is `tail=100`. Query: `job`
 (repeatable; the op's `names`), `run`, `stream`, `query` (a `+` is a space), `context`, `cursor`, `limit` (lines; default 1000,
-at most 10000), `tail` (at most 10000), `since`, `until`, `before`, `follow` and `follow_ms` (0 to 60000). The cursor is the last cursor frame the document
+at most 10000), `tail` (at most 10000), `since`, `until`, `before`, `follow` and `follow_ms` (0 to 60000). `follow_ms` is the same read, and only when that has nothing does it follow from
+its cursor until an entry comes, then reads again. The cursor is the last cursor frame the document
 took: an entry that arrived after it is dropped, never returned, so the next read from `cursor` gives it once. `more` is
 true when the answer stopped at `limit`, at 4 MiB of entries, or because the op's frame said `more`. An `error` frame is `409 conflict`; the op's `400` and
 `403` are `invalid_request` and `forbidden`.
@@ -1449,16 +1450,17 @@ most `LOADED_MAX` runs hold output at once (`over_budget`); another lets go and 
 about 32 KiB, a tail's candidates are keys, and the cursor is bounded (`lemma_cursor_bounded`). Nothing is written to
 disk. The reader yields to the runtime after every chunk.
 
-**Filters** run when a line closes, before it is queued (`Want::keep`, the one place a line is tested): `stream`, and
+**Filters** run when a line closes, before it is queued (`Want::keep`, the one place a query is tested; `Src::matches` is the one filter of the forward read and the
+tail's scan): `stream`, and
 `query` (`beyond_logs_query`, `crates/logs-query/RULES.md`) on the line's exact bytes and its job, run, stream and time.
 It filters lines only. `names` and `run` choose the jobs. `limit` ends the answer after that many lines.
 
-**Search budget** (`src/jobs/logs/search.rs`). An answer of a query reads for `SEARCH_BUDGET`, looked at after each 64 KiB
+**Search budget** (`src/jobs/logs/turn.rs`). An answer of a query reads for `SEARCH_BUDGET`, looked at after each 64 KiB
 chunk; then its cursor frame says `more` (`answer_more`). It stops only once the cursor is past the one it was given,
-no more finished runs are part read than a cursor names (`HINTS`), and no run is inside what its mark says was given
+every finished run part read fits in the cursor (`cursor_lists`), and no run is inside what its mark says was given
 (`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs are part read. A follow
-says `more` and goes on; its first catch-up writes a cursor frame, which a long poll waits for. A tail out of time stops
-its backwards scan, answers from where every newer line was read, and says `before` there. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
+says `more` and goes on. A tail out of time stops its backwards scan, answers from where every newer line was read, and
+says `more` and `before` there; the page from it goes on, and stops only below where it began. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
 its client takes no batch for as long as the budget, and while a follow has nothing to read. One that waits
 `SEARCH_WAIT` gets an `error` frame with `code: search_busy` (REST `503`). `drive` ends the read when the caller
 leaves, whether or not it had anything to write.
@@ -1470,12 +1472,17 @@ ones. The cursor's offsets name the oldest held line, its flags the lines owed, 
 does not cross a gap. A tail reads back N lines before its oldest match of each stream, and records the offsets below
 which a line opens no window.
 
-**The cursor** is URL-safe base64 of `{"v":3,"q":query,"k":[t, run, place, rank],"s":seen,"o":[[born, stdout, stderr, flags]]}`: the
-mark, the greatest stamp seen, and the runs that differ from the mark, each `[born]` (nothing given) or with each
-stream's offset of the first line not yet given or held (`flags`: bits for an offset inside a skipped fragment, for the
-run's end given, and for held lines cut, and the context lines owed; then the two quiet offsets where a tail set them). A run born after
+**The cursor** is URL-safe base64 of `{"v":4,"q":query,"k":[t, run, place, rank],"s":seen,"r":[since, until],"o":[...]}`:
+the mark, the greatest stamp seen, the range as first resolved, and the runs that differ from the mark, each
+`[entry, job, mark, scope]` with `entry` = `[born, run]` (nothing read) or `[born, run, stdout, stderr]` with each
+stream's offset of the first line not yet given or held, then its flags (an offset inside a skipped fragment, the run's
+end given, held lines cut, the context lines owed) and the two quiet offsets where a tail set them. `p` is a page's end,
+on the rest of a page back that was cut short. A `before` is `{"v":4,"q","r","b":key,"o":[[born, stdout, stderr]]}`.
+A run born after
 `seen` is new; any other run not named was given everything at or before the mark. A cursor that is not this
-encoding is `400`; one past a job's end `409`.
+encoding is `400`; one past a job's end `409`. A finished run part read, under `context` too, is named only while the
+text stays under 2,048 characters; a run left out is read again from its start and goes through the context, which
+drops what the mark says was given (`window_owes`).
 
 **Its query.** `q` is `query_hash` of the filters (`scope` or `all_scopes`, `names` as a set, `run`, `stream`, `query`,
 `context`; not `limit`, `tail` or `follow`): a cursor used with others is `400 cursor_query_mismatch`
@@ -1530,7 +1537,7 @@ by arriving; execd does nothing for that.
 | a restart of execd                                                                     | marks and offsets persist (the ledger, the spool): a resume from a cursor before the crash gives no gap and no duplicate (`tests/job_logs_op.rs`) |
 | a `where` value that is not a string, an unknown `stream`, a cursor that is not ours   | `400` before any byte                                                                                                                             |
 
-Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs.rs`): the answer is built from chunks of the ring and
+Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs/tests.rs`): the answer is built from chunks of the ring and
 written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.
 
 **Shutdown.** Two signals stop execd, and they differ in what happens to jobs (service-init sends `SIGTERM` for a sandbox stop and

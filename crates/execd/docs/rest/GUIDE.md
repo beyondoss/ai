@@ -510,6 +510,7 @@ sandbox awake.
 ```sh
 c -N "$H/v1/logs?scope=s&follow=true&tail=20"
 ```
+
 ### Search
 
 ```sh

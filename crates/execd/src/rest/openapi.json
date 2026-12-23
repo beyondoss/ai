@@ -1490,7 +1490,7 @@
             "name": "before",
             "in": "query",
             "required": false,
-            "description": "The page of the newest `tail` (default 100) matching lines older than an earlier answer: that answer's `before`, with the same `job`, `run`, `stream`, `contains`, `since`, `until` and scope. Not with `cursor`, `limit` or `follow`.",
+            "description": "The page of the newest `tail` (default 100) matching lines older than an earlier answer: that answer's `before`, with the same `job`, `run`, `stream`, `query`, `context`, `since`, `until` and scope. Not with `cursor`, `limit` or `follow`.",
             "schema": {
               "type": "string"
             }
@@ -1540,7 +1540,7 @@
             "name": "follow_ms",
             "in": "query",
             "required": false,
-            "description": "Wait up to this many milliseconds (at most 60000) for new entries.",
+            "description": "The same read, and only when that has nothing to give, wait up to this many milliseconds (at most 60000) for an entry to come.",
             "schema": {
               "type": "integer",
               "default": 0,
@@ -4285,7 +4285,7 @@
           "cursor": {
             "type": "string",
             "nullable": true,
-            "description": "Where the next read resumes. `null` on a page read with `before` (go on from the first answer's `cursor`), and when nothing was read and none was given."
+            "description": "Where the next read resumes. `null` on a page read with `before` (go on from the first answer's `cursor`) unless it was too big for one answer, when it reads the rest of the page; and `null` when nothing was read and none was given."
           },
           "more": {
             "type": "boolean",
