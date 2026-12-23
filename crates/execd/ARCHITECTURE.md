@@ -1224,8 +1224,12 @@ journal, then reads each file from `execd_jobs::resume`: each stream resumes at 
 ring ends at the bytes consumed, `out + err` (X2), so a client's offset names the same byte before and after the restart, with
 the same stderr labels, and `read` at that offset answers the next byte with no gap. A journalled byte a chunk already holds is
 skipped (`replay_skip`, X3), so none is served twice; a crash between a chunk's write and the journal's replacement is that case.
-With no journal, or one that disagrees with the chunks, the ring starts empty and the files are read from what they still hold: a
-gap, logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
+With no journal, or one that disagrees with the chunks (`restart_cold`), the ring starts empty at the first chunk boundary past
+every offset the last one can have told (`cold_base`, X4) and the files are read from what they still hold: every reader is
+told one gap, bytes may repeat after it, and no offset goes back. The ring's offsets are then ahead of the file cursors by a
+`skew`, 8 bytes beside the journal, which `rebuild` adds and the next cold restart counts. Where the files replay the last ring
+exactly (nothing punched, one stream only, no skew) offsets stay where they were and there is no gap. A time index that cannot
+be read or written back never costs output: it is removed and the job's times are lost (LG21). Logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
 `mut_resume_replays_chunked` are red); `tests/restart.rs` drives a crash mid-write and compares the answer before and after.
 
 A job's ring chunks therefore live in its spool (`<jobs>/execd-spool-<tag>/<mark>/ring/chunks` with a ledger), and the disk under it is a
