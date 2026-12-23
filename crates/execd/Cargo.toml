@@ -560,6 +560,9 @@ mut_op_in_handler = [] # a job operation runs in its request's handler and is dr
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
 mut_read_no_place_bound = [] # reads under way are not bounded
+mut_log_read_on_thread = [] # every read of a log is made on a thread, none from the segment held
+mut_log_held_unbounded = []
+mut_log_awaited_rests = [] # a reader that starts to wait does not end the follower's rest (`tests/reads.rs`)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",

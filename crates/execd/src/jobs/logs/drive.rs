@@ -258,6 +258,7 @@ pub(super) async fn run<A: Answer>(
         r.uncount();
         // A range that ends: wake for it, however quiet the jobs are.
         let ends = r.until_over().filter(|_| !over);
+        super::super::output::awaited(r.srcs.iter().map(|s| &s.cell));
         tokio::select! {
             _ = changed.changed() => {}
             () = tokio::time::sleep(ends.unwrap_or_default().min(Duration::from_secs(3600))), if ends.is_some() => {}

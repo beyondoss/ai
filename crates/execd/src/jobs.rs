@@ -5047,6 +5047,9 @@ async fn follow(
                 return Ok(StreamEnd::Finished);
             }
             Next::Wait => {
+                if let Some(cell) = bound(ctx, key, attached) {
+                    output::awaited([&cell]);
+                }
                 tokio::select! {
                     _ = changed.changed() => {}
                     r = sink.quiet() => {
