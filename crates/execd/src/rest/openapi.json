@@ -1392,7 +1392,7 @@
           "jobs"
         ],
         "summary": "Read a scope's job logs",
-        "description": "The output of the scope's named jobs (with `all_scopes`, of every scope's) as lines, merged by time, resumable by `cursor`: the `logs` op of the RPC, as one document. `cursor` is opaque; send the last answer's `cursor` to read on: every line and event is given once, none twice, none skipped. A line the ring evicted before it was read is one `gap` event with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first line or event, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. `tail=N` answers the newest N lines (at most 4 MiB of text) that pass the filters, and a cursor that continues after them; lines older than those are not a gap.",
+        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 4 MiB is cut to the newest that fit, with `more: true` and `before`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -1401,20 +1401,25 @@
             "name": "all_scopes",
             "in": "query",
             "required": false,
-            "description": "Read every scope's named jobs, each line and event carrying its `scope`. `403` unless the server's embedder grants it to this request; `400` with `scope`.",
+            "description": "Read every scope's jobs, each entry carrying its `scope`. `403` unless the server's embedder grants it to this request; `400` with `scope`.",
             "schema": {
               "type": "boolean",
               "default": false
             }
           },
           {
-            "name": "name",
+            "name": "job",
             "in": "query",
             "required": false,
-            "description": "Only this job name (default: every named job of the scope).",
+            "description": "Only this job: its name, or its id when it has none. Repeat for several (default: every job of the scope).",
             "schema": {
-              "type": "string"
-            }
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "style": "form",
+            "explode": true
           },
           {
             "name": "run",
@@ -1454,7 +1459,7 @@
             "name": "cursor",
             "in": "query",
             "required": false,
-            "description": "Where to resume: the `cursor` of an earlier answer.",
+            "description": "Where to resume: the `cursor` of an earlier answer to the same query (`limit` and `follow_ms` may differ).",
             "schema": {
               "type": "string"
             }
@@ -1463,7 +1468,7 @@
             "name": "tail",
             "in": "query",
             "required": false,
-            "description": "The newest this many lines (1 to 10000), in the order of any read, then a `cursor` after them; fewer if their text would pass 4 MiB. Not with `cursor` or `limit`. The whole tail is one document, whatever its size, and `more` is false. A part of a long line counts as a line. `started` and `exited` are said only of a job with a line in the tail (an end already reached by another is never said); a `gap` is told only when the tail reaches it.",
+            "description": "The newest this many lines (1 to 10000) and the entries among them, then a `cursor` after them. Not with `cursor` or `limit`. The whole tail is one document. A part of a long line counts as a line.",
             "schema": {
               "type": "integer",
               "minimum": 1,
@@ -1486,7 +1491,7 @@
             "name": "follow_ms",
             "in": "query",
             "required": false,
-            "description": "Wait up to this many milliseconds (at most 60000) for new lines or events.",
+            "description": "Wait up to this many milliseconds (at most 60000) for new entries.",
             "schema": {
               "type": "integer",
               "default": 0,
@@ -1510,7 +1515,7 @@
             }
           },
           "400": {
-            "description": "A malformed number, an unknown query parameter, or a `cursor` or `stream` that is not valid. Error codes: `invalid_request`.",
+            "description": "A malformed number, an unknown query parameter, or a `cursor` or `stream` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream` or `contains` (`cursor_query_mismatch`: start again without it). Error codes: `invalid_request`, `cursor_query_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1519,7 +1524,8 @@
               }
             },
             "x-error-codes": [
-              "invalid_request"
+              "invalid_request",
+              "cursor_query_mismatch"
             ]
           },
           "401": {
@@ -4209,24 +4215,17 @@
       "LogsPage": {
         "type": "object",
         "required": [
-          "lines",
-          "events",
+          "entries",
           "cursor",
           "more"
         ],
         "properties": {
-          "lines": {
+          "entries": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/LogLine"
+              "$ref": "#/components/schemas/LogEntry"
             },
-            "description": "In time order, then name, run and offset."
-          },
-          "events": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/LogEvent"
-            }
+            "description": "In time order."
           },
           "cursor": {
             "type": "string",
@@ -4236,75 +4235,62 @@
           "more": {
             "type": "boolean",
             "description": "The answer stopped at `limit` or its size cap."
+          },
+          "before": {
+            "type": "string",
+            "description": "Where a tail cut by its size cap begins. Present only then; no parameter takes it yet."
           }
         }
       },
-      "LogLine": {
+      "LogEntry": {
         "type": "object",
         "required": [
+          "type",
           "t",
-          "name",
-          "run",
-          "stream",
-          "offset",
-          "line"
+          "job",
+          "run"
         ],
         "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "line",
+              "started",
+              "exited",
+              "gap"
+            ]
+          },
           "t": {
             "type": "string",
-            "description": "RFC 3339 time of the read that delivered the line's first byte."
+            "description": "RFC 3339. `line`: the read that delivered its first byte. `started`: the run's start. `exited`: its end. `gap`: the next line it gives."
           },
-          "name": {
-            "type": "string"
+          "job": {
+            "type": "string",
+            "description": "The job's name, or its id when it has none."
           },
           "run": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Which run of the name; 0 for an unnamed job."
           },
           "stream": {
             "type": "string",
             "enum": [
               "stdout",
               "stderr"
-            ]
+            ],
+            "description": "`line`."
           },
           "offset": {
             "type": "integer",
-            "description": "Of the line's first byte in the stream."
+            "description": "`line`: the offset of its first byte in the job's output, of a part's own for a part. With `job`, `run` and `stream` it identifies the line."
           },
           "line": {
-            "type": "string"
+            "type": "string",
+            "description": "`line`: the text, exactly as written."
           },
           "partial": {
             "type": "boolean",
             "description": "A part of a line longer than 64 KiB; the next part continues it."
-          },
-          "scope": {
-            "type": "string",
-            "description": "With `all_scopes`: the scope whose job wrote it."
-          }
-        }
-      },
-      "LogEvent": {
-        "type": "object",
-        "required": [
-          "event",
-          "name",
-          "run"
-        ],
-        "properties": {
-          "event": {
-            "type": "string",
-            "enum": [
-              "started",
-              "gap",
-              "exited"
-            ]
-          },
-          "name": {
-            "type": "string"
-          },
-          "run": {
-            "type": "integer"
           },
           "bytes": {
             "type": "integer",

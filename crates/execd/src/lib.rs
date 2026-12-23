@@ -48,6 +48,7 @@ pub use execd_jobs as job_kernel;
 #[doc(hidden)]
 pub use execd_wire as wire_kernel;
 mod jobs;
+mod kept;
 mod ledger;
 pub mod log;
 mod notify;
@@ -741,6 +742,8 @@ pub struct LogsQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogsError {
     pub status: u16,
+    /// The refusal's own code where it has one: `cursor_query_mismatch`, a cursor used with other filters.
+    pub code: Option<&'static str>,
     pub message: String,
 }
 
@@ -768,9 +771,11 @@ impl Handle {
 
     /// The `logs` op without HTTP: the same reader the op runs (one implementation), for a host embedding
     /// execd. The receiver yields the op's NDJSON frames in batches (each batch ends with a `{"cursor":..}`
-    /// frame naming exactly what it gave): a line is `{"t","name","run","stream","offset","line"[,"partial"][,"scope"]}`,
-    /// an event `{"event":"started"|"gap"|"exited","name","run",..}` (`gap` with `bytes`, `exited` with `code`
-    /// and `signal`), and a quiet follow gets `{}` heartbeats. The receiver ends when a non-follow query is
+    /// frame naming exactly what it gave): a line is
+    /// `{"type":"line","t","job","run","stream","offset","line"[,"partial"],"mark"[,"scope"]}`, another entry
+    /// `{"type":"started"|"gap"|"exited","t","job","run",..,"mark"[,"scope"]}` (`gap` with `bytes`, `exited` with
+    /// `code` and `signal`), and a quiet follow gets `{}` heartbeats. `mark` is the job's (`EXECD_JOB_MARK`), on
+    /// this read only: it names one incarnation, where an id started again has the same `job` and `run`. The receiver ends when a non-follow query is
     /// drained or its limit is met; dropping it ends a follow. A cursor past a job's end is [`LogsError`] `409`
     /// when the query starts, or an `{"error":..}` frame if a follow meets it later. Must be called inside a
     /// tokio runtime.

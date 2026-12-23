@@ -140,6 +140,46 @@ async fn a_running_job_shrinks_to_its_share_and_grows_again() {
     assert_eq!(until_end(a, "big", 16 * MIB).await, 8 * MIB);
 }
 
+/// A log reader whose job was shrunk between two reads is told exactly what it lost.
+#[tokio::test]
+async fn a_shrunk_jobs_log_says_exactly_what_was_dropped() {
+    let execd = Execd::start(&[("EXECD_JOBS_RUNNING_BYTES", "16777216")], &[]);
+    let a = addr(&execd);
+    // 8 MiB of 64-byte lines.
+    let script = "awk 'BEGIN{for(i=1;i<=131072;i++) printf \"%063d\\n\", i}'; exec sleep 300";
+    let job = json!({ "op": "start", "scope": "s", "id": "svc", "name": "svc", "hold": false });
+    let r = post(
+        a,
+        &[],
+        &json!({ "command": "sh", "args": ["-c", script], "job": job }),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(until_end(a, "svc", 8 * MIB).await, 0);
+    let read = |more: Value| async move {
+        let mut job = json!({ "op": "logs", "scope": "s", "names": ["svc"] });
+        for (k, v) in more.as_object().unwrap() {
+            job[k] = v.clone();
+        }
+        let r = op(a, job).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        r.frames()
+    };
+    let first = read(json!({ "limit": 10 })).await;
+    let seen = first.iter().rfind(|f| f["type"] == "line").unwrap()["offset"]
+        .as_u64()
+        .unwrap();
+    let cursor = first.iter().find_map(|f| f["cursor"].as_str()).unwrap();
+    for id in ["x", "y", "z"] {
+        started(a, id, "exec sleep 300", None).await;
+    }
+    let next = read(json!({ "cursor": cursor, "limit": 5 })).await;
+    let gap = next.iter().find(|f| f["type"] == "gap").unwrap();
+    let line = next.iter().find(|f| f["type"] == "line").unwrap();
+    assert_eq!(line["offset"], 4 * MIB);
+    assert_eq!(gap["bytes"], 4 * MIB - (seen + 64));
+}
+
 /// Many jobs writing fast, 256 MiB between them: what is on disk once it is read is the total and what a running
 /// job cannot avoid (ARCHITECTURE.md, "Running jobs: one total").
 #[tokio::test]

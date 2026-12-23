@@ -24,6 +24,7 @@
 //! - *The tail*: one task per job reads its two spool files into the ring (`tail.rs`); it ends with
 //!   the job (the group is empty and the files are read to their ends) or when the job is removed.
 
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -48,6 +49,7 @@ use crate::job_kernel::{
     Persist, Pick, Rec, Recovery, Refusal, Removal, Replied, Resizable, Sink as Dest, Size, Sweep,
     Term, Unsent,
 };
+use crate::kept::Spec;
 use crate::ledger::{Entry, Idem, Ledger, Saved};
 use crate::notify::{self, Notifier, NotifyTarget};
 use crate::pipes;
@@ -114,6 +116,15 @@ pub(crate) struct Job {
     lost: u64,
     /// When it calls back.
     pub notifier: Notifier,
+    /// When the run was born, unix ns, issued by [`Map::insert`] and never shared: the run's start in the log
+    /// and its identity in a log cursor. 0 until it is in the table.
+    born: u64,
+    /// When it ended, unix ns ([`Job::stamp_end`]); 0 until then.
+    end_ns: u64,
+    /// The time of the last read of its output, and whether its time index could not be written whole, as
+    /// the output's holder last published them.
+    last_ns: u64,
+    times_lost: bool,
     /// The job's open stdin, when it was started with `stdin_open`.
     stdin: Option<Arc<JobStdin>>,
     /// Streams open on it now (an `attach`, a held start): a terminal someone watches is attached.
@@ -149,6 +160,13 @@ pub(crate) struct Argv {
 }
 
 impl Job {
+    /// The end's stamp, set once, when the job is first known ended: at or after its last read and its birth.
+    fn stamp_end(&mut self) {
+        if self.end_ns == 0 && self.k.ended() {
+            self.end_ns = kernel::logs::log_stamp(times::now_ns(), self.last_ns.max(self.born));
+        }
+    }
+
     /// The job's process group as a signal names it: the kernel's number and the spawn it is.
     fn pg(&self) -> proc::Pg {
         proc::Pg {
@@ -184,6 +202,8 @@ pub(crate) struct Map {
     /// takes a job it holds the lock of).
     named: std::collections::HashMap<(String, String), String>,
     marks: std::collections::HashMap<String, std::collections::HashMap<String, u64>>,
+    /// The greatest stamp a run has been born or ended at (`execd_jobs::logs::log_stamp`).
+    clock: u64,
 }
 
 impl std::ops::Deref for Map {
@@ -203,7 +223,15 @@ impl std::ops::DerefMut for Map {
 impl Map {
     /// [`kernel::Table::insert`], and the job's place in the name index.
     fn insert(&mut self, key: Key, cell: JobCell) {
-        let name = locked(&cell).name.clone();
+        // Stamped here, under the table's lock: a reader that sees a run has seen every run born before it.
+        let name = {
+            let mut j = locked(&cell);
+            if j.born == 0 {
+                j.born = kernel::logs::log_stamp(times::now_ns(), self.clock);
+            }
+            self.clock = self.clock.max(j.born).max(j.end_ns);
+            j.name.clone()
+        };
         if let Some(name) = name {
             let run = locked(&cell).run;
             self.raise_mark(&key.0, &name, run);
@@ -373,6 +401,8 @@ impl Jobs {
                     j.notify_lost,
                     j.lost,
                 )?;
+                let mut row = row;
+                (row.born, row.end_ns) = (j.born, j.end_ns);
                 Some(
                     if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
                         row
@@ -2744,6 +2774,13 @@ fn pty_size(pty: Option<&Value>) -> Result<Option<Size>, ()> {
 enum Lead {
     Proc(proc::Proc),
     Term(TermLead),
+    Kept(KeptLead),
+}
+
+/// A job the keeper started, and this execd's end of its stdin.
+struct KeptLead {
+    kept: pipes::Kept,
+    stdin: Option<tokio::process::ChildStdin>,
 }
 
 /// A launched terminal: its keeper (execd's child), the connection to it, and what its `Ready` said.
@@ -2968,6 +3005,10 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 output: output::fresh(retain, ctx),
                                 spool_dir: None,
                                 k: kernel::State::new(epoch(), job.hold, pty),
+                                born: 0,
+                                end_ns: 0,
+                                last_ns: 0,
+                                times_lost: false,
                                 notify: None,
                                 notify_lost: false,
                                 lost: 0,
@@ -3150,21 +3191,28 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
     committed.store(true, Ordering::Relaxed);
     // The job holds pipes, never its spool files, which a `>` through `/proc` would truncate.
     let mut piped = false;
+    // With a ledger the job outlives this execd, so the keeper of its pipes starts it too and is its parent
+    // (`crate::kept`).
+    let mut keep = None;
     if cfg!(feature = "mut_job_holds_spool")
         && let Some((out, err)) = spool_writers.take()
     {
         cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
     }
     if let Some((out, err)) = spool_writers.take() {
-        match pipe_output(ctx, &cell, &mark, &out, &err).await {
-            Ok((w_out, w_err)) => {
-                cmd.stdout(Stdio::from(w_out)).stderr(Stdio::from(w_err));
-                piped = true;
-            }
-            Err(e) => {
-                ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
-                crate::log_warn!("cannot give a job's output to its keeper: {e}");
-                return spool_failure(&e).resp();
+        if ctx.jobs.ledger.enabled() {
+            keep = Some((out, err));
+        } else {
+            match pipe_output(ctx, &cell, &mark, &out, &err).await {
+                Ok((w_out, w_err)) => {
+                    cmd.stdout(Stdio::from(w_out)).stderr(Stdio::from(w_err));
+                    piped = true;
+                }
+                Err(e) => {
+                    ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+                    crate::log_warn!("cannot give a job's output to its keeper: {e}");
+                    return spool_failure(&e).resp();
+                }
             }
         }
     }
@@ -3183,8 +3231,21 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 }
             }
         }
-        _ => match proc::spawn(&mut cmd, join) {
-            Ok(p) => Lead::Proc(p),
+        _ => match match keep {
+            Some(files) => {
+                match start_kept(ctx, &cell, &cmd, job.stdin_open, &mark, files, join).await {
+                    Ok(k) => Ok(Lead::Kept(k)),
+                    Err(pipes::Refused::Spawn(e)) => Err(e),
+                    Err(pipes::Refused::Output(e)) => {
+                        ctx.jobs.remove(ctx, &[(key, cell.clone())]).await;
+                        crate::log_warn!("cannot give a job's output to its keeper: {e}");
+                        return spool_failure(&e).resp();
+                    }
+                }
+            }
+            None => proc::spawn(&mut cmd, join).map(Lead::Proc),
+        } {
+            Ok(lead) => lead,
             Err(e) => {
                 let (_, why) = exec::spawn_failure(ctx, req, &e);
                 // The keeper lets go of pipes no process will ever hold.
@@ -3206,11 +3267,13 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         Lead::Proc(p) => (p.pgid, p.pg()),
         // The session leads a group of its own, which a keeper started: held as an adopted one.
         Lead::Term(t) => (t.pgid, proc::adopt_group(t.pgid)),
+        Lead::Kept(k) => (k.kept.pid, proc::adopt_group(k.kept.pid)),
     };
     let mut lead = lead;
     let stdin = match &mut lead {
         Lead::Proc(p) => p.stdin.take().map(JobStdin::new),
         Lead::Term(t) => Some(JobStdin::terminal(t.link.clone(), t.written)),
+        Lead::Kept(k) => k.stdin.take().map(JobStdin::new),
     };
     // The spawn answers for the row from here: no await separates it from the step below.
     claimed.cell = None;
@@ -3253,6 +3316,16 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                 cell.clone(),
                 key.clone(),
                 proc,
+                tail,
+            ));
+        }
+        Lead::Kept(k) => {
+            tokio::spawn(supervise_kept(
+                ctx.clone(),
+                cell.clone(),
+                key.clone(),
+                pg,
+                k.kept,
                 tail,
             ));
         }
@@ -3591,6 +3664,92 @@ async fn pipe_output(
     let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
     locked(cell).keeper = Some(keeper.name.clone());
     keeper.assign(mark, &dir, out, err, run_as).await
+}
+
+/// Have the keeper of the jobs' pipes start `cmd`, its output in the spool's `out` and `err`, in
+/// `join`'s cgroup.
+async fn start_kept(
+    ctx: &Arc<Ctx>,
+    cell: &JobCell,
+    cmd: &std::process::Command,
+    stdin_open: bool,
+    mark: &str,
+    (out, err): (std::fs::File, std::fs::File),
+    join: fence::Join,
+) -> Result<KeptLead, pipes::Refused> {
+    use pipes::Refused::{Output, Spawn};
+    let keeper = pipe_keeper(ctx).await.map_err(Output)?;
+    let dir = spool_base(ctx)
+        .open_dir(mark)
+        .map_err(|e| Output(e.into()))?;
+    let run_as = ctx.opts.run_as.as_ref().map(|r| (r.uid, r.gid));
+    let spec = Spec::of(cmd, join.reset_oom, run_as).map_err(Spawn)?;
+    let (input, stdin) = (|| -> std::io::Result<_> {
+        if !stdin_open {
+            return Ok((OwnedFd::from(std::fs::File::open("/dev/null")?), None));
+        }
+        let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+        let w = std::process::ChildStdin::from(w);
+        Ok((r, Some(tokio::process::ChildStdin::from_std(w)?)))
+    })()
+    .map_err(Spawn)?;
+    fault::io(At::ProcSpawn, Who::Execd, || Ok::<_, std::io::Error>(())).map_err(Spawn)?;
+    locked(cell).keeper = Some(keeper.name.clone());
+    let kept = keeper
+        .start(
+            mark,
+            &spec,
+            [dir.as_fd(), out.as_fd(), err.as_fd(), input.as_fd()],
+            join.procs.as_ref().map(AsFd::as_fd),
+        )
+        .await?;
+    Ok(KeptLead { kept, stdin })
+}
+
+/// [`supervise`] for a job the keeper started: the shell's status is the keeper's word, else the file
+/// it left, else (it ended first) lost.
+async fn supervise_kept(
+    ctx: Arc<Ctx>,
+    cell: JobCell,
+    key: Key,
+    pg: proc::Pg,
+    kept: pipes::Kept,
+    tail: Option<(Arc<Tailing>, tokio::task::JoinHandle<()>)>,
+) {
+    let ended = kept.exit.await.ok();
+    let alone = ended.as_ref().is_some_and(|e| e.alone);
+    let status = ended.map(|e| (e.code, e.signal)).or_else(|| {
+        let dir = locked(&cell).spool_dir.clone()?;
+        term::read_status(&dir)
+    });
+    // The keeper is every process of this job's ancestor, so its empty child list answers the end as
+    // execd's does for a job of its own (`proc::job_gone_owned`).
+    let parent = Parent::Keeper { alone };
+    supervise_after(&ctx, &cell, &key, pg, status, tail, &[pg], parent).await;
+    proc::free_if_gone(pg);
+}
+
+/// Who started a job, which says how its end is seen.
+#[derive(Clone, Copy)]
+enum Parent {
+    Execd,
+    /// `alone`: the keeper had no other child when the shell ended.
+    Keeper {
+        alone: bool,
+    },
+}
+
+impl Parent {
+    /// Whether the job has no process left, for its supervisor's first look and every later one.
+    async fn gone(self, pgid: i32, mark: &str, precise: bool, first: bool) -> bool {
+        match self {
+            Self::Execd => proc::job_gone_owned(pgid, mark, precise).await,
+            Self::Keeper { alone } => {
+                (first && alone && !proc::group_exists(pgid))
+                    || proc::job_gone(pgid, mark, precise).await
+            }
+        }
+    }
 }
 
 /// The keeper `name` ended: every job it held that has not ended has lost what its pipes held, and
@@ -4111,6 +4270,8 @@ impl Tailing {
         if !j.tombstoned {
             j.out_base = out.ring.base;
             j.out_end = out.end();
+            j.last_ns = out.times.last();
+            j.times_lost = out.times.stopped();
         }
     }
 }
@@ -4172,6 +4333,8 @@ fn trim(ctx: &Ctx, cell: &JobCell, out: &mut Output) {
     let mut j = locked(cell);
     if !j.tombstoned {
         j.out_base = out.ring.base;
+        // Folding the time index is a write, which may be refused.
+        j.times_lost = out.times.stopped();
     }
 }
 
@@ -4228,6 +4391,7 @@ async fn supervise(
         Some((code, signal)),
         tail,
         &[proc.pg()],
+        Parent::Execd,
     )
     .await;
 }
@@ -4261,11 +4425,12 @@ async fn supervise_term(
     });
     // No status at all (the keeper died before it wrote one): the shell's exit is unknown, so it is
     // not said; the job ends when its group is empty, with the lost code.
-    supervise_after(&ctx, &cell, &key, pg, status, tail, &groups).await;
+    supervise_after(&ctx, &cell, &key, pg, status, tail, &groups, Parent::Execd).await;
 }
 
 /// What a job's supervisor does once the shell has a status: say `shell_exit` if the group lives
 /// on, wait for it to empty and record the end.
+#[allow(clippy::too_many_arguments)] // one end of a job, each member from a different owner
 async fn supervise_after(
     ctx: &Arc<Ctx>,
     cell: &JobCell,
@@ -4274,6 +4439,7 @@ async fn supervise_after(
     status: Option<(i32, Option<i32>)>,
     tail: Option<(Arc<Tailing>, tokio::task::JoinHandle<()>)>,
     release: &[proc::Pg],
+    parent: Parent,
 ) {
     let (code, signal) = status.unwrap_or((kernel::LOST_CODE, None));
     let pgid = pg.id;
@@ -4282,7 +4448,7 @@ async fn supervise_after(
     // child list answers the end without a `/proc` scan (`proc::job_gone_owned`); a fenced job's
     // end is its cgroup's (`populated 0`, which the kernel notifies).
     let mut exits = proc::Waiter::new(&ctx.tails, &mark);
-    if !proc::job_gone_owned(pgid, &mark, false).await {
+    if !parent.gone(pgid, &mark, false, true).await {
         // What the shell printed goes before `shell_exit`: it is in the files already, so read to
         // their ends. The tail goes on, the group lives.
         if let Some((t, _)) = &tail {
@@ -4300,7 +4466,10 @@ async fn supervise_after(
         ctx.save_jobs().await;
         loop {
             let wake = exits.next().await;
-            if proc::job_gone_owned(pgid, &mark, wake == proc::Wake::Tick).await {
+            if parent
+                .gone(pgid, &mark, wake == proc::Wake::Tick, false)
+                .await
+            {
                 break;
             }
         }
@@ -4337,6 +4506,7 @@ async fn supervise_after(
         if let Act::Ended { notify, .. } = act {
             // Its output is the ended budget's from here.
             ctx.jobs.running.release(&j.mark);
+            j.stamp_end();
             j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
@@ -4366,9 +4536,26 @@ async fn tell_end(ctx: &Arc<Ctx>, cell: &JobCell, key: &Key) {
         if notify {
             notify::change(ctx, cell, key, &mut j);
         }
+        j.stamp_end();
     }
     ctx.jobs.bump();
     ctx.save_jobs().await;
+}
+
+/// The status the job's parent left in its spool, for a job this execd did not start. A terminal's
+/// comes from its keeper's connection, not from here.
+fn left_status(cell: &JobCell) -> Option<(i32, Option<i32>)> {
+    let dir = {
+        let j = locked(cell);
+        if !matches!(
+            (&j.k.term, &j.k.phase),
+            (Term::No, kernel::Phase::Running { .. })
+        ) {
+            return None;
+        }
+        j.spool_dir.clone()?
+    };
+    term::read_status(&dir)
 }
 
 /// The job's mark, for a point to say which job: read only where there are points.
@@ -4502,22 +4689,35 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         } else {
             e.fence.clone()
         };
+        let dir = e.spool.as_deref().map(Path::new);
+        // A job the keeper started: what has exited is collected, and its status left, before the keeper
+        // answers. A keeper that does not answer in time may still write one.
+        let mut owed = false;
+        if let (None, Some(name), Some(dir)) = (&e.term, e.pipes.as_deref(), dir)
+            && may_be_alive(e.phase)
+            && !name.contains('/')
+        {
+            let left = asked_by.saturating_duration_since(std::time::Instant::now());
+            let heard = pipes::ask_foreign(&base.guard(), name, b'S', &e.mark, Some(left));
+            owed = heard == pipes::Heard::Silent && term::read_status(dir).is_none();
+        }
         let alive = kernel::alive_in_boot(
             same_boot,
-            may_be_alive(e.phase) && !proc::job_members(saved_pgid(&e), &e.mark).is_empty(),
+            may_be_alive(e.phase)
+                && (owed || !proc::job_members(saved_pgid(&e), &e.mark).is_empty()),
         );
         // A terminal's keeper, asked while its group lives: it answers (and is the keeper this
         // execd must trust: its pid and uid are checked) or it is gone, and it may have left the
         // shell's status.
         let mut conn = None;
-        let dir = e.spool.as_deref().map(Path::new);
         let met = match (&e.term, dir) {
             (Some(t), Some(dir)) if alive && t.open && e.phase != Saved::Ended => {
                 term::connect_sync(dir, t.keeper_pid).ok()
             }
             _ => None,
         };
-        let status = dir.filter(|_| e.term.is_some()).and_then(term::read_status);
+        let left = dir.and_then(term::read_status);
+        let status = left.filter(|_| e.term.is_some());
         let keeper =
             kernel::keeper_of(e.term.is_some(), met.as_ref().map(term::Met::reply), status);
         if let (Keeper::Answered { .. }, Some(t), Some(m)) = (keeper, &e.term, met)
@@ -4534,8 +4734,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             same_boot,
             e.code.is_some(),
         );
-        if stands && let Some(code) = e.code {
-            let signal = e.signal;
+        // R6: the row's status, else what the job's parent left in the spool (a terminal's is its keeper's
+        // to say, below).
+        let row = stands.then_some(e.code).flatten().map(|c| (c, e.signal));
+        let theirs = left.filter(|_| e.term.is_none() && e.pipes.is_some());
+        if let Some((code, signal)) = kernel::adopted_status(row, theirs) {
             kernel::step(&mut was, Ev::ShellExit { code, signal });
         }
         let (mut state, how, sweep) =
@@ -4703,7 +4906,23 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         if runs {
             out.set_level(ctx.jobs.running.level());
         }
+        let last_ns = times.last();
+        // A row from before the stamps has only its seconds.
+        let born = match e.born {
+            0 => e.started.saturating_mul(1_000_000_000),
+            born => born,
+        };
+        let end_ns = match (e.end_ns, state.ended()) {
+            (0, true) => (state.ended_at().saturating_mul(1_000_000_000))
+                .max(last_ns)
+                .max(born),
+            (end, _) => end,
+        };
         let cell: JobCell = Arc::new(Mutex::new(Job {
+            born,
+            end_ns,
+            last_ns,
+            times_lost: times.stopped(),
             mark: e.mark.clone(),
             fence: fence_path,
             sp: pg.map_or(0, |p| p.sp),
@@ -4990,6 +5209,21 @@ async fn supervise_adopted(
     // The scan (or the cgroup) is the only answer here: a previous execd spawned this group, so its processes are
     // not this process's descendants and an empty child list says nothing about them.
     while !proc::job_gone(pg.id, &mark, false).await {
+        // The shell ended and the group lives on: said as for a job of this execd's own.
+        if let Some((code, signal)) = left_status(&cell) {
+            let exited = {
+                let mut j = locked(&cell);
+                let exited = kernel::step(&mut j.k, Ev::ShellExit { code, signal }) == Act::Exited;
+                if exited {
+                    notify::change(&ctx, &cell, &key, &mut j);
+                }
+                exited
+            };
+            if exited {
+                ctx.jobs.bump();
+                ctx.save_jobs().await;
+            }
+        }
         let wake = exits.next().await;
         if proc::job_gone(pg.id, &mark, wake == proc::Wake::Tick).await {
             break;
@@ -5007,12 +5241,15 @@ async fn supervise_adopted(
     if cfg!(feature = "mut_end_waits_for_output_sync") {
         let _ = sync_output(&ctx, &cell).await;
     }
+    // Read after `finish_output` asked the keeper, which leaves the status before it answers.
+    let left = left_status(&cell);
     {
         let mut j = locked(&cell);
-        let (code, signal) = match j.k.phase {
-            kernel::Phase::Exited { code, signal, .. } => (code, signal),
-            _ => (kernel::LOST_CODE, None),
+        let row = match j.k.phase {
+            kernel::Phase::Exited { code, signal, .. } => Some((code, signal)),
+            _ => None,
         };
+        let (code, signal) = kernel::adopted_status(row, left).unwrap_or((kernel::LOST_CODE, None));
         let act = kernel::step(
             &mut j.k,
             Ev::GroupEmpty {
@@ -5024,6 +5261,7 @@ async fn supervise_adopted(
         if let Act::Ended { notify, .. } = act {
             // Its output is the ended budget's from here.
             ctx.jobs.running.release(&j.mark);
+            j.stamp_end();
             j.unsynced = ctx.jobs.ledger.enabled();
             if let Some(s) = &j.stdin {
                 s.close();
@@ -5433,6 +5671,10 @@ mod retention_policy_tests {
             .shared(),
             spool_dir: None,
             k,
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             notify: None,
             notify_lost: false,
             lost: 0,
@@ -5849,6 +6091,10 @@ mod answer_tests {
             .shared(),
             spool_dir: None,
             k,
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             notify: None,
             notify_lost: false,
             lost: 0,

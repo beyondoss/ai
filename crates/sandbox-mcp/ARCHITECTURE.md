@@ -72,10 +72,10 @@ MCP sessions; there is no per-session state, because the sandbox holds the state
   next one with the same `SANDBOX_JOBS_SCOPE`. `scope` and `id` are optional arguments only so a harness can pick them.
 
 - **`job_logs`** is the execd `logs` op (ADR 0005) as one call: `send_job` with `"op": "logs"` in the job's own scope, read
-  as NDJSON by the client library's `FrameReader`, and no new auth path. Only the sources the endpoint names are read: named jobs
+  as NDJSON by the client library's `FrameReader`, and no new auth path. Every job of the scope is read, a named one under its name and another under its id. A named job is one started with
   (`job_start` with `name`, a raw `start` with `hold: false`: the client library's `JobSpec` has no name, and an endpoint that does
   not echo `run` is `unsupported`, never a silently unnamed job). The endpoint's cursor frame "names exactly what the batch gave",
-  so `logs::Collector` commits lines and events only when a cursor frame arrives, and the answer's `cursor` is the last one: what
+  so `logs::Collector` commits entries only when a cursor frame arrives, and the answer's `cursor` is the last one: what
   followed it (a batch cut by the page size, the `follow_ms` deadline or a broken connection) is read again by the next call.
   A broken answer is reported as `interrupted` beside the committed page, never swallowed. `all_scopes` is not an argument.
   `run` filters after the read (the endpoint filters by name); the cursor moves past the runs it hides.

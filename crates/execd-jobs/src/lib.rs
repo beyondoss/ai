@@ -1406,6 +1406,19 @@ pub open spec fn keeper_status(k: Keeper) -> Option<(i32, Option<i32>)> {
     }
 }
 
+/// R6: the shell status of a job this execd did not wait for: what its row saved, else what the process
+/// that started it left in the job's spool, else none, and only then is it lost.
+pub fn adopted_status(row: Option<(i32, Option<i32>)>, left: Option<(i32, Option<i32>)>) -> (r: Option<(i32, Option<i32>)>)
+    ensures
+        row is Some ==> r == row,
+        row is None ==> r == left,
+{
+    match row {
+        Some(s) => Some(s),
+        None => if cfg!(feature = "mut_adopted_status_lost") { None } else { left },
+    }
+}
+
 /// R3b: whether a saved job's processes can still be running: only if the machine is the boot that saved
 /// them (`same_boot`) and the OS finds them (`os_alive`). A different boot (a sandbox woken from a memory-loss
 /// sleep boots again) kills every process, and its group numbers are free to be anyone's, so the OS's answer
@@ -3897,3 +3910,20 @@ impl<C: PartialEq> PartialEq for Table<C> {
 }
 
 impl<C: Eq> Eq for Table<C> {}
+
+#[cfg(test)]
+mod adopted_status_tests {
+    use super::adopted_status;
+
+    /// R6 (red under `mut_adopted_status_lost`): what the job's parent left is the job's status where the row
+    /// has none; the row's own stands before it; with neither, none.
+    #[test]
+    fn a_status_left_in_the_spool_is_the_jobs() {
+        assert_eq!(adopted_status(None, Some((7, None))), Some((7, None)));
+        assert_eq!(
+            adopted_status(Some((3, None)), Some((7, None))),
+            Some((3, None))
+        );
+        assert_eq!(adopted_status(None, None), None);
+    }
+}

@@ -3,49 +3,40 @@
 //! ([`crate::ring::Ring`]) and its time index ([`crate::times::Times`]) where they are, under the job's output lock
 //! ([`super::output`]).
 //!
-//! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline, its identity the job's mark, its
-//! run and the offset of its first byte (L7). A line over [`PART_MAX`] is split into parts of at most that many
+//! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline (L7). Every job of the scope is
+//! read, a named one under its name and an unnamed one under its id; a one-shot command is not a job. A line over [`PART_MAX`] is split into parts of at most that many
 //! bytes, each its own offset, all but the last marked `partial` (never cut short, never dropped). A line's time
 //! is the time of the read that delivered its first byte ([`crate::times::Times::time_at`]). The text is the
 //! raw bytes as UTF-8 text (a byte that is not UTF-8 is U+FFFD); a match ignores ANSI escapes and the line keeps
 //! them.
 //!
-//! **The merge.** Each job is two sources, one per stream, each in offset order. A source's next line is its head;
-//! the answer is, repeatedly, the head that [`execd_jobs::logs::merge_pick`] says sorts first by
-//! `(time, name, run, offset)`, so a job's lines keep their own order and every line is taken once. A job is read
-//! (one ring read of [`CHUNK`] bytes under its lock) only when every wanted stream of it has no line ready, so a
-//! 4 x 8 MiB query holds a chunk a job, not the output. A line is held back from the merge only until it ends:
-//! an unterminated last line of a running job is not delivered (the cursor stays before it), and is delivered
-//! when it ends or when the job does. Two streams of one job interleaved inside a line are ordered by where each
-//! line began; a line still open when the other stream's later line is ready does not hold it back (the merge
-//! never waits on a job that may not write a newline), so such a pair can come in completion order.
+//! **One list.** A read is one list of entries: `line`, `started` (the run's start), `exited` (its end) and `gap`
+//! (the time of the next line it gives). Each has a key `(time, run, place, rank)` ([`execd_jobs::logs::Key`]),
+//! and a read is the entries in key order ([`execd_jobs::logs::merge_lt`]), so each run's own lines keep their
+//! order and an exit never sorts before the run's last line. A run is read (one ring read of [`CHUNK`] bytes under
+//! its lock) only when its next entry could come next, and at most [`execd_jobs::logs::LOADED_MAX`] runs hold
+//! output at once: another is let go of and read again from its place. A line is held back only until it ends: an
+//! unterminated last line of a running job is not delivered (the cursor stays before it), and is delivered when it
+//! ends or when the job does. A line that ends after later ones were read comes then, out of time order.
 //!
-//! **The cursor** is opaque: URL-safe base64 of `{"v":2,"j":{mark:[stdout_offset, stderr_offset, exited, [stdout_cut, stderr_cut]]}}`. An
-//! offset is the first byte of the first line of that stream the reader has not been given, so every line the
-//! cursor names is delivered by the next read once, and none before it again. A cursor frame follows each batch
-//! of lines and events and names exactly what the batch gave (a client counts a line once the frame after it
-//! arrived). A resume goes through [`execd_jobs::logs::cursor_resume`]: a byte in the ring is read; one the ring
-//! evicted is one `gap` event whose `bytes` is the distance from where the reader was to the first line it is
-//! given (the evicted bytes and the fragment of the line that was cut at the ring's edge, which is only there when
-//! the ring says the evicted bytes of the stream ended mid-line: a line that begins at the ring's first byte is
-//! served, [`execd_jobs::logs::gap_cuts`]); one past the job's end is `409`. A cursor taken once a gap was told, while
-//! a stream is still skipping its fragment, names the ring's first byte with `cut` set, so a resume skips to the next
-//! newline and tells the gap no second time. A cursor names jobs by mark, so a job that has gone is not in the next one.
+//! **The cursor** is opaque: URL-safe base64 of `{"v":3,"k":mark,"s":seen,"o":[[born, stdout, stderr, cut]]}`.
+//! It says "every entry up to `k` was given" ([`execd_jobs::logs::given`]); `o` names only the runs that differ:
+//! those still writing, and those with an entry at or before the mark still to come
+//! ([`execd_jobs::logs::may_omit`]). A run is known by the stamp it was born with; one born after `s` is new. So a
+//! finished run that was read costs nothing, and the cursor is bounded by the runs still open
+//! ([`execd_jobs::logs::cursor_lists`], `lemma_cursor_bounded`). A resume of a named run goes through
+//! [`execd_jobs::logs::cursor_resume`]: a byte in the ring is read; one the ring evicted is one `gap` entry whose
+//! `bytes` is the distance from where the reader was to the first line it is given (the evicted bytes and the
+//! fragment of the line that was cut at the ring's edge, [`execd_jobs::logs::gap_cuts`]); one past the job's end
+//! is `409`.
 //!
-//! **Events.** `started`: the first time this reader sees a run (no cursor entry for its mark). `gap`: above.
-//! `exited`: once, after the run's last line, with `code` (and `signal` when a signal killed it); the cursor says
-//! it was told, so a resume never repeats it.
-//!
-//! **Tail** (`tail: N`, never with a cursor or a `limit`): the newest `N` lines of the same merge, then a cursor
-//! that continues after them. The reader runs the merge from each ring's first byte to where the job's output
-//! ended when the job was found (so a job that keeps writing cannot keep it reading), keeping the last `N` lines
-//! that passed the filters, and at most [`execd_jobs::logs::TAIL_BYTES`] of their text
-//! ([`execd_jobs::logs::tail_holds`]); nothing is written until the scan is done, and
-//! one cursor frame ends the whole answer, so a reader cut off before it has been given nothing. `started` and
-//! `exited` are said of a job with a line in the tail; a job with none says neither, and an end it had already
-//! reached is never said (what happens after the cursor is, as in any resume). A gap is told only when the tail
-//! reaches it ([`execd_jobs::logs::tail_gap`]).
-//! A ring that evicted past the scan's position is a gap even if no line was read after it: the cursor moves on.
+//! **Tail** (`tail: N`, never with a cursor or a `limit`): the reader scans the rings backwards from their ends,
+//! the runs with the newest output first, until no unread line could be among the newest `N`
+//! ([`execd_jobs::logs::tail_reads`]), keeping keys and sizes only. Then it reads forward from there as any
+//! resume does ([`execd_jobs::logs::tail_start`]): every entry from the oldest of those lines on. With fewer than
+//! `N` lines it is everything kept. Text past [`execd_jobs::logs::TAIL_BYTES`] is not given: the cursor frame
+//! then carries `before`, the mark of where the tail begins. Nothing is written until the scan is done, and one
+//! cursor frame ends the whole answer, so a reader cut off before it has been given nothing.
 //!
 //! **Follow** waits on the table's change signal (the tail bumps it when it has written, the same wake-up
 //! `attach` waits on): no polling. A follower is not activity (L5): once it has caught up it gives its request's
@@ -55,20 +46,23 @@
 //! **Scope** (L4): the request's own. The one exception is `all_scopes`, which only an embedder that set
 //! [`crate::Options::log_grant`] can allow; otherwise it is `403`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Weak;
 
 use bytes::Buf;
 use execd_jobs::logs::{
-    Cursor, Key as MergeKey, cursor_resume, gap_cuts, merge_pick, tail_gap, tail_holds,
+    Cursor, EXITED, GAP, Key, LINE, STARTED, by_mark, cursor_lists, cursor_resume, gap_cuts, given,
+    item_time, mark_advance, may_omit, merge_lt, over_budget, tail_holds, tail_reads, tail_start,
 };
 use memchr::memmem;
-use serde::Serialize;
+use serde::{Deserialize as De, Serialize};
 use serde_json::Map;
 
 use super::output::Output;
 use super::*;
 use crate::http::Hold;
+use crate::refused::Refused;
 
 /// The longest text of one line frame: longer lines are parts, all but the last marked `partial`.
 pub(crate) const PART_MAX: usize = 64 * 1024;
@@ -76,13 +70,22 @@ pub(crate) const PART_MAX: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
 /// A batch of frames is handed to the connection once it is this big (and ends with a cursor frame).
 const BATCH: usize = 32 * 1024;
-/// The most `tail` may ask: the most lines one REST document holds (`limit`). The text of what a tail keeps is
+/// The most `tail` may ask: the most lines one REST document holds (`limit`). The text of what a tail gives is
 /// bounded too ([`execd_jobs::logs::TAIL_BYTES`]).
 pub(crate) const TAIL_MAX: u64 = 10_000;
 
 const OUT: usize = 0;
 const ERR: usize = 1;
 const STREAMS: [&str; 2] = ["stdout", "stderr"];
+/// How much of a ring's end a tail scans first; each further step doubles it.
+const SCAN: u64 = 8 * 1024;
+/// The mark before everything.
+const ZERO: Key = Key {
+    time: 0,
+    job: 0,
+    pos: 0,
+    rank: STARTED,
+};
 
 /// One line (or part of one) ready for the merge.
 struct Ln {
@@ -95,19 +98,68 @@ struct Ln {
 
 /// A line of a stream that has not ended yet.
 struct Open {
+    /// The offset of the line's first byte.
+    line: u64,
+    /// The offset of its first byte not yet given as a part.
     start: u64,
     buf: Vec<u8>,
+    /// Where `buf`'s bytes are in the output: `(index in buf, offset)` wherever they stop being contiguous (the
+    /// other stream wrote in between). A part's offset is where its first byte is, so a resume from it reads
+    /// exactly what follows.
+    at: Vec<(usize, u64)>,
 }
 
-/// What a frame other than a line says.
-enum Ev2 {
-    Started,
-    /// The bytes lost, and the offset of what was first read after them.
-    Gap(u64, u64),
-    Exited(i32, Option<i32>),
+impl Open {
+    fn new(start: u64) -> Self {
+        Self {
+            line: start,
+            start,
+            buf: Vec::new(),
+            at: vec![(0, start)],
+        }
+    }
+
+    fn push(&mut self, offset: u64, data: &[u8]) {
+        let i = self.buf.len();
+        if self.offset_of(i) != offset {
+            self.at.push((i, offset));
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    /// The output offset of `buf[i]`.
+    fn offset_of(&self, i: usize) -> u64 {
+        let run = self.at.partition_point(|&(from, _)| from <= i);
+        let (from, offset) = self.at[run.saturating_sub(1)];
+        offset + (i - from) as u64
+    }
+
+    /// Take the first [`PART_MAX`] bytes off: they are given.
+    fn take_part(&mut self) -> Vec<u8> {
+        let next = self.offset_of(PART_MAX);
+        let rest = self.buf.split_off(PART_MAX);
+        let later = self.at.partition_point(|&(from, _)| from <= PART_MAX);
+        self.at = std::iter::once((0, next))
+            .chain(
+                self.at[later..]
+                    .iter()
+                    .map(|&(from, o)| (from - PART_MAX, o)),
+            )
+            .collect();
+        self.start = next;
+        std::mem::replace(&mut self.buf, rest)
+    }
+
+    /// Its parts, as a line that has ended.
+    fn end(self, emit: &mut impl FnMut(u64, u64, Bytes, bool)) {
+        let offsets: Vec<u64> = (0..self.buf.len().div_ceil(PART_MAX).max(1))
+            .map(|n| self.offset_of(n * PART_MAX))
+            .collect();
+        emit_parts(self.line, Bytes::from(self.buf), |n| offsets[n], emit);
+    }
 }
 
-/// What the query asks to see of each line.
+/// What the query asks to see of each line. [`Want::keep`] is the one place a line is tested.
 struct Want {
     names: Vec<String>,
     run: Option<u64>,
@@ -117,11 +169,6 @@ struct Want {
 }
 
 impl Want {
-    /// Whether the lines this keeps may be few among those read.
-    fn sparse(&self) -> bool {
-        self.needle.is_some() || !self.wh.is_empty() || self.stream != [true, true]
-    }
-
     fn keep(&self, line: &[u8]) -> bool {
         if let Some(n) = &self.needle {
             let hit = if memchr::memchr(0x1b, line).is_none() {
@@ -189,22 +236,143 @@ pub(crate) fn strip_ansi(line: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What times a job's line: its time index, and when it started.
-type When<'a> = (&'a Times, u64);
+/// Ends the lines of one stream in `data` (from offset `a`): each whole line, and each full part of a longer
+/// one, to `emit` as `(offset, the line's offset, text, partial)`. What has not ended stays in `open`. One function for the forward
+/// read and the tail's scan, so both cut the same lines.
+fn split_lines(
+    open: &mut Option<Open>,
+    mut a: u64,
+    mut data: Bytes,
+    emit: &mut impl FnMut(u64, u64, Bytes, bool),
+) {
+    while !data.is_empty() {
+        let Some(i) = memchr::memchr(b'\n', &data) else {
+            let o = open.get_or_insert_with(|| Open::new(a));
+            o.push(a, &data);
+            // A line that has outgrown a part: the part is whole (and partial), the rest still open.
+            while o.buf.len() > PART_MAX {
+                let (start, line) = (o.start, o.line);
+                let head = o.take_part();
+                emit(start, line, Bytes::from(head), true);
+            }
+            return;
+        };
+        let part = data.split_to(i);
+        data.advance(1);
+        match open.take() {
+            Some(mut o) => {
+                o.push(a, &part);
+                o.end(emit);
+            }
+            None => emit_parts(a, part, |n| a + (n * PART_MAX) as u64, emit),
+        }
+        a += i as u64 + 1;
+    }
+}
+
+/// A whole line (its newline gone) starting at `line`, in parts when over [`PART_MAX`]; `at(n)` is where part
+/// `n` begins.
+fn emit_parts(
+    line: u64,
+    text: Bytes,
+    at: impl Fn(usize) -> u64,
+    emit: &mut impl FnMut(u64, u64, Bytes, bool),
+) {
+    if text.len() <= PART_MAX {
+        emit(at(0), line, text, false);
+        return;
+    }
+    let mut off = 0;
+    while off < text.len() {
+        let n = (text.len() - off).min(PART_MAX);
+        let last = off + n == text.len();
+        emit(at(off / PART_MAX), line, text.slice(off..off + n), !last);
+        off += n;
+    }
+}
+
+/// The pieces of a ring read by stream: `(stream, offset, bytes)` in offset order.
+fn pieces(from: u64, data: Vec<u8>, ranges: &[(u64, u64)], mut f: impl FnMut(usize, u64, Bytes)) {
+    let chunk = Bytes::from(data);
+    let end = from + chunk.len() as u64;
+    let (mut pos, mut ri) = (from, 0);
+    while pos < end {
+        let (s, seg_end) = match ranges.get(ri) {
+            Some(&(a, n)) if a <= pos => (ERR, (a + n).min(end)),
+            Some(&(a, _)) => (OUT, a.min(end)),
+            None => (OUT, end),
+        };
+        f(
+            s,
+            pos,
+            chunk.slice(usize_of(pos - from)..usize_of(seg_end - from)),
+        );
+        pos = seg_end;
+        if ranges.get(ri).is_some_and(|&(a, n)| a + n <= pos) {
+            ri += 1;
+        }
+    }
+}
+
+fn started_key(born: u64) -> Key {
+    Key {
+        time: born,
+        job: born,
+        pos: 0,
+        rank: STARTED,
+    }
+}
+
+fn exit_key(born: u64, end_ns: u64) -> Key {
+    Key {
+        time: end_ns,
+        job: born,
+        pos: u64::MAX,
+        rank: EXITED,
+    }
+}
+
+/// What comes next from one job.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Read more of its output: its next entry is at or after the key.
+    Load,
+    Started,
+    Gap,
+    Line(usize),
+    Exited,
+}
+
+/// How a job ended: its code, signal and stamp.
+#[derive(Clone, Copy)]
+struct Fin {
+    code: Option<i32>,
+    signal: Option<i32>,
+    end_ns: u64,
+}
 
 /// One job of the query: where its two streams are, what is ready from them, and what it has told.
 struct Src {
     cell: JobCell,
-    mark: String,
+    born: u64,
+    /// The members of its line frames, per stream ([`line_head`]).
+    head: [Vec<u8>; 2],
     scope: String,
-    name: String,
+    /// The job's mark, where the entries carry it: the library's read only ([`read`]).
+    mark: Option<String>,
+    /// The members that end its line frames ([`line_tail`]).
+    tail: Vec<u8>,
+    /// Its name, or its id when it has none.
+    job: String,
     run: u64,
     /// The next byte to read from the ring.
     at: u64,
-    /// Where a tail's scan stops: the job's end when it was found. `u64::MAX` for every other read.
+    /// Where a tail's read stops: the job's end when it was found. `u64::MAX` for every other read.
     until: u64,
     /// Each stream's resume offset from the cursor: its bytes below are already given.
     below: [u64; 2],
+    /// For a run the cursor does not name: its entries at or before this key are already given.
+    after: Option<Key>,
     ready: [VecDeque<Ln>; 2],
     open: [Option<Open>; 2],
     /// The ring evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
@@ -217,18 +385,98 @@ struct Src {
     gap_from: Option<u64>,
     /// Where the ring began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
     gap_next: u64,
-    events: Vec<Ev2>,
+    /// Gaps to tell: the key and the bytes lost.
+    gaps: VecDeque<(Key, u64)>,
+    started: bool,
     exited: bool,
-    /// The job has ended and every byte of its output is read: its code and signal.
-    fin: Option<(i32, Option<i32>)>,
+    /// The job has ended and every byte of its output is read.
+    fin: Option<Fin>,
+    /// The key no unread entry of the output sorts before.
+    bound: Key,
+    /// Nothing more to read until the job changes.
+    dry: bool,
+    /// An entry of it has been given, by this read or the cursor's.
+    gave: bool,
     gone: bool,
 }
 
 impl Src {
+    fn new(cell: JobCell, born: u64, scope: String, job: String, run: u64) -> Self {
+        Self {
+            head: [OUT, ERR].map(|s| line_head(&job, run, STREAMS[s])),
+            cell,
+            born,
+            scope,
+            mark: None,
+            tail: Vec::new(),
+            job,
+            run,
+            at: 0,
+            until: u64::MAX,
+            below: [0; 2],
+            after: None,
+            ready: [VecDeque::new(), VecDeque::new()],
+            open: [None, None],
+            skip: [false; 2],
+            frag: [0; 2],
+            saw: [false; 2],
+            gap_from: None,
+            gap_next: 0,
+            gaps: VecDeque::new(),
+            started: false,
+            exited: false,
+            fin: None,
+            bound: started_key(born),
+            dry: false,
+            gave: false,
+            gone: false,
+        }
+    }
+
+    fn line_key(&self, l: &Ln) -> Key {
+        Key {
+            time: l.ns,
+            job: self.born,
+            pos: l.start,
+            rank: LINE,
+        }
+    }
+
+    /// The next entry of this job, or what must be read to know it.
+    fn next(&self) -> Option<(Key, Step)> {
+        if self.gone {
+            return None;
+        }
+        if !self.started {
+            return Some((started_key(self.born), Step::Started));
+        }
+        let mut best = self.gaps.front().map(|&(k, _)| (k, Step::Gap));
+        for s in 0..2 {
+            if let Some(l) = self.ready[s].front() {
+                let k = self.line_key(l);
+                if best.is_none_or(|(b, _)| merge_lt(&k, &b)) {
+                    best = Some((k, Step::Line(s)));
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+        match self.fin {
+            None if !self.dry => Some((self.bound, Step::Load)),
+            Some(f) if !self.exited => Some((exit_key(self.born, f.end_ns), Step::Exited)),
+            _ => None,
+        }
+    }
+
     /// The offset of the first line of stream `s` this reader has not been given.
     fn pos(&self, w: &Want, s: usize) -> u64 {
         if !w.stream[s] {
             return self.below[s];
+        }
+        // A gap not yet told: a resume from here is told it.
+        if let Some(from) = self.gap_from {
+            return from;
         }
         if self.skip[s] {
             return self.frag[s];
@@ -252,13 +500,22 @@ impl Src {
         w.stream[s] && self.skip[s] && self.gap_from.is_none()
     }
 
-    /// The gap, told once the first line after it is known (`upto`: where that line starts). From here a skipping
-    /// stream's cursor is where the ring began, with `cut` set, not the offset before the gap.
-    fn announce_gap(&mut self, upto: u64) {
+    /// The gap, told once the first line after it is known (`upto`: where that line starts, `time`: when it was
+    /// read). From here a skipping stream's cursor is where the ring began, with `cut` set, not the offset before
+    /// the gap.
+    fn announce_gap(&mut self, upto: u64, time: u64) {
         let Some(from) = self.gap_from.take() else {
             return;
         };
-        self.events.push(Ev2::Gap(upto.saturating_sub(from), upto));
+        let key = Key {
+            time,
+            job: self.born,
+            pos: upto,
+            rank: GAP,
+        };
+        if self.after.is_none_or(|m| !given(&key, &m)) {
+            self.gaps.push_back((key, upto.saturating_sub(from)));
+        }
         if !cfg!(feature = "mut_logs_gap_repeats") {
             for s in 0..2 {
                 if self.skip[s] {
@@ -268,13 +525,34 @@ impl Src {
         }
     }
 
-    fn idle(&self, w: &Want) -> bool {
-        (0..2).all(|s| !w.stream[s] || self.ready[s].is_empty())
+    /// Whether it holds output in memory.
+    fn loaded(&self) -> bool {
+        self.ready.iter().any(|r| !r.is_empty()) || self.open.iter().any(Option::is_some)
     }
 
-    /// Whether the merge needs more of this job before it can pick: nothing wanted is ready and output may remain.
-    fn wants_more(&self, w: &Want) -> bool {
-        !self.gone && self.fin.is_none() && self.idle(w)
+    /// Let go of the output held: it is read again from where this reader has got to.
+    fn release(&mut self, w: &Want) {
+        // Mid-eviction state is not a place to read again from.
+        if self.gap_from.is_some() || self.skip != [false; 2] {
+            return;
+        }
+        if let Some((k, _)) = self.next() {
+            self.bound = k;
+        }
+        for s in 0..2 {
+            if w.stream[s] {
+                self.below[s] = self.pos(w, s);
+            }
+        }
+        self.at = (0..2)
+            .filter(|&s| w.stream[s])
+            .map(|s| self.below[s])
+            .min()
+            .unwrap_or(self.at);
+        self.ready = [VecDeque::new(), VecDeque::new()];
+        self.open = [None, None];
+        self.fin = None;
+        self.dry = false;
     }
 
     /// The ring evicted what this reader had not read: say so once, and begin at `next`.
@@ -288,11 +566,12 @@ impl Src {
             .map(|s| self.pos(w, s))
             .min()
             .unwrap_or(self.at);
+        let had: [u64; 2] = [OUT, ERR].map(|s| self.pos(w, s));
         for (s, &start) in starts.iter().enumerate() {
             if !w.stream[s] {
                 continue;
             }
-            let p = self.pos(w, s);
+            let p = had[s];
             self.open[s] = None;
             if p < next {
                 if gap_cuts(p, next, start) {
@@ -341,13 +620,13 @@ impl Src {
             j.output.clone()
         };
         let out = out.lock_owned().await;
-        let (base, end, started) = {
+        let (base, end) = {
             let j = locked(&self.cell);
             if j.removed {
                 self.gone = true;
                 return false;
             }
-            (j.out_base, j.out_end, j.k.started)
+            (j.out_base, j.out_end)
         };
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
@@ -361,7 +640,7 @@ impl Src {
         let out = if self.at < stop {
             let max = usize_of(stop - self.at).min(CHUNK);
             let Some((out, (from, data, ranges))) = output::read(out, self.at, max).await else {
-                crate::log_warn!("logs: cannot read the output of job {}", self.name);
+                crate::log_warn!("logs: cannot read the output of job {}", self.job);
                 self.evict(w, end, [false; 2]);
                 return true;
             };
@@ -369,7 +648,7 @@ impl Src {
                 // The chunk went away under the read: what is left of it is evicted.
                 self.evict(w, end, [false; 2]);
             } else {
-                self.feed((&out.times, started), w, from, data, &ranges);
+                self.feed(&out.times, w, from, data, &ranges);
             }
             progressed = true;
             out
@@ -381,12 +660,19 @@ impl Src {
         }
         if self.at >= end && self.fin.is_none() {
             let done = {
-                let j = locked(&self.cell);
+                let mut j = locked(&self.cell);
                 // The end as the output's holder left it: a job ends only after its last byte is published.
-                (j.k.ended() && self.at >= j.out_end).then(|| (j.k.named().1, j.k.signal()))
+                (j.k.ended() && self.at >= j.out_end).then(|| {
+                    j.stamp_end();
+                    Fin {
+                        code: j.k.named().1,
+                        signal: j.k.signal(),
+                        end_ns: j.end_ns,
+                    }
+                })
             };
-            if let Some((code, signal)) = done {
-                self.finish((&out.times, started), w, code, signal);
+            if let Some(fin) = done {
+                self.finish(&out.times, w, fin);
                 progressed = true;
             }
         }
@@ -403,28 +689,16 @@ impl Src {
         }
     }
 
-    fn feed(&mut self, t: When<'_>, w: &Want, from: u64, data: Vec<u8>, ranges: &[(u64, u64)]) {
-        let chunk = Bytes::from(data);
-        let end = from + chunk.len() as u64;
-        let (mut pos, mut ri) = (from, 0);
-        while pos < end {
-            let (s, seg_end) = match ranges.get(ri) {
-                Some(&(a, n)) if a <= pos => (ERR, (a + n).min(end)),
-                Some(&(a, _)) => (OUT, a.min(end)),
-                None => (OUT, end),
-            };
-            let piece = chunk.slice(usize_of(pos - from)..usize_of(seg_end - from));
-            self.segment(t, w, s, pos, piece);
-            pos = seg_end;
-            if ranges.get(ri).is_some_and(|&(a, n)| a + n <= pos) {
-                ri += 1;
-            }
-        }
+    fn feed(&mut self, t: &Times, w: &Want, from: u64, data: Vec<u8>, ranges: &[(u64, u64)]) {
+        let end = from + data.len() as u64;
+        pieces(from, data, ranges, |s, a, piece| {
+            self.segment(t, w, s, a, piece);
+        });
         self.at = end;
     }
 
     /// `data`, the bytes of stream `s` from offset `a`.
-    fn segment(&mut self, t: When<'_>, w: &Want, s: usize, mut a: u64, mut data: Bytes) {
+    fn segment(&mut self, t: &Times, w: &Want, s: usize, mut a: u64, mut data: Bytes) {
         if !w.stream[s] || data.is_empty() {
             return;
         }
@@ -447,85 +721,44 @@ impl Src {
                 }
             }
         }
-        while !data.is_empty() {
-            match memchr::memchr(b'\n', &data) {
-                Some(i) => {
-                    let part = data.split_to(i);
-                    data.advance(1);
-                    match self.open[s].take() {
-                        Some(mut o) => {
-                            o.buf.extend_from_slice(&part);
-                            self.split(t, w, s, o.start, Bytes::from(o.buf));
-                        }
-                        None => self.split(t, w, s, a, part),
-                    }
-                    a += i as u64 + 1;
-                }
-                None => {
-                    let o = self.open[s].get_or_insert_with(|| Open {
-                        start: a,
-                        buf: Vec::new(),
-                    });
-                    o.buf.extend_from_slice(&data);
-                    // A line that has outgrown a part: the part is whole (and partial), the rest still open.
-                    let mut parts = Vec::new();
-                    while o.buf.len() > PART_MAX {
-                        let rest = o.buf.split_off(PART_MAX);
-                        parts.push((o.start, std::mem::replace(&mut o.buf, rest)));
-                        o.start += PART_MAX as u64;
-                    }
-                    for (at, head) in parts {
-                        self.close(t, w, s, at, Bytes::from(head), true);
-                    }
-                    return;
-                }
-            }
-        }
+        let mut open = self.open[s].take();
+        split_lines(&mut open, a, data, &mut |start, _, text, partial| {
+            self.close(t, w, s, start, text, partial);
+        });
+        self.open[s] = open;
     }
 
-    /// A whole line starting at `start` (its newline gone): split into parts when over [`PART_MAX`].
-    fn split(&mut self, t: When<'_>, w: &Want, s: usize, start: u64, text: Bytes) {
-        if text.len() <= PART_MAX {
-            self.close(t, w, s, start, text, false);
-            return;
-        }
-        let mut off = 0;
-        while off < text.len() {
-            let n = (text.len() - off).min(PART_MAX);
-            let last = off + n == text.len();
-            self.close(t, w, s, start + off as u64, text.slice(off..off + n), !last);
-            off += n;
-        }
-    }
-
-    /// One line (or part) is whole: time it, apply the filters, queue it.
-    fn close(&mut self, t: When<'_>, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
-        self.announce_gap(start);
-        if !w.keep(&text) {
-            return;
-        }
-        let (times, started) = t;
-        let ns = times
-            .time_at(start)
-            .unwrap_or_else(|| started.saturating_mul(1_000_000_000));
-        self.ready[s].push_back(Ln {
+    /// One line (or part) is whole: time it, drop it if the cursor says it was given, apply the filters, queue it.
+    fn close(&mut self, t: &Times, w: &Want, s: usize, start: u64, text: Bytes, partial: bool) {
+        let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
+        self.announce_gap(start, ns);
+        let l = Ln {
             stream: s,
             start,
             ns,
             partial,
             text,
-        });
+        };
+        let key = self.line_key(&l);
+        self.bound = mark_advance(self.bound, key);
+        if self.after.is_some_and(|m| given(&key, &m)) || !w.keep(&l.text) {
+            return;
+        }
+        self.ready[s].push_back(l);
     }
 
     /// The job ended and its output is all read: an unterminated last line is a line now.
-    fn finish(&mut self, t: When<'_>, w: &Want, code: Option<i32>, signal: Option<i32>) {
+    fn finish(&mut self, t: &Times, w: &Want, fin: Fin) {
         for s in 0..2 {
             if let Some(o) = self.open[s].take() {
-                self.split(t, w, s, o.start, Bytes::from(o.buf));
+                o.end(&mut |start, _, text, partial| {
+                    self.close(t, w, s, start, text, partial);
+                });
             }
         }
-        self.announce_gap(self.at);
-        self.fin = Some((code.unwrap_or(-1), signal));
+        // No line after it (all of it was dropped): it is told with the end.
+        self.announce_gap(self.at, fin.end_ns);
+        self.fin = Some(fin);
     }
 }
 
@@ -533,67 +766,113 @@ fn usize_of(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
-/// What a cursor says of one job: each stream's offset, whether the job's end was told, and for each stream
-/// whether its offset is inside a line the reader is skipping (the fragment of a line cut at the ring's edge,
-/// whose gap has been told): a resume skips to the next newline first and does not tell the gap again.
-type Given = (u64, u64, bool, [bool; 2]);
-
-/// The cursor on the wire.
-#[derive(Serialize, Deserialize)]
-struct CursorDoc {
-    v: u8,
-    j: BTreeMap<String, Given>,
+/// What a cursor belongs to: a hash of its query's filters (not of how much it asks for). A new filter joins
+/// here. FNV-1a over their canonical JSON: it must answer the same after a restart, and is no secret.
+fn query_hash(scope: Option<&str>, w: &Want) -> u64 {
+    let mut names = w.names.clone();
+    names.sort_unstable();
+    names.dedup();
+    let mut wh = w.wh.clone();
+    wh.sort_unstable();
+    let contains = w.needle.as_ref().map(|n| n.needle());
+    let raw =
+        serde_json::to_vec(&(scope, names, w.run, w.stream, contains, wh)).unwrap_or_default();
+    raw.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
-fn encode_cursor(srcs: &[Src], w: &Want) -> String {
+/// The cursor's fourth member in a run's entry: an offset is inside a line being skipped (stdout, stderr), and
+/// the run's end was given.
+const CUT_OUT: u64 = 1;
+const CUT_ERR: u64 = 2;
+const EXIT_GIVEN: u64 = 4;
+
+/// The cursor on the wire: its query ([`query_hash`]), the mark, the greatest stamp seen, and the runs that
+/// differ from the mark, each `[born]` (nothing of it given) or `[born, stdout, stderr]` with a fourth member of
+/// flags when any is set.
+#[derive(Serialize, De)]
+struct CursorDoc {
+    v: u8,
+    q: u64,
+    k: [u64; 4],
+    s: u64,
+    o: Vec<Vec<u64>>,
+}
+
+fn encode(query: u64, mark: Key, seen: u64, open: Vec<Vec<u64>>) -> String {
     use base64::Engine as _;
-    let j = srcs
-        .iter()
-        .filter(|s| !s.gone)
-        .map(|s| {
-            (
-                s.mark.clone(),
-                (
-                    s.pos(w, OUT),
-                    s.pos(w, ERR),
-                    s.exited,
-                    [s.cut(w, OUT), s.cut(w, ERR)],
-                ),
-            )
-        })
-        .collect();
-    let doc = CursorDoc { v: 2, j };
+    let doc = CursorDoc {
+        v: 3,
+        q: query,
+        k: [mark.time, mark.job, mark.pos, u64::from(mark.rank)],
+        s: seen,
+        o: open,
+    };
     let raw = serde_json::to_vec(&doc).unwrap_or_default();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
 }
 
-fn decode_cursor(text: &str) -> Option<HashMap<String, Given>> {
+/// A cursor read back.
+#[derive(Default)]
+struct Given {
+    query: u64,
+    mark: Option<Key>,
+    seen: u64,
+    open: HashMap<u64, Vec<u64>>,
+}
+
+fn decode_cursor(text: &str) -> Option<Given> {
     use base64::Engine as _;
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(text)
         .ok()?;
     let doc: CursorDoc = serde_json::from_slice(&raw).ok()?;
-    (doc.v == 2).then(|| doc.j.into_iter().collect())
+    let [time, job, pos, rank] = doc.k;
+    let mut open = HashMap::new();
+    for e in doc.o {
+        if !matches!(e.len(), 1 | 3 | 4) {
+            return None;
+        }
+        open.insert(e[0], e);
+    }
+    (doc.v == 3).then_some(Given {
+        query: doc.q,
+        mark: Some(Key {
+            time,
+            job,
+            pos,
+            rank: u8::try_from(rank).ok()?,
+        }),
+        seen: doc.s,
+        open,
+    })
 }
 
-/// What of a line's frame depends on its job and stream, not on the line: `"name":..,"run":..,"stream":"..","offset":`
-/// (a JSON member list, ending where the offset's digits begin). Made once per round for each of a job's streams.
-fn line_head(name: &str, run: u64, stream: &str) -> Vec<u8> {
-    let mut h = Vec::with_capacity(64 + name.len());
-    h.extend_from_slice(b"\"name\":");
-    let _ = serde_json::to_writer(&mut h, name);
+/// What of a line's frame depends on its job and stream, not on the line: `"job":..,"run":..,"stream":".."` (a
+/// JSON member list). Made once for each of a job's streams.
+fn line_head(job: &str, run: u64, stream: &str) -> Vec<u8> {
+    let mut h = Vec::with_capacity(48 + job.len());
+    h.extend_from_slice(b"\"job\":");
+    let _ = serde_json::to_writer(&mut h, job);
     h.extend_from_slice(b",\"run\":");
     push_u64(&mut h, run);
     h.extend_from_slice(b",\"stream\":\"");
     h.extend_from_slice(stream.as_bytes());
-    h.extend_from_slice(b"\",\"offset\":");
+    h.push(b'"');
     h
 }
 
-/// `,"scope":".."` for a query over every scope; nothing otherwise.
-fn scope_tail(scope: &str) -> Vec<u8> {
-    let mut t = b",\"scope\":".to_vec();
-    let _ = serde_json::to_writer(&mut t, scope);
+/// What ends a line's frame after the line: `,"mark":".."` for the library's read, `,"scope":".."` for a query
+/// over every scope.
+fn line_tail(mark: Option<&str>, scope: Option<&str>) -> Vec<u8> {
+    let mut t = Vec::new();
+    for (key, value) in [(&b",\"mark\":"[..], mark), (&b",\"scope\":"[..], scope)] {
+        if let Some(v) = value {
+            t.extend_from_slice(key);
+            let _ = serde_json::to_writer(&mut t, v);
+        }
+    }
     t
 }
 
@@ -652,13 +931,17 @@ fn push_json_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&bytes[run..]);
 }
 
-/// One line's frame, `{"t":..,"name":..,"run":..,"stream":..,"offset":..,"line":..,"partial"?:true,"scope"?:..}` and a
+/// One line's frame,
+/// `{"type":"line","t":..,"job":..,"run":..,"stream":..,"offset":..,"line":..,"partial"?:true,"scope"?:..}` and a
 /// newline: byte for byte what `serde_json` writes for the struct of those members (a test holds it to that).
+/// `offset` is that of the line's first byte, of a part's own for a part: with the job, run and stream it is the
+/// line's identity (ADR 0005, L7).
 fn write_line(out: &mut Vec<u8>, t: &str, head: &[u8], l: &Ln, tail: Option<&[u8]>) {
-    out.extend_from_slice(b"{\"t\":\"");
+    out.extend_from_slice(b"{\"type\":\"line\",\"t\":\"");
     out.extend_from_slice(t.as_bytes());
     out.extend_from_slice(b"\",");
     out.extend_from_slice(head);
+    out.extend_from_slice(b",\"offset\":");
     push_u64(out, l.start);
     out.extend_from_slice(b",\"line\":\"");
     match std::str::from_utf8(&l.text) {
@@ -675,10 +958,12 @@ fn write_line(out: &mut Vec<u8>, t: &str, head: &[u8], l: &Ln, tail: Option<&[u8
     out.extend_from_slice(b"}\n");
 }
 
+/// A `started`, `exited` or `gap` frame.
 #[derive(Serialize)]
 struct EventFrame<'a> {
-    event: &'static str,
-    name: &'a str,
+    r#type: &'static str,
+    t: String,
+    job: &'a str,
     run: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<i32>,
@@ -687,68 +972,250 @@ struct EventFrame<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mark: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'a str>,
 }
 
-fn write_event(
-    out: &mut Vec<u8>,
-    src: &Src,
-    all: bool,
-    event: &'static str,
-    code: Option<i32>,
-    signal: Option<i32>,
-    bytes: Option<u64>,
-) {
-    let f = EventFrame {
-        event,
-        name: &src.name,
-        run: src.run,
-        code,
-        signal,
-        bytes,
-        scope: all.then_some(src.scope.as_str()),
-    };
-    let _ = serde_json::to_writer(&mut *out, &f);
-    out.push(b'\n');
-}
-
-/// A tail being collected: the newest lines so far, and the gaps met on the way.
-struct Tail {
-    n: u64,
-    /// Lines merged so far.
-    seen: u64,
-    /// The newest of them, each with its job.
-    lines: VecDeque<(usize, Ln)>,
-    /// The text of `lines`.
-    bytes: u64,
-    gaps: Vec<TailGap>,
-}
-
-struct TailGap {
+/// A line a tail might give: its key, its size and where it is. Ordered by key.
+#[derive(Clone, Copy)]
+struct Cand {
+    key: Key,
+    len: u64,
     src: usize,
-    bytes: u64,
-    /// Where what was read after the gap begins.
-    upto: u64,
-    /// The merge's number of the job's first line after it, once one is merged.
-    at: Option<u64>,
+    stream: usize,
+    /// Where the line it is a part of begins.
+    line: u64,
 }
 
-impl Tail {
-    fn keep(&mut self, src: usize, l: Ln) {
-        for g in &mut self.gaps {
-            if g.at.is_none() && g.src == src && l.start >= g.upto {
-                g.at = Some(self.seen);
+/// A key as a heap holds it, with what it is the key of. The order is the kernel's ([`merge_lt`]).
+#[derive(Clone, Copy)]
+struct Ranked<T>(Key, T);
+
+impl<T> PartialEq for Ranked<T> {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl<T> Eq for Ranked<T> {}
+impl<T> PartialOrd for Ranked<T> {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl<T> Ord for Ranked<T> {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        if merge_lt(&self.0, &o.0) {
+            std::cmp::Ordering::Less
+        } else if merge_lt(&o.0, &self.0) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    }
+}
+
+/// The newest lines met so far: at most `n`, and at most [`execd_jobs::logs::TAIL_BYTES`] of text.
+struct Newest {
+    n: u64,
+    held: BinaryHeap<Reverse<Ranked<Cand>>>,
+    bytes: u64,
+    /// The bytes, not `n`, dropped a line.
+    cut: bool,
+}
+
+impl Newest {
+    fn new(n: u64) -> Self {
+        Self {
+            n,
+            held: BinaryHeap::new(),
+            bytes: 0,
+            cut: false,
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.cut || self.held.len() as u64 >= self.n
+    }
+
+    fn oldest(&self) -> Key {
+        self.held.peek().map_or(ZERO, |Reverse(r)| r.0)
+    }
+
+    fn hold(&mut self, c: Cand) {
+        // Older than what the bytes already dropped: the tail has no hole.
+        if self.cut && merge_lt(&c.key, &self.oldest()) {
+            return;
+        }
+        self.bytes += c.len;
+        self.held.push(Reverse(Ranked(c.key, c)));
+        while !self.held.is_empty() && !tail_holds(self.held.len() as u64 - 1, self.bytes, self.n) {
+            if let Some(Reverse(old)) = self.held.pop() {
+                self.bytes -= old.1.len;
+                self.cut |= (self.held.len() as u64) < self.n;
             }
         }
-        self.seen += 1;
-        self.bytes += l.text.len() as u64;
-        self.lines.push_back((src, l));
-        while !self.lines.is_empty() && !tail_holds(self.lines.len() as u64 - 1, self.bytes, self.n)
-        {
-            if let Some((_, old)) = self.lines.pop_front() {
-                self.bytes -= old.text.len() as u64;
-            }
+    }
+}
+
+/// One step of a tail's scan of a job: the lines of `[lo, c)`.
+struct Window {
+    lines: Vec<Cand>,
+    /// Every line starting at or after this offset and below `c` is in `lines`; `None`: `lo` is inside a line,
+    /// so a longer step is needed.
+    from: Option<u64>,
+    /// When the byte at `from` was read.
+    at_from: u64,
+    /// Each stream's offset after its last whole line; `None` where the step did not reach far enough to say.
+    tops: [Option<u64>; 2],
+    /// `lo` was the ring's first byte: there is nothing older.
+    bottom: bool,
+}
+
+/// Scan `[lo, c)` of a job's output (and past `c` to the end of a line begun before it) for a tail. `end` is
+/// where the job's output ended when the tail began.
+#[allow(clippy::too_many_arguments)]
+async fn window(
+    src: &Src,
+    w: &Want,
+    index: usize,
+    n: u64,
+    depth: u64,
+    c: u64,
+    end: u64,
+    sealed: bool,
+) -> Option<Window> {
+    let output = locked(&src.cell).output.clone();
+    let born = src.born;
+    let mut newest = Newest::new(n);
+    let mut open: [Option<Open>; 2] = [None, None];
+    let mut skip = [true; 2];
+    let mut first = [0u64; 2];
+    let mut has = [false; 2];
+    let mut tops = [None; 2];
+    let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
+    let mut at_from = Vec::new();
+    loop {
+        let out = output.clone().lock_owned().await;
+        let base = out.ring.base;
+        if !begun || at < base {
+            // The first chunk, or the ring evicted under the scan: begin again at what is held.
+            lo = c.saturating_sub(depth).max(base);
+            at = lo;
+            bottom = lo <= base;
+            skip = [OUT, ERR].map(|s| !(lo == base && out.ring.line_start(s == ERR)));
+            first = [lo; 2];
+            has = [false; 2];
+            open = [None, None];
+            newest = Newest::new(n);
+            begun = true;
         }
+        let pending = open.iter().flatten().any(|o| o.line < c);
+        if at >= end || (at >= c && !pending) {
+            let times = &out.times;
+            if sealed && at >= end {
+                for (s, open) in open.iter_mut().enumerate() {
+                    if let Some(o) = open.take() {
+                        o.end(&mut |start, line, text, _| {
+                            if line < c && w.keep(&text) {
+                                let key = line_key(times, born, start);
+                                newest.hold(Cand {
+                                    key,
+                                    len: text.len() as u64,
+                                    src: index,
+                                    stream: s,
+                                    line,
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+            for (s, top) in tops.iter_mut().enumerate() {
+                *top = match &open[s] {
+                    Some(o) => Some(o.start),
+                    None if bottom || (has[s] && !skip[s]) => Some(end),
+                    None if !has[s] && !out.ring.open_line(s == ERR) => Some(end),
+                    None => None,
+                };
+            }
+            let inside = (0..2).any(|s| w.stream[s] && has[s] && skip[s]);
+            let from = if bottom {
+                Some(lo)
+            } else if inside {
+                None
+            } else {
+                Some(
+                    (0..2)
+                        .filter(|&s| has[s])
+                        .map(|s| first[s])
+                        .max()
+                        .unwrap_or(lo)
+                        .min(c),
+                )
+            };
+            at_from.push(from.map_or(0, |f| line_key(times, born, f).time));
+            return Some(Window {
+                lines: newest
+                    .held
+                    .into_iter()
+                    .map(|Reverse(r)| r.1)
+                    .filter(|l| from.is_some_and(|f| l.line >= f))
+                    .collect(),
+                from,
+                at_from: at_from[0],
+                tops,
+                bottom,
+            });
+        }
+        let max = usize_of(end - at).min(CHUNK);
+        let (out, (from, data, ranges)) = output::read(out, at, max).await?;
+        if data.is_empty() {
+            return None;
+        }
+        let next = from + data.len() as u64;
+        let times = &out.times;
+        pieces(from, data, &ranges, |s, mut a, mut piece| {
+            if !w.stream[s] {
+                return;
+            }
+            has[s] |= a < c;
+            if skip[s] {
+                let Some(i) = memchr::memchr(b'\n', &piece) else {
+                    return;
+                };
+                skip[s] = false;
+                piece = piece.slice(i + 1..);
+                a += i as u64 + 1;
+                first[s] = a;
+            }
+            split_lines(&mut open[s], a, piece, &mut |start, line, text, _| {
+                if line < c && w.keep(&text) {
+                    let key = line_key(times, born, start);
+                    newest.hold(Cand {
+                        key,
+                        len: text.len() as u64,
+                        src: index,
+                        stream: s,
+                        line,
+                    });
+                }
+            });
+        });
+        at = next;
+        drop(out);
+        // The scan never holds the runtime's thread for more than a chunk.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The key of the line starting at `pos` of the run born at `born`.
+fn line_key(times: &Times, born: u64, pos: u64) -> Key {
+    Key {
+        time: item_time(times.time_at(pos).unwrap_or(born), born),
+        job: born,
+        pos,
+        rank: LINE,
     }
 }
 
@@ -757,15 +1224,33 @@ struct Reader {
     ctx: Arc<Ctx>,
     /// `Some`: this scope's jobs; `None`: every scope's (`all_scopes`, granted).
     scope: Option<String>,
+    /// Every entry says its job's mark: the library's read, never the op's.
+    marks: bool,
     want: Want,
+    /// [`query_hash`] of this read, as its cursors carry it.
+    query: u64,
     limit: Option<u64>,
     sent: u64,
-    /// `Some` while a tail is collected.
-    tail: Option<Tail>,
+    /// The newest lines asked for, until they are found.
+    tail: Option<u64>,
+    /// A tail's entries are still being written: no cursor frame until they all are.
+    tailing: bool,
+    /// Where a tail cut by its byte cap begins.
+    before: Option<String>,
     srcs: Vec<Src>,
-    cin: HashMap<String, Given>,
+    /// Each job's next entry.
+    heap: BinaryHeap<Reverse<Ranked<usize>>>,
+    cin: Given,
+    /// Every entry at or before this key was given (but for the runs the cursor names).
+    mark: Key,
+    /// The greatest stamp among the runs found.
+    seen: u64,
+    /// The runs found, those with nothing left to give among them.
+    known: HashSet<u64>,
     /// Something was written since the last cursor frame.
     dirty: bool,
+    /// The text of the last time written.
+    tbuf: (u64, String),
 }
 
 enum Round {
@@ -778,7 +1263,38 @@ enum Round {
 }
 
 impl Reader {
-    /// Look for jobs of the query that the reader does not have yet. `Err`: a cursor past a job's end.
+    fn new(
+        ctx: Arc<Ctx>,
+        scope: Option<String>,
+        want: Want,
+        limit: Option<u64>,
+        tail: Option<u64>,
+        cin: Given,
+    ) -> Self {
+        Self {
+            query: query_hash(scope.as_deref(), &want),
+            ctx,
+            scope,
+            marks: false,
+            want,
+            limit,
+            sent: 0,
+            tail,
+            tailing: false,
+            before: None,
+            srcs: Vec::new(),
+            heap: BinaryHeap::new(),
+            mark: cin.mark.unwrap_or(ZERO),
+            seen: cin.seen,
+            cin,
+            known: HashSet::new(),
+            dirty: false,
+            tbuf: (0, String::new()),
+        }
+    }
+
+    /// Look for jobs of the query that the reader does not have yet, and queue every job's next entry. `Err`: a
+    /// cursor past a job's end.
     fn discover(&mut self) -> Result<(), String> {
         let cells = match &self.scope {
             Some(s) if !cfg!(feature = "mut_logs_ignores_scope") => {
@@ -786,177 +1302,189 @@ impl Reader {
             }
             _ => locked(&self.ctx.jobs.map).all(),
         };
-        for ((scope, _id), cell) in cells {
-            let j = locked(&cell);
-            let Some(name) = j.name.as_deref() else {
+        let was = self.cin.mark.unwrap_or(ZERO);
+        for ((scope, id), cell) in cells {
+            let mut j = locked(&cell);
+            if j.removed || self.known.contains(&j.born) {
                 continue;
+            }
+            let name = match &j.name {
+                Some(n) => n.clone(),
+                None if !cfg!(feature = "mut_logs_hides_unnamed") => id,
+                None => continue,
             };
-            if j.removed
-                || (!self.want.names.is_empty() && !self.want.names.iter().any(|n| n == name))
+            if (!self.want.names.is_empty() && !self.want.names.contains(&name))
                 || self.want.run.is_some_and(|r| r != j.run)
             {
                 continue;
             }
-            if self.srcs.iter().any(|s| s.mark == j.mark) {
-                continue;
-            }
-            let given = self.cin.get(&j.mark).copied();
-            let below = given.map_or([0, 0], |(o, e, _, _)| [o, e]);
-            let cut = given.map_or([false; 2], |g| g.3);
-            let end = j.out_end;
-            for (s, &b) in below.iter().enumerate() {
-                if self.want.stream[s] && b > end {
-                    return Err(format!(
-                        "the cursor is past the end of job {name} run {}: it is not a position of this job",
-                        j.run
-                    ));
+            j.stamp_end();
+            let born = j.born;
+            let mut src = Src::new(cell.clone(), born, scope, name.clone(), j.run);
+            src.mark = self.marks.then(|| j.mark.clone());
+            src.tail = line_tail(
+                src.mark.as_deref(),
+                self.scope.is_none().then_some(src.scope.as_str()),
+            );
+            self.known.insert(born);
+            self.seen = self.seen.max(born);
+            match self.cin.open.get(&born) {
+                Some(e) if e.len() >= 3 => {
+                    src.started = true;
+                    src.gave = true;
+                    src.below = [e[1], e[2]];
+                    src.frag = src.below;
+                    let flags = e.get(3).copied().unwrap_or(0);
+                    src.skip = [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0);
+                    src.exited = flags & EXIT_GIVEN != 0;
+                    for s in 0..2 {
+                        if self.want.stream[s] && src.below[s] > j.out_end {
+                            return Err(format!(
+                                "the cursor is past the end of job {name} run {}: it is not a position of this job",
+                                j.run
+                            ));
+                        }
+                    }
                 }
+                Some(_) => {}
+                // Not named and not new: what is at or before the mark was given.
+                None if by_mark(born, self.cin.seen, !j.times_lost) => {
+                    if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
+                        continue;
+                    }
+                    src.started = given(&src.bound, &was);
+                    src.gave = src.started;
+                    src.after = Some(was);
+                    let past = Key {
+                        rank: was.rank.saturating_add(1),
+                        ..was
+                    };
+                    src.bound = mark_advance(src.bound, past);
+                }
+                None => {}
             }
-            let until = if self.tail.is_some() { end } else { u64::MAX };
-            let at = (0..2)
+            src.at = (0..2)
                 .filter(|&s| self.want.stream[s])
-                .map(|s| below[s])
+                .map(|s| src.below[s])
                 .min()
                 .unwrap_or(0);
-            let mut src = Src {
-                cell: cell.clone(),
-                mark: j.mark.clone(),
-                scope,
-                name: name.to_string(),
-                run: j.run,
-                at,
-                until,
-                below,
-                ready: [VecDeque::new(), VecDeque::new()],
-                open: [None, None],
-                skip: cut,
-                frag: below,
-                saw: [false; 2],
-                gap_from: None,
-                gap_next: 0,
-                events: Vec::new(),
-                exited: given.is_some_and(|g| g.2),
-                fin: None,
-                gone: false,
-            };
-            if given.is_none() {
-                src.events.push(Ev2::Started);
-            }
             drop(j);
             self.srcs.push(src);
         }
+        self.queue();
         Ok(())
     }
 
-    fn write_events(&mut self, i: usize, out: &mut Vec<u8>) {
-        let all = self.scope.is_none();
-        let src = &mut self.srcs[i];
-        for ev in std::mem::take(&mut src.events) {
-            let (event, code, signal, bytes) = match ev {
-                // A tail says it with the job's lines ([`Reader::write_tail`]), if it keeps any.
-                Ev2::Started if self.tail.is_some() => continue,
-                Ev2::Started => ("started", None, None, None),
-                // A tail tells a gap with its lines, or not at all.
-                Ev2::Gap(bytes, upto) => match &mut self.tail {
-                    Some(t) => {
-                        t.gaps.push(TailGap {
-                            src: i,
-                            bytes,
-                            upto,
-                            at: None,
-                        });
-                        continue;
-                    }
-                    None => ("gap", None, None, Some(bytes)),
-                },
-                Ev2::Exited(c, s) => ("exited", Some(c), s, None),
-            };
-            write_event(out, src, all, event, code, signal, bytes);
+    fn queue(&mut self) {
+        self.heap.clear();
+        for (i, s) in self.srcs.iter_mut().enumerate() {
+            s.dry = false;
+            if let Some((k, _)) = s.next() {
+                self.heap.push(Reverse(Ranked(k, i)));
+            }
         }
-        self.dirty = true;
     }
 
-    /// Merge what the jobs have into `out`, until it is a batch, the jobs are drained, or the limit.
-    async fn round(&mut self, out: &mut Vec<u8>) -> Round {
-        // Scratch for the pick, made once for the round, not a line: the heads and their keys. The names are
-        // copied so the keys borrow nothing a line's pop changes.
-        let names: Vec<String> = self.srcs.iter().map(|s| s.name.clone()).collect();
-        let mut who: Vec<(usize, usize)> = Vec::with_capacity(2 * names.len());
-        let mut keys: Vec<MergeKey<'_>> = Vec::with_capacity(2 * names.len());
-        let heads: Vec<[Vec<u8>; 2]> = self
+    /// Keep the runs that hold output within [`execd_jobs::logs::LOADED_MAX`] before `keep` is read: the ones
+    /// whose next entry is furthest off let go of theirs.
+    fn make_room(&mut self, keep: usize) {
+        if self.srcs[keep].loaded() {
+            return;
+        }
+        let mut loaded: Vec<(Ranked<usize>, usize)> = self
             .srcs
             .iter()
-            .map(|s| [OUT, ERR].map(|st| line_head(&s.name, s.run, STREAMS[st])))
+            .enumerate()
+            .filter(|(i, s)| *i != keep && s.loaded())
+            .map(|(i, s)| (Ranked(s.next().map_or(s.bound, |n| n.0), i), i))
             .collect();
-        let tails: Vec<Vec<u8>> = self.srcs.iter().map(|s| scope_tail(&s.scope)).collect();
-        let mut tbuf: (u64, String) = (0, String::new());
-        loop {
-            for i in 0..self.srcs.len() {
-                while self.srcs[i].wants_more(&self.want) && self.srcs[i].fill(&self.want).await {
-                    if !self.srcs[i].events.is_empty() {
-                        self.write_events(i, out);
-                    }
-                    // A tail writes nothing while it scans, so nothing else makes it let other tasks run.
-                    if self.tail.is_some() {
-                        tokio::task::yield_now().await;
-                    }
-                }
-                if !self.srcs[i].events.is_empty() {
-                    self.write_events(i, out);
-                }
-            }
-            // The heads: each wanted stream's next line of each job.
-            who.clear();
-            for (i, s) in self.srcs.iter().enumerate() {
-                for st in 0..2 {
-                    if !s.ready[st].is_empty() {
-                        who.push((i, st));
-                    }
-                }
-            }
-            keys.clear();
-            keys.extend(who.iter().map(|&(i, st)| MergeKey {
-                time: self.srcs[i].ready[st][0].ns,
-                name: names[i].as_bytes(),
-                run: self.srcs[i].run,
-                offset: self.srcs[i].ready[st][0].start,
-            }));
-            if keys.is_empty() {
-                break;
-            }
-            let (i, st) = who[merge_pick(&keys)];
-            let all = self.scope.is_none();
-            let Some(l) = self.srcs[i].ready[st].pop_front() else {
-                break;
+        if !over_budget(loaded.len()) {
+            return;
+        }
+        loaded.sort_by_key(|&(r, _)| r);
+        while over_budget(loaded.len()) {
+            let Some((_, i)) = loaded.pop() else { break };
+            self.srcs[i].release(&self.want);
+        }
+    }
+
+    fn event(
+        &mut self,
+        out: &mut Vec<u8>,
+        i: usize,
+        r#type: &'static str,
+        key: Key,
+        fin: Option<Fin>,
+        bytes: Option<u64>,
+    ) {
+        let src = &self.srcs[i];
+        let f = EventFrame {
+            r#type,
+            t: times::rfc3339(key.time),
+            job: &src.job,
+            run: src.run,
+            code: fin.map(|f| f.code.unwrap_or(-1)),
+            signal: fin.and_then(|f| f.signal),
+            bytes,
+            mark: src.mark.as_deref(),
+            scope: self.scope.is_none().then_some(src.scope.as_str()),
+        };
+        let _ = serde_json::to_writer(&mut *out, &f);
+        out.push(b'\n');
+    }
+
+    /// Write the jobs' entries into `out` in order, until it is a batch, the jobs are drained, or the limit.
+    async fn round(&mut self, out: &mut Vec<u8>) -> Round {
+        while let Some(Reverse(Ranked(queued, i))) = self.heap.pop() {
+            let Some((key, step)) = self.srcs[i].next() else {
+                continue;
             };
-            if let Some(tail) = &mut self.tail {
-                // A kept line is a slice of the chunk it was read in. Where a filter passes a few lines of each
-                // chunk, copy them: the tail holds its lines, not the ring.
-                let l = if self.want.sparse() {
-                    Ln {
-                        text: Bytes::copy_from_slice(&l.text),
-                        ..l
-                    }
-                } else {
-                    l
-                };
-                tail.keep(i, l);
+            if merge_lt(&queued, &key) {
+                self.heap.push(Reverse(Ranked(key, i)));
                 continue;
             }
-            // Lines of one read share its time: the text is made once for a run of them.
-            if tbuf.0 != l.ns || tbuf.1.is_empty() {
-                tbuf.0 = l.ns;
-                tbuf.1 = times::rfc3339(l.ns);
+            match step {
+                Step::Load => {
+                    self.make_room(i);
+                    if !self.srcs[i].fill(&self.want).await {
+                        self.srcs[i].dry = true;
+                    }
+                    // A read that matches nothing writes nothing, so nothing else lets other tasks run.
+                    tokio::task::yield_now().await;
+                }
+                Step::Started => {
+                    self.srcs[i].started = true;
+                    self.event(out, i, "started", key, None, None);
+                }
+                Step::Gap => {
+                    let bytes = self.srcs[i].gaps.pop_front().map(|g| g.1);
+                    self.event(out, i, "gap", key, None, bytes);
+                }
+                Step::Exited => {
+                    let fin = self.srcs[i].fin;
+                    self.srcs[i].exited = true;
+                    self.event(out, i, "exited", key, fin, None);
+                }
+                Step::Line(stream) => {
+                    let src = &mut self.srcs[i];
+                    if let Some(l) = src.ready[stream].pop_front() {
+                        // Lines of one read share its time: the text is made once for a run of them.
+                        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
+                            self.tbuf = (l.ns, times::rfc3339(l.ns));
+                        }
+                        write_line(out, &self.tbuf.1, &src.head[l.stream], &l, Some(&src.tail));
+                        self.sent += 1;
+                    }
+                }
             }
-            write_line(
-                out,
-                &tbuf.1,
-                &heads[i][l.stream],
-                &l,
-                all.then_some(tails[i].as_slice()),
-            );
-            self.dirty = true;
-            self.sent += 1;
+            if !matches!(step, Step::Load) {
+                self.srcs[i].gave = true;
+                self.mark = mark_advance(self.mark, key);
+                self.dirty = true;
+            }
+            if let Some((k, _)) = self.srcs[i].next() {
+                self.heap.push(Reverse(Ranked(k, i)));
+            }
             if self.limit.is_some_and(|n| self.sent >= n) {
                 return Round::Limit;
             }
@@ -964,124 +1492,194 @@ impl Reader {
                 return Round::Full;
             }
         }
-        // A tail's lines are still to be written ([`Reader::write_tail`]).
-        if self.tail.is_none() {
-            self.tell_exits(out);
-        }
         Round::Drained
     }
 
-    /// A job that ended with every line given says how it ended, once.
-    fn tell_exits(&mut self, out: &mut Vec<u8>) {
-        for i in 0..self.srcs.len() {
-            let s = &mut self.srcs[i];
-            if let Some((c, sig)) = s.fin
-                && !s.exited
-                && s.ready.iter().all(VecDeque::is_empty)
-            {
-                s.exited = true;
-                s.events.push(Ev2::Exited(c, sig));
-                self.write_events(i, out);
+    /// Find where the newest `n` lines begin, and set every job to read on from there. Nothing is written here.
+    async fn find_tail(&mut self, n: u64) {
+        // Each job's end as it is now: a job that keeps writing cannot keep a tail reading.
+        let mut ends = Vec::with_capacity(self.srcs.len());
+        let mut unread: BinaryHeap<Ranked<usize>> = BinaryHeap::new();
+        for (i, src) in self.srcs.iter_mut().enumerate() {
+            let j = locked(&src.cell);
+            let (base, end, sealed) = (j.out_base, j.out_end, j.k.ended());
+            src.until = end;
+            ends.push((end, sealed));
+            let bound = Key {
+                time: if sealed {
+                    item_time(j.last_ns, src.born)
+                } else {
+                    u64::MAX
+                },
+                job: src.born,
+                pos: end,
+                rank: LINE,
+            };
+            if end > base || !sealed {
+                unread.push(Ranked(bound, i));
             }
         }
+        let mut newest = Newest::new(n);
+        // Per job: how far down it was scanned, the next step's depth, and each stream's last whole line.
+        let mut at: Vec<(u64, u64, [Option<u64>; 2])> = ends
+            .iter()
+            .map(|&(end, _)| (end, SCAN, [None; 2]))
+            .collect();
+        let mut failed = vec![false; self.srcs.len()];
+        while let Some(Ranked(bound, i)) = unread.pop() {
+            if !tail_reads(newest.full(), newest.oldest(), bound) {
+                break;
+            }
+            let (end, sealed) = ends[i];
+            let (c, depth, tops) = at[i];
+            let Some(win) = window(&self.srcs[i], &self.want, i, n, depth, c, end, sealed).await
+            else {
+                crate::log_warn!("logs: cannot read the output of job {}", self.srcs[i].job);
+                failed[i] = true;
+                continue;
+            };
+            let tops = [OUT, ERR].map(|s| tops[s].or(if c == end { win.tops[s] } else { None }));
+            let resolved = c < end || (0..2).all(|s| !self.want.stream[s] || win.tops[s].is_some());
+            // Until each stream's last whole line is found the step is made again, longer, from the end.
+            let (next, bound) = match win.from {
+                Some(from) if resolved => {
+                    for line in win.lines {
+                        newest.hold(line);
+                    }
+                    (
+                        from,
+                        Key {
+                            time: win.at_from,
+                            job: bound.job,
+                            pos: from,
+                            rank: STARTED,
+                        },
+                    )
+                }
+                _ => (c, bound),
+            };
+            at[i] = (next, depth.saturating_mul(2), tops);
+            if !(win.bottom && resolved) {
+                unread.push(Ranked(bound, i));
+            }
+        }
+        if newest.cut {
+            self.before = Some(encode(
+                self.query,
+                tail_start(newest.oldest()),
+                self.seen,
+                Vec::new(),
+            ));
+        }
+        if !newest.full() {
+            // Fewer than asked: the tail is everything.
+            self.queue();
+            return;
+        }
+        let mark = tail_start(newest.oldest());
+        self.mark = mark;
+        let mut first: Vec<[Option<u64>; 2]> = vec![[None; 2]; self.srcs.len()];
+        for Reverse(Ranked(_, c)) in &newest.held {
+            let p = &mut first[c.src][c.stream];
+            *p = Some(p.map_or(c.key.pos, |p| p.min(c.key.pos)));
+        }
+        for (i, src) in self.srcs.iter_mut().enumerate() {
+            let (end, sealed) = ends[i];
+            src.below = [OUT, ERR].map(|s| first[i][s].or(at[i].2[s]).unwrap_or(end));
+            src.at = (0..2)
+                .filter(|&s| self.want.stream[s])
+                .map(|s| src.below[s])
+                .min()
+                .unwrap_or(end);
+            src.started = given(&started_key(src.born), &mark);
+            src.gave = src.started;
+            let end_ns = locked(&src.cell).end_ns;
+            src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
+            src.bound = mark_advance(
+                started_key(src.born),
+                Key {
+                    rank: mark.rank.saturating_add(1),
+                    ..mark
+                },
+            );
+            // Left out of the cursor as given, unless it cannot be resumed by time.
+            src.gone |= src.exited && !locked(&src.cell).times_lost;
+            // Bytes its ring evicted are a gap among the tail's entries when the oldest it holds is past the mark.
+            let (output, base) = {
+                let j = locked(&src.cell);
+                (j.output.clone(), j.out_base)
+            };
+            let lost_in_span = base > 0 && {
+                let read = output.lock().await.times.time_at(base);
+                let key = Key {
+                    time: item_time(read.unwrap_or(src.born), src.born),
+                    job: src.born,
+                    pos: base,
+                    rank: GAP,
+                };
+                !given(&key, &mark)
+            };
+            // Such a run, and one whose scan could not be read, is read from the start, the mark saying what of
+            // it is not asked for.
+            if failed[i] || lost_in_span {
+                (src.below, src.at, src.after, src.gone) = ([0; 2], 0, Some(mark), false);
+                src.exited = false;
+            }
+        }
+        self.queue();
     }
 
-    /// Collect the tail and send it: the lines, each gap the tail reaches before the line it came before, how the
-    /// ended jobs ended, and the one cursor frame that names all of it. The reader goes on as any other after it.
-    async fn write_tail(&mut self, out: &mut Vec<u8>, sink: &mut Sink) -> Result<(), Cut> {
-        // With no limit, and nothing written per line, one round reads to the end.
-        let _ = self.round(out).await;
-        // A ring that evicted past the scan leaves its gap untold (no line was read after it): tell it here,
-        // or the cursor would pass over the loss.
-        for i in 0..self.srcs.len() {
-            let src = &mut self.srcs[i];
-            if src.gap_from.is_some() && !cfg!(feature = "mut_tail_lap_silent") {
-                src.announce_gap(src.gap_next);
-                self.write_events(i, out);
-            }
-        }
-        let Some(tail) = self.tail.take() else {
-            return Ok(());
-        };
-        let all = self.scope.is_none();
-        let heads: Vec<[Vec<u8>; 2]> = self
-            .srcs
-            .iter()
-            .map(|s| [OUT, ERR].map(|st| line_head(&s.name, s.run, STREAMS[st])))
-            .collect();
-        let tails: Vec<Vec<u8>> = self.srcs.iter().map(|s| scope_tail(&s.scope)).collect();
-        let Tail {
-            n,
-            seen,
-            lines,
-            mut gaps,
-            ..
-        } = tail;
-        let len = lines.len() as u64;
-        // A gap with no line after it is as new as anything read.
-        gaps.retain(|g| tail_gap(g.at.unwrap_or(seen), seen - len, len, n));
-        gaps.sort_by_key(|g| g.at.unwrap_or(u64::MAX));
-        // `started` and `exited` are said of the jobs with a line in the tail. An end that has no line there is
-        // older than the tail: the cursor records it as told.
-        let mut has = vec![false; self.srcs.len()];
-        for &(i, _) in &lines {
-            has[i] = true;
-        }
-        for (s, &has) in self.srcs.iter_mut().zip(&has) {
-            if has {
-                write_event(out, s, all, "started", None, None, None);
-            } else if s.fin.is_some() && !cfg!(feature = "mut_tail_tells_every_job") {
-                s.exited = true;
-            }
-        }
-        let mut gaps = gaps.into_iter().peekable();
-        let mut number = seen - lines.len() as u64;
-        let mut tbuf: (u64, String) = (0, String::new());
-        for (i, l) in lines {
-            while let Some(g) = gaps.next_if(|g| g.at.is_some_and(|at| at <= number)) {
-                write_event(
-                    out,
-                    &self.srcs[g.src],
-                    all,
-                    "gap",
-                    None,
-                    None,
-                    Some(g.bytes),
-                );
-            }
-            number += 1;
-            if tbuf.0 != l.ns || tbuf.1.is_empty() {
-                tbuf = (l.ns, times::rfc3339(l.ns));
-            }
-            write_line(
-                out,
-                &tbuf.1,
-                &heads[i][l.stream],
-                &l,
-                all.then_some(tails[i].as_slice()),
-            );
-            if out.len() >= BATCH {
-                sink.put(take(out)).await?;
-            }
-        }
-        for g in gaps {
-            write_event(
-                out,
-                &self.srcs[g.src],
-                all,
-                "gap",
-                None,
-                None,
-                Some(g.bytes),
-            );
-        }
-        self.tell_exits(out);
+    /// The end of a tail's one batch: from here it reads as any other.
+    fn tail_done(&mut self) {
+        self.tailing = false;
         for s in &mut self.srcs {
             s.until = u64::MAX;
         }
-        self.sweep_gone();
-        self.cursor_frame(out, true);
-        Ok(())
+    }
+
+    /// The cursor after what was written: the mark, and the runs that differ from it.
+    fn cursor(&mut self) -> String {
+        let mut open = Vec::new();
+        let mut hints = 0u64;
+        for s in &self.srcs {
+            let (sealed, timed) = {
+                let j = locked(&s.cell);
+                if j.removed || s.gone {
+                    continue;
+                }
+                // An open line or an untold gap is an entry to come that `next` may not show.
+                let sealed =
+                    j.k.ended() && s.gap_from.is_none() && s.open.iter().all(Option::is_none);
+                (sealed, !j.times_lost)
+            };
+            // A run the mark still answers for and nothing was read of has no offsets of its own.
+            if s.after.is_some() && s.at == 0 {
+                continue;
+            }
+            let next = s.next().map(|n| n.0);
+            let partial = s.gave;
+            if !cursor_lists(sealed, timed, next, self.mark, partial, hints) {
+                continue;
+            }
+            hints += u64::from(may_omit(sealed, timed, next, self.mark));
+            let mut e = vec![s.born];
+            if s.started {
+                e.push(s.pos(&self.want, OUT));
+                e.push(s.pos(&self.want, ERR));
+                let flags = [
+                    (s.cut(&self.want, OUT), CUT_OUT),
+                    (s.cut(&self.want, ERR), CUT_ERR),
+                    (s.exited, EXIT_GIVEN),
+                ]
+                .iter()
+                .fold(0, |f, &(set, bit)| if set { f | bit } else { f });
+                if flags != 0 {
+                    e.push(flags);
+                }
+            }
+            open.push(e);
+        }
+        encode(self.query, self.mark, self.seen, open)
     }
 
     /// End a batch: the cursor frame that names what it gave.
@@ -1090,18 +1688,13 @@ impl Reader {
             return;
         }
         self.dirty = false;
-        let c = encode_cursor(&self.srcs, &self.want);
-        let _ = serde_json::to_writer(&mut *out, &json!({ "cursor": c }));
+        let c = self.cursor();
+        let frame = match self.before.take() {
+            Some(before) => json!({ "cursor": c, "before": before }),
+            None => json!({ "cursor": c }),
+        };
+        let _ = serde_json::to_writer(&mut *out, &frame);
         out.push(b'\n');
-    }
-
-    /// Jobs removed from the table since: not in the cursor, nothing to read.
-    fn sweep_gone(&mut self) {
-        for s in &mut self.srcs {
-            if !s.gone && locked(&s.cell).removed {
-                s.gone = true;
-            }
-        }
     }
 }
 
@@ -1126,8 +1719,9 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
         limit: job.limit,
         tail: job.tail,
     };
-    let reader = match open(ctx, query) {
+    let reader = match open(ctx, query, false) {
         Ok(r) => r,
+        Err(e) if e.code.is_some() => return Refused::CursorQuery.resp(),
         Err(e) => return http::error_response(e.status, &e.message),
     };
     let (resp, out) = http::stream_response();
@@ -1145,7 +1739,7 @@ pub(crate) fn read(
     query: crate::LogsQuery,
 ) -> Result<tokio::sync::mpsc::Receiver<Bytes>, crate::LogsError> {
     let follow = query.follow;
-    let reader = open(ctx, query)?;
+    let reader = open(ctx, query, true)?;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let sink = Sink::new(tx, ctx.opts.heartbeat, None);
     tokio::spawn(drive(reader, follow, None, sink));
@@ -1153,9 +1747,10 @@ pub(crate) fn read(
 }
 
 /// The query's reader, its cursor checked against the jobs it names. The one place `logs` is parsed.
-fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError> {
+fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crate::LogsError> {
     let bad = |status, message: &str| crate::LogsError {
         status,
+        code: None,
         message: message.to_string(),
     };
     let stream = match q.stream.as_deref() {
@@ -1174,7 +1769,7 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError>
         }
     }
     let cin = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
-        None => HashMap::new(),
+        None => Given::default(),
         Some(c) => {
             decode_cursor(c).ok_or_else(|| bad(400, "cursor is not one this endpoint gave"))?
         }
@@ -1188,36 +1783,33 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery) -> Result<Reader, crate::LogsError>
         if !(1..=TAIL_MAX).contains(&n) {
             return Err(bad(400, &format!("tail is 1 to {TAIL_MAX}")));
         }
-        if !cin.is_empty() || q.cursor.as_deref().is_some_and(|c| !c.is_empty()) {
+        if q.cursor.as_deref().is_some_and(|c| !c.is_empty()) {
             return Err(bad(400, "tail does not take a cursor: it gives one"));
         }
         if q.limit.is_some_and(|l| l > 0) {
             return Err(bad(400, "tail does not take a limit"));
         }
     }
-    let mut reader = Reader {
-        ctx: ctx.clone(),
-        scope: q.scope,
-        want: Want {
-            names: q.names,
-            run: q.run,
-            stream,
-            needle,
-            wh,
-        },
-        limit: q.limit.filter(|&n| n > 0),
-        sent: 0,
-        tail: q.tail.map(|n| Tail {
-            n,
-            seen: 0,
-            lines: VecDeque::new(),
-            bytes: 0,
-            gaps: Vec::new(),
-        }),
-        srcs: Vec::new(),
-        cin,
-        dirty: false,
+    let want = Want {
+        names: q.names,
+        run: q.run,
+        stream,
+        needle,
+        wh,
     };
+    let limit = q.limit.filter(|&n| n > 0);
+    if q.cursor.as_deref().is_some_and(|c| !c.is_empty())
+        && cin.query != query_hash(q.scope.as_deref(), &want)
+    {
+        let refused = Refused::CursorQuery;
+        return Err(crate::LogsError {
+            status: refused.status(),
+            code: Some(refused.code()),
+            message: refused.sentence(),
+        });
+    }
+    let mut reader = Reader::new(ctx.clone(), q.scope, want, limit, q.tail, cin);
+    reader.marks = marks;
     reader.discover().map_err(|why| bad(409, &why))?;
     Ok(reader)
 }
@@ -1246,20 +1838,17 @@ async fn run(
             }
             return Ok(());
         }
-        if r.tail.is_some() {
-            r.write_tail(&mut out, sink).await?;
-            if !follow {
-                sink.put_final(take(&mut out)).await?;
-                return Ok(());
-            }
-            sink.put(take(&mut out)).await?;
-            // Then on from there, as any read: what was written during the scan is next.
-            continue;
+        if let Some(n) = r.tail.take() {
+            r.tailing = true;
+            r.find_tail(n).await;
         }
         loop {
             match r.round(&mut out).await {
                 Round::Full => {
-                    r.cursor_frame(&mut out, false);
+                    // A tail's one cursor frame ends it.
+                    if !r.tailing {
+                        r.cursor_frame(&mut out, false);
+                    }
                     sink.put(take(&mut out)).await?;
                 }
                 Round::Drained => break,
@@ -1270,7 +1859,17 @@ async fn run(
                 }
             }
         }
-        r.sweep_gone();
+        if r.tailing {
+            r.tail_done();
+            r.cursor_frame(&mut out, true);
+            if follow {
+                sink.put(take(&mut out)).await?;
+                // Then on from there, as any read: what was written during the tail is next.
+                continue;
+            }
+            sink.put_final(take(&mut out)).await?;
+            return Ok(());
+        }
         r.cursor_frame(&mut out, !follow);
         if !out.is_empty() {
             sink.put(take(&mut out)).await?;
@@ -1335,14 +1934,17 @@ mod tests {
     fn a_line_frame_is_what_serde_writes() {
         #[derive(Serialize)]
         struct Frame<'a> {
+            r#type: &'a str,
             t: &'a str,
-            name: &'a str,
+            job: &'a str,
             run: u64,
             stream: &'a str,
             offset: u64,
             line: &'a str,
             #[serde(skip_serializing_if = "std::ops::Not::not")]
             partial: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mark: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             scope: Option<&'a str>,
         }
@@ -1359,7 +1961,12 @@ mod tests {
             b"0123456789012345678901234567890123456789012345678901234567890\"\x01\x1f\x08\x0c\r y",
         ];
         for text in texts {
-            for (partial, scope) in [(false, None), (true, Some("sc\"ope")), (false, Some("s"))] {
+            for (partial, mark, scope) in [
+                (false, None, None),
+                (true, Some("m\"k"), Some("sc\"ope")),
+                (false, Some("m"), None),
+                (false, None, Some("s")),
+            ] {
                 for (name, run, st, offset) in
                     [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)]
                 {
@@ -1372,23 +1979,25 @@ mod tests {
                     };
                     let t = times::rfc3339(1_700_000_000_123_456_789);
                     let mut got = Vec::new();
-                    let tail = scope.map(scope_tail);
+                    let tail = line_tail(mark, scope);
                     write_line(
                         &mut got,
                         &t,
                         &line_head(name, run, STREAMS[st]),
                         &l,
-                        tail.as_deref(),
+                        Some(&tail),
                     );
                     let lossy = String::from_utf8_lossy(text);
                     let mut want = serde_json::to_vec(&Frame {
+                        r#type: "line",
                         t: &t,
-                        name,
+                        job: name,
                         run,
                         stream: STREAMS[st],
                         offset,
                         line: &lossy,
                         partial,
+                        mark,
                         scope,
                     })
                     .unwrap();
@@ -1401,51 +2010,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A tail whose job's ring evicts past the scan says the loss: its cursor is past it, so no later read would.
-    #[tokio::test]
-    async fn a_tail_lapped_by_its_job_says_the_gap() {
-        let ctx = ctx();
-        let dir = tempfile::tempdir().unwrap();
-        let mut job = named_job("m");
-        let ring = Ring::new(
-            64 * 1024,
-            dir.path().join("job"),
-            crate::ring::Layout::PerChunk,
-        );
-        job.output = Output::new(ring).shared();
-        (job.out_base, job.out_end) = (0, 0);
-        job.push(b"first\n", false);
-        let cell: JobCell = Arc::new(Mutex::new(job));
-        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
-        let query = crate::LogsQuery {
-            scope: Some("s".into()),
-            tail: Some(5),
-            ..Default::default()
-        };
-        // Found here: the scan is to stop where the job's output ends now.
-        let mut r = open(&ctx, query).unwrap();
-        for _ in 0..4096 {
-            locked(&cell).push(&[b'x'; 63], false);
-            locked(&cell).push(b"\n", false);
-        }
-        let base = locked(&cell).out_base;
-        assert!(base > 6, "the ring did not lap the scan: base {base}");
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
-        let _ = run(&mut r, false, None, &mut sink).await;
-        drop(sink);
-        let mut got = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            got.extend_from_slice(&chunk);
-        }
-        let text = String::from_utf8(got).unwrap();
-        let gap = text
-            .lines()
-            .map(|l| serde_json::from_str::<Value>(l).unwrap())
-            .find(|v| v["event"] == "gap");
-        assert_eq!(gap.expect(&text)["bytes"], base, "{text}");
     }
 
     fn named_job(mark: &str) -> Job {
@@ -1475,6 +2039,10 @@ mod tests {
             notify_lost: false,
             lost: 0,
             notifier: Notifier::default(),
+            born: 0,
+            end_ns: 0,
+            last_ns: 0,
+            times_lost: false,
             stdin: None,
             streams: 0,
             idem: None,
@@ -1496,23 +2064,22 @@ mod tests {
         let ctx = ctx();
         let cell: JobCell = Arc::new(Mutex::new(named_job("m")));
         locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell);
-        let mut r = Reader {
-            ctx: ctx.clone(),
-            scope: Some("s".into()),
-            want: Want {
-                names: Vec::new(),
-                run: None,
-                stream: [true, true],
-                needle: None,
-                wh: Vec::new(),
-            },
-            limit: None,
-            sent: 0,
-            tail: None,
-            srcs: Vec::new(),
-            cin: HashMap::from([("m".to_string(), (1000, 1000, false, [false; 2]))]),
-            dirty: false,
+        let cell = locked(&ctx.jobs.map).all().remove(0).1;
+        let born = locked(&cell).born;
+        let want = Want {
+            names: Vec::new(),
+            run: None,
+            stream: [true, true],
+            needle: None,
+            wh: Vec::new(),
         };
+        let cin = Given {
+            query: query_hash(Some("s"), &want),
+            mark: Some(ZERO),
+            seen: born,
+            open: HashMap::from([(born, vec![born, 1000, 1000])]),
+        };
+        let mut r = Reader::new(ctx.clone(), Some("s".into()), want, None, None, cin);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
         let mut sink = Sink::new(tx, Duration::from_secs(60), None);
         let _ = run(&mut r, true, None, &mut sink).await;
@@ -1526,5 +2093,519 @@ mod tests {
             "{v}"
         );
         assert!(rx.recv().await.is_none());
+    }
+
+    // ---- the reader against a plain model of what was written ----
+
+    /// A job of the model: its cell, and every line written, `(time, offset, stderr, text)`.
+    struct Modelled {
+        cell: JobCell,
+        born: u64,
+        lines: Vec<(u64, u64, bool, String)>,
+        /// Each stream's unterminated line: its time, each byte's offset, its text.
+        open: [Option<(u64, Vec<u64>, String)>; 2],
+        ended: bool,
+    }
+
+    /// Times stand still, move, or go back, as a clock may.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    fn start(ctx: &Arc<Ctx>, i: u64, born: u64, dir: &std::path::Path) -> Modelled {
+        let mut job = named_job(&format!("m{i}"));
+        job.name = Some(format!("j{i}"));
+        let ring = Ring::new(
+            64 << 20,
+            dir.join(format!("j{i}")),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end, job.born) = (0, 0, born);
+        let cell: JobCell = Arc::new(Mutex::new(job));
+        locked(&ctx.jobs.map).insert(("s".into(), format!("j{i}")), cell.clone());
+        Modelled {
+            cell,
+            born,
+            lines: Vec::new(),
+            open: [None, None],
+            ended: false,
+        }
+    }
+
+    impl Modelled {
+        /// What the tail of execd does with a read: its time, then its bytes.
+        fn write(&mut self, text: &str, stderr: bool, ns: u64) {
+            let mut j = locked(&self.cell);
+            let shared = j.output.clone();
+            let mut o = shared.try_lock().expect("unshared");
+            let mut whole = Vec::new();
+            let at = o.ring.end();
+            o.times.record(at, ns);
+            o.ring.push(text.as_bytes(), stderr);
+            (j.out_base, j.out_end, j.last_ns) = (o.ring.base, o.end(), o.times.last());
+            let s = usize::from(stderr);
+            let mut off = at;
+            for piece in text.split_inclusive('\n') {
+                let t = item_time(o.times.time_at(off).unwrap(), self.born);
+                let line = self.open[s].get_or_insert((t, Vec::new(), String::new()));
+                let text = piece.trim_end_matches('\n');
+                line.1.extend(off..off + text.len() as u64);
+                line.2.push_str(text);
+                while line.2.len() > PART_MAX {
+                    let rest = line.2.split_off(PART_MAX);
+                    let at = line.1.split_off(PART_MAX);
+                    whole.push((
+                        line.0,
+                        std::mem::replace(&mut line.1, at),
+                        std::mem::replace(&mut line.2, rest),
+                    ));
+                    line.0 = item_time(o.times.time_at(line.1[0]).unwrap(), self.born);
+                }
+                off += piece.len() as u64;
+                if piece.ends_with('\n') {
+                    whole.extend(self.open[s].take());
+                }
+            }
+            drop((o, j));
+            for (t, at, text) in whole {
+                self.close(t, &at, stderr, text);
+            }
+        }
+
+        /// A line, or the parts of a long one, each a line of the model.
+        fn close(&mut self, t: u64, offsets: &[u64], stderr: bool, text: String) {
+            let shared = locked(&self.cell).output.clone();
+            let o = shared.try_lock().expect("unshared");
+            let n = text.len().div_ceil(PART_MAX).max(1);
+            for i in 0..n {
+                let at = offsets[i * PART_MAX];
+                let part = &text[i * PART_MAX..text.len().min((i + 1) * PART_MAX)];
+                let t = if i == 0 {
+                    t
+                } else {
+                    item_time(o.times.time_at(at).unwrap(), self.born)
+                };
+                self.lines.push((t, at, stderr, part.to_string()));
+            }
+        }
+
+        fn end(&mut self, ns: u64) {
+            for s in 0..2 {
+                if let Some((t, at, text)) = self.open[s].take() {
+                    self.close(t, &at, s == ERR, text);
+                }
+            }
+            let mut j = locked(&self.cell);
+            j.k.phase = kernel::Phase::Ended {
+                pgid: 7,
+                code: 1,
+                signal: None,
+                at: 0,
+                shell_told: true,
+            };
+            j.end_ns = ns.max(j.last_ns).max(j.born);
+            self.ended = true;
+        }
+    }
+
+    /// One read: its entry frames and its cursor.
+    async fn read_once(
+        ctx: &Arc<Ctx>,
+        cursor: Option<String>,
+        limit: Option<u64>,
+        tail: Option<u64>,
+    ) -> (Vec<Value>, String) {
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            cursor,
+            limit,
+            tail,
+            ..Default::default()
+        };
+        let mut r = open(ctx, query, false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let collect = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(chunk) = rx.recv().await {
+                got.extend_from_slice(&chunk);
+            }
+            got
+        });
+        let _ = run(&mut r, false, None, &mut sink).await;
+        drop(sink);
+        let got = collect.await.unwrap();
+        let mut entries = Vec::new();
+        let mut cursor = String::new();
+        for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let f: Value = serde_json::from_slice(line).unwrap();
+            match f.get("cursor").and_then(Value::as_str) {
+                Some(c) => cursor = c.to_string(),
+                None => entries.push(f),
+            }
+        }
+        (entries, cursor)
+    }
+
+    fn name_of(e: &Value) -> usize {
+        e["job"].as_str().unwrap()[1..].parse().unwrap()
+    }
+
+    /// P1, P2, P4, P9: jobs that write whole lines, halves of lines and lines of many chunks on both streams, at
+    /// equal times and with the clock stepping back, start and end while a reader pages through them by cursor:
+    /// every line once, each stream of a job in order, one `started` and one `exited` after the job's lines. A tail
+    /// taken on the way holds exactly the newest lines by `(time, born, offset)`, and its cursor continues with
+    /// no line twice.
+    #[tokio::test]
+    async fn p1_p4_a_paged_read_and_a_tail_match_what_was_written() {
+        for seed in 0..60u64 {
+            let ctx = ctx();
+            let dir = tempfile::tempdir().unwrap();
+            let mut rng = Rng(seed * 977 + 5);
+            let mut clock = 1_000_000_000u64;
+            let mut jobs: Vec<Modelled> = Vec::new();
+            let mut cursor = None;
+            let mut got: Vec<Value> = Vec::new();
+            let mut born = 0;
+            let mut n = 0u64;
+            for _step in 0..60 {
+                match rng.below(8) {
+                    0 if jobs.len() < 5 => {
+                        born += 1;
+                        // A run born after another may still be born at an earlier clock.
+                        jobs.push(start(
+                            &ctx,
+                            jobs.len() as u64,
+                            1_000_000_000 + born,
+                            dir.path(),
+                        ));
+                    }
+                    1..=4 if !jobs.is_empty() => {
+                        let j = rng.below(jobs.len() as u64) as usize;
+                        if jobs[j].ended {
+                            continue;
+                        }
+                        clock += [0, 0, 2_000_000, 5_000_000][rng.below(4) as usize];
+                        let at = if rng.below(10) == 0 {
+                            clock - 3_000_000
+                        } else {
+                            clock
+                        };
+                        let stderr = rng.below(3) == 0;
+                        let mut text = String::new();
+                        for _ in 0..=rng.below(4) {
+                            n += 1;
+                            let long = match rng.below(40) {
+                                0 => 20_000,
+                                1 => 90_000,
+                                _ => 0,
+                            };
+                            text.push_str(&format!("{n}{}", "x".repeat(long)));
+                            if rng.below(5) != 0 {
+                                text.push('\n');
+                            }
+                        }
+                        jobs[j].write(&text, stderr, at);
+                    }
+                    5 if !jobs.is_empty() => {
+                        let j = rng.below(jobs.len() as u64) as usize;
+                        if !jobs[j].ended && rng.below(3) == 0 {
+                            jobs[j].end(clock);
+                        }
+                    }
+                    6 => {
+                        let limit = Some(1 + rng.below(6));
+                        let (e, c) = read_once(&ctx, cursor.clone(), limit, None).await;
+                        got.extend(e);
+                        cursor = Some(c);
+                    }
+                    7 => check_tail(&ctx, &jobs, 1 + rng.below(12), seed).await,
+                    _ => {}
+                }
+            }
+            for j in &mut jobs {
+                if !j.ended {
+                    j.end(clock);
+                }
+            }
+            check_tail(&ctx, &jobs, 1 + rng.below(12), seed).await;
+            loop {
+                let (e, c) = read_once(&ctx, cursor.clone(), Some(3), None).await;
+                cursor = Some(c);
+                if e.is_empty() {
+                    break;
+                }
+                got.extend(e);
+            }
+            for (i, job) in jobs.iter().enumerate() {
+                let mine: Vec<&Value> = got.iter().filter(|e| name_of(e) == i).collect();
+                for stderr in [false, true] {
+                    let mut want: Vec<_> = job.lines.iter().filter(|l| l.2 == stderr).collect();
+                    want.sort_by_key(|l| l.1);
+                    let want: Vec<(u64, &str)> = want.iter().map(|l| (l.1, l.3.as_str())).collect();
+                    let had: Vec<(u64, &str)> = mine
+                        .iter()
+                        .filter(|e| e["type"] == "line" && (e["stream"] == "stderr") == stderr)
+                        .map(|e| (e["offset"].as_u64().unwrap(), e["line"].as_str().unwrap()))
+                        .collect();
+                    let short =
+                        |v: &[(u64, &str)]| v.iter().map(|l| (l.0, l.1.len())).collect::<Vec<_>>();
+                    assert!(
+                        had == want,
+                        "seed {seed} job {i} stderr {stderr}: (offset, length) {:?} / {:?}",
+                        short(&had),
+                        short(&want),
+                    );
+                }
+                let kinds: Vec<&str> = mine.iter().map(|e| e["type"].as_str().unwrap()).collect();
+                assert_eq!(
+                    kinds.iter().filter(|k| **k == "started").count(),
+                    1,
+                    "seed {seed}"
+                );
+                assert_eq!(
+                    kinds.iter().filter(|k| **k == "exited").count(),
+                    1,
+                    "seed {seed}"
+                );
+                assert_eq!(
+                    kinds.first(),
+                    Some(&"started"),
+                    "seed {seed} job {i}: {kinds:?}"
+                );
+                assert_eq!(
+                    kinds.last(),
+                    Some(&"exited"),
+                    "seed {seed} job {i}: {kinds:?}"
+                );
+            }
+        }
+    }
+
+    async fn check_tail(ctx: &Arc<Ctx>, jobs: &[Modelled], n: u64, seed: u64) {
+        let (tail, cursor) = read_once(ctx, None, None, Some(n)).await;
+        let mut all: Vec<_> = jobs
+            .iter()
+            .flat_map(|j| j.lines.iter().map(|l| ((l.0, j.born, l.1), l.3.as_str())))
+            .collect();
+        all.sort();
+        let mut want: Vec<&str> = all[all.len().saturating_sub(n as usize)..]
+            .iter()
+            .map(|l| l.1)
+            .collect();
+        let mut had: Vec<&str> = tail
+            .iter()
+            .filter(|e| e["type"] == "line")
+            .map(|e| e["line"].as_str().unwrap())
+            .collect();
+        want.sort_unstable();
+        had.sort_unstable();
+        let short = |v: &[&str]| {
+            v.iter()
+                .map(|l| l[..l.len().min(8)].to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            had == want,
+            "seed {seed} tail {n}: {:?} / {:?}",
+            short(&had),
+            short(&want)
+        );
+        let (next, _) = read_once(ctx, Some(cursor), None, None).await;
+        assert!(next.is_empty(), "seed {seed} after tail {n}: {next:?}");
+    }
+
+    /// P1: a run whose time index was refused, restarted with earlier times than a cursor's mark: the cursor that
+    /// left it out reads it from the start (repeated, never skipped), names it from then on, and the paging ends.
+    #[tokio::test]
+    async fn p1_a_run_with_lost_times_repeats_and_is_never_skipped() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = start(&ctx, 0, 1_000, dir.path());
+        for n in 0..5 {
+            old.write(&format!("{n}\n"), false, 5_000_000_000);
+        }
+        old.end(5_000_000_000);
+        // A cursor past the run's every entry, which names no run.
+        let mut new = start(&ctx, 1, 2_000, dir.path());
+        new.write("later\n", false, 9_000_000_000);
+        let (first, cursor) = read_once(&ctx, None, None, None).await;
+        assert_eq!(first.iter().filter(|e| e["type"] == "line").count(), 6);
+        // What a restart leaves of it: no index, so its lines take its birth.
+        {
+            let mut j = locked(&old.cell);
+            j.times_lost = true;
+            j.output.try_lock().expect("unshared").times = Times::memory();
+        }
+        let mut got = Vec::new();
+        let mut cursor = Some(cursor);
+        for _ in 0..20 {
+            let (e, c) = read_once(&ctx, cursor, Some(2), None).await;
+            cursor = Some(c);
+            if e.is_empty() {
+                break;
+            }
+            got.extend(e);
+        }
+        let lines: Vec<&str> = got
+            .iter()
+            .filter(|e| e["type"] == "line")
+            .map(|e| e["line"].as_str().unwrap())
+            .collect();
+        assert_eq!(lines, ["0", "1", "2", "3", "4"], "{got:?}");
+        assert_eq!(got.iter().filter(|e| e["type"] == "exited").count(), 1);
+        let (again, _) = read_once(&ctx, cursor, None, None).await;
+        assert!(again.is_empty(), "it repeats once: {again:?}");
+    }
+
+    /// P11: 1,000 finished runs cost the cursor nothing, read to the end, part of the way or as a tail.
+    #[tokio::test]
+    async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..1000u64 {
+            let mut j = start(&ctx, i, 1_000_000_000 + i, dir.path());
+            j.write("x\n", false, 2_000_000_000 + i * 2_000_000);
+            j.end(2_000_000_000 + i * 2_000_000);
+        }
+        for (what, limit, tail) in [
+            ("all", None, None),
+            ("page", Some(100), None),
+            ("tail", None, Some(10)),
+        ] {
+            let (entries, cursor) = read_once(&ctx, None, limit, tail).await;
+            assert!(!entries.is_empty());
+            println!(
+                "p11 {what}: {} entries, cursor {} bytes",
+                entries.len(),
+                cursor.len()
+            );
+            assert!(
+                // A page adds only the hints for runs read part of the way, at most `HINTS`.
+                cursor.len() < 600,
+                "{what}: {} bytes: {cursor}",
+                cursor.len()
+            );
+        }
+    }
+
+    /// P3: a ring that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
+    #[tokio::test]
+    async fn a_tail_lapped_by_its_job_says_the_gap() {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = named_job("m");
+        let ring = Ring::new(
+            64 * 1024,
+            dir.path().join("job"),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        job.push(b"first\n", false);
+        let cell: JobCell = Arc::new(Mutex::new(job));
+        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            tail: Some(5),
+            ..Default::default()
+        };
+        let mut r = open(&ctx, query, false).unwrap();
+        r.tail = None;
+        r.tailing = true;
+        r.find_tail(5).await;
+        for _ in 0..4096 {
+            locked(&cell).push(&[b'x'; 63], false);
+            locked(&cell).push(b"\n", false);
+        }
+        let base = locked(&cell).out_base;
+        assert!(base > 6, "the ring did not lap the scan: base {base}");
+        let mut out = Vec::new();
+        let _ = r.round(&mut out).await;
+        r.tail_done();
+        let cursor = r.cursor();
+        let (next, _) = read_once(&ctx, Some(cursor), Some(1), None).await;
+        let gap = next.iter().find(|v| v["type"] == "gap");
+        // The evicted bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
+        assert_eq!(gap.expect("no gap")["bytes"], base + 6, "{next:?}");
+    }
+
+    /// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full rings.
+    /// `cargo test --release -p beyond-execd --lib tail_cost -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "a measurement"]
+    async fn tail_cost() {
+        for (jobs, running) in [(1u64, false), (10, false), (100, false), (100, true)] {
+            let ctx = ctx();
+            let dir = tempfile::tempdir().unwrap();
+            let now = times::now_ns();
+            for i in 0..jobs {
+                let mut job = named_job(&format!("m{i}"));
+                job.name = Some(format!("j{i}"));
+                let ring = Ring::new(
+                    8 << 20,
+                    dir.path().join(format!("j{i}")),
+                    crate::ring::Layout::PerChunk,
+                );
+                job.output = Output::new(ring).shared();
+                (job.out_base, job.out_end) = (0, 0);
+                let chunk = format!("{}\n", "x".repeat(99)).repeat(640);
+                for c in 0..132u64 {
+                    // Running jobs write in turns, ended ones one after another.
+                    let ns = now + 2_000_000 * if running { c * jobs + i } else { i * 132 + c };
+                    let end = job.output.try_lock().unwrap().ring.end();
+                    job.output.try_lock().unwrap().times.record(end, ns);
+                    job.push(chunk.as_bytes(), false);
+                    job.last_ns = ns; // new
+                }
+                if !running {
+                    job.k.phase = kernel::Phase::Ended {
+                        pgid: 7,
+                        code: 0,
+                        signal: None,
+                        at: now / 1_000_000_000 + 60,
+                        shell_told: true,
+                    };
+                }
+                locked(&ctx.jobs.map)
+                    .insert(("s".into(), format!("j{i}")), Arc::new(Mutex::new(job)));
+            }
+            let mut took = Vec::new();
+            for _ in 0..30 {
+                let query = crate::LogsQuery {
+                    scope: Some("s".into()),
+                    tail: Some(200),
+                    ..Default::default()
+                };
+                let start = std::time::Instant::now();
+                let mut r = open(&ctx, query, false).unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+                let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+                let read = tokio::spawn(async move {
+                    let mut n = 0;
+                    while let Some(c) = rx.recv().await {
+                        n += c.len();
+                    }
+                    n
+                });
+                let _ = run(&mut r, false, None, &mut sink).await;
+                drop(sink);
+                assert!(read.await.unwrap() > 200 * 100);
+                took.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            took.sort_by(f64::total_cmp);
+            println!(
+                "tail_cost jobs={jobs} running={running} p50={:.2}ms p95={:.2}ms",
+                took[14], took[28]
+            );
+        }
     }
 }

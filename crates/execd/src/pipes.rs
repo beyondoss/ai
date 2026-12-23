@@ -7,6 +7,11 @@
 //! all the jobs of an execd, started with the server. It appends what it reads to the job's `out` and
 //! `err`, and everything from those files onwards (tail, ring, journal, recovery) is as it was.
 //!
+//! **The jobs' parent.** With a ledger the keeper also starts each job (`crate::kept`): it outlives
+//! execd, so the shell's status is never lost to a restart. It is its descendants' subreaper, so an
+//! orphan of a job comes to it and is collected at once, and `no child left` stays an answer for a
+//! job's end. A keeper that ends takes its jobs' statuses with it: they end with the lost code.
+//!
 //! **Not execd's child.** A child that never exits would keep execd's "no child left" answer for a
 //! job's end from ever being given (`proc::job_gone_owned`). So it is started before any command:
 //! through a parent that exits at once, while execd is briefly not the subreaper. (One started again,
@@ -17,17 +22,23 @@
 //! job's spool, as the name of an empty file (`whole` or `lost`: no data for the end's `fsync` of the
 //! output to wait for). Without one there is none of the three.
 //!
-//! **Protocol** (`SOCK_SEQPACKET`, one message a datagram). execd → keeper: `A<mark>` with five
+//! **Protocol** (`SOCK_SEQPACKET`, one message a datagram). execd → keeper: `X<mark>` with the spool
+//! directory, `out`, `err`, the job's spawn spec, its stdin and, if it has one, its `cgroup.procs`
+//! (the keeper makes the pipes and starts the job on them, in one round trip; answered `X`, then `1`
+//! and the pid, `0` and the spawn's errno, or `2`: the pipes could not be taken); `A<mark>` with five
 //! descriptors (the spool directory, `out`, `err`, the two read ends), `S<mark>` (put what the pipes
 //! hold now into the files and say so), `C<mark>` (the job's processes are gone: the same, then give
 //! the verdict). Keeper → execd: `H<version><socket name>` once, `A<v><mark>` (`0` the job's pipes are
 //! held, `1` they could not be taken: the start fails), `S<v><mark>` (`.` done, `b` held: the disk takes
 //! nothing now; answered at once either way), `C<v><mark>` with `v` `0` (nothing lost), `1` (lost) or `?`
-//! (no such job). The first connection is a socketpair made at
+//! (no such job). Unasked, to the execd that started a job: `E<alone><mark>` with the shell's code and
+//! signal (`alone`: the keeper has no other child), and `R` when it has collected an orphan. `X` and `E`
+//! carry their two numbers between the byte and the mark. The first connection is a socketpair made at
 //! the start; a restarted execd connects to the socket in the spool base (its peer must be execd's
 //! uid) that the job's row names.
 //!
-//! The keeper ends when no execd is connected and every job it holds has its verdict. Every decision
+//! The keeper ends when no execd is connected, every job it holds has its verdict and every shell it
+//! started has been collected. Every decision
 //! about a job is [`execd_jobs::keeper::pstep`]'s.
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +55,7 @@ use std::time::{Duration, Instant};
 
 use execd_jobs::keeper::{P, PEv, keeps, output_lost, pstep};
 use execd_jobs::{Expected, KEEPER_VERSION, Peer, PeerCred, admit_peer};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use rustix::event::epoll;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
@@ -56,6 +68,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::fault::{self, At, Who};
+use crate::kept::Spec;
 use crate::proc::locked;
 
 /// The helper mode.
@@ -63,8 +76,10 @@ pub(crate) const KEEP_PIPES: &str = "keep-pipes";
 /// In a job's spool: the keeper's verdict, one of two empty files.
 const WHOLE: &str = "whole";
 const LOST: &str = "lost";
+/// The most descriptors of a message (`X`).
+const FDS: usize = 6;
 /// Descriptors of an `A` message.
-const FDS: usize = 5;
+const HELD: usize = 5;
 /// Bytes read from a pipe at once.
 const CHUNK: usize = 64 * 1024;
 /// How often a write a full disk refused is tried again.
@@ -189,6 +204,8 @@ struct Job {
     told: bool,
     /// Since when a job that is over has been waiting for the disk.
     stuck: Option<Instant>,
+    /// The shell this keeper started and has not collected: its pid, and the connection to tell.
+    shell: Option<(u32, u64)>,
 }
 
 impl Job {
@@ -337,11 +354,16 @@ struct Server {
     jobs: BTreeMap<u64, Job>,
     marks: HashMap<String, u64>,
     next: u64,
+    /// Readable after a child exits, when this process starts jobs.
+    signals: Option<OwnedFd>,
+    /// The umask the keeper was started with: its jobs', not its own.
+    umask: Mode,
 }
 
 /// The epoll data of the listener; a connection's is its number, a pipe's `PIPE | job << 1 | stream`.
 const LISTENER: u64 = 0;
 const PIPE: u64 = 1 << 63;
+const SIGNALS: u64 = 1 << 62;
 
 impl Server {
     fn watch(&self, fd: BorrowedFd<'_>, data: u64) -> io::Result<()> {
@@ -404,8 +426,8 @@ impl Server {
             return;
         };
         j.told |= told;
-        // Told, and no process holds a pipe: nothing is left.
-        if j.told && j.pipes[0].is_none() && j.pipes[1].is_none() {
+        // Told, no process holds a pipe and its shell is collected: nothing is left.
+        if j.told && j.pipes[0].is_none() && j.pipes[1].is_none() && j.shell.is_none() {
             self.jobs.remove(&id);
             self.marks.remove(&mark);
         } else {
@@ -415,22 +437,175 @@ impl Server {
 
     /// Whether the answer was sent.
     fn reply(&mut self, conn: u64, op: u8, v: u8, mark: &str) -> bool {
-        let Some(c) = self.conns.get(&conn) else {
-            return false;
-        };
         let mut msg = vec![op, v];
         msg.extend_from_slice(mark.as_bytes());
-        let sent = send(c.as_fd(), &msg, &[]).is_ok();
-        if !sent {
-            self.drop_conn(conn);
-        }
-        sent
+        self.tell(conn, &msg)
     }
 
     fn drop_conn(&mut self, conn: u64) {
         if let Some(c) = self.conns.remove(&conn) {
             let _ = epoll::delete(&self.poll, &c);
         }
+    }
+
+    /// Take the job `mark`'s pipes, to copy into `out` and `err` of the spool directory `dir`.
+    fn hold(&mut self, mark: &str, dir: OwnedFd, files: [OwnedFd; 2], pipes: [OwnedFd; 2]) -> bool {
+        for r in &pipes {
+            let _ = rustix::fs::fcntl_setfl(r, OFlags::NONBLOCK);
+        }
+        self.next += 1;
+        let id = self.next;
+        self.jobs.insert(
+            id,
+            Job {
+                mark: mark.to_string(),
+                p: P {
+                    eof_out: false,
+                    eof_err: false,
+                    cut: false,
+                    copied: false,
+                    blocked: false,
+                    marked: None,
+                },
+                dir,
+                leaves: self.durable,
+                files: Some(files.map(File::from)),
+                pipes: pipes.map(Some),
+                armed: [false; 2],
+                held: [Vec::new(), Vec::new()],
+                owed: [0; 2],
+                sync: Vec::new(),
+                cut: Vec::new(),
+                told: false,
+                stuck: None,
+                shell: None,
+            },
+        );
+        self.marks.insert(mark.to_string(), id);
+        self.arm(id);
+        let armed = self.jobs.get(&id).is_some_and(|j| j.armed == [true; 2]);
+        if !armed {
+            self.forget(mark);
+        }
+        armed
+    }
+
+    fn forget(&mut self, mark: &str) {
+        if let Some(id) = self.marks.remove(mark) {
+            self.jobs.remove(&id);
+        }
+    }
+
+    /// Start the job `mark` on pipes of this keeper's own: the reply to `X` and its number.
+    fn start(&mut self, conn: u64, mark: &str, fds: Vec<OwnedFd>) -> (u8, i32) {
+        let mut fds = fds.into_iter();
+        let (Some(dir), Some(out), Some(err), Some(spec), Some(stdin)) =
+            (fds.next(), fds.next(), fds.next(), fds.next(), fds.next())
+        else {
+            say!("execd keeper: a job's start lacks descriptors mark={mark}");
+            return (2, 0);
+        };
+        let piped = Spec::from_file(spec).and_then(|spec| {
+            let pipe = || -> io::Result<(OwnedFd, OwnedFd)> {
+                let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+                if let Some((uid, gid)) = spec.run_as {
+                    chown_pipe(&w, uid, gid)?;
+                }
+                Ok((r, w))
+            };
+            let (out, err) = (pipe()?, pipe()?);
+            Ok((spec, out, err))
+        });
+        let (spec, (r_out, w_out), (r_err, w_err)) = match piped {
+            Ok(p) => p,
+            Err(e) => {
+                say!("execd keeper: cannot make a job's pipes mark={mark}: {e}");
+                return (2, 0);
+            }
+        };
+        if !self.hold(mark, dir, [out, err], [r_out, r_err]) {
+            return (2, 0);
+        }
+        rustix::process::umask(self.umask);
+        let pid = spec.spawn([stdin, w_out, w_err], fds.next());
+        rustix::process::umask(Mode::from_raw_mode(0o077));
+        match pid {
+            Ok(pid) => {
+                if let Some(j) = self.marks.get(mark).and_then(|id| self.jobs.get_mut(id)) {
+                    j.shell = Some((pid, conn));
+                }
+                (1, pid.cast_signed())
+            }
+            Err(e) => {
+                // No process will ever write them.
+                self.forget(mark);
+                (0, e.raw_os_error().unwrap_or(0))
+            }
+        }
+    }
+
+    /// Collect what has exited. A shell's status is left in its spool before anyone is told, so what
+    /// execd hears or asks after this finds it.
+    fn reap(&mut self) {
+        if self.signals.is_none() {
+            return;
+        }
+        let mut shells = Vec::new();
+        let mut orphans = false;
+        loop {
+            let (pid, code, signal) = match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::Exited(pid, code)) => (pid, code, None),
+                Ok(WaitStatus::Signaled(pid, sig, _)) => (pid, 128 + sig as i32, Some(sig as i32)),
+                Err(nix::errno::Errno::EINTR) => continue,
+                _ => break,
+            };
+            let pid = pid.as_raw().unsigned_abs();
+            let job = self
+                .jobs
+                .iter_mut()
+                .find(|(_, j)| j.shell.is_some_and(|s| s.0 == pid));
+            let Some((&id, j)) = job else {
+                orphans = true;
+                continue;
+            };
+            if let Err(e) = crate::kept::leave_status(j.dir.as_fd(), code, signal) {
+                say!(
+                    "execd keeper: cannot record a shell's status mark={}: {e}",
+                    j.mark
+                );
+            }
+            let conn = j.shell.take().map_or(0, |s| s.1);
+            shells.push((id, conn, j.mark.clone(), code, signal.unwrap_or(0)));
+        }
+        let alone = matches!(
+            waitid(
+                Id::All,
+                WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT
+            ),
+            Err(nix::errno::Errno::ECHILD)
+        );
+        if orphans {
+            let conns: Vec<u64> = self.conns.keys().copied().collect();
+            for conn in conns {
+                self.tell(conn, b"R\0");
+            }
+        }
+        for (id, conn, mark, code, signal) in shells {
+            self.tell(conn, &numbers(b'E', u8::from(alone), code, signal, &mark));
+            self.answer(id);
+        }
+    }
+
+    /// Whether `msg` was sent.
+    fn tell(&mut self, conn: u64, msg: &[u8]) -> bool {
+        let Some(c) = self.conns.get(&conn) else {
+            return false;
+        };
+        let sent = send(c.as_fd(), msg, &[]).is_ok();
+        if !sent {
+            self.drop_conn(conn);
+        }
+        sent
     }
 
     fn message(&mut self, conn: u64, buf: &mut [u8]) {
@@ -449,52 +624,21 @@ impl Server {
         match msg[0] {
             b'A' => {
                 // Fewer than were sent: this process is at its descriptor limit.
-                let Ok([dir, out, err, r_out, r_err]) = <[OwnedFd; FDS]>::try_from(fds) else {
+                let Ok([dir, out, err, r_out, r_err]) = <[OwnedFd; HELD]>::try_from(fds) else {
                     say!("execd keeper: a job's assignment lacks descriptors mark={mark}");
                     self.reply(conn, b'A', b'1', mark);
                     return;
                 };
-                for r in [&r_out, &r_err] {
-                    let _ = rustix::fs::fcntl_setfl(r, OFlags::NONBLOCK);
-                }
-                self.next += 1;
-                let id = self.next;
-                self.jobs.insert(
-                    id,
-                    Job {
-                        mark: mark.to_string(),
-                        p: P {
-                            eof_out: false,
-                            eof_err: false,
-                            cut: false,
-                            copied: false,
-                            blocked: false,
-                            marked: None,
-                        },
-                        dir,
-                        leaves: self.durable,
-                        files: Some([File::from(out), File::from(err)]),
-                        pipes: [Some(r_out), Some(r_err)],
-                        armed: [false; 2],
-                        held: [Vec::new(), Vec::new()],
-                        owed: [0; 2],
-                        sync: Vec::new(),
-                        cut: Vec::new(),
-                        told: false,
-                        stuck: None,
-                    },
-                );
-                self.marks.insert(mark.to_string(), id);
-                self.arm(id);
-                if self.jobs.get(&id).is_some_and(|j| j.armed == [true; 2]) {
-                    self.reply(conn, b'A', b'0', mark);
-                } else {
-                    self.jobs.remove(&id);
-                    self.marks.remove(mark);
-                    self.reply(conn, b'A', b'1', mark);
-                }
+                let taken = self.hold(mark, dir, [out, err], [r_out, r_err]);
+                self.reply(conn, b'A', if taken { b'0' } else { b'1' }, mark);
+            }
+            b'X' => {
+                let (v, n) = self.start(conn, mark, fds);
+                self.tell(conn, &numbers(b'X', v, n, 0, mark));
             }
             op @ (b'S' | b'C') => {
+                // What has exited is collected, and its status left, before anything is answered.
+                self.reap();
                 let Some(&id) = self.marks.get(mark) else {
                     self.reply(conn, op, b'?', mark);
                     return;
@@ -546,7 +690,11 @@ impl Server {
 
     /// Nobody is connected and every job has its verdict: nothing waits on this process.
     fn over(&self) -> bool {
-        self.conns.is_empty() && self.jobs.values().all(|j| j.p.marked.is_some())
+        self.conns.is_empty()
+            && self
+                .jobs
+                .values()
+                .all(|j| j.p.marked.is_some() && j.shell.is_none())
     }
 }
 
@@ -565,6 +713,7 @@ pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
             .arg(KEEP_PIPES)
             .args(has(LEDGER).then_some(LEDGER))
             .env_clear();
+        keep_path(&mut cmd);
         fault::forward(&mut cmd);
         fault::io(At::KeeperSpawn, Who::Execd, || cmd.spawn()).map(drop)
     } else {
@@ -581,7 +730,7 @@ pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
 
 /// The keeper as a process of its own: detach from what execd handed it, then serve.
 fn keeper(durable: bool) -> io::Result<()> {
-    rustix::process::umask(Mode::from_raw_mode(0o077));
+    let umask = rustix::process::umask(Mode::from_raw_mode(0o077));
     let base = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), 3)?;
     let first = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdin(), 3)?;
     let null = rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())?;
@@ -591,12 +740,26 @@ fn keeper(durable: bool) -> io::Result<()> {
     rustix::process::setsid()?;
     // Nothing of execd's working directory is held.
     rustix::process::chdir("/")?;
-    serve(base, first, durable)
+    // With a ledger this process starts the jobs: their orphans are its to collect, and `SIGCHLD`
+    // is read in its loop.
+    let signals = if durable {
+        nix::sys::prctl::set_child_subreaper(true)?;
+        Some(execd_cgroup::sigchld_pipe()?)
+    } else {
+        None
+    };
+    serve(base, first, durable, signals, umask)
 }
 
 /// The keeper's loop over the spool base `base` and the connection `first` to the execd that started
 /// it, until [`Server::over`].
-fn serve(base: OwnedFd, first: OwnedFd, durable: bool) -> io::Result<()> {
+fn serve(
+    base: OwnedFd,
+    first: OwnedFd,
+    durable: bool,
+    signals: Option<OwnedFd>,
+    umask: Mode,
+) -> io::Result<()> {
     let name = format!("keeper-{}.sock", std::process::id());
     let listener = seqpacket()?;
     if durable {
@@ -617,7 +780,12 @@ fn serve(base: OwnedFd, first: OwnedFd, durable: bool) -> io::Result<()> {
         jobs: BTreeMap::new(),
         marks: HashMap::new(),
         next: LISTENER,
+        signals,
+        umask,
     };
+    if let Some(signals) = &s.signals {
+        s.watch(signals.as_fd(), SIGNALS)?;
+    }
     if durable {
         s.watch(listener.as_fd(), LISTENER)?;
     }
@@ -656,6 +824,15 @@ fn serve(base: OwnedFd, first: OwnedFd, durable: bool) -> io::Result<()> {
                         s.conns.insert(s.next, c);
                     }
                 }
+            } else if data == SIGNALS {
+                let mut byte = [0u8; 64];
+                while s
+                    .signals
+                    .as_ref()
+                    .is_some_and(|fd| rustix::io::read(fd, &mut byte).is_ok_and(|n| n > 0))
+                {
+                }
+                s.reap();
             } else if data & PIPE != 0 {
                 let (id, i) = ((data & !PIPE) >> 1, (data & 1) as usize);
                 if let Some(j) = s.jobs.get_mut(&id) {
@@ -684,10 +861,57 @@ fn serve(base: OwnedFd, first: OwnedFd, durable: bool) -> io::Result<()> {
 
 type Waiters = HashMap<(u8, String), Vec<oneshot::Sender<u8>>>;
 
+/// A message with two numbers between its byte and its mark (`X`, `E`).
+fn numbers(op: u8, v: u8, a: i32, b: i32, mark: &str) -> Vec<u8> {
+    let mut msg = vec![op, v];
+    msg.extend_from_slice(&a.to_le_bytes());
+    msg.extend_from_slice(&b.to_le_bytes());
+    msg.extend_from_slice(mark.as_bytes());
+    msg
+}
+
+/// The numbers and the mark of a [`numbers`] message.
+fn read_numbers(msg: &[u8]) -> Option<(i32, i32, String)> {
+    let (a, rest) = msg.get(2..)?.split_first_chunk::<4>()?;
+    let (b, mark) = rest.split_first_chunk::<4>()?;
+    Some((
+        i32::from_le_bytes(*a),
+        i32::from_le_bytes(*b),
+        String::from_utf8_lossy(mark).into_owned(),
+    ))
+}
+
+/// How the shell of a job the keeper started ended.
+pub(crate) struct Ended {
+    pub code: i32,
+    pub signal: Option<i32>,
+    /// The keeper had no child left when it collected the shell.
+    pub alone: bool,
+}
+
+/// Why the keeper did not start a job.
+pub(crate) enum Refused {
+    /// Its output has nowhere to go.
+    Output(io::Error),
+    /// The spawn failed.
+    Spawn(io::Error),
+}
+
+/// A job the keeper started.
+pub(crate) struct Kept {
+    pub pid: i32,
+    /// Fails if the keeper ends first.
+    pub exit: oneshot::Receiver<Ended>,
+}
+
 /// What the handle and its reader share.
 struct Link {
     sock: AsyncFd<OwnedFd>,
     waiters: Mutex<Waiters>,
+    /// Who waits for a start's answer.
+    starting: Mutex<HashMap<String, oneshot::Sender<(u8, i32)>>>,
+    /// Who waits for a shell to end.
+    running: Mutex<HashMap<String, oneshot::Sender<Ended>>>,
     dead: AtomicBool,
 }
 
@@ -695,6 +919,14 @@ struct Link {
 pub(crate) struct Launched {
     sock: OwnedFd,
     name: Arc<str>,
+}
+
+/// The one variable of execd's the keeper is started with: the jobs it starts mostly have it
+/// (`crate::kept`).
+fn keep_path(cmd: &mut Command) {
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
 }
 
 /// Start the keeper process: through a parent that exits at once and is waited for here, so the keeper is
@@ -719,6 +951,7 @@ fn spawn_keeper(
         .stdin(Stdio::from(theirs))
         .stdout(Stdio::from(File::from(base)))
         .stderr(Stdio::inherit());
+    keep_path(&mut cmd);
     fault::forward(&mut cmd);
     let run = move || match fault::io(At::KeeperSpawn, Who::Execd, || cmd.spawn())?.wait() {
         // The reaper collected it first: it has ended, which is what was waited for.
@@ -778,7 +1011,8 @@ impl Keeper {
                         .name("execd-keeper".into())
                         .stack_size(256 << 10)
                         .spawn(move || {
-                            if let Err(e) = serve(base, theirs, durable) {
+                            // No ledger (a ledger's keeper is a process): no job is started here.
+                            if let Err(e) = serve(base, theirs, durable, None, Mode::empty()) {
                                 crate::log_warn!("the output keeper failed: {e}");
                             }
                         })
@@ -821,6 +1055,8 @@ impl Keeper {
             link: Arc::new(Link {
                 sock,
                 waiters: Mutex::default(),
+                starting: Mutex::default(),
+                running: Mutex::default(),
                 dead: AtomicBool::new(false),
             }),
             stop: CancellationToken::new(),
@@ -832,6 +1068,30 @@ impl Keeper {
                 while let Ok(Some(n)) = recv_async(&link.sock, &mut msg).await {
                     if n < 2 {
                         continue;
+                    }
+                    match msg[0] {
+                        b'R' => {
+                            crate::proc::orphan_reaped();
+                            continue;
+                        }
+                        op @ (b'X' | b'E') => {
+                            let Some((a, b, mark)) = read_numbers(&msg[..n]) else {
+                                continue;
+                            };
+                            if op == b'X' {
+                                if let Some(tx) = locked(&link.starting).remove(&mark) {
+                                    let _ = tx.send((msg[1], a));
+                                }
+                            } else if let Some(tx) = locked(&link.running).remove(&mark) {
+                                let _ = tx.send(Ended {
+                                    code: a,
+                                    signal: Some(b).filter(|&s| s > 0),
+                                    alone: msg[1] == 1,
+                                });
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
                     let mark = String::from_utf8_lossy(&msg[2..n]).into_owned();
                     let waiting = locked(&link.waiters).remove(&(msg[0], mark));
@@ -846,6 +1106,8 @@ impl Keeper {
             }
             link.dead.store(true, Ordering::SeqCst);
             locked(&link.waiters).clear();
+            locked(&link.starting).clear();
+            locked(&link.running).clear();
             crate::log_warn!("the output keeper ended; the jobs it held lose their output");
             gone(&name);
         });
@@ -887,6 +1149,48 @@ impl Keeper {
         rx.await.ok()
     }
 
+    /// Start the job `mark` as `spec` says, its output copied into `out` and `err` of the spool
+    /// directory `dir`, in the cgroup whose `cgroup.procs` is `procs`. A spawn's error is the one
+    /// this process would have had.
+    pub async fn start(
+        &self,
+        mark: &str,
+        spec: &Spec,
+        [dir, out, err, stdin]: [BorrowedFd<'_>; 4],
+        procs: Option<BorrowedFd<'_>>,
+    ) -> Result<Kept, Refused> {
+        let gone = || io::Error::other("the output keeper ended");
+        let spec = spec.to_file().map_err(Refused::Spawn)?;
+        let (tx, started) = oneshot::channel();
+        let (done, exit) = oneshot::channel();
+        locked(&self.link.starting).insert(mark.to_string(), tx);
+        locked(&self.link.running).insert(mark.to_string(), done);
+        if self.dead() {
+            return Err(Refused::Output(gone()));
+        }
+        let mut msg = vec![b'X'];
+        msg.extend_from_slice(mark.as_bytes());
+        let mut fds = vec![dir, out, err, spec.as_fd(), stdin];
+        fds.extend(procs);
+        let answer = match self.send(&msg, &fds).await {
+            Ok(()) => started.await.map_err(|_| gone()),
+            Err(e) => Err(e),
+        };
+        let refused = match answer {
+            Ok((1, pid)) => return Ok(Kept { pid, exit }),
+            Ok((0, errno)) if errno != 0 => Refused::Spawn(io::Error::from_raw_os_error(errno)),
+            Ok((0, _)) => Refused::Spawn(io::Error::other(
+                "the output keeper could not start the job",
+            )),
+            Ok(_) => Refused::Output(io::Error::other(
+                "the output keeper could not take the job's pipes",
+            )),
+            Err(e) => Refused::Output(e),
+        };
+        locked(&self.link.running).remove(mark);
+        Err(refused)
+    }
+
     /// Give the job `mark` its two pipes, written to be its stdout and stderr, owned by `run_as`:
     /// the keeper copies them into `out` and `err` of the spool directory `dir`.
     pub async fn assign(
@@ -903,13 +1207,7 @@ impl Keeper {
         // `/dev/stderr` is opened through `/proc`, with the pipe's owner and mode: the command's.
         if let Some((uid, gid)) = run_as {
             for w in [&w_out, &w_err] {
-                fault::io(At::KeeperChown, Who::Execd, || {
-                    rustix::fs::fchown(
-                        w,
-                        Some(rustix::fs::Uid::from_raw(uid)),
-                        Some(rustix::fs::Gid::from_raw(gid)),
-                    )
-                })?;
+                chown_pipe(w, uid, gid)?;
             }
         }
         let fds = [
@@ -928,6 +1226,18 @@ impl Keeper {
             Err(_) => Err(io::Error::other("the output keeper did not answer")),
         }
     }
+}
+
+/// `w`, a job's end of one of its pipes, becomes the job's user's.
+fn chown_pipe(w: &OwnedFd, uid: u32, gid: u32) -> io::Result<()> {
+    fault::io(At::KeeperChown, Who::Execd, || {
+        rustix::fs::fchown(
+            w,
+            Some(rustix::fs::Uid::from_raw(uid)),
+            Some(rustix::fs::Gid::from_raw(gid)),
+        )
+    })?;
+    Ok(())
 }
 
 async fn recv_async(sock: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<Option<usize>> {

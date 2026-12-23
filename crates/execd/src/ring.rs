@@ -183,6 +183,18 @@ impl Ring {
         self.before[usize::from(stderr)] != MID
     }
 
+    /// Whether the last byte of stream `stderr` written is not a newline: a line of it is still open. A ring
+    /// recovered from disk that cannot say answers yes; a stream never written, no.
+    pub fn open_line(&self, stderr: bool) -> bool {
+        let s = usize::from(stderr);
+        let tail = ends_of(&self.tail, self.tail_e.as_deref())[s];
+        std::iter::once(tail)
+            .chain(self.ends.iter().rev().map(|e| e[s]))
+            .chain(std::iter::once(self.before[s]))
+            .find(|&e| e != NONE)
+            == Some(MID)
+    }
+
     /// The chunks leave: `ends` of each, then `more`, are what the evicted bytes end with.
     fn fold_ends(&mut self, n: usize, more: [u8; 2]) {
         for e in self.ends.drain(..n).chain(std::iter::once(more)) {

@@ -20,6 +20,8 @@ pub(crate) enum Refused {
     BadKey,
     /// `name` is not 1 to 64 characters of `[0-9a-z_-]`.
     BadName,
+    /// A log cursor used with other filters than the query that gave it.
+    CursorQuery,
     /// `retain_bytes` is outside what a job may keep.
     BadRetain {
         floor: u64,
@@ -79,6 +81,7 @@ impl Refused {
             | Self::BadPty
             | Self::BadKey
             | Self::BadName
+            | Self::CursorQuery
             | Self::BadRetain { .. }
             | Self::BadSignal
             | Self::BadNotify(_)
@@ -111,6 +114,7 @@ impl Refused {
             Self::BadPty => "invalid_pty",
             Self::BadKey => "invalid_idempotency_key",
             Self::BadName => "invalid_job_name",
+            Self::CursorQuery => "cursor_query_mismatch",
             Self::BadRetain { .. } => "invalid_retain_bytes",
             Self::RetainOver { .. } => "retain_over_budget",
             Self::NameTaken => "name_taken",
@@ -145,6 +149,9 @@ impl Refused {
             Self::BadPty => "pty: cols and rows are integers from 1 to 1024".into(),
             Self::BadKey => "bad idempotency key".into(),
             Self::BadName => "bad job name: 1 to 64 characters of [0-9a-z_-]".into(),
+            Self::CursorQuery => {
+                "the cursor was made by a different query: start again without it".into()
+            }
             Self::BadRetain { floor, cap } => {
                 format!("retain_bytes: an integer from {floor} to {cap}")
             }
@@ -222,6 +229,7 @@ impl Refused {
                 json!({ "error": error, "written": written })
             }
             Self::KeyConflict => json!({ "error": error, "code": "key_conflict" }),
+            Self::CursorQuery => json!({ "error": error, "code": self.code() }),
             _ => json!({ "error": error }),
         }
     }
@@ -271,6 +279,11 @@ mod tests {
                 r#"{"error":"pty: cols and rows are integers from 1 to 1024"}"#,
             ),
             (Refused::BadKey, 400, r#"{"error":"bad idempotency key"}"#),
+            (
+                Refused::CursorQuery,
+                400,
+                r#"{"code":"cursor_query_mismatch","error":"the cursor was made by a different query: start again without it"}"#,
+            ),
             (
                 Refused::BadName,
                 400,
