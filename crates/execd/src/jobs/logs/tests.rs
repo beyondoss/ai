@@ -1250,16 +1250,31 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     }
     let base = locked(&cell).out_base;
     assert!(base > 6, "the ring did not lap the scan: base {base}");
-    let (tx, _rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
     let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = r.round(&mut out).await;
+    // Whether the scan's segment is still held, lapped as it is, is up to the other outputs read in this
+    // process: what the round gave from it is not lost, and the gap is the rest.
+    let _ = out.hand(false).await;
+    let mut given = 0;
+    while let Ok(batch) = rx.try_recv() {
+        for entry in batch.split(|&b| b == b'\n').filter(|e| !e.is_empty()) {
+            let entry: Value = serde_json::from_slice(entry).unwrap();
+            if entry["type"] == "line" {
+                assert_eq!(entry["line"], "first", "{entry}");
+                given += 6;
+            }
+        }
+    }
+    assert!(given <= 6, "a line given twice");
     r.tail_done();
     let cursor = r.cursor();
     let (next, _) = read_once(&ctx, Some(cursor), Some(1), None).await;
     let gap = next.iter().find(|v| v["type"] == "gap");
     // The dropped bytes and the fragment of the line cut at the edge: lines of 64 bytes after 6.
     let whole = 6 + (base - 6).div_ceil(64) * 64;
-    assert_eq!(gap.expect("no gap")["bytes"], whole, "{next:?}");
+    let bytes = gap.expect("no gap")["bytes"].as_u64().unwrap();
+    assert_eq!(given + bytes, whole, "{given} given: {next:?}");
 }
 
 /// P5, P3: a log that has dropped output, paged back to its start: every line held once, and one gap with

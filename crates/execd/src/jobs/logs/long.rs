@@ -5,6 +5,7 @@ use super::super::output::{self, Guard};
 use super::super::*;
 use super::lines::{PART_MAX, pieces};
 use super::source::{CHUNK, bounds};
+use bytes::BytesMut;
 use execd_jobs::logs::{LINE_MAX, LineIs, item_time, line_is};
 use logs_query::summarize;
 use tokio::sync::Mutex;
@@ -95,7 +96,8 @@ pub(super) async fn judge(
             }
             output::Upto::of(&j)
         };
-        let Some((guard, Ok(window))) = output::read_checked(out, upto, at, CHUNK, false).await
+        let Some((guard, Ok(window))) =
+            output::read_checked(out, upto, at, CHUNK, false, BytesMut::new()).await
         else {
             return Err(());
         };

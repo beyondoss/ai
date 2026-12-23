@@ -1,7 +1,7 @@
 //! Lines from bytes: a log read, cut by stream and at newlines into lines and parts of lines.
 
 use super::super::*;
-use bytes::Buf;
+use bytes::{Buf, BytesMut};
 use execd_jobs::logs::part_end;
 
 use super::long::Said;
@@ -178,11 +178,11 @@ pub(super) fn emit_parts(
 /// The pieces of a log read by stream: `(stream, offset, bytes)` in offset order.
 pub(super) fn pieces(
     from: u64,
-    data: Vec<u8>,
+    data: BytesMut,
     ranges: &[(u64, u64)],
     mut f: impl FnMut(usize, u64, Bytes),
 ) {
-    let chunk = Bytes::from(data);
+    let chunk = data.freeze();
     let end = from + chunk.len() as u64;
     let (mut pos, mut ri) = (from, 0);
     while pos < end {

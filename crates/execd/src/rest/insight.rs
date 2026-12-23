@@ -40,7 +40,7 @@ const ESCAPED: usize = 6;
 const AROUND: usize = 8 << 10;
 /// The most a field list can be: every field, its name and its commonest values as long as they may be.
 const FIELDS_MOST: usize =
-    AROUND + MAX_FIELDS * (ESCAPED * VALUE_BYTES + 128 + TOP * (ESCAPED * VALUE_BYTES + 40));
+    AROUND + MAX_FIELDS * (ESCAPED * VALUE_BYTES + 128 + TOP * (ESCAPED * VALUE_BYTES + 48));
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     let line = http::Line::new("job", "true");
@@ -56,8 +56,8 @@ pub(crate) async fn serve(call: Call, op: Op) -> Resp {
 /// What a read's lines are counted into. An enum, not a type parameter of the sink: each sink type is a copy of
 /// the whole reader in the binary.
 enum Counts {
-    Fields(FieldCatalog),
-    Chart(Aggregator),
+    Fields(Box<FieldCatalog>),
+    Chart(Box<Aggregator>),
 }
 
 impl Counts {
@@ -91,7 +91,7 @@ pub(super) struct Tally {
     /// The time of the newest line counted, and of the newest output dropped before it could be: 0 for none.
     until: u64,
     reaches_from: u64,
-    /// The room its answer holds ([`held`]), here so that it is held while the reader's task runs.
+    /// The place its count holds ([`held`]), here so that it is held while the reader's task runs.
     room: Option<held::Room>,
     /// Line bytes since the last hand.
     pending: usize,
@@ -194,15 +194,11 @@ async fn count(
     call: &Call,
     query: LogsQuery,
     into: Counts,
-    most: usize,
 ) -> Result<(Counts, Counted, held::Room), ApiError> {
     let mut reader = reader(call, query)?;
-    // A count takes the searches' turn, so it takes their room as a search does.
-    let room = held::room(
-        u32::try_from(most.div_ceil(1 << 10)).unwrap_or(u32::MAX),
-        true,
-    )
-    .await?;
+    // The one count's place, held until the answer is made. Its room it takes when it has counted ([`take`]):
+    // nothing of the answer exists before.
+    let place = held::counting().await?;
     reader.count(TURNS);
     let sink = gather(reader, false, |caller| {
         Gathered::Count(Box::new(Tally {
@@ -215,7 +211,7 @@ async fn count(
             unread: 0,
             until: 0,
             reaches_from: 0,
-            room: Some(room),
+            room: Some(place),
             pending: 0,
             failed: None,
         }))
@@ -252,6 +248,13 @@ async fn count(
     Ok((tally.into, counted, room))
 }
 
+/// The room of an answer of at most `most` bytes, taken when what was counted has been made into its result, which
+/// is small: a count that waits holds that, not what it counted with.
+async fn take(room: &mut held::Room, most: usize) -> Result<(), ApiError> {
+    room.take(u32::try_from(most.div_ceil(1 << 10)).unwrap_or(u32::MAX))
+        .await
+}
+
 async fn fields(call: &Call) -> Result<Resp, ApiError> {
     let raw = call.parts.uri.query().map(form_query);
     let (q, names) = Query::parse_repeating(
@@ -281,19 +284,28 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
         cursor: text("cursor"),
         ..LogsQuery::default()
     };
-    let into = Counts::Fields(FieldCatalog::default());
-    let (into, counted, room) = count(call, query, into, FIELDS_MOST).await?;
-    let mut doc = match into {
-        Counts::Fields(catalog) => fields_doc(catalog.finish()),
-        Counts::Chart(_) => Map::new(),
+    let into = Counts::Fields(Box::default());
+    let (into, counted, mut room) = count(call, query, into).await?;
+    let found = match into {
+        Counts::Fields(catalog) => Some(catalog.finish()),
+        Counts::Chart(_) => None,
     };
+    take(&mut room, FIELDS_MOST).await?;
+    let mut doc = found.map(fields_doc).unwrap_or_default();
     counted.say(&mut doc);
-    Ok(answer(call, doc, room))
+    answer(call, doc, room).await
 }
 
 /// The document, holding of `room` what it takes until it has left.
-fn answer(call: &Call, doc: Map<String, Value>, room: held::Room) -> Resp {
-    held::send(call, Value::Object(doc).to_string().into_bytes(), 0, room)
+async fn answer(
+    call: &Call,
+    doc: Map<String, Value>,
+    mut room: held::Room,
+) -> Result<Resp, ApiError> {
+    let body = Value::Object(doc).to_string().into_bytes();
+    // The room was taken for the most the lists can be. The cursor names runs, and has no such most.
+    room.cover(body.len()).await?;
+    Ok(held::send(call, body, 0, room))
 }
 
 /// The most a chart of at most `groups` groups over `buckets` buckets can be.
@@ -443,14 +455,19 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
         cursor,
         ..LogsQuery::default()
     };
-    let (into, mut counted, room) = count(&call, query, Counts::Chart(aggregator), most).await?;
+    let (into, mut counted, mut room) =
+        count(&call, query, Counts::Chart(Box::new(aggregator))).await?;
     counted.rest = counted.rest.map(|c| format!("{window}{c}"));
-    let mut doc = match into {
-        Counts::Chart(a) => chart_doc(a.finish(), start_ms, end_ms),
-        Counts::Fields(_) => Map::new(),
+    let found = match into {
+        Counts::Chart(a) => Some(a.finish()),
+        Counts::Fields(_) => None,
     };
+    take(&mut room, most).await?;
+    let mut doc = found
+        .map(|chart| chart_doc(chart, start_ms, end_ms))
+        .unwrap_or_default();
     counted.say(&mut doc);
-    Ok(answer(&call, doc, room))
+    answer(&call, doc, room).await
 }
 
 /// A count as the history API writes it: a whole number has no fraction.

@@ -109,6 +109,8 @@ pub struct Reader {
     /// The one block the kernel is shown.
     blocks: Vec<Block>,
     pieces: Vec<Piece>,
+    /// `(number, first text offset)` of the segments whose headers the last cursor read.
+    starts: Vec<(u64, u64)>,
 }
 
 /// The log's directory, and its path for a director to know it by.
@@ -132,7 +134,12 @@ pub struct Log<'r> {
     /// An ended job's last offset, from its ledger row.
     ended: Option<u64>,
     torn: bool,
+    /// The segment a read begins in, where it is known without a search ([`Reader::below`]).
+    begin: Option<u64>,
 }
+
+/// How many headers [`Reader::below`] reads to find a segment before a listing is the cheaper way.
+const STEPS_DOWN: usize = 4;
 
 /// The segment a cursor is in.
 struct Segment {
@@ -459,6 +466,7 @@ impl Reader {
             newest: found.newest,
             ended,
             torn: found.torn,
+            begin: None,
         })
     }
 
@@ -487,6 +495,7 @@ impl Reader {
                         newest: Some((hint.number, Arc::new(file))),
                         ended: None,
                         torn: false,
+                        begin: None,
                     });
                 }
             }
@@ -508,7 +517,68 @@ impl Reader {
             newest: Some((held.number, held.file.clone())),
             ended: None,
             torn: false,
+            begin: None,
         }
+    }
+
+    /// A read of `reach` bytes from `off` in the segments below one already seen, `starts` being those seen:
+    /// they are written no more, so nothing is listed. `None`: it takes a listing, which also says what is
+    /// gone. What it reads to find the segment is added to `starts`.
+    pub(crate) fn below<'r>(
+        &'r mut self,
+        dir: &Path,
+        starts: &mut Vec<(u64, u64)>,
+        off: u64,
+        reach: u64,
+    ) -> io::Result<Option<Log<'r>>> {
+        if cfg!(feature = "mut_log_lists_each_read") {
+            return Ok(None);
+        }
+        let Some(end) = off.checked_add(reach) else {
+            return Ok(None);
+        };
+        // The last segment the read may reach, and the lowest known to begin past `off`.
+        let past = |from: u64| starts.iter().filter(|s| s.1 > from).map(|s| s.0).min();
+        let (Some(last), Some(mut at)) = (past(end), past(off)) else {
+            return Ok(None);
+        };
+        let opened = fault::io(At::LogList, Who::Path(dir), || {
+            rustix::fs::open(
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        });
+        let Ok(fd) = opened else { return Ok(None) };
+        let log = LogDir::on(fd, dir);
+        for _ in 0..STEPS_DOWN {
+            let Some(number) = at.checked_sub(1) else {
+                break;
+            };
+            at = number;
+            let first = match starts.iter().find(|s| s.0 == number) {
+                Some(s) => s.1,
+                None => match log.head(number)? {
+                    Some(h) => {
+                        starts.push((number, h.off));
+                        h.off
+                    }
+                    None => break,
+                },
+            };
+            if first <= off {
+                return Ok(Some(Log {
+                    reader: self,
+                    dir: Some(log),
+                    range: Some((number, last)),
+                    newest: None,
+                    ended: None,
+                    torn: false,
+                    begin: Some(number),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Bytes this reader holds.
@@ -517,6 +587,7 @@ impl Reader {
             + self.recs.capacity() * size_of::<Rec>()
             + self.blocks.iter().map(|b| b.recs.capacity()).sum::<usize>() * size_of::<Look>()
             + self.pieces.capacity() * size_of::<Piece>()
+            + self.starts.capacity() * size_of::<(u64, u64)>()
     }
 }
 
@@ -534,7 +605,10 @@ impl Log<'_> {
             Some((_, hi)) if from.at.is_some_and(|h| h.number == hi && h.off <= from.off) => {
                 (hi, hi)
             }
-            Some((lo, hi)) => (self.last_before(lo, hi, |h| h.off <= from.off), hi),
+            Some((lo, hi)) => match self.begin {
+                Some(n) => (n, hi),
+                None => (self.last_before(lo, hi, |h| h.off <= from.off), hi),
+            },
             None => (1, 0),
         };
         let mut cursor = self.cursor(next, hi, from);
@@ -578,6 +652,7 @@ impl Log<'_> {
             });
         }
         self.reader.pieces.clear();
+        self.reader.starts.clear();
         Cursor {
             reader: self.reader,
             dir: self.dir.as_ref(),
@@ -723,6 +798,15 @@ impl Log<'_> {
 
 impl Cursor<'_> {
     /// The last segment this read opened that is not the newest ([`Log::newest_held`]), to hold on to.
+    /// The segments whose headers it read, added to `into`, each once.
+    pub(crate) fn add_starts(&self, into: &mut Vec<(u64, u64)>) {
+        for s in &self.reader.starts {
+            if !into.iter().any(|k| k.0 == s.0) {
+                into.push(*s);
+            }
+        }
+    }
+
     pub(crate) fn older_held(&mut self) -> Option<Held> {
         self.older.take()
     }
@@ -883,6 +967,7 @@ impl Cursor<'_> {
         }
         match format::judge_header(&self.reader.buf[..seg.filled], number) {
             Some(head) => {
+                self.reader.starts.push((number, head.off));
                 (seg.base, seg.off, seg.mid) = (head.base, head.off, head.mid);
                 seg.start = HEADER;
                 self.seg = Some(seg);

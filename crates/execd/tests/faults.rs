@@ -1267,8 +1267,10 @@ async fn the_bytes_before_a_bad_segment_are_served_and_then_the_read_is_refused(
     let started = start_job(&e, "w", "seq 1 60000").await;
     assert_eq!(started.status, 200);
     let mark = started.json()["mark"].as_str().unwrap().to_string();
+    // By the list, which reads no output: an execd that has read the segment holds it open, and the file it
+    // holds stays good whatever its name is given to.
     until("the job to end", || async {
-        read(&e, "w", 0).await.state == "ended"
+        call(&e, job_op(json!({ "op": "list" }))).await.json()["jobs"][0]["state"] == "ended"
     })
     .await;
     let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
