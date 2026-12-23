@@ -1,6 +1,7 @@
 //! What the merge queue runs, and the sweep it shares with the command line.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,30 +42,39 @@ pub async fn sweep(c: &Campaign, shard: (usize, usize)) -> std::io::Result<(i32,
     let total = plans.len();
     println!("sweep shard {}/{}: {total} plans", shard.0, shard.1);
     let swept = Instant::now();
-    let mut left = plans;
     // A point of work that goes on after the answer is there on one run and not the next: a
-    // combination that was not run is tried again.
-    for _ in 0..TRIES {
-        let mut plans = left.into_iter();
-        let mut again = Vec::new();
-        c.each(
-            |_| plans.next(),
-            |ran| {
-                let missed = ran.result.is_err()
-                    || ran.result.as_ref().is_ok_and(|(o, _)| {
-                        !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
-                    });
-                if missed {
-                    again.push((ran.name.clone(), ran.plan.clone()));
+    // combination that was not run is tried again, [`TRIES`] times in all. Back into the same pool,
+    // not in a round of its own: each round ended on its slowest run, which was most of the sweep's
+    // time.
+    let queue: RefCell<VecDeque<(String, Plan)>> = RefCell::new(plans.into());
+    let runs: RefCell<BTreeMap<String, u32>> = RefCell::new(BTreeMap::new());
+    let mut left = Vec::new();
+    c.each(
+        |_| {
+            let next = queue.borrow_mut().pop_front();
+            if let Some((name, _)) = &next {
+                *runs.borrow_mut().entry(name.clone()).or_default() += 1;
+            }
+            next
+        },
+        |ran| {
+            let missed = ran.result.is_err()
+                || ran.result.as_ref().is_ok_and(|(o, _)| {
+                    !o.notes.unreached.is_empty() || !o.notes.not_applied.is_empty()
+                });
+            tally.take(c, &ran);
+            if missed {
+                if runs.borrow().get(&ran.name).is_some_and(|n| *n < TRIES) {
+                    queue.borrow_mut().push_back((ran.name, ran.plan));
+                } else {
+                    left.push(ran.name);
                 }
-                tally.take(c, &ran);
-                false
-            },
-        )
-        .await;
-        left = again;
-    }
-    let mut not_run: Vec<String> = left.into_iter().map(|(name, _)| name).collect();
+            }
+            false
+        },
+    )
+    .await;
+    let mut not_run = left;
     tally.report(swept.elapsed());
     let never = campaign::never_reached(&reach);
     not_run.sort();
