@@ -486,21 +486,20 @@ fn read_held(
             from: offset,
             ..Window::default()
         };
-        let whole = gather(
-            &mut cursor,
-            upto,
-            max,
-            whole_records,
-            &mut w,
-            &mut Vec::new(),
-        )
-        .ok()?;
+        let mut passed = Vec::new();
+        let whole = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed).ok()?;
         // Short: the segment ends here, or a gap, or a disk read is owed. The long way says which.
         let least = if whole_records { max / 2 } else { max };
         if w.from != offset || w.data.len() < least {
             return None;
         }
         *place = whole.then(|| cursor.place());
+        // Where this read ended is where the next begins: without it every read on the runtime starts over from
+        // the last record a thread's read kept.
+        if !cfg!(feature = "mut_log_held_notes_nothing") {
+            let mut warm = locked(&at.warm);
+            passed.into_iter().for_each(|h| warm.note(h));
+        }
         Some(w)
     })
 }

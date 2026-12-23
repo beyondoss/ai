@@ -446,8 +446,10 @@ fn read_bytes(pid: u32) -> u64 {
 }
 
 /// A search that finds nothing goes through the output twice, back for where to begin and forward, and reads each
-/// record once each way. `mut_log_windows_split`: a record cut by a chunk's end is read again.
-/// `mut_log_places_lowest`: going back, a segment is walked from its start for every chunk.
+/// record about once each way: beyond that, only the walk from a segment's start to where each step back begins.
+/// `mut_log_windows_split`: a record cut by a chunk's end is read again. `mut_log_places_lowest`: going back, a
+/// segment is walked from its start for every chunk. `mut_log_held_notes_nothing`: a read on the runtime starts over
+/// from the last record a thread's read kept.
 #[tokio::test]
 async fn a_search_reads_a_record_once_each_way() {
     let execd = Execd::start(&[], &[]);
@@ -461,5 +463,5 @@ async fn a_search_reads_a_record_once_each_way() {
         .await;
     assert_eq!(r.status, 200, "{}", r.json());
     let read = (read_bytes(execd.pid()) - before) >> 10;
-    assert!(read < (kib as u64) * 9 / 4, "{read} KiB read of {kib}");
+    assert!(read < (kib as u64) * 5 / 2, "{read} KiB read of {kib}");
 }
