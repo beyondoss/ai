@@ -6,7 +6,7 @@
 //! (`jobs::recover`).
 //!
 //! **A file of the table, and a log of the changes since it.** `execd-jobs.json` is the table as one
-//! file: `{"version":1,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
+//! file: `{"version":VERSION,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
 //! new one, never half of one. `execd-jobs.log` is what has happened to it since: one framed record per
 //! change of a job's life, each the job's whole row (or the fact that its row is gone), a length and a
 //! checksum in front of it so a record cut short by a crash is dropped instead of believed. A life
@@ -70,7 +70,7 @@ const FILE: &str = "execd-jobs.json";
 const LOG: &str = "execd-jobs.log";
 /// What a table that does not parse, and its log, are renamed with.
 const ASIDE: &str = ".unreadable";
-const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 2;
 /// [`LOG`]'s own format: its header and its framing.
 const LOG_VERSION: u32 = 1;
 /// The most a record may claim to be. A row of a full table is ~350 bytes and the longest argv is

@@ -69,6 +69,12 @@ mod watch;
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
 };
+/// The version of the jobs ledger this execd reads, for a test that writes one.
+#[doc(hidden)]
+pub mod __ledger {
+    pub const VERSION: u32 = crate::ledger::VERSION;
+}
+
 /// The table of test points (`fault/table.rs`), for the tests and the simulation that direct them.
 #[doc(hidden)]
 pub mod __points {
