@@ -470,6 +470,16 @@ fn answers(op: &Op, answer: &Answer) -> bool {
 pub fn judge(history: &History) -> Verdict {
     let mut v = Verdict::default();
     let ix = Index::new(history, &mut v);
+    // A ledger that does not parse says nothing of any job: all that is left to promise is that no output is
+    // deleted for it.
+    if history
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Fault(Fault::DamageLedger)))
+    {
+        p10_damaged_ledger(&ix, &mut v);
+        return v;
+    }
     p1_supervised(&ix, &mut v);
     p2_stop_kills(&ix, &mut v);
     p3_output(&ix, &mut v);
@@ -489,6 +499,26 @@ pub fn judge(history: &History) -> Verdict {
     p11_retire(&ix, &mut v);
     p12_order(&ix, &mut v);
     v
+}
+
+/// P10, after a damaged ledger: every spool is still on disk.
+fn p10_damaged_ledger(ix: &Index<'_>, v: &mut Verdict) {
+    let mut looked = false;
+    for (at, w) in &ix.seen {
+        if let Witness::Spools { lost } = w {
+            looked = true;
+            if !lost.is_empty() {
+                v.accuse(
+                    Promise::P10,
+                    vec![*at],
+                    format!("a damaged ledger deleted {lost:?}"),
+                );
+            }
+        }
+    }
+    if !looked {
+        v.not_judged.insert(Promise::P10);
+    }
 }
 
 /// P1: after calm, a job with processes is listed running, and one with none is not.
@@ -627,6 +657,8 @@ fn served_right(
 ) {
     // What an answer said was gone, `[from, to)`, and where it said so: eviction and loss give nothing back.
     let mut gone: Vec<(u64, u64, usize)> = Vec::new();
+    // Where the output ended, once an answer has said it is done: it never moves.
+    let mut ended: Option<(u64, usize)> = None;
     // Every byte served, by offset, with the answer that first served it.
     let mut served: BTreeMap<u64, (u8, bool, usize)> = BTreeMap::new();
     for c in ix.calls.iter().filter(|c| span.contains(&c.sent)) {
@@ -686,10 +718,20 @@ fn served_right(
                 offset += 1;
             }
         }
-        // A finished command's output ends where its record does: short is a loss no gap names.
-        // An answer that starts past what was asked and holds nothing is a gap, declared.
+        // An answer of nothing from where it was asked says no end.
+        if *done && !(from == asked && chunks.is_empty()) {
+            let (end, first) = *ended.get_or_insert((offset, at));
+            if end != offset {
+                v.accuse(
+                    Promise::P3,
+                    vec![first, at],
+                    format!("{run}: output was said to end at {end}, and then at {offset}"),
+                );
+            }
+        }
+        // A finished command's output ends where its record does: short is a loss no gap names, and a gap to
+        // an end short of it is an end told on a guess.
         if *done
-            && !(from > asked && chunks.is_empty())
             && let Some(exit) = finished
             && offset != total
             && !(offset < total

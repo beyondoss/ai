@@ -1342,6 +1342,18 @@ impl Director<'_> {
                         self.events.push(Event::Fault(fault.clone()));
                         self.end(Signal::SIGKILL).await?;
                     }
+                    Fault::DamageLedger => {
+                        self.events.push(Event::Fault(fault.clone()));
+                        self.end(Signal::SIGKILL).await?;
+                        let before = self.machine.spools();
+                        self.machine.damage_ledger()?;
+                        self.boot().await?;
+                        // Up: what a start deletes of spools it has deleted by now.
+                        let now = self.machine.spools();
+                        self.saw(Witness::Spools {
+                            lost: before.difference(&now).cloned().collect(),
+                        });
+                    }
                     Fault::RestartExecd => {
                         self.events.push(Event::Fault(fault.clone()));
                         // What is held would keep the server from stopping.

@@ -160,6 +160,35 @@ impl Machine {
         self.record()
     }
 
+    /// Every job's spool directory, by its path under the jobs directory.
+    pub fn spools(&self) -> BTreeSet<String> {
+        let jobs = self.disk().join("jobs");
+        let mut out = BTreeSet::new();
+        for server in fs::read_dir(&jobs).into_iter().flatten().flatten() {
+            for job in fs::read_dir(server.path()).into_iter().flatten().flatten() {
+                if job.path().join("log").is_dir() {
+                    out.insert(format!(
+                        "{}/{}",
+                        server.file_name().to_string_lossy(),
+                        job.file_name().to_string_lossy()
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Overwrite every file of execd's state directory with what parses as nothing.
+    pub fn damage_ledger(&self) -> io::Result<()> {
+        for e in fs::read_dir(self.disk().join("state"))? {
+            let path = e?.path();
+            if path.is_file() {
+                fs::write(path, b"\0not a ledger\n")?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every process of this run but the director: its pid and environment.
     pub fn processes(&self) -> Vec<(u32, BTreeMap<String, String>)> {
         let marker = format!("{RUN}={}", self.sim);

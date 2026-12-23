@@ -276,6 +276,8 @@ pub struct Chunk {
 pub enum Fault {
     KillExecd,
     RestartExecd,
+    /// execd is killed, its ledger's files are overwritten with what does not parse, and it is started again.
+    DamageLedger,
     /// Stopped and continued, as a sleeping machine.
     PauseExecd {
         ms: u64,
@@ -332,6 +334,8 @@ pub enum PointFault {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Witness {
+    /// After a damaged ledger and the start that followed: the spools that were there before and are not now.
+    Spools { lost: Vec<String> },
     /// The command of `run` began, as process `pid`: once per spawn.
     Ran { run: String, pid: u32 },
     /// The command's own record of what it writes, made before the write, in order per stream.
