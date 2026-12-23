@@ -509,11 +509,19 @@ async fn a_sigterm_to_execd_ends_every_job_even_with_a_ledger() {
 /// How long it took to exit.
 fn term(execd: &mut Execd, patience: Duration) -> Duration {
     let t = Instant::now();
+    signal_term(execd);
+    exited(execd, t, patience)
+}
+
+fn signal_term(execd: &Execd) {
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
         nix::sys::signal::Signal::SIGTERM,
     )
     .unwrap();
+}
+
+fn exited(execd: &mut Execd, t: Instant, patience: Duration) -> Duration {
     while execd.child.try_wait().unwrap().is_none() {
         if t.elapsed() >= patience {
             crash(execd);
@@ -689,6 +697,82 @@ async fn a_stop_cut_off_by_a_kill_leaves_no_job_running() {
     let rows = listed["jobs"].as_array().unwrap();
     assert_eq!(rows.len(), 8, "{listed}");
     assert!(rows.iter().all(|j| j["state"] == "ended"), "{listed}");
+}
+
+/// S6, a start held past its admission while execd is told to stop: its row is one the stop sees, so whatever
+/// becomes of it, no job runs after and the next execd adopts none.
+#[tokio::test]
+async fn a_start_under_way_at_a_stop_leaves_nothing_running() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [
+        ("EXECD_STATE_DIR", s.to_str().unwrap()),
+        ("EXECD_WORKER_THREADS", "4"),
+    ];
+    let points = Points::new();
+    let mut first = Execd::start(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    points.hold("start.reserved");
+    let body = json!({
+        "command": "sh", "args": ["-c", "sleep 61.5"],
+        "job": { "op": "start", "scope": "s", "id": "late", "hold": false },
+    });
+    tokio::spawn(async move { try_post(a1, &[], &body).await });
+    points.reached("start.reserved", 1).await;
+    let t = Instant::now();
+    signal_term(&first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    points.release("start.reserved");
+    assert!(exited(&mut first, t, Duration::from_secs(5)) < Duration::from_secs(5));
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    assert!(state_of(a2, "late").await.is_none_or(|j| j.0 == "ended"));
+    let left = std::process::Command::new("pgrep")
+        .args(["-f", "^sleep 61[.]5$"])
+        .status()
+        .unwrap();
+    assert!(!left.success(), "the start's process runs on");
+}
+
+/// S6, a job's cgroup that will not be removed and a `rmdir` that is slow to say so: the stop still ends by its
+/// deadline, the job recorded. Needs root for the cgroup (as `tests/job_fence.rs`). Red on a stop that waits for
+/// the removal without a bound.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_cgroup_that_stays() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [
+        ("EXECD_STATE_DIR", s.to_str().unwrap()),
+        ("EXECD_WORKER_THREADS", "4"),
+    ];
+    let points = Points::new();
+    let mut first = Execd::start_as_root(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    // A child cgroup of the job's own: its `rmdir` is refused for as long as the child is there.
+    let script =
+        "d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir $d/x && echo $d; exec sleep 300";
+    start_named(a1, "j", "n", script, false).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let dir = loop {
+        if let Some(d) = lines(&logs(a1).await, "n").first() {
+            break d.to_string();
+        }
+        assert!(Instant::now() < deadline, "no cgroup: the job is unfenced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    points.slow("cgroup.rmdir", Duration::from_secs(1));
+    let took = term(&mut first, Duration::from_secs(8));
+    let _ = std::process::Command::new("sudo")
+        .args(["-n", "rmdir", &format!("{dir}/x"), &dir])
+        .status();
+    assert!(took < Duration::from_secs(5), "SIGKILLed: {took:?}");
+    // As root too: the ledger is root's.
+    let second = Execd::start_as_root(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    assert_eq!(
+        state_of(a2, "j").await.unwrap(),
+        ("ended".into(), json!(143))
+    );
 }
 
 /// X1, X2: a client that resumes through `read` at its offset sees no gap across a crash of execd:

@@ -1428,8 +1428,12 @@ async fn await_ended(ctx: &Ctx, cell: &JobCell, bound: Duration) -> bool {
 }
 
 /// A stop of execd: end every job that has not ended (`SIGTERM`, `SIGKILL` after `grace`), as a
-/// `wipe` of every scope does.
-pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration, by: tokio::time::Instant) -> usize {
+/// `wipe` of every scope does. The marks of the groups it ended: their cgroups are still there, for [`release_stopped`].
+pub(crate) async fn stop_all(
+    ctx: &Arc<Ctx>,
+    grace: Duration,
+    by: tokio::time::Instant,
+) -> Vec<String> {
     let cells = locked(&ctx.jobs.map).all();
     let mut owed = Vec::new();
     let mut targets: Vec<(proc::Pg, String)> = cells
@@ -1467,10 +1471,23 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration, by: tokio::time::I
     for (g, _) in &targets {
         ctx.groups.remove(*g);
     }
-    // The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here).
-    fence::release_all(targets.iter().map(|(_, m)| m.as_str()));
-    fence::removed().await;
-    targets.len()
+    targets.into_iter().map(|(_, mark)| mark).collect()
+}
+
+/// The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here). Last in the
+/// stop, and off the runtime, so that a `rmdir` that does not return holds up nothing the ledger needs. What is
+/// not removed by `by` is found by the next start's sweep.
+pub(crate) async fn release_stopped(marks: Vec<String>, by: tokio::time::Instant) {
+    let gone = async {
+        proc::off_runtime(move || fence::release_all(marks.iter().map(String::as_str))).await;
+        fence::removed().await;
+    };
+    let _ = tokio::time::timeout_at(at_least_once(by), gone).await;
+}
+
+/// `by`, or long enough from now for a step that must be tried even when the stop is already late.
+fn at_least_once(by: tokio::time::Instant) -> tokio::time::Instant {
+    by.max(tokio::time::Instant::now() + STOP_LATE_WAIT)
 }
 
 /// S6, after [`stop_all`] and the groups' kill: the ledger keeps every job, so its end and output are read after the
@@ -1485,7 +1502,8 @@ pub(crate) async fn record_stopped(ctx: &Arc<Ctx>, by: tokio::time::Instant) {
     let cells = locked(&ctx.jobs.map).all();
     let ends_by = by - STOP_SYNC_WAIT;
     wait_every(&cells, ends_by, |j| j.k.ended()).await;
-    let _ = tokio::time::timeout_at(by, ctx.save_jobs()).await;
+    // The rows say `halted` from here: written even when the stop is already late. An append, no `fsync`.
+    let _ = tokio::time::timeout_at(at_least_once(by), ctx.save_jobs()).await;
     wait_every(&cells, by - STOP_WRITE_WAIT, |j| j.k.ended() && !j.unsynced).await;
     let wrote = tokio::time::timeout_at(by, ctx.claim_jobs()).await;
     if !matches!(wrote, Ok(Persist::Durable)) {
@@ -1513,6 +1531,9 @@ async fn wait_every(
 const STOP_SYNC_WAIT: Duration = Duration::from_millis(2000);
 /// Of it, what is kept for the ledger's synced write.
 const STOP_WRITE_WAIT: Duration = Duration::from_millis(500);
+
+/// What a late step of a stop still gets ([`at_least_once`]).
+const STOP_LATE_WAIT: Duration = Duration::from_millis(250);
 
 /// Fuzz seam: whether `job` is a well-formed job operation (and its `notify`, if it has one, passes
 /// the grammar). Never panics.

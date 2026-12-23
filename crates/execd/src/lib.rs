@@ -845,9 +845,9 @@ impl Handle {
         let ended = if stop == job_kernel::Stop::Term {
             jobs::stop_all(&self.ctx, JOB_STOP_GRACE, by).await
         } else {
-            0
+            Vec::new()
         };
-        let killed = ended + self.ctx.groups.shutdown(stop);
+        let killed = ended.len() + self.ctx.groups.shutdown(stop);
         let record = self
             .ctx
             .groups
@@ -857,6 +857,9 @@ impl Handle {
             jobs::record_stopped(&self.ctx, by).await;
         } else {
             self.ctx.save_jobs().await;
+        }
+        if stop == job_kernel::Stop::Term {
+            jobs::release_stopped(ended, by).await;
         }
         self.ctx.spool.clean();
         self.reaper.cancel();

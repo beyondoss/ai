@@ -1695,7 +1695,13 @@ its output synced as at any end, and its row, its name's mark and its output fil
 
 The whole stop has one deadline, `STOP_DEADLINE` (3.5 s), under the 5 s a sandbox's supervisor gives before `SIGKILL`
 (`jobs::record_stopped`). In order, cheapest first: the ends the supervisors see are appended to the ledger, which waits for
-no `fsync`; then each output's sync, then the ledger whole and synced. Cut off at any moment, the ledger is one the next
+no `fsync` and is tried even when the deadline has passed; then the wait for each output's sync, then the ledger whole and
+synced; last, the jobs' cgroups are removed (`jobs::release_stopped`, what is left is the next start's to sweep).
+
+Who syncs: an output only by its job's supervisor, as at any end (`jobs::settle`: the job's spool files, journal and ring
+chunks, then its row as ended); the stop waits for those and syncs only the ledger. A supervisor that is late leaves a row
+that does not say ended. Its output is what the spool and the pipes' keeper hold: the next execd reads it to the end and
+syncs it, and bytes that nothing holds any more are served as a gap (`lost`), never silently missing. Cut off at any moment, the ledger is one the next
 start reads: every row written after the kills is marked `halted`, and the next execd adopts none of them, on any boot, so it
 signals no reused pid (`execd_jobs::alive_in_boot`). A job whose end is not in its row is lost (`-1`), never running. A row
 whose output was not synced in time says so as at any end ("What a machine crash keeps"): the same boot keeps its status, another
