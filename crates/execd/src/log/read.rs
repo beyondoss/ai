@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
-use execd_log::{Block, LISTINGS, Listed, Look, Piece};
+use execd_log::{Block, LISTINGS, Listed, Look, Newest, Piece, Step};
 use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::Errno;
 
@@ -248,10 +248,27 @@ impl LogDir {
         Ok(false)
     }
 
+    /// What segment `number` says to a search for the newest, and the file when it says something.
+    fn look(&self, number: u64) -> (Newest, Option<File>) {
+        let mut h = [0; HEADER];
+        match self.open(number) {
+            Ok(Some(file)) => match self.fill(&file, &mut h, 0) {
+                Ok(got) if format::judge_header(&h[..got], number).is_none() => {
+                    (Newest::Silent, None)
+                }
+                Ok(_) => (Newest::Says, Some(file)),
+                Err(_) => (Newest::Failed, None),
+            },
+            Ok(None) => (Newest::Absent, None),
+            // The cursor that reaches it says what comes before, then the error.
+            Err(_) => (Newest::Failed, None),
+        }
+    }
+
     /// List, and open the newest segment listed before anything else is read. One that says nothing (no header
     /// yet, or one a power cut left) is stepped down from, past the numbers that are not there, to the newest with
-    /// a header or the start of the log. Only the newest **listed** gone at its open is the writer outrunning the
-    /// listing: the log is listed again. `None`: that happened too often.
+    /// a header or the start of the log. The newest listed gone at its open, or a number below it that the writer
+    /// deleted, is the writer outrunning the listing: the log is listed again. `None`: that happened too often.
     fn list(&self) -> io::Result<Option<Found>> {
         let mut listed = 0;
         loop {
@@ -261,26 +278,24 @@ impl LogDir {
             };
             let mut hi = top;
             loop {
-                let mut h = [0; HEADER];
-                match self.open(hi) {
-                    Ok(Some(file)) => match self.fill(&file, &mut h, 0) {
-                        Ok(got) if format::judge_header(&h[..got], hi).is_none() => {}
-                        Ok(_) => return Ok(Some(Found::of(lo, top, hi, Some(file)))),
-                        Err(_) => return Ok(Some(Found::of(lo, top, hi, None))),
-                    },
-                    Ok(None) if hi == top => break,
-                    Ok(None) => {}
-                    // The cursor that reaches it says what comes before, then the error.
-                    Err(_) => return Ok(Some(Found::of(lo, top, hi, None))),
+                let (seen, file) = self.look(hi);
+                let mut step = execd_log::newest_step(hi, lo, top, seen);
+                if step == Step::AskTop {
+                    step = execd_log::past_hole(hi, lo, self.look(top).0);
                 }
-                if hi == lo {
-                    return Ok(Some(Found {
-                        range: Some((lo, top)),
-                        newest: None,
-                        torn: true,
-                    }));
+                match step {
+                    Step::Take => return Ok(Some(Found::of(lo, top, hi, file))),
+                    Step::Below => hi -= 1,
+                    // `past_hole` never asks again.
+                    Step::ListAgain | Step::AskTop => break,
+                    Step::Nothing => {
+                        return Ok(Some(Found {
+                            range: Some((lo, top)),
+                            newest: None,
+                            torn: true,
+                        }));
+                    }
                 }
-                hi -= 1;
             }
             if !execd_log::list_again(listed, LISTINGS) {
                 return Ok(None);

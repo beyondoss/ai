@@ -108,6 +108,82 @@ pub fn list_again(listed: u8, most: u8) -> (r: bool)
     listed < most
 }
 
+/// What a reader saw of segment `at`'s header while it looks, from the highest number listed down, for the newest
+/// segment that says something.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Newest {
+    Says,
+    /// There, with no header that checks: one being made, or one a power cut left.
+    Silent,
+    Absent,
+    Failed,
+}
+
+/// What it does then.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// Hold this one as the newest. (A refused look: the cursor that reaches it says so.)
+    Take,
+    /// Look at the number below.
+    Below,
+    /// A number below the newest listed is not there: look at the newest listed again ([`past_hole`]).
+    AskTop,
+    /// The writer outran the listing: list again ([`list_again`]).
+    ListAgain,
+    /// Down to the lowest, and none says anything.
+    Nothing,
+}
+
+pub fn newest_step(at: u64, lo: u64, top: u64, seen: Newest) -> (r: Step)
+    requires
+        lo <= at <= top,
+    ensures
+        r == Step::Take <==> (seen == Newest::Says || seen == Newest::Failed),
+        r == Step::ListAgain <==> (seen == Newest::Absent && at == top),
+        r == Step::AskTop <==> (seen == Newest::Absent && at < top),
+        r == Step::Below ==> at > lo,
+        r == Step::Nothing ==> at == lo,
+{
+    match seen {
+        Newest::Says | Newest::Failed => Step::Take,
+        Newest::Absent => if at == top || cfg!(feature = "mut_hole_is_outrun") {
+            Step::ListAgain
+        } else {
+            Step::AskTop
+        },
+        Newest::Silent => if at > lo {
+            Step::Below
+        } else {
+            Step::Nothing
+        },
+    }
+}
+
+/// `at`, below the newest listed, is not there. A power cut lost the name, and listing again would find the same
+/// for ever; or the writer deleted it since the listing. **The writer deletes the number below `top` only after
+/// a record in `top`**, so `top` still silent, looked at after `at`, says it was not the writer.
+pub fn past_hole(at: u64, lo: u64, top: Newest) -> (r: Step)
+    requires
+        lo <= at,
+    ensures
+        r == Step::Below ==> at > lo,
+        r == Step::Nothing ==> at == lo,
+        (r == Step::Below || r == Step::Nothing) <==> top == Newest::Silent,
+        r != Step::Below && r != Step::Nothing ==> r == Step::ListAgain,
+{
+    let silent = match top {
+        Newest::Silent => true,
+        _ => cfg!(feature = "mut_hole_unasked"),
+    };
+    if !silent {
+        Step::ListAgain
+    } else if at > lo {
+        Step::Below
+    } else {
+        Step::Nothing
+    }
+}
+
 /// The first newline of `b`, or its length.
 pub open spec fn newline(b: Seq<u8>, i: int) -> int
     decreases b.len() - i,
