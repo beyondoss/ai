@@ -171,10 +171,7 @@ pub fn past_hole(at: u64, lo: u64, top: Newest) -> (r: Step)
         (r == Step::Below || r == Step::Nothing) <==> top == Newest::Silent,
         r != Step::Below && r != Step::Nothing ==> r == Step::ListAgain,
 {
-    let silent = match top {
-        Newest::Silent => true,
-        _ => cfg!(feature = "mut_hole_unasked"),
-    };
+    let silent = matches!(top, Newest::Silent) || cfg!(feature = "mut_hole_unasked");
     if !silent {
         Step::ListAgain
     } else if at > lo {
