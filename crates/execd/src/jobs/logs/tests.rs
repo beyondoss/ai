@@ -1496,20 +1496,9 @@ async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
         ..Default::default()
     };
     let first = ask(&ctx, query(None)).await;
-    eprintln!(
-        "END {:?} {:?}",
-        (locked(&cell).out_base, locked(&cell).out_end),
-        first.entries
-    );
     let given = first.entries.iter().find(|e| e["type"] == "line").unwrap();
     let part = given["line"].as_str().unwrap().len() as u64;
-    let mut pushed = 0;
     while locked(&cell).out_base == 0 {
-        pushed += 1;
-        if pushed % 100 == 0 {
-            eprintln!("PUSH {pushed} {:?}", (locked(&cell).out_base, locked(&cell).out_end));
-        }
-        assert!(pushed < 2000, "never dropped");
         push(format!("{}\n", "y".repeat(1000)));
     }
     assert!(
