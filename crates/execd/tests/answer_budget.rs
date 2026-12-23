@@ -335,6 +335,57 @@ async fn a_count_that_is_reading_holds_no_room() {
     assert_eq!(counted.status, 200, "{}", counted.json());
 }
 
+/// One count runs at a time, so one whose caller has left must stop: the next is not kept waiting for what
+/// nobody will read.
+#[tokio::test]
+async fn a_count_whose_caller_left_lets_the_next_one_in() {
+    let points = Points::new();
+    points.set("logs.wait", 60_000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    for i in 0..4 {
+        printed(a, &format!("big{i}"), 8 << 10).await;
+    }
+    let chart = json!({
+        "start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z", "granularity": 2_592_000,
+        "calculations": [{ "op": "p99", "field": "f" }, { "op": "count_distinct", "field": "g" }],
+        "breakdowns": ["a", "b"],
+    })
+    .to_string();
+    let count = |scope: &'static str| {
+        let chart = chart.clone();
+        async move {
+            let began = Instant::now();
+            let kind = [("content-type", "application/json")];
+            let path = format!("/v1/logs/aggregations?scope={scope}");
+            let r = Rest::new(a, None)
+                .call("POST", &path, &kind, chart.as_bytes())
+                .await;
+            assert_eq!(r.status, 200, "{}", r.json());
+            began.elapsed()
+        }
+    };
+    let whole = count("s").await;
+    let chunks = points.count("logs.chunk");
+    let mut caller = TcpStream::connect(a).await.unwrap();
+    let request = format!(
+        "POST /v1/logs/aggregations?scope=s HTTP/1.1\r\nHost: t\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{chart}",
+        chart.len()
+    );
+    caller.write_all(request.as_bytes()).await.unwrap();
+    points.reached("logs.chunk", chunks + chunks / 4).await;
+    drop(caller);
+    // A scope with nothing in it: all this one can wait for is the count before it.
+    let next = count("empty").await;
+    eprintln!("a whole count took {whole:?}; after one left, the next was answered in {next:?}");
+    assert!(
+        whole > Duration::from_secs(1),
+        "too little to count: {whole:?}"
+    );
+    assert!(next < Duration::from_millis(500), "it waited {next:?}");
+}
+
 /// The two counting routes take room as a search does: told they are busy while the budget is full, and giving it
 /// back, so that one after another is answered in a budget that holds one (`mut_answers_unbudgeted`: never told).
 #[tokio::test]

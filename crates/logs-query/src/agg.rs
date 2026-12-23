@@ -453,6 +453,7 @@ impl Aggregator {
                             continue;
                         }
                         let key = (id << ORDER_BITS) | order_of(&self.mapping, v);
+                        // A bin stops at 2^29 - 1 values, more than a count can read in its time.
                         match self.points.get_mut(key, COUNT_BITS) {
                             Some(word)
                                 if *word & ((1 << COUNT_BITS) - 1) < (1 << COUNT_BITS) - 1 =>

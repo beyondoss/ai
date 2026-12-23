@@ -341,3 +341,64 @@ fn a_chart_reads_what_it_names_of_a_line() {
         ]
     );
 }
+
+/// Values are told apart by a 64-bit hash: of the shapes programs print, as many as a chart takes, none is taken
+/// for another.
+#[test]
+fn distinct_values_of_common_shapes_are_all_counted() {
+    // A fixed scramble, for values with no order to them.
+    let spread = |i: u64| {
+        let x = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^ (x >> 29)
+    };
+    type Shape<'a> = (&'a str, Box<dyn Fn(u64) -> String + 'a>);
+    let shapes: [Shape<'_>; 7] = [
+        ("sequential ids", Box::new(|i| format!("\"user-{i:07}\""))),
+        ("numbers", Box::new(|i| i.to_string())),
+        (
+            "uuids",
+            Box::new(|i| {
+                let (a, b) = (spread(i), spread(i << 32 | 7));
+                format!(
+                    "\"{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}\"",
+                    a >> 32,
+                    a & 0xffff,
+                    a >> 16 & 0xfff,
+                    b >> 48 & 0xfff,
+                    b & 0xffff_ffff_ffff
+                )
+            }),
+        ),
+        (
+            "addresses",
+            Box::new(|i| format!("\"10.{}.{}.{}\"", i >> 16, i >> 8 & 255, i & 255)),
+        ),
+        (
+            "paths with one part changing",
+            Box::new(|i| format!("\"/api/v1/users/{i}/orders\"")),
+        ),
+        (
+            "16 bytes, the first 8 differ",
+            Box::new(|i| format!("\"{i:08}abcdefgh\"")),
+        ),
+        (
+            "16 bytes, the last 8 differ",
+            Box::new(|i| format!("\"abcdefgh{i:08}\"")),
+        ),
+    ];
+    for (shape, value) in shapes {
+        let mut agg = Aggregator::new(AggRequest {
+            start_ms: 0,
+            end_ms: 60_000,
+            calculations: vec![calc(Op::CountDistinct, "id")],
+            ..AggRequest::default()
+        })
+        .unwrap();
+        for i in 0..MAX_ENTRIES as u64 {
+            agg.add(format!(r#"{{"id":{}}}"#, value(i)).as_bytes(), &at(0));
+        }
+        let out = agg.finish();
+        assert_eq!(out.series[0].values[0], MAX_ENTRIES as f64, "{shape}");
+        assert!(!out.capped.entries, "{shape}");
+    }
+}

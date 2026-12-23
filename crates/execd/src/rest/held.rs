@@ -106,6 +106,27 @@ impl Room {
         self.held = Some(held);
         Ok(())
     }
+
+    /// Take what an answer of `bytes` needs over what was taken: for one whose size was not all known before it
+    /// was made. One larger than the whole budget takes all of it.
+    pub(super) async fn cover(&mut self, bytes: usize) -> Result<(), ApiError> {
+        let Some(held) = &mut self.held else {
+            return Ok(());
+        };
+        let want = u32::try_from(bytes.div_ceil(1 << 10))
+            .unwrap_or(u32::MAX)
+            .min(budget());
+        let more = want.saturating_sub(u32::try_from(held.num_permits()).unwrap_or(u32::MAX));
+        if more > 0 {
+            let extra = tokio::time::timeout(patience(), free().acquire_many(more))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(busy)?;
+            held.merge(extra);
+        }
+        Ok(())
+    }
 }
 
 /// Room for an answer of at most `kib`, waiting as long as a search waits for its turn. One larger than the whole
@@ -202,4 +223,26 @@ pub(super) fn send(call: &Call, mut body: Vec<u8>, start: usize, room: Room) -> 
         }
     });
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an answer turns out to be over what was taken for it is taken before it is sent.
+    #[tokio::test]
+    async fn an_answer_over_its_estimate_holds_all_of_itself() {
+        let mut room = Room::none();
+        assert!(room.take(1).await.is_ok());
+        assert!(room.cover((10 << 10) + 1).await.is_ok());
+        assert_eq!(
+            room.held.as_ref().map(SemaphorePermit::num_permits),
+            Some(11)
+        );
+        assert!(room.cover(1).await.is_ok());
+        assert_eq!(
+            room.held.as_ref().map(SemaphorePermit::num_permits),
+            Some(11)
+        );
+    }
 }

@@ -40,7 +40,7 @@ const ESCAPED: usize = 6;
 const AROUND: usize = 8 << 10;
 /// The most a field list can be: every field, its name and its commonest values as long as they may be.
 const FIELDS_MOST: usize =
-    AROUND + MAX_FIELDS * (ESCAPED * VALUE_BYTES + 128 + TOP * (ESCAPED * VALUE_BYTES + 40));
+    AROUND + MAX_FIELDS * (ESCAPED * VALUE_BYTES + 128 + TOP * (ESCAPED * VALUE_BYTES + 48));
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     let line = http::Line::new("job", "true");
@@ -293,12 +293,19 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
     take(&mut room, FIELDS_MOST).await?;
     let mut doc = found.map(fields_doc).unwrap_or_default();
     counted.say(&mut doc);
-    Ok(answer(call, doc, room))
+    answer(call, doc, room).await
 }
 
 /// The document, holding of `room` what it takes until it has left.
-fn answer(call: &Call, doc: Map<String, Value>, room: held::Room) -> Resp {
-    held::send(call, Value::Object(doc).to_string().into_bytes(), 0, room)
+async fn answer(
+    call: &Call,
+    doc: Map<String, Value>,
+    mut room: held::Room,
+) -> Result<Resp, ApiError> {
+    let body = Value::Object(doc).to_string().into_bytes();
+    // The room was taken for the most the lists can be. The cursor names runs, and has no such most.
+    room.cover(body.len()).await?;
+    Ok(held::send(call, body, 0, room))
 }
 
 /// The most a chart of at most `groups` groups over `buckets` buckets can be.
@@ -460,7 +467,7 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
         .map(|chart| chart_doc(chart, start_ms, end_ms))
         .unwrap_or_default();
     counted.say(&mut doc);
-    Ok(answer(&call, doc, room))
+    answer(&call, doc, room).await
 }
 
 /// A count as the history API writes it: a whole number has no fraction.
