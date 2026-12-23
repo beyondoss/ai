@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
-use support::rest::{Rest, assert_error};
+use support::points::Points;
+use support::rest::{Rest, assert_error, assert_error_with};
 
 async fn start_in(a: SocketAddr, scope: &str, name: &str, script: &str) {
     let r = post(
@@ -388,8 +389,8 @@ async fn a_tail_past_the_byte_cap_keeps_the_newest_lines_and_says_so() {
     ended(a, "s", &["web"]).await;
     let doc = get(&rest, "scope=s&tail=100").await;
     let got = numbers(&lines_of(&doc), "web#");
-    // 60 000 bytes and a few of number: 69 fit in 4 MiB, and their JSON is past the cap of a page.
-    assert_eq!(got, (32..=100).collect::<Vec<_>>());
+    // 60 000 bytes and a few of number: 17 fit in 1 MiB.
+    assert_eq!(got, (84..=100).collect::<Vec<_>>());
     assert_eq!(doc["more"], true);
     assert!(doc["before"].is_string(), "{}", doc["cursor"]);
     let r = rest
@@ -428,7 +429,7 @@ async fn p5_paging_back_from_the_newest_while_a_program_prints() {
         assert!(Instant::now() < deadline, "{doc}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let mut got = numbers(&lines_of(&first), "web#");
+    let mut got = numbers(&lines_of(&first), "web");
     assert_eq!(got.len(), 100);
     let mut started = of(&first, "started").len();
     let mut before = first["before"].clone();
@@ -540,4 +541,209 @@ async fn follow_streams_entries_cursors_and_heartbeats() {
     assert_eq!(stream.status, 200);
     let first = stream.next(Duration::from_secs(20)).await.expect("open");
     assert!(first["cursor"].is_string(), "nothing given again: {first}");
+}
+
+/// A read the disk refused ends the answer with an error and loses nothing: the cursor still reads what it did
+/// before, and no gap is told for bytes that are still there.
+#[tokio::test]
+async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let rest = Rest::new(a, None);
+    start_in(a, "s", "web", &counted("web", 20_000, false)).await;
+    ended(a, "s", &["web"]).await;
+    let first = get(&rest, "scope=s&since=1h&limit=100").await;
+    assert_eq!(
+        numbers(&lines_of(&first), "web"),
+        (1..=100).collect::<Vec<_>>()
+    );
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = format!("scope=s&limit=100&cursor={cursor}");
+
+    points.fail("ring.read", nix::libc::EIO);
+    let on = format!("/v1/logs?{next}");
+    assert_error(
+        &rest.call("GET", &on, &[], b"").await,
+        500,
+        "internal_error",
+    );
+    // Every way of reading says so, the newest lines and a time range too.
+    for q in [
+        "scope=s&tail=10000",
+        "scope=s&since=1h",
+        "scope=s&query=web&since=1h",
+    ] {
+        let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
+        assert_error(&r, 500, "internal_error");
+    }
+    // The op's stream ends on the error, with no entry and no cursor past what could not be read.
+    let job = json!({ "op": "logs", "scope": "s", "cursor": cursor });
+    let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+    let frames: Vec<Value> = r
+        .body
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["code"], "read_failed", "{frames:?}");
+
+    points.pass_new("ring.read");
+    let again = get(&rest, &next).await;
+    assert!(of(&again, "gap").is_empty(), "{again}");
+    assert_eq!(
+        numbers(&lines_of(&again), "web"),
+        (101..=200).collect::<Vec<_>>()
+    );
+}
+
+/// A query that is refused is `invalid_query`, with `at` (from 0, in characters of the query as sent) where the
+/// place is certain: on a read, a follow's open and the op. A bad parameter that is not the query stays
+/// `invalid_request`.
+#[tokio::test]
+async fn a_refused_query_says_it_is_the_query_and_where() {
+    let (_execd, rest, a) = rig();
+    let long = "a".repeat(513);
+    let cases = [
+        ("status%3A%3E%3D", "status:>=", Some(9)),
+        ("%C3%A9%20status%3A%3E%3D", "\u{e9} status:>=", Some(11)),
+        ("a%20AND", "a AND", None),
+        (long.as_str(), long.as_str(), None),
+    ];
+    for (sent, query, at) in cases {
+        for path in [
+            format!("/v1/logs?query={sent}"),
+            format!("/v1/logs?follow=true&query={sent}"),
+        ] {
+            let r = rest.call("GET", &path, &[], b"").await;
+            match at {
+                Some(at) => assert_error_with(&r, 400, "invalid_query", &[("at", json!(at))]),
+                None => assert_error(&r, 400, "invalid_query"),
+            }
+        }
+        let job = json!({ "op": "logs", "scope": "", "query": query });
+        let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+        let body = r.json();
+        assert_eq!(
+            (r.status, body["code"].as_str(), body["at"].as_u64()),
+            (400, Some("invalid_query"), at),
+            "{body}"
+        );
+        assert!(body["error"].is_string(), "{body}");
+    }
+    let r = rest.call("GET", "/v1/logs?limit=0", &[], b"").await;
+    assert_error(&r, 400, "invalid_request");
+}
+
+/// Wait until the job has written `end` bytes.
+async fn written(a: SocketAddr, name: &str, end: u64) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let r = post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "list", "scope": "s" } }),
+        )
+        .await;
+        let rows = r.json()["jobs"].as_array().cloned().unwrap_or_default();
+        if rows
+            .iter()
+            .any(|j| j["id"] == format!("log-{name}") && j["outputEnd"] == end)
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{name} did not reach {end}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The entries and the cursor of one answer of `route`, from `cursor`, of at most `limit` lines.
+async fn answer_of(rest: &Rest, route: &str, cursor: &str, limit: u32) -> (Vec<Value>, String) {
+    let q = format!("scope=s&limit={limit}&cursor={cursor}{route}");
+    if route != "&follow=true" {
+        let d = get(rest, &q).await;
+        let next = d["cursor"].as_str().unwrap().to_owned();
+        return (d["entries"].as_array().unwrap().clone(), next);
+    }
+    let r = rest.call("GET", &format!("/v1/logs?{q}"), &[], b"").await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let (mut entries, mut next) = (Vec::new(), cursor.to_owned());
+    for line in r.body.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let f: Value = serde_json::from_slice(line).unwrap();
+        if let Some(c) = f["cursor"].as_str() {
+            next = c.to_owned();
+        } else if f.get("type").is_some() {
+            entries.push(f);
+        }
+    }
+    (entries, next)
+}
+
+/// P1, P3: a reader held while the ring laps is told what it lost, by its exact size, before the line that
+/// follows the loss, even when its answer ends between the two: a cursor never passes a gap it has not given.
+/// Another run's lines, older than what survived, fill that answer.
+#[tokio::test]
+async fn a_cursor_never_passes_a_gap_it_has_not_given() {
+    for route in ["", "&follow_ms=5000", "&follow=true"] {
+        let (_execd, rest, a) = rig();
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        // Lines of 100 bytes: 10, then (when told) 90,000 more, past the 8 MiB kept.
+        let lap = format!(
+            "awk 'BEGIN{{for(i=1;i<=10;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+             awk 'BEGIN{{for(i=11;i<=90010;i++)printf \"%099d\\n\",i}}'; sleep 600",
+            go.display()
+        );
+        start_in(a, "s", "lap", &lap).await;
+        written(a, "lap", 1000).await;
+        let cursor = get(&rest, "scope=s").await["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        start_in(a, "s", "other", &counted("other", 200, false)).await;
+        ended(a, "s", &["other"]).await;
+        std::fs::write(&go, "").unwrap();
+        written(a, "lap", 9_001_000).await;
+
+        let (mut cursor, mut end, mut gaps, mut others) = (cursor, 1000, 0, Vec::new());
+        let mut lost = None;
+        for answer in 0.. {
+            // The first answers are by `route` and end among `other`'s lines; the rest reads on to the end.
+            let (entries, next) = if answer < 3 {
+                answer_of(&rest, route, &cursor, 50).await
+            } else {
+                answer_of(&rest, "", &cursor, 10_000).await
+            };
+            cursor = next;
+            for e in &entries {
+                if e["job"] == "other" {
+                    others.extend((e["type"] == "line").then(|| e.clone()));
+                } else if e["type"] == "gap" {
+                    assert_eq!(lost.replace(e["bytes"].as_u64().unwrap()), None);
+                    gaps += 1;
+                } else if e["type"] == "line" {
+                    let at = e["offset"].as_u64().unwrap();
+                    assert_eq!(
+                        at,
+                        end + lost.take().unwrap_or(0),
+                        "{route}: after byte {end}, with no gap for what is between"
+                    );
+                    end = at + 100;
+                }
+            }
+            if end == 9_001_000 {
+                break;
+            }
+            assert!(!entries.is_empty(), "{route}: stopped at byte {end}");
+        }
+        assert_eq!(gaps, 1, "{route}");
+        assert_eq!(numbers(&others, "other"), (1..=200).collect::<Vec<_>>());
+        let _ = post(
+            a,
+            &[],
+            &json!({ "command": "true", "job": { "op": "kill", "scope": "s", "ids": ["log-lap"], "remove": true } }),
+        )
+        .await;
+    }
 }

@@ -170,6 +170,9 @@ pub(super) fn api(r: Refused) -> ApiError {
     if let Some(written) = r.written() {
         e = e.with("written", json!(written));
     }
+    if let Some(at) = r.at() {
+        e = e.with("at", json!(at));
+    }
     e
 }
 
@@ -193,7 +196,12 @@ async fn rpc_doc(call: &Call, req: Request, job: Value) -> Result<Value, ApiErro
 }
 
 pub(super) fn json_ok(status: u16, v: &Value) -> Resp {
-    let mut r = http::json_response(status, v);
+    json_bytes_ok(status, v.to_string().into())
+}
+
+/// [`json_ok`] for a document already written.
+pub(super) fn json_bytes_ok(status: u16, body: bytes::Bytes) -> Resp {
+    let mut r = http::json_bytes(status, body);
     r.headers_mut().insert(
         hyper::header::CACHE_CONTROL,
         hyper::header::HeaderValue::from_static("no-store"),

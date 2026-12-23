@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
 use support::points::Points;
-use support::rest::{Rest, assert_error};
+use support::rest::{Rest, assert_error, assert_error_with};
 
 struct Fx {
     execd: Execd,
@@ -196,7 +196,7 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
         .rest
         .call("GET", &url(&[("query", "name:[1 TO 2")]), &[], b"")
         .await;
-    assert_error(&r, 400, "invalid_request");
+    assert_error_with(&r, 400, "invalid_query", &[("at", json!(12))]);
     assert!(
         r.json()["error"].to_string().contains("at character "),
         "{}",
@@ -204,13 +204,13 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
     );
     // Refused with no position to name: too long.
     let long = "a".repeat(600);
-    for p in [
-        ("context", "51"),
-        ("contains", "a"),
-        ("query", long.as_str()),
+    for (p, code) in [
+        (("context", "51"), "invalid_request"),
+        (("contains", "a"), "invalid_request"),
+        (("query", long.as_str()), "invalid_query"),
     ] {
         let r = fx.rest.call("GET", &url(&[p]), &[], b"").await;
-        assert_error(&r, 400, "invalid_request");
+        assert_error(&r, 400, code);
     }
     // The op's old filters are refused, never ignored: ignored, they would give every line.
     for job in [
@@ -598,30 +598,39 @@ async fn a_search_goes_back_to_every_match_once() {
     }
 }
 
-/// LG33, `mut_page_drops_context`: pages back with context give each match every line around it, those that lie
-/// in a newer page too, and nothing that no match reaches.
+/// LG33, `mut_page_drops_context`: a page back with context is exactly the lines within 8 of its own matches,
+/// those that lie in a newer page too. So a line comes in two pages only when a match of each reaches it.
 #[tokio::test]
 async fn pages_back_give_each_match_all_its_context() {
     let fx = rig();
     fx.start("web", &sparse("web")).await;
     fx.start("db", &sparse("db")).await;
     fx.ended(&["web", "db"]).await;
-    let (all, _) = fx
-        .all(
-            &[("query", "ERR"), ("context", "8"), ("limit", "10000")],
-            600_000,
-        )
-        .await;
-    for tail in ["1", "3", "50"] {
+    let (all, _) = fx.all(&[("limit", "10000")], 600_000).await;
+    let matches: Vec<String> = texts(&all)
+        .into_iter()
+        .filter(|t| t.ends_with("ERR"))
+        .collect();
+    let lines_of = |v: BTreeMap<(String, String), Vec<(String, bool)>>| {
+        v.into_iter()
+            .map(|(k, v)| (k, v.into_iter().map(|l| l.0).collect::<Vec<_>>()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    for tail in [1usize, 3, 50] {
+        let n = tail.to_string();
         let pages = fx
-            .back(
-                &[("query", "ERR"), ("context", "8"), ("tail", tail)],
-                600_000,
-            )
+            .back(&[("query", "ERR"), ("context", "8"), ("tail", &n)], 600_000)
             .await;
-        let mut got = ids(&pages.concat());
-        got.dedup();
-        assert_eq!(got, ids(&all), "tail {tail}");
+        // Newest first: each page's matches are the next `tail` older ones.
+        let newest_first: Vec<&[String]> = matches.rchunks(tail).collect();
+        assert_eq!(pages.len(), newest_first.len(), "tail {tail}");
+        for (page, own) in pages.iter().zip(newest_first) {
+            assert_eq!(
+                lines_of(by_stream(page)),
+                lines_of(near(&all, own, 8)),
+                "tail {tail}"
+            );
+        }
     }
 }
 
@@ -688,4 +697,229 @@ async fn a_cursor_with_context_stays_small_over_many_finished_runs() {
         cursor = next;
     }
     assert_eq!(once(&got), once(&full));
+}
+
+/// A search whose answer cannot end at its budget (a run read part of the way does not fit in its cursor) lets a
+/// search that waits read first, not after the whole of it.
+#[tokio::test]
+async fn a_search_that_cannot_stop_yet_still_lets_others_read() {
+    let fx = rig();
+    // 8 MB, a match every hundred lines.
+    fx.start(
+        "big",
+        "awk 'BEGIN{for(i=0;i<80000;i++) printf \"%s %092d\\n\", (i%100==1)?\"needle\":\"hay   \", i}'",
+    )
+    .await;
+    fx.ended(&["big"]).await;
+    fx.start("tiny", "echo needle").await;
+    fx.ended(&["tiny"]).await;
+    // Running programs with long names fill the cursor, so the big run cannot be named in it part way.
+    for i in 0..24 {
+        fx.start(
+            &format!("r{i:02}-{}", "n".repeat(56)),
+            "echo up; exec sleep 300",
+        )
+        .await;
+    }
+    fx.points.hold("logs.chunk");
+    fx.points.set("logs.budget", 0);
+    fx.points.set("logs.wait", 120_000);
+    let read = |params: &'static [(&'static str, &'static str)]| {
+        let rest = Rest::new(fx.addr, None);
+        tokio::spawn(async move {
+            let r = rest.call("GET", &url(params), &[], b"").await;
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            Instant::now()
+        })
+    };
+    let first = read(&[("query", "needle"), ("since", "1h"), ("limit", "10000")]);
+    fx.points.reached("logs.chunk", 1).await;
+    let second = read(&[("query", "needle"), ("job", "tiny")]);
+    // Both have asked for the turn.
+    fx.points.reached("logs.wait", 2).await;
+    fx.points.release("logs.chunk");
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert!(
+        second < first,
+        "the second search was answered after the first"
+    );
+}
+
+/// A JSON line of about 100 KB: `status` and `word` lie past the first 64 KiB, `needle-across` across it.
+fn long_json() -> &'static str {
+    "pad() { head -c $1 /dev/zero | tr '\\0' x; }; \
+     printf '{\"level\":\"error\",\"a\":\"%sneedle-across%s\",\"word\":\"past\",\"status\":503,\"msg\":\"boom\"}\\n' \
+       \"$(pad 65510)\" \"$(pad 35000)\"; echo '{\"level\":\"info\",\"status\":200}'"
+}
+
+fn joined(entries: &[Value]) -> String {
+    texts(entries).concat()
+}
+
+/// A line over 64 KiB matches or not as a whole, and every part of it is given or none: a field, a word across
+/// the boundary, `NOT`, and its level and message.
+#[tokio::test]
+async fn a_long_line_is_searched_whole() {
+    let fx = rig();
+    fx.start("api", long_json()).await;
+    fx.ended(&["api"]).await;
+    let whole = entries(&fx.get(&[("limit", "1000")]).await);
+    let line = texts(&whole)[..2].concat();
+    assert!(
+        line.len() > 100_000 && line.contains("needle-across"),
+        "{}",
+        line.len()
+    );
+    for q in [
+        "status:>=500",
+        "needle-across",
+        "word:past",
+        "level:error boom",
+        "NOT status:200",
+    ] {
+        let d = fx.get(&[("query", q)]).await;
+        let got = entries(&d);
+        assert_eq!(joined(&got), line, "{q}");
+        let got = lines(&got);
+        assert_eq!(got[0]["level"], "error", "{q}");
+        assert_eq!(got[1]["level"], "error", "{q}");
+        assert_eq!(got[0]["message"], "boom", "{q}");
+    }
+    for q in ["NOT status:>=500", "NOT needle-across"] {
+        let d = fx.get(&[("query", q)]).await;
+        assert_eq!(
+            texts(&entries(&d)),
+            [r#"{"level":"info","status":200}"#],
+            "{q}"
+        );
+    }
+}
+
+/// A character across the 64 KiB boundary comes back as it was written.
+#[tokio::test]
+async fn a_long_line_keeps_its_characters() {
+    let fx = rig();
+    fx.start(
+        "web",
+        "c=$(printf '\\342\\202\\254'); s=$c$c$c$c$c$c$c$c$c$c; s=$s$s$s$s$s$s$s$s$s$s; \
+         i=0; while [ $i -lt 300 ]; do printf %s \"$s\"; i=$((i+1)); done; echo",
+    )
+    .await;
+    fx.ended(&["web"]).await;
+    let d = fx.get(&[("limit", "1000")]).await;
+    assert_eq!(joined(&entries(&d)), "\u{20ac}".repeat(30_000));
+}
+
+/// A tail, the pages before it, `context` and a resume from inside a long line give what a full read does.
+#[tokio::test]
+async fn a_long_lines_parts_come_the_same_however_the_read_is_cut() {
+    let fx = rig();
+    let script = format!("echo before; {}; echo after", long_json());
+    fx.start("api", &script).await;
+    fx.ended(&["api"]).await;
+    for p in [
+        vec![("query", "status:>=500")],
+        vec![("query", "status:>=500"), ("context", "1")],
+        vec![("query", "NOT needle-across"), ("context", "1")],
+        vec![],
+    ] {
+        let mut full = p.clone();
+        full.push(("limit", "1000"));
+        let (full, _) = fx.all(&full, 600_000).await;
+        let mut cut = p.clone();
+        cut.push(("limit", "1"));
+        for budget in [600_000, 0] {
+            let (got, _) = fx.all(&cut, budget).await;
+            assert_eq!(once(&got), once(&full), "{p:?} limit 1, budget {budget}");
+        }
+        for tail in ["1", "2", "3"] {
+            let mut p = p.clone();
+            p.push(("tail", tail));
+            let mut got = ids(&fx.back(&p, 600_000).await.concat());
+            got.dedup();
+            assert_eq!(got, ids(&full), "{p:?}");
+        }
+    }
+}
+
+/// A search gives no part of a long line that may still grow, and all of it once it has ended.
+#[tokio::test]
+async fn a_search_waits_for_a_long_line_to_end() {
+    let fx = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let script = format!(
+        "head -c 100000 /dev/zero | tr '\\0' x; echo aside >&2; while [ ! -e {} ]; do sleep 0.02; done; \
+         echo ' needle'",
+        go.display()
+    );
+    fx.start("web", &script).await;
+    let p = [("query", "needle OR aside")];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        let d = fx.get(&p).await;
+        if texts(&entries(&d)) == ["aside"] {
+            break d;
+        }
+        assert!(lines(&entries(&d)).is_empty(), "{d}");
+        assert!(Instant::now() < deadline, "{d}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    std::fs::write(&go, "").unwrap();
+    fx.ended(&["web"]).await;
+    let cursor = first["cursor"].as_str().unwrap();
+    let next = fx.get(&[p[0], ("cursor", cursor)]).await;
+    let got = joined(&entries(&next));
+    assert_eq!(got.len(), 100_007);
+    assert!(got.ends_with("x needle"));
+}
+
+/// A line over 1 MiB is not searched: a search gives it whatever it asks, saying so.
+#[tokio::test]
+async fn a_line_too_long_to_search_is_given_saying_so() {
+    let fx = rig();
+    fx.start(
+        "web",
+        "head -c 1100000 /dev/zero | tr '\\0' x; echo; echo needle",
+    )
+    .await;
+    fx.ended(&["web"]).await;
+    let d = fx.get(&[("query", "needle")]).await;
+    let got = entries(&d);
+    let got = lines(&got);
+    let unsearched: usize = got
+        .iter()
+        .filter(|l| l["unsearched"] == true)
+        .map(|l| l["line"].as_str().unwrap().len())
+        .sum();
+    assert_eq!(unsearched, 1_100_000);
+    assert_eq!(got.last().unwrap()["line"], "needle");
+    assert!(got.last().unwrap().get("unsearched").is_none());
+}
+
+/// Pieces of 4 KiB, as many reads of many runs at once make them, give what whole pieces give: lines cut between
+/// reads, a lapped ring, context and a search among them.
+#[tokio::test]
+async fn small_pieces_give_the_same_entries() {
+    let fx = rig();
+    for n in 0..2 {
+        fx.start(
+            &format!("w{n}"),
+            "awk 'BEGIN{for(i=0;i<90000;i++) printf \"%s %093d\\n\", (i%1000==1)?\"needle\":\"hay   \", i}'",
+        )
+        .await;
+    }
+    fx.ended(&["w0", "w1"]).await;
+    for params in [
+        vec![("limit", "10000")],
+        vec![("query", "needle"), ("context", "3"), ("limit", "10000")],
+        vec![("tail", "500")],
+    ] {
+        let (whole, _) = fx.all(&params, 600_000).await;
+        fx.points.set("logs.pool", 0);
+        let (small, _) = fx.all(&params, 600_000).await;
+        fx.points.set("logs.pool", 4 << 20);
+        assert_eq!(once(&small), once(&whole), "{params:?}");
+        assert!(!whole.is_empty());
+    }
 }

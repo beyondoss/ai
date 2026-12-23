@@ -1257,17 +1257,19 @@ fn read_answer(
 /// `read` of the job in `cell`. The mark is checked against this very job, under its lock (M1): another
 /// incarnation's mark finds no job, never the replacement's bytes. A window with no bytes is answered from the
 /// cell alone; one with bytes takes the output's lock and looks again, where the cell's numbers are the ring's.
-/// `None`: the read panicked.
+/// `None`: the read panicked. A read the disk refused with no byte to give is refused, not answered empty: a
+/// caller could not tell that from nothing written yet.
 async fn read_job(
     cell: &JobCell,
     mark: &Option<String>,
     offset: u64,
     max: usize,
-) -> Option<Result<Bytes, serde_json::Error>> {
+) -> Option<Result<Bytes, Refused>> {
     let gone = || Some(Ok(Bytes::from_static(answer::GONE)));
+    let answered = |s, w| read_answer(s, w).map_err(|_| Refused::Failed);
     let empty = |j: &Job| {
         let (from, want) = execd_ring::window(offset, j.out_base, j.out_end, max);
-        (want == 0).then(|| read_answer(status_of(j), (from, Vec::new(), Vec::new())))
+        (want == 0).then(|| answered(status_of(j), (from, Vec::new(), Vec::new())))
     };
     let out = {
         let j = locked(cell);
@@ -1291,8 +1293,13 @@ async fn read_job(
         }
         status_of(&j)
     };
-    let (_out, window) = output::read(out, offset, max).await?;
-    Some(read_answer(status, window))
+    Some(match output::window(out, offset, max).await? {
+        // No bytes below the end, with or without an error (a file that is short or gone): asked for again, it
+        // would answer the same. What is lost past the ring's end answers from the end, and stays a gap.
+        Ok((from, data, _)) if data.is_empty() && from < status.end => Err(Refused::Unreadable),
+        Ok(window) => answered(status, window),
+        Err(_) => Err(Refused::Unreadable),
+    })
 }
 
 /// How long a stop waits for its row to be saved before it signals: an append takes milliseconds, so this is
@@ -2145,7 +2152,7 @@ async fn serve_op(
             };
             match body {
                 Ok(b) => http::json_bytes(200, b),
-                Err(_) => answer::failed(),
+                Err(refused) => refused.resp(),
             }
         }
         "write" => write_stdin(ctx, req, &job, data).await,
@@ -4184,7 +4191,8 @@ impl Tailing {
     fn drain_batch_here(&self, rounds: usize) -> Drained {
         let mut tail = locked(&self.tail);
         let mut gated = false;
-        tail.drain_batch(rounds, |data, stderr| {
+        let eager = tail.eager();
+        let drained = tail.drain_batch(rounds, eager, |data, stderr| {
             if !gated {
                 gated = true;
                 fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
@@ -4195,7 +4203,7 @@ impl Tailing {
             // ran after the unlinks could re-create `journal` in a directory `remove_dir_all` had already listed,
             // and leave it behind. The cell itself is locked only to ask and, in the end, to publish.
             let mut out = self.out.blocking_lock();
-            let Some(pushed) = self.push(&mut out, data, stderr) else {
+            let Some(pushed) = self.push(&mut out, data, stderr, eager) else {
                 return Took::Gone;
             };
             if cfg!(feature = "mut_journal_after_let_go") {
@@ -4208,7 +4216,11 @@ impl Tailing {
                 fault::point_blocking(At::JournalBeforeRecord, Who::Mark(&point_mark(&self.cell)));
             }
             self.journal(&mut out, data, stderr, pushed)
-        })
+        });
+        // Owed on every way out. A batch that panics skips this: what it owes stays on the ring and the tail,
+        // and the retry's batch pays it.
+        self.out.blocking_lock().ring.punch_evicted();
+        drained
     }
 
     /// [`Self::drain_batch`] on the runtime, where no thread can be made. It never blocks on a lock: the output's
@@ -4219,16 +4231,19 @@ impl Tailing {
             let mut out = self.out.lock().await;
             if let Ok(mut tail) = self.tail.try_lock() {
                 let mut gated = false;
-                return tail.drain_batch(rounds, |data, stderr| {
+                let eager = tail.eager();
+                let drained = tail.drain_batch(rounds, eager, |data, stderr| {
                     if !gated {
                         gated = true;
                         fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
                     }
-                    match self.push(&mut out, data, stderr) {
+                    match self.push(&mut out, data, stderr, eager) {
                         Some(pushed) => self.journal(&mut out, data, stderr, pushed),
                         None => Took::Gone,
                     }
                 });
+                out.ring.punch_evicted();
+                return drained;
             }
             drop(out);
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4236,7 +4251,7 @@ impl Tailing {
     }
 
     /// A piece into the time index and the ring, if the kernel's `Push` takes it. `None`: the job is gone.
-    fn push(&self, out: &mut Output, data: &[u8], stderr: bool) -> Option<Pushed> {
+    fn push(&self, out: &mut Output, data: &[u8], stderr: bool, eager: bool) -> Option<Pushed> {
         {
             let mut j = locked(&self.cell);
             // A tombstoned job's output was dropped: nothing more of it is kept.
@@ -4249,7 +4264,11 @@ impl Tailing {
         // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
         let (at, base) = (out.ring.end(), out.ring.base);
         out.times.record(at, times::now_ns());
-        out.ring.push(data, stderr);
+        if eager {
+            out.ring.push(data, stderr);
+        } else {
+            out.ring.push_batched(data, stderr);
+        }
         if out.ring.base != base {
             out.times.trim(out.ring.base);
         }
@@ -4896,6 +4915,20 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             Some((t, j)) => (Some(t), Some(j)),
             None => (None, None),
         };
+        // A power cut can keep the punch of a spool file and lose the journal appends that allowed it (the
+        // punch is metadata, the appends are data nothing synced): what would be read next is a hole. Only after
+        // a boot: until then the page cache holds every append, and some filesystems keep real zeros as holes.
+        let holed = match &tail {
+            Some(t) if !same_boot && t.holed() => {
+                let bytes = t.unread(true);
+                crate::log_error!(
+                    "a job's output is incomplete after a power cut mark={} lost_bytes={bytes}: readers see a gap",
+                    e.mark
+                );
+                bytes
+            }
+            _ => 0,
+        };
         // Output the ledger names and nothing can open is output lost, not a job that printed
         // nothing. A loss already recorded is kept, and its files are not read again.
         let unopened =
@@ -4909,7 +4942,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 );
                 e.lost.max(kernel::tail::lost_bytes(None, 0))
             }
-            (false, false) => e.lost,
+            (false, false) => e.lost.max(holed),
         };
         let tail = tail.filter(|_| lost == 0);
         // `lost` is kept (the files are not read again, at this restart or the next), and adds to the
@@ -5150,7 +5183,7 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
         Ring::recover(retain, sp.ring_dir(), from, ctx.ring_layout()).holding(sp.guard());
     // Chunks a crash left ahead of the journal go: their bytes are still in the files.
     let chunk_end = kernel::chunks_kept(ring.end(), from, total);
-    if chunk_end < ring.end() && !ring.cut(chunk_end) {
+    if !ring.settle(chunk_end) {
         return None;
     }
     let (mut at, mut skipped, mut kept) = (from, [0u64; 2], Vec::new());
@@ -5572,7 +5605,9 @@ async fn follow(
                             }
                         }
                     };
-                    let Some(window) = read else {
+                    // A read the disk refused is not a gap: the bytes are still held, and a client that attaches
+                    // again from where it is gets them.
+                    let Some(Ok(window)) = read else {
                         let _ = sink
                             .put_final(frame::json(&json!({ "error": "cannot read the output" })))
                             .await;

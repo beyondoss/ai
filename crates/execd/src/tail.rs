@@ -181,6 +181,8 @@ struct Stream {
     off: u64,
     /// Everything before this is returned to the filesystem.
     punched: u64,
+    /// Everything before this is in the ring and the journal: it may be returned.
+    held: u64,
     /// The last read was refused: what the file holds from `off` is not in the ring.
     failed: Option<io::ErrorKind>,
 }
@@ -210,14 +212,16 @@ impl Stream {
         Ok(Self {
             file,
             off,
-            punched: off,
+            // From the start of the file: what a crash left read and not yet returned goes with the next punch.
+            punched: 0,
+            held: off,
             failed: None,
         })
     }
 
-    /// Return what is read, up to the last whole step, to the filesystem.
+    /// Return what is held elsewhere, up to the last whole step, to the filesystem.
     fn punch(&mut self, warned: &mut bool) {
-        let upto = self.off - self.off % STEP as u64;
+        let upto = self.held - self.held % STEP as u64;
         if upto < self.punched + STEP as u64 {
             return;
         }
@@ -321,6 +325,21 @@ impl Tail {
             .any(|s| s.file.metadata().map_or(true, |m| m.len() > s.off))
     }
 
+    /// Whether a file has a hole where its next read starts: bytes that were there and are gone.
+    pub fn holed(&self) -> bool {
+        self.streams.iter().any(|s| {
+            s.file.metadata().is_ok_and(|m| m.len() > s.off)
+                && match lseek(s.file.as_fd(), s.off as i64, Whence::SeekData) {
+                    Ok(data) => data as u64 > s.off,
+                    Err(nix::errno::Errno::ENXIO) => true,
+                    Err(e) => {
+                        crate::log_warn!("cannot check a job's output for a hole: {e}");
+                        false
+                    }
+                }
+        })
+    }
+
     /// The next byte of `out` and of `err` to read.
     pub fn offsets(&self) -> [u64; 2] {
         [self.streams[0].off, self.streams[1].off]
@@ -329,13 +348,38 @@ impl Tail {
     /// Read both files, a buffer from each in turn so neither starves the other, and hand each
     /// piece to `sink` (`stderr` for the `err` file). `sink` answers [`Took::Gone`] to stop (the job
     /// is gone); then so does this. A piece is returned to the filesystem only when `sink` says
-    /// the ring and journal hold it ([`Took::Held`]). At most `rounds` rounds per call, so a job writing flat out gives
+    /// the ring and journal hold it ([`Took::Held`]): at the batch's end, or with `eager` (the kernel's
+    /// [`reclaim_now`](crate::job_kernel::tail::reclaim_now) on a nearly full disk) at once. At most `rounds` rounds per call, so a job writing flat out gives
     /// the caller a turn between batches.
     /// Blocking: the sink writes the ring's chunks and journal,
     /// and this punches the files.
     pub fn drain_batch(
         &mut self,
         rounds: usize,
+        eager: bool,
+        sink: impl FnMut(&[u8], bool) -> Took,
+    ) -> Drained {
+        let drained = self.read_rounds(rounds, eager, sink);
+        if crate::job_kernel::tail::reclaim_now(true, None) {
+            for s in &mut self.streams {
+                s.punch(&mut self.warned);
+            }
+        }
+        drained
+    }
+
+    /// Whether read bytes are to be returned a piece at a time: the spool's filesystem is nearly full.
+    pub fn eager(&self) -> bool {
+        let free = nix::sys::statvfs::fstatvfs(&self.streams[0].file)
+            .ok()
+            .map(|v| v.blocks_available().saturating_mul(v.fragment_size()));
+        crate::job_kernel::tail::reclaim_now(false, free)
+    }
+
+    fn read_rounds(
+        &mut self,
+        rounds: usize,
+        eager: bool,
         mut sink: impl FnMut(&[u8], bool) -> Took,
     ) -> Drained {
         for _ in 0..rounds {
@@ -365,7 +409,12 @@ impl Tail {
                 full |= n == self.buf.len();
                 s.off += n as u64;
                 match sink(&self.buf[..n], i == 1) {
-                    Took::Held => s.punch(&mut self.warned),
+                    Took::Held => {
+                        s.held = s.off;
+                        if eager {
+                            s.punch(&mut self.warned);
+                        }
+                    }
                     // The journal does not hold it: the spool file stays the byte's home until a
                     // rewrite does, and the next piece it takes punches up to here.
                     Took::Unheld => {}
@@ -905,6 +954,29 @@ mod hold_tests {
             "a's directory came back"
         );
         assert_eq!(tree(jobs.stable().path()), before, "the base changed");
+    }
+
+    /// What a batch read is punched once, at its end, and only up to the last piece the sink said it holds:
+    /// a piece it does not hold stays in the file.
+    #[tokio::test]
+    async fn a_batch_returns_what_is_held_at_its_end_and_no_more() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (_base, jobs) = stable();
+        let (spool, mut w) = Spool::create(jobs.stable(), "a").unwrap();
+        w.out.write_all(&vec![1u8; 4 * STEP]).unwrap();
+        w.out.sync_all().unwrap();
+        let hub = Hub::new().unwrap();
+        let mut tail = Tail::open(&hub, &spool, Start::Zero).unwrap();
+        let held = || w.out.metadata().unwrap().blocks() * 512;
+        let all = held();
+        let mut n = 0;
+        tail.drain_batch(ROUNDS, false, |_, _| {
+            assert_eq!(held(), all, "punched before the batch ended");
+            n += 1;
+            if n <= 2 { Took::Held } else { Took::Unheld }
+        });
+        assert_eq!(n, 4);
+        assert_eq!(held(), all - 2 * STEP as u64);
     }
 
     /// `retain` and a job's removal go by name relative to the held directory and remove only real

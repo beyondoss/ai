@@ -341,9 +341,18 @@ impl Wire {
                 "GET",
                 format!("{}&offset={from}&follow=true", job(run, "/output")),
             ),
-            Op::Logs { tail } => {
+            Op::Logs { tail, query } => {
                 let cut = tail.map_or_else(|| "limit=10000".into(), |n| format!("tail={n}"));
-                Request::new("GET", format!("/v1/logs?scope={s}&{cut}"))
+                let query: String = query
+                    .iter()
+                    .flat_map(|q| {
+                        "&query="
+                            .chars()
+                            .map(String::from)
+                            .chain(q.bytes().map(|b| format!("%{b:02X}")))
+                    })
+                    .collect();
+                Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}"))
             }
             Op::Write {
                 path: p,
@@ -514,10 +523,15 @@ impl Wire {
             Op::Logs { .. } => {
                 let mut exited = Vec::new();
                 let mut lines = Vec::new();
+                let (mut gaps, mut runs) = (Vec::new(), Vec::new());
                 for e in doc["entries"].as_array().into_iter().flatten() {
                     let job = e["job"].as_str().unwrap_or_default();
                     match e["type"].as_str() {
-                        Some("exited") => exited.push((job, e["run"].as_u64())),
+                        Some("exited") => {
+                            exited.push((job, e["run"].as_u64()));
+                            runs.push(self.run_of(scope, job));
+                        }
+                        Some("gap") => gaps.push((self.run_of(scope, job), e["bytes"].as_u64())),
                         Some("line") => lines.push(Line {
                             run: self.run_of(scope, job),
                             stderr: e["stream"] == "stderr",
@@ -527,7 +541,12 @@ impl Wire {
                         _ => {}
                     }
                 }
-                Answer::Lines(lines)
+                Answer::Lines {
+                    lines,
+                    gaps,
+                    exited: runs,
+                    more: doc["more"] == json!(true),
+                }
             }
             Op::Write { value, .. } => {
                 if let Some(tag) = r.header("etag") {
@@ -654,7 +673,11 @@ fn output(doc: &Value) -> Answer {
         });
         i += n;
     }
-    let done = doc["state"] == "ended" && doc["end"].as_u64() == Some(from + data.len() as u64);
+    // No bytes below the end is judged as an answer that says nothing follows: a client would ask for the same again,
+    // for ever.
+    let end = doc["end"].as_u64();
+    let done = (doc["state"] == "ended" && end == Some(from + data.len() as u64))
+        || (data.is_empty() && end > Some(from));
     Answer::Output { from, chunks, done }
 }
 

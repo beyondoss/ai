@@ -17,7 +17,7 @@
 //! `AGENT_LIVE_WORKDIR` names a directory that exists **on the target and not on this host** (default
 //! `/work`) — that asymmetry is what makes the result meaningful rather than a local no-op.
 //!
-//! **This runs in CI.** The `exec-live` shard stands up an Alpine container running `execd` and
+//! **This runs in CI.** The `agent-serve-live` shard stands up an Alpine container running `execd` and
 //! points the tests at it. Alpine is deliberate: it is busybox, whose `grep` has no `-Z`/`-I`/`--include` and whose
 //! `find` has no `-printf`, so it exercises the hardest capability rung — and it is what a large
 //! share of real sandboxes actually are. Running against a GNU-flavoured image would quietly skip the

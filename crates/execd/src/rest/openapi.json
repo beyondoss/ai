@@ -897,6 +897,19 @@
               "job_not_found"
             ]
           },
+          "500": {
+            "description": "The output is held and the disk would not give it back at `offset`; ask again from there. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
           "503": {
             "description": "Try again: the server is full or retiring. Error codes: `overloaded`, `retiring`.",
             "content": {
@@ -1392,7 +1405,7 @@
           "jobs"
         ],
         "summary": "Read a scope's job logs",
-        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 4 MiB is cut to the newest that fit, with `more: true`.",
+        "description": "The output of the scope's jobs (with `all_scopes`, of every scope's) as one list of `entries` in time order: `line`, `started`, `exited` and `gap`, each with `t`. A job started without a `name` is listed under its id; a one-shot command's output is not kept. `started` and `exited` are in the list whether or not the job printed. `cursor` is opaque and goes with the query that gave it; send the last answer's `cursor` to read on: every entry is given once, none twice, none skipped. A line that ends after later lines were read comes then, out of time order; each job's stdout lines keep their order, and so do its stderr lines. A line the ring evicted before it was read is one `gap` entry with the bytes lost, never a silent hole. `follow_ms` waits up to that long for the first entry, and answers at once with it (empty, with the cursor it was given, if none came). `more` is true when the answer stopped at `limit` or at its size cap: read again from `cursor`. With no parameters the answer is the newest 100 lines (`tail=100`) and the entries among them. A read with no `cursor` says `before`: give it back as `before` for the page before, down to `null` when nothing older is kept; output dropped at the oldest end is one `gap` entry in the last page. A run removed while its reader was not done with it is one `gap` with no `bytes`, its size not being known. `tail=N` answers the newest N lines that pass the filters and every entry from the oldest of them on (with fewer than N lines, everything kept), and a cursor after them; a tail whose text would pass 1 MiB is cut to the newest that fit, with `more: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/scope"
@@ -1569,7 +1582,7 @@
             }
           },
           "400": {
-            "description": "A malformed number, an unknown query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is refused says what was expected and at which character. Error codes: `invalid_request`, `cursor_query_mismatch`.",
+            "description": "A malformed number, an unknown query parameter, or a `cursor`, `stream`, `query` or `context` that is not valid; a `cursor` made with other `scope`, `all_scopes`, `job`, `run`, `stream`, `query` or `context` (`cursor_query_mismatch`: start again without it). A `query` that is not one, or is over 512 bytes, is `invalid_query`: the message says what was expected, and `error.at` is the mistake's place in the query as sent, counted in characters from 0, when that is certain. Error codes: `invalid_request`, `invalid_query`, `cursor_query_mismatch`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1579,6 +1592,7 @@
             },
             "x-error-codes": [
               "invalid_request",
+              "invalid_query",
               "cursor_query_mismatch"
             ]
           },
@@ -1619,6 +1633,19 @@
             },
             "x-error-codes": [
               "conflict"
+            ]
+          },
+          "500": {
+            "description": "Kept output could not be read. Nothing past it was given: the same cursor reads it once the disk answers. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
             ]
           },
           "503": {
@@ -4359,6 +4386,10 @@
           "match": {
             "type": "boolean",
             "description": "`line`: with `context`, this line matches `query`."
+          },
+          "unsearched": {
+            "type": "boolean",
+            "description": "`line`: with `query`, a part of a line over 1 MiB, which is not searched: it is given whatever was asked."
           },
           "context_cut": {
             "type": "boolean",

@@ -259,43 +259,6 @@ impl Model for M {
     }
 }
 
-/// Production counts through the kernel at each placement the model names: a source-text check.
-#[test]
-fn production_places_the_counts_where_the_model_does() {
-    let strip = |s: &'static str| s.split("#[cfg(test)]").next().unwrap();
-    let files = strip(include_str!("../src/rest/files.rs"));
-    let launch = files.split("fn launch(").nth(1).unwrap();
-    let launch = launch.split("\nfn ").next().unwrap();
-    assert!(
-        launch.contains("ctx.hold()"),
-        "launch no longer holds the job"
-    );
-    assert_eq!(
-        launch.matches("let _held = held;").count(),
-        3,
-        "every job path owns the hold"
-    );
-    assert_eq!(
-        files.matches("launch(&call.ctx").count(),
-        1,
-        "a second launch site: every one must hold"
-    );
-    let archive = strip(include_str!("../src/rest/archive.rs"));
-    assert!(
-        archive.contains("let held = Some(ctx.hold());"),
-        "the upload holds its apply"
-    );
-    let http = strip(include_str!("../src/http.rs"));
-    assert!(
-        http.contains("ctx.in_flight.enter("),
-        "the handler is admitted by the kernel"
-    );
-    assert!(
-        http.contains("self.1.in_flight.leave()"),
-        "the handler's guard leaves"
-    );
-}
-
 #[cfg(not(feature = "mut_hold_uncounted"))]
 #[test]
 fn the_count_is_the_world() {

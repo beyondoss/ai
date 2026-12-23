@@ -22,6 +22,7 @@
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
 //! | [`context_step`], [`context_keeps`] | which lines around a match are given, each once, and what the held lines may take |
 //! | [`page_reads`] | what a page back reads past its end: only the context of its own matches |
@@ -647,7 +648,7 @@ pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
 
 /// The most line text a tail answers, in bytes. Far above a part of a long line, so the newest line is always
 /// kept.
-pub const TAIL_BYTES: u64 = 4194304;
+pub const TAIL_BYTES: u64 = 1_048_576;
 
 /// LG12, LG12-live: whether a tail of `n` holds a line that `after` newer lines follow, `bytes` being its text
 /// and theirs: fewer than `n` lines are newer and the text is within [`TAIL_BYTES`].
@@ -879,6 +880,183 @@ pub fn over_budget(loaded: usize) -> (r: bool)
         return false;
     }
     loaded >= LOADED_MAX
+}
+
+/// What all the reads of the process share, to load output with.
+pub const LOADED_POOL: u64 = 4_194_304;
+
+/// The least and the most one ring read takes.
+pub const PIECE_MIN: u64 = 4_096;
+pub const PIECE_MAX: u64 = 65_536;
+
+/// The runs a read of `runs` runs may hold output of at once.
+pub open spec fn holders(runs: u64) -> int {
+    if runs == 0 { 1 } else if runs > LOADED_MAX { LOADED_MAX as int } else { runs as int }
+}
+
+/// LG41: how much one ring read takes, for one of `readers` reads (at least one) over `runs` runs. A read alone
+/// over up to `LOADED_POOL / PIECE_MAX` runs takes [`PIECE_MAX`].
+///
+/// - LG41: above [`PIECE_MIN`], what every reader may hold at once, `readers` times its runs times a piece, is
+///   within the pool.
+/// - LG41-live: it is never less than [`PIECE_MIN`], so every read gets on.
+pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
+    ensures
+        PIECE_MIN <= r <= PIECE_MAX,
+        r > PIECE_MIN ==> r as int * ((if readers == 0 { 1 } else { readers as int }) * holders(runs)) <= pool,
+{
+    if cfg!(feature = "mut_read_piece_whole") {
+        return PIECE_MAX;
+    }
+    let held: u64 = if runs == 0 { 1 } else if runs > LOADED_MAX as u64 { LOADED_MAX as u64 } else { runs };
+    let readers: u64 = if readers == 0 { 1 } else { readers };
+    let pieces: u64 = match readers.checked_mul(held) {
+        Some(n) => n,
+        None => return PIECE_MIN,
+    };
+    assert(pieces == readers as int * holders(runs));
+    assert(pieces >= 1) by (nonlinear_arith)
+        requires
+            readers >= 1,
+            held >= 1,
+            pieces == readers * held,
+    ;
+    let share = pool / pieces;
+    assert(share as int * pieces as int <= pool) by (nonlinear_arith)
+        requires
+            share == pool as int / pieces as int,
+            pieces >= 1,
+    ;
+    if share < PIECE_MIN {
+        PIECE_MIN
+    } else if share > PIECE_MAX {
+        assert(PIECE_MAX * pieces <= pool) by (nonlinear_arith)
+            requires
+                share > PIECE_MAX,
+                share * pieces <= pool,
+                pieces >= 1,
+        ;
+        PIECE_MAX
+    } else {
+        share
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A loss not yet told.
+// ---------------------------------------------------------------------------------------------
+
+/// LG37, LG37-live: where a cursor leaves a stream that would next give the line at `at`, `lost` being where
+/// output the reader has not yet said was lost begins. Never past it: a cursor past a gap not given would
+/// skip those bytes in silence; a resume from before it meets the loss again and says it.
+pub fn cursor_before_loss(at: u64, lost: Option<u64>) -> (r: u64)
+    ensures
+        r <= at,
+        lost matches Some(from) ==> r <= from && (r == at || r == from),
+        lost is None ==> r == at,
+{
+    if cfg!(feature = "mut_cursor_passes_an_untold_gap") {
+        return at;
+    }
+    match lost {
+        Some(from) if from < at => from,
+        _ => at,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines longer than a part.
+// ---------------------------------------------------------------------------------------------
+
+pub open spec fn continues(b: u8) -> bool {
+    0x80 <= b && b < 0xC0
+}
+
+/// The bytes of the UTF-8 character `b` begins.
+pub open spec fn width(b: u8) -> int {
+    if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+}
+
+/// `text[at..max]` is the start of a character that goes on past `max`.
+pub open spec fn splits(text: Seq<u8>, at: int, max: int) -> bool {
+    &&& !continues(text[at])
+    &&& width(text[at]) > max - at
+    &&& forall|i: int| at < i <= max ==> #[trigger] continues(text[i])
+}
+
+/// LG35: where the first part of `text`, which is longer than `max`, ends: before a character `max` would
+/// split (at most three bytes back), else at `max`, as bytes that are no character are cut.
+pub fn part_end(text: &[u8], max: usize) -> (r: usize)
+    requires
+        4 <= max < text@.len(),
+    ensures
+        max - 3 <= r <= max,
+        r < max ==> splits(text@, r as int, max as int),
+        r == max ==> forall|at: int| max - 3 <= at < max ==> !#[trigger] splits(text@, at, max as int),
+{
+    if cfg!(feature = "mut_part_cuts_a_character") {
+        return max;
+    }
+    let mut at = max;
+    while at > max - 3 && text[at] >= 0x80 && text[at] < 0xC0
+        invariant
+            max - 3 <= at <= max,
+            4 <= max < text@.len(),
+            forall|i: int| at < i <= max ==> #[trigger] continues(text@[i]),
+        decreases at,
+    {
+        at -= 1;
+    }
+    let lead = text[at];
+    let wide: usize = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 };
+    if at < max && !(lead >= 0x80 && lead < 0xC0) && wide > max - at {
+        at
+    } else {
+        proof {
+            assert forall|p: int| max - 3 <= p < max implies !#[trigger] splits(text@, p, max as int) by {
+                if splits(text@, p, max as int) {
+                    if p < at {
+                        assert(continues(text@[at as int]));
+                    } else if p > at {
+                        assert(continues(text@[p]));
+                    }
+                }
+            }
+        }
+        max
+    }
+}
+
+/// The longest line judged whole: matched by a query, and read for its level and message.
+pub const LINE_MAX: u64 = 1048576;
+
+/// What a line longer than a part is to a reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineIs {
+    /// All of it is there: it is judged, and every part goes by that.
+    Whole,
+    /// It may still grow: a search gives none of it yet.
+    Unfinished,
+    /// Past [`LINE_MAX`]: not searched, and given saying so.
+    TooLong,
+}
+
+/// LG36, LG36-live: what a line is, `len` being its bytes so far and `ended` whether no more can come (its
+/// newline was read, or its job ended).
+pub fn line_is(len: u64, ended: bool) -> (r: LineIs)
+    ensures
+        r == LineIs::TooLong <==> len > LINE_MAX,
+        r == LineIs::Whole <==> (len <= LINE_MAX && ended),
+        r == LineIs::Unfinished <==> (len <= LINE_MAX && !ended),
+{
+    if len > LINE_MAX && !cfg!(feature = "mut_long_line_unbounded") {
+        return LineIs::TooLong;
+    }
+    if ended || cfg!(feature = "mut_long_line_judged_early") {
+        LineIs::Whole
+    } else {
+        LineIs::Unfinished
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

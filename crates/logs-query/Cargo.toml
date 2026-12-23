@@ -16,7 +16,10 @@ workspace = true
 # Few on purpose: Beyond's API links this through its FFI.
 [dependencies]
 memchr = "2"
+# Edit distance for `word~`.
+rapidfuzz = "0.5"
 regex = "1"
+serde.workspace = true
 serde_json.workspace = true
 # The query grammar. Exact: what a query means must not move under a `cargo update`.
 tantivy-query-grammar = "=0.27.0"

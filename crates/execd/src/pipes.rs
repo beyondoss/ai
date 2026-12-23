@@ -41,6 +41,7 @@
 //! started has been collected. Every decision
 //! about a job is [`execd_jobs::keeper::pstep`]'s.
 
+use crate::decided::Decided;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
@@ -53,7 +54,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use execd_jobs::keeper::{P, PEv, keeps, output_lost, pstep};
+use execd_jobs::keeper::{P, PEv, keeps, output_lost};
 use execd_jobs::{Expected, KEEPER_VERSION, Peer, PeerCred, admit_peer};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use rustix::event::epoll;
@@ -183,7 +184,7 @@ fn admitted(sock: BorrowedFd<'_>) -> bool {
 
 struct Job {
     mark: String,
-    p: P,
+    p: Decided<P>,
     dir: OwnedFd,
     /// The verdict is left in the spool: a later execd may ask for it (there is a ledger).
     leaves: bool,
@@ -239,7 +240,7 @@ impl Job {
     }
 
     fn event(&mut self, ev: PEv) {
-        if let Some(lost) = pstep(&mut self.p, ev).mark {
+        if let Some(lost) = self.p.step(ev).mark {
             self.verdict(lost);
         }
     }
@@ -459,14 +460,14 @@ impl Server {
             id,
             Job {
                 mark: mark.to_string(),
-                p: P {
+                p: Decided::new(P {
                     eof_out: false,
                     eof_err: false,
                     cut: false,
                     copied: false,
                     blocked: false,
                     marked: None,
-                },
+                }),
                 dir,
                 leaves: self.durable,
                 files: Some(files.map(File::from)),

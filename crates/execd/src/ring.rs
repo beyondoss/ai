@@ -21,6 +21,9 @@ use crate::spool;
 use crate::fault::{self, At, Who};
 pub(crate) use kernel::RANGES_MAX;
 
+/// What [`Ring::read`] answers: where the bytes start, the bytes, and their stderr ranges.
+pub type Window = (u64, Vec<u8>, Vec<(u64, u64)>);
+
 // The kernel's chunk is execd's frame, and its bits are one per byte.
 const _: () = assert!(kernel::CHUNK == FRAME_MAX && kernel::CHUNK == 8 * kernel::CHUNK_BITS);
 
@@ -132,6 +135,8 @@ pub(crate) struct Ring {
     /// stderr bits. Only the pack's regions are worth asking about: a per-chunk layout learns it
     /// from the sidecar's existence.
     bits: Vec<u8>,
+    /// The pack's strides below this offset are returned to the filesystem.
+    punched: u64,
     /// The punch failure was reported once.
     warned_punch: bool,
     /// A refused chunk write has been said.
@@ -167,6 +172,7 @@ impl Ring {
             layout,
             pack: None,
             bits: Vec::new(),
+            punched: 0,
             warned_punch: false,
             warned_refused: false,
             ends_file: None,
@@ -266,6 +272,17 @@ impl Ring {
         true
     }
 
+    /// What a restart does with a recovered ring, in this order: [`Self::cut`] the chunks from `end` on, then
+    /// [`Self::trim`], which drops and punches what retention no longer keeps (a crash can leave chunks dropped
+    /// and not yet punched). Cut first, so nothing is punched above the cut. `false`: the pack could not be cut.
+    pub fn settle(&mut self, end: u64) -> bool {
+        if end < self.end() && !self.cut(end) {
+            return false;
+        }
+        self.trim();
+        true
+    }
+
     /// The ring of a restart that cannot continue the previous one: nothing held, its first byte at `base`
     /// (a chunk boundary past every offset ever told, [`execd_jobs::cold_base`]), so every reader is told one
     /// gap. `whole`, per stream: the first byte it will be given begins a line. It is recorded as how the
@@ -282,6 +299,7 @@ impl Ring {
             ring.ends_file = None;
         }
         ring.base = base;
+        ring.punched = base;
         ring.recovered();
         ring
     }
@@ -421,9 +439,24 @@ impl Ring {
             }
         }
         // Read and write: the tail writes the chunks, and a read serves them from the same
-        // descriptor while the job runs.
-        let Ok(pack) = spool::open_pack(&dir.join(PACK)) else {
-            return ring;
+        // descriptor while the job runs. Where that open is refused what the pack holds is still what it holds: it
+        // is read to be recovered, and the next chunk opens it again. Recovering nothing would have the restart
+        // start the output over and delete it.
+        let (pack, writes) = match spool::open_pack(&dir.join(PACK)) {
+            Ok(pack) => (pack, true),
+            Err(e) => {
+                crate::log_warn!(
+                    "cannot open a job's output for writing dir={}: {e}; what it holds is kept",
+                    dir.display()
+                );
+                match spool::open_pack_ro(&dir.join(PACK)) {
+                    Ok(pack) => (pack, false),
+                    Err(e) => {
+                        unreadable(&dir, e, &mut None);
+                        return ring;
+                    }
+                }
+            }
         };
         let frame = FRAME_MAX as u64;
         let len = pack.metadata().map(|m| m.len()).unwrap_or(0);
@@ -455,6 +488,11 @@ impl Ring {
         } else {
             end < floor && floor.is_multiple_of(frame)
         };
+        if outran && !writes {
+            // It cannot be cut, and a chunk written past it would leave its old strides to be read as this
+            // ring's after another restart: nothing of it is recovered.
+            return ring;
+        }
         if outran {
             // The pack stops short of the journal's first byte: a chunk the journal had advanced
             // past and the disk did not keep. Everything in the pack is behind it, so all of it is
@@ -471,7 +509,7 @@ impl Ring {
         // that never had one gives. Recovering which strides have any would cost a seek each.
         ring.bits = vec![1; files as usize];
         ring.made = true;
-        ring.pack = Some(pack);
+        ring.pack = writes.then_some(pack);
         ring
     }
 
@@ -672,6 +710,13 @@ impl Ring {
 
     /// Append `data`, which came from stderr when `stderr`.
     pub fn push(&mut self, data: &[u8], stderr: bool) {
+        self.push_batched(data, stderr);
+        self.punch_evicted();
+    }
+
+    /// [`Self::push`], leaving the blocks of what it evicts to [`Self::punch_evicted`], which the caller owes
+    /// at its batch's end.
+    pub fn push_batched(&mut self, data: &[u8], stderr: bool) {
         if stderr && !data.is_empty() {
             let at = self.tail.len();
             kernel::set_bits(
@@ -720,11 +765,17 @@ impl Ring {
             }
             (self.base, self.files) = kernel::after_flush(self.base, self.files, wrote);
         }
-        self.trim();
+        self.evict_over();
     }
 
-    /// Drop the whole chunks retention no longer keeps, from the front.
+    /// Drop the whole chunks retention no longer keeps, from the front, and return their blocks.
     pub fn trim(&mut self) {
+        self.evict_over();
+        self.punch_evicted();
+    }
+
+    /// [`Self::trim`] without the punch.
+    fn evict_over(&mut self) {
         let retain = match &self.level {
             None => self.retain,
             Some(level) => {
@@ -826,24 +877,34 @@ impl Ring {
                 unlink_chunk(&self.chunk_bits_path(self.base));
             }
             Layout::Pack => {
-                // A punch: the stride's blocks go, its offset stays (the pack's length is the
-                // stream's byte count), and a hole reads as zeros — which is why recovery takes
-                // the base from the first data byte and never from the length.
-                if !self.warned_punch
-                    && let Some(pack) = self.pack.as_ref()
-                    && let Err(e) = fault::io(At::RingPunch, Who::Path(&self.dir), || {
-                        spool::punch(pack, self.slot(self.base), stride())
-                    })
-                {
-                    self.warned_punch = true;
-                    crate::log_warn!(
-                        "cannot return an evicted chunk to the filesystem: {e}; its blocks stay \
-                         until the job is removed"
-                    );
-                }
                 if !self.bits.is_empty() {
                     self.bits.remove(0);
                 }
+            }
+        }
+    }
+
+    /// Return the blocks of the evicted chunks: one punch for all of them. A punch: the strides' blocks go,
+    /// their offsets stay (the pack's length is the stream's byte count), and a hole reads as zeros — which is
+    /// why recovery takes the base from the first data byte and never from the length.
+    pub fn punch_evicted(&mut self) {
+        if self.layout != Layout::Pack || self.punched >= self.base || self.warned_punch {
+            return;
+        }
+        let Some(pack) = self.pack.as_ref() else {
+            return;
+        };
+        let (from, to) = (self.slot(self.punched), self.slot(self.base));
+        match fault::io(At::RingPunch, Who::Path(&self.dir), || {
+            spool::punch(pack, from, to - from)
+        }) {
+            Ok(()) => self.punched = self.base,
+            Err(e) => {
+                self.warned_punch = true;
+                crate::log_warn!(
+                    "cannot return an evicted chunk to the filesystem: {e}; its blocks stay \
+                     until the job is removed"
+                );
             }
         }
     }
@@ -857,7 +918,15 @@ impl Ring {
     /// Up to `max` bytes from `offset` (or from the oldest byte held, when that is later); where
     /// they start, and the absolute `(from, len)` ranges of them that came from stderr: ascending,
     /// disjoint, at most [`RANGES_MAX`] (the window is cut before the range that would exceed it).
-    pub fn read(&self, offset: u64, max: usize) -> (u64, Vec<u8>, Vec<(u64, u64)>) {
+    pub fn read(&self, offset: u64, max: usize) -> Window {
+        self.read_checked(offset, max).0
+    }
+
+    /// [`Self::read`], and why it is short when the disk refused: bytes that are still held and could not be
+    /// read, which a reader that must lose nothing is told. A file that is not there is not that: its bytes are
+    /// gone.
+    pub fn read_checked(&self, offset: u64, max: usize) -> (Window, Option<std::io::Error>) {
+        let mut failed = None;
         let (from, want) = kernel::window(offset, self.base, self.end(), max);
         let mut out = vec![0u8; want];
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -866,7 +935,7 @@ impl Ring {
         let idle: Option<File> = match self.layout {
             Layout::Pack if self.pack.is_none() && !self.in_memory(offset, max) => {
                 spool::open_pack_ro(&self.dir.join(PACK))
-                    .map_err(|e| unreadable(&self.dir, &e))
+                    .map_err(|e| unreadable(&self.dir, e, &mut failed))
                     .ok()
             }
             _ => None,
@@ -888,8 +957,10 @@ impl Ring {
                 match self.layout {
                     Layout::Pack => {
                         let Some(p) = pack else { break };
-                        let n = spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
-                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
+                        let n = fault::io(At::RingRead, Who::Path(&self.dir), || {
+                            spool::read_at(p, self.slot(at) + seg.pos as u64, dst)
+                        })
+                        .unwrap_or_else(|e| unreadable(&self.dir, e, &mut failed));
                         if n == 0 {
                             break;
                         }
@@ -904,7 +975,7 @@ impl Ring {
                                     Ok(labels) => labels,
                                     // Bytes without their labels would read back as stdout: a gap.
                                     Err(e) => {
-                                        unreadable(&self.dir, &e);
+                                        unreadable(&self.dir, e, &mut failed);
                                         break;
                                     }
                                 };
@@ -912,8 +983,10 @@ impl Ring {
                         }
                     }
                     Layout::PerChunk => {
-                        let n = spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
-                            .unwrap_or_else(|e| unreadable(&self.dir, &e));
+                        let n = fault::io(At::RingRead, Who::Path(&self.dir), || {
+                            spool::read_chunk(&self.chunk_path(at), seg.pos as u64, dst)
+                        })
+                        .unwrap_or_else(|e| unreadable(&self.dir, e, &mut failed));
                         if n == 0 {
                             break;
                         }
@@ -930,7 +1003,7 @@ impl Ring {
                             }
                             // Bytes without their labels would read back as stdout: a gap.
                             Err(e) => {
-                                unreadable(&self.dir, &e);
+                                unreadable(&self.dir, e, &mut failed);
                                 break;
                             }
                         };
@@ -952,7 +1025,7 @@ impl Ring {
             done += n;
         }
         out.truncate(done);
-        (from, out, ranges)
+        ((from, out, ranges), failed)
     }
 }
 
@@ -1057,11 +1130,18 @@ fn scopeguard_remove(p: PathBuf) -> RemoveOnDrop {
 }
 
 /// A chunk the disk would not give back: said, and answered as no bytes, which a reader sees as a gap.
-fn unreadable(dir: &std::path::Path, e: &std::io::Error) -> usize {
+fn unreadable(
+    dir: &std::path::Path,
+    e: std::io::Error,
+    failed: &mut Option<std::io::Error>,
+) -> usize {
     crate::log_error!(
         "cannot read a chunk of a job's output dir={} error={e}",
         dir.display()
     );
+    if e.kind() != std::io::ErrorKind::NotFound {
+        *failed = Some(e);
+    }
     0
 }
 
@@ -1184,6 +1264,99 @@ mod tests {
             "{blocks} blocks held for {} chunks",
             ring.files
         );
+    }
+
+    /// A batch's evictions are one punch at its end, and a crash before it leaves the restarted ring where
+    /// the live one was.
+    #[test]
+    fn a_batchs_evictions_are_punched_once_and_a_crash_before_it_loses_nothing() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut ring, _d) = packed_kept(FRAME_MAX);
+        for b in 0..4u8 {
+            ring.push_batched(&vec![b; FRAME_MAX], false);
+        }
+        let path = ring.pack_path();
+        let blocks = || std::fs::metadata(&path).unwrap().blocks();
+        let base = ring.base;
+        assert_eq!(base, 3 * FRAME_MAX as u64);
+        assert!(blocks() >= 4 * FRAME_MAX as u64 / 512, "punched early");
+        // The crash: the same directory, read again.
+        let dir = ring.dir.clone();
+        drop(ring);
+        let mut again = Ring::recover(FRAME_MAX, dir, 0, Layout::Pack);
+        assert!(again.settle(4 * FRAME_MAX as u64));
+        assert_eq!(again.base, base);
+        assert_eq!(again.read(0, FRAME_MAX).1, vec![3u8; FRAME_MAX]);
+        assert!(blocks() <= 2 * stride() / 512, "{} blocks", blocks());
+        again.push_batched(&vec![4; FRAME_MAX], false);
+        again.punch_evicted();
+        assert!(blocks() <= 2 * stride() / 512, "{} blocks", blocks());
+    }
+
+    /// A restart cuts to the journal's end before it applies retention and punches. The other way round, a
+    /// cut below the live ring's base leaves `punched` above it, and the strides written again are never
+    /// punched.
+    #[test]
+    fn a_restart_cuts_before_it_punches() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (mut ring, _d) = packed_kept(2 * FRAME_MAX);
+        for b in 0..4u8 {
+            ring.push_batched(&vec![b; FRAME_MAX], false);
+        }
+        let path = ring.pack_path();
+        let blocks = || std::fs::metadata(&path).unwrap().blocks();
+        let dir = ring.dir.clone();
+        drop(ring);
+        let mut again = Ring::recover(2 * FRAME_MAX, dir, 0, Layout::Pack);
+        assert!(again.settle(FRAME_MAX as u64));
+        assert_eq!((again.base, again.end()), (0, FRAME_MAX as u64));
+        assert!(again.punched <= again.base);
+        for b in 1..6u8 {
+            again.push(&vec![b; FRAME_MAX], false);
+        }
+        assert_eq!(again.base, 4 * FRAME_MAX as u64);
+        assert!(blocks() <= 2 * stride() / 512, "{} blocks", blocks());
+    }
+
+    /// **A recovered ring decides a line at its base as the live one did** (LOG5): the record beside the chunks says
+    /// how each chunk ended, so a base that follows a newline is a line start after a restart, and one that follows
+    /// a fragment is not. A directory an older build wrote has no record and answers no.
+    ///
+    /// Red under `mut_ring_recovers_blind`.
+    #[test]
+    fn a_recovered_ring_knows_whether_its_base_is_a_line_start() {
+        for layout in [Layout::Pack, Layout::PerChunk] {
+            for (last, whole) in [(b'\n', true), (b'x', false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut ring = Ring::new(FRAME_MAX, dir.path().join("job"), layout).kept();
+                let mut chunk = vec![b'x'; FRAME_MAX];
+                chunk[FRAME_MAX - 1] = last;
+                for _ in 0..6 {
+                    ring.push(&chunk, false);
+                }
+                assert_eq!(ring.base, 5 * FRAME_MAX as u64);
+                assert_eq!(ring.line_start(false), whole, "{layout:?}: live");
+                assert!(
+                    ring.line_start(true),
+                    "{layout:?}: no stderr byte was evicted"
+                );
+                let path = ring.dir.clone();
+                drop(ring);
+                let end = 6 * FRAME_MAX as u64;
+                let ring = Ring::recover(FRAME_MAX, path.clone(), end, layout);
+                assert_eq!(ring.base, 5 * FRAME_MAX as u64);
+                assert_eq!(ring.line_start(false), whole, "{layout:?}: recovered");
+                assert!(ring.line_start(true), "{layout:?}: recovered, stderr");
+                // An older build's directory: no record, and the answer is the old one.
+                drop(ring);
+                std::fs::remove_file(path.join(ENDS)).unwrap();
+                let ring = Ring::recover(FRAME_MAX, path, end, layout);
+                assert!(
+                    !ring.line_start(false),
+                    "{layout:?}: no record is no answer"
+                );
+            }
+        }
     }
 
     // In here because no integration test turns red when a punched front is served (checked by breaking it).
