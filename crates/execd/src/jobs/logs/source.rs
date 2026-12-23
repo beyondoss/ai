@@ -8,6 +8,7 @@ use super::long::{Judged, Said, Verdict, judge};
 use super::order::{Ranked, Span, exit_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
+use bytes::BytesMut;
 use execd_jobs::logs::{
     Cursor, GAP, Key, LINE, LongPart, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts,
     gap_upto, given, in_span, item_time, long_part, mark_advance, merge_lt, page_holds, page_reads,
@@ -95,6 +96,9 @@ pub(super) struct Src {
     pub(super) scope: String,
     /// Kept from this request's first read of the output to its end.
     pub(super) pin: std::sync::OnceLock<output::Pin>,
+    /// The memory of its last window, for the next: kept only while there is more to read, so a request that has
+    /// caught up, or waits, holds none.
+    buf: std::sync::Mutex<BytesMut>,
     /// The job's mark, where the entries carry it: the library's read only ([`super::read`]).
     pub(super) mark: Option<String>,
     /// Its name, or its id when it has none.
@@ -197,6 +201,7 @@ impl Src {
             born,
             scope,
             pin: std::sync::OnceLock::new(),
+            buf: Default::default(),
             mark: None,
             job,
             run,
@@ -739,8 +744,14 @@ impl Src {
     ) -> Result<(output::Guard, output::Window), String> {
         let upto = output::Upto::of(&locked(&self.cell));
         self.pin.get_or_init(|| out.pin());
-        match output::read_checked(out, upto, offset, max, whole_records).await {
-            Some((out, Ok(window))) => {
+        let into = std::mem::take(&mut *locked(&self.buf));
+        match output::read_checked(out, upto, offset, max, whole_records, into).await {
+            Some((out, Ok(mut window))) => {
+                let data = window.data.split();
+                let rest = std::mem::replace(&mut window.data, data);
+                if window.from + (window.data.len() as u64) < upto.end {
+                    *locked(&self.buf) = rest;
+                }
                 #[cfg(test)]
                 READ.set(READ.get() + window.data.len() as u64);
                 Ok((out, window))

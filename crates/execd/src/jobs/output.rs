@@ -26,6 +26,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use bytes::BytesMut;
+
 use nix::sys::inotify::WatchDescriptor;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -33,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Job, JobCell};
 use crate::Ctx;
 use crate::fault::{self, At, Who};
-use crate::log::format::Stream;
+use crate::log::format::{RECORD_MAX, Stream};
 use crate::log::read::{Cursor, Held, Hint, Item, Place, Reader, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
@@ -288,7 +290,8 @@ impl Marks {
 #[derive(Default)]
 pub(crate) struct Window {
     pub from: u64,
-    pub data: Vec<u8>,
+    /// A caller that reads on hands the same allocation back ([`read_checked`]).
+    pub data: BytesMut,
     /// For each stream, whether its first byte at or after `from` starts a line. Of a window with data.
     pub starts: [bool; 2],
     /// `(start, length)` of each run of stderr in `data`.
@@ -305,9 +308,11 @@ fn read_log(
     max: usize,
     whole_records: bool,
     place: &mut Option<Place>,
+    into: BytesMut,
 ) -> std::io::Result<Window> {
     let mut w = Window {
         from: offset,
+        data: into,
         ..Window::default()
     };
     let Some(at) = at else {
@@ -360,6 +365,12 @@ fn gather(
     w: &mut Window,
     passed: &mut Vec<Hint>,
 ) -> std::io::Result<bool> {
+    // Room for all of it at once: a buffer that grows copies what it holds. Of one handed back, this takes its
+    // memory again where no slice of it is still held.
+    let past = if whole_records { RECORD_MAX } else { 0 };
+    let held = upto.end.saturating_sub(w.from);
+    w.data
+        .reserve(usize::try_from(held).map_or(max, |n| n.min(max + past)));
     // Whether the last record was given whole, so that the cursor's place is where this window ends.
     let mut whole = true;
     loop {
@@ -465,6 +476,7 @@ fn read_held(
     max: usize,
     whole_records: bool,
     place: &mut Option<Place>,
+    into: &mut BytesMut,
 ) -> Option<std::io::Result<Window>> {
     let at = at?;
     if cfg!(feature = "mut_log_read_on_thread") {
@@ -497,17 +509,22 @@ fn read_held(
         let mut cursor = log.read(from);
         let mut w = Window {
             from: offset,
+            data: std::mem::take(into),
             ..Window::default()
         };
         let mut passed = Vec::new();
         let whole = match gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed) {
             Ok(whole) => whole,
-            Err(e) if owes_the_disk(&e) => return None,
+            Err(e) if owes_the_disk(&e) => {
+                give_back(w, into);
+                return None;
+            }
             Err(e) => return Some(Err(e)),
         };
         // Short: the segment ends here, or a gap, or a disk read is owed. The long way says which.
         let least = if whole_records { max / 2 } else { max };
         if w.from != offset || w.data.len() < least {
+            give_back(w, into);
             return None;
         }
         *place = whole.then(|| cursor.place());
@@ -519,6 +536,12 @@ fn read_held(
         }
         Some(Ok(w))
     })
+}
+
+/// A read on the runtime that a thread must make after all: its buffer is for that read.
+fn give_back(w: Window, into: &mut BytesMut) {
+    *into = w.data;
+    into.clear();
 }
 
 /// No place or no thread for a read: it fails as one the disk refused does.
@@ -534,15 +557,32 @@ pub(crate) async fn read_checked(
     offset: u64,
     max: usize,
     whole_records: bool,
+    mut into: BytesMut,
 ) -> Option<(Guard, std::io::Result<Window>)> {
     let at = out.log();
-    if let Some(w) = read_held(at.as_ref(), upto, offset, max, whole_records, &mut None) {
+    if let Some(w) = read_held(
+        at.as_ref(),
+        upto,
+        offset,
+        max,
+        whole_records,
+        &mut None,
+        &mut into,
+    ) {
         // A search that stays on the runtime still lets the others run.
         tokio::task::yield_now().await;
         return Some((out, w));
     }
     reads::run(out, move |out| {
-        let w = read_log(at.as_ref(), upto, offset, max, whole_records, &mut None);
+        let w = read_log(
+            at.as_ref(),
+            upto,
+            offset,
+            max,
+            whole_records,
+            &mut None,
+            into,
+        );
         Some((out, w))
     })
     .await
@@ -559,12 +599,13 @@ pub(crate) async fn window(
     mut place: Option<Place>,
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
-    if let Some(w) = read_held(at.as_ref(), upto, offset, max, false, &mut place) {
+    let mut into = BytesMut::new();
+    if let Some(w) = read_held(at.as_ref(), upto, offset, max, false, &mut place, &mut into) {
         return Some((w, place));
     }
     reads::run(out, move |out| {
         let _held = out;
-        let w = read_log(at.as_ref(), upto, offset, max, false, &mut place);
+        let w = read_log(at.as_ref(), upto, offset, max, false, &mut place, into);
         Some((w, place))
     })
     .await
@@ -1265,6 +1306,16 @@ impl Job {
 
     pub(crate) fn window(&self, offset: u64, max: usize) -> Window {
         let at = self.output.try_lock().expect("unshared").log();
-        read_log(at.as_ref(), Upto::of(self), offset, max, false, &mut None).expect("readable")
+        let into = BytesMut::new();
+        read_log(
+            at.as_ref(),
+            Upto::of(self),
+            offset,
+            max,
+            false,
+            &mut None,
+            into,
+        )
+        .expect("readable")
     }
 }
