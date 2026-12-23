@@ -401,7 +401,7 @@ impl Reader {
     pub(super) async fn round<A: Answer>(&mut self, out: &mut A) -> Round {
         while let Some(at) = self.vanished.pop() {
             self.vanished_event(out, &at);
-            if out.held() >= BATCH {
+            if out.full() {
                 return Round::Full;
             }
         }
@@ -475,7 +475,7 @@ impl Reader {
             if self.limit.is_some_and(|n| self.sent >= n) {
                 return Round::Limit;
             }
-            if out.held() >= BATCH {
+            if out.full() {
                 return Round::Full;
             }
         }

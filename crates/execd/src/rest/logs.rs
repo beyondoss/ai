@@ -468,14 +468,14 @@ async fn read(reader: Reader, asked: Asked<'_>, room: held::Room) -> Result<Docu
 }
 
 /// The sink of a long poll: whether there is an entry to give.
-struct Waiter {
+pub(crate) struct Waiter {
     caller: mpsc::Sender<Bytes>,
     seen: bool,
     failed: Option<Failure>,
 }
 
 impl Waiter {
-    fn new(caller: mpsc::Sender<Bytes>) -> Self {
+    pub(crate) fn new(caller: mpsc::Sender<Bytes>) -> Self {
         Self {
             caller,
             seen: false,
@@ -484,7 +484,7 @@ impl Waiter {
     }
 
     /// `true`: there is an entry. A search that got no turn counts: the read after it says so.
-    fn entry(self) -> Result<bool, ApiError> {
+    pub(crate) fn entry(self) -> Result<bool, ApiError> {
         match self.failed {
             Some(Failure::Busy) => Ok(true),
             Some(f) if !self.seen => Err(ended(f)),
@@ -504,9 +504,13 @@ impl Answer for Waiter {
         self.failed = Some(f);
     }
 
-    // Something to hand over is what ends the wait.
     fn held(&self) -> usize {
         usize::from(self.seen)
+    }
+
+    // The first entry ends the wait: the read after it gives what there is, so none of the rest is read here.
+    fn full(&self) -> bool {
+        self.seen
     }
 
     async fn hand(&mut self, _: bool) -> Result<(), crate::exec::Cut> {
