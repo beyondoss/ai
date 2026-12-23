@@ -1478,7 +1478,7 @@ time index says the range can begin, after finding that stream's line start from
 past its first entry at or after `until`. A stream with no line start between the ring's first byte and that place, whose first byte
 held is inside a line, has the run read from the start, which drops the cut line. A stream that lost output inside a line
 drops it up to its newline, also when the reader is caught up with none of it held: the rest may be written later. A cursor and a `before` carry the range as resolved. A cursor names each open
-run with its job, so one that is removed before it was all given is a `gap` with no `bytes`. A run the cursor leaves out
+run with its job, so one that is removed before it was all given is a `gap` with no `bytes`. A run is left out only on what the read saw of it, never on what the job is by the time the cursor is made: one found with no more for now is named, since what it wrote afterwards may be timed behind the mark. A run the cursor leaves out
 (finished, everything left of it past the mark) and then removed is not announced. A `before` also carries where the first answer's cursor reads each run still
 writing, so a line not finished then comes from that cursor only (`page_holds`).
 

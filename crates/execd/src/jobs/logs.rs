@@ -35,7 +35,7 @@
 //! `{"v":4,"q":query,"k":mark,"s":seen,"r":range,"o":[[[born, run, stdout, stderr, flags], job, mark, scope]]}`,
 //! and `p`, a page's end, when it is the rest of a page back that was cut short (`cursor::Named`).
 //! It says "every entry up to `k` was given" ([`execd_jobs::logs::given`]); `o` names only the runs that differ:
-//! those still writing, and those with an entry at or before the mark still to come
+//! those still writing, those whose end this read did not see, and those with an entry at or before the mark still to come
 //! ([`execd_jobs::logs::may_omit`]). A run is known by the stamp it was born with; one born after `s` is new. So a
 //! finished run that was read costs nothing, and the cursor is bounded by the runs still open
 //! ([`execd_jobs::logs::cursor_lists`]); finished runs read part of the way are named too while the text stays under
