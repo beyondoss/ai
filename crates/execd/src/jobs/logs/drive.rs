@@ -22,6 +22,16 @@ impl Reader {
         self.turn.is_some()
     }
 
+    /// A search past its budget that cannot end its answer yet lets those waiting read first.
+    async fn yield_turn(&mut self) {
+        if cfg!(feature = "mut_logs_search_keeps_turn") || self.turn.is_none() {
+            return;
+        }
+        self.turn = None;
+        self.turn = turn::again().await;
+        self.since = Instant::now();
+    }
+
     /// Hand over a batch. A reader whose client takes nothing lets go of the output it has loaded, to read it
     /// again when the client takes more; and a search, after as long as its budget, of the turn.
     pub(super) async fn give<A: Answer>(&mut self, out: &mut A, last: bool) -> Result<(), Cut> {
@@ -164,7 +174,7 @@ pub(super) async fn run<A: Answer>(
                 }
                 Round::Drained => break,
                 // Not yet: what is done would be done again. The limit and the batch are seen on the next turn.
-                Round::Spent if !r.may_stop() => {}
+                Round::Spent if !r.may_stop() => r.yield_turn().await,
                 Round::Spent => {
                     r.cursor_frame(out, true, AnswerEnd::Budget);
                     // Others waiting go before it reads on.

@@ -33,6 +33,12 @@ pub(super) async fn turn() -> Option<Turn> {
     tokio::time::timeout(wait, TURN.acquire()).await.ok()?.ok()
 }
 
+/// The turn again, for a search part way through its answer: behind all that wait, and however long that is,
+/// since it holds what it has not yet committed.
+pub(super) async fn again() -> Option<Turn> {
+    TURN.acquire().await.ok()
+}
+
 /// [`SEARCH_BUDGET`], or what a test says (`logs.budget`: ms).
 pub(super) fn budget() -> Duration {
     fault::knob(At::LogsBudget, Who::Execd)

@@ -341,7 +341,7 @@ struct Page {
 
 impl Answer for Page {
     fn entry(&mut self, e: &Entry<'_>) {
-        e.write(Order::DOCUMENT, &mut self.entries);
+        e.write(Order::Document, &mut self.entries);
         self.entries.push(b',');
         self.pending_lines += u64::from(e.kind == "line");
     }

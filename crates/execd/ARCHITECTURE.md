@@ -1489,7 +1489,7 @@ every finished run part read fits in the cursor (`cursor_lists`), and no run is 
 (`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs are part read. A follow
 says `more` and goes on. A tail out of time stops its backwards scan, answers from where every newer line was read, and
 says `more` and `before` there; the page from it goes on, and stops only below where it began. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
-its client takes no batch for as long as the budget, and while a follow has nothing to read. One that waits
+its client takes no batch for as long as the budget, and while a follow has nothing to read. An answer that is past its budget and cannot end yet (`search_stops`) lets those waiting read first and takes the turn again behind them. One that waits
 `SEARCH_WAIT` gets an `error` frame with `code: search_busy` (REST `503`). `drive` ends the read when the caller
 leaves, whether or not it had anything to write.
 

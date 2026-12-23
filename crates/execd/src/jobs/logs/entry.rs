@@ -31,141 +31,124 @@ pub(crate) struct Entry<'a> {
     pub(crate) scope: Option<&'a str>,
 }
 
-#[derive(Clone, Copy)]
-enum Member {
-    Type,
-    T,
-    Job,
-    Run,
-    Stream,
-    Offset,
-    Level,
-    Message,
-    Match,
-    ContextCut,
-    Line,
-    Partial,
-    Code,
-    Signal,
-    Bytes,
-    Mark,
-    Scope,
-}
-
 /// The order an entry's members come in: the op's stream and the library have one, and a REST document has its
 /// names sorted.
 #[derive(Clone, Copy)]
-pub(crate) struct Order(&'static [Member]);
-
-use Member as M;
-
-impl Order {
-    pub(crate) const STREAM: Self = Self(&[
-        M::Type,
-        M::T,
-        M::Job,
-        M::Run,
-        M::Stream,
-        M::Offset,
-        M::Level,
-        M::Message,
-        M::Match,
-        M::ContextCut,
-        M::Line,
-        M::Partial,
-        M::Code,
-        M::Signal,
-        M::Bytes,
-        M::Mark,
-        M::Scope,
-    ]);
-    pub(crate) const DOCUMENT: Self = Self(&[
-        M::Bytes,
-        M::Code,
-        M::ContextCut,
-        M::Job,
-        M::Level,
-        M::Line,
-        M::Mark,
-        M::Match,
-        M::Message,
-        M::Offset,
-        M::Partial,
-        M::Run,
-        M::Scope,
-        M::Signal,
-        M::Stream,
-        M::T,
-        M::Type,
-    ]);
+pub(crate) enum Order {
+    Stream,
+    Document,
 }
 
 impl Entry<'_> {
     /// Append the entry's object to `out`: byte for byte what `serde_json` writes for those members in that
-    /// order (a test holds it to that). By hand because a full read writes one for every line, and through
-    /// `serde_json`'s map that took half again as long.
+    /// order (a test holds it to that). By hand, each order straight through: a full read writes one for every
+    /// line, and through `serde_json`'s map that took half again as long. `kind`, `t` and `stream` are execd's
+    /// own words, with nothing to escape.
     pub(crate) fn write(&self, order: Order, out: &mut Vec<u8>) {
-        out.push(b'{');
-        let from = out.len();
-        for member in order.0 {
-            match member {
-                M::Type => text(out, from, b"\"type\":", Some(self.kind)),
-                M::T => text(out, from, b"\"t\":", Some(self.t)),
-                M::Job => text(out, from, b"\"job\":", Some(self.job)),
-                M::Run => number(out, from, b"\"run\":", Some(self.run)),
-                M::Stream => text(out, from, b"\"stream\":", self.stream),
-                M::Offset => number(out, from, b"\"offset\":", self.offset),
-                M::Level => text(out, from, b"\"level\":", self.level),
-                M::Message => text(out, from, b"\"message\":", self.message),
-                M::Match => flag(out, from, b"\"match\":true", self.matched),
-                M::ContextCut => flag(out, from, b"\"context_cut\":true", self.context_cut),
-                M::Line => text(out, from, b"\"line\":", self.line.as_deref()),
-                M::Partial => flag(out, from, b"\"partial\":true", self.partial),
-                M::Code => signed(out, from, b"\"code\":", self.code),
-                M::Signal => signed(out, from, b"\"signal\":", self.signal),
-                M::Bytes => number(out, from, b"\"bytes\":", self.bytes),
-                M::Mark => text(out, from, b"\"mark\":", self.mark),
-                M::Scope => text(out, from, b"\"scope\":", self.scope),
-            }
+        match order {
+            Order::Stream => self.stream_order(out),
+            Order::Document => self.document_order(out),
         }
+    }
+
+    #[inline]
+    fn stream_order(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"{\"type\":\"");
+        out.extend_from_slice(self.kind.as_bytes());
+        out.extend_from_slice(b"\",\"t\":\"");
+        out.extend_from_slice(self.t.as_bytes());
+        out.extend_from_slice(b"\",\"job\":\"");
+        push_json_text(out, self.job);
+        out.extend_from_slice(b"\",\"run\":");
+        push_u64(out, self.run);
+        if let Some(stream) = self.stream {
+            out.extend_from_slice(b",\"stream\":\"");
+            out.extend_from_slice(stream.as_bytes());
+            out.push(b'"');
+        }
+        number(out, b",\"offset\":", self.offset);
+        text(out, b",\"level\":\"", self.level);
+        text(out, b",\"message\":\"", self.message);
+        flag(out, b",\"match\":true", self.matched);
+        flag(out, b",\"context_cut\":true", self.context_cut);
+        text(out, b",\"line\":\"", self.line.as_deref());
+        flag(out, b",\"partial\":true", self.partial);
+        signed(out, b",\"code\":", self.code);
+        signed(out, b",\"signal\":", self.signal);
+        number(out, b",\"bytes\":", self.bytes);
+        text(out, b",\"mark\":\"", self.mark);
+        text(out, b",\"scope\":\"", self.scope);
         out.push(b'}');
     }
-}
 
-/// A member's name, after a comma when it is not the object's first.
-fn name(out: &mut Vec<u8>, from: usize, name: &[u8]) {
-    if out.len() > from {
-        out.push(b',');
+    fn document_order(&self, out: &mut Vec<u8>) {
+        out.push(b'{');
+        // What comes before `job`, which every entry has, is followed by its comma.
+        if self.bytes.is_some() {
+            number(out, b"\"bytes\":", self.bytes);
+            out.push(b',');
+        }
+        if self.code.is_some() {
+            signed(out, b"\"code\":", self.code);
+            out.push(b',');
+        }
+        flag(out, b"\"context_cut\":true,", self.context_cut);
+        out.extend_from_slice(b"\"job\":\"");
+        push_json_text(out, self.job);
+        out.push(b'"');
+        text(out, b",\"level\":\"", self.level);
+        text(out, b",\"line\":\"", self.line.as_deref());
+        text(out, b",\"mark\":\"", self.mark);
+        flag(out, b",\"match\":true", self.matched);
+        text(out, b",\"message\":\"", self.message);
+        number(out, b",\"offset\":", self.offset);
+        flag(out, b",\"partial\":true", self.partial);
+        out.extend_from_slice(b",\"run\":");
+        push_u64(out, self.run);
+        text(out, b",\"scope\":\"", self.scope);
+        signed(out, b",\"signal\":", self.signal);
+        if let Some(stream) = self.stream {
+            out.extend_from_slice(b",\"stream\":\"");
+            out.extend_from_slice(stream.as_bytes());
+            out.push(b'"');
+        }
+        out.extend_from_slice(b",\"t\":\"");
+        out.extend_from_slice(self.t.as_bytes());
+        out.extend_from_slice(b"\",\"type\":\"");
+        out.extend_from_slice(self.kind.as_bytes());
+        out.extend_from_slice(b"\"}");
     }
-    out.extend_from_slice(name);
 }
 
-fn text(out: &mut Vec<u8>, from: usize, key: &[u8], value: Option<&str>) {
+/// A string member, `head` being all before its contents.
+#[inline]
+fn text(out: &mut Vec<u8>, head: &[u8], value: Option<&str>) {
     let Some(value) = value else { return };
-    name(out, from, key);
-    out.push(b'"');
+    out.extend_from_slice(head);
     push_json_text(out, value);
     out.push(b'"');
 }
 
-fn number(out: &mut Vec<u8>, from: usize, key: &[u8], value: Option<u64>) {
+#[inline]
+fn number(out: &mut Vec<u8>, head: &[u8], value: Option<u64>) {
     let Some(value) = value else { return };
-    name(out, from, key);
+    out.extend_from_slice(head);
     push_u64(out, value);
 }
 
-fn signed(out: &mut Vec<u8>, from: usize, key: &[u8], value: Option<i32>) {
+fn signed(out: &mut Vec<u8>, head: &[u8], value: Option<i32>) {
     let Some(value) = value else { return };
-    name(out, from, key);
+    out.extend_from_slice(head);
     if value < 0 {
         out.push(b'-');
     }
     push_u64(out, u64::from(value.unsigned_abs()));
 }
 
-fn flag(out: &mut Vec<u8>, from: usize, whole: &[u8], set: bool) {
+#[inline]
+fn flag(out: &mut Vec<u8>, whole: &[u8], set: bool) {
     if set {
-        name(out, from, whole);
+        out.extend_from_slice(whole);
     }
 }
 

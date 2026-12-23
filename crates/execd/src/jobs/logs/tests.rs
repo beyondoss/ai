@@ -1232,7 +1232,7 @@ fn an_entry_is_what_serde_writes() {
     for text in texts {
         let full = Entry {
             kind: "line",
-            t: text,
+            t: "2026-12-22T17:00:00.000000000Z",
             job: text,
             run: u64::MAX,
             stream: Some("stderr"),
@@ -1251,18 +1251,18 @@ fn an_entry_is_what_serde_writes() {
         };
         let bare = Entry {
             kind: "gap",
-            t: text,
+            t: "2026-12-22T17:00:00.000000000Z",
             job: text,
             ..Entry::default()
         };
         for e in [full, bare] {
             // A `Value` sorts its names: the document's order.
             let mut document = Vec::new();
-            e.write(Order::DOCUMENT, &mut document);
+            e.write(Order::Document, &mut document);
             let value: Value = serde_json::from_slice(&document).unwrap();
             assert_eq!(String::from_utf8_lossy(&document), value.to_string());
             let mut stream = Vec::new();
-            e.write(Order::STREAM, &mut stream);
+            e.write(Order::Stream, &mut stream);
             assert_eq!(serde_json::from_slice::<Value>(&stream).unwrap(), value);
             assert!(stream.starts_with(b"{\"type\":"));
             assert_eq!(stream.len(), document.len());

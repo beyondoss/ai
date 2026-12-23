@@ -77,7 +77,7 @@ impl Stream {
 
 impl Answer for Stream {
     fn entry(&mut self, e: &Entry<'_>) {
-        e.write(Order::STREAM, &mut self.out);
+        e.write(Order::Stream, &mut self.out);
         self.out.push(b'\n');
     }
 

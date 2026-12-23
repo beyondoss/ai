@@ -689,3 +689,49 @@ async fn a_cursor_with_context_stays_small_over_many_finished_runs() {
     }
     assert_eq!(once(&got), once(&full));
 }
+
+/// A search whose answer cannot end at its budget (a run read part of the way does not fit in its cursor) lets a
+/// search that waits read first, not after the whole of it.
+#[tokio::test]
+async fn a_search_that_cannot_stop_yet_still_lets_others_read() {
+    let fx = rig();
+    // 8 MB, a match every hundred lines.
+    fx.start(
+        "big",
+        "awk 'BEGIN{for(i=0;i<80000;i++) printf \"%s %092d\\n\", (i%100==1)?\"needle\":\"hay   \", i}'",
+    )
+    .await;
+    fx.ended(&["big"]).await;
+    fx.start("tiny", "echo needle").await;
+    fx.ended(&["tiny"]).await;
+    // Running programs with long names fill the cursor, so the big run cannot be named in it part way.
+    for i in 0..24 {
+        fx.start(
+            &format!("r{i:02}-{}", "n".repeat(56)),
+            "echo up; exec sleep 300",
+        )
+        .await;
+    }
+    fx.points.hold("logs.chunk");
+    fx.points.set("logs.budget", 0);
+    fx.points.set("logs.wait", 120_000);
+    let read = |params: &'static [(&'static str, &'static str)]| {
+        let rest = Rest::new(fx.addr, None);
+        tokio::spawn(async move {
+            let r = rest.call("GET", &url(params), &[], b"").await;
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            Instant::now()
+        })
+    };
+    let first = read(&[("query", "needle"), ("since", "1h"), ("limit", "10000")]);
+    fx.points.reached("logs.chunk", 1).await;
+    let second = read(&[("query", "needle"), ("job", "tiny")]);
+    // Both have asked for the turn.
+    fx.points.reached("logs.wait", 2).await;
+    fx.points.release("logs.chunk");
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert!(
+        second < first,
+        "the second search was answered after the first"
+    );
+}
