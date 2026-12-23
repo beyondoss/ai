@@ -5,12 +5,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use execd_jobs::logs::{
-    Cursor, EXITED, GAP, HINTS, INDEX_GAP_NS, Key, LINE, LOADED_MAX, NameStart, STARTED,
-    TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts, given, in_span,
-    index_cover, index_from, index_load, index_push, item_time, log_stamp, mark_advance,
-    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
-    page_ceil, retain_admit, rewind_owes, tail_holds, tail_reads, tail_start, time_ceil,
-    time_floor, vanished_owes,
+    CURSOR_BYTES, CURSOR_CHARS, Cursor, EXITED, GAP, INDEX_GAP_NS, Key, LINE, LOADED_MAX,
+    NameStart, STARTED, TAIL_BYTES, by_mark, cursor_lists, cursor_resume, demoted_by, gap_cuts,
+    given, in_span, index_cover, index_from, index_load, index_push, item_time, log_stamp,
+    mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page,
+    over_budget, page_ceil, page_cuts, page_holds, retain_admit, rewind_owes, tail_holds,
+    tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -254,23 +254,38 @@ fn p1_a_cursor_leaves_out_only_what_the_mark_answers_for() {
 }
 
 /// LG17, `mut_cursor_lists_done`: of a thousand finished runs read to the end none is named, and of a thousand
-/// read part of the way at most `HINTS`.
+/// read part of the way only as many as fit under `CURSOR_CHARS` (`mut_cursor_hints_unbounded`).
 #[test]
 fn p11_a_cursor_names_a_bounded_number_of_finished_runs() {
     let mark = key(10, 0, 0, LINE);
-    let named = |next: Option<Key>, partial: bool| {
-        let mut hints = 0;
-        (0..1000)
+    let named = |next: Option<Key>, partial: bool, cost: u64| {
+        let mut used = 100;
+        let n = (0..1000)
             .filter(|_| {
-                let l = cursor_lists(true, true, next, mark, partial, hints);
-                hints += u64::from(l);
+                let l = cursor_lists(true, true, next, mark, partial, used, cost);
+                used += if l { cost } else { 0 };
                 l
             })
-            .count() as u64
+            .count() as u64;
+        (n, used)
     };
-    assert_eq!(named(None, true), 0);
-    assert_eq!(named(Some(key(11, 1, 0, LINE)), false), 0);
-    assert_eq!(named(Some(key(11, 1, 0, LINE)), true), HINTS);
+    assert_eq!(named(None, true, 100).0, 0);
+    assert_eq!(named(Some(key(11, 1, 0, LINE)), false, 100).0, 0);
+    for cost in [1, 45, 150, 2000] {
+        let (n, used) = named(Some(key(11, 1, 0, LINE)), true, cost);
+        assert_eq!(n, (CURSOR_BYTES - 100) / cost, "as many as fit");
+        assert!((4 * used).div_ceil(3) < CURSOR_CHARS);
+    }
+}
+
+/// LG28, `mut_page_takes_open_line`, `mut_page_forgets_open_line`.
+#[test]
+fn p5_a_page_leaves_a_line_still_open_to_the_cursor() {
+    assert!(page_holds(9, 10));
+    assert!(!page_holds(10, 10));
+    assert!(page_cuts(true, 0, u64::MAX));
+    assert!(page_cuts(false, 100, 100 + INDEX_GAP_NS - 1));
+    assert!(!page_cuts(false, 100, 100 + INDEX_GAP_NS));
 }
 
 /// LG18, LG19, `mut_tail_stops_when_full`, `mut_tail_start_past_oldest`.

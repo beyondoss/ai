@@ -1466,7 +1466,7 @@
             "name": "until",
             "in": "query",
             "required": false,
-            "description": "Only entries before this time, the time excluded. Written as `since` is. Not with `follow` or `follow_ms`. `400` when it is not after `since`.",
+            "description": "Only entries before this time, the time excluded. Written as `since` is. With `follow`, the stream ends once this time has passed and everything before it was given. `400` when it is not after `since`.",
             "schema": {
               "type": "string"
             }
@@ -1484,7 +1484,7 @@
             "name": "follow",
             "in": "query",
             "required": false,
-            "description": "Answer `application/x-ndjson` and keep the connection open: entries as they come, a `{\"cursor\":..}` frame after each batch covering everything before it, `{}` heartbeats, and `{\"error\":..}` if it must stop. Starts from `cursor`, `since` or `tail` (default 100); with a `cursor`, `tail` and `since` are accepted and the cursor wins. Not with `follow_ms`, `before` or `until`.",
+            "description": "Answer `application/x-ndjson` and keep the connection open: entries as they come, a `{\"cursor\":..}` frame after each batch covering everything before it, `{}` heartbeats, and `{\"error\":..}` if it must stop. Starts from `cursor`, `since` or `tail` (default 100); with a `cursor`, `tail` and `since` are accepted and the cursor wins. With `until`, ends with a cursor frame saying `end` once it has passed. Not with `follow_ms` or `before`.",
             "schema": {
               "type": "boolean",
               "default": false
@@ -4417,6 +4417,10 @@
           "error": {
             "type": "string",
             "description": "The stream must stop; the body ends."
+          },
+          "end": {
+            "type": "boolean",
+            "description": "On the last cursor frame of a followed range: everything before `until` was given."
           }
         }
       }

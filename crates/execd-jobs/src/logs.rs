@@ -19,6 +19,7 @@
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
 //! | [`page_ceil`], [`older_page`] | a page back: the entries it holds, and whether there is an older one |
 //! | [`time_floor`], [`time_ceil`], [`in_span`], [`index_from`] | the edges of a time range, and the offset a read of one begins at |
+//! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
 
@@ -511,76 +512,60 @@ pub proof fn lemma_omitted_run_resumes_exactly(items: Seq<Key>, given_set: Set<i
     }
 }
 
-/// The most finished runs a cursor names only to spare the next read a rescan: runs read part of the way.
-pub const HINTS: u64 = 16;
+/// A cursor's text is under this many characters, unless the runs it may not leave out alone are more.
+pub const CURSOR_CHARS: u64 = 2048;
 
-pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> bool {
-    !omits(sealed, timed, next, mark) || (partial && next is Some && hints < HINTS)
+/// The most bytes of a cursor's JSON: its base64 is under [`CURSOR_CHARS`].
+pub const CURSOR_BYTES: u64 = 1535;
+
+pub open spec fn lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> bool {
+    !omits(sealed, timed, next, mark) || (partial && next is Some && used + cost <= CURSOR_BYTES)
 }
 
-/// LG17: whether a cursor names a run: one it may not leave out, or (at most [`HINTS`] of them) a finished run
-/// read part of the way (`partial`), whose offsets save reading its output from the start.
-pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, hints: u64) -> (r: bool)
+/// LG17: whether a cursor names a run: one it may not leave out, or a finished run read part of the way
+/// (`partial`), whose offsets save reading its output from the start, when its entry (`cost` bytes) still fits
+/// after the `used` ones. The runs that may not be left out are counted into `used` first.
+pub fn cursor_lists(sealed: bool, timed: bool, next: Option<Key>, mark: Key, partial: bool, used: u64, cost: u64) -> (r: bool)
     ensures
-        r <==> lists(sealed, timed, next, mark, partial, hints),
+        r <==> lists(sealed, timed, next, mark, partial, used, cost),
 {
     if cfg!(feature = "mut_cursor_lists_done") {
         return true;
     }
-    !may_omit(sealed, timed, next, mark) || (partial && next.is_some() && hints < HINTS)
+    let fits = used <= CURSOR_BYTES && cost <= CURSOR_BYTES - used;
+    !may_omit(sealed, timed, next, mark) || (partial && next.is_some()
+        && (fits || cfg!(feature = "mut_cursor_hints_unbounded")))
 }
 
-/// A run as a cursor sees it: whether it is sealed and timed, its next entry, whether it was read part of the
-/// way.
-pub struct RunAt {
-    pub sealed: bool,
-    pub timed: bool,
-    pub next: Option<Key>,
-    pub partial: bool,
-}
-
-/// The entries a cursor holds after naming `runs` in order, and of them the hints.
-pub open spec fn listed(runs: Seq<RunAt>, mark: Key) -> (nat, nat)
-    decreases runs.len(),
+/// The bytes a cursor holds after `used` ones, hints of `costs` offered in order and taken while they fit.
+pub open spec fn hinted(used: int, costs: Seq<u64>) -> int
+    decreases costs.len(),
 {
-    if runs.len() == 0 {
-        (0, 0)
+    if costs.len() == 0 {
+        used
     } else {
-        let (n, h) = listed(runs.drop_last(), mark);
-        let r = runs.last();
-        if !omits(r.sealed, r.timed, r.next, mark) {
-            (n + 1, h)
-        } else if lists(r.sealed, r.timed, r.next, mark, r.partial, h as u64) {
-            (n + 1, h + 1)
+        let u = hinted(used, costs.drop_last());
+        if u + costs.last() <= CURSOR_BYTES {
+            u + costs.last()
         } else {
-            (n, h)
+            u
         }
     }
 }
 
-/// The runs a cursor may not leave out: still writing, untimed, or with an entry at or before the mark still to
-/// give.
-pub open spec fn open_runs(runs: Seq<RunAt>, mark: Key) -> nat
-    decreases runs.len(),
-{
-    if runs.len() == 0 {
-        0
-    } else {
-        let r = runs.last();
-        open_runs(runs.drop_last(), mark) + if omits(r.sealed, r.timed, r.next, mark) { 0nat } else { 1nat }
-    }
-}
-
-/// LG17: a cursor's size is bounded by the runs still open, not by the runs there have been.
-pub proof fn lemma_cursor_bounded(runs: Seq<RunAt>, mark: Key)
+/// LG17: however many finished runs are offered, hints never take a cursor past [`CURSOR_BYTES`], so its text
+/// stays under [`CURSOR_CHARS`] whenever the runs it must name do: its size is bounded by the runs still open.
+pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
+    requires
+        0 <= used,
     ensures
-        listed(runs, mark).0 <= open_runs(runs, mark) + HINTS,
-        listed(runs, mark).0 == open_runs(runs, mark) + listed(runs, mark).1,
-        listed(runs, mark).1 <= HINTS,
-    decreases runs.len(),
+        used <= hinted(used, costs),
+        used <= CURSOR_BYTES ==> hinted(used, costs) <= CURSOR_BYTES && (4 * hinted(used, costs) + 2) / 3 < CURSOR_CHARS,
+        used > CURSOR_BYTES ==> hinted(used, costs) == used,
+    decreases costs.len(),
 {
-    if runs.len() > 0 {
-        lemma_cursor_bounded(runs.drop_last(), mark);
+    if costs.len() > 0 {
+        lemma_cursor_bounded(used, costs.drop_last());
     }
 }
 
@@ -760,6 +745,31 @@ pub fn index_from(entries: &[(u64, u64)], ns: u64) -> (r: u64)
 // ---------------------------------------------------------------------------------------------
 // Output a reader can no longer be given, its size unknown.
 // ---------------------------------------------------------------------------------------------
+
+/// LG28: whether a page back may give the line that begins at `start` of a stream whose run was still writing
+/// at the first answer, `cut` being where that answer's cursor reads on: what starts there or later is the
+/// cursor's, so no line comes both ways.
+pub fn page_holds(start: u64, cut: u64) -> (r: bool)
+    ensures
+        r <==> start < cut,
+{
+    if cfg!(feature = "mut_page_takes_open_line") {
+        return true;
+    }
+    start < cut
+}
+
+/// LG28: whether `before` must carry a run's offsets: a byte of it was not given (`pending`: a line still
+/// open), or it was read so lately that its next bytes may be timed as that read ([`INDEX_GAP_NS`]).
+pub fn page_cuts(pending: bool, last_read: u64, now: u64) -> (r: bool)
+    ensures
+        r <==> (pending || now - last_read < INDEX_GAP_NS),
+{
+    if cfg!(feature = "mut_page_forgets_open_line") {
+        return false;
+    }
+    pending || (now >= last_read && now - last_read < INDEX_GAP_NS) || now < last_read
+}
 
 /// LG26, LG26-live: whether a reader is owed a gap for a run that is gone (removed, or dropped by the
 /// retention): it was not done with it, having never given its end. One whose end was given had all of it.

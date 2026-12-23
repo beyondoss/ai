@@ -435,7 +435,6 @@ async fn p5_paging_back_from_the_newest_while_a_program_prints() {
         format!("before={b}&limit=5"),
         format!("before={b}&follow=true"),
         "follow=true&follow_ms=5".into(),
-        "follow=true&until=1m".into(),
         "since=1m&until=2m".into(),
         "since=yesterday".into(),
     ] {

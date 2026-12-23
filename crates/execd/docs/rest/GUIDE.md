@@ -445,7 +445,7 @@ c "$H/v1/logs?scope=s&job=web&limit=100"
 
 `type` is `line`, `started`, `exited` (with `code`, and `signal` when one killed it) or `gap` (with `bytes`, how much
 was dropped before the next line; output the retention dropped has its exact size. Only a run deleted, or removed from
-the job table, while you were partway through it is a `gap` with no `bytes`: how much it held is no longer known). A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
+the job table, while you were partway through it is a `gap` with no `bytes`: how much it held is no longer known). A run that had finished and is removed before you reached it is not announced. A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
 identifies the line. A line over 64 KiB comes as parts, each with its own `offset`, all but the last with
 `"partial":true`. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
 not kept, so it is not here.
@@ -474,7 +474,7 @@ c "$H/v1/logs?scope=s&job=web&tail=200"
 
 A read with no `cursor` says `before`. Give it back to get the page before it: `tail` lines (100 by default), with a
 new `before`, until it is `null` and nothing older is kept. Every kept line comes once. Output dropped at the oldest end
-is one `gap` in the last page. A page has a `null` `cursor`: to read on, use the `cursor` of your first answer.
+is one `gap` in the last page. A line a program had not finished at your first answer comes from the cursor, not from a page. A page has a `null` `cursor`: to read on, use the `cursor` of your first answer.
 
 ```sh
 c "$H/v1/logs?scope=s&job=web&before=$BEFORE"
@@ -495,7 +495,8 @@ c "$H/v1/logs?scope=s&since=10m&until=5m"
 
 `follow=true` keeps the connection open and answers NDJSON: one entry a line, `{"cursor":".."}` after each batch, which
 covers everything before it, and `{}` as the heartbeat (every `Keepalive-Ping-Interval` seconds). `{"error":".."}` ends
-it. It starts from `cursor`, `since` or `tail`, and takes no `until`. After a cut, connect again with the last
+it. It starts from `cursor`, `since` or `tail`. With `until` it ends once that time has passed and everything before it
+was given: the last frame is `{"cursor":"..","end":true}`. After a cut, connect again with the last
 `cursor`, with or without the rest of the first request: the cursor wins over `since` and `tail`. A client that reads
 slowly is waited for; lines the job dropped meanwhile come as a `gap`. A follower that has caught up does not keep the
 sandbox awake.
