@@ -718,7 +718,8 @@ jobs:
         with:
           tool: nextest
       - name: test
-        run: cargo nextest run -p beyond-execd --locked --profile ci -E 'not (binary(=job_model) | binary(=persist_model))'
+        # Most of the suite's time is waiting, so twice the profile's threads on this 4 vCPU runner.
+        run: cargo nextest run -p beyond-execd --locked --profile ci --test-threads 8 -E 'not (binary(=job_model) | binary(=persist_model))'
         timeout-minutes: 15
       - name: report flaky tests
         if: always()
