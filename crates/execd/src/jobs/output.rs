@@ -1122,39 +1122,64 @@ impl Job {
     /// What a keeper does alone: the log has `data`, and may have dropped what was old, before the job's numbers
     /// say either.
     pub(crate) fn keep(&mut self, data: &[u8], stderr: bool, ns: u64) {
-        use crate::log::format::RECORD;
-        use std::os::fd::AsFd as _;
-        let retain = self.retain as u64;
         let mut o = self.output.try_lock().expect("unshared");
-        let (_, writer) = o.test.get_or_insert_with(|| {
-            let dir = tempfile::tempdir().unwrap();
-            let spool = std::fs::File::open(dir.path()).unwrap();
-            let writer = crate::log::write::Writer::sized(
-                spool.as_fd(),
-                "test",
-                retain,
-                (retain / 4).clamp(1, crate::log::format::SEGMENT),
-            )
-            .unwrap();
-            (dir, Some(writer))
-        });
-        let writer = writer.as_mut().expect("not ended");
-        for piece in data.chunks(crate::log::format::RECORD_MAX) {
-            let mut frame = vec![0; RECORD];
-            frame.extend_from_slice(piece);
-            let stream = if stderr {
-                Stream::Stderr
-            } else {
-                Stream::Stdout
-            };
-            writer
-                .ready()
-                .unwrap()
-                .append(stream, &mut frame, ns / 1000)
-                .unwrap();
-        }
+        keep_in(&mut o, self.retain as u64, data, stderr, ns);
     }
+}
 
+/// [`Job::keep`], under the output's lock.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+fn keep_in(o: &mut Output, retain: u64, data: &[u8], stderr: bool, ns: u64) {
+    use crate::log::format::RECORD;
+    use std::os::fd::AsFd as _;
+    let (_, writer) = o.test.get_or_insert_with(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = std::fs::File::open(dir.path()).unwrap();
+        let writer = crate::log::write::Writer::sized(
+            spool.as_fd(),
+            "test",
+            retain,
+            (retain / 4).clamp(1, crate::log::format::SEGMENT),
+        )
+        .unwrap();
+        (dir, Some(writer))
+    });
+    let writer = writer.as_mut().expect("not ended");
+    for piece in data.chunks(crate::log::format::RECORD_MAX) {
+        let mut frame = vec![0; RECORD];
+        frame.extend_from_slice(piece);
+        let stream = if stderr {
+            Stream::Stderr
+        } else {
+            Stream::Stdout
+        };
+        writer
+            .ready()
+            .unwrap()
+            .append(stream, &mut frame, ns / 1000)
+            .unwrap();
+    }
+}
+
+/// [`Job::push_at`] while reads of the job go on, from a thread that may block: the output's lock is taken before
+/// the cell's, as the readers do.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) fn push_running(cell: &JobCell, data: &[u8], stderr: bool, ns: u64) {
+    let (shared, retain) = {
+        let j = locked(cell);
+        (j.output.clone(), j.retain as u64)
+    };
+    let mut o = shared.blocking_lock();
+    keep_in(&mut o, retain, data, stderr, ns);
+    let at = o.log().expect("a log");
+    look_now(&mut locked(cell), &at);
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+impl Job {
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
         self.push_at(data, stderr, crate::stamp::now_ns());
     }

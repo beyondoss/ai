@@ -29,8 +29,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 
-use super::jobs::json_bytes_ok;
-use super::{ApiError, Call, Op, Query};
+use super::{ApiError, Call, Op, Query, held};
 use crate::LogsQuery;
 use crate::http::{self, Resp};
 use crate::jobs::logs::{
@@ -239,7 +238,9 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         tail: tail.is_some() || page,
         limit: (tail.is_none() && !page).then_some(limit),
     };
-    let mut doc = read(reader(call, query.clone())?, asked).await?;
+    let searches = query.query.is_some();
+    let room = held::room(held::DOCUMENT_KIB, searches).await?;
+    let mut doc = read(reader(call, query.clone())?, asked, room).await?;
     if follow_ms > 0 && doc.entries.len() == ROOM && !doc.more {
         let mut poll = LogsQuery {
             follow: true,
@@ -248,6 +249,8 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             ..query
         };
         let wait = Duration::from_millis(follow_ms);
+        // A reader waiting for a line holds no room.
+        doc.room = None;
         let coming = gather(reader(call, poll.clone())?, true, Waiter::new);
         if let Ok(woke) = tokio::time::timeout(wait, coming).await
             && woke?.entry()?
@@ -259,7 +262,8 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 tail: false,
                 limit: Some(limit),
             };
-            let next = read(reader(call, poll)?, asked).await?;
+            let room = held::room(held::DOCUMENT_KIB, searches).await?;
+            let next = read(reader(call, poll)?, asked, room).await?;
             // What the first read left out was before the cursor the second began at.
             doc = Document {
                 before: doc.before,
@@ -269,7 +273,10 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         }
     }
     // A read on from a cursor scrolls forward: it has no `before`.
-    Ok(json_bytes_ok(200, doc.body(sent.is_none())))
+    // Without room, nothing came of the wait: the empty document of before it.
+    let room = doc.room.take().unwrap_or_else(held::Room::none);
+    let (body, start) = doc.body(sent.is_none());
+    Ok(held::send(call, body, start, room))
 }
 
 /// What one document is read with.
@@ -289,6 +296,8 @@ struct Document {
     more: bool,
     /// Lines the search left out for their size.
     skipped: u64,
+    /// What `entries` holds of the budget ([`held`]).
+    room: Option<held::Room>,
 }
 
 /// Kept free before the entries for what goes in front of them, so that the body is the entries where they are.
@@ -296,7 +305,7 @@ const ROOM: usize = 4 << 10;
 
 impl Document {
     /// `{"before"?,"cursor","entries","more","skipped_long_lines"?}`, around the entries as they were written.
-    fn body(self, with_before: bool) -> Bytes {
+    fn body(self, with_before: bool) -> (Vec<u8>, usize) {
         let mut head = Vec::with_capacity(ROOM);
         head.push(b'{');
         // Writing to memory does not fail.
@@ -330,13 +339,14 @@ impl Document {
                 0
             }
         };
-        Bytes::from(out).slice(start..)
+        (out, start)
     }
 }
 
 /// The sink of one document: the entries a commit followed, and those still waiting for theirs.
 struct Page {
     caller: mpsc::Sender<Bytes>,
+    room: Option<held::Room>,
     entries: Vec<u8>,
     /// How much of `entries` is committed, and how much the reader has been told was taken.
     committed: usize,
@@ -411,9 +421,11 @@ impl Answer for Page {
 }
 
 /// Gather a read that does not follow into one document.
-async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
+async fn read(reader: Reader, asked: Asked<'_>, room: held::Room) -> Result<Document, ApiError> {
+    // The room goes with the page into the reader's task, which goes on for a moment after its caller has left.
     let page = gather(reader, false, |caller| Page {
         caller,
+        room: Some(room),
         entries: vec![0; ROOM],
         committed: ROOM,
         handed: ROOM,
@@ -457,6 +469,7 @@ async fn read(reader: Reader, asked: Asked<'_>) -> Result<Document, ApiError> {
         before: page.before,
         more,
         skipped: page.skipped,
+        room: page.room,
     })
 }
 

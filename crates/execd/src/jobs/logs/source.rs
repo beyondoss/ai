@@ -8,12 +8,12 @@ use super::long::{Judged, Said, Verdict, judge};
 use super::order::{Ranked, Span, exit_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
-use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
     Cursor, GAP, Key, LINE, LongPart, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts,
     gap_upto, given, in_span, item_time, long_part, mark_advance, merge_lt, page_holds, page_reads,
     rewind_owes, vanished_owes,
 };
+use execd_jobs::logs::{LINE_MAX, after_read, to_come};
 use logs_query::Summary;
 use std::collections::VecDeque;
 
@@ -32,6 +32,38 @@ pub(super) fn line_key(marks: &Marks, born: u64, pos: u64) -> Key {
         job: born,
         pos,
         rank: LINE,
+    }
+}
+
+/// Where the entries of a run that are not read yet can sort from, and whether one can be at the key itself.
+#[derive(Clone, Copy)]
+pub(super) enum Bound {
+    /// Read through this key: what is unread sorts after it.
+    Read(Key),
+    /// Still to come from this key on: an entry at it, or after, is to be read, or read again.
+    From(Key),
+}
+
+impl Bound {
+    pub(super) fn key(self) -> Key {
+        match self {
+            Self::Read(k) | Self::From(k) => k,
+        }
+    }
+
+    /// An entry at `k` was read.
+    pub(super) fn read(&mut self, k: Key) {
+        match *self {
+            Self::From(from) if merge_lt(&k, &from) => {}
+            _ => *self = Self::Read(mark_advance(self.key(), k)),
+        }
+    }
+
+    /// The entry at `k`, not given, was let go of.
+    fn let_go(&mut self, k: Key) {
+        if !merge_lt(&self.key(), &k) {
+            *self = Self::From(k);
+        }
     }
 }
 
@@ -104,8 +136,6 @@ pub(super) struct Src {
     pub(super) ctx: context::Context,
     /// Where its cursor stood when this answer began.
     pub(super) from: [u64; 2],
-    /// A line of it past the mark was read.
-    pub(super) fresh: bool,
     /// The log evicted a stream's bytes: its next bytes up to a newline are the tail of a line whose start is
     /// gone, dropped (the gap says so). `frag` is the offset the cursor keeps meanwhile, so a resume sees the gap again.
     pub(super) skip: [bool; 2],
@@ -123,8 +153,7 @@ pub(super) struct Src {
     pub(super) exited: bool,
     /// The job has ended and every byte of its output is read.
     pub(super) fin: Option<Fin>,
-    /// The key no unread entry of the output sorts before.
-    pub(super) bound: Key,
+    pub(super) bound: Bound,
     /// Nothing more to read until the job changes.
     pub(super) dry: bool,
     /// An entry of it has been given, by this read or the cursor's.
@@ -142,6 +171,10 @@ pub(super) struct Waiting {
     /// It ended, or outgrew [`LINE_MAX`]: it is read again from `start`.
     over: bool,
 }
+
+// Every byte of output the reads of a test took from rings: a test's runtime reads on the test's own thread.
+#[cfg(test)]
+thread_local!(pub(super) static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
 /// `(at, line)` when `at` is inside the line that begins at `line`.
 pub(super) fn mid_line(at: u64, line: u64) -> Option<(u64, u64)> {
@@ -186,7 +219,6 @@ impl Src {
             marks: Marks::default(),
             ctx: context::Context::default(),
             from: [0; 2],
-            fresh: false,
             skip: [false; 2],
             frag: [0; 2],
             gap_from: None,
@@ -196,7 +228,7 @@ impl Src {
             started: false,
             exited: false,
             fin: None,
-            bound: started_key(born),
+            bound: Bound::Read(started_key(born)),
             dry: false,
             gave: false,
             gone: false,
@@ -215,7 +247,7 @@ impl Src {
     /// The next entry of this job, or what must be read to know it.
     pub(super) fn next(&self) -> Option<(Key, Step)> {
         if self.gone {
-            return self.owes.then_some((self.bound, Step::Lost));
+            return self.owes.then_some((self.bound.key(), Step::Lost));
         }
         if !self.started {
             return Some((started_key(self.born), Step::Started));
@@ -230,19 +262,13 @@ impl Src {
             }
         }
         // A held line may yet be given: nothing after it goes first while its job may still match.
-        let held = self
-            .ctx
-            .held
-            .iter()
-            .filter(|_| self.fin.is_none() && !self.dry)
-            .filter_map(|h| h.front().map(|l| self.line_key(l)))
-            .reduce(|a, b| if merge_lt(&b, &a) { b } else { a });
+        let held = self.held();
         if best.is_some_and(|(b, _)| held.is_none_or(|h| merge_lt(&b, &h))) {
             return best;
         }
         match self.fin {
             None if !self.dry => {
-                let next = self.late().unwrap_or(self.bound);
+                let next = self.late().unwrap_or(self.bound.key());
                 let at = held.filter(|h| merge_lt(h, &next));
                 Some((at.unwrap_or(next), Step::Load))
             }
@@ -257,12 +283,43 @@ impl Src {
         self.opened.filter(|k| merge_lt(k, &ceil))
     }
 
-    /// No entry of the run still to be given sorts before this; `None` when there is none to give.
-    pub(super) fn pending(&self) -> Option<Key> {
-        [self.next().map(|n| n.0), self.opened]
+    /// No entry of the run still to be given sorts before this; `None` when there is none to give. A cursor and its
+    /// mark go by it: what is only still to be read sorts after what was
+    /// ([`after_read`]), and what was let go of is where it was ([`Bound::From`]).
+    pub(super) fn to_give(&self) -> Option<Key> {
+        let next = self.next().map(|(k, step)| {
+            // A held line has not been judged: it is where it is.
+            let held = self.held().is_some_and(|h| h == k);
+            match self.bound {
+                Bound::Read(read) if matches!(step, Step::Load) && !held && k == read => {
+                    after_read(k)
+                }
+                _ => k,
+            }
+        });
+        [next, self.opened]
             .into_iter()
             .flatten()
             .min_by_key(|&k| Ranked(k, ()))
+    }
+
+    /// The first line held for context that may yet be given.
+    fn held(&self) -> Option<Key> {
+        self.ctx
+            .held
+            .iter()
+            .filter(|_| self.fin.is_none() && !self.dry)
+            .filter_map(|h| {
+                h.iter()
+                    .map(|l| self.line_key(l))
+                    .find(|&k| to_come(k, self.judged_to()))
+            })
+            .reduce(|a, b| if merge_lt(&b, &a) { b } else { a })
+    }
+
+    /// The mark this run was resumed by, under which its lines were judged.
+    fn judged_to(&self) -> Option<Key> {
+        self.after.filter(|_| !self.by_tail)
     }
 
     /// Whether a line is one this read is about: the one filter of the forward read and of a tail's scan.
@@ -447,8 +504,13 @@ impl Src {
         if self.gap_from.is_some() || !self.gaps.is_empty() {
             return;
         }
-        if let Some(k) = self.pending() {
-            self.bound = k;
+        // What is let go of unread is still to come.
+        let ready = match self.next() {
+            Some((k, Step::Line(_))) => Some(k),
+            _ => None,
+        };
+        for k in [ready, self.held(), self.opened].into_iter().flatten() {
+            self.bound.let_go(k);
         }
         // A stream skipping an evicted line's fragment holds nothing and keeps its cursor where it is: it asks
         // for nothing to be read again. (Each stream of a lapped log skips until its next byte.)
@@ -533,7 +595,8 @@ impl Src {
     /// `Err`: output still held could not be read; nothing of this reader has moved past it.
     pub(super) async fn fill(&mut self, w: &Want, piece: usize) -> Result<bool, String> {
         if let Some(since) = self.seek.take() {
-            self.seek(w, since).await?;
+            let back = context::lines_back(w.context);
+            self.seek(w, since, back).await?;
         }
         if w.searches() {
             fault::point(At::LogsChunk, Who::Execd).await;
@@ -654,7 +717,11 @@ impl Src {
         let upto = output::Upto::of(&locked(&self.cell));
         self.pin.get_or_init(|| out.pin());
         match output::read_checked(out, upto, offset, max).await {
-            Some((out, Ok(window))) => Ok((out, window)),
+            Some((out, Ok(window))) => {
+                #[cfg(test)]
+                READ.set(READ.get() + window.data.len() as u64);
+                Ok((out, window))
+            }
             _ => Err(self.unread()),
         }
     }
@@ -712,9 +779,9 @@ impl Src {
         }
     }
 
-    /// Set each stream to begin at the first line of it that can be `since` or later, scanning nothing before
-    /// the index's answer but that line's own start.
-    pub(super) async fn seek(&mut self, w: &Want, since: u64) -> Result<(), String> {
+    /// Set each stream to begin at the first line of it that can be `since` or later, and `back` lines before
+    /// that, scanning nothing before the index's answer but those lines and the start of the first of them.
+    pub(super) async fn seek(&mut self, w: &Want, since: u64, back: u64) -> Result<(), String> {
         // Every entry of a run born since then is inside.
         if self.born >= since {
             return Ok(());
@@ -723,6 +790,10 @@ impl Src {
         let (mut hi, mut done) = (0, [false; 2]);
         let mut from = [0u64; 2];
         let mut first = true;
+        // Whether each stream begins a line at the lowest place read back to.
+        let mut begins = [true; 2];
+        // The newlines still to pass going back: the one before the line itself, and one for each line before it.
+        let mut need = [back + 1; 2];
         loop {
             let mut out = output.clone().lock_owned().await;
             let upto = output::Upto::of(&locked(&self.cell));
@@ -740,7 +811,15 @@ impl Src {
                 (hi, from, first) = (at, [at; 2], false);
                 done = [!w.stream[0], !w.stream[1]];
             }
-            if hi <= base || done == [true; 2] {
+            if done == [true; 2] {
+                break;
+            }
+            if hi <= base {
+                // Nothing held ended a line of a stream still looked for. If what is held of that stream begins
+                // inside a line, no place here is a line's start: read the run from the start, which drops it.
+                if (0..2).any(|s| !done[s] && !begins[s]) {
+                    return Ok(());
+                }
                 break;
             }
             let lo = ((hi - 1) / CHUNK as u64 * CHUNK as u64).max(base);
@@ -749,35 +828,37 @@ impl Src {
             if window.from > lo || window.data.is_empty() {
                 return Ok(());
             }
-            let (mut after_newline, mut first_byte) = ([None; 2], [None; 2]);
+            begins = window.starts;
+            let (mut newlines, mut first_byte) = ([const { Vec::new() }; 2], [None; 2]);
             pieces(window.from, window.data, &window.stderr, |s, a, piece| {
                 first_byte[s].get_or_insert(a);
-                if let Some(i) = memchr::memrchr(b'\n', &piece) {
-                    after_newline[s] = Some(a + i as u64 + 1);
-                }
+                newlines[s].extend(memchr::memchr_iter(b'\n', &piece).map(|i| a + i as u64 + 1));
             });
             for (s, (from, done)) in from.iter_mut().zip(&mut done).enumerate() {
                 if *done {
                     continue;
                 }
-                if let Some(at) = after_newline[s] {
-                    (*from, *done) = (at, true);
+                for &at in newlines[s].iter().rev() {
+                    need[s] -= 1;
+                    if need[s] == 0 {
+                        (*from, *done) = (at, true);
+                        break;
+                    }
+                }
+                if *done {
                     continue;
                 }
                 *from = first_byte[s].unwrap_or(*from);
-                *done = window.starts[s];
+                // A line begins at `lo`: it is the one looked for when only it is still needed.
+                *done = need[s] == 1 && window.starts[s];
             }
             hi = lo;
             drop(out);
             tokio::task::yield_now().await;
         }
-        for s in 0..2 {
+        for (s, &at) in from.iter().enumerate() {
             if w.stream[s] {
-                self.below[s] = from[s];
-                // Back at the oldest byte held, still inside a line: what is kept of it is no line.
-                if !done[s] {
-                    (self.skip[s], self.frag[s]) = (true, from[s]);
-                }
+                self.below[s] = at;
             }
         }
         self.at = (0..2)
@@ -961,7 +1042,7 @@ impl Src {
             text: Bytes::new(),
         };
         let key = self.line_key(&l);
-        self.bound = mark_advance(self.bound, key);
+        self.bound.read(key);
         let past = self.page.is_some_and(|p| !merge_lt(&key, &p));
         let given = self.after.is_some_and(|m| given(&key, &m));
         if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
@@ -972,7 +1053,6 @@ impl Src {
         // Not this answer's to count: past its page, given by an earlier one, or before a tail's oldest match,
         // where it is read only on the way to the lines of context.
         if !past && !given && start >= self.ctx.quiet[s] {
-            self.fresh = true;
             self.ready[s].push_back(l);
         }
     }
@@ -986,6 +1066,7 @@ impl Src {
             .enumerate()
             .filter_map(|(s, (o, w))| o.or(w).filter(|&start| page_holds(start, self.cut_at[s])))
             .map(|start| line_key(&self.marks, self.born, start))
+            .filter(|&k| to_come(k, self.judged_to()))
             .min_by_key(|&k| Ranked(k, ()));
     }
 
@@ -1014,7 +1095,7 @@ impl Src {
             text: p.text,
         };
         let key = self.line_key(&l);
-        self.bound = mark_advance(self.bound, key);
+        self.bound.read(key);
         if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
             return;
         }
@@ -1027,7 +1108,6 @@ impl Src {
         }
         // What was given is still read through the context, which decides what it brought.
         l.seen = self.after.is_some_and(|m| given(&key, &m));
-        self.fresh |= !l.seen;
         let found = self.matches(w, s, start, &key, &l.text, judged);
         let matched = found.is_some();
         // A line of one part says what the query read of it.

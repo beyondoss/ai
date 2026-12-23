@@ -78,7 +78,9 @@
 //! of the same run and stream; a line before a match that came out long ago comes with it, with its own earlier
 //! `t`. A page back gives each of its matches all its lines ([`execd_jobs::logs::page_reads`]). A search reads
 //! for [`turn::SEARCH_BUDGET`] an answer: then its frame says `more: true`, once that cursor is past the one it
-//! was given ([`execd_jobs::logs::search_stops`]). A follow says so and goes on.
+//! was given ([`execd_jobs::logs::search_stops`]). A follow says so and goes on. The cursor's mark says every
+//! entry up to it was judged, rejected ones too ([`execd_jobs::logs::judged_mark`]), and a run the cursor does
+//! not name is read on from it, at the time index's place.
 //!
 //! **Follow** waits on the table's change signal (the tail bumps it when it has written, the same wake-up
 //! `attach` waits on): no polling. A follower is not activity (L5): once it has caught up it gives its request's

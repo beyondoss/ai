@@ -5,10 +5,11 @@ use super::answer::{Answer, Commit};
 use super::cursor::{CursorDoc, Left, Named, PlaceDoc, to_token, wire_key};
 use super::lines::{ERR, OUT};
 use super::merge::Reader;
+use super::order::Ranked;
 use super::source::Src;
 use execd_jobs::logs::{
-    AnswerEnd, CURSOR_BYTES, answer_more, cursor_lists, may_omit, page_cuts, search_stops,
-    vanished_owes,
+    AnswerEnd, CURSOR_BYTES, Key, answer_more, cursor_lists, judged_mark, may_omit, page_cuts,
+    search_stops, vanished_owes,
 };
 
 impl Reader {
@@ -43,15 +44,29 @@ impl Reader {
 
     /// The cursor after what was written: the mark, and the runs that differ from it.
     pub(super) fn cursor(&self) -> String {
-        to_token(&self.cursor_doc().0)
+        to_token(&self.cursor_doc())
     }
 
-    /// The cursor's document, and whether a finished run read part of the way did not fit in it (it would be
-    /// read from its start again).
-    pub(super) fn cursor_doc(&self) -> (CursorDoc, bool) {
+    /// The cursor's mark: that of the entries given, and in a search, past what it rejected too ([`judged_mark`]).
+    pub(super) fn cursor_mark(&self) -> Key {
+        if self.want.query.is_none() {
+            return self.mark;
+        }
+        let frontier = self
+            .srcs
+            .iter()
+            .filter(|s| !s.gone)
+            .filter_map(Src::to_give)
+            .min_by_key(|&k| Ranked(k, ()));
+        judged_mark(self.mark, frontier)
+    }
+
+    /// The cursor's document.
+    pub(super) fn cursor_doc(&self) -> CursorDoc {
+        let mark = self.cursor_mark();
         // A run that is gone and not yet told stays named until it is.
         let mut open = self.vanished.clone();
-        // Finished runs read part of the way: named only as far as they fit.
+        // Finished runs read part of the way: named only as far as they fit. One left out is read on by the mark.
         let mut spare = Vec::new();
         for s in &self.srcs {
             let sealed = {
@@ -74,9 +89,10 @@ impl Reader {
             if s.after.is_some() && s.at == 0 {
                 continue;
             }
-            let next = s.pending();
-            if may_omit(sealed, next, self.mark) {
-                if s.gave && next.is_some() {
+            let next = s.to_give();
+            if may_omit(sealed, next, mark) {
+                // A run resumed by the mark gets no offsets for that: the mark is where it is read on from.
+                if s.after.is_none() && s.gave && next.is_some() {
                     spare.push((s, next));
                 }
                 continue;
@@ -86,31 +102,27 @@ impl Reader {
         let mut doc = CursorDoc {
             v: 4,
             q: self.query,
-            k: wire_key(self.mark),
+            k: wire_key(mark),
             s: self.seen,
             r: self.times,
             o: open,
             p: self.page.map(wire_key),
         };
-        let mut dropped = false;
         let size = |v: &[u8]| v.len() as u64;
         let mut used = size(&serde_json::to_vec(&doc).unwrap_or_default());
         for (s, next) in spare {
             // Nothing as small as an entry fits any more.
             if used + 16 > CURSOR_BYTES {
-                dropped = true;
                 break;
             }
             let at = self.named(s);
             let cost = size(&serde_json::to_vec(&at).unwrap_or_default()) + 1;
-            if cursor_lists(true, next, self.mark, s.gave, used, cost) {
+            if cursor_lists(true, next, mark, s.gave, used, cost) {
                 used += cost;
                 doc.o.push(at);
-            } else {
-                dropped = true;
             }
         }
-        (doc, dropped)
+        doc
     }
 
     /// A run as a cursor names it.
@@ -157,16 +169,19 @@ impl Reader {
 
     /// Whether this answer of a search, its budget spent, ends here ([`search_stops`]).
     pub(super) fn may_stop(&self) -> bool {
-        let w = &self.want;
-        let progressed = self.moved
-            || self
-                .srcs
-                .iter()
-                .any(|s| [OUT, ERR].into_iter().any(|i| s.pos(w, i) > s.from[i]));
-        let rescanning = self
-            .srcs
-            .iter()
-            .any(|s| s.after.is_some() && s.fin.is_none() && !s.dry && s.at > 0 && !s.fresh);
-        search_stops(self.spent(), progressed, self.cursor_doc().1, rescanning)
+        if !self.spent() {
+            return false;
+        }
+        let doc = self.cursor_doc();
+        // A run the cursor leaves out has got nowhere, however far it was read: only what it keeps counts.
+        let further = doc.o.iter().any(|at| {
+            self.srcs.iter().any(|s| {
+                s.born == at.born()
+                    && [OUT, ERR]
+                        .into_iter()
+                        .any(|i| s.pos(&self.want, i) > s.from[i])
+            })
+        });
+        search_stops(true, doc.k > wire_key(self.asked) || further)
     }
 }
