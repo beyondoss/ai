@@ -27,7 +27,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use nix::sys::inotify::WatchDescriptor;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use super::{Job, JobCell};
@@ -372,22 +372,60 @@ impl Look {
 
 /// [`Look::again`] on a reader thread.
 async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
-    let ran = reads::run(std::mem::take(look), move |mut theirs| {
+    let done = reads::look(std::mem::take(look), move |mut theirs| {
         let done = theirs.again(&at);
-        (theirs, done)
+        Some((theirs, done))
     })
     .await;
-    match ran {
+    match done {
         Ok(Some((theirs, done))) => {
             *look = theirs;
             done
         }
         Ok(None) => Err(std::io::Error::other("the read panicked")),
-        Err(theirs) => {
-            *look = theirs;
+        Err(unread) => {
+            *look = unread;
             Err(no_reader())
         }
     }
+}
+
+/// How long a reader waits for the looks made for it: a job whose disk does not answer holds back no other's
+/// answer for longer.
+const FRESH: Duration = Duration::from_secs(1);
+
+/// Look at each job's log before a reader is told where its output ends, so that what the log holds when the
+/// reader asks is in the answer ([`UNWATCHED`] delays only looks nobody asked for). A look that outlasts
+/// [`FRESH`] goes on, and is published when it ends.
+pub(crate) async fn fresh(ctx: &Arc<Ctx>, cells: impl IntoIterator<Item = JobCell>) {
+    let looks: Vec<_> = cells
+        .into_iter()
+        .filter(|cell| {
+            let j = locked(cell);
+            j.follow.is_some() || j.unseen
+        })
+        .map(|cell| {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let follower = locked(&cell).follow.clone();
+                let Some(f) = follower else {
+                    return catch_up(&ctx, &cell).await;
+                };
+                // Bounded, so that readers of a job whose look hangs do not pile up behind it.
+                if let Ok(look) = tokio::time::timeout(FRESH, f.look.lock()).await
+                    && let Err(e) = f.look_held(look, &ctx, &cell).await
+                {
+                    crate::log_warn!("cannot read a job's output: {e}");
+                }
+            })
+        })
+        .collect();
+    let all = async {
+        for look in looks {
+            let _ = look.await;
+        }
+    };
+    let _ = tokio::time::timeout(FRESH, all).await;
 }
 
 /// Tell the cell what a look found. Whether anything a reader sees moved.
@@ -426,7 +464,10 @@ impl Drop for Follower {
 const POLL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// How long a log nobody is waiting on is left after a look: a program writing flat out wakes its follower by
-/// the write, and each wake costs more than what it reads. A reader that waits is told of every change.
+/// the write, and each wake costs more than what it reads. A reader that waits is told of every change, and one
+/// that asks looks for itself first ([`fresh`]). What may lag by this much is what nobody asked for: the running
+/// total the levels are set from, a job's lowest offset after its keeper dropped segments, and the activity an
+/// end's publication raises.
 const UNWATCHED: Duration = Duration::from_millis(5);
 
 /// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
@@ -503,7 +544,16 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
 impl Follower {
     /// Publish what the log holds now.
     pub(crate) async fn catch_up(&self, ctx: &Ctx, cell: &JobCell) -> std::io::Result<()> {
-        let mut look = self.look.lock().await;
+        let look = self.look.lock().await;
+        self.look_held(look, ctx, cell).await
+    }
+
+    async fn look_held(
+        &self,
+        mut look: MutexGuard<'_, Look>,
+        ctx: &Ctx,
+        cell: &JobCell,
+    ) -> std::io::Result<()> {
         // The end is [`finish`]'s to publish from here.
         if self.done.is_cancelled() {
             return Ok(());

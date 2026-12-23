@@ -65,14 +65,20 @@ async fn held(points: &Points, n: usize) {
 }
 
 /// Start reading `name`'s output and hold the disk read it makes; every later read of the disk goes through.
-async fn hang(points: &Points, a: SocketAddr, name: &'static str) -> tokio::task::JoinHandle<()> {
+/// `n`: the disk reads to hold. A running job's reader looks at its log before it reads, so both are held.
+async fn hang(
+    points: &Points,
+    a: SocketAddr,
+    name: &'static str,
+    n: usize,
+) -> tokio::task::JoinHandle<()> {
     // A running job's own follower reads its log too: once it has, only this read is left to arrive.
     tokio::time::sleep(Duration::from_millis(300)).await;
     points.hold("log.read");
     let read = tokio::spawn(async move {
         let _ = Rest::new(a, None).call("GET", &logs(name), &[], b"").await;
     });
-    held(points, 1).await;
+    held(points, n).await;
     points.pass_new("log.read");
     read
 }
@@ -107,7 +113,7 @@ async fn goes_on_and_ends(signal: nix::sys::signal::Signal) -> (Execd, i32) {
         .trim()
         .parse()
         .unwrap();
-    let read = hang(&points, a, "hung").await;
+    let read = hang(&points, a, "hung", 2).await;
     let rest = Rest::new(a, None);
     let d = rest.call("GET", &logs("other"), &[], b"").await;
     assert_eq!(d.status, 200);
@@ -178,7 +184,7 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     let before = points.count("log.read");
     assert_eq!(rest.call("GET", &logs("first"), &[], b"").await.status, 200);
     let one = points.count("log.read") - before;
-    let read = hang(&points, a, "first").await;
+    let read = hang(&points, a, "first", 1).await;
     let before = points.count("log.read") - 1;
     let refused = rest.call("GET", &logs("second"), &[], b"").await;
     assert_error(&refused, 500, "internal_error");
@@ -271,4 +277,30 @@ async fn with_every_place_hung_the_rest_goes_on() {
         assert!(Instant::now() < deadline, "execd did not end");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A follower's look the disk does not answer holds one of the looks' places, never a reader's last one.
+#[tokio::test]
+async fn a_hung_look_leaves_readers_a_place() {
+    let points = Points::new();
+    points.set("read.places", 2);
+    points.set("read.wait", 1000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    job(a, "done", ONE_CHUNK).await;
+    ended(a, "done").await;
+    let before = points.count("log.read");
+    points.hold("log.read");
+    for name in ["one", "two"] {
+        job(a, name, &format!("{ONE_CHUNK}; exec sleep 300")).await;
+    }
+    points.reached("log.read", before + 1).await;
+    // Time for the other job's look to take a place, if looks could.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(points.count("log.read"), before + 1, "two looks were hung");
+    points.pass_new("log.read");
+    let read = Rest::new(a, None)
+        .call("GET", &logs("done"), &[], b"")
+        .await;
+    assert_eq!(read.status, 200, "{}", read.json());
 }
