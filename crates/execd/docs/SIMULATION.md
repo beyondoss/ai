@@ -201,6 +201,17 @@ size is never on disk ahead of the appended data, so no page of zeros appears th
 lose appends and everything else reached the disk. A power loss (`Fault::PowerLoss`) keeps only what was synced; the
 generated plans use it, not the cut.
 
+**Open against today's output store.** A seeded cut without `short` makes execd serve one offset as two different
+bytes after the restart (P3): nothing of a running job's output is synced, and `out`, `err`, the journal and the
+ring lose appends each on its own. So the plan is not in the corpus:
+[`torn-offsets-served-twice.json`](../../execd-sim-run/broken/torn-offsets-served-twice.json). The one log
+(one file a job, a checksum a record) has to pass it, and then it moves to the corpus and generated plans use the
+cut:
+
+```sh
+sudo target/debug/execd-sim replay crates/execd-sim-run/broken/torn-offsets-served-twice.json --times 20
+```
+
 A plan has at most three faults. Bugs so far needed one or two, and a small failure can be understood.
 
 ### The oracle
