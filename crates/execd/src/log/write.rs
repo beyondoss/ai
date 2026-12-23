@@ -74,10 +74,8 @@ impl Writer {
         let made = fault::io(At::LogCreate, Who::Mark(mark), || {
             rustix::fs::mkdirat(spool, DIR, Mode::RWXU)
         });
-        match made {
-            Ok(()) | Err(Errno::EXIST) => {}
-            Err(e) => return Err(e.into()),
-        }
+        // Refused when it is there: a second writer would write what no reader sees.
+        made?;
         let dir = rustix::fs::openat(
             spool,
             DIR,
@@ -113,12 +111,15 @@ impl Writer {
         self.pending.is_some()
     }
 
-    /// Append one read of a pipe: `frame[RECORD..]` are its bytes (1 to `RECORD_MAX`), `frame[..RECORD]` is
-    /// room for the record's header, and `now` is unix microseconds. One write. An error is a caller's: a
-    /// wrong length, or an append while [`Self::blocked`].
-    pub fn append(&mut self, stream: Stream, frame: &mut [u8], now: u64) -> io::Result<Appended> {
+    /// The leave to append, which only a writer that is not [`Self::blocked`] gives. **Ask before reading a
+    /// pipe**: what is read and then refused is lost.
+    pub fn ready(&mut self) -> Option<Ready<'_>> {
+        (!self.blocked()).then(|| Ready(self))
+    }
+
+    fn append(&mut self, stream: Stream, frame: &mut [u8], now: u64) -> io::Result<Appended> {
         let len = frame.len().saturating_sub(RECORD);
-        if self.blocked() || len == 0 || len > RECORD_MAX {
+        if len == 0 || len > RECORD_MAX {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let time = now.max(self.time);
@@ -171,18 +172,11 @@ impl Writer {
         }
     }
 
-    /// Drop the record the disk never took, at a job's end. The bytes of text lost: the caller must say so.
-    /// What is torn on disk is never written after: the next append starts a segment.
-    pub fn give_up(&mut self) -> u64 {
-        self.held = Vec::new();
-        self.head = None;
-        match self.pending.take() {
-            Some(p) => {
-                self.seg = None;
-                p.len as u64
-            }
-            None => 0,
-        }
+    /// At a job's end, stop trying: the bytes of text that were not written. The end the ledger saves is
+    /// [`Self::end`] and these, what the program wrote, so that a reader tells a gap of this size. Nothing is
+    /// written after: the writer is gone.
+    pub fn give_up(self) -> u64 {
+        self.pending.map_or(0, |p| p.len as u64)
     }
 
     /// A new limit, whether or not the job writes.
@@ -296,14 +290,27 @@ impl Writer {
     }
 }
 
+/// A writer that is not blocked, for one append.
+pub struct Ready<'a>(&'a mut Writer);
+
+impl Ready<'_> {
+    /// Append one read of a pipe: `frame[RECORD..]` are its bytes (1 to `RECORD_MAX`), `frame[..RECORD]` is
+    /// room for the record's header, and `now` is unix microseconds. One write. An error is a wrong length.
+    pub fn append(self, stream: Stream, frame: &mut [u8], now: u64) -> io::Result<Appended> {
+        self.0.append(stream, frame, now)
+    }
+}
+
 /// A read of fewer bytes than this is a small one.
-const GATHER_BELOW: usize = 64;
+const GATHER_BELOW: usize = 4 << 10;
 /// A small read this soon after the last of the same pipe is one of a run.
 const GATHER_WITHIN: Duration = Duration::from_micros(400);
 /// How long the keeper then leaves that pipe.
 const GATHER_FOR: Duration = Duration::from_micros(200);
 
-/// One pipe's gathering: a program writing a few bytes at a time is left to write more before it is read again.
+/// One pipe's gathering: a program writing a little at a time is left to write more before it is read again.
+/// What the keeper owes it: a stop or a job's end reads at once; the poll's timeout includes the wait; and a
+/// waiting pipe is read before its sibling, or the order between stdout and stderr is lost.
 #[derive(Clone, Copy, Default)]
 pub struct Gather(Option<Instant>);
 

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use execd::log::format::{RECORD, Stream};
-use execd::log::read::{Item, Reader};
+use execd::log::read::{Item, Place, Reader};
 use execd::log::write::Writer;
 use nix::time::{ClockId, clock_gettime};
 
@@ -44,7 +44,8 @@ fn write(spool: &Path, total: u64, size: usize) {
     let mut now = 0;
     while writer.end() < total {
         now += 1;
-        let appended = writer.append(Stream::Stdout, &mut frame, now).unwrap();
+        let ready = writer.ready().unwrap();
+        let appended = ready.append(Stream::Stdout, &mut frame, now).unwrap();
         assert!(appended.blocked.is_none() && appended.unlink.is_none());
     }
 }
@@ -63,7 +64,62 @@ fn read(reader: &mut Reader, dir: &Path, from: u64) -> (u64, usize) {
     (bytes_read, lines)
 }
 
+/// 64 followers of a job that printed one more line of 100 bytes: microseconds each takes to be given it,
+/// going on from its place, and listing afresh.
+fn follow() {
+    const FOLLOWERS: usize = 64;
+    let spool = tempfile::tempdir_in(".").unwrap();
+    let file = File::open(spool.path()).unwrap();
+    let mut writer = Writer::create(file.as_fd(), "bench", LIMIT).unwrap();
+    let dir = spool.path().join("log");
+    let mut frame = vec![b'x'; RECORD + 100];
+    frame[RECORD + 99] = b'\n';
+    let mut put = |writer: &mut Writer, now| {
+        let ready = writer.ready().unwrap();
+        ready.append(Stream::Stdout, &mut frame, now).unwrap();
+    };
+    // Some history, so that a listing has something to list.
+    while writer.end() < LIMIT {
+        put(&mut writer, 1);
+    }
+    let start = Place::from(writer.end());
+    let mut followers: Vec<(Reader, Place)> =
+        (0..FOLLOWERS).map(|_| (Reader::new(), start)).collect();
+    let (mut going_on, mut listing, mut used) = (Vec::new(), Vec::new(), 0.0);
+    // 30 s of a job that prints 10 lines a second.
+    for line in 0..300 {
+        put(&mut writer, line + 2);
+        let before = cpu();
+        for (reader, place) in &mut followers {
+            let wall = Instant::now();
+            let mut log = reader.follow(&dir, *place).unwrap();
+            let mut read = log.read(*place);
+            while read.next().unwrap().is_some() {}
+            *place = read.place();
+            going_on.push(wall.elapsed().as_secs_f64() * 1e6);
+            assert_eq!(place.off, writer.end());
+        }
+        used += cpu() - before;
+        let from = writer.end() - 100;
+        for (reader, _) in &mut followers {
+            let wall = Instant::now();
+            let mut log = reader.open(&dir, || Ok(None)).unwrap();
+            let mut read = log.read(from);
+            while read.next().unwrap().is_some() {}
+            listing.push(wall.elapsed().as_secs_f64() * 1e6);
+        }
+    }
+    report("follow one new line, us", going_on);
+    report("the same by a listing, us", listing);
+    println!(
+        "64 followers at 10 lines/s: {:.2} ms CPU a second; each holds {} KiB",
+        used / 30.0 * 1e3,
+        followers[0].0.held_bytes() >> 10
+    );
+}
+
 fn main() {
+    follow();
     for size in [100, 4096] {
         let total: u64 = 256 << 20;
         let (mut rate, mut cpu_gb) = (Vec::new(), Vec::new());

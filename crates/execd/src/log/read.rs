@@ -52,6 +52,18 @@ pub struct Place {
     /// until the stream's next bytes, and whether those of a cut line are still being dropped.
     resumed: [Option<bool>; 2],
     skipping: [bool; 2],
+    /// Where in which segment `off` was reached, so that the next read goes on there.
+    at: Option<Hint>,
+}
+
+/// A record's place: its segment and byte in the file, and what reading from there needs of what is before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hint {
+    number: u64,
+    file: u64,
+    off: u64,
+    base: u64,
+    mid: [bool; 2],
 }
 
 impl From<u64> for Place {
@@ -120,6 +132,19 @@ struct Segment {
     eof: bool,
 }
 
+impl Segment {
+    /// Where its next record is.
+    fn hint(&self) -> Hint {
+        Hint {
+            number: self.number,
+            file: self.read - (self.filled - self.start) as u64,
+            off: self.off,
+            base: self.base,
+            mid: self.mid,
+        }
+    }
+}
+
 /// A read from a [`Place`] on. It holds a segment open: drop it before waiting for a client.
 pub struct Cursor<'a> {
     reader: &'a mut Reader,
@@ -139,6 +164,8 @@ pub struct Cursor<'a> {
     /// The next piece, and how much of it has been given.
     piece: usize,
     done: u64,
+    /// Where the records of the pieces end, the place's once they are all given.
+    after: Option<Hint>,
     failed: Option<io::Error>,
 }
 
@@ -319,6 +346,40 @@ impl Reader {
         })
     }
 
+    /// The log as a follower of a running job needs it: no listing while the segment `place` is in is still
+    /// the newest, so that one new record costs one small read. Otherwise [`Self::open`].
+    pub fn follow<'r>(&'r mut self, dir: &Path, place: Place) -> io::Result<Log<'r>> {
+        if let Some(hint) = place.at {
+            let opened = fault::io(At::LogList, Who::Path(dir), || {
+                rustix::fs::open(
+                    dir,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            });
+            if let Ok(fd) = opened {
+                let at = LogDir {
+                    fd,
+                    path: dir.to_owned(),
+                };
+                // The next segment is looked for first: once it is there this one is finished.
+                let next = hint.number.checked_add(1).map(|n| at.open(n)).transpose()?;
+                if next.flatten().is_none()
+                    && let Some(file) = at.open(hint.number)?
+                {
+                    return Ok(Log {
+                        reader: self,
+                        dir: Some(at),
+                        range: Some((hint.number, hint.number)),
+                        newest: Some((hint.number, file)),
+                        ended: None,
+                    });
+                }
+            }
+        }
+        self.open(dir, || Ok(None))
+    }
+
     /// Bytes this reader holds.
     pub fn held_bytes(&self) -> usize {
         self.buf.capacity()
@@ -385,6 +446,7 @@ impl Log<'_> {
             seg: None,
             piece: 0,
             done: 0,
+            after: None,
             failed: None,
         }
     }
@@ -394,6 +456,9 @@ impl Log<'_> {
     /// at only starts the read lower: the cursor that reaches it says the error.
     fn last_before(&self, lo: u64, hi: u64, holds: impl Fn(&Head) -> bool) -> u64 {
         let Some(dir) = &self.dir else { return lo };
+        if lo == hi {
+            return lo;
+        }
         let (mut a, mut b, mut found) = (lo, hi, lo);
         while a <= b {
             let mid = a + (b - a) / 2;
@@ -565,6 +630,9 @@ impl Cursor<'_> {
             if self.piece < self.reader.pieces.len() {
                 return Ok(Some(self.give()));
             }
+            if let Some(after) = self.after.take() {
+                self.place.at = Some(after);
+            }
             if let Some(e) = self.failed.take() {
                 (self.next, self.hi, self.seg, self.ended) = (1, 0, None, None);
                 return Err(e);
@@ -675,6 +743,18 @@ impl Cursor<'_> {
             read: 0,
             eof: false,
         };
+        // A read that was here goes on from there. A segment is never written over.
+        if let Some(h) = self.place.at
+            && h.number == number
+            && h.off <= self.pos
+        {
+            (seg.base, seg.off, seg.mid, seg.read) = (h.base, h.off, h.mid, h.file);
+            if let Err(e) = self.refill(&mut seg) {
+                return self.fail(e);
+            }
+            self.seg = Some(seg);
+            return self.slice(false);
+        }
         if let Err(e) = self.refill(&mut seg) {
             return self.fail(e);
         }
@@ -700,6 +780,8 @@ impl Cursor<'_> {
             return;
         };
         let (head, mid) = (seg.off, seg.mid);
+        // Until these records are given, a place is where they start.
+        self.place.at = Some(seg.hint());
         self.reader.recs.clear();
         self.reader.blocks[0].recs.clear();
         let mut more = true;
@@ -744,6 +826,7 @@ impl Cursor<'_> {
             seg.off = after;
             seg.mid[r.stream as usize] = self.reader.buf[seg.start - 1] != b'\n';
         }
+        self.after = Some(seg.hint());
         if more && let Look::Seen(next) = execd_log::next_head(head, &self.reader.blocks[0].recs) {
             seg.off = next;
             self.seg = Some(seg);

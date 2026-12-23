@@ -18,6 +18,11 @@ use execd::log::format::{RECORD, RECORD_MAX, Stream};
 use execd::log::read::{Item, Place, Reader};
 use execd::log::write::{Gather, Writer};
 
+/// The ledger's answer for a job still running.
+fn running() -> std::io::Result<Option<u64>> {
+    Ok(None)
+}
+
 /// One record as written.
 struct Rec {
     off: u64,
@@ -29,7 +34,8 @@ struct Rec {
 /// A writer on a real directory, and everything it was given.
 struct Job {
     spool: tempfile::TempDir,
-    writer: Writer,
+    /// `None` once given up.
+    writer: Option<Writer>,
     recs: Vec<Rec>,
     now: u64,
 }
@@ -44,7 +50,7 @@ impl Job {
         let writer = Writer::sized(dir.as_fd(), "job", limit, segment).unwrap();
         Self {
             spool,
-            writer,
+            writer: Some(writer),
             recs: Vec::new(),
             now: 1_000,
         }
@@ -54,12 +60,17 @@ impl Job {
         self.spool.path().join("log")
     }
 
+    fn writer(&mut self) -> &mut Writer {
+        self.writer.as_mut().unwrap()
+    }
+
     fn put(&mut self, stream: Stream, data: &[u8]) -> execd::log::write::Appended {
         self.now += 7;
         let off = self.recs.last().map_or(0, |r| r.off + r.data.len() as u64);
         let mut frame = vec![0; RECORD];
         frame.extend_from_slice(data);
-        let appended = self.writer.append(stream, &mut frame, self.now).unwrap();
+        let ready = self.writer.as_mut().unwrap().ready().unwrap();
+        let appended = ready.append(stream, &mut frame, self.now).unwrap();
         self.recs.push(Rec {
             off,
             stream,
@@ -100,13 +111,16 @@ impl Job {
     /// Check a read from `from` against what was written, and answer its gaps (those that touch, as one) and
     /// where it ended.
     fn check(&self, from: u64) -> (Vec<(u64, u64)>, u64) {
-        self.check_ended(from, None)
+        self.check_read(from, None, false)
     }
 
-    fn check_ended(&self, from: u64, ended: Option<u64>) -> (Vec<(u64, u64)>, u64) {
+    fn check_read(&self, from: u64, ended: Option<u64>, lines: bool) -> (Vec<(u64, u64)>, u64) {
         let mut reader = Reader::new();
-        let mut log = reader.open(&self.dir(), ended).unwrap();
+        let mut log = reader.open(&self.dir(), || Ok(ended)).unwrap();
         let mut read = log.read(from);
+        if lines {
+            read = read.lines();
+        }
         let (mut at, mut gaps) = (from, Vec::new());
         while let Some(item) = read.next().unwrap() {
             match item {
@@ -145,8 +159,8 @@ impl Job {
         (merged(gaps), at)
     }
 
-    /// The gaps a read from 0 must say when `lost` is not there: it, and after it the rest of each line it cut.
-    fn gaps(&self, lost: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    /// The gaps a read by lines from 0 must say when `lost` is not there: it, and after it the rest of each line it cut.
+    fn line_gaps(&self, lost: &[(u64, u64)]) -> Vec<(u64, u64)> {
         let mut gaps = lost.to_vec();
         for &(_, to) in lost {
             for stream in [Stream::Stdout, Stream::Stderr] {
@@ -253,14 +267,11 @@ fn what_is_read_is_what_was_written() {
 
         // The oldest segment kept, and what a read from 0 does not give.
         let raw = job.segments()[0].1;
-        let all = if raw > 0 {
-            job.gaps(&[(0, raw)])
-        } else {
-            vec![]
-        };
+        let all = if raw > 0 { vec![(0, raw)] } else { vec![] };
         let mut reader = Reader::new();
-        let mut log = reader.open(&job.dir(), None).unwrap();
+        let mut log = reader.open(&job.dir(), running).unwrap();
         let base = log.base().unwrap().unwrap();
+        assert_eq!(base, raw);
         assert_eq!(log.end().unwrap(), Some(end));
         // At least the limit is kept, unless the records are tiny; less than a segment and a record more.
         if long > 4 {
@@ -268,6 +279,12 @@ fn what_is_read_is_what_was_written() {
         }
         assert!(end - raw < limit + segment + RECORD_MAX as u64);
         assert_eq!(job.check(0), (all, end));
+        let by_lines = if raw > 0 {
+            job.line_gaps(&[(0, raw)])
+        } else {
+            vec![]
+        };
+        assert_eq!(job.check_read(0, None, true), (by_lines, end));
         for _ in 0..20 {
             let from = base + rand.below(end - base);
             assert_eq!(job.check(from), (vec![], end), "from {from}");
@@ -325,7 +342,11 @@ fn one_byte_records_keep_what_the_cap_allows_and_no_more_disk() {
         job.write(Stream::Stdout, if i % 80 == 79 { b"\n" } else { b"x" });
     }
     let raw = job.segments()[0].1;
-    assert_eq!(job.check(0), (job.gaps(&[(0, raw)]), 100_000));
+    assert_eq!(job.check(0), (vec![(0, raw)], 100_000));
+    assert_eq!(
+        job.check_read(0, None, true),
+        (job.line_gaps(&[(0, raw)]), 100_000)
+    );
     let kept = 100_000 - raw;
     assert!(kept >= 2 * limit / 13 && kept < limit, "{kept}");
     let disk: u64 = job
@@ -359,7 +380,8 @@ fn flat_out_writer() {
         frame.clear();
         frame.resize(RECORD, 0);
         frame.extend((off..off + len).map(|o| patterned(o, stream)));
-        let appended = writer.append(stream, &mut frame, off).unwrap();
+        let ready = writer.ready().unwrap();
+        let appended = ready.append(stream, &mut frame, off).unwrap();
         assert!(appended.blocked.is_none() && appended.unlink.is_none());
     }
 }
@@ -379,7 +401,7 @@ fn a_reader_keeps_up_with_a_writer_in_another_process() {
     let started = Instant::now();
     loop {
         let done = writer.try_wait().unwrap();
-        let mut log = reader.open(&dir, None).unwrap();
+        let mut log = reader.open(&dir, running).unwrap();
         let mut read = log.read(place);
         let mut at = place.off;
         let mut time = 0;
@@ -485,7 +507,7 @@ fn what_is_lost_in_the_middle_is_a_gap_of_its_size() {
     assert_eq!(job.check(27_000), (vec![], 36_000));
     // Unless the job ended and its ledger row says where.
     assert_eq!(
-        job.check_ended(27_000, Some(45_000)),
+        job.check_read(27_000, Some(45_000), false),
         (vec![(36_000, 45_000)], 45_000)
     );
 }
@@ -505,7 +527,7 @@ fn what_cannot_be_looked_at_is_an_error_and_never_empty() {
             _ => fs::create_dir(second).unwrap(),
         }
         let mut reader = Reader::new();
-        let mut log = reader.open(&job.dir(), None).unwrap();
+        let mut log = reader.open(&job.dir(), running).unwrap();
         let mut read = log.read(0);
         let mut got = 0;
         let error = loop {
@@ -528,15 +550,15 @@ fn what_cannot_be_looked_at_is_an_error_and_never_empty() {
     let mut reader = Reader::new();
     let not_a_directory = job.spool.path().join("file");
     fs::write(&not_a_directory, b"").unwrap();
-    assert!(reader.open(&not_a_directory, None).is_err());
+    assert!(reader.open(&not_a_directory, running).is_err());
     for nothing in ["absent", "empty"] {
         let dir = job.spool.path().join(nothing);
         if nothing == "empty" {
             fs::create_dir(&dir).unwrap();
         }
-        let mut log = reader.open(&dir, None).unwrap();
+        let mut log = reader.open(&dir, running).unwrap();
         assert_eq!((log.base().unwrap(), log.end().unwrap()), (None, None));
-        assert!(log.read(5).next().unwrap().is_none());
+        assert!(log.read(0).next().unwrap().is_none());
     }
 }
 
@@ -548,14 +570,19 @@ fn a_segment_that_will_not_go_is_tried_again_before_a_newer_one() {
     let aside = job.spool.path().join("aside");
     fs::rename(&oldest, &aside).unwrap();
     fs::create_dir(&oldest).unwrap();
-    assert!(job.writer.set_limit(3000).is_err());
+    let spool = File::open(job.spool.path()).unwrap();
+    assert!(
+        Writer::create(spool.as_fd(), "job", 1).is_err(),
+        "a second writer"
+    );
+    assert!(job.writer().set_limit(3000).is_err());
     let appended = job.put(Stream::Stdout, b"more\n");
     assert!(appended.blocked.is_none() && appended.unlink.is_some());
     assert_eq!(fs::read_dir(job.dir()).unwrap().count(), 4);
     fs::remove_dir(&oldest).unwrap();
     fs::rename(&aside, &oldest).unwrap();
     // With no write at all.
-    job.writer.set_limit(3000).unwrap();
+    job.writer().set_limit(3000).unwrap();
     assert_eq!(job.segments().len(), 1);
     assert_eq!(job.check(0), (vec![(0, 27_000)], 30_005));
 }
@@ -583,19 +610,22 @@ fn after_a_gap_each_stream_starts_at_a_line() {
     let (second, from) = &segments[1];
     let to = segments[2].1;
     fs::remove_file(second).unwrap();
-    let gaps = job.gaps(&[(*from, to)]);
+    let lost = vec![(*from, to)];
+    let gaps = job.line_gaps(&lost);
     assert!(
         gaps.len() == 2,
         "stdout's rest and, apart, stderr's: {gaps:?}"
     );
-    assert_eq!(job.check(0), (gaps.clone(), job.end()));
+    // Every kept byte, unless the caller reads by lines.
+    assert_eq!(job.check(0), (lost, job.end()));
+    assert_eq!(job.check_read(0, None, true), (gaps, job.end()));
 
     let mut reader = Reader::new();
-    let mut log = reader.open(&job.dir(), None).unwrap();
-    let mut read = log.read(0);
+    let mut log = reader.open(&job.dir(), running).unwrap();
+    let mut read = log.read(0).lines();
     while !matches!(read.next().unwrap(), Some(Item::Gap { .. }) | None) {}
     let place = read.place();
-    let mut read = log.read(place);
+    let mut read = log.read(place).lines();
     let mut rest = Vec::new();
     while let Some(item) = read.next().unwrap() {
         if let Item::Data { bytes, .. } = item {
@@ -610,13 +640,111 @@ fn after_a_gap_each_stream_starts_at_a_line() {
     assert!(rest.ends_with(b"\nerr whole\nlast\n"));
 }
 
+// The newest segment with no header adds nothing and takes nothing: the end is the one before's.
+#[test]
+fn a_newest_segment_with_no_header_does_not_shorten_the_end() {
+    let job = thousands(12);
+    let (newest, _) = job.segments().pop().unwrap();
+    let file = File::options().write(true).open(newest).unwrap();
+    file.set_len(10).unwrap();
+    let mut reader = Reader::new();
+    let mut log = reader.open(&job.dir(), running).unwrap();
+    assert_eq!(log.end().unwrap(), Some(9000));
+    let mut log = reader.open(&job.dir(), || Ok(Some(12_000))).unwrap();
+    assert_eq!(log.end().unwrap(), Some(12_000));
+}
+
+// A saved end read after the listing would cover segments the listing missed, and call them a gap.
+#[test]
+fn the_saved_end_is_read_before_the_listing() {
+    let mut job = thousands(3);
+    let dir = job.dir();
+    let mut reader = Reader::new();
+    let mut log = reader
+        .open(&dir, || {
+            // The job writes on and ends while its row is being read.
+            for _ in 0..20 {
+                job.write(Stream::Stdout, &[b'z'; 1000]);
+            }
+            Ok(Some(job.end()))
+        })
+        .unwrap();
+    let mut read = log.read(0);
+    let mut got = 0;
+    while let Some(item) = read.next().unwrap() {
+        match item {
+            Item::Data { bytes, .. } => got += bytes.len(),
+            Item::Gap { from, to } => panic!("gap {from}..{to} over bytes that are there"),
+        }
+    }
+    assert_eq!(got, 23_000);
+    // A row that cannot be read is an error, not a running job.
+    let refused = || Err(std::io::ErrorKind::Other.into());
+    assert!(reader.open(&dir, refused).is_err());
+}
+
+// Past 0 there was output: a log that shows none of it is never an empty answer.
+#[test]
+fn a_log_with_nothing_left_past_the_start_is_an_error() {
+    let job = thousands(12);
+    for (p, _) in job.segments() {
+        fs::remove_file(p).unwrap();
+    }
+    let mut reader = Reader::new();
+    let mut log = reader.open(&job.dir(), running).unwrap();
+    let mut read = log.read(5000);
+    assert!(read.next().is_err());
+    assert_eq!(read.place().off, 5000);
+    assert!(log.read(0).next().unwrap().is_none());
+}
+
+// A follower goes on from its place, one line at a time, over new segments, deleted ones and a torn line.
+#[test]
+fn a_follower_is_given_each_new_line_once() {
+    let mut job = Job::new(20_000, 4096);
+    let mut reader = Reader::new();
+    let (mut place, mut at) = (Place::default(), 0);
+    let mut rand = Rand(9);
+    for turn in 0..600 {
+        // Now and then it falls behind by more than is kept.
+        let lines = if turn % 200 == 199 { 400 } else { turn % 3 };
+        for _ in 0..lines {
+            let len = 1 + rand.below(100) as usize;
+            let mut data = rand.text(len);
+            data.push(b'\n');
+            job.write(rand.stream(), &data);
+        }
+        let mut log = reader.follow(&job.dir(), place).unwrap();
+        let mut read = log.read(place);
+        while let Some(item) = read.next().unwrap() {
+            match item {
+                Item::Gap { from, to } => {
+                    assert!(
+                        from == at && to > from && lines == 400,
+                        "{from}..{to} at {at}"
+                    );
+                    at = to;
+                }
+                Item::Data { off, bytes, .. } => {
+                    assert_eq!(off, at);
+                    let r = &job.recs[job.recs.partition_point(|r| r.off <= off) - 1];
+                    assert!(bytes == &r.data[(off - r.off) as usize..], "bytes at {off}");
+                    at += bytes.len() as u64;
+                }
+            }
+        }
+        place = read.place();
+        assert_eq!((place.off, at), (job.end(), job.end()), "turn {turn}");
+    }
+}
+
 /// The reader of `a_log_whose_newest_segment_is_always_gone_is_an_error`, under a director.
 #[test]
 #[ignore = "run by a_log_whose_newest_segment_is_always_gone_is_an_error"]
 fn newest_gone_reader() {
     let spool = PathBuf::from(std::env::var_os("ONELOG_SPOOL").expect("ONELOG_SPOOL"));
     let mut reader = Reader::new();
-    assert!(reader.open(&spool.join("log"), None).is_err());
+    assert!(reader.open(&spool.join("log"), running).is_err());
 }
 
 // Listed and gone by the open, every time: never an empty answer.
@@ -688,12 +816,12 @@ fn a_full_disk_holds_the_rest_and_goes_on() {
     let files = |job: &Job| fs::read_dir(job.dir()).unwrap().count();
     assert!(job.put(Stream::Stdout, b"next\n").blocked.is_some());
     assert_eq!(files(&job), 2);
-    assert!(job.writer.retry().blocked.is_some());
-    job.writer.set_limit(1 << 20).unwrap();
-    assert!(job.writer.append(Stream::Stdout, &mut [0; 13], 0).is_err());
+    assert!(job.writer().retry().blocked.is_some());
+    job.writer().set_limit(1 << 20).unwrap();
+    assert!(job.writer().ready().is_none());
     assert_eq!((files(&job), job.check(0)), (2, (vec![], 5000)));
     fs::remove_file(&filler).unwrap();
-    assert!(job.writer.retry().blocked.is_none());
+    assert!(job.writer().retry().blocked.is_none());
     assert_eq!((files(&job), job.check(0)), (2, (vec![], 5005)));
     drop(job);
 
@@ -703,24 +831,25 @@ fn a_full_disk_holds_the_rest_and_goes_on() {
     let filler = disk.fill(8192);
     // A record longer than the room: a short write, then none.
     let appended = job.put(Stream::Stderr, &[b'b'; 40_000]);
-    assert!(appended.blocked.is_some() && job.writer.blocked());
-    assert!(job.writer.retry().blocked.is_some());
-    assert!(job.writer.append(Stream::Stdout, &mut [0; 13], 0).is_err());
-    assert_eq!(job.writer.end(), 100);
+    assert!(appended.blocked.is_some() && job.writer().ready().is_none());
+    assert!(job.writer().retry().blocked.is_some());
+    assert_eq!(job.writer().end(), 100);
     assert_eq!(job.check(0), (vec![], 100), "a torn record is not output");
     fs::remove_file(&filler).unwrap();
-    assert!(job.writer.retry().blocked.is_none());
+    assert!(job.writer().retry().blocked.is_none());
     assert_eq!(job.check(0), (vec![], 40_100));
 
-    // At the job's end it gives up: what was lost is counted, and what follows is still read.
+    // At the job's end it gives up: what was not written is counted, and the saved end says a gap of it.
     let filler = disk.fill(0);
     assert!(job.put(Stream::Stdout, &[b'c'; 40_000]).blocked.is_some());
-    assert_eq!(job.writer.give_up(), 40_000);
-    job.recs.pop();
-    assert_eq!(job.check(0), (vec![], 40_100));
+    let writer = job.writer.take().unwrap();
+    let ended = writer.end() + writer.give_up();
+    assert_eq!(ended, 80_100);
+    assert_eq!(
+        job.check_read(0, Some(ended), false),
+        (vec![(40_100, 80_100)], ended)
+    );
     fs::remove_file(&filler).unwrap();
-    job.write(Stream::Stdout, b"after\n");
-    assert_eq!(job.check(0), (vec![], 40_106));
 }
 
 #[test]
@@ -729,7 +858,7 @@ fn a_run_of_small_reads_is_gathered() {
     let us = |n| start + Duration::from_micros(n);
     let mut gather = Gather::default();
     assert_eq!(gather.read(1, us(0)), None, "the first");
-    assert_eq!(gather.read(63, us(399)), Some(Duration::from_micros(200)));
-    assert_eq!(gather.read(64, us(400)), None, "not small");
+    assert_eq!(gather.read(4095, us(399)), Some(Duration::from_micros(200)));
+    assert_eq!(gather.read(4096, us(400)), None, "not small");
     assert_eq!(gather.read(1, us(800)), None, "not soon");
 }
