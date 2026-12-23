@@ -409,8 +409,21 @@ impl Director<'_> {
         let mut died = false;
         let began = Instant::now();
         while !(self.life.up && self.life.number == number) {
-            if !self.turn(STALL).await? || began.elapsed() > STORM_MOST {
-                return Err(failed("execd never listened"));
+            // A point held while execd starts holds the start: no step can release it, as the run goes
+            // on only once execd listens. Quiet with one held, it is let go.
+            let wait = if self.held.is_empty() { STALL } else { QUIET };
+            let heard = self.turn(wait).await?;
+            if !heard && !self.held.is_empty() {
+                self.release_all();
+                continue;
+            }
+            if !heard || began.elapsed() > STORM_MOST {
+                let log = std::fs::read_to_string(self.machine.log()).unwrap_or_default();
+                let last = log.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+                return Err(failed(&format!(
+                    "execd never listened in {:?}: {last}",
+                    began.elapsed()
+                )));
             }
             if self.life.number == number && !self.life.up && self.life.pid == 0 {
                 // It refused to start on a broken disk, which is right: the disk is mended.
