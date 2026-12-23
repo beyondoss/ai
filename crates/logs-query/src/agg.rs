@@ -269,11 +269,41 @@ impl Aggregator {
 
     /// Count one line. One outside the window is ignored.
     pub fn add(&mut self, line: &[u8], meta: &Meta<'_>) {
-        if meta.time_ms < self.request.start_ms || meta.time_ms >= self.request.end_ms {
-            return;
+        if self.holds(meta) {
+            let doc = Doc::new(line, meta, &self.names);
+            self.count(meta.time_ms, &doc);
         }
-        let slot = ((meta.time_ms - self.first_ms) / self.step_ms) as usize;
-        let doc = Doc::new(line, meta, &self.names);
+    }
+
+    /// Count a line too long to read fields from, of which its facts and `level` are known. Whether the chart
+    /// groups by or calculates over something that was not known.
+    pub fn add_unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool {
+        if !self.holds(meta) {
+            return false;
+        }
+        self.count(meta.time_ms, &Doc::unread(meta, level));
+        let fields = self
+            .request
+            .calculations
+            .iter()
+            .filter_map(|c| c.field.as_ref());
+        self.request
+            .breakdowns
+            .iter()
+            .chain(fields)
+            .any(|name| match name.as_str() {
+                "job" | "run" | "stream" | "timestamp" => false,
+                "level" => level.is_none(),
+                _ => true,
+            })
+    }
+
+    fn holds(&self, meta: &Meta<'_>) -> bool {
+        meta.time_ms >= self.request.start_ms && meta.time_ms < self.request.end_ms
+    }
+
+    fn count(&mut self, time_ms: i64, doc: &Doc<'_>) {
+        let slot = ((time_ms - self.first_ms) / self.step_ms) as usize;
         let mut key = Vec::with_capacity(self.request.breakdowns.len());
         for field in &self.request.breakdowns {
             let mut value = doc.value(field).unwrap_or_default();

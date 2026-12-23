@@ -4916,6 +4916,10 @@
             "type": "integer",
             "description": "Lines over 1 MiB that the `query` left out without searching them: they are not counted. Absent when none, and on an answer with no `query`."
           },
+          "unread_long_lines": {
+            "type": "integer",
+            "description": "Lines over 64 KiB whose fields this answer wanted and did not read: each is counted once, with its `level` and the facts of its program, and no other field. Absent when none."
+          },
           "reaches_from": {
             "type": "string",
             "format": "date-time",
@@ -5074,6 +5078,10 @@
           "skipped_long_lines": {
             "type": "integer",
             "description": "Lines over 1 MiB that the `query` left out without searching them: they are not counted. Absent when none, and on an answer with no `query`."
+          },
+          "unread_long_lines": {
+            "type": "integer",
+            "description": "Lines over 64 KiB whose fields this answer wanted and did not read: each is counted once, with its `level` and the facts of its program, and no other field. Absent when none."
           },
           "reaches_from": {
             "type": "string",

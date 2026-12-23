@@ -508,7 +508,7 @@ async fn what_cannot_be_answered_is_refused() {
 }
 
 /// A query leaves out a line over 1 MiB, and a chart and a list of fields say how many, as the lines' read does: a
-/// count never looks whole when it is not. With no query the line is counted, in its parts, as it is given.
+/// count never looks whole when it is not. With no query the line is counted, once.
 #[tokio::test]
 async fn a_count_says_the_lines_too_long_to_search() {
     let fx = rig();
@@ -526,11 +526,95 @@ async fn a_count_says_the_lines_too_long_to_search() {
     assert_eq!(fields["fields"][0]["count"], 2, "{fields}");
     assert_eq!(fields["skipped_long_lines"], 1, "{fields}");
 
-    let all = fx.lines("").await.len() as u64;
     let chart = fx.chart(json!({})).await;
-    assert_eq!(chart["series"][0]["total"], all, "{chart}");
+    assert_eq!(chart["series"][0]["total"], 3, "{chart}");
     assert!(chart.get("skipped_long_lines").is_none(), "{chart}");
     let fields = fx.get("/v1/logs/fields?scope=s").await;
     assert!(fields.get("skipped_long_lines").is_none(), "{fields}");
+    drop(fx.execd);
+}
+
+/// A line over 64 KiB comes in parts and is one line to a count, however the read is cut into answers. Its fields
+/// are not read, and the answers that wanted them say so.
+#[tokio::test]
+async fn a_line_in_parts_is_counted_once() {
+    let fx = rig();
+    fx.run(
+        "web",
+        "printf '{\"level\":\"warn\",\"x\":\"'; head -c 200000 /dev/zero | tr '\\0' x; echo '\"}'; echo 123456789",
+    )
+    .await;
+    let total = |d: &Value| {
+        d["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["total"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    let d = fx.chart(json!({})).await;
+    assert_eq!(total(&d), 2, "{d}");
+    assert!(d.get("unread_long_lines").is_none(), "{d}");
+    let d = fx.chart(json!({ "breakdowns": ["level"] })).await;
+    assert_eq!(
+        totals(&d, "level"),
+        BTreeMap::from([(String::new(), 1), ("warn".to_owned(), 1)]),
+        "{d}"
+    );
+    assert!(d.get("unread_long_lines").is_none(), "{d}");
+    for wants in [
+        json!({ "breakdowns": ["x"] }),
+        json!({ "calculations": [{ "op": "count_distinct", "field": "message" }] }),
+    ] {
+        let d = fx.chart(wants).await;
+        assert_eq!(d["unread_long_lines"], 1, "{d}");
+    }
+    let d = fx.get("/v1/logs/fields?scope=s").await;
+    assert_eq!(d["unread_long_lines"], 1, "{d}");
+
+    // Answers that end inside the line.
+    fx.points.set("logs.budget", 0);
+    fx.points.set("logs.pool", 1);
+    let (mut lines, mut unread, mut answers, mut cursor) = (0, 0, 0, None::<Value>);
+    loop {
+        let mut body = json!({ "breakdowns": ["x"] });
+        if let Some(c) = cursor {
+            body["cursor"] = c;
+        }
+        let d = fx.chart(body).await;
+        lines += total(&d);
+        unread += d["unread_long_lines"].as_u64().unwrap_or(0);
+        answers += 1;
+        if d["more"] != true {
+            break;
+        }
+        assert!(answers < 1000, "{d}");
+        cursor = Some(d["cursor"].clone());
+    }
+    assert!(answers > 2, "{answers} answers: the line was not cut");
+    assert_eq!((lines, unread), (2, 1), "over {answers} answers");
+    drop(fx.execd);
+}
+
+/// A read with nothing to count, or nothing it can, still ends with its cursor: it is whole, never a 500.
+#[tokio::test]
+async fn a_count_of_nothing_is_whole() {
+    let fx = rig();
+    let whole = async |what: &str, filters: &str| {
+        let d = fx.get(&format!("/v1/logs/fields?scope=s{filters}")).await;
+        assert!(d.get("more").is_none(), "{what}: {d}");
+        let query = filters.strip_prefix("&query=").unwrap_or_default();
+        let d = fx.chart(json!({ "query": query })).await;
+        assert!(d.get("more").is_none(), "{what}: {d}");
+    };
+    whole("no programs", "").await;
+    fx.run("quiet", "true").await;
+    whole("a program that printed nothing", "").await;
+    fx.run("blank", "echo; echo").await;
+    whole("empty lines", "").await;
+    whole("nothing matches", "&query=nothing").await;
+    fx.run("long", "head -c 1100000 /dev/zero | tr '\\0' x; echo")
+        .await;
+    whole("only a line left out", "&query=xyz").await;
     drop(fx.execd);
 }

@@ -373,14 +373,16 @@ impl Reader {
                 context_cut: l.cut,
                 line: Some(line.as_ref().into()),
                 partial: l.partial,
+                continued: l.start != l.line,
                 mark: src.mark.as_deref(),
                 scope: self.scope.is_none().then_some(src.scope.as_str()),
                 ..Entry::default()
             });
         };
         match &l.said {
-            _ if !shows => give(None, None),
+            // Already read, so free: a count takes a long line's `level` from it.
             Some(said) => give(said.level.as_deref(), said.message.as_deref()),
+            None if !shows => give(None, None),
             None => with_summary(&l.text, give),
         }
         self.sent += 1;

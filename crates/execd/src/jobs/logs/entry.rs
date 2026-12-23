@@ -26,6 +26,8 @@ pub(crate) struct Entry<'a> {
     pub(crate) context_cut: bool,
     pub(crate) line: Option<Cow<'a, str>>,
     pub(crate) partial: bool,
+    /// A part after its line's first, for a sink that counts lines; not written.
+    pub(crate) continued: bool,
     pub(crate) code: Option<i32>,
     pub(crate) signal: Option<i32>,
     /// A `gap`'s size; absent when it is not known.

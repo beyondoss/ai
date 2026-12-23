@@ -3,7 +3,8 @@
 //! reader ([`Answer`]): each line is counted as the reader gives it, borrowed, and no text of it is written.
 //!
 //! What the query takes, the order, the cursor and what a search leaves out are the reader's, so a count is that
-//! of the lines `GET /v1/logs` gives for the same filters. A counted read is a search's: it takes the turn, query
+//! of the lines `GET /v1/logs` gives for the same filters. A line given in parts is one line, counted at its first
+//! part, and its fields are not read: `unread_long_lines` says how many such lines wanted them. A counted read is a search's: it takes the turn, query
 //! or none, holds it to its end, and reads for [`TURNS`] budgets. One that is not whole ([`insight_step`]) says
 //! `more: true`, the `cursor` to count the rest from and `counted_until`, the time of the newest line counted.
 //! Nothing is written to disk, and what is held is what [`logs_query`] caps.
@@ -27,7 +28,8 @@ use crate::http::{self, Resp};
 use crate::jobs::logs::{Answer, Commit, Entry, Failure};
 
 /// How many searches' time budgets one answer reads for before it gives what it has counted.
-// PLACEHOLDER: set with the search limits, from the smallest sandbox.
+// PLACEHOLDER: row 15 of the logs design (search limits, measured in the smallest sandbox) sets it, with
+// `SEARCH_BUDGET`.
 const TURNS: u32 = 10;
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
@@ -44,17 +46,27 @@ pub(crate) async fn serve(call: Call, op: Op) -> Resp {
 /// What a read's lines are counted into.
 trait Count: Send + 'static {
     fn line(&mut self, line: &[u8], meta: &Meta<'_>);
+    /// A line over a part, of which only its facts and `level` are known. Whether the count wanted more of it.
+    fn unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool;
 }
 
 impl Count for Aggregator {
     fn line(&mut self, line: &[u8], meta: &Meta<'_>) {
         self.add(line, meta);
     }
+
+    fn unread(&mut self, meta: &Meta<'_>, level: Option<&str>) -> bool {
+        self.add_unread(meta, level)
+    }
 }
 
 impl Count for FieldCatalog {
     fn line(&mut self, line: &[u8], _: &Meta<'_>) {
         self.add(line);
+    }
+
+    fn unread(&mut self, _: &Meta<'_>, _: Option<&str>) -> bool {
+        true
     }
 }
 
@@ -67,6 +79,8 @@ struct Tally<C> {
     more: bool,
     cursor: Option<String>,
     skipped: u64,
+    /// Lines over a part whose fields the count wanted.
+    unread: u64,
     /// The time of the newest line counted, and of the newest output dropped before it could be: 0 for none.
     until: u64,
     reaches_from: u64,
@@ -81,7 +95,8 @@ impl<C: Count> Answer for Tally<C> {
         if e.kind == "gap" {
             self.reaches_from = self.reaches_from.max(e.ns);
         }
-        let Some(line) = e.line.as_deref() else {
+        // A line is counted once, at its first part.
+        let Some(line) = e.line.as_deref().filter(|_| !e.continued) else {
             return;
         };
         let meta = Meta {
@@ -90,7 +105,11 @@ impl<C: Count> Answer for Tally<C> {
             stream: e.stream.unwrap_or_default(),
             time_ms: i64::try_from(e.ns / 1_000_000).unwrap_or(i64::MAX),
         };
-        self.into.line(line.as_bytes(), &meta);
+        if e.partial {
+            self.unread += u64::from(self.into.unread(&meta, e.level));
+        } else {
+            self.into.line(line.as_bytes(), &meta);
+        }
         self.until = self.until.max(e.ns);
         self.pending += line.len();
     }
@@ -140,6 +159,7 @@ struct Counted {
     until: u64,
     reaches_from: u64,
     skipped: u64,
+    unread: u64,
 }
 
 impl Counted {
@@ -148,6 +168,9 @@ impl Counted {
         doc.insert("reaches_from".into(), json!(time(self.reaches_from)));
         if self.skipped > 0 {
             doc.insert("skipped_long_lines".into(), json!(self.skipped));
+        }
+        if self.unread > 0 {
+            doc.insert("unread_long_lines".into(), json!(self.unread));
         }
         if let Some(cursor) = self.rest {
             doc.insert("more".into(), json!(true));
@@ -168,20 +191,19 @@ async fn count<C: Count>(call: &Call, query: LogsQuery, into: C) -> Result<(C, C
         more: false,
         cursor: None,
         skipped: 0,
+        unread: 0,
         until: 0,
         reaches_from: 0,
         pending: 0,
         failed: None,
     })
     .await?;
-    let mut more = tally.more;
-    match tally.failed {
-        // Another held the turn: with nothing counted, say why.
-        Some(Failure::Busy) if tally.cursor.is_some() => more = true,
-        Some(f) => return Err(ended(f)),
-        None => {}
+    // Before the step is asked: a read that failed is its error, cursor or none. A counted read holds its turn to
+    // its end, so it is busy only before it has counted anything.
+    if let Some(f) = tally.failed {
+        return Err(ended(f));
     }
-    let rest = match insight_step(tally.placed, more) {
+    let rest = match insight_step(tally.placed, tally.more) {
         InsightStep::Complete => None,
         InsightStep::Partial => tally.cursor,
         InsightStep::Broken => {
@@ -197,6 +219,7 @@ async fn count<C: Count>(call: &Call, query: LogsQuery, into: C) -> Result<(C, C
         until: tally.until,
         reaches_from: tally.reaches_from,
         skipped: tally.skipped,
+        unread: tally.unread,
     };
     Ok((tally.into, counted))
 }
@@ -403,4 +426,26 @@ fn chart_doc(chart: AggResult, start_ms: i64, end_ms: i64) -> Map<String, Value>
         );
     }
     doc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every cap the aggregator reaches is said by the answer: the percentile one is `entries`.
+    #[test]
+    fn a_chart_says_the_caps_it_reached() {
+        let mut found = Aggregator::new(AggRequest {
+            start_ms: 0,
+            end_ms: 60_000,
+            ..AggRequest::default()
+        })
+        .map(Aggregator::finish)
+        .ok();
+        if let Some(chart) = found.as_mut() {
+            chart.capped.entries = true;
+        }
+        let doc = found.map(|c| chart_doc(c, 0, 60_000)).unwrap_or_default();
+        assert_eq!(doc["capped"]["entries"], true);
+    }
 }

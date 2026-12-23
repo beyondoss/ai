@@ -1253,6 +1253,7 @@ fn an_entry_is_what_serde_writes() {
             context_cut: true,
             line: Some(text.into()),
             partial: true,
+            continued: true,
             code: Some(-1),
             signal: Some(i32::MAX),
             bytes: Some(10),

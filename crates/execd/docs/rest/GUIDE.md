@@ -580,6 +580,9 @@ An answer that ran out of time says `"more":true`, with `cursor` and `counted_un
 counted. Send the same body with `cursor` for the rest and add the counts and sums. An average, a distinct count or a
 percentile cannot be added: narrow the window or the query instead.
 
+A line over 64 KiB is counted once, and only its `level` is read. A chart that groups by or calculates over anything
+else of it says how many such lines there were in `unread_long_lines`.
+
 At most 50 groups are kept (lines of further ones are counted in `capped.lines_dropped`). `capped.entries` is true
 when distinct counts passed 100,000 values or percentiles their memory (a percentile series takes more of it the more
 widely its values are spread, in each bucket and group): the numbers are then of what was counted. A group's value is
@@ -600,7 +603,8 @@ c "$H/v1/logs/fields?scope=s&job=web"
  "capped":false,"reaches_from":null}
 ```
 
-The fields of a line over 64 KiB are not listed: it is given in parts, and a part is not a JSON object. `type` is `string`, `number`, `boolean` or `mixed`; a field's `values` are its 10 commonest. At most 200 fields are
+The fields of a line over 64 KiB are not listed, since it is given in parts: the answer says how many such lines it
+met in `unread_long_lines`. `type` is `string`, `number`, `boolean` or `mixed`; a field's `values` are its 10 commonest. At most 200 fields are
 listed (`capped`), and 100 distinct values of at most 128 bytes counted for each (the field's `capped`). One that ran out
 of time says `more`, `cursor` and `counted_until`, as above.
 
