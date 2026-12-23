@@ -389,8 +389,8 @@ async fn a_tail_past_the_byte_cap_keeps_the_newest_lines_and_says_so() {
     ended(a, "s", &["web"]).await;
     let doc = get(&rest, "scope=s&tail=100").await;
     let got = numbers(&lines_of(&doc), "web#");
-    // 60 000 bytes and a few of number: 69 fit in 4 MiB, and their JSON is past the cap of a page.
-    assert_eq!(got, (32..=100).collect::<Vec<_>>());
+    // 60 000 bytes and a few of number: 17 fit in 1 MiB.
+    assert_eq!(got, (84..=100).collect::<Vec<_>>());
     assert_eq!(doc["more"], true);
     assert!(doc["before"].is_string(), "{}", doc["cursor"]);
     let r = rest

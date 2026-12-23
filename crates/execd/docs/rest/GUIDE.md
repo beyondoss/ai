@@ -467,7 +467,7 @@ write a job's times to disk (a full disk) and was then restarted, a cursor may g
 skips it.
 
 `tail=N` (1 to 10000) answers the newest N lines, the entries among them (up to now), and a cursor after them: the first
-read of a log view. With fewer than N lines it is everything kept. It gives at most 4 MiB of line text; when that cuts
+read of a log view. With fewer than N lines it is everything kept. It gives at most 1 MiB of line text; when that cuts
 it short, `more` is true. It takes neither `cursor` nor `limit`.
 
 ```sh
@@ -542,7 +542,7 @@ answers the matches it found, `more: true` and `before`: give it back to search 
 `context=N` (at most 50) adds the N lines before and after each match, of the same run and stream; windows merge and a
 line comes once. Matching lines say `"match": true`. A line before a match can be older than entries already given, and
 comes with its own `t`. `context_cut: true` on a match says the lines before it were over 256 KiB and fewer are given.
-With `context`, `limit` counts every line and `tail` counts matches; a tail over 8 MiB answers `more: true`, and its
+With `context`, `limit` counts every line and `tail` counts matches; a tail over 1 MiB answers `more: true`, and its
 `cursor` gives the rest.
 
 `all_scopes=true` (no `scope`) reads every scope's jobs, each entry carrying its `scope`. It is `403` unless the

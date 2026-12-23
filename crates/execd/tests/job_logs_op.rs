@@ -1148,7 +1148,7 @@ async fn tail_says_a_gap_only_when_it_reaches_it() {
     );
 }
 
-/// The text of a tail is bounded: of long lines, the newest that fit in 4 MiB, and a cursor after them.
+/// The text of a tail is bounded: of long lines, the newest that fit in 1 MiB, and a cursor after them.
 #[tokio::test]
 async fn tail_of_long_lines_is_bounded_in_bytes() {
     let execd = Execd::start(&[], &[]);
@@ -1157,8 +1157,8 @@ async fn tail_of_long_lines_is_bounded_in_bytes() {
     start(a, "web", script).await;
     ended(a, "s", &["web"]).await;
     let t = logs(a, json!({ "scope": "s", "tail": 100 })).await;
-    // 60 000 bytes and a few of number: 69 fit in 4 MiB.
-    exactly("web", &numbers(&t.lines, "web"), 32, 100);
+    // 60 000 bytes and a few of number: 17 fit in 1 MiB.
+    exactly("web", &numbers(&t.lines, "web"), 84, 100);
     assert!(kinds(&t.events, "gap").is_empty(), "{:?}", t.events);
 }
 

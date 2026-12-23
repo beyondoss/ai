@@ -648,7 +648,7 @@ pub proof fn lemma_cursor_bounded(used: int, costs: Seq<u64>)
 
 /// The most line text a tail answers, in bytes. Far above a part of a long line, so the newest line is always
 /// kept.
-pub const TAIL_BYTES: u64 = 4194304;
+pub const TAIL_BYTES: u64 = 1_048_576;
 
 /// LG12, LG12-live: whether a tail of `n` holds a line that `after` newer lines follow, `bytes` being its text
 /// and theirs: fewer than `n` lines are newer and the text is within [`TAIL_BYTES`].
