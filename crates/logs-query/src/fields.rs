@@ -181,8 +181,18 @@ impl FieldCatalog {
             path.clear();
             self.walk(&mut path, read, object);
         }
+        tree.give_back();
+        if path.capacity() > VALUE_BYTES * 16 {
+            path = String::new();
+        }
         self.tree = tree;
         self.path = path;
+    }
+
+    /// The bytes held for reading lines, for the test that a long line's are given back.
+    #[doc(hidden)]
+    pub fn line_buffers(&self) -> usize {
+        self.tree.held() + self.path.capacity() + self.number.capacity()
     }
 
     fn walk(&mut self, path: &mut String, line: Read<'_>, object: &[Node]) {
@@ -202,9 +212,9 @@ impl FieldCatalog {
             Item::Null => return,
             Item::Array(from, to) => {
                 return line
-                    .nodes(from, to)
+                    .elements(from, to)
                     .iter()
-                    .for_each(|e| self.value(path, line, e.item));
+                    .for_each(|&e| self.value(path, line, e));
             }
             Item::Object(from, to) => return self.walk(path, line, line.nodes(from, to)),
             Item::Text(_) | Item::Bool(_) => None,

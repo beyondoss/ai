@@ -238,3 +238,52 @@ fn fields_are_counted_as_the_lines_object() {
             .all(|f| f.name != format!("k{MAX_FIELDS:04}"))
     );
 }
+
+/// Numbers as `serde_json` reads and writes them, a repeated key's earlier value not counted, a long value said.
+#[test]
+fn fields_count_what_the_full_parse_holds() {
+    let mut catalog = FieldCatalog::default();
+    let long = "x".repeat(200);
+    catalog.add(br#"{"big":9007199254740993,"huge":18446744073709551616,"z":-0,"f":-0.0,"r":"first","r":"last"}"#);
+    catalog.add(format!(r#"{{"long":"{long}"}}"#).as_bytes());
+    // Past the point where repeats are dropped while the line is read.
+    let many: Vec<String> = (0..5000)
+        .map(|i| format!(r#""a":{i},"b{}":1"#, i % 3))
+        .collect();
+    catalog.add(format!("{{{}}}", many.join(",")).as_bytes());
+    let out = catalog.finish();
+    let got: Vec<_> = out
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.count, f.values.clone(), f.capped))
+        .collect();
+    let one = |name, v: &str| (name, 1, vec![(v.to_owned(), 1)], false);
+    assert_eq!(
+        got,
+        [
+            one("a", "4999"),
+            one("b0", "1"),
+            one("b1", "1"),
+            one("b2", "1"),
+            one("big", "9007199254740993"),
+            one("f", "-0.0"),
+            one("huge", "1.8446744073709552e+19"),
+            ("long", 1, vec![], true),
+            one("r", "last"),
+            one("z", "-0.0"),
+        ]
+    );
+}
+
+/// What a long line grew is given back with it.
+#[test]
+fn a_long_line_leaves_no_buffer_behind() {
+    let mut catalog = FieldCatalog::default();
+    let elements = vec!["1"; 500_000].join(",");
+    catalog.add(format!(r#"{{"a":[{elements}],"s":"{}\\n"}}"#, "y".repeat(1 << 20)).as_bytes());
+    assert!(
+        catalog.line_buffers() < 256 << 10,
+        "{}",
+        catalog.line_buffers()
+    );
+}
