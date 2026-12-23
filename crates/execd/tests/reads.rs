@@ -171,6 +171,8 @@ async fn a_hung_read_stalls_no_one_else_and_sighup_ends_execd() {
 #[tokio::test]
 async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     let points = Points::new();
+    // Cold: what a finished program's segment has in the page cache would be read without a place.
+    points.fail("log.nowait", nix::libc::EAGAIN);
     points.set("read.places", 1);
     points.set("read.wait", 300);
     let execd = Execd::start(&[], &[points.env()]);
@@ -331,12 +333,18 @@ async fn segments_held_open_do_not_grow_with_the_programs() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     read_all(a, &finished).await;
-    assert!(segments(execd.pid()) <= 16, "each finished program holds a segment");
+    assert!(
+        segments(execd.pid()) <= 16,
+        "each finished program holds a segment"
+    );
     let tail = Rest::new(a, None)
         .call("GET", "/v1/logs?scope=s&tail=200", &[], b"")
         .await;
     assert_eq!(tail.status, 200);
-    assert!(segments(execd.pid()) <= 16, "a request holds past the bound");
+    assert!(
+        segments(execd.pid()) <= 16,
+        "a request holds past the bound"
+    );
 
     let running: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
     for name in &running {
@@ -363,7 +371,10 @@ async fn segments_held_open_do_not_grow_with_the_programs() {
     for name in &running {
         ended(a, name).await;
     }
-    assert!(segments(execd.pid()) <= 16, "ended programs hold past the bound");
+    assert!(
+        segments(execd.pid()) <= 16,
+        "ended programs hold past the bound"
+    );
     let all: Vec<String> = finished.into_iter().chain(running).collect();
     job_op(a, json!({ "op": "remove", "scope": "s", "ids": all })).await;
     assert_eq!(segments(execd.pid()), 0, "removed jobs hold segments");

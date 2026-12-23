@@ -1253,7 +1253,7 @@ disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_
 
 **Reads that take no thread** (`jobs/output.rs`). What the page cache already holds is read where it is asked for, on the
 runtime, with `preadv2(RWF_NOWAIT)` (fault point `log.nowait`): from the newest segment, held open, and a record found
-before in it. Anything more (a disk read owed, another segment, a gap) takes the reader threads as above, so the rule
+before in it. Whether a byte starts a line is answered this way only when the walk in that segment reaches it. Anything more (a disk read owed, another segment, a gap) takes the reader threads as above, so the rule
 there stands. A running program's segment is held after a read of it and let go of when it is rotated away or at the
 follower's next look if nobody read since. A finished program's stays held, with the older one last read, so that
 the same read again, or the next page, takes no thread and lists nothing; they are let go of when the job is

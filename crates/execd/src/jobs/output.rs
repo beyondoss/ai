@@ -72,6 +72,8 @@ pub(crate) struct LogAt {
 /// How far apart the places kept are, and how many: a read walks at most about this far to its offset.
 const NEAR: u64 = 8 * 1024;
 const PLACES: usize = 40;
+/// How far a segment that is not the newest is walked on the runtime for whether a byte starts a line.
+const STARTS_WALK: u64 = 128 * 1024;
 
 /// What reads of a job's log have found, so that the next need not look for it again: records to begin at,
 /// ascending by offset, and, once it is read, its newest segment held open. Under a lock of its
@@ -185,6 +187,23 @@ impl Warm {
     fn near(&self, off: u64) -> Option<Hint> {
         let i = self.hints.partition_point(|h| h.off <= off);
         i.checked_sub(1).map(|i| self.hints[i])
+    }
+
+    /// A segment held that `off` may be in, and the record kept in it to walk from. The older one is walked
+    /// only a short way: whether it reaches `off` is known once it is walked.
+    fn holding(&self, off: u64) -> Option<(Held, Hint)> {
+        let near = self.near(off)?;
+        if let Some(held) = self.held.as_ref().filter(|h| h.number == near.number) {
+            return Some((held.clone(), near));
+        }
+        let older = self.older.as_ref().filter(|h| h.number == near.number)?;
+        (off - near.off <= STARTS_WALK).then(|| (older.clone(), near))
+    }
+
+    /// Keep the records a read passed, the last first: what is kept last is never the one let go of to make room,
+    /// and that is where the read began, so that the same read again finds it.
+    fn note_all(&mut self, passed: Vec<Hint>) {
+        passed.into_iter().rev().for_each(|h| self.note(h));
     }
 
     /// Keep `h`: it takes the place of the one before it when the two before are still close, so that the last
@@ -341,7 +360,7 @@ fn read_log(
     *place = whole.then(|| cursor.place());
     let older = cursor.older_held();
     let mut warm = locked(&at.warm);
-    passed.into_iter().for_each(|h| warm.note(h));
+    warm.note_all(passed);
     warm.finished |= upto.ended;
     // Only beside a newest one held: that is what bounds it.
     if (warm.pins > 0 || warm.finished) && newest.is_some() {
@@ -420,6 +439,11 @@ fn gather(
                 w.marks.0.push((off, time.saturating_mul(1000)));
                 w.data.extend_from_slice(&bytes[..n]);
                 whole = n == bytes.len();
+                if len == 0 {
+                    // Where these records begin: one long record can be the whole window, and then only its
+                    // end would be kept.
+                    passed.extend(cursor.place().hint());
+                }
                 let full = if whole_records && !cfg!(feature = "mut_log_windows_split") {
                     // Ending where the buffer does: a window that ends inside one has the next read, and check,
                     // all of it again.
@@ -515,7 +539,7 @@ fn read_held(
         // the last record a thread's read kept.
         if !cfg!(feature = "mut_log_held_notes_nothing") {
             let mut warm = locked(&at.warm);
-            passed.into_iter().for_each(|h| warm.note(h));
+            warm.note_all(passed);
         }
         Some(Ok(w))
     })
@@ -614,15 +638,10 @@ fn starts_held(at: &LogAt, off: u64) -> Option<std::io::Result<[bool; 2]>> {
     if cfg!(feature = "mut_log_read_on_thread") {
         return None;
     }
-    let (held, near) = {
-        let warm = locked(&at.warm);
-        let held = warm.held.clone()?;
-        let near = warm.near(off).filter(|h| h.number == held.number)?;
-        (held, near)
-    };
+    let (held, near) = locked(&at.warm).holding(off)?;
     HERE.with(|reader| {
         let mut reader = reader.try_borrow_mut().ok()?;
-        match reader.held(&held).line_starts_near(off, Some(near)) {
+        match reader.held(&held).line_starts_held(off, near) {
             Ok(starts) => starts.map(Ok),
             Err(e) if owes_the_disk(&e) => None,
             Err(e) => Some(Err(e)),

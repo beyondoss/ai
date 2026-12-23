@@ -690,17 +690,34 @@ impl Log<'_> {
         if let Some(h) = near.filter(|h| h.off <= off && (lo..=hi).contains(&h.number))
             && self.there(h.number)?
         {
-            return self.walk_line_starts(h.number, hi, h.mid, Place::seeded(h.off, h), off);
+            let walked = self.walk_line_starts(h.number, hi, h.mid, Place::seeded(h.off, h), off);
+            return walked.map(|(starts, _)| starts);
         }
         let number = self.last_before(lo, hi, |h| h.off <= off);
         let head = self.dir.as_ref().map(|d| d.head(number)).transpose()?;
         match head.flatten() {
             // Retention took the segment `off` was in: the oldest left speaks of a later byte.
             Some(head) if head.off > off => Ok(None),
-            Some(head) => self.walk_line_starts(number, hi, head.mid, head.off.into(), off),
+            Some(head) => {
+                let walked = self.walk_line_starts(number, hi, head.mid, head.off.into(), off);
+                walked.map(|(starts, _)| starts)
+            }
             // Deleted since the listing, or one that says nothing: no line is known to start here.
             None => Ok(self.there(number)?.then_some([false; 2])),
         }
+    }
+
+    /// [`Self::line_starts_near`] on a segment held alone ([`Reader::held`]): `None` when `off` is past what
+    /// that segment holds, which says nothing of the segments after it.
+    pub(crate) fn line_starts_held(
+        &mut self,
+        off: u64,
+        near: Hint,
+    ) -> io::Result<Option<[bool; 2]>> {
+        let from = Place::seeded(near.off, near);
+        let (starts, reached) =
+            self.walk_line_starts(near.number, near.number, near.mid, from, off)?;
+        Ok(starts.filter(|_| reached >= off))
     }
 
     /// Whether segment `number` can still be read: held, or not deleted.
@@ -719,7 +736,7 @@ impl Log<'_> {
         mut mid: [bool; 2],
         from: Place,
         off: u64,
-    ) -> io::Result<Option<[bool; 2]>> {
+    ) -> io::Result<(Option<[bool; 2]>, u64)> {
         let mut reached = from.off;
         let mut read = self.cursor(number, hi, from);
         while let Some(item) = read.next()? {
@@ -742,9 +759,9 @@ impl Log<'_> {
         }
         // Short of `off` for a segment retention took under the walk, unless the output just ends there.
         if reached < off && !self.there(number)? {
-            return Ok(None);
+            return Ok((None, reached));
         }
-        Ok(Some(mid.map(|m| !m)))
+        Ok((Some(mid.map(|m| !m)), reached))
     }
 
     /// The offset of the first byte a read from 0 gives; `None` when it gives none.
@@ -1152,5 +1169,46 @@ impl Cursor<'_> {
             place.skipping = [false; 2];
         }
         place.fresh = false;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::fd::AsFd as _;
+
+    use super::*;
+    use crate::log::format::{RECORD, Stream};
+    use crate::log::write::Writer;
+
+    /// A segment held may not be the last one: of a byte past its end it says nothing.
+    #[test]
+    fn a_held_segment_answers_for_no_byte_past_it() {
+        let spool = tempfile::tempdir().unwrap();
+        let dir = File::open(spool.path()).unwrap();
+        // Every record in a segment of its own.
+        let mut writer = Writer::sized(dir.as_fd(), "job", 1 << 20, 1).unwrap();
+        for data in [&b"ab\n"[..], b"cd", b"ef"] {
+            let mut frame = vec![0; RECORD];
+            frame.extend_from_slice(data);
+            let ready = writer.ready().unwrap();
+            ready.append(Stream::Stdout, &mut frame, 1).unwrap();
+        }
+        let mut reader = Reader::new();
+        let log_dir = spool.path().join("log");
+        let mut log = reader.open(&log_dir, || Ok(None)).unwrap();
+        let mut cursor = log.read(0);
+        cursor.next().unwrap().unwrap();
+        let near = cursor.place().hint().unwrap();
+        let held = cursor.older_held().unwrap();
+        let mut other = Reader::new();
+        let mut first = other.held(&held);
+        assert_eq!(
+            first.line_starts_held(2, near).unwrap(),
+            Some([false, true])
+        );
+        assert_eq!(first.line_starts_held(3, near).unwrap(), Some([true, true]));
+        // Byte 5 is in the next segment, after `cd`: the first cannot say.
+        assert_eq!(first.line_starts_held(5, near).unwrap(), None);
     }
 }
