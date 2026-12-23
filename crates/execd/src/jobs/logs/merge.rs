@@ -7,10 +7,10 @@ use super::entry::Entry;
 use super::lines::{ERR, OUT, STREAMS};
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{Fin, Src, Step};
+use super::source::{Fin, Src, Step, mid_line};
 use super::turn;
 use execd_jobs::logs::{
-    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget, page_reads,
+    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
     vanished_owes,
 };
 use logs_query::with_summary;
@@ -195,6 +195,7 @@ impl Reader {
                     src.started = true;
                     src.gave = true;
                     src.below = left.at;
+                    src.resumed = [OUT, ERR].map(|s| mid_line(left.at[s], left.line[s]));
                     src.frag = left.at;
                     src.skip = left.skip;
                     src.exited = left.exited;
@@ -339,7 +340,7 @@ impl Reader {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
         let line = String::from_utf8_lossy(&l.text);
-        let mut give = |level: Option<&str>, message: Option<&str>| {
+        let mut give = |level: Option<&str>, message: Option<&str>, unsearched: bool| {
             out.entry(&Entry {
                 kind: "line",
                 t: &self.tbuf.1,
@@ -349,8 +350,9 @@ impl Reader {
                 offset: Some(l.start),
                 level,
                 message,
-                matched: l.matched,
+                matched: l.matched && !unsearched,
                 context_cut: l.cut,
+                unsearched,
                 line: Some(line.as_ref().into()),
                 partial: l.partial,
                 mark: src.mark.as_deref(),
@@ -359,8 +361,12 @@ impl Reader {
             });
         };
         match &l.said {
-            Some(said) => give(said.level.as_deref(), said.message.as_deref()),
-            None => with_summary(&l.text, give),
+            Some(said) => give(
+                said.level.as_deref(),
+                said.message.as_deref(),
+                said.unsearched,
+            ),
+            None => with_summary(&l.text, |level, message| give(level, message, false)),
         }
         self.sent += 1;
     }
@@ -389,12 +395,7 @@ impl Reader {
             // Past a page's end only the context owed to its matches is given.
             if self.page.is_some_and(|p| !merge_lt(&key, &p))
                 && !matches!(step, Step::Line(_) | Step::Lost)
-                && !(matches!(step, Step::Load)
-                    && self.srcs[i]
-                        .ctx
-                        .owed
-                        .iter()
-                        .any(|&owed| page_reads(true, owed)))
+                && !(matches!(step, Step::Load) && self.srcs[i].owes_context(self.want.context))
             {
                 continue;
             }

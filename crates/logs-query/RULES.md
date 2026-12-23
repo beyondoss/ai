@@ -23,23 +23,27 @@ about it: `job`, `run`, `stream` (`stdout` or `stderr`) and `timestamp`.
 A term with no `field:` searches the text of the line, as `grep` does. In a JSON line that is the
 raw line, keys and punctuation included, not the decoded values.
 
-| Case                     | Rule                                                                                                                                   | Example                                                                              |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| a word                   | found anywhere, also inside a longer word                                                                                              | `time` matches `timeout`                                                             |
-| case                     | any case (Unicode simple case folding)                                                                                                 | `ERROR` matches `error`                                                              |
-| a phrase                 | the exact characters, in one run                                                                                                       | `"connection refused"`                                                               |
-| a phrase across fields   | only if the raw line has it                                                                                                            | `"\"a\":1,\"b\""`                                                                    |
-| JSON escapes             | a word sees the raw text; `message:` and other fields see the decoded value                                                            | `message:"say \"hi\""`                                                               |
-| wildcards                | in an unquoted word `*` is any run of characters, `?` is one                                                                           | `time*out`, `v?`                                                                     |
-| `*` alone                | every line                                                                                                                             | `*`                                                                                  |
-| quotes                   | `"..."` or `'...'` is exact text                                                                                                       | `'connection refused'`                                                               |
-| a prefix                 | `*` after a phrase: anything may follow (it matters for a field's whole value)                                                         | `path:"/api"*`                                                                       |
-| escaping in quotes       | `\` before any character is that character                                                                                             | `"C:\\new"` is `C:\new`; `"C:\new"` is `C:new`                                       |
-| escaping in a word       | `\` before punctuation is that character; a literal backslash before `*` needs quotes                                                  | `a\*b`                                                                               |
-| `/pattern/`              | a regular expression ([Rust syntax](https://docs.rs/regex/latest/regex/#syntax)), found anywhere; case matters unless it starts `(?i)` | `/ERR-[0-9]+/`                                                                       |
-| what is a pattern        | the term starts with `/` and an unescaped `/` followed by a space, `)` or the end closes it. Otherwise it is a word                    | `/health` and `/api/*` are words; `/tmp/` is a pattern; write `"/tmp/"` for the text |
-| a slash inside a pattern | `\/`                                                                                                                                   | `/a\/b/`                                                                             |
-| not in a bare word       | `:` `'` `"` `[` `]` `{` `}` `(` `)` `^`: quote the text                                                                                | `"can't"`, `"[error]"`                                                               |
+| Case                     | Rule                                                                                                                                                                                                                                                                           | Example                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| a word                   | found anywhere, also inside a longer word                                                                                                                                                                                                                                      | `time` matches `timeout`                                                             |
+| case                     | any case (Unicode simple case folding)                                                                                                                                                                                                                                         | `ERROR` matches `error`                                                              |
+| a phrase                 | the exact characters, in one run                                                                                                                                                                                                                                               | `"connection refused"`                                                               |
+| a phrase across fields   | only if the raw line has it                                                                                                                                                                                                                                                    | `"\"a\":1,\"b\""`                                                                    |
+| JSON escapes             | a word sees the raw text; `message:` and other fields see the decoded value                                                                                                                                                                                                    | `message:"say \"hi\""`                                                               |
+| wildcards                | in an unquoted word `*` is any run of characters, `?` is one                                                                                                                                                                                                                   | `time*out`, `v?`                                                                     |
+| `*` alone                | every line                                                                                                                                                                                                                                                                     | `*`                                                                                  |
+| quotes                   | `"..."` or `'...'` is exact text                                                                                                                                                                                                                                               | `'connection refused'`                                                               |
+| fuzzy                    | `word~` or `word~N`: some word within N edits (0, 1 or 2; 2 without a number). An edit adds, drops or changes a character, or swaps two neighbours                                                                                                                             | `conection~1`                                                                        |
+| near                     | `"a b"~N`: the words of the phrase near each other, as Lucene's slop: give each a place of its own among the text's words and take away its place in the phrase; the largest result is at most N above the smallest. `b a` needs 2. At most 16 words; `~0` is the plain phrase | `"lost connection"~3`                                                                |
+| a word, for both         | a longest run of letters, digits and `_`, so `a.b` is two words and `a_b` one. Any case. A bare term sees a JSON line's raw text, where `\nfoo` holds the word `nfoo`: use `message:`                                                                                          | `message:boom~`                                                                      |
+| the term of a fuzzy      | one word: no wildcard, no punctuation (quote the text for that)                                                                                                                                                                                                                | `"~/.cache"`                                                                         |
+| a prefix                 | `*` after a phrase: anything may follow (it matters for a field's whole value)                                                                                                                                                                                                 | `path:"/api"*`                                                                       |
+| escaping in quotes       | `\` before any character is that character                                                                                                                                                                                                                                     | `"C:\\new"` is `C:\new`; `"C:\new"` is `C:new`                                       |
+| escaping in a word       | `\` before punctuation is that character; a literal backslash before `*` needs quotes                                                                                                                                                                                          | `a\*b`                                                                               |
+| `/pattern/`              | a regular expression ([Rust syntax](https://docs.rs/regex/latest/regex/#syntax)), found anywhere; case matters unless it starts `(?i)`                                                                                                                                         | `/ERR-[0-9]+/`                                                                       |
+| what is a pattern        | the term starts with `/` and an unescaped `/` followed by a space, `)` or the end closes it. Otherwise it is a word                                                                                                                                                            | `/health` and `/api/*` are words; `/tmp/` is a pattern; write `"/tmp/"` for the text |
+| a slash inside a pattern | `\/`                                                                                                                                                                                                                                                                           | `/a\/b/`                                                                             |
+| not in a bare word       | `:` `'` `"` `[` `]` `{` `}` `(` `)` `^`: quote the text                                                                                                                                                                                                                        | `"can't"`, `"[error]"`                                                               |
 
 ## Fields
 
@@ -61,7 +65,7 @@ brackets. A scheme with `+` (`git+ssh://`) has to be quoted. For a field whose v
 | arrays                    | matches if any element matches, at any depth of the path                                                                    | `tags:db` matches `{"tags":["db"]}`                                         |
 | objects                   | have no value of their own, but exist                                                                                       | `error:*`, not `error:boom`                                                 |
 | a dot                     | a key with a dot and nesting are the same; either matches                                                                   | `user.plan:pro` matches `{"user":{"plan":"pro"}}` and `{"user.plan":"pro"}` |
-| exists                    | `name:*`: present and not `null` (an empty array is not present)                                                            | `error.stack:*`                                                             |
+| exists                    | `name:*` or `_exists_:name`: present and not `null` (an empty array is not present)                                         | `error.stack:*`                                                             |
 | a field the line lacks    | no match, so its negation matches                                                                                           | `-path:/health`                                                             |
 | one of several            | `name:(a OR b)`; inside, `AND`, `OR`, `-` work and apply to the one field (so a negative number there is `\-5`)             | `status:(502 OR 503)`                                                       |
 
@@ -110,16 +114,18 @@ In plain text it is the whole line. Unlike other fields, `message:x` finds `x` a
 
 ## Joining terms
 
-| Case              | Rule                                                                                    |
-| ----------------- | --------------------------------------------------------------------------------------- |
-| a space or `AND`  | both. `+x` is `x`                                                                       |
-| `OR`              | either                                                                                  |
-| `-x` or `NOT x`   | not                                                                                     |
-| precedence        | `-`/`NOT`, then `AND`, then `OR`: `a AND b OR c` is `(a AND b) OR c`                    |
-| `OR` with a space | refused, as it can be read two ways: `a b OR c` is written `(a b) OR c` or `a (b OR c)` |
-| brackets          | `a (b OR c)`                                                                            |
-| operators         | capitals only; `and` is a word                                                          |
-| an empty query    | every line                                                                              |
+| Case                    | Rule                                                                                      |
+| ----------------------- | ----------------------------------------------------------------------------------------- |
+| a space, `AND`, `&&`    | both. `+x` is `x`                                                                         |
+| `OR`, `\|\|`            | either                                                                                    |
+| `-x`, `NOT x`, `!x`     | not. `!` stands against its word; before a field, phrase or bracket write `-` or `NOT`    |
+| precedence              | `-`/`NOT`, then `AND`, then `OR`: `a AND b OR c` is `(a AND b) OR c`                      |
+| `OR` with a space       | refused, as it can be read two ways: `a b OR c` is written `(a b) OR c` or `a (b OR c)`   |
+| `\|\|` in a longer list | taken only between two sides (`a \|\| b`, `a AND b \|\| c`); chains are written with `OR` |
+| `&&` beside `OR`        | refused: write `AND`                                                                      |
+| brackets                | `a (b OR c)`                                                                              |
+| operators               | capitals only; `and` is a word. Quoted or escaped (`"&&"`, `\!x`), a sign is text         |
+| an empty query          | every line                                                                                |
 
 One shape reads other than it looks: two `AND` chains joined by a space, `a AND b c AND d`, are read
 as `(a AND b) OR (c AND d)`. The library gives the two the same tree. Write brackets or `AND`
@@ -132,7 +138,8 @@ character (counted from 1): `missing keyword TO at character 11`. A comparison w
 it at the end of the query names the end: `expected a value after ... at character 10` for
 `status:>=`. Where it says nothing: `the query
 could not be read`.
-execd answers a refused query `400 invalid_query`, and names the place beside the sentence too, as `at`, counted from 0. Also refused: boost (`^2`), words near each other (`"a b"~3`), a range with no
+execd answers a refused query `400 invalid_query`, and names the place beside the sentence too, as `at`, counted from 0.
+Also refused: boost (`^2`, a list has no ranking), `*:*`, `@2`, a range with no
 field, `name:>=` with nothing after it, and `IN` as a bare word.
 
 Limits: 512 bytes, 256 KiB compiled per pattern.

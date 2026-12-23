@@ -6,6 +6,7 @@
 //! The parts, each using only those before it:
 //!
 //! - `lines`: bytes into lines. `order`: the keys entries sort by. `turn`: a search's budget.
+//! - `long`: a line longer than a part, judged whole.
 //! - `select`: whether a line counts. `context`: the lines around a match. `entry`: an entry, and its JSON.
 //! - `answer`: the sink a read writes to.
 //! - `source`: one job's ring as the entries that come next from it. `cursor`: what `cursor` and `before` hold.
@@ -94,6 +95,7 @@ mod cursor;
 mod drive;
 mod entry;
 mod lines;
+mod long;
 mod merge;
 mod order;
 mod range;

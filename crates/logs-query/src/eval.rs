@@ -15,6 +15,7 @@ use crate::record::{
 };
 use crate::value::{Number, parse_time};
 use crate::view::Piece;
+use crate::words::{Fuzzy, near};
 
 #[derive(Debug)]
 pub(crate) enum Expr {
@@ -60,6 +61,8 @@ pub(crate) enum Pred {
     Equals(Regex, Option<Number>, Vec<Piece>),
     Exists,
     Range(Option<Bound>, Option<Bound>),
+    Fuzzy(Box<Fuzzy>),
+    Near(Vec<String>, u32),
 }
 
 #[derive(Debug)]
@@ -187,6 +190,8 @@ impl Pred {
             },
             Pred::Exists => !matches!(value, Scalar::Null),
             Pred::Range(low, high) => [low, high].into_iter().flatten().all(|b| b.takes(value)),
+            Pred::Fuzzy(fuzzy) => value.text().is_some_and(|t| fuzzy.found(&t)),
+            Pred::Near(phrase, slop) => value.text().is_some_and(|t| near(&t, phrase, *slop)),
         }
     }
 }

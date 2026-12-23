@@ -15,6 +15,7 @@ use crate::eval::{Bound, Expr, Field, Need, Pred, Query, Said, Term, Val};
 use crate::level::Level;
 use crate::value::{Number, parse_time};
 use crate::view::Piece;
+use crate::words::{self, Fuzzy, NEAR_WORDS};
 
 /// The longest query taken, in bytes. The library recurses on every bracket, so this is also what
 /// keeps the stack bounded: the worst 512 bytes need about 1.5 MiB in a release build, under the
@@ -64,13 +65,56 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
             .map(Query::new)
             .map_err(|e| at_the_end(e, query)),
         // The forgiving parser is asked only where it gave up: its tree is never used.
-        Err(_) => Err(match parse_query_lenient(query).1.first() {
-            Some(e) => ParseError {
-                at: query.get(..e.pos).map(|head| head.chars().count() + 1),
-                message: e.message.clone(),
-            },
-            None => refuse("the query could not be read"),
-        }),
+        Err(_) => {
+            let (tree, errors) = parse_query_lenient(query);
+            // `!field:value` is the one spelling the library refuses whole: name the other one.
+            let bang = bang(&tree);
+            if let Some(rest) = bang.filter(|rest| rest.contains(':')) {
+                return Err(refuse(format!("write `-{rest}` instead of `!{rest}`")));
+            }
+            let mut refused = match errors.first() {
+                Some(e) => ParseError {
+                    at: query.get(..e.pos).map(|head| head.chars().count() + 1),
+                    message: e.message.clone(),
+                },
+                None => refuse("the query could not be read"),
+            };
+            if bang.is_some() {
+                refused
+                    .message
+                    .push_str(" (before a phrase or a bracket write `-` or `NOT`, not `!`)");
+            }
+            Err(refused)
+        }
+    }
+}
+
+/// What follows the first `!` that starts a word of the tree. Asked of a refused query only, to
+/// word the refusal.
+fn bang(tree: &UserInputAst) -> Option<&str> {
+    match tree {
+        UserInputAst::Leaf(leaf) => match &**leaf {
+            UserInputLeaf::Literal(l) => l.phrase.strip_prefix('!'),
+            _ => None,
+        },
+        UserInputAst::Boost(inner, _) => bang(inner),
+        UserInputAst::Clause(items) => items.iter().find_map(|(_, item)| bang(item)),
+    }
+}
+
+/// `&&`, `||` or `!` standing alone: the library reads each as a word. Inside `field:(...)` the
+/// word carries the field's name.
+fn operator(tree: &UserInputAst) -> Option<&str> {
+    let UserInputAst::Leaf(leaf) = tree else {
+        return None;
+    };
+    match &**leaf {
+        UserInputLeaf::Literal(l)
+            if l.delimiter == Delimiter::None && matches!(l.phrase.as_str(), "&&" | "||" | "!") =>
+        {
+            Some(&l.phrase)
+        }
+        _ => None,
     }
 }
 
@@ -201,16 +245,21 @@ fn value_literal(s: &str) -> bool {
     raw_literal(s) && !s.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
 }
 
-fn field_of(name: &str) -> Field {
-    match name {
+fn field_of(name: &str) -> Result<Field, ParseError> {
+    Ok(match name {
         "job" => Field::Job,
         "run" => Field::Run,
         "stream" => Field::Stream,
         "timestamp" => Field::Time,
         "level" => Field::Level,
         "message" => Field::Message,
+        "_exists_" => return Err(bad_exists()),
         _ => Field::Path(name.to_owned()),
-    }
+    })
+}
+
+fn bad_exists() -> ParseError {
+    refuse("`_exists_` takes a field's name, as in `_exists_:error`")
 }
 
 fn name_of(field: &Field) -> &str {
@@ -277,10 +326,67 @@ fn clause(items: &[(Option<Occur>, UserInputAst)]) -> Result<Expr, ParseError> {
         .iter()
         .filter(|(o, _)| *o == Some(Occur::Should))
         .count();
+    let operators: Vec<_> = items.iter().map(|(_, item)| operator(item)).collect();
+    if operators.iter().any(Option::is_some) {
+        return joined_by_signs(items, &operators, either);
+    }
     if either > 1 && either < items.len() {
         return Err(ambiguous(items));
     }
-    let mut built = Vec::with_capacity(items.len());
+    build(
+        items.iter(),
+        either > 1 || cfg!(feature = "mut_and_chain_optional") && either == 1,
+    )
+}
+
+/// A list with `&&` or `||` in it. The library keeps one of each repeated part, so only what its
+/// list still says for certain is taken.
+fn joined_by_signs(
+    items: &[(Option<Occur>, UserInputAst)],
+    operators: &[Option<&str>],
+    either: usize,
+) -> Result<Expr, ParseError> {
+    if operators.contains(&Some("!")) {
+        return Err(refuse(
+            "write `!` against what it negates: `!term`, `-term` or `NOT term`",
+        ));
+    }
+    if let [Some(sign), ..] = operators {
+        return Err(refuse(format!("expected a term before `{sign}`")));
+    }
+    if let [.., Some(sign)] = operators {
+        return Err(refuse(format!("expected a term after `{sign}`")));
+    }
+    if let Some([Some(sign), Some(_)]) =
+        operators.windows(2).find(|w| w.iter().all(Option::is_some))
+    {
+        return Err(refuse(format!("expected a term after `{sign}`")));
+    }
+    let terms = items.iter().zip(operators).filter(|(_, o)| o.is_none());
+    let terms = terms.map(|(item, _)| item);
+    if operators.contains(&Some("||")) {
+        // Three parts can only have been two sides of one `||`.
+        return match operators {
+            [None, Some("||"), None] => build(terms, true),
+            _ => Err(refuse(
+                "`||` beside other terms can be read two ways: write `OR` in its place",
+            )),
+        };
+    }
+    if either > 1 {
+        return Err(refuse(
+            "`&&` beside `OR` can be read two ways: write `AND` in its place",
+        ));
+    }
+    build(terms, false)
+}
+
+/// The terms of one list, those marked `-` negated, joined by `OR` or `AND`.
+fn build<'a>(
+    items: impl Iterator<Item = &'a (Option<Occur>, UserInputAst)>,
+    any: bool,
+) -> Result<Expr, ParseError> {
+    let mut built = Vec::new();
     for (occur, item) in items {
         let expr = node(item)?;
         built.push(if *occur == Some(Occur::MustNot) {
@@ -292,11 +398,7 @@ fn clause(items: &[(Option<Occur>, UserInputAst)]) -> Result<Expr, ParseError> {
     if built.is_empty() {
         return Ok(Expr::All);
     }
-    let join = if either > 1 || cfg!(feature = "mut_and_chain_optional") && either == 1 {
-        Expr::Or
-    } else {
-        Expr::And
-    };
+    let join = if any { Expr::Or } else { Expr::And };
     Ok(one_or(built, join))
 }
 
@@ -304,9 +406,9 @@ fn leaf(leaf: &UserInputLeaf) -> Result<Expr, ParseError> {
     match leaf {
         UserInputLeaf::All => Ok(Expr::All),
         UserInputLeaf::Literal(literal) => word_leaf(literal),
-        UserInputLeaf::Exists { field } => exists(field_of(field)),
+        UserInputLeaf::Exists { field } => exists(field_of(field)?),
         UserInputLeaf::Regex { field, pattern } => {
-            let field = field.as_deref().map_or(Field::Text, field_of);
+            let field = field.as_deref().map_or(Ok(Field::Text), field_of)?;
             let re = compile(pattern)?;
             term(
                 field,
@@ -319,7 +421,7 @@ fn leaf(leaf: &UserInputLeaf) -> Result<Expr, ParseError> {
             lower,
             upper,
         } => {
-            let Some(field) = field.as_deref().map(field_of) else {
+            let Some(field) = field.as_deref().map(field_of).transpose()? else {
                 return Err(refuse("a range needs a field, as in `status:>=500`"));
             };
             let end = |side, bound: &UserInputBound| {
@@ -346,7 +448,7 @@ fn leaf(leaf: &UserInputLeaf) -> Result<Expr, ParseError> {
             range_term(&field, low, high)
         }
         UserInputLeaf::Set { field, elements } => {
-            let Some(field) = field.as_deref().map(field_of) else {
+            let Some(field) = field.as_deref().map(field_of).transpose()? else {
                 return Err(refuse("`IN` needs a field, as in `status:IN [502 503]`"));
             };
             if elements.is_empty() {
@@ -375,40 +477,113 @@ fn word_leaf(literal: &UserInputLiteral) -> Result<Expr, ParseError> {
         slop,
         prefix,
     } = literal;
-    if *slop > 0 {
+    let plain = *delimiter == Delimiter::None;
+    let name = field_name.as_deref();
+    if plain && matches!(phrase.as_str(), "&&" | "||" | "!") {
         return Err(refuse(format!(
-            "`~{slop}` (words near each other) is not supported"
+            "expected a term, found `{phrase}` (quote it to search for the text)"
         )));
     }
-    let plain = *delimiter == Delimiter::None;
-    let mut field = field_name.as_deref().map_or(Field::Text, field_of);
-    let mut word = Word {
-        pieces: if plain {
+    if name == Some("_exists_") {
+        let named = if plain {
             pieces(phrase)
         } else {
             quoted(phrase)
-        },
-    };
-    if plain && let Some(name) = field_name {
+        };
+        return match named.as_slice() {
+            [Piece::Literal(field)] => exists(field_of(field)?),
+            _ => Err(bad_exists()),
+        };
+    }
+    let field = name.map_or(Ok(Field::Text), field_of)?;
+    if *slop > 0 {
+        return near_term(&field, phrase, *slop);
+    }
+    if !plain {
+        let mut pieces = quoted(phrase);
+        if *prefix {
+            pieces.push(Piece::AnyRun);
+        }
+        return text_term(&field, Word { pieces });
+    }
+    if let Some(rest) = phrase.strip_prefix('!')
+        && !rest.is_empty()
+    {
+        // `!x` is `NOT x`. After a field Lucene has no such form, and inside `field:(...)` the
+        // library does not say which was written.
+        if let Some(name) = name {
+            return Err(refuse(format!("write `-{name}:{rest}` instead of `!`")));
+        }
+        if rest.starts_with(['!', '-']) {
+            return Err(refuse(format!("expected a term after `!`, found `{rest}`")));
+        }
+        return Ok(Expr::Not(Box::new(plain_word(field, rest)?)));
+    }
+    if let Some(name) = name {
         // `scheme://...` is an address to search for.
         if phrase.starts_with("//") {
-            word.pieces = pieces(&format!("{name}:{phrase}"));
-            field = Field::Text;
-        } else if phrase.starts_with(['<', '>']) {
+            return plain_word(Field::Text, &format!("{name}:{phrase}"));
+        }
+        if phrase.starts_with(['<', '>']) {
             // The library reads a comparison with nothing to compare to as a word.
             return Err(refuse(format!("{NO_VALUE}{name}:{phrase}`")));
         }
     }
-    if plain && word.stars_only() {
+    plain_word(field, phrase)
+}
+
+/// An unquoted word: fuzzy if it ends in an unescaped `~` or `~N`.
+fn plain_word(field: Field, written: &str) -> Result<Expr, ParseError> {
+    if let Some((term, distance)) = written.rsplit_once('~')
+        && distance.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !term.is_empty()
+        && term.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0
+    {
+        return fuzzy_term(&field, term, distance);
+    }
+    let word = Word {
+        pieces: pieces(written),
+    };
+    if word.stars_only() {
         return match field {
             Field::Text => Ok(Expr::All),
             field => exists(field),
         };
     }
-    if *prefix {
-        word.pieces.push(Piece::AnyRun);
-    }
     text_term(&field, word)
+}
+
+fn fuzzy_term(field: &Field, term: &str, distance: &str) -> Result<Expr, ParseError> {
+    let distance = match distance {
+        "" | "2" => 2,
+        "0" => 0,
+        "1" => 1,
+        _ => {
+            return Err(refuse(format!(
+                "`~{distance}`: the edit distance is 0, 1 or 2"
+            )));
+        }
+    };
+    match pieces(term).as_slice() {
+        [Piece::Literal(word)] if word.chars().all(words::is_word) && *field != Field::Time => {
+            let fuzzy = Box::new(Fuzzy::new(word, distance));
+            self::term(field.clone(), Pred::Fuzzy(fuzzy), Vec::new())
+        }
+        _ => Err(refuse(format!(
+            "`{term}~`: a fuzzy term is one word of letters, digits and `_`; quote the text to \
+             search for it"
+        ))),
+    }
+}
+
+fn near_term(field: &Field, phrase: &str, slop: u32) -> Result<Expr, ParseError> {
+    let words = words::split(phrase);
+    if words.is_empty() || words.len() > NEAR_WORDS || *field == Field::Time {
+        return Err(refuse(format!(
+            "`\"{phrase}\"~{slop}`: expected a phrase of 1 to {NEAR_WORDS} words"
+        )));
+    }
+    term(field.clone(), Pred::Near(words, slop), Vec::new())
 }
 
 fn compile(source: &str) -> Result<Regex, ParseError> {

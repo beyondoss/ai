@@ -16,6 +16,8 @@ workspace = true
 # Few on purpose: Beyond's API links this through its FFI.
 [dependencies]
 memchr = "2"
+# Edit distance for `word~`.
+rapidfuzz = "0.5"
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true

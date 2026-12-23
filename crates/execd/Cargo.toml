@@ -25,6 +25,8 @@ mut_read_gives_up_running = [
 mut_read_never_gives_up = [
   "beyond-execd-jobs/mut_read_never_gives_up",
 ] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)
+mut_reclaim_ignores_room = ["beyond-execd-jobs/mut_reclaim_ignores_room"]
+mut_reclaim_never = ["beyond-execd-jobs/mut_reclaim_never"]
 mut_read_error_is_eof = [
   "beyond-execd-jobs/mut_read_error_is_eof",
 ] # a spool that cannot be read lost nothing: its error is the end of the file (TR6)
@@ -548,6 +550,15 @@ mut_context_ignores_bytes = [
 mut_context_lead_by_own_place = [
   "beyond-execd-jobs/mut_context_lead_by_own_place",
 ] # LG34
+mut_part_cuts_a_character = [
+  "beyond-execd-jobs/mut_part_cuts_a_character",
+] # LG35
+mut_long_line_unbounded = [
+  "beyond-execd-jobs/mut_long_line_unbounded",
+] # LG36
+mut_long_line_judged_early = [
+  "beyond-execd-jobs/mut_long_line_judged_early",
+] # LG36
 mut_page_drops_context = [
   "beyond-execd-jobs/mut_page_drops_context",
 ] # LG33

@@ -188,6 +188,26 @@ enum Atom {
     Cmp(String, &'static str, f64),
     Level(&'static str, usize),
     Meta(&'static str, String),
+    /// On the line, or on a field.
+    Fuzzy(Option<String>, String, u8),
+    Near(Option<String>, Vec<String>, u32),
+}
+
+/// A word as `~` knows one.
+fn plain(r: &mut Rng, max: usize) -> String {
+    let w: String = word(r, max)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if w.is_empty() { "ab".to_owned() } else { w }
+}
+
+fn place(r: &mut Rng) -> Option<String> {
+    match r.below(4) {
+        0 => Some("message".to_owned()),
+        1 => Some((r.pick(PATHS)).to_owned()),
+        _ => None,
+    }
 }
 
 enum Query {
@@ -212,7 +232,7 @@ fn pieces(r: &mut Rng) -> Vec<Piece> {
 
 fn atom(r: &mut Rng) -> Atom {
     let path = (r.pick(PATHS)).to_owned();
-    match r.below(12) {
+    match r.below(16) {
         0 | 1 => Atom::Word(pieces(r)),
         2 => Atom::Phrase(word(r, 4)),
         3 => Atom::Pattern(r.pick(PATTERNS)),
@@ -235,6 +255,11 @@ fn atom(r: &mut Rng) -> Atom {
             r.pick(&[5.0, 40.0, 500.0]),
         ),
         9 | 10 => Atom::Level(r.pick(&["", ">", ">=", "<", "<="]), 1 + r.below(6)),
+        12 | 13 => Atom::Fuzzy(place(r), plain(r, 4), r.below(3) as u8),
+        14 | 15 => {
+            let words = (0..1 + r.below(3)).map(|_| plain(r, 2)).collect();
+            Atom::Near(place(r), words, 1 + r.below(3) as u32)
+        }
         _ => {
             let field = r.pick(&["job", "stream", "run"]);
             let value = r.pick(&["a", "b", "stdout", "STDERR", "1", "2"]);
@@ -285,7 +310,19 @@ fn render(r: &mut Rng, q: &Query) -> String {
             Atom::Phrase(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
             Atom::Pattern(p) => format!("/{p}/"),
             Atom::Value(f, p) => format!("{f}:{}", escaped(p)),
+            Atom::Exists(f) if r.chance(2) => format!("_exists_:{f}"),
             Atom::Exists(f) => format!("{f}:*"),
+            Atom::Fuzzy(f, w, d) => {
+                let f = f.as_ref().map_or(String::new(), |f| format!("{f}:"));
+                match d {
+                    2 if r.chance(2) => format!("{f}{w}~"),
+                    d => format!("{f}{w}~{d}"),
+                }
+            }
+            Atom::Near(f, words, slop) => {
+                let f = f.as_ref().map_or(String::new(), |f| format!("{f}:"));
+                format!("{f}\"{}\"~{slop}", words.join(" "))
+            }
             Atom::Cmp(f, op, n) => match (*op, r.chance(2)) {
                 (">=", true) => format!("{f}:[{n} TO *]"),
                 (">", true) => format!("{f}:{{{n} TO *]"),
@@ -299,6 +336,12 @@ fn render(r: &mut Rng, q: &Query) -> String {
         Query::Not(q) => {
             let not = if r.chance(2) { "-" } else { "NOT " };
             match **q {
+                Query::Atom(Atom::Word(ref p))
+                    if matches!(p.first(), Some(Piece::Char(c)) if c.is_alphanumeric())
+                        && r.chance(2) =>
+                {
+                    format!("!{}", escaped(p))
+                }
                 Query::Atom(_) => format!("{not}{}", render(r, q)),
                 _ => format!("{not}({})", render(r, q)),
             }
@@ -306,6 +349,12 @@ fn render(r: &mut Rng, q: &Query) -> String {
         Query::And(all) => {
             let join = if r.chance(2) { " " } else { " AND " };
             let parts: Vec<String> = all.iter().map(|q| operand(r, q)).collect();
+            // `&&` between two parts; the library's list keeps only one of a repeated `&&`.
+            let join = if parts.len() == 2 && r.chance(2) {
+                " && "
+            } else {
+                join
+            };
             parts.join(join)
         }
         // An `And` spelled with `AND` under an `Or` needs no brackets: that is the precedence
@@ -318,11 +367,14 @@ fn render(r: &mut Rng, q: &Query) -> String {
                         let parts: Vec<String> = all.iter().map(|q| operand(r, q)).collect();
                         parts.join(" AND ")
                     }
-                    Query::And(_) => format!("({})", render(r, q)),
+                    // Bracketed, so that its own `||` stands between two parts.
+                    Query::And(_) | Query::Or(_) => format!("({})", render(r, q)),
                     _ => render(r, q),
                 })
                 .collect();
-            parts.join(" OR ")
+            // `||` says enough only between two parts.
+            let two = any.len() == 2 && !any.iter().any(|q| matches!(q, Query::Or(_)));
+            parts.join(if two && r.chance(2) { " || " } else { " OR " })
         }
     }
 }
@@ -459,6 +511,56 @@ fn value_is(p: &[Piece], v: &str) -> bool {
     }
 }
 
+fn words_of(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Edits between two words, a swap of neighbours counting one.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let change = usize::from(!same(a[i - 1], b[j - 1]));
+                let mut best = (d[i - 1][j] + 1)
+                    .min(d[i][j - 1] + 1)
+                    .min(d[i - 1][j - 1] + change);
+                if i > 1 && j > 1 && same(a[i - 1], b[j - 2]) && same(a[i - 2], b[j - 1]) {
+                    best = best.min(d[i - 2][j - 2] + 1);
+                }
+                best
+            };
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Every way of giving the phrase's words their own places.
+fn near(text: &[String], phrase: &[String], slop: i64, chosen: &mut Vec<usize>) -> bool {
+    let Some(wanted) = phrase.get(chosen.len()) else {
+        let q = chosen.iter().enumerate().map(|(i, p)| *p as i64 - i as i64);
+        return q.clone().max().unwrap_or(0) - q.min().unwrap_or(0) <= slop;
+    };
+    (0..text.len()).any(|p| {
+        let word = &text[p];
+        let equal = word.chars().count() == wanted.chars().count()
+            && word.chars().zip(wanted.chars()).all(|(a, b)| same(a, b));
+        if !equal || chosen.contains(&p) {
+            return false;
+        }
+        chosen.push(p);
+        let found = near(text, phrase, slop, chosen);
+        chosen.pop();
+        found
+    })
+}
+
 fn judge(q: &Query, line: &Line, meta: &Meta<'_>) -> bool {
     match q {
         Query::Not(q) => !judge(q, line, meta),
@@ -486,6 +588,13 @@ fn judge_atom(a: &Atom, line: &Line, meta: &Meta<'_>) -> bool {
         out
     };
     let chars = |s: &str| s.chars().map(Piece::Char).collect::<Vec<_>>();
+    let values = |field: &Option<String>| -> Vec<String> {
+        match field.as_deref() {
+            None => vec![line.text.clone()],
+            Some("message") => message(line).into_iter().collect(),
+            Some(path) => found(path).iter().filter_map(|v| printed(v)).collect(),
+        }
+    };
     match a {
         Atom::Word(p) => p.iter().all(|p| matches!(p, Piece::Star)) || glob(p, &line.text, false),
         Atom::Phrase(s) => glob(&chars(s), &line.text, false),
@@ -508,6 +617,12 @@ fn judge_atom(a: &Atom, line: &Line, meta: &Meta<'_>) -> bool {
             .as_ref()
             .and_then(level)
             .is_some_and(|(rank, _)| rank.is_some_and(|r| compare(r as f64, op, *want as f64))),
+        Atom::Fuzzy(f, w, d) => values(f)
+            .iter()
+            .any(|v| words_of(v).iter().any(|x| edits(w, x) <= usize::from(*d))),
+        Atom::Near(f, words, slop) => values(f)
+            .iter()
+            .any(|v| near(&words_of(v), words, i64::from(*slop), &mut Vec::new())),
         Atom::Meta("job", v) => same_word(meta.job, v),
         Atom::Meta("stream", v) => same_word(meta.stream, v),
         Atom::Meta(_, v) => number(v) == Some(meta.run as f64),
@@ -530,6 +645,8 @@ fn random_queries_agree_with_the_rules() {
         }
         let parsed = match parse(&text) {
             Ok(p) => p,
+            // Two spellings of one part are one part to the library: `-a && NOT a`.
+            Err(e) if e.message.starts_with("expected a term after `") => continue,
             Err(e) => panic!("{text:?}: {e}"),
         };
         for _ in 0..40 {
@@ -617,6 +734,11 @@ const SYNTAX: &[&str] = &[
     "\u{1b}",
     "\u{1f600}",
     "|",
+    "||",
+    "&&",
+    "!",
+    "~",
+    "_exists_",
     "+",
     "{9999}",
     "\\w",

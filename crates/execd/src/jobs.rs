@@ -4184,7 +4184,8 @@ impl Tailing {
     fn drain_batch_here(&self, rounds: usize) -> Drained {
         let mut tail = locked(&self.tail);
         let mut gated = false;
-        tail.drain_batch(rounds, |data, stderr| {
+        let eager = tail.eager();
+        let drained = tail.drain_batch(rounds, eager, |data, stderr| {
             if !gated {
                 gated = true;
                 fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
@@ -4195,7 +4196,7 @@ impl Tailing {
             // ran after the unlinks could re-create `journal` in a directory `remove_dir_all` had already listed,
             // and leave it behind. The cell itself is locked only to ask and, in the end, to publish.
             let mut out = self.out.blocking_lock();
-            let Some(pushed) = self.push(&mut out, data, stderr) else {
+            let Some(pushed) = self.push(&mut out, data, stderr, eager) else {
                 return Took::Gone;
             };
             if cfg!(feature = "mut_journal_after_let_go") {
@@ -4208,7 +4209,11 @@ impl Tailing {
                 fault::point_blocking(At::JournalBeforeRecord, Who::Mark(&point_mark(&self.cell)));
             }
             self.journal(&mut out, data, stderr, pushed)
-        })
+        });
+        // Owed on every way out. A batch that panics skips this: what it owes stays on the ring and the tail,
+        // and the retry's batch pays it.
+        self.out.blocking_lock().ring.punch_evicted();
+        drained
     }
 
     /// [`Self::drain_batch`] on the runtime, where no thread can be made. It never blocks on a lock: the output's
@@ -4219,16 +4224,19 @@ impl Tailing {
             let mut out = self.out.lock().await;
             if let Ok(mut tail) = self.tail.try_lock() {
                 let mut gated = false;
-                return tail.drain_batch(rounds, |data, stderr| {
+                let eager = tail.eager();
+                let drained = tail.drain_batch(rounds, eager, |data, stderr| {
                     if !gated {
                         gated = true;
                         fault::point_blocking(At::TailBatch, Who::Mark(&point_mark(&self.cell)));
                     }
-                    match self.push(&mut out, data, stderr) {
+                    match self.push(&mut out, data, stderr, eager) {
                         Some(pushed) => self.journal(&mut out, data, stderr, pushed),
                         None => Took::Gone,
                     }
                 });
+                out.ring.punch_evicted();
+                return drained;
             }
             drop(out);
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4236,7 +4244,7 @@ impl Tailing {
     }
 
     /// A piece into the time index and the ring, if the kernel's `Push` takes it. `None`: the job is gone.
-    fn push(&self, out: &mut Output, data: &[u8], stderr: bool) -> Option<Pushed> {
+    fn push(&self, out: &mut Output, data: &[u8], stderr: bool, eager: bool) -> Option<Pushed> {
         {
             let mut j = locked(&self.cell);
             // A tombstoned job's output was dropped: nothing more of it is kept.
@@ -4249,7 +4257,11 @@ impl Tailing {
         // it covers it. One syscall at most per millisecond of output, in the batch's own critical section.
         let (at, base) = (out.ring.end(), out.ring.base);
         out.times.record(at, times::now_ns());
-        out.ring.push(data, stderr);
+        if eager {
+            out.ring.push(data, stderr);
+        } else {
+            out.ring.push_batched(data, stderr);
+        }
         if out.ring.base != base {
             out.times.trim(out.ring.base);
         }
@@ -5150,7 +5162,7 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
         Ring::recover(retain, sp.ring_dir(), from, ctx.ring_layout()).holding(sp.guard());
     // Chunks a crash left ahead of the journal go: their bytes are still in the files.
     let chunk_end = kernel::chunks_kept(ring.end(), from, total);
-    if chunk_end < ring.end() && !ring.cut(chunk_end) {
+    if !ring.settle(chunk_end) {
         return None;
     }
     let (mut at, mut skipped, mut kept) = (from, [0u64; 2], Vec::new());

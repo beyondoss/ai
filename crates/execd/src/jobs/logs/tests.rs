@@ -113,6 +113,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                 1,
                 Some(Left {
                     at: [1000, 1000],
+                    line: [1000, 1000],
                     skip: [false; 2],
                     exited: false,
                     short: [false; 2],
@@ -1241,6 +1242,7 @@ fn an_entry_is_what_serde_writes() {
             message: Some(text),
             matched: true,
             context_cut: true,
+            unsearched: true,
             line: Some(text.into()),
             partial: true,
             code: Some(-1),

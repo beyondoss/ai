@@ -1,11 +1,13 @@
 //! The scan backwards: where the newest lines of a read begin.
 
+use super::super::output::Guard;
 use super::super::*;
 use super::lines::{ERR, OUT, Open, pieces, split_lines, usize_of};
+use super::long::{Judged, judge};
 use super::merge::Reader;
 use super::order::{Ranked, Span, ZERO, exit_key, line_key, started_key};
 use super::select::Want;
-use super::source::{CHUNK, Src};
+use super::source::{CHUNK, Src, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
     AnswerEnd, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
@@ -100,6 +102,7 @@ pub(super) struct Found {
 }
 
 /// Offer a line the scan met below `c` to the tail, when it is one the read is about ([`Src::matches`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn offer(
     newest: &mut Newest,
     src: &Src,
@@ -108,9 +111,14 @@ pub(super) fn offer(
     c: u64,
     f: Found,
     text: &[u8],
+    judged: Option<bool>,
 ) {
     let key = line_key(times, src.born, f.start);
-    if f.line < c && src.matches(w, f.stream, f.start, &key, text).is_some() {
+    if f.line < c
+        && src
+            .matches(w, f.stream, f.start, &key, text, judged)
+            .is_some()
+    {
         newest.hold(Cand {
             key,
             len: text.len() as u64,
@@ -119,6 +127,50 @@ pub(super) fn offer(
             line: f.line,
         });
     }
+}
+
+/// [`offer`] a part of a long line, by the verdict on the whole of it.
+#[allow(clippy::too_many_arguments)]
+async fn judged_offer(
+    newest: &mut Newest,
+    src: &Src,
+    w: &Want,
+    mut out: Guard,
+    c: u64,
+    f: Found,
+    text: &[u8],
+    verdict: &mut [Option<(u64, bool)>; 2],
+    unfinished: &mut [Option<u64>; 2],
+) -> Result<Guard, String> {
+    let s = f.stream;
+    if f.line >= c || unfinished[s] == Some(f.line) {
+        return Ok(out);
+    }
+    // With no query every line counts, and there is nothing to read it whole for.
+    if w.query.is_some() && verdict[s].is_none_or(|v| v.0 != f.line) {
+        let (born, line) = (src.born, f.line);
+        let (guard, judged) = judge(
+            out,
+            &src.cell,
+            s,
+            line,
+            |out| line_key(&out.times, born, line).time,
+            |time, text| w.keep(&src.job, src.run, s, time, text).is_some(),
+        )
+        .await
+        .map_err(|()| src.unread())?;
+        out = guard;
+        match judged {
+            Judged::Line(v, _) => verdict[s] = Some((line, v.matched)),
+            Judged::Unfinished { .. } => {
+                unfinished[s] = Some(line);
+                return Ok(out);
+            }
+        }
+    }
+    let judged = verdict[s].filter(|v| v.0 == f.line).map(|v| v.1);
+    offer(newest, src, w, &out.times, c, f, text, judged);
+    Ok(out)
 }
 
 /// Scan `[lo, c)` of a job's output (and past `c` to the end of a line begun before it) for a tail. `end` is
@@ -144,11 +196,15 @@ pub(super) async fn window(
     let mut tops = [None; 2];
     let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
     let mut at_from = Vec::new();
+    // A search judges a long line once; `unfinished` names the one it can give nothing of yet.
+    let mut verdict: [Option<(u64, bool)>; 2] = [None; 2];
+    let mut unfinished: [Option<u64>; 2] = [None; 2];
+    let mut later: Vec<(Found, Bytes)> = Vec::new();
     loop {
         if w.query.is_some() {
             fault::point(At::LogsChunk, Who::Execd).await;
         }
-        let out = output.clone().lock_owned().await;
+        let mut out = output.clone().lock_owned().await;
         let base = out.ring.base;
         if !begun || at < base {
             // The first chunk, or the ring evicted under the scan: begin again at what is held.
@@ -160,11 +216,11 @@ pub(super) async fn window(
             has = [false; 2];
             open = [None, None];
             newest = Newest::new(n, span);
+            (verdict, unfinished) = ([None; 2], [None; 2]);
             begun = true;
         }
         let pending = open.iter().flatten().any(|o| o.line < c);
         if at >= end || (at >= c && !pending) {
-            let times = &out.times;
             if sealed && at >= end {
                 for (s, open) in open.iter_mut().enumerate() {
                     if let Some(o) = open.take() {
@@ -175,13 +231,30 @@ pub(super) async fn window(
                                 start,
                                 line,
                             };
-                            offer(&mut newest, src, w, times, c, found, &text);
+                            later.push((found, text));
                         });
                     }
                 }
             }
+            for (f, text) in later.drain(..) {
+                out = judged_offer(
+                    &mut newest,
+                    src,
+                    w,
+                    out,
+                    c,
+                    f,
+                    &text,
+                    &mut verdict,
+                    &mut unfinished,
+                )
+                .await?;
+            }
+            let times = &out.times;
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
+                    // What is not given is read on from its first byte.
+                    Some(o) if unfinished[s] == Some(o.line) => Some(o.line),
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
                     None if !has[s] && !out.ring.open_line(s == ERR) => Some(end),
@@ -219,7 +292,8 @@ pub(super) async fn window(
             }));
         }
         let max = usize_of(end - at).min(CHUNK);
-        let (out, (from, data, ranges)) = src.read(out, at, max).await?;
+        let (guard, (from, data, ranges)) = src.read(out, at, max).await?;
+        out = guard;
         if data.is_empty() {
             return Ok(None);
         }
@@ -239,16 +313,34 @@ pub(super) async fn window(
                 a += i as u64 + 1;
                 first[s] = a;
             }
-            split_lines(&mut open[s], a, piece, &mut |start, line, text, _| {
+            split_lines(&mut open[s], a, piece, &mut |start, line, text, partial| {
                 let found = Found {
                     index,
                     stream: s,
                     start,
                     line,
                 };
-                offer(&mut newest, src, w, times, c, found, &text);
+                if w.query.is_some() && (partial || start != line) {
+                    later.push((found, text));
+                } else {
+                    offer(&mut newest, src, w, times, c, found, &text, None);
+                }
             });
         });
+        for (f, text) in later.drain(..) {
+            out = judged_offer(
+                &mut newest,
+                src,
+                w,
+                out,
+                c,
+                f,
+                &text,
+                &mut verdict,
+                &mut unfinished,
+            )
+            .await?;
+        }
         at = next;
         drop(out);
         // The scan never holds the runtime's thread for more than a chunk.
@@ -261,12 +353,13 @@ pub(super) fn scanned_any(at: &[(u64, u64, [Option<u64>; 2])], ends: &[(u64, boo
     at.iter().zip(ends).any(|(a, e)| a.0 < e.0)
 }
 
-/// Where to read stream `s` from so that the `n` lines before `anchor` are held when it gets there.
+/// Where to read stream `s` from so that the `n` lines before the one at `anchor`, which begins at `of`, are
+/// held when it gets there: where a line begins.
 pub(super) async fn step_back(
     src: &Src,
     index: usize,
     s: usize,
-    anchor: u64,
+    (anchor, of): (u64, u64),
     n: u64,
     end: u64,
     sealed: bool,
@@ -278,17 +371,19 @@ pub(super) async fn step_back(
         query: None,
         context: 0,
     };
-    let (mut c, mut depth, mut start, mut found) = (anchor, SCAN, anchor, 0);
+    let (mut c, mut depth, mut start, mut found) = (anchor, SCAN, of, 0);
     while found < n && c > 0 {
         let Some(win) = window(src, &all, index, n - found, depth, c, end, sealed).await? else {
             break;
         };
         depth = depth.saturating_mul(2);
         let Some(from) = win.from else { continue };
-        for l in win.lines.iter().filter(|l| l.key.pos < c) {
-            found += 1;
-            start = start.min(l.key.pos);
-        }
+        let mut lines: Vec<u64> = win.lines.iter().map(|l| l.line).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        lines.retain(|&line| line < of);
+        found += lines.len() as u64;
+        start = start.min(lines.first().copied().unwrap_or(start));
         c = from.min(c);
         if win.bottom {
             break;
@@ -456,21 +551,24 @@ impl Reader {
         let mark = tail_start(oldest);
         self.mark = mark;
         self.place = self.before.is_some().then(|| page_ceil(oldest));
-        let mut first: Vec<[Option<u64>; 2]> = vec![[None; 2]; self.srcs.len()];
+        // The oldest part each stream gives, and where its line begins.
+        let mut first: Vec<[Option<(u64, u64)>; 2]> = vec![[None; 2]; self.srcs.len()];
         for Reverse(Ranked(_, c)) in &newest.held {
             let p = &mut first[c.src][c.stream];
-            *p = Some(p.map_or(c.key.pos, |p| p.min(c.key.pos)));
+            let part = (c.key.pos, c.line);
+            *p = Some(p.map_or(part, |p| p.min(part)));
         }
         for (i, src) in self.srcs.iter_mut().enumerate() {
             let (end, sealed) = ends[i];
             src.seek = None;
-            src.below = [OUT, ERR].map(|s| first[i][s].or(at[i].2[s]).unwrap_or(end));
+            src.below = [OUT, ERR].map(|s| first[i][s].map(|f| f.0).or(at[i].2[s]).unwrap_or(end));
+            src.resumed = [OUT, ERR].map(|s| first[i][s].and_then(|(at, line)| mid_line(at, line)));
             let n = self.want.context;
             for s in [OUT, ERR] {
                 // The lines before the oldest match, and before whatever a running job writes next.
                 if n > 0 && self.want.stream[s] && (first[i][s].is_some() || !sealed) {
-                    let anchor = src.below[s];
-                    src.ctx.quiet[s] = anchor;
+                    let anchor = first[i][s].unwrap_or((src.below[s], src.below[s]));
+                    src.ctx.quiet[s] = anchor.1;
                     match step_back(src, i, s, anchor, n, end, sealed).await {
                         Ok(at) => src.below[s] = at,
                         Err(why) => {
@@ -478,6 +576,7 @@ impl Reader {
                             return;
                         }
                     }
+                    src.resumed[s] = None;
                 }
             }
             src.at = (0..2)

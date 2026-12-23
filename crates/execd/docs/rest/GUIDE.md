@@ -451,7 +451,7 @@ c "$H/v1/logs?scope=s&job=web&limit=100"
 was dropped before the next line; output the retention dropped has its exact size. Only a run deleted, or removed from
 the job table, while you were partway through it is a `gap` with no `bytes`: how much it held is no longer known). A run that had finished and is removed before you reached it is not announced. A line's `offset` is that of its first byte; with `job`, `run` and `stream` it
 identifies the line. A line over 64 KiB comes as parts, each with its own `offset`, all but the last with
-`"partial":true`. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
+`"partial":true`; a part ends between characters. With `all_scopes`, every entry has a `scope`. A job started without a `name` is listed under its id. A one-shot command's output is
 not kept, so it is not here.
 
 `job` (repeat it for several), `run`, `stream` (`stdout`, `stderr`, `both`) and `query` select. `limit` counts lines,
@@ -525,7 +525,9 @@ then also has `at`, the same place counted from 0 in Unicode characters of the q
 place is not certain. A JSON line's entry also says its `level` and `message`.
 
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
-matched part by part.
+matched whole, and all its parts are given or none; its `level` is on every part and its `message` (up to 64 KiB) on
+the first. While it is still being written a search gives none of it. A line over 1 MiB is not searched: its parts are
+given whatever you ask, each with `"unsearched":true`.
 
 Output that is still kept but cannot be read from disk is `500 internal_error` (on the stream, an `error` frame with
 `code: read_failed`), never a `gap`: the same `cursor` reads it once the disk answers.

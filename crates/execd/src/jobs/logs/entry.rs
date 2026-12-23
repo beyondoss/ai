@@ -19,6 +19,8 @@ pub(crate) struct Entry<'a> {
     pub(crate) matched: bool,
     /// Lines before it were let go of for their size.
     pub(crate) context_cut: bool,
+    /// A part of a line too long to search, given whatever was asked; it says this and not `match`.
+    pub(crate) unsearched: bool,
     pub(crate) line: Option<Cow<'a, str>>,
     pub(crate) partial: bool,
     pub(crate) code: Option<i32>,
@@ -69,6 +71,7 @@ impl Entry<'_> {
         number(out, b",\"offset\":", self.offset);
         text(out, b",\"level\":\"", self.level);
         text(out, b",\"message\":\"", self.message);
+        flag(out, b",\"unsearched\":true", self.unsearched);
         flag(out, b",\"match\":true", self.matched);
         flag(out, b",\"context_cut\":true", self.context_cut);
         text(out, b",\"line\":\"", self.line.as_deref());
@@ -116,7 +119,9 @@ impl Entry<'_> {
         out.extend_from_slice(self.t.as_bytes());
         out.extend_from_slice(b"\",\"type\":\"");
         out.extend_from_slice(self.kind.as_bytes());
-        out.extend_from_slice(b"\"}");
+        out.push(b'"');
+        flag(out, b",\"unsearched\":true", self.unsearched);
+        out.push(b'}');
     }
 }
 

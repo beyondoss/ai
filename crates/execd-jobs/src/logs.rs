@@ -882,6 +882,101 @@ pub fn over_budget(loaded: usize) -> (r: bool)
 }
 
 // ---------------------------------------------------------------------------------------------
+// Lines longer than a part.
+// ---------------------------------------------------------------------------------------------
+
+pub open spec fn continues(b: u8) -> bool {
+    0x80 <= b && b < 0xC0
+}
+
+/// The bytes of the UTF-8 character `b` begins.
+pub open spec fn width(b: u8) -> int {
+    if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+}
+
+/// `text[at..max]` is the start of a character that goes on past `max`.
+pub open spec fn splits(text: Seq<u8>, at: int, max: int) -> bool {
+    &&& !continues(text[at])
+    &&& width(text[at]) > max - at
+    &&& forall|i: int| at < i <= max ==> #[trigger] continues(text[i])
+}
+
+/// LG35: where the first part of `text`, which is longer than `max`, ends: before a character `max` would
+/// split (at most three bytes back), else at `max`, as bytes that are no character are cut.
+pub fn part_end(text: &[u8], max: usize) -> (r: usize)
+    requires
+        4 <= max < text@.len(),
+    ensures
+        max - 3 <= r <= max,
+        r < max ==> splits(text@, r as int, max as int),
+        r == max ==> forall|at: int| max - 3 <= at < max ==> !#[trigger] splits(text@, at, max as int),
+{
+    if cfg!(feature = "mut_part_cuts_a_character") {
+        return max;
+    }
+    let mut at = max;
+    while at > max - 3 && text[at] >= 0x80 && text[at] < 0xC0
+        invariant
+            max - 3 <= at <= max,
+            4 <= max < text@.len(),
+            forall|i: int| at < i <= max ==> #[trigger] continues(text@[i]),
+        decreases at,
+    {
+        at -= 1;
+    }
+    let lead = text[at];
+    let wide: usize = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 };
+    if at < max && !(lead >= 0x80 && lead < 0xC0) && wide > max - at {
+        at
+    } else {
+        proof {
+            assert forall|p: int| max - 3 <= p < max implies !#[trigger] splits(text@, p, max as int) by {
+                if splits(text@, p, max as int) {
+                    if p < at {
+                        assert(continues(text@[at as int]));
+                    } else if p > at {
+                        assert(continues(text@[p]));
+                    }
+                }
+            }
+        }
+        max
+    }
+}
+
+/// The longest line judged whole: matched by a query, and read for its level and message.
+pub const LINE_MAX: u64 = 1048576;
+
+/// What a line longer than a part is to a reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineIs {
+    /// All of it is there: it is judged, and every part goes by that.
+    Whole,
+    /// It may still grow: a search gives none of it yet.
+    Unfinished,
+    /// Past [`LINE_MAX`]: not searched, and given saying so.
+    TooLong,
+}
+
+/// LG36, LG36-live: what a line is, `len` being its bytes so far and `ended` whether no more can come (its
+/// newline was read, or its job ended).
+pub fn line_is(len: u64, ended: bool) -> (r: LineIs)
+    ensures
+        r == LineIs::TooLong <==> len > LINE_MAX,
+        r == LineIs::Whole <==> (len <= LINE_MAX && ended),
+        r == LineIs::Unfinished <==> (len <= LINE_MAX && !ended),
+{
+    if len > LINE_MAX && !cfg!(feature = "mut_long_line_unbounded") {
+        return LineIs::TooLong;
+    }
+    if ended || cfg!(feature = "mut_long_line_judged_early") {
+        LineIs::Whole
+    } else {
+        LineIs::Unfinished
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // A search's time budget.
 // ---------------------------------------------------------------------------------------------
 
