@@ -87,10 +87,14 @@ async fn run_backend(plan: &Plan, name: &str, lead: std::ops::Range<usize>) -> V
     let started = match backends::start(name, &plan.bins).await {
         Ok(s) => s,
         Err(why) => {
-            return plan.drivers[lead]
-                .iter()
-                .map(|d| Cell::failed_to_run(&d.name, name, "backend/start", why.clone()))
-                .collect();
+            // Everything this unit would have run is reported: its drivers' cells and their pairs.
+            let mut cells = Vec::new();
+            for da in &plan.drivers[lead] {
+                let failed = |d: &str| Cell::failed_to_run(d, name, "backend/start", why.clone());
+                cells.push(failed(&da.name));
+                cells.extend(plan.drivers.iter().map(|db| failed(&pair_name(da, db))));
+            }
+            return cells;
         }
     };
     let mut cells = Vec::new();
@@ -118,6 +122,7 @@ async fn run_backend(plan: &Plan, name: &str, lead: std::ops::Range<usize>) -> V
         }
     };
     let mut opened = Vec::new();
+    let mut unopened = Vec::new();
     for (i, d) in plan.drivers.iter().enumerate() {
         let leads = lead.contains(&i);
         // The others are opened only to be a pair's B.
@@ -126,7 +131,8 @@ async fn run_backend(plan: &Plan, name: &str, lead: std::ops::Range<usize>) -> V
         }
         let be = open(d).await;
         if be.ops.is_empty() {
-            // Its own unit reports it.
+            unopened.push((i, d));
+            // Its own unit reports its cell.
             if !leads {
                 continue;
             }
@@ -170,7 +176,7 @@ async fn run_backend(plan: &Plan, name: &str, lead: std::ops::Range<usize>) -> V
                 };
                 let filter = plan.filter.clone();
                 let keep = move |id: &str| filter.as_deref().is_none_or(|f| glob_match(f, id));
-                let pair = format!("relay:{}>{}", da.name, db.name);
+                let pair = pair_name(da, db);
                 let one = async {
                     let checks =
                         relay::run_pair(&plan.scenarios, a, b, same, started.suites, &keep).await;
@@ -179,8 +185,28 @@ async fn run_backend(plan: &Plan, name: &str, lead: std::ops::Range<usize>) -> V
                 cells.extend(leased(&started, &pair, name, one).await);
             }
         }
+        // A pair with a side that never answered did not run.
+        for (i, da) in plan.drivers.iter().enumerate() {
+            if !lead.contains(&i) {
+                continue;
+            }
+            for (j, db) in plan.drivers.iter().enumerate() {
+                if let Some((_, d)) = unopened.iter().find(|(k, _)| *k == i || *k == j) {
+                    cells.push(Cell::failed_to_run(
+                        &pair_name(da, db),
+                        name,
+                        "driver/hello",
+                        format!("{} did not answer `hello`", d.name),
+                    ));
+                }
+            }
+        }
     }
     cells
+}
+
+fn pair_name(a: &Driver, b: &Driver) -> String {
+    format!("relay:{}>{}", a.name, b.name)
 }
 
 async fn run_cell(
