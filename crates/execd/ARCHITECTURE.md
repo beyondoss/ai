@@ -1709,6 +1709,12 @@ The whole stop has one deadline, `STOP_DEADLINE` (3.5 s), under the 5 s a sandbo
 no `fsync` and is tried even when the deadline has passed; then the wait for each output's sync, then the ledger whole and
 synced; last, the jobs' cgroups are removed (`jobs::release_stopped`, what is left is the next start's to sweep).
 
+The deadline is the caller's: `Handle::shutdown(by)`. execd's binary passes now + `STOP_DEADLINE`; a host that does other
+work between its own signal and this call passes what is left. Everything in the stop comes out of `by`, the grace of the
+jobs' `SIGTERM` and the wait for spawns under way (`BIRTHS_GRACE`) included. A `by` that is near or past still ends every
+group and returns within a few late steps (`STOP_LATE_WAIT`, 250 ms each); what was not saved is as after a crash
+(`tests/shutdown_deadline.rs`).
+
 Who syncs: an output only by its job's supervisor, as at any end (`jobs::settle`: the job's spool files, journal and ring
 chunks, then its row as ended); the stop waits for those and syncs only the ledger. A supervisor that is late leaves a row
 that does not say ended. Its output is what the spool and the pipes' keeper hold: the next execd reads it to the end and
@@ -2634,7 +2640,7 @@ binary does beyond `serve()` is process setup, and each piece is public:
 | `become_subreaper()`, a warning when it fails         | `execd::become_subreaper()`                               | orphans go to the host's init; a waiter polls its group every 50 ms |
 | `remove_stale_jobs_dirs` on a thread, after listening | `execd::remove_stale_jobs_dirs(jobs_dir)`                 | job output directories of a crashed predecessor stay on disk        |
 | moves `EXECD_BEARER` out of `/proc/<pid>/environ`     | nothing: the binary alone has a bearer in its environment | n/a                                                                 |
-| `serve(listener, opts)`, `shutdown()` on a signal     | `execd::serve`, `Handle::shutdown`                        |                                                                     |
+| `serve(listener, opts)`, `shutdown(by)` on a signal   | `execd::serve`, `Handle::shutdown`                        |                                                                     |
 
 A host that calls none of the setup is still correct: it only loses what the right-hand column says. `EXECD_*` variables in the
 host's environment are scrubbed from commands, but the rest of the host's environment is inherited, so keep secrets out of it.
@@ -2673,7 +2679,7 @@ fn main() -> ExitCode {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
         let server = execd::serve(listener, opts)?;
         tokio::signal::ctrl_c().await?;
-        server.shutdown().await;
+        server.shutdown(Instant::now() + execd::STOP_DEADLINE).await;
         Ok(())
     });
     match result {

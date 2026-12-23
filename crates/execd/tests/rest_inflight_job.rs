@@ -129,7 +129,9 @@ fn a_file_write_whose_client_leaves_after_the_body_counts_until_it_commits() {
         drain_pool().await;
         assert_eq!(std::fs::read(&target).unwrap(), b"done");
         assert_idle_soon(&service, port).await;
-        service.shutdown().await;
+        service
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     });
 }
 
@@ -150,7 +152,9 @@ fn a_file_delete_whose_client_leaves_counts_until_it_is_done() {
         drain_pool().await;
         assert!(!target.exists());
         assert_idle_soon(&service, port).await;
-        service.shutdown().await;
+        service
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     });
 }
 
@@ -203,6 +207,8 @@ fn an_archive_upload_whose_client_leaves_counts_until_its_stage_is_gone() {
         drain_pool().await;
         assert_idle_soon(&service, port).await;
         assert!(!staged() && !target.exists());
-        service.shutdown().await;
+        service
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     });
 }

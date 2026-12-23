@@ -36,7 +36,9 @@ fn main() -> ExitCode {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
         let server = execd::serve(listener, opts)?;
         tokio::signal::ctrl_c().await?;
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
         Ok(())
     });
     match result {

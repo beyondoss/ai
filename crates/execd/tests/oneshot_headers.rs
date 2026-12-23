@@ -103,7 +103,9 @@ async fn a_long_command_gets_its_headers_before_it_ends() {
         .decode(v["stdout"].as_str().unwrap())
         .unwrap();
     assert_eq!(out, b"done\n");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -120,7 +122,9 @@ async fn a_short_command_is_answered_exactly_as_before() {
         doc.starts_with('{'),
         "no padding when nothing waited: {doc:?}"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -132,7 +136,9 @@ async fn an_error_before_the_command_starts_keeps_its_status() {
     )
     .await;
     assert!(head.starts_with("HTTP/1.1 400"), "{head}");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -154,5 +160,7 @@ async fn a_client_that_leaves_stops_the_command() {
     drop(sock);
     tokio::time::sleep(Duration::from_millis(1800)).await;
     assert!(!marker.exists(), "the command outlived its client");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

@@ -638,7 +638,9 @@ async fn a_command_that_cannot_start_through_the_real_execd_names_what_failed() 
         );
 
         client.cancel().await.unwrap();
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     })
     .await
     .unwrap();
@@ -1806,7 +1808,9 @@ async fn controls_leave_a_reused_job_alone() {
             "run_not_found"
         );
         a.cancel().await.unwrap();
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     })
     .await
     .unwrap();
@@ -2059,7 +2063,9 @@ async fn job_logs_resumes_by_cursor_across_reconnects_with_no_gap_and_no_duplica
         assert!(again["entries"].as_array().unwrap().is_empty(), "{again}");
 
         client.cancel().await.unwrap();
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     })
     .await
     .unwrap();
@@ -2108,7 +2114,7 @@ async fn job_logs_of_one_run_gives_every_line_of_it() {
         assert_eq!(seen, ["new1", "new2"]);
 
         client.cancel().await.unwrap();
-        server.shutdown().await;
+        server.shutdown(std::time::Instant::now() + execd::STOP_DEADLINE).await;
     })
     .await
     .unwrap();
@@ -2150,7 +2156,7 @@ async fn job_logs_tells_a_gap_with_its_byte_count_once() {
         );
 
         client.cancel().await.unwrap();
-        server.shutdown().await;
+        server.shutdown(std::time::Instant::now() + execd::STOP_DEADLINE).await;
     })
     .await
     .unwrap();
@@ -2202,7 +2208,9 @@ async fn job_logs_never_reads_another_scope() {
         assert_eq!(error_kind(&r), "invalid_request");
 
         client.cancel().await.unwrap();
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     })
     .await
     .unwrap();
@@ -2241,7 +2249,9 @@ async fn job_logs_follows_a_job_that_writes_later() {
         .await;
         ok(&k);
         client.cancel().await.unwrap();
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     })
     .await
     .unwrap();

@@ -45,7 +45,9 @@ async fn a_stream_delivers_what_a_grown_pipe_held_at_the_exit() {
         }
     }
     assert_eq!(got, BYTES);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -60,5 +62,7 @@ async fn an_answer_carries_what_a_grown_pipe_held_at_the_exit() {
     .json();
     assert_eq!(a["exit_code"], 0, "{a}");
     assert_eq!(decode(a["stdout"].as_str().unwrap()).len(), BYTES);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

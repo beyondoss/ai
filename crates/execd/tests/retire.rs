@@ -61,7 +61,9 @@ async fn an_idle_server_retires_refuses_exec_and_commits() {
     }
     let e = post(addr, &[], &run()).await;
     assert_eq!(e.status, 503, "a committed server admitted an exec");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -76,7 +78,9 @@ async fn a_reopened_token_is_lost_and_exec_runs_again() {
     assert_eq!(e.status, 200, "reopened intake refused an exec");
     let c = post(addr, &[], &op(json!({ "op": "commit", "token": token }))).await;
     assert_eq!(c.status, 409, "a reopened token committed");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -90,7 +94,9 @@ async fn a_lease_that_runs_out_reopens_and_loses_the_token() {
     assert_eq!(e.status, 200, "an expired lease kept intake shut");
     let c = post(addr, &[], &op(json!({ "op": "commit", "token": token }))).await;
     assert_eq!(c.status, 409, "an expired token committed");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -135,7 +141,9 @@ async fn a_running_job_or_foreign_work_is_busy_and_stays_open() {
     )
     .await;
 
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -152,5 +160,7 @@ async fn a_foreign_count_that_fails_reopens_and_is_a_500() {
         200,
         "a failed retire left intake shut"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

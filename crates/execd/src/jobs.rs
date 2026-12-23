@@ -1453,9 +1453,11 @@ pub(crate) async fn stop_all(
             }
         })
         .collect();
+    let grace = grace.min(by.saturating_duration_since(tokio::time::Instant::now()));
     stop_jobs(&targets, grace).await;
     for c in owed {
-        let left = (by - STOP_SYNC_WAIT).saturating_duration_since(tokio::time::Instant::now());
+        let left =
+            before(by, STOP_SYNC_WAIT).saturating_duration_since(tokio::time::Instant::now());
         if await_ended(ctx, &c, left).await {
             let j = locked(&c);
             // A spawn that failed took its entry and has no group.
@@ -1486,7 +1488,7 @@ pub(crate) async fn release_stopped(marks: Vec<String>, by: tokio::time::Instant
 }
 
 /// `by`, or long enough from now for a step that must be tried even when the stop is already late.
-fn at_least_once(by: tokio::time::Instant) -> tokio::time::Instant {
+pub(crate) fn at_least_once(by: tokio::time::Instant) -> tokio::time::Instant {
     by.max(tokio::time::Instant::now() + STOP_LATE_WAIT)
 }
 
@@ -1500,11 +1502,14 @@ fn at_least_once(by: tokio::time::Instant) -> tokio::time::Instant {
 pub(crate) async fn record_stopped(ctx: &Arc<Ctx>, by: tokio::time::Instant) {
     ctx.jobs.halted.store(true, Ordering::Release);
     let cells = locked(&ctx.jobs.map).all();
-    let ends_by = by - STOP_SYNC_WAIT;
+    let ends_by = before(by, STOP_SYNC_WAIT);
     wait_every(&cells, ends_by, |j| j.k.ended()).await;
     // The rows say `halted` from here: written even when the stop is already late. An append, no `fsync`.
     let _ = tokio::time::timeout_at(at_least_once(by), ctx.save_jobs()).await;
-    wait_every(&cells, by - STOP_WRITE_WAIT, |j| j.k.ended() && !j.unsynced).await;
+    wait_every(&cells, before(by, STOP_WRITE_WAIT), |j| {
+        j.k.ended() && !j.unsynced
+    })
+    .await;
     let wrote = tokio::time::timeout_at(by, ctx.claim_jobs()).await;
     if !matches!(wrote, Ok(Persist::Durable)) {
         crate::log_warn!("the jobs ledger was not synced before the stop's deadline");
@@ -1525,6 +1530,11 @@ async fn wait_every(
     {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// `by` less `reserve`; `by` itself on a clock too young to hold that (a caller's `by` long past).
+fn before(by: tokio::time::Instant, reserve: Duration) -> tokio::time::Instant {
+    by.checked_sub(reserve).unwrap_or(by)
 }
 
 /// Of a stop's deadline, what is left for outputs' syncs and the ledger's own after the last wait for an end.
