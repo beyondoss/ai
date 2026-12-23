@@ -373,7 +373,6 @@ async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
 
 /// Tell the cell what a look found. Whether anything a reader sees moved.
 fn publish(j: &mut Job, look: &Look) -> bool {
-    j.unseen = false;
     if j.tombstoned || j.k.removed {
         return false;
     }
@@ -482,7 +481,11 @@ impl Follower {
             return Ok(());
         }
         let done = look_at(self.at.clone(), &mut look).await;
-        let moved = publish(&mut locked(cell), &look);
+        let moved = {
+            let mut j = locked(cell);
+            j.unseen &= done.is_err();
+            publish(&mut j, &look)
+        };
         if moved {
             ctx.jobs.bump_output();
         }
@@ -494,12 +497,32 @@ impl Follower {
     }
 }
 
-/// Publish what a job's log holds now: after its keeper was told to do something.
+/// Publish what a job's log holds now: after its keeper was told to do something, or for a reader of a job
+/// whose log has not been looked at yet.
 pub(crate) async fn catch_up(ctx: &Ctx, cell: &JobCell) {
-    let follower = locked(cell).follow.clone();
-    if let Some(f) = follower
-        && let Err(e) = f.catch_up(ctx, cell).await
-    {
+    let (follower, unseen, out) = {
+        let j = locked(cell);
+        (j.follow.clone(), j.unseen, j.output.clone())
+    };
+    let done = match follower {
+        Some(f) => f.catch_up(ctx, cell).await,
+        // An ended job, which nothing follows.
+        None if unseen => match out.lock().await.log() {
+            Some(at) => {
+                let mut look = Look::default();
+                let done = look_at(at, &mut look).await;
+                if done.is_ok() {
+                    let mut j = locked(cell);
+                    j.unseen = false;
+                    publish(&mut j, &look);
+                }
+                done
+            }
+            None => Ok(()),
+        },
+        None => Ok(()),
+    };
+    if let Err(e) = done {
         crate::log_warn!("cannot read a job's output: {e}");
     }
 }
@@ -510,6 +533,7 @@ pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> bool {
     let mut look = Look::default();
     match look.again(at) {
         Ok(()) => {
+            j.unseen = false;
             publish(j, &look);
             true
         }
@@ -585,6 +609,7 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
         if j.k.removed || j.tombstoned {
             return;
         }
+        j.unseen = false;
         publish(&mut j, &look);
         if lost {
             tell_loss(&mut j, stated, look.end);

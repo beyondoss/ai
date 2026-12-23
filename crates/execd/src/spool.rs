@@ -612,19 +612,30 @@ impl Spool {
             base: base.clone(),
             mark: mark.to_string(),
         };
-        let room = openat(
-            &dir,
-            ROOM,
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )
+        let room = fault::io(At::SpoolCreate, Who::Mark(mark), || {
+            openat(
+                &dir,
+                ROOM,
+                OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )
+        })
         .map_err(io::Error::from)
         .and_then(|fd| {
             fault::write_all(At::SpoolCreate, Who::Mark(mark), b"\n", |b| {
                 File::from(fd).write_all(b)
             })
         })
-        .and_then(|()| unlinkat(&dir, ROOM, UnlinkatFlags::NoRemoveDir).map_err(io::Error::from));
+        .and_then(|()| {
+            fault::io(At::SpoolCreate, Who::Mark(mark), || {
+                unlinkat(&dir, ROOM, UnlinkatFlags::NoRemoveDir)
+            })
+            .map_err(io::Error::from)
+        });
         match room {
             Ok(()) => Ok(spool),
             Err(e) => {

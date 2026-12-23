@@ -561,7 +561,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     let cursor = first["cursor"].as_str().unwrap();
     let next = format!("scope=s&limit=100&cursor={cursor}");
 
-    points.fail("ring.read", nix::libc::EIO);
+    points.fail("log.read", nix::libc::EIO);
     let on = format!("/v1/logs?{next}");
     assert_error(
         &rest.call("GET", &on, &[], b"").await,
@@ -589,7 +589,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     assert_eq!(frames.len(), 1, "{frames:?}");
     assert_eq!(frames[0]["code"], "read_failed", "{frames:?}");
 
-    points.pass_new("ring.read");
+    points.pass_new("log.read");
     let again = get(&rest, &next).await;
     assert!(of(&again, "gap").is_empty(), "{again}");
     assert_eq!(

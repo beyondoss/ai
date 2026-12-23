@@ -940,9 +940,18 @@ async fn a_ledger_of_another_version_stops_the_start_and_keeps_the_jobs() {
         let path = s.join(name);
         // The first member of the file, and of the log's header line; the log's records are binary.
         let ours = std::fs::read(&path).unwrap();
-        let v = b"{\"version\":2";
-        assert!(ours.starts_with(v), "{name} names no version");
-        let newer = [b"{\"version\":3", &ours[v.len()..]].concat();
+        // The table's version, and the change log's own.
+        let v: u32 = if name.ends_with(".json") { 2 } else { 1 };
+        let ours_v = format!("{{\"version\":{v}");
+        assert!(
+            ours.starts_with(ours_v.as_bytes()),
+            "{name} names no version"
+        );
+        let newer = [
+            format!("{{\"version\":{}", v + 1).as_bytes(),
+            &ours[ours_v.len()..],
+        ]
+        .concat();
         std::fs::write(&path, &newer).unwrap();
 
         let mut next = std::process::Command::new(env!("CARGO_BIN_EXE_execd"))
