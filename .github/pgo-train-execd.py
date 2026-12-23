@@ -3,7 +3,7 @@
 
 Drives a PGO-instrumented build through what a sandbox's execd does: one-shot commands (with and
 without stdin), a stream, a kept job (start, read, list, kill), a command that leaves a
-process behind, and a client that disconnects. The point is the layout of the code that runs, which
+process behind, a client that disconnects, and reads of a program's logs. The point is the layout of the code that runs, which
 decides resident text (see `.github/workflows/release-agent.yml`).
 
 execd is stopped with SIGTERM, its graceful shutdown, because the profiling runtime writes the
@@ -19,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 
 def free_port():
@@ -61,6 +63,63 @@ def req(cmd, args, cwd, **extra):
     return r
 
 
+def get_logs(port, query):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/logs?{query}", timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"the log read `{query}`: {e.code} {e.read().decode(errors='replace')}")
+
+
+def logs(port, query):
+    """One `GET /v1/logs` read that has to give lines: a training run that reads nothing lays nothing out."""
+    doc = get_logs(port, query)
+    if not doc["entries"]:
+        sys.exit(f"the log read `{query}` gave no lines")
+    return doc
+
+
+def follow(port, query):
+    """A follow, left after its first lines."""
+    s = socket.create_connection(("127.0.0.1", port))
+    s.settimeout(10)
+    s.sendall(f"GET /v1/logs?{query}&follow=true HTTP/1.1\r\nHost: t\r\n\r\n".encode())
+    data = b""
+    while b'"cursor"' not in data:
+        d = s.recv(65536)
+        if not d:
+            sys.exit("the log follow ended before its first cursor")
+        data += d
+    s.close()
+
+
+def read_logs(port, root):
+    """What a sandbox's owner does with its logs: a kept program writes, then a tail, a page back, a read
+    onwards, searches and follows. About 10 MiB, so that some of it is read from disk."""
+    lines = ("awk 'BEGIN{for(i=0;i<120000;i++)printf "
+             "\"{\\\"level\\\":\\\"info\\\",\\\"n\\\":%d,\\\"msg\\\":\\\"request done\\\"}\\n\",i}'"
+             "; while :; do echo still here; sleep 0.05; done")
+    call(port, req("sh", ["-c", lines], root,
+                   job={"op": "start", "scope": "l", "id": "a0", "hold": False, "label": "x"}))
+    deadline = time.time() + 30
+    while not get_logs(port, "scope=l&tail=1&query=n%3A119999")["entries"]:
+        if time.time() > deadline:
+            sys.exit("the program whose logs are read did not write them")
+        time.sleep(0.1)
+    for _ in range(20):
+        tail = logs(port, "scope=l&tail=1000")
+        logs(port, f"scope=l&before={tail['before']}&tail=1000")
+    cursor = logs(port, "scope=l&since=2000-01-01T00:00:00Z&limit=1000")["cursor"]
+    for _ in range(100):
+        cursor = logs(port, f"scope=l&cursor={cursor}&limit=1000")["cursor"]
+    for _ in range(5):
+        logs(port, "scope=l&tail=100&query=level%3Ainfo")
+        logs(port, "scope=l&tail=10&query=n%3A7")
+        logs(port, "scope=l&since=2000-01-01T00:00:00Z&limit=100&query=request")
+        follow(port, "scope=l&tail=100")
+    call(port, req("true", [], root, job={"op": "kill", "scope": "l", "id": "a0", "remove": True}))
+
+
 def main():
     exe, profdir = sys.argv[1], sys.argv[2]
     os.makedirs(profdir, exist_ok=True)
@@ -71,6 +130,11 @@ def main():
         env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(profdir, "execd-%p.profraw"),
                    EXECD_LISTEN=f"127.0.0.1:{port}", EXECD_ROOT=root, EXECD_HOME=root,
                    EXECD_KEPT_JOBS_SURVIVE_IDLE="true")
+        # A ledger and a jobs directory, as a sandbox has them: without them the paths that write to disk and read
+        # back are not trained.
+        for var, name in (("EXECD_STATE_DIR", "state"), ("EXECD_JOBS_DIR", "jobs")):
+            env[var] = os.path.join(root, name)
+            os.mkdir(env[var], 0o700)
         p = subprocess.Popen([exe], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
         try:
@@ -103,6 +167,7 @@ def main():
                 call(port, req("true", [], root, job={"op": "list", "scope": "t"}))
                 call(port, req("true", [], root, job={"op": "kill", "scope": "t", "id": jid, "remove": True}))
             call(port, {"command": "true", "args": [], "timeout_ms": 1000})  # probe-ish
+            read_logs(port, root)
             s = socket.create_connection(("127.0.0.1", port))
             s.sendall(b"GET /livez HTTP/1.1\r\nHost: t\r\n\r\n")
             s.recv(1000)
