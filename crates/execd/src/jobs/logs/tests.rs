@@ -2513,3 +2513,46 @@ async fn a_search_stopped_after_a_run_is_let_go_of_loses_no_line() {
         assert_eq!(lines, want, "stopped after {stop}: lost {lost:?}");
     }
 }
+
+/// A long poll's wait asks only whether something new is there: with a long backlog behind its cursor, in one run
+/// or in many, it reads a piece or two of each run and stops. A unit test: what a read took from the rings is seen
+/// nowhere else.
+#[tokio::test]
+async fn a_long_poll_wait_reads_only_what_it_takes_to_find_an_entry() {
+    let mut over = Vec::new();
+    for runs in [1u64, 64] {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<Modelled> = (0..runs)
+            .map(|i| start_keeping(&ctx, i, 1_000_000_000 + i, dir.path(), 1 << 20))
+            .collect();
+        let cursor = ask(&ctx, crate::LogsQuery::default()).await.cursor;
+        let piece = format!("{}\n", "x".repeat(99)).repeat(640);
+        for (i, j) in jobs.iter().enumerate() {
+            let mut job = locked(&j.cell);
+            let output = job.output.clone();
+            let mut o = output.try_lock().expect("unshared");
+            for n in 0..(1 << 20) / piece.len() as u64 {
+                let at = o.ring.end();
+                o.times.record(at, 2_000_000_000 + n * 2_000_000 + i as u64);
+                o.ring.push(piece.as_bytes(), false);
+            }
+            (job.out_base, job.out_end, job.last_ns) = (o.ring.base, o.end(), o.times.last());
+        }
+        let query = crate::LogsQuery {
+            scope: Some("s".into()),
+            follow: true,
+            cursor,
+            ..Default::default()
+        };
+        let reader = open(&ctx, query, false).unwrap();
+        let (caller, _here) = tokio::sync::mpsc::channel(1);
+        super::source::READ.set(0);
+        // Run where it is called, so that its reads are this thread's.
+        let waited = super::drive(reader, true, None, crate::rest::logs::Waiter::new(caller)).await;
+        let read = super::source::READ.get();
+        assert!(waited.entry().unwrap(), "no entry seen");
+        over.extend((read > runs * (256 << 10)).then_some((runs, read)));
+    }
+    assert!(over.is_empty(), "runs and bytes read: {over:?}");
+}
