@@ -1246,6 +1246,16 @@ the disk refused does, and nothing is moved past. A caller that leaves while its
 be made, a read takes a kept one when it is free, and with none it fails the same way: it is never made on the runtime, which a
 disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_no_place_bound`).
 
+**Reads that take no thread** (`jobs/output.rs`). What the page cache already holds is read where it is asked for, on the
+runtime, with `preadv2(RWF_NOWAIT)` (fault point `log.nowait`): from the newest segment, held open, and a record found
+before in it. Anything more (a disk read owed, another segment, a gap) takes the reader threads as above, so the rule
+there stands. A running program's segment is held after a read of it and let go of when it is rotated away, at the
+program's end, or at the follower's next look if nobody read since; a request that reads an output several times (a
+search, a page) keeps it for its own length (`output::Pin`), a finished program's too. At most 16 are held in the whole
+process (`tests/reads.rs`; `mut_log_held_unbounded`, `mut_log_read_on_thread`). A follower's look after a write is made
+the same way when the log's directory has not changed. A follower that rests after a look nobody waited for ends its
+rest when a reader starts to wait (`output::awaited`), not when one only asks; `mut_log_awaited_rests`.
+
 **The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that output's files (`Output::files`), no
 output's or cell's lock, on a thread of its own, after its sync turn is taken: every segment, `log/`, the spool and the
 directories that name it, before the row says ended. A removal and the retention take the files before they unlink
