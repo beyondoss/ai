@@ -73,7 +73,7 @@ variables alone ([Configuration](#configuration)).
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
 | `crates/execd-sim`             | the simulator's pure half (not published): plan, history, and the oracle of `docs/PROMISES.md`                                                                                                                                                                                              |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
-| `src/reads.rs`                 | the threads a job's output on disk is read on: kept, execd's own, bounded (64 places)                                                                                                                                                                                                       |
+| `src/reads.rs`                 | the threads a job's output on disk is read on: kept, execd's own, bounded (64 places; looks for a job's end have 16 of their own)                                                                                                                                                                                                       |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
 | `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
@@ -1208,6 +1208,13 @@ A stream keeps the reader's place, so following lists nothing.
 follower, woken by one `inotify` watch on `log/` (`src/watch.rs`). It reads the new records from where it stopped and looks
 for the lowest segment only when that one is gone. A refused look is logged, tried again (20 ms, doubling to 1 s), and
 changes nothing already published.
+
+A look runs on the reader's kept threads (`reads::look`), in its own share of their bound (16), so a look hung on a disk
+never takes a reader's last place. With no stream subscribed the follower looks at most every 5 ms, which keeps a writing
+job cheap. Nobody who asks sees that: `read`, `list`, `attach`, `/output`, `logs` and a job's `GET` look for themselves
+first (`output::fresh`), so what was in the log when the request came is in its answer. What may lag by 5 ms is what
+nobody asked for: the running total the output limit levels on, the lowest offset after the keeper drops segments, and
+the publication of activity.
 
 **A job's end.** The keeper is asked for its verdict, then `output::finish` publishes the end: where the log ends, or, when
 output was lost, where the verdict's name says it ended (`lost.<16 hex>`), or one byte past the log when nothing says (a
