@@ -550,6 +550,12 @@ mut_context_ignores_bytes = [
 mut_context_lead_by_own_place = [
   "beyond-execd-jobs/mut_context_lead_by_own_place",
 ] # LG34
+mut_fragment_read_again = [
+  "beyond-execd-jobs/mut_fragment_read_again",
+] # LG39
+mut_fragment_forgets_seen = [
+  "beyond-execd-jobs/mut_fragment_forgets_seen",
+] # LG39
 mut_gap_at_the_first_line_closed = [
   "beyond-execd-jobs/mut_gap_at_the_first_line_closed",
 ] # LG38

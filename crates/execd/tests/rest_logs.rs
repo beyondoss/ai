@@ -946,3 +946,99 @@ async fn a_held_cursor_gets_past_its_gap_whatever_happens_meanwhile() {
         drop(execd);
     }
 }
+
+/// The bytes a process has read, by any call.
+fn bytes_read(pid: u32) -> u64 {
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    let line = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
+    line.parse().unwrap()
+}
+
+/// LG39: a follower behind a silent stream that is skipping the rest of a cut line does not read it all again
+/// with every request.
+#[tokio::test]
+async fn a_lagging_follower_reads_a_cut_lines_rest_once() {
+    let (execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    // stderr writes half a line and no more; stdout then laps the ring.
+    let script = format!(
+        "printf 'keep' >&2; sleep 0.5; echo first; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=90000;i++)printf \"%099d\\n\",i}}'; sleep 600",
+        go.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 10).await;
+    let mut cursor = get(&rest, "scope=s").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 9_000_010).await;
+    // Let execd's own read of the job's output finish.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Some 6 MiB into what is held.
+    for _ in 0..6 {
+        let d = get(&rest, &format!("scope=s&limit=10000&cursor={cursor}")).await;
+        cursor = d["cursor"].as_str().unwrap().to_owned();
+    }
+    let before = bytes_read(execd.child.id());
+    for _ in 0..20 {
+        let d = get(&rest, &format!("scope=s&limit=100&cursor={cursor}")).await;
+        assert_eq!(d["more"], true);
+        cursor = d["cursor"].as_str().unwrap().to_owned();
+    }
+    // 20 answers of 10 KB of output each: a chunk or two a request, not the megabytes behind it.
+    let read = bytes_read(execd.child.id()) - before;
+    assert!(read < 20 * 512 * 1024, "{read} bytes read");
+    kill_job(a, "lap").await;
+}
+
+/// LG11, LG39: the rest of a cut line that a reader has met stays a rest after it resumes, with the stream
+/// silent: what is written of it later is not given as a line.
+#[tokio::test]
+async fn the_rest_of_a_cut_line_is_not_given_after_a_resume() {
+    let (_execd, rest, a) = rig();
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let more = dir.path().join("more");
+    let script = format!(
+        "printf 'head ' >&2; sleep 0.5; echo first; while [ ! -e {} ]; do sleep 0.02; done; \
+         awk 'BEGIN{{for(i=1;i<=90000;i++)printf \"%099d\\n\",i}}'; sleep 0.5; printf 'middle ' >&2; sleep 0.5; \
+         awk 'BEGIN{{for(i=1;i<=2000;i++)printf \"%099d\\n\",i}}'; while [ ! -e {} ]; do sleep 0.02; done; \
+         echo tail >&2; echo whole >&2; sleep 600",
+        go.display(),
+        more.display()
+    );
+    start_in(a, "s", "lap", &script).await;
+    written(a, "lap", 11).await;
+    let mut cursor = get(&rest, "scope=s").await["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(&go, "").unwrap();
+    written(a, "lap", 9_200_018).await;
+    let mut stderr = Vec::new();
+    let mut read_on = |d: &Value| {
+        for l in lines_of(d) {
+            if l["stream"] == "stderr" {
+                stderr.push(l["line"].as_str().unwrap().to_owned());
+            }
+        }
+        d["cursor"].as_str().unwrap().to_owned()
+    };
+    loop {
+        let d = get(&rest, &format!("scope=s&limit=700&cursor={cursor}")).await;
+        cursor = read_on(&d);
+        if d["more"] != true {
+            break;
+        }
+    }
+    // Caught up and resumed once more: nothing of the rest is met here.
+    cursor = read_on(&get(&rest, &format!("scope=s&cursor={cursor}")).await);
+    std::fs::write(&more, "").unwrap();
+    written(a, "lap", 9_200_029).await;
+    read_on(&get(&rest, &format!("scope=s&cursor={cursor}")).await);
+    assert_eq!(stderr, ["whole"]);
+    kill_job(a, "lap").await;
+}

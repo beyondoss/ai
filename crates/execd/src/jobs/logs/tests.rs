@@ -117,6 +117,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                     at: [1000, 1000],
                     line: [1000, 1000],
                     skip: [false; 2],
+                    seen: [false; 2],
                     exited: false,
                     short: [false; 2],
                     owed: [0; 2],

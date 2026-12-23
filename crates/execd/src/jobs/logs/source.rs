@@ -11,8 +11,9 @@ use super::select::Want;
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
-    Cursor, GAP, Key, LINE, cursor_before_loss, cursor_resume, gap_cuts, gap_upto, given, in_span,
-    item_time, mark_advance, merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
+    Cursor, GAP, Key, LINE, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts, gap_upto,
+    given, in_span, item_time, mark_advance, merge_lt, page_holds, page_reads, rewind_owes,
+    vanished_owes,
 };
 use logs_query::Summary;
 use std::collections::VecDeque;
@@ -324,8 +325,8 @@ impl Src {
 
     /// The offset of the next line of stream `s` to give, whatever was lost before it.
     fn reached(&self, s: usize) -> u64 {
-        if self.skip[s] {
-            return self.frag[s];
+        if self.skip[s] && self.ready[s].is_empty() {
+            return self.fragment(s).0;
         }
         if let Some(l) = self.ready[s].front() {
             return if cfg!(feature = "mut_logs_cursor_repeats") {
@@ -411,6 +412,17 @@ impl Src {
             None if !self.ctx.held[s].is_empty() => 0,
             None => self.ctx.owed[s],
         }
+    }
+
+    /// What is kept of stream `s` while it skips the rest of a cut line: its place, and whether any of the rest
+    /// was met.
+    fn fragment(&self, s: usize) -> (u64, bool) {
+        fragment_resume(self.frag[s], self.at.max(self.below[s]), self.saw[s])
+    }
+
+    /// Whether a cursor taken now says stream `s` has met the rest of a cut line.
+    pub(super) fn met_fragment(&self, w: &Want, s: usize) -> bool {
+        self.in_fragment(w, s) && self.fragment(s).1
     }
 
     /// Whether stream `s`'s offset is inside a fragment being skipped whose gap has been told: a cursor taken now
@@ -509,7 +521,7 @@ impl Src {
             if !w.stream[s] {
                 self.below[s]
             } else if self.skip[s] {
-                self.frag[s]
+                self.fragment(s).0
             } else if let Some(wait) = &self.waiting[s] {
                 wait.start
             } else {
