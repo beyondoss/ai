@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
@@ -18,12 +19,24 @@ use crate::proc::locked;
 #[derive(Default)]
 pub(crate) struct Wake {
     notify: Notify,
+    /// A file was made or deleted under the path since [`Wake::listed`] last asked.
+    moved: AtomicBool,
 }
 
 impl Wake {
     /// Something changed.
     pub fn signal(&self) {
         self.notify.notify_one();
+    }
+
+    /// Whether the files under the path changed (not only what is in them) since this last answered.
+    pub fn listed(&self) -> bool {
+        self.moved.swap(false, Ordering::AcqRel)
+    }
+
+    /// Say that they did: what was found out about them does not hold.
+    pub fn list_again(&self) {
+        self.moved.store(true, Ordering::Release);
     }
 
     pub async fn notified(&self) {
@@ -55,8 +68,17 @@ impl Inner {
                     for e in events {
                         if e.mask.contains(AddWatchFlags::IN_Q_OVERFLOW) {
                             // Events were lost: every waiter looks again, which is all a wake asks of it.
-                            wakes.values().for_each(|n| n.signal());
+                            wakes.values().for_each(|n| {
+                                n.list_again();
+                                n.signal();
+                            });
                         } else if let Some(n) = wakes.get(&e.wd) {
+                            // Said before the wake, which the waiter answers to.
+                            if e.mask
+                                .intersects(AddWatchFlags::IN_CREATE | AddWatchFlags::IN_DELETE)
+                            {
+                                n.list_again();
+                            }
                             n.signal();
                         }
                     }

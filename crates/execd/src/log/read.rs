@@ -8,6 +8,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use execd_log::{Block, LISTINGS, Listed, Look, Piece};
 use rustix::fs::{Dir, Mode, OFlags};
@@ -58,12 +59,37 @@ pub struct Place {
 
 /// A record's place: its segment and byte in the file, and what reading from there needs of what is before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Hint {
-    number: u64,
+pub(crate) struct Hint {
+    pub(crate) number: u64,
     file: u64,
-    off: u64,
+    pub(crate) off: u64,
     base: u64,
     mid: [bool; 2],
+}
+
+impl Place {
+    /// The record this place was reached at, to begin a later read from.
+    pub(crate) fn hint(&self) -> Option<Hint> {
+        self.at
+    }
+
+    /// A read from `off` that begins at `hint`, a record at or before it, and not at its segment's start. A
+    /// segment is never written over, so a hint holds for as long as its segment is there.
+    pub(crate) fn seeded(off: u64, hint: Hint) -> Self {
+        Self {
+            at: Some(hint),
+            ..Self::from(off)
+        }
+    }
+}
+
+/// The newest segment of a log, held open: a read of what is in it opens and lists nothing, and takes only what
+/// the page cache holds, so it may be made on the runtime.
+#[derive(Clone)]
+pub(crate) struct Held {
+    path: Arc<PathBuf>,
+    pub(crate) number: u64,
+    file: Arc<File>,
 }
 
 impl From<u64> for Place {
@@ -99,8 +125,11 @@ pub struct Reader {
 
 /// The log's directory, and its path for a director to know it by.
 struct LogDir {
-    fd: OwnedFd,
-    path: PathBuf,
+    /// `None`: of a [`Held`] read, which opens nothing.
+    fd: Option<OwnedFd>,
+    path: Arc<PathBuf>,
+    /// Read only what the page cache holds: an error of kind `WouldBlock` otherwise.
+    nowait: bool,
 }
 
 /// One listing of a log: what one read request reads. It holds the newest segment open, so drop it before
@@ -111,7 +140,7 @@ pub struct Log<'r> {
     /// The first and last segment numbers. `None`: no segment, which says nothing about the output's end.
     range: Option<(u64, u64)>,
     /// The last one, opened before any other is read; `None` also when it was refused.
-    newest: Option<(u64, File)>,
+    newest: Option<(u64, Arc<File>)>,
     /// An ended job's last offset, from its ledger row.
     ended: Option<u64>,
     torn: bool,
@@ -150,7 +179,7 @@ impl Segment {
 pub struct Cursor<'a> {
     reader: &'a mut Reader,
     dir: Option<&'a LogDir>,
-    newest: Option<&'a (u64, File)>,
+    newest: Option<&'a (u64, Arc<File>)>,
     /// Whether the rest of a line a gap cut is dropped.
     lines: bool,
     /// Segments still to open.
@@ -171,12 +200,23 @@ pub struct Cursor<'a> {
 }
 
 impl LogDir {
+    fn on(fd: OwnedFd, path: &Path) -> Self {
+        Self {
+            fd: Some(fd),
+            path: Arc::new(path.to_owned()),
+            nowait: false,
+        }
+    }
+
     /// Open segment `number`; `None` when it is not there.
     fn open(&self, number: u64) -> io::Result<Option<File>> {
+        let Some(dir) = &self.fd else {
+            return Ok(None);
+        };
         let name = format::name(number);
         let opened = fault::io(At::LogOpen, Who::Path(&self.path), || {
             rustix::fs::openat(
-                &self.fd,
+                dir,
                 name.as_str(),
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
@@ -193,9 +233,24 @@ impl LogDir {
     fn fill(&self, file: &File, buf: &mut [u8], from: u64) -> io::Result<usize> {
         let mut got = 0;
         while got < buf.len() {
-            match fault::io(At::LogRead, Who::Path(&self.path), || {
-                file.read_at(&mut buf[got..], from + got as u64)
-            }) {
+            let read = if self.nowait {
+                // Its own point: a director holds `log.read` where a read may block, and this one must not.
+                fault::io(At::LogNowait, Who::Path(&self.path), || {
+                    let mut into = [io::IoSliceMut::new(&mut buf[got..])];
+                    rustix::io::preadv2(
+                        file,
+                        &mut into,
+                        from + got as u64,
+                        rustix::io::ReadWriteFlags::NOWAIT,
+                    )
+                    .map_err(io::Error::from)
+                })
+            } else {
+                fault::io(At::LogRead, Who::Path(&self.path), || {
+                    file.read_at(&mut buf[got..], from + got as u64)
+                })
+            };
+            match read {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -203,6 +258,10 @@ impl LogDir {
             }
         }
         Ok(got)
+    }
+
+    fn listable(&self) -> rustix::io::Result<&OwnedFd> {
+        self.fd.as_ref().ok_or(Errno::BADF)
     }
 
     /// The header of segment `number`; `None` when the segment is not there or has none that checks.
@@ -219,7 +278,7 @@ impl LogDir {
     fn range(&self) -> io::Result<Option<(u64, u64)>> {
         let mut range: Option<(u64, u64)> = None;
         let entries = fault::io(At::LogList, Who::Path(&self.path), || {
-            Dir::read_from(&self.fd)
+            Dir::read_from(self.listable()?)
         })?;
         for entry in entries {
             if let Some(n) = format::number(entry?.file_name().to_bytes()) {
@@ -238,7 +297,7 @@ impl LogDir {
     /// Whether a segment numbered above `number` is listed.
     fn newer_than(&self, number: u64) -> io::Result<bool> {
         let entries = fault::io(At::LogList, Who::Path(&self.path), || {
-            Dir::read_from(&self.fd)
+            Dir::read_from(self.listable()?)
         })?;
         for entry in entries {
             if format::number(entry?.file_name().to_bytes()).is_some_and(|n| n > number) {
@@ -293,7 +352,7 @@ impl LogDir {
 #[derive(Default)]
 struct Found {
     range: Option<(u64, u64)>,
-    newest: Option<(u64, File)>,
+    newest: Option<(u64, Arc<File>)>,
     /// Segments listed above the newest with a header say nothing.
     torn: bool,
 }
@@ -302,7 +361,7 @@ impl Found {
     fn of(lo: u64, top: u64, at: u64, file: Option<File>) -> Self {
         Self {
             range: Some((lo, top)),
-            newest: file.map(|f| (at, f)),
+            newest: file.map(|f| (at, Arc::new(f))),
             torn: at < top,
         }
     }
@@ -331,10 +390,7 @@ pub fn lowest(dir: &Path, had: Option<u64>) -> io::Result<Option<(u64, u64)>> {
         )
     });
     let at = match opened {
-        Ok(fd) => LogDir {
-            fd,
-            path: dir.to_owned(),
-        },
+        Ok(fd) => LogDir::on(fd, dir),
         Err(Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
@@ -376,10 +432,7 @@ impl Reader {
             )
         });
         let dir = match opened {
-            Ok(fd) => Some(LogDir {
-                fd,
-                path: dir.to_owned(),
-            }),
+            Ok(fd) => Some(LogDir::on(fd, dir)),
             Err(Errno::NOENT) => None,
             Err(e) => {
                 refuse(&Listed::Failed, e.into())?;
@@ -416,10 +469,7 @@ impl Reader {
                 )
             });
             if let Ok(fd) = opened {
-                let at = LogDir {
-                    fd,
-                    path: dir.to_owned(),
-                };
+                let at = LogDir::on(fd, dir);
                 // Looked first: once a newer one is there this one is finished. Any newer one, so that a
                 // next segment whose name is lost is listed again and told as a gap.
                 if !at.newer_than(hint.number)?
@@ -429,7 +479,7 @@ impl Reader {
                         reader: self,
                         dir: Some(at),
                         range: Some((hint.number, hint.number)),
-                        newest: Some((hint.number, file)),
+                        newest: Some((hint.number, Arc::new(file))),
                         ended: None,
                         torn: false,
                     });
@@ -437,6 +487,23 @@ impl Reader {
             }
         }
         self.open(dir, || Ok(None))
+    }
+
+    /// A read of the segment `held` alone: nothing is listed or opened, and nothing waits for the disk. For a
+    /// read from a [`Place::seeded`] in it, whose answer stops where the segment does.
+    pub(crate) fn held<'r>(&'r mut self, held: &Held) -> Log<'r> {
+        Log {
+            reader: self,
+            dir: Some(LogDir {
+                fd: None,
+                path: held.path.clone(),
+                nowait: true,
+            }),
+            range: Some((held.number, held.number)),
+            newest: Some((held.number, held.file.clone())),
+            ended: None,
+            torn: false,
+        }
     }
 
     /// Bytes this reader holds.
@@ -458,12 +525,26 @@ impl Log<'_> {
             failed = self.look_again().err();
         }
         let (next, hi) = match self.range {
+            // A place in the newest segment says where it is: no header is read to find it.
+            Some((_, hi)) if from.at.is_some_and(|h| h.number == hi && h.off <= from.off) => {
+                (hi, hi)
+            }
             Some((lo, hi)) => (self.last_before(lo, hi, |h| h.off <= from.off), hi),
             None => (1, 0),
         };
         let mut cursor = self.cursor(next, hi, from);
         cursor.failed = failed;
         cursor
+    }
+
+    /// The newest segment this listing opened, to hold on to.
+    pub(crate) fn newest_held(&self) -> Option<Held> {
+        let (number, file) = self.newest.as_ref()?;
+        Some(Held {
+            path: self.dir.as_ref()?.path.clone(),
+            number: *number,
+            file: file.clone(),
+        })
     }
 
     fn look_again(&mut self) -> io::Result<()> {
@@ -575,9 +656,32 @@ impl Log<'_> {
     /// For each stream, whether its first byte at or after `off` starts a line: what the header of the segment
     /// `off` is in says, and the records of it before `off`.
     pub fn line_starts(&mut self, off: u64) -> io::Result<[bool; 2]> {
+        self.line_starts_near(off, None)
+    }
+
+    /// [`Self::line_starts`], walking from `near`, a record at or before `off`, where its segment is there.
+    pub(crate) fn line_starts_near(
+        &mut self,
+        off: u64,
+        near: Option<Hint>,
+    ) -> io::Result<[bool; 2]> {
         let Some((lo, hi)) = self.range else {
             return Ok([true; 2]);
         };
+        if let Some(h) = near.filter(|h| h.off <= off && (lo..=hi).contains(&h.number)) {
+            let held = self.newest.as_ref().is_some_and(|n| n.0 == h.number);
+            if held
+                || self
+                    .dir
+                    .as_ref()
+                    .map(|d| d.open(h.number))
+                    .transpose()?
+                    .flatten()
+                    .is_some()
+            {
+                return self.walk_line_starts(h.number, hi, h.mid, Place::seeded(h.off, h), off);
+            }
+        }
         let number = self.last_before(lo, hi, |h| h.off <= off);
         let Some(head) = self
             .dir
@@ -588,8 +692,18 @@ impl Log<'_> {
         else {
             return Ok([false; 2]);
         };
-        let mut mid = head.mid;
-        let mut read = self.cursor(number, hi, head.off.into());
+        self.walk_line_starts(number, hi, head.mid, head.off.into(), off)
+    }
+
+    fn walk_line_starts(
+        &mut self,
+        number: u64,
+        hi: u64,
+        mut mid: [bool; 2],
+        from: Place,
+        off: u64,
+    ) -> io::Result<[bool; 2]> {
+        let mut read = self.cursor(number, hi, from);
         while let Some(item) = read.next()? {
             let Item::Data {
                 off: at,
@@ -825,7 +939,7 @@ impl Cursor<'_> {
     /// Fill the buffer behind what is left of it.
     fn refill(&mut self, seg: &mut Segment) -> io::Result<()> {
         let Some(dir) = self.dir else { return Ok(()) };
-        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f)) else {
+        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f.as_ref())) else {
             return Ok(());
         };
         let buf = &mut self.reader.buf;
