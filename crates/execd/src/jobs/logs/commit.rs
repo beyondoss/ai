@@ -69,6 +69,9 @@ impl Reader {
         // Finished runs read part of the way: named only as far as they fit. One left out is read on by the mark.
         let mut spare = Vec::new();
         for s in &self.srcs {
+            // Looked at, with no more then, and its end not read: it may have written since, at times behind the mark,
+            // so only its own offsets can say where it is.
+            let unread = s.dry && s.fin.is_none();
             let sealed = {
                 let j = locked(&s.cell);
                 if j.removed || s.gone {
@@ -83,10 +86,10 @@ impl Reader {
                     continue;
                 }
                 // An untold gap is a place only the run's offsets keep.
-                j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty()
+                j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty() && !unread
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
-            if s.after.is_some() && s.at == 0 {
+            if s.after.is_some() && s.at == 0 && !unread {
                 continue;
             }
             let next = s.to_give();
