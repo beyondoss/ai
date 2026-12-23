@@ -3478,6 +3478,14 @@
             "type": "integer",
             "description": "First frame of a held start: the process group id."
           },
+          "name": {
+            "type": "string",
+            "description": "First frame of a held start: the name it was started under, if any."
+          },
+          "run": {
+            "type": "integer",
+            "description": "First frame of a held start: which start under its name this is. Present with `name`."
+          },
           "mark": {
             "type": "string",
             "description": "Held start: the incarnation id."
