@@ -6,15 +6,14 @@
 
 use execd_jobs::logs::{
     AnswerEnd, CONTEXT_BYTES, CURSOR_BYTES, CURSOR_CHARS, ContextStep, Cursor, EXITED, GAP,
-    INDEX_BYTES, INDEX_DENSE, INDEX_GAP_NS, INDEX_WAIT_NS, Key, LINE, LINE_MAX, LOADED_MAX,
-    LOADED_POOL, LineIs, LongPart, NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES,
-    answer_more, by_mark, context_keeps, context_step, cursor_before_loss, cursor_lists,
-    cursor_resume, demoted_by, fragment_resume, gap_cuts, gap_upto, given, in_span, index_cover,
-    index_from, index_load, index_push, item_time, line_is, log_stamp, long_part, mark_advance,
-    mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page, over_budget,
-    page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece, retain_admit, rewind_owes,
-    search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor, vanished_owes,
-    window_owes,
+    INDEX_GAP_NS, InsightStep, Key, LINE, LINE_MAX, LOADED_MAX, LOADED_POOL, LineIs, LongPart,
+    NameStart, PIECE_MAX, PIECE_MIN, STARTED, TAIL_BYTES, answer_more, by_mark, context_keeps,
+    context_step, cursor_before_loss, cursor_lists, cursor_resume, demoted_by, fragment_resume,
+    gap_cuts, gap_upto, given, in_span, insight_step, item_time, line_is, log_stamp, long_part,
+    mark_advance, mark_raise, mark_restore, mark_take, may_omit, merge_lt, name_start, older_page,
+    over_budget, page_ceil, page_cuts, page_holds, page_reads, part_end, read_piece, retain_admit,
+    rewind_owes, search_stops, tail_holds, tail_reads, tail_start, time_ceil, time_floor,
+    vanished_owes, window_owes,
 };
 
 /// `mut_name_bad_accepted`, `mut_name_held_admitted`, `mut_name_run_reused`.
@@ -67,118 +66,6 @@ fn a_retention_is_between_the_floor_and_the_cap() {
     assert!(retain_admit(cap, floor, cap));
     assert!(!retain_admit(cap + 1, floor, cap));
     assert!(!retain_admit(0, floor, cap));
-}
-
-fn sorted(v: &[(u64, u64)]) -> bool {
-    v.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
-}
-
-/// `mut_index_offsets_not_strict`, `mut_index_time_may_decrease`: whatever the tail offers, in whatever
-/// order, the index stays sorted, and a read a millisecond on is never dropped.
-#[test]
-fn the_index_stays_sorted_whatever_is_offered() {
-    let mut e = Vec::new();
-    assert!(index_push(&mut e, 0, 1_000));
-    // The same offset again (a replay): not taken.
-    assert!(!index_push(&mut e, 0, 5_000_000));
-    // A clock stepped back: not taken.
-    assert!(!index_push(&mut e, 64, 500));
-    // Within the gap: shares the last entry.
-    assert!(!index_push(&mut e, 64, 1_000 + INDEX_GAP_NS - 1));
-    // Exactly the gap on: taken, however few the bytes (the liveness half; `mut_index_sparse_from_start`).
-    assert!(index_push(&mut e, 1, 1_000 + INDEX_GAP_NS));
-    assert!(index_push(&mut e, 2, 1_000 + 2 * INDEX_GAP_NS));
-    assert!(!index_push(&mut e, 2, 1_000 + 9 * INDEX_GAP_NS));
-    assert!(!index_push(&mut e, 1, 1_000 + 9 * INDEX_GAP_NS));
-    assert_eq!(e.len(), 3);
-    assert!(sorted(&e));
-    // A pseudo-random walk: sorted at every step.
-    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut e = Vec::new();
-    for _ in 0..4000 {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        index_push(&mut e, x % 5000, (x >> 20) % 50_000_000);
-        assert!(sorted(&e), "{e:?}");
-    }
-}
-
-/// `mut_index_every_gap`, `mut_index_forgets_the_second`: a program printing two bytes every millisecond keeps
-/// its index under the bound, a full index still times a slow trickle, and every read is indexed again once
-/// eviction has emptied it.
-#[test]
-fn a_full_index_takes_fewer_entries_until_it_is_trimmed() {
-    let window = (8 << 20) + (64 << 10);
-    let step = 64 << 10;
-    let bound = INDEX_DENSE as u64 + (window + step) / INDEX_BYTES + 1;
-    let mut e = Vec::new();
-    for i in 0..6_000_000u64 {
-        index_push(&mut e, 2 * i, i * INDEX_GAP_NS);
-        if (2 * i).is_multiple_of(step) {
-            let k = index_cover(&e, (2 * i).saturating_sub(window));
-            e.drain(..k);
-            assert!(e.len() as u64 <= bound, "{} entries at read {i}", e.len());
-        }
-    }
-    assert!(e.len() >= INDEX_DENSE);
-    let (off, t) = e[e.len() - 1];
-    assert!(!index_push(
-        &mut e,
-        off + INDEX_BYTES - 1,
-        t + INDEX_WAIT_NS - 1
-    ));
-    assert!(index_push(&mut e, off + 1, t + INDEX_WAIT_NS));
-    let (off, t) = e[e.len() - 1];
-    assert!(index_push(&mut e, off + INDEX_BYTES, t + INDEX_GAP_NS));
-    let (off, t) = e[e.len() - 1];
-    let k = index_cover(&e, off);
-    e.drain(..k);
-    assert!(index_push(&mut e, off + 1, t + INDEX_GAP_NS));
-}
-
-/// `mut_index_load_thins`: a restart keeps every record the running server kept, however close together.
-#[test]
-fn a_restart_keeps_every_record_of_a_sorted_index() {
-    let raw: Vec<(u64, u64)> = (0..100).map(|i| (i, 10 + i)).collect();
-    assert_eq!(index_load(&raw, 100), raw);
-}
-
-/// `mut_index_load_keeps_past_end`: a restart indexes only what the ring got back, in order, however the
-/// file was torn or repeated.
-#[test]
-fn a_restart_keeps_the_index_sorted_and_inside_the_ring() {
-    let raw = [
-        (0, 10),
-        (100, 10 + INDEX_GAP_NS),
-        // A repeated record and one that went backwards (a crash between a write and its fold).
-        (100, 10 + 2 * INDEX_GAP_NS),
-        (50, 10 + 3 * INDEX_GAP_NS),
-        (200, 10 + 4 * INDEX_GAP_NS),
-        // The read whose bytes the ring did not get back.
-        (300, 10 + 5 * INDEX_GAP_NS),
-    ];
-    let got = index_load(&raw, 250);
-    assert_eq!(
-        got,
-        vec![
-            (0, 10),
-            (100, 10 + INDEX_GAP_NS),
-            (200, 10 + 4 * INDEX_GAP_NS)
-        ]
-    );
-    assert!(index_load(&raw, 0).is_empty());
-}
-
-#[test]
-fn the_cover_keeps_the_entry_that_names_the_base() {
-    let e = [(0, 1), (100, 2), (200, 3), (300, 4)];
-    assert_eq!(index_cover(&e, 0), 0);
-    assert_eq!(index_cover(&e, 99), 0);
-    assert_eq!(index_cover(&e, 100), 1);
-    assert_eq!(index_cover(&e, 250), 2);
-    assert_eq!(index_cover(&e, 10_000), 3);
-    assert_eq!(index_cover(&[], 5), 0);
 }
 
 /// `mut_gap_drops_line_at_base`, `mut_gap_serves_fragment`.
@@ -393,18 +280,6 @@ fn p6_since_is_in_a_range_and_until_is_not() {
     }
 }
 
-/// LG25, `mut_since_jumps_too_far`: nothing read at or after the time is before the offset.
-#[test]
-fn p6_a_read_since_a_time_begins_at_or_before_it() {
-    let entries = [(0, 10), (50, 20), (90, 30), (120, 40)];
-    assert_eq!(index_from(&entries, 5), 0);
-    assert_eq!(index_from(&entries, 10), 0);
-    assert_eq!(index_from(&entries, 11), 50);
-    assert_eq!(index_from(&entries, 30), 90);
-    assert_eq!(index_from(&entries, 41), u64::MAX);
-    assert_eq!(index_from(&[], 1), u64::MAX);
-}
-
 /// LG26, LG27, `mut_vanished_run_silent`, `mut_rewind_always_gaps`.
 #[test]
 fn p3_a_gap_of_unknown_size_is_owed_only_when_something_was_lost() {
@@ -615,4 +490,13 @@ fn a_gap_ends_at_the_first_line_begun_after_it() {
 fn the_rest_of_a_cut_line_is_read_once_and_remembered() {
     assert_eq!(fragment_resume(100, 900, true), (900, true));
     assert_eq!(fragment_resume(900, 100, false), (900, false));
+}
+
+/// LG43, `mut_insight_partial_looks_whole`.
+#[test]
+fn a_count_cut_short_is_never_called_whole() {
+    assert_eq!(insight_step(true, false), InsightStep::Complete);
+    assert_eq!(insight_step(true, true), InsightStep::Partial);
+    assert_eq!(insight_step(false, false), InsightStep::Broken);
+    assert_eq!(insight_step(false, true), InsightStep::Broken);
 }

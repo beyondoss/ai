@@ -13,7 +13,6 @@ const CRATES: &[&str] = &[
     "execd",
     "execd-cgroup",
     "execd-jobs",
-    "execd-ring",
     "execd-wire",
     "exec-notify",
 ];

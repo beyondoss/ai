@@ -1,6 +1,6 @@
 //! What a job's output needs to be read as a log (ADR 0005, L3, L7, L10): a name and a run, a time for every
 //! read, a cursor that resumes exactly, and one order for the lines of several jobs. Pure functions, proven in
-//! Verus; `execd::jobs` (the start), `execd::times` (the index) and the `logs` op call them, so no second copy
+//! Verus; `execd::jobs` (the start) and the `logs` op call them, so no second copy
 //! of a decision exists. What the properties say is in `README.md` (LG1 to LG9).
 //!
 //! | decision | what it fixes |
@@ -9,7 +9,6 @@
 //! | [`mark_raise`], [`mark_take`], [`mark_restore`] | the high-water mark of a name's runs only rises: an issued run raises it, a take never lowers it, a restart restores it |
 //! | [`retain_admit`] | a job's own retention is between the floor and the budget, or the start is refused |
 //! | [`demoted_by`] | a name's last run stops being the last only once a later run has started |
-//! | [`index_push`], [`index_load`], [`index_cover`] | the time index: offsets strictly increase, times never decrease, whatever was read before or after a restart |
 //! | [`cursor_resume`] | where a read from a cursor starts: the next byte, a gap of exactly the evicted bytes, or a refusal |
 //! | [`gap_cuts`] | a read after a gap skips a cut fragment only when the first byte held begins no line |
 //! | [`merge_lt`] | one total order over `(time, run, place, rank)` for every entry, each run's own order kept |
@@ -18,10 +17,11 @@
 //! | [`by_mark`] | a run whose time index was refused is never resumed by time |
 //! | [`tail_holds`], [`tail_reads`], [`tail_start`] | the newest `n` lines (at most [`TAIL_BYTES`] of text), which runs are read for them, and where a read of them starts |
 //! | [`page_ceil`], [`older_page`] | a page back: the entries it holds, and whether there is an older one |
-//! | [`time_floor`], [`time_ceil`], [`in_span`], [`index_from`] | the edges of a time range, and the offset a read of one begins at |
+//! | [`time_floor`], [`time_ceil`], [`in_span`] | the edges of a time range |
 //! | [`page_holds`], [`page_cuts`] | what of a run still writing is left to the cursor, not to a page back |
 //! | [`vanished_owes`], [`rewind_owes`] | when a gap of unknown size is owed: a run that is gone, a reader past a run's end |
 //! | [`over_budget`] | how many runs' output a read holds at once |
+//! | [`insight_step`] | whether a chart or a list of fields counted every line, or says it did not |
 //! | [`long_part`] | a search leaves out a line over the cap and counts it once |
 //! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
@@ -147,179 +147,6 @@ pub fn demoted_by(old_run: u64, new_run: u64, new_started: bool) -> (r: bool)
 
 /// A read within this many ns of the last indexed one shares its entry.
 pub const INDEX_GAP_NS: u64 = 1_000_000;
-
-/// The entries (1 MiB of them) an index holds before it takes fewer: below this, every read [`INDEX_GAP_NS`] on.
-pub const INDEX_DENSE: usize = 65_536;
-
-/// At [`INDEX_DENSE`] entries and over, a later read takes one only once this many bytes have been read since
-/// the last ...
-pub const INDEX_BYTES: u64 = 64;
-
-/// ... or this many ns have passed.
-pub const INDEX_WAIT_NS: u64 = 1_000_000_000;
-
-/// The index is sorted: offsets strictly increase and times never decrease.
-pub open spec fn index_wf(s: Seq<(u64, u64)>) -> bool {
-    forall|i: int, j: int| 0 <= i < j < s.len() ==> (#[trigger] s[i]).0 < (#[trigger] s[j]).0 && s[i].1 <= s[j].1
-}
-
-/// Whether a read at `off` at time `ns` takes a new entry after `last`, the last of `len`.
-pub open spec fn index_takes(len: int, last: (u64, u64), off: u64, ns: u64) -> bool {
-    off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (len < INDEX_DENSE || off - last.0 >= INDEX_BYTES
-        || ns - last.1 >= INDEX_WAIT_NS)
-}
-
-/// LG4, LG4-live: the tail read the bytes at ring offset `off` at time `ns`. The entry is appended exactly when
-/// the index is empty or the read is a later offset, no earlier in time, at least [`INDEX_GAP_NS`] after the
-/// last entry, and, once the index holds [`INDEX_DENSE`] entries, [`INDEX_BYTES`] of output or
-/// [`INDEX_WAIT_NS`] on from it (LG4-live: such a read is never dropped). So a line's time, that of the entry
-/// that covers it, is early by under [`INDEX_GAP_NS`] while the index is under [`INDEX_DENSE`] entries and by
-/// under [`INDEX_WAIT_NS`] otherwise. Every entry taken past [`INDEX_DENSE`] is [`INDEX_BYTES`] or
-/// [`INDEX_WAIT_NS`] on from the one before, so an index trimmed to a window of `w` bytes holds at most
-/// `INDEX_DENSE + w / INDEX_BYTES` entries and one for each second in which fewer than [`INDEX_BYTES`] were
-/// read. The index stays sorted whatever `off` and `ns` are, so a replay after a restart (an offset already
-/// indexed) and a clock stepped back are both no-ops, never an entry out of order.
-pub fn index_push(entries: &mut Vec<(u64, u64)>, off: u64, ns: u64) -> (pushed: bool)
-    requires
-        index_wf(old(entries)@),
-    ensures
-        index_wf(final(entries)@),
-        pushed ==> final(entries)@ == old(entries)@.push((off, ns)),
-        !pushed ==> final(entries)@ == old(entries)@,
-        pushed <==> (old(entries)@.len() == 0 || index_takes(old(entries)@.len() as int,
-            old(entries)@[old(entries)@.len() - 1], off, ns)),
-        // Bounded: past the dense entries, only a read well on from the last takes one.
-        pushed && old(entries)@.len() >= INDEX_DENSE ==> off - old(entries)@[old(entries)@.len() - 1].0 >= INDEX_BYTES
-            || ns - old(entries)@[old(entries)@.len() - 1].1 >= INDEX_WAIT_NS,
-        // Precise: a later read that takes none is this close to the entry that covers it.
-        !pushed && off > old(entries)@[old(entries)@.len() - 1].0 && ns >= old(entries)@[old(entries)@.len() - 1].1
-            ==> ns - old(entries)@[old(entries)@.len() - 1].1 < (if old(entries)@.len() < INDEX_DENSE {
-            INDEX_GAP_NS
-        } else {
-            INDEX_WAIT_NS
-        }),
-{
-    let n = entries.len();
-    let take = if n == 0 {
-        true
-    } else {
-        let last = entries[n - 1];
-        if cfg!(feature = "mut_index_offsets_not_strict") {
-            off >= last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS
-        } else if cfg!(feature = "mut_index_time_may_decrease") {
-            off > last.0
-        } else if cfg!(feature = "mut_index_every_gap") {
-            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS
-        } else if cfg!(feature = "mut_index_sparse_from_start") {
-            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (off - last.0 >= INDEX_BYTES || ns
-                - last.1 >= INDEX_WAIT_NS)
-        } else if cfg!(feature = "mut_index_forgets_the_second") {
-            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (n < INDEX_DENSE || off - last.0
-                >= INDEX_BYTES)
-        } else {
-            off > last.0 && ns >= last.1 && ns - last.1 >= INDEX_GAP_NS && (n < INDEX_DENSE || off - last.0
-                >= INDEX_BYTES || ns - last.1 >= INDEX_WAIT_NS)
-        }
-    };
-    if take {
-        entries.push((off, ns));
-        proof {
-            assert forall|i: int, j: int| 0 <= i < j < entries@.len() implies (#[trigger] entries@[i]).0 < (#[trigger] entries@[j]).0
-                && entries@[i].1 <= entries@[j].1 by {
-                if j == n as int && i < n as int - 1 {
-                    assert(old(entries)@[i].0 < old(entries)@[n as int - 1].0);
-                }
-            }
-        }
-    }
-    take
-}
-
-/// LG5, LG5-live: the index a restarted execd continues is the file's records that keep it sorted, cut at
-/// `end`, the ring's end after recovery (a record of a read whose bytes were not recovered names an offset the
-/// ring has not got, and the read that returns them indexes it again). Sorted, whatever the file held (a torn
-/// tail, a repeated record, a clock that stepped back), and nothing at or past `end`; and a file that is sorted
-/// and inside the ring comes back whole, so no line's time changes at a restart.
-pub fn index_load(raw: &[(u64, u64)], end: u64) -> (r: Vec<(u64, u64)>)
-    ensures
-        index_wf(r@),
-        forall|i: int| 0 <= i < r@.len() ==> (#[trigger] r@[i]).0 < end,
-        index_wf(raw@) && (forall|i: int| 0 <= i < raw@.len() ==> (#[trigger] raw@[i]).0 < end) ==> r@ == raw@,
-{
-    let mut r: Vec<(u64, u64)> = Vec::new();
-    let mut i = 0;
-    let ghost whole = index_wf(raw@) && (forall|i: int| 0 <= i < raw@.len() ==> (#[trigger] raw@[i]).0 < end);
-    while i < raw.len()
-        invariant
-            i <= raw@.len(),
-            index_wf(r@),
-            forall|k: int| 0 <= k < r@.len() ==> (#[trigger] r@[k]).0 < end,
-            whole == (index_wf(raw@) && (forall|i: int| 0 <= i < raw@.len() ==> (#[trigger] raw@[i]).0 < end)),
-            whole ==> r@ == raw@.subrange(0, i as int),
-        decreases raw@.len() - i,
-    {
-        let e = raw[i];
-        proof {
-            if whole && i > 0 {
-                assert(raw@[i - 1].0 < raw@[i as int].0);
-            }
-        }
-        if cfg!(feature = "mut_index_load_thins") {
-            if e.0 < end {
-                index_push(&mut r, e.0, e.1);
-            }
-        } else if (e.0 < end || cfg!(feature = "mut_index_load_keeps_past_end")) && (r.len() == 0 || (e.0 > r[r.len()
-            - 1].0 && e.1 >= r[r.len() - 1].1)) {
-            let ghost before = r@;
-            r.push(e);
-            proof {
-                assert forall|a: int, b: int| 0 <= a < b < r@.len() implies (#[trigger] r@[a]).0 < (#[trigger] r@[b]).0
-                    && r@[a].1 <= r@[b].1 by {
-                    if b == before.len() && a < before.len() - 1 {
-                        assert(before[a].0 < before[before.len() - 1].0);
-                    }
-                }
-            }
-        }
-        i += 1;
-        proof {
-            if whole {
-                assert(r@ =~= raw@.subrange(0, i as int));
-            }
-        }
-    }
-    proof {
-        if whole {
-            assert(raw@.subrange(0, raw@.len() as int) =~= raw@);
-        }
-    }
-    r
-}
-
-/// LG6: how many leading entries a ring that now starts at `base` no longer needs: all but the one that
-/// covers `base` (the last entry at or below it), so every offset the ring holds still has its entry.
-pub fn index_cover(entries: &[(u64, u64)], base: u64) -> (k: usize)
-    requires
-        index_wf(entries@),
-    ensures
-        k == 0 || k < entries@.len(),
-        forall|i: int| 0 <= i < k ==> (#[trigger] entries@[i + 1]).0 <= base,
-        k + 1 >= entries@.len() || entries@[k as int + 1].0 > base,
-{
-    let mut k: usize = 0;
-    while entries.len() - k > 1
-        && (entries[k + 1].0 <= base || (cfg!(feature = "mut_index_cover_overdrops") && entries[k + 1].0 <= base.saturating_add(1)))
-        invariant
-            k <= entries@.len(),
-            k == 0 || k < entries@.len(),
-            index_wf(entries@),
-            forall|i: int| 0 <= i < k ==> (#[trigger] entries@[i + 1]).0 <= base,
-        decreases entries@.len() - k,
-    {
-        k += 1;
-    }
-    k
-}
 
 // ---------------------------------------------------------------------------------------------
 // The cursor: where a read that names an offset resumes.
@@ -768,52 +595,6 @@ pub fn in_span(k: &Key, floor: &Key, ceil: Option<Key>) -> (r: bool)
         Some(c) => merge_lt(k, &c) || cfg!(feature = "mut_span_ignores_ceil"),
         None => true,
     }
-}
-
-/// `r` is where a read since `ns` begins, `i` being the first entry at or after `ns` (or the count).
-pub open spec fn index_first(s: Seq<(u64, u64)>, ns: u64, i: int, r: u64) -> bool {
-    &&& 0 <= i <= s.len()
-    &&& forall|j: int| 0 <= j < i ==> (#[trigger] s[j]).1 < ns
-    &&& i < s.len() ==> s[i].1 >= ns
-    &&& r == (if i == s.len() {
-        u64::MAX
-    } else if i == 0 {
-        0u64
-    } else {
-        s[i].0
-    })
-}
-
-/// LG25: where in a run's output a read `since` a time begins, from its time index: the offset of the first
-/// entry at or after `ns`. Every byte before it was read before `ns`, so none of it is scanned. 0 when the first
-/// entry is already at or after `ns` (nothing is skipped), `u64::MAX` when none is (only the run's end can be).
-pub fn index_from(entries: &[(u64, u64)], ns: u64) -> (r: u64)
-    requires
-        index_wf(entries@),
-    ensures
-        exists|i: int| #[trigger] index_first(entries@, ns, i, r),
-{
-    let mut i: usize = 0;
-    while i < entries.len() && entries[i].1 < ns
-        invariant
-            i <= entries@.len(),
-            forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).1 < ns,
-        decreases entries@.len() - i,
-    {
-        i += 1;
-    }
-    if cfg!(feature = "mut_since_jumps_too_far") && i < entries.len() && i + 1 < entries.len() {
-        return entries[i + 1].0;
-    }
-    let r = if i == entries.len() {
-        u64::MAX
-    } else if i == 0 {
-        0
-    } else {
-        entries[i].0
-    };
-    assert(index_first(entries@, ns, i as int, r));
-    r
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1452,6 +1233,40 @@ pub proof fn lemma_context_exact(m: Seq<bool>, from: int, len: int, n: u64, owed
                 assert(r.given =~= s.given);
             },
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Charts and fields: when an answer made by counting a read is whole.
+// ---------------------------------------------------------------------------------------------
+
+/// What an answer counted from a read may say of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Structural)]
+pub enum InsightStep {
+    /// Every line was counted.
+    Complete,
+    /// The read stopped early: what was counted is answered, and said not to be all.
+    Partial,
+    /// The read ended with no cursor after its last line: nothing counted can be vouched for.
+    Broken,
+}
+
+/// LG43: `placed`: a cursor followed the last line of the read; `more`: it said the read stopped early.
+///
+/// - LG43: a count is called whole exactly when its read ran to the end.
+/// - LG43-live: a read that ended with its cursor is always answered.
+pub fn insight_step(placed: bool, more: bool) -> (r: InsightStep)
+    ensures
+        r == InsightStep::Complete <==> (placed && !more),
+        r == InsightStep::Partial <==> (placed && more),
+        r == InsightStep::Broken <==> !placed,
+{
+    if !placed {
+        InsightStep::Broken
+    } else if !more || cfg!(feature = "mut_insight_partial_looks_whole") {
+        InsightStep::Complete
+    } else {
+        InsightStep::Partial
     }
 }
 

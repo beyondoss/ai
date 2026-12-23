@@ -1282,7 +1282,7 @@ async fn read_job(
     let gone = || Some(Ok(Bytes::from_static(answer::GONE)));
     let answered = |s, w| read_answer(s, w).map_err(|_| Refused::Failed);
     let empty = |j: &Job| {
-        let (from, want) = execd_ring::window(offset, j.out_base, j.out_end, max);
+        let (from, want) = execd_jobs::window(offset, j.out_base, j.out_end, max);
         let window = output::Window {
             from,
             ..output::Window::default()
