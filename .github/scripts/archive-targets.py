@@ -43,8 +43,9 @@ def main() -> None:
     if area == "rest":
         flags += ["--lib", "--bins"]
     elif area == "agent":
-        # The agent's tests start execd; a binary of another package is built only when named.
-        flags.append("--bin=execd")
+        # The agent's tests start execd. An archive carries a package's binaries only with one of its
+        # integration tests, so take one of execd's (the agent shards' filters never run it).
+        flags.append("--test=binary")
     print(" ".join(flags))
 
 

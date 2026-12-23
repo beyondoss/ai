@@ -658,8 +658,9 @@ jobs:
       fail-fast: false
       matrix:
         # The sweep and the fixed seeds are split between them; the new seeds get what is left of
-        # `--seconds`, two minutes at least, on each.
-        shard: ["0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8"]
+        # `--seconds`, a minute at least, on each. Nine shards give about as many new seeds in all
+        # (1152) as three did with 660 s each (1088 measured).
+        shard: ["0/9", "1/9", "2/9", "3/9", "4/9", "5/9", "6/9", "7/9", "8/9"]
     steps:
       - uses: actions/checkout@v7
         with:
