@@ -123,7 +123,8 @@ fn every_cap_is_said() {
     let out = agg.finish();
     assert!(out.capped.entries);
     let counted = out.series.iter().filter(|s| s.values[0] != 0.0).count();
-    let most = MAX_BINS / 35_000 + 1;
+    // One more than fit: the sketch whose value crosses the cap is not turned back.
+    let most = MAX_BINS / 35_000 + 2;
     assert!(
         (most / 2..=most).contains(&counted),
         "{counted} of {} sketches",
