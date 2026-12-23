@@ -37,6 +37,8 @@ pub struct Book {
     /// The tag a value was written with.
     etags: BTreeMap<String, String>,
     token: Option<u64>,
+    /// The cursor each logs call was answered with, by its id.
+    cursors: BTreeMap<u32, String>,
 }
 
 pub struct Wire {
@@ -341,8 +343,16 @@ impl Wire {
                 "GET",
                 format!("{}&offset={from}&follow=true", job(run, "/output")),
             ),
-            Op::Logs { tail, query } => {
-                let cut = tail.map_or_else(|| "limit=10000".into(), |n| format!("tail={n}"));
+            Op::Logs {
+                tail,
+                query,
+                from,
+                limit,
+            } => {
+                let limit = limit.unwrap_or(10_000);
+                let on = from.and_then(|f| lock(&self.book).cursors.get(&f).cloned());
+                let on = on.map_or_else(String::new, |c| format!("&cursor={}", encode(&c)));
+                let cut = tail.map_or_else(|| format!("limit={limit}"), |n| format!("tail={n}"));
                 let query: String = query
                     .iter()
                     .flat_map(|q| {
@@ -352,7 +362,7 @@ impl Wire {
                             .chain(q.bytes().map(|b| format!("%{b:02X}")))
                     })
                     .collect();
-                Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}"))
+                Request::new("GET", format!("/v1/logs?scope={s}&{cut}{query}{on}"))
             }
             Op::Write {
                 path: p,
@@ -435,6 +445,12 @@ impl Wire {
             Op::Exec { stream: true, .. } => streamed(&mut r, partial).await,
             _ => {
                 let body = r.body().await?;
+                if matches!(op, Op::Logs { .. })
+                    && let Ok(doc) = serde_json::from_slice::<Value>(&body)
+                    && let Some(cursor) = doc["cursor"].as_str()
+                {
+                    lock(&self.book).cursors.insert(step, cursor.to_string());
+                }
                 Ok(self.answer(scope, op, request.expect, &r, &body))
             }
         }

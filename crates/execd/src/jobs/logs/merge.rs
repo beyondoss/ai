@@ -9,6 +9,7 @@ use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
 use super::source::{Fin, Src, Step, bounds, mid_line};
 use super::turn;
+use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
     INDEX_GAP_NS, Key, given, item_time, mark_advance, merge_lt, over_budget, vanished_owes,
 };
@@ -442,7 +443,10 @@ impl Reader {
                     }
                     match self.srcs[i].fill(&self.want, piece).await {
                         Ok(true) => {}
-                        Ok(false) => self.srcs[i].dry = true,
+                        Ok(false) => {
+                            self.srcs[i].dry = true;
+                            fault::point(At::LogsDry, Who::Execd).await;
+                        }
                         Err(why) => {
                             self.failed = Some(why);
                             return Round::Failed;

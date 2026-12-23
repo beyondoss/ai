@@ -213,6 +213,8 @@ fn coverage_counts_only_what_the_history_shows() {
                 Op::Logs {
                     tail: None,
                     query: None,
+                    from: None,
+                    limit: None,
                 },
             ),
             step(
@@ -253,6 +255,8 @@ fn coverage_counts_only_what_the_history_shows() {
                     Op::Logs {
                         tail: None,
                         query: None,
+                        from: None,
+                        limit: None,
                     },
                 ),
                 done(2),
@@ -273,6 +277,8 @@ fn coverage_counts_only_what_the_history_shows() {
                 Op::Logs {
                     tail: None,
                     query: None,
+                    from: None,
+                    limit: None,
                 },
             ),
             done(2),
@@ -284,6 +290,8 @@ fn coverage_counts_only_what_the_history_shows() {
                 Op::Logs {
                     tail: None,
                     query: None,
+                    from: None,
+                    limit: None,
                 },
             ),
             done(2),

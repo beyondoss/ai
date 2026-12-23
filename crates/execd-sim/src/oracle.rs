@@ -553,6 +553,7 @@ pub fn judge(history: &History) -> Verdict {
     p2_stop_kills(&ix, &mut v);
     p3_output(&ix, &mut v);
     p3_exec(&ix, &mut v);
+    p3_follow(&ix, &mut v);
     p3_logs(&ix, &mut v);
     p4_runs_once(&ix, &mut v);
     p5_p6_files(&ix, &mut v);
@@ -949,7 +950,9 @@ fn p3_exec(ix: &Index<'_>, v: &mut Verdict) {
 fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     for c in &ix.calls {
         let (
-            Op::Logs { tail, query },
+            Op::Logs {
+                tail, query, from, ..
+            },
             Some((
                 at,
                 Answer::Lines {
@@ -964,8 +967,10 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
             continue;
         };
         // Asked for every line, and not told that the answer stops short.
-        if tail.is_none() && query.as_deref().is_none_or(|q| q == "*") && !more {
-            logs_skip_nothing_unsaid(ix, v, (c.sent, at), lines, gaps, exited);
+        // An answer read on from a cursor holds no run's first lines: its chain is judged whole.
+        if from.is_none() && tail.is_none() && query.as_deref().is_none_or(|q| q == "*") && !more {
+            let runs = said_of(lines, gaps, exited);
+            logs_skip_nothing_unsaid(ix, v, (c.sent, at), runs, lines, gaps, exited);
         }
         if let Some(n) = tail
             && lines.len() > *n as usize
@@ -1016,6 +1021,120 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
     }
 }
 
+/// The runs an answer says anything of.
+fn said_of<'a>(
+    lines: &'a [Line],
+    gaps: &'a [(String, Option<u64>)],
+    exited: &'a [String],
+) -> BTreeSet<&'a str> {
+    lines
+        .iter()
+        .map(|l| l.run.as_str())
+        .chain(gaps.iter().map(|g| g.0.as_str()))
+        .chain(exited.iter().map(String::as_str))
+        .collect()
+}
+
+/// P3, for a reader that keeps its cursor: once it has read to the end of a settled execd (an empty answer that
+/// says no more), what its answers gave together is every line and the exit of every run of its scope, or a gap.
+/// An answer that stays empty with lines never given is how a mark that passed them looks.
+fn p3_follow(ix: &Index<'_>, v: &mut Verdict) {
+    let Some(settled) = ix.settled else {
+        return;
+    };
+    let read_on: BTreeSet<u32> = ix
+        .calls
+        .iter()
+        .filter_map(|c| match c.op {
+            Op::Logs { from, .. } => *from,
+            _ => None,
+        })
+        .collect();
+    'chain: for leaf in &ix.calls {
+        let Op::Logs {
+            tail: None, query, ..
+        } = leaf.op
+        else {
+            continue;
+        };
+        let Some((
+            at,
+            Answer::Lines {
+                lines: last,
+                gaps: last_gaps,
+                exited: last_exited,
+                more: false,
+            },
+        )) = leaf.answer
+        else {
+            continue;
+        };
+        if read_on.contains(&leaf.id)
+            || query.as_deref().is_some_and(|q| q != "*")
+            || leaf.sent < settled
+            || !(last.is_empty() && last_gaps.is_empty() && last_exited.is_empty())
+        {
+            continue;
+        }
+        let (mut lines, mut gaps, mut exited) = (Vec::new(), Vec::new(), Vec::new());
+        let mut link = leaf;
+        loop {
+            let Some((
+                _,
+                Answer::Lines {
+                    lines: l,
+                    gaps: g,
+                    exited: e,
+                    ..
+                },
+            )) = link.answer
+            else {
+                continue 'chain;
+            };
+            lines.splice(0..0, l.iter().cloned());
+            gaps.splice(0..0, g.iter().cloned());
+            exited.splice(0..0, e.iter().cloned());
+            let Op::Logs { from, .. } = link.op else {
+                continue 'chain;
+            };
+            let Some(from) = from else { break };
+            let Some(before) = ix.calls.iter().find(|c| c.id == *from) else {
+                continue 'chain;
+            };
+            link = before;
+        }
+        // Every run of the scope, the ones no answer spoke of among them.
+        let runs: BTreeSet<&str> = ix
+            .calls
+            .iter()
+            .filter(|c| c.scope == leaf.scope && matches!(c.op, Op::Start { .. }))
+            .filter(|c| matches!(c.answer, Some((_, Answer::Started { .. }))))
+            .filter_map(|c| c.op.run())
+            .collect();
+        // A run that finished is owed its exit.
+        for run in &runs {
+            let finished =
+                ix.h.events.iter().any(
+                    |e| matches!(e, Event::Witness(Witness::Exited { run: r, .. }) if r == run),
+                );
+            if finished
+                && ix.incarnations(run).len() == 1
+                && ix.deaths.is_empty()
+                && !ix.removal_asked(run)
+                && !exited.iter().any(|e: &String| e == run)
+            {
+                v.accuse(
+                    Promise::P3,
+                    vec![link.sent, at],
+                    format!("{run}: it ended, and a reader that read to the end was not told"),
+                );
+                return;
+            }
+        }
+        logs_skip_nothing_unsaid(ix, v, (link.sent, at), runs, &lines, &gaps, &exited);
+    }
+}
+
 /// P3, for a read of every line: a run's lines are its first ones, none left out, and all of them once it is said to
 /// have exited. With a gap said they and the gap's bytes are what it wrote. Judged for a run that lived one life
 /// through one execd and was not asked to be removed.
@@ -1023,16 +1142,11 @@ fn logs_skip_nothing_unsaid(
     ix: &Index<'_>,
     v: &mut Verdict,
     (sent, at): (usize, usize),
+    runs: BTreeSet<&str>,
     lines: &[Line],
     gaps: &[(String, Option<u64>)],
     exited: &[String],
 ) {
-    let runs: BTreeSet<&str> = lines
-        .iter()
-        .map(|l| l.run.as_str())
-        .chain(gaps.iter().map(|g| g.0.as_str()))
-        .chain(exited.iter().map(String::as_str))
-        .collect();
     for run in runs {
         // A terminal echoes what it is sent.
         let terminal = ix

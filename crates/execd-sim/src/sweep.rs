@@ -198,7 +198,9 @@ pub fn plan(combo: &Combo) -> Plan {
                 b.finish_once_sent(call);
             }
             b.inject(call, point, *fault);
-            if *fault == PointFault::Hold {
+            if point == "logs.dry" && *fault == PointFault::Hold {
+                b.end_in_turn(call, point);
+            } else if *fault == PointFault::Hold {
                 // Something that shares nothing with it must still be answered.
                 let after = vec![After::Reached {
                     point: point.clone(),

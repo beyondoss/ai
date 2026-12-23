@@ -148,7 +148,11 @@ impl Plan {
                         point,
                         fault: PointFault::Hold,
                     } => {
+                        // A held reader of logs holds nothing a job's end or the stream of its output needs.
+                        let beside = matches!(self.call(*held), Some((_, Op::Logs { .. })))
+                            && matches!(self.call(id), Some((_, Op::Attach { .. })));
                         (own || id != *held)
+                            && !beside
                             && !ancestors.get(held).is_some_and(|a| a.contains(&id))
                             && !done(&|r| {
                                 matches!(&r.act, Act::Release { step, point: p } if step == held && p == point)

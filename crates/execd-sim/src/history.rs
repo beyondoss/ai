@@ -136,6 +136,12 @@ pub enum Op {
         tail: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        /// Go on from the cursor the logs call of this id was answered with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<u32>,
+        /// The most lines an answer may hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
     /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {

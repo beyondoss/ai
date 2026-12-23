@@ -223,10 +223,15 @@ impl Build {
             },
             K::Logs => {
                 self.flooded_job();
+                // And two still writing: a reader reads one to where it is while the other has more to read.
+                self.job(false, None);
+                self.job(false, None);
                 // A query every line matches: a search's way through the output, and every line is still owed.
                 Op::Logs {
                     tail: None,
                     query: Some("*".into()),
+                    from: None,
+                    limit: None,
                 }
             }
             K::Write => {
@@ -317,6 +322,42 @@ impl Build {
                 point: point.into(),
             },
         );
+        self.upsets.push(id);
+    }
+
+    /// While `call` is held at `point`, end the commands still running one after another, each seen over by an
+    /// attach before the next, and only then let go: what the call has read of one is stale, and what it reads
+    /// of a later one is newer than all the first wrote.
+    pub fn end_in_turn(&mut self, call: u32, point: &str) {
+        let running: Vec<Job> = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                !self
+                    .steps
+                    .iter()
+                    .any(|s| s.act == Act::Finish { step: j.start })
+            })
+            .cloned()
+            .collect();
+        let mut over = vec![After::Reached {
+            point: point.into(),
+            step: call,
+        }];
+        for (n, job) in running.iter().enumerate() {
+            let op = Op::Attach {
+                run: job.run.clone(),
+                from: 0,
+            };
+            let attach = self.call(3 + n as u32, over.clone(), op);
+            let finish = self.push(vec![After::Sent(attach)], Act::Finish { step: job.start });
+            over = vec![After::Done(finish), After::Done(attach)];
+        }
+        let release = Act::Release {
+            step: call,
+            point: point.into(),
+        };
+        let id = self.push(over, release);
         self.upsets.push(id);
     }
 

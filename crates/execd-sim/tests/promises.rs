@@ -809,7 +809,15 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
         // What is judged here is each line and their order, not that none is left out.
         more: true,
     };
-    h.call(Op::Logs { tail, query: None }, answer);
+    h.call(
+        Op::Logs {
+            tail,
+            query: None,
+            from: None,
+            limit: None,
+        },
+        answer,
+    );
     h.settle(&[("r1", &[])], &[("r1", Some(0))]);
     h
 }
@@ -839,6 +847,8 @@ fn p3_a_log_of_every_line_leaves_none_out_unsaid() {
             Op::Logs {
                 tail: None,
                 query: None,
+                from: None,
+                limit: None,
             },
             answer,
         );
@@ -1084,4 +1094,46 @@ fn p3_a_keeper_that_dies_at_a_header_loses_its_output_with_a_gap() {
     after("log.header", -1, 0).breaks(P3);
     after("log.header", 0, 1).breaks(P3);
     after("cgroup.kill", -1, 1).breaks(P3);
+}
+
+#[test]
+fn p3_a_reader_that_keeps_its_place_is_owed_every_line_and_exit() {
+    let line = |text: &str| Line {
+        run: "r1".into(),
+        stderr: false,
+        text: text.into(),
+        after_exit: false,
+    };
+    let read = |rest: &[&str], told: bool| {
+        let logs = |from| Op::Logs {
+            tail: None,
+            query: None,
+            from,
+            limit: None,
+        };
+        let answer = |lines: Vec<Line>, exited: bool| Answer::Lines {
+            lines,
+            gaps: Vec::new(),
+            exited: exited.then(|| "r1".into()).into_iter().collect(),
+            more: false,
+        };
+        let mut h = H::default();
+        h.start("r1", None);
+        h.wrote("r1", "1\n");
+        let first = h.send(logs(None));
+        h.answer(first, answer(vec![line("1")], false));
+        h.wrote("r1", "2\n");
+        h.exited("r1", 0);
+        h.settle(&[("r1", &[])], &[("r1", Some(0))]);
+        let second = h.send(logs(Some(first)));
+        let lines = rest.iter().map(|t| line(t)).collect();
+        h.answer(second, answer(lines, told));
+        let last = h.send(logs(Some(second)));
+        h.answer(last, answer(Vec::new(), false));
+        h
+    };
+    read(&["2"], true).holds();
+    // A mark that passed the line, or the exit.
+    read(&[], true).breaks(P3);
+    read(&["2"], false).breaks(P3);
 }

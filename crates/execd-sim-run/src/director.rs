@@ -48,6 +48,8 @@ const HUNG_MOST: Duration = Duration::from_secs(40);
 /// How long a client that left is given to be noticed, where the point's task cannot say.
 const NOTICE: Duration = Duration::from_millis(100);
 /// How long what a stopped or wiped server still holds is given to go.
+/// The most answers read to bring a kept cursor to the end.
+const DRAINS: usize = 50;
 const DRAIN: Duration = Duration::from_secs(3);
 /// What a request a plan sent may add to a wait: requests queued on one another take turns.
 const PER_CALL: Duration = Duration::from_millis(20);
@@ -1751,7 +1753,7 @@ impl Director<'_> {
     }
 
     /// One request of the director's own, to its answer.
-    async fn ask(&mut self, scope: &str, op: Op) -> std::io::Result<()> {
+    async fn ask(&mut self, scope: &str, op: Op) -> std::io::Result<u32> {
         let id = self.fresh();
         self.send_call(id, 0, scope, &op);
         let began = Instant::now();
@@ -1765,7 +1767,7 @@ impl Director<'_> {
                 });
             }
         }
-        Ok(())
+        Ok(id)
     }
 
     async fn pump(&mut self, wait: Duration) -> std::io::Result<()> {
@@ -1818,6 +1820,7 @@ impl Director<'_> {
         for (scope, run) in started {
             self.ask(&scope, Op::Output { run, from: 0 }).await?;
         }
+        self.drain_readers().await?;
         for path in self.written.clone() {
             // A name too long for one call is a tree no plain read reaches.
             if path.len() < 1000 {
@@ -1827,6 +1830,49 @@ impl Director<'_> {
         self.probe();
         self.drain_probes().await?;
         self.leftovers(&scopes).await?;
+        Ok(())
+    }
+
+    /// Read every logs reader that keeps its place on to the end, as a follower would: until an answer gives
+    /// nothing and says there is no more.
+    async fn drain_readers(&mut self) -> std::io::Result<()> {
+        let read_on: BTreeSet<u32> = self
+            .calls
+            .values()
+            .filter_map(|c| match c.op {
+                Op::Logs { from, .. } => from,
+                _ => None,
+            })
+            .collect();
+        let readers: Vec<(u32, String, Op)> = self
+            .calls
+            .iter()
+            .filter(|(id, c)| {
+                !read_on.contains(id) && matches!(c.answer, Some(Answer::Lines { .. }))
+            })
+            .filter(|(_, c)| matches!(c.op, Op::Logs { tail: None, .. }))
+            .map(|(id, c)| (*id, c.scope.clone(), c.op.clone()))
+            .collect();
+        for (mut last, scope, mut op) in readers {
+            for _ in 0..DRAINS {
+                if let Op::Logs { from, .. } = &mut op {
+                    *from = Some(last);
+                }
+                last = self.ask(&scope, op.clone()).await?;
+                let Some(Answer::Lines {
+                    lines,
+                    gaps,
+                    exited,
+                    more,
+                }) = self.calls.get(&last).and_then(|c| c.answer.as_ref())
+                else {
+                    break;
+                };
+                if lines.is_empty() && gaps.is_empty() && exited.is_empty() && !more {
+                    break;
+                }
+            }
+        }
         Ok(())
     }
 
