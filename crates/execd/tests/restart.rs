@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use support::http::{post, try_post};
 use support::points::Points;
+use support::rest::Rest;
 use support::{Disk, Execd};
 
 async fn job(addr: SocketAddr, op: Value) -> Value {
@@ -409,14 +410,7 @@ async fn a_sigterm_to_execd_ends_every_job_even_with_a_ledger() {
     let mut first = Execd::start(&settings, &[]);
     let a1 = SocketAddr::V4(first.addr);
     let pgid = start(a1, "live", "exec sleep 300").await;
-    start(a1, "done", "exit 4").await;
-    until(a1, "done", "ended").await;
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(i32::try_from(first.child.id()).unwrap()),
-        nix::sys::signal::Signal::SIGTERM,
-    )
-    .unwrap();
-    first.child.wait().unwrap();
+    term(&mut first, Duration::from_secs(10));
     let group = nix::unistd::Pid::from_raw(i32::try_from(pgid).unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
     while nix::sys::signal::killpg(group, None).is_ok() {
@@ -426,12 +420,351 @@ async fn a_sigterm_to_execd_ends_every_job_even_with_a_ledger() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Nothing is in the ledger for the next execd to adopt.
     let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    assert!(
-        state_of(a2, "live").await.is_none(),
-        "a stopped job was adopted"
+    until(a2, "live", "ended").await;
+}
+
+/// `SIGTERM` `execd` and wait for it to exit, `SIGKILL` it after `patience` (what a sandbox's supervisor does).
+/// How long it took to exit.
+fn term(execd: &mut Execd, patience: Duration) -> Duration {
+    let t = Instant::now();
+    signal_term(execd);
+    exited(execd, t, patience)
+}
+
+fn signal_term(execd: &Execd) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+}
+
+fn exited(execd: &mut Execd, t: Instant, patience: Duration) -> Duration {
+    while execd.child.try_wait().unwrap().is_none() {
+        if t.elapsed() >= patience {
+            crash(execd);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.elapsed()
+}
+
+async fn start_named(a: SocketAddr, id: &str, name: &str, script: &str, hold: bool) {
+    let body = json!({
+        "command": "sh", "args": ["-c", script],
+        "job": { "op": "start", "scope": "s", "id": id, "name": name, "hold": hold },
+    });
+    if hold {
+        tokio::spawn(async move { try_post(a, &[], &body).await });
+    } else {
+        let r = post(a, &[], &body).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    }
+}
+
+/// The scope's rows once every one says `ended`. A row a restart finds over says `exited` until execd has read
+/// the last of its output, so that an end is never told before the output it ends (D1); it never says `running`.
+async fn all_ended(a: SocketAddr) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let listed = job(a, json!({"op":"list","scope":"s"})).await;
+        let rows = listed["jobs"].as_array().unwrap();
+        assert!(rows.iter().all(|j| j["state"] != "running"), "{listed}");
+        if rows.iter().all(|j| j["state"] == "ended") {
+            return rows.clone();
+        }
+        assert!(Instant::now() < deadline, "not all ended: {listed}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The newest entries of the scope's named jobs.
+async fn logs(a: SocketAddr) -> Vec<Value> {
+    let r = Rest::new(a, None)
+        .call("GET", "/v1/logs?scope=s&tail=10000", &[], b"")
+        .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()["entries"].as_array().unwrap().clone()
+}
+
+/// The lines of job `name`, in the order given.
+fn lines<'a>(entries: &'a [Value], name: &str) -> Vec<&'a str> {
+    entries
+        .iter()
+        .filter(|e| e["type"] == "line" && e["job"] == name)
+        .map(|e| e["line"].as_str().unwrap())
+        .collect()
+}
+
+fn exit_of<'a>(entries: &'a [Value], name: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|e| e["type"] == "exited" && e["job"] == name)
+        .unwrap_or_else(|| panic!("no end of {name}"))
+}
+
+/// S6: what a stop ends is still read after it: every line and each job's end, the ledger's jobs listed
+/// ended (a held one, J6, too), and a name's next run numbered after them. Red on an execd that empties its
+/// ledger at a stop.
+#[tokio::test]
+async fn a_stops_jobs_and_their_output_are_read_after_it() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    start_named(a1, "a", "done", "echo 1; echo 2; echo 3; exit 4", false).await;
+    until(a1, "a", "ended").await;
+    start_named(
+        a1,
+        "b",
+        "web",
+        "echo 1; echo 2; echo 3; exec sleep 300",
+        false,
+    )
+    .await;
+    start_named(
+        a1,
+        "c",
+        "held",
+        "echo 1; echo 2; echo 3; exec sleep 300",
+        true,
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while [
+        lines(&logs(a1).await, "web"),
+        lines(&logs(a1).await, "held"),
+    ]
+    .iter()
+    .any(|l| l.len() < 3)
+    {
+        assert!(Instant::now() < deadline, "the jobs printed nothing");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    term(&mut first, Duration::from_secs(5));
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let entries = logs(a2).await;
+    for name in ["done", "web", "held"] {
+        assert_eq!(lines(&entries, name), ["1", "2", "3"], "{entries:?}");
+    }
+    assert!(!entries.iter().any(|e| e["type"] == "gap"), "{entries:?}");
+    assert_eq!(exit_of(&entries, "done")["code"], 4);
+    assert_eq!(exit_of(&entries, "web")["signal"], 15);
+    all_ended(a2).await;
+    assert_eq!(state_of(a2, "a").await.unwrap(), ("ended".into(), json!(4)));
+    assert_eq!(
+        state_of(a2, "b").await.unwrap(),
+        ("ended".into(), json!(143))
+    );
+    assert_eq!(state_of(a2, "c").await.unwrap().0, "ended");
+    start_named(a2, "d", "web", "true", false).await;
+    until(a2, "d", "ended").await;
+    let listed = job(a2, json!({"op":"list","scope":"s"})).await;
+    let run = |id: &str| {
+        listed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == id)
+            .unwrap()["run"]
+            .clone()
+    };
+    assert_eq!((run("b"), run("d")), (json!(1), json!(2)));
+}
+
+/// S6: a job a stop ended is never listed running by the next execd, with the status it left or without one: its
+/// first answer has the code, which does not change after, and its lines are read.
+#[tokio::test]
+async fn a_stopped_job_is_not_running_while_its_output_is_read() {
+    for status_left in [true, false] {
+        let state = tempfile::tempdir().unwrap();
+        let jobs = tempfile::tempdir().unwrap();
+        let s = state.path().join("ledger");
+        let settings = [
+            ("EXECD_STATE_DIR", s.to_str().unwrap()),
+            ("EXECD_JOBS_DIR", jobs.path().to_str().unwrap()),
+        ];
+        let mut first = Execd::start(&settings, &[]);
+        let a1 = SocketAddr::V4(first.addr);
+        for i in 0..2 {
+            let script = "echo 1; echo 2; exec sleep 300";
+            start_named(a1, &format!("j{i}"), &format!("n{i}"), script, false).await;
+        }
+        for name in ["n0", "n1"] {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while lines(&logs(a1).await, name) != ["1", "2"] {
+                assert!(Instant::now() < deadline, "{name} never printed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        term(&mut first, Duration::from_secs(10));
+        if !status_left {
+            let mut gone = 0;
+            for spools in std::fs::read_dir(jobs.path()).unwrap() {
+                for spool in std::fs::read_dir(spools.unwrap().path()).unwrap() {
+                    gone += u32::from(
+                        std::fs::remove_file(spool.unwrap().path().join("status")).is_ok(),
+                    );
+                }
+            }
+            assert_eq!(gone, 2, "the statuses the jobs left");
+        }
+        let second = Execd::start(&settings, &[]);
+        let a2 = SocketAddr::V4(second.addr);
+        // Without the status file, the job has what the stop saved in its row, or the lost status.
+        let may: &[i64] = if status_left { &[143] } else { &[143, -1] };
+        let mut first_said = Vec::new();
+        for i in 0..2 {
+            let (now, code) = state_of(a2, &format!("j{i}")).await.unwrap();
+            assert_ne!(now, "running", "status left: {status_left}");
+            let known = code.as_i64().is_some_and(|c| may.contains(&c));
+            assert!(known, "status left: {status_left}, {code}");
+            first_said.push((format!("j{i}"), code));
+        }
+        for row in all_ended(a2).await {
+            let said = first_said.iter().find(|(id, _)| row["id"] == id.as_str());
+            assert_eq!(Some(&row["code"]), said.map(|(_, c)| c), "{row}");
+        }
+        let entries = logs(a2).await;
+        for name in ["n0", "n1"] {
+            assert_eq!(lines(&entries, name), ["1", "2"], "{entries:?}");
+        }
+    }
+}
+
+/// S6 on a disk too slow for it: 64 jobs writing, every `fsync` slow. The stop is done inside the 5 s a
+/// sandbox's supervisor gives, and whatever it saved, the next execd lists every job ended (its status, or
+/// lost), none running, with its lines from the first one.
+#[tokio::test]
+async fn a_stop_on_a_slow_disk_ends_in_time_and_loses_no_job() {
+    const N: usize = 64;
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let points = Points::new();
+    let mut first = Execd::start(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    for i in 0..N {
+        let script = "i=0; while :; do i=$((i+1)); echo $i; sleep 0.1; done";
+        start_named(a1, &format!("j{i}"), &format!("n{i}"), script, false).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    points.slow("fsync", Duration::from_secs(20));
+    let took = term(&mut first, Duration::from_secs(5));
+    eprintln!("stop_of_{N}_jobs_on_a_slow_disk_ms={}", took.as_millis());
+    assert!(took < Duration::from_secs(5), "SIGKILLed: {took:?}");
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let rows = all_ended(a2).await;
+    assert_eq!(rows.len(), N, "{rows:?}");
+    let entries = logs(a2).await;
+    for i in 0..N {
+        let got = lines(&entries, &format!("n{i}"));
+        let want: Vec<String> = (1..=got.len()).map(|n| n.to_string()).collect();
+        assert!(!got.is_empty() && got == want, "n{i}: {got:?}");
+    }
+}
+
+/// S6, `SIGKILL` in the middle of the stop: the jobs are killed and execd is waiting for a disk that does not
+/// answer. The next start reads the ledger and lists every job, ended.
+#[tokio::test]
+async fn a_stop_cut_off_by_a_kill_leaves_no_job_running() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", s.to_str().unwrap())];
+    let points = Points::new();
+    let mut first = Execd::start(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    for i in 0..8 {
+        let name = format!("n{i}");
+        start_named(a1, &format!("j{i}"), &name, "echo 1; exec sleep 300", false).await;
+    }
+    points.slow("fsync", Duration::from_secs(20));
+    // After the kills (the jobs die at their SIGTERM), before the stop's deadline.
+    term(&mut first, Duration::from_secs(1));
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let rows = all_ended(a2).await;
+    assert_eq!(rows.len(), 8, "{rows:?}");
+}
+
+/// S6, a start held past its admission while execd is told to stop: its row is one the stop sees, so whatever
+/// becomes of it, no job runs after and the next execd adopts none.
+#[tokio::test]
+async fn a_start_under_way_at_a_stop_leaves_nothing_running() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [
+        ("EXECD_STATE_DIR", s.to_str().unwrap()),
+        ("EXECD_WORKER_THREADS", "4"),
+    ];
+    let points = Points::new();
+    let mut first = Execd::start(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    points.hold("start.reserved");
+    let body = json!({
+        "command": "sh", "args": ["-c", "sleep 61.5"],
+        "job": { "op": "start", "scope": "s", "id": "late", "hold": false },
+    });
+    tokio::spawn(async move { try_post(a1, &[], &body).await });
+    points.reached("start.reserved", 1).await;
+    let t = Instant::now();
+    signal_term(&first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    points.release("start.reserved");
+    assert!(exited(&mut first, t, Duration::from_secs(5)) < Duration::from_secs(5));
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    assert!(state_of(a2, "late").await.is_none_or(|j| j.0 == "ended"));
+    let left = std::process::Command::new("pgrep")
+        .args(["-f", "^sleep 61[.]5$"])
+        .status()
+        .unwrap();
+    assert!(!left.success(), "the start's process runs on");
+}
+
+/// S6, a job's cgroup that will not be removed and a `rmdir` that is slow to say so: the stop still ends by its
+/// deadline, the job recorded. Needs root for the cgroup (as `tests/job_fence.rs`). Red on a stop that waits for
+/// the removal without a bound.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_cgroup_that_stays() {
+    let state = tempfile::tempdir().unwrap();
+    let s = state.path().join("ledger");
+    let settings = [
+        ("EXECD_STATE_DIR", s.to_str().unwrap()),
+        ("EXECD_WORKER_THREADS", "4"),
+    ];
+    let points = Points::new();
+    let mut first = Execd::start_as_root(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    // A child cgroup of the job's own: its `rmdir` is refused for as long as the child is there.
+    let script =
+        "d=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); mkdir $d/x && echo $d; exec sleep 300";
+    start_named(a1, "j", "n", script, false).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let dir = loop {
+        if let Some(d) = lines(&logs(a1).await, "n").first() {
+            break d.to_string();
+        }
+        assert!(Instant::now() < deadline, "no cgroup: the job is unfenced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    points.slow("cgroup.rmdir", Duration::from_secs(1));
+    let took = term(&mut first, Duration::from_secs(8));
+    let _ = std::process::Command::new("sudo")
+        .args(["-n", "rmdir", &format!("{dir}/x"), &dir])
+        .status();
+    assert!(took < Duration::from_secs(5), "SIGKILLed: {took:?}");
+    // As root too: the ledger is root's.
+    let second = Execd::start_as_root(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    assert_eq!(
+        state_of(a2, "j").await.unwrap(),
+        ("ended".into(), json!(143))
     );
 }
 

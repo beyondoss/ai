@@ -171,6 +171,8 @@ async fn a_hung_read_stalls_no_one_else_and_sighup_ends_execd() {
 #[tokio::test]
 async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     let points = Points::new();
+    // Cold: what a finished program's segment has in the page cache would be read without a place.
+    points.fail("log.nowait", nix::libc::EAGAIN);
     points.set("read.places", 1);
     points.set("read.wait", 300);
     let execd = Execd::start(&[], &[points.env()]);
@@ -314,9 +316,9 @@ async fn read_all(a: SocketAddr, names: &[String]) {
     }
 }
 
-/// Descriptors, and the disk under them, do not grow with the programs: a finished one holds no segment however
-/// often it is read, running ones that are read hold a fixed number between them
-/// (`mut_log_held_unbounded` holds one for each), and none once they are over.
+/// Descriptors, and the disk under them, do not grow with the programs: however many are read, finished or
+/// running, the segments held between them are a fixed number (`mut_log_held_unbounded` holds one for each), and
+/// none once their jobs are removed.
 #[tokio::test]
 async fn segments_held_open_do_not_grow_with_the_programs() {
     let execd = Execd::start(&[], &[]);
@@ -331,12 +333,18 @@ async fn segments_held_open_do_not_grow_with_the_programs() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     read_all(a, &finished).await;
-    assert_eq!(segments(execd.pid()), 0, "finished programs hold segments");
+    assert!(
+        segments(execd.pid()) <= 16,
+        "each finished program holds a segment"
+    );
     let tail = Rest::new(a, None)
         .call("GET", "/v1/logs?scope=s&tail=200", &[], b"")
         .await;
     assert_eq!(tail.status, 200);
-    assert_eq!(segments(execd.pid()), 0, "a request leaves segments held");
+    assert!(
+        segments(execd.pid()) <= 16,
+        "a request holds past the bound"
+    );
 
     let running: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
     for name in &running {
@@ -363,7 +371,13 @@ async fn segments_held_open_do_not_grow_with_the_programs() {
     for name in &running {
         ended(a, name).await;
     }
-    assert_eq!(segments(execd.pid()), 0, "ended programs hold segments");
+    assert!(
+        segments(execd.pid()) <= 16,
+        "ended programs hold past the bound"
+    );
+    let all: Vec<String> = finished.into_iter().chain(running).collect();
+    job_op(a, json!({ "op": "remove", "scope": "s", "ids": all })).await;
+    assert_eq!(segments(execd.pid()), 0, "removed jobs hold segments");
 }
 
 /// A follower's look the disk does not answer holds one of the looks' places, never a reader's last one.
@@ -484,4 +498,35 @@ async fn a_refused_read_on_the_runtime_is_an_error() {
     points.fail("log.nowait", nix::libc::EIO);
     let r = get().await;
     assert_eq!(r.status, 500, "{}", r.json());
+}
+
+/// What a finished program printed, read again, is read from the segments the last read held: nothing is listed
+/// or opened, so no thread is taken. It holds them until the job is removed.
+#[tokio::test]
+async fn a_finished_programs_output_read_again_lists_and_opens_nothing() {
+    let points = Points::new();
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    printed(a, "big", 6 << 10).await;
+    let rest = Rest::new(a, None);
+    let first = rest
+        .call("GET", "/v1/logs?scope=s&job=big&limit=100", &[], b"")
+        .await
+        .json();
+    let cursor = first["cursor"].as_str().unwrap();
+    for read in [
+        "/v1/logs?scope=s&job=big&tail=100".to_owned(),
+        format!("/v1/logs?scope=s&job=big&limit=100&cursor={cursor}"),
+        "/v1/jobs/big/output?scope=s&offset=3000000&max=4096".to_owned(),
+    ] {
+        let once = rest.call("GET", &read, &[], b"").await;
+        assert_eq!(once.status, 200, "{read}");
+        let did = || (points.count("log.list"), points.count("log.open"));
+        let before = did();
+        let again = rest.call("GET", &read, &[], b"").await;
+        assert_eq!(again.body, once.body, "{read}");
+        assert_eq!(did(), before, "{read}: listed or opened again");
+    }
+    job_op(a, json!({ "op": "remove", "scope": "s", "ids": ["big"] })).await;
+    assert_eq!(segments(execd.pid()), 0, "a removed job holds a segment");
 }

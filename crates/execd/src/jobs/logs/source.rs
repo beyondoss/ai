@@ -153,6 +153,10 @@ pub(super) struct Src {
     pub(super) exited: bool,
     /// The job has ended and every byte of its output is read.
     pub(super) fin: Option<Fin>,
+    /// The job was over when this reader looked at it: when found, or when a tail took its end.
+    pub(super) over: bool,
+    /// When its output was last read, as a tail that took its end saw it.
+    pub(super) last_ns: u64,
     pub(super) bound: Bound,
     /// Nothing more to read until the job changes.
     pub(super) dry: bool,
@@ -228,6 +232,8 @@ impl Src {
             started: false,
             exited: false,
             fin: None,
+            over: false,
+            last_ns: 0,
             bound: Bound::Read(started_key(born)),
             dry: false,
             gave: false,
@@ -301,6 +307,16 @@ impl Src {
             .into_iter()
             .flatten()
             .min_by_key(|&k| Ranked(k, ()))
+    }
+
+    /// Whether a cursor may say nothing of this run and have it read on by the mark: only on what this reader saw
+    /// of it, never on what the job is by now. `next`: [`Src::to_give`]. A run it found running is not over until
+    /// it has read its end, whatever has happened since; and "nothing to give" is believed only of a run whose end
+    /// it read or gave: one found with no more for now may have written since, at times behind the mark.
+    pub(super) fn sealed(&self, next: Option<Key>) -> bool {
+        let ended = self.fin.is_some() || self.exited || (self.over && next.is_some());
+        // An untold gap is a place only the run's offsets keep.
+        ended && self.gap_from.is_none() && self.gaps.is_empty()
     }
 
     /// The first line held for context that may yet be given.
