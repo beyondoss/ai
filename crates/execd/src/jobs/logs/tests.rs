@@ -707,6 +707,7 @@ async fn a_run_read_again_by_the_mark_is_never_named_behind_what_was_given() {
         stream: [true, true],
         query: None,
         context: 0,
+        counted: false,
     };
     let mut cursor = to_token(&CursorDoc {
         v: 4,
