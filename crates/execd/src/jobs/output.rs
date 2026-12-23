@@ -528,17 +528,18 @@ async fn ask<T: Send + 'static>(
     .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
-/// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
-pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<[bool; 2]> {
+/// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line; `None`: that byte
+/// is gone ([`crate::log::read::Log::line_starts`]).
+pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<Option<[bool; 2]>> {
     if let Some(starts) = out.log().and_then(|at| starts_held(&at, off)) {
-        return Some((out, Ok(starts)));
+        return Some((out, Ok(Some(starts))));
     }
     let (out, answer) = ask(out, None, move |log, at| {
         let near = locked(&at.warm).near(off);
         log.line_starts_near(off, near)
     })
     .await?;
-    Some((out, answer.map(|a| a.unwrap_or([true; 2]))))
+    Some((out, answer.map(|a| a.unwrap_or(Some([true; 2])))))
 }
 
 /// [`line_starts`] on the runtime, from the segment held: only from a record kept in that segment, and only
@@ -555,7 +556,7 @@ fn starts_held(at: &LogAt, off: u64) -> Option<[bool; 2]> {
     };
     HERE.with(|reader| {
         let mut reader = reader.try_borrow_mut().ok()?;
-        reader.held(&held).line_starts_near(off, Some(near)).ok()
+        reader.held(&held).line_starts_near(off, Some(near)).ok()?
     })
 }
 

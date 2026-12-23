@@ -669,8 +669,9 @@ impl Log<'_> {
     }
 
     /// For each stream, whether its first byte at or after `off` starts a line: what the header of the segment
-    /// `off` is in says, and the records of it before `off`.
-    pub fn line_starts(&mut self, off: u64) -> io::Result<[bool; 2]> {
+    /// `off` is in says, and the records of it before `off`. `None`: the byte at `off` is gone, and nothing
+    /// left says.
+    pub fn line_starts(&mut self, off: u64) -> io::Result<Option<[bool; 2]>> {
         self.line_starts_near(off, None)
     }
 
@@ -679,35 +680,33 @@ impl Log<'_> {
         &mut self,
         off: u64,
         near: Option<Hint>,
-    ) -> io::Result<[bool; 2]> {
+    ) -> io::Result<Option<[bool; 2]>> {
         let Some((lo, hi)) = self.range else {
-            return Ok([true; 2]);
+            return Ok(Some([true; 2]));
         };
-        if let Some(h) = near.filter(|h| h.off <= off && (lo..=hi).contains(&h.number)) {
-            let held = self.newest.as_ref().is_some_and(|n| n.0 == h.number);
-            if held
-                || self
-                    .dir
-                    .as_ref()
-                    .map(|d| d.open(h.number))
-                    .transpose()?
-                    .flatten()
-                    .is_some()
-            {
-                return self.walk_line_starts(h.number, hi, h.mid, Place::seeded(h.off, h), off);
-            }
+        if let Some(h) = near.filter(|h| h.off <= off && (lo..=hi).contains(&h.number))
+            && self.there(h.number)?
+        {
+            return self.walk_line_starts(h.number, hi, h.mid, Place::seeded(h.off, h), off);
         }
         let number = self.last_before(lo, hi, |h| h.off <= off);
-        let Some(head) = self
-            .dir
-            .as_ref()
-            .map(|d| d.head(number))
-            .transpose()?
-            .flatten()
-        else {
-            return Ok([false; 2]);
-        };
-        self.walk_line_starts(number, hi, head.mid, head.off.into(), off)
+        let head = self.dir.as_ref().map(|d| d.head(number)).transpose()?;
+        match head.flatten() {
+            // Retention took the segment `off` was in: the oldest left speaks of a later byte.
+            Some(head) if head.off > off => Ok(None),
+            Some(head) => self.walk_line_starts(number, hi, head.mid, head.off.into(), off),
+            // Deleted since the listing, or one that says nothing: no line is known to start here.
+            None => Ok(self.there(number)?.then_some([false; 2])),
+        }
+    }
+
+    /// Whether segment `number` can still be read: held, or not deleted.
+    fn there(&self, number: u64) -> io::Result<bool> {
+        if self.newest.as_ref().is_some_and(|n| n.0 == number) {
+            return Ok(true);
+        }
+        let open = self.dir.as_ref().map(|d| d.open(number)).transpose()?;
+        Ok(open.flatten().is_some())
     }
 
     fn walk_line_starts(
@@ -717,7 +716,8 @@ impl Log<'_> {
         mut mid: [bool; 2],
         from: Place,
         off: u64,
-    ) -> io::Result<[bool; 2]> {
+    ) -> io::Result<Option<[bool; 2]>> {
+        let mut reached = from.off;
         let mut read = self.cursor(number, hi, from);
         while let Some(item) = read.next()? {
             let Item::Data {
@@ -730,12 +730,18 @@ impl Log<'_> {
                 break;
             };
             let before = usize::try_from(off.saturating_sub(at)).unwrap_or(usize::MAX);
-            let Some(last) = bytes[..bytes.len().min(before)].last() else {
+            let before = &bytes[..bytes.len().min(before)];
+            let Some(last) = before.last() else {
                 break;
             };
             mid[stream as usize] = *last != b'\n';
+            reached = at + before.len() as u64;
         }
-        Ok(mid.map(|m| !m))
+        // Short of `off` for a segment retention took under the walk, unless the output just ends there.
+        if reached < off && !self.there(number)? {
+            return Ok(None);
+        }
+        Ok(Some(mid.map(|m| !m)))
     }
 
     /// The offset of the first byte a read from 0 gives; `None` when it gives none.

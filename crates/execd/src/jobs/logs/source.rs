@@ -581,7 +581,14 @@ impl Src {
         };
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
-            Cursor::Gap { next, .. } => out = self.lapped(w, out, next).await?,
+            Cursor::Gap { next, .. } => {
+                let (held, told) = self.lapped(w, out, next).await?;
+                // Gone too by now: the next round sees where the output begins.
+                if !told {
+                    return Ok(true);
+                }
+                out = held;
+            }
             // A cursor past the end was refused at the open; the output never shrinks, so this is a job that restarted
             // from nothing. Begin at what it has.
             Cursor::Ahead => self.rewind(base, line_key(&self.marks, self.born, base).time),
@@ -594,7 +601,11 @@ impl Src {
             progressed = true;
             // What was there is gone, from here or a hole further on.
             if window.from > self.at {
-                out = self.lapped(w, out, window.from).await?;
+                let (held, told) = self.lapped(w, out, window.from).await?;
+                if !told {
+                    return Ok(true);
+                }
+                out = held;
             }
             if window.data.is_empty() {
                 out
@@ -664,14 +675,17 @@ impl Src {
         }
     }
 
-    /// Bytes this reader had not read are gone, and the output goes on at `next`.
-    async fn lapped(&mut self, w: &Want, out: Guard, next: u64) -> Result<Guard, String> {
+    /// Bytes this reader had not read are gone, and the output goes on at `next`. `false`: `next` is gone as
+    /// well, so where a line starts there is not known and nothing was done: read again.
+    async fn lapped(&mut self, w: &Want, out: Guard, next: u64) -> Result<(Guard, bool), String> {
         let Some((out, starts)) = output::line_starts(out, next).await else {
             return Err(self.unread());
         };
         let starts = starts.map_err(|_| self.unread())?;
-        self.evict(w, next, starts);
-        Ok(out)
+        if let Some(starts) = starts {
+            self.evict(w, next, starts);
+        }
+        Ok((out, starts.is_some()))
     }
 
     /// The read that could not be made, logged, as the answer's error says it.
@@ -770,7 +784,10 @@ impl Src {
             let Some((out, starts)) = output::line_starts(out, lo).await else {
                 return Err(self.unread());
             };
-            let starts = starts.map_err(|_| self.unread())?;
+            // Gone since it was read: read from the start, where a dropped byte is a gap.
+            let Some(starts) = starts.map_err(|_| self.unread())? else {
+                return Ok(());
+            };
             for (s, (from, done)) in from.iter_mut().zip(&mut done).enumerate() {
                 if *done {
                     continue;

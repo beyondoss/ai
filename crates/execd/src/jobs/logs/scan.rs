@@ -237,7 +237,11 @@ pub(super) async fn window(
                     .await
                     .ok_or_else(|| src.unread())?;
                 out = guard;
-                starts = known.map_err(|_| src.unread())?;
+                // Gone since: the run is read from its start, which tells the gap.
+                let Some(known) = known.map_err(|_| src.unread())? else {
+                    return Ok(None);
+                };
+                starts = known;
             }
             skip = starts.map(|s| !s);
             marks = Marks::default();
@@ -287,7 +291,9 @@ pub(super) async fn window(
                 .await
                 .ok_or_else(|| src.unread())?;
             out = guard;
-            let at_end = at_end.map_err(|_| src.unread())?;
+            let Some(at_end) = at_end.map_err(|_| src.unread())? else {
+                return Ok(None);
+            };
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
                     // What is not given is read on from its first byte.
