@@ -1,0 +1,456 @@
+//! The merge: the jobs of a read, and their entries written in order.
+
+use super::super::*;
+use super::cursor::{
+    CUT_ERR, CUT_OUT, EXIT_GIVEN, Given, Named, OWED, SHORT_ERR, SHORT_OUT, query_hash,
+};
+use super::frames::{EventFrame, line_tail, write_line};
+use super::lines::{ERR, OUT};
+use super::order::{Ranked, Span, ZERO, exit_key, started_key};
+use super::select::Want;
+use super::source::{Fin, Src, Step};
+use super::turn;
+use execd_jobs::logs::{
+    INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
+    vanished_owes,
+};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet};
+use std::time::Instant;
+
+/// A batch of frames is handed to the connection once it is this big (and ends with a cursor frame).
+pub(super) const BATCH: usize = 32 * 1024;
+
+/// A query in progress.
+pub(super) struct Reader {
+    pub(super) ctx: Arc<Ctx>,
+    /// `Some`: this scope's jobs; `None`: every scope's (`all_scopes`, granted).
+    pub(super) scope: Option<String>,
+    /// Every entry says its job's mark: the library's read, never the op's.
+    pub(super) marks: bool,
+    pub(super) want: Want,
+    /// [`query_hash`] of this read, as its cursors carry it.
+    pub(super) query: u64,
+    pub(super) limit: Option<u64>,
+    pub(super) sent: u64,
+    /// The newest lines asked for, until they are found.
+    pub(super) tail: Option<u64>,
+    /// A tail's entries are still being written: no cursor frame until they all are.
+    pub(super) tailing: bool,
+    /// `since` and `until` as resolved, carried by the cursor and `before`.
+    pub(super) times: [u64; 2],
+    pub(super) span: Span,
+    /// This read is a page back, ending here. Whole, it ends with its `before` and gives no cursor.
+    pub(super) page: Option<Key>,
+    /// A tail that has older lines: the key the page before it ends at, until its token is made.
+    pub(super) place: Option<Key>,
+    /// The runs still writing at the first answer, which `before` hands from page to page.
+    pub(super) cuts: Vec<[u64; 3]>,
+    /// A follow of a range whose end has passed: the next cursor frame is the last.
+    pub(super) end: bool,
+    /// What the next frame says of what is older: a token, or that nothing is.
+    pub(super) before: Option<Option<String>>,
+    /// A tail cut by its byte cap: the next frame says `more`.
+    pub(super) cut: bool,
+    /// Runs the cursor names that are gone and not yet told.
+    pub(super) vanished: Vec<Named>,
+    pub(super) srcs: Vec<Src>,
+    /// Each job's next entry.
+    pub(super) heap: BinaryHeap<Reverse<Ranked<usize>>>,
+    pub(super) cin: Given,
+    /// Every entry at or before this key was given (but for the runs the cursor names).
+    pub(super) mark: Key,
+    /// The greatest stamp among the runs found.
+    pub(super) seen: u64,
+    /// The runs found, those with nothing left to give among them.
+    pub(super) known: HashSet<u64>,
+    /// Something was written since the last cursor frame.
+    pub(super) dirty: bool,
+    /// When this answer began, how long a search may read, and whether it has given an entry since.
+    pub(super) since: Instant,
+    pub(super) budget: std::time::Duration,
+    pub(super) moved: bool,
+    /// A search's turn, while it reads.
+    pub(super) turn: Option<turn::Turn>,
+    /// The text of the last time written.
+    pub(super) tbuf: (u64, String),
+}
+
+pub(super) enum Round {
+    /// A batch is full: send it and ask again.
+    Full,
+    /// Everything read so far is delivered.
+    Drained,
+    /// The limit was reached.
+    Limit,
+    /// Output was read with the search's time budget spent: the answer may end here.
+    Spent,
+}
+
+impl Reader {
+    pub(super) fn new(
+        ctx: Arc<Ctx>,
+        scope: Option<String>,
+        want: Want,
+        limit: Option<u64>,
+        tail: Option<u64>,
+        cin: Given,
+    ) -> Self {
+        Self {
+            query: query_hash(scope.as_deref(), &want),
+            ctx,
+            scope,
+            marks: false,
+            want,
+            limit,
+            sent: 0,
+            tail,
+            tailing: false,
+            times: [0, u64::MAX],
+            span: Span::default(),
+            page: None,
+            // An answer that began without a cursor says where it can be scrolled back from.
+            before: cin.mark.is_none().then_some(None),
+            cut: false,
+            vanished: Vec::new(),
+            place: None,
+            cuts: Vec::new(),
+            end: false,
+            srcs: Vec::new(),
+            heap: BinaryHeap::new(),
+            mark: cin.mark.unwrap_or(ZERO),
+            seen: cin.seen,
+            cin,
+            known: HashSet::new(),
+            dirty: false,
+            since: Instant::now(),
+            budget: turn::budget(),
+            moved: false,
+            turn: None,
+            tbuf: (0, String::new()),
+        }
+    }
+
+    /// Read only the range `times` and, for a page back, what is before `before`.
+    pub(super) fn bounded(mut self, times: [u64; 2], before: Option<Key>) -> Self {
+        self.times = times;
+        self.span = Span::new(times);
+        self.page = before.or(self.cin.page);
+        self.mark = self.cin.mark.unwrap_or(self.span.floor);
+        self
+    }
+
+    /// Look for jobs of the query that the reader does not have yet, and queue every job's next entry. `Err`: a
+    /// cursor past a job's end.
+    pub(super) fn discover(&mut self) -> Result<(), String> {
+        let cells = match &self.scope {
+            Some(s) if !cfg!(feature = "mut_logs_ignores_scope") => {
+                locked(&self.ctx.jobs.map).in_scope(s, Pick::All)
+            }
+            _ => locked(&self.ctx.jobs.map).all(),
+        };
+        let was = self.cin.mark.unwrap_or(ZERO);
+        // The cursor's runs that are there; the rest of them are gone.
+        let mut there = HashSet::new();
+        for ((scope, id), cell) in cells {
+            let mut j = locked(&cell);
+            if j.removed {
+                continue;
+            }
+            there.insert(j.born);
+            if self.known.contains(&j.born) {
+                continue;
+            }
+            let name = match &j.name {
+                Some(n) => n.clone(),
+                None if !cfg!(feature = "mut_logs_hides_unnamed") => id,
+                None => continue,
+            };
+            if (!self.want.names.is_empty() && !self.want.names.contains(&name))
+                || self.want.run.is_some_and(|r| r != j.run)
+            {
+                continue;
+            }
+            j.stamp_end();
+            let born = j.born;
+            let mut src = Src::new(cell.clone(), born, scope, name.clone(), j.run);
+            src.mark = self.marks.then(|| j.mark.clone());
+            src.span = self.span;
+            src.page = self.page;
+            if let Some(&[_, out, err]) = self.cuts.iter().find(|c| c[0] == born) {
+                src.cut_at = [out, err];
+            }
+            src.tail = line_tail(
+                src.mark.as_deref(),
+                self.scope.is_none().then_some(src.scope.as_str()),
+            );
+            self.known.insert(born);
+            self.seen = self.seen.max(born);
+            match self.cin.open.get(&born).map(|at| &at.0) {
+                Some(e) if e.len() >= 4 => {
+                    src.started = true;
+                    src.gave = true;
+                    src.below = [e[2], e[3]];
+                    src.frag = src.below;
+                    let flags = e.get(4).copied().unwrap_or(0);
+                    src.skip = [CUT_OUT, CUT_ERR].map(|bit| flags & bit != 0);
+                    src.exited = flags & EXIT_GIVEN != 0;
+                    src.ctx.cut = [SHORT_OUT, SHORT_ERR].map(|bit| flags & bit != 0);
+                    src.ctx.owed = OWED.map(|at| (flags >> at & 0xff).min(self.want.context));
+                    src.ctx.quiet = [5, 6].map(|i| e.get(i).copied().unwrap_or(0));
+                    for s in 0..2 {
+                        if self.want.stream[s] && src.below[s] > j.out_end {
+                            return Err(format!(
+                                "the cursor is past the end of job {name} run {}: it is not a position of this job",
+                                j.run
+                            ));
+                        }
+                    }
+                }
+                Some(_) => {}
+                // Not named and not new: what is at or before the mark was given.
+                None if by_mark(born, self.cin.seen, !j.times_lost) => {
+                    if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
+                        continue;
+                    }
+                    src.started = given(&src.bound, &was);
+                    src.gave = src.started;
+                    src.after = Some(was);
+                    let past = Key {
+                        rank: was.rank.saturating_add(1),
+                        ..was
+                    };
+                    src.bound = mark_advance(src.bound, past);
+                }
+                None => {}
+            }
+            // An entry before the range is not this read's.
+            src.started |= given(&started_key(born), &self.span.floor);
+            src.exited |= j.k.ended() && given(&exit_key(born, j.end_ns), &self.span.floor);
+            if self.times[0] > 0 && src.below == [0; 2] && src.skip == [false; 2] {
+                src.seek = Some(self.times[0]);
+            }
+            src.at = (0..2)
+                .filter(|&s| self.want.stream[s])
+                .map(|s| src.below[s])
+                .min()
+                .unwrap_or(0);
+            src.from = [OUT, ERR].map(|s| src.pos(&self.want, s));
+            drop(j);
+            self.srcs.push(src);
+        }
+        // What the cursor names and is no longer here (taken, so it is found once).
+        // Once: a run this reader has found and then loses is told by its own reader.
+        for (born, at) in std::mem::take(&mut self.cin.open) {
+            let given = at.0.get(4).is_some_and(|f| f & EXIT_GIVEN != 0);
+            if !there.contains(&born) && !self.known.contains(&born) && vanished_owes(given) {
+                self.vanished.push(at);
+            } else {
+                self.cin.open.insert(born, at);
+            }
+        }
+        self.vanished.sort_by_key(|at| Reverse(at.0[0]));
+        self.queue();
+        Ok(())
+    }
+
+    pub(super) fn queue(&mut self) {
+        self.heap.clear();
+        for (i, s) in self.srcs.iter_mut().enumerate() {
+            s.dry = false;
+            if let Some((k, _)) = s.next() {
+                self.heap.push(Reverse(Ranked(k, i)));
+            }
+        }
+    }
+
+    /// Keep the runs that hold output within [`execd_jobs::logs::LOADED_MAX`] before `keep` is read: the ones
+    /// whose next entry is furthest off let go of theirs.
+    pub(super) fn make_room(&mut self, keep: usize) {
+        if self.srcs[keep].loaded() {
+            return;
+        }
+        let mut loaded: Vec<(Ranked<usize>, usize)> = self
+            .srcs
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != keep && s.loaded())
+            .map(|(i, s)| (Ranked(s.next().map_or(s.bound, |n| n.0), i), i))
+            .collect();
+        if !over_budget(loaded.len()) {
+            return;
+        }
+        loaded.sort_by_key(|&(r, _)| r);
+        while over_budget(loaded.len()) {
+            let Some((_, i)) = loaded.pop() else { break };
+            self.srcs[i].release(&self.want);
+        }
+    }
+
+    pub(super) fn event(
+        &mut self,
+        out: &mut Vec<u8>,
+        i: usize,
+        r#type: &'static str,
+        key: Key,
+        fin: Option<Fin>,
+        bytes: Option<u64>,
+    ) {
+        let src = &self.srcs[i];
+        let f = EventFrame {
+            r#type,
+            t: times::rfc3339(key.time),
+            job: &src.job,
+            run: src.run,
+            code: fin.map(|f| f.code.unwrap_or(-1)),
+            signal: fin.and_then(|f| f.signal),
+            bytes,
+            mark: src.mark.as_deref(),
+            scope: self.scope.is_none().then_some(src.scope.as_str()),
+        };
+        let _ = serde_json::to_writer(&mut *out, &f);
+        out.push(b'\n');
+    }
+
+    /// A run that is gone, told once: a `gap` with no size, timed where the reader was.
+    pub(super) fn vanished_event(&mut self, out: &mut Vec<u8>, at: &Named) {
+        let Named(n, job, mark, scope) = at;
+        let f = EventFrame {
+            r#type: "gap",
+            t: times::rfc3339(item_time(self.mark.time, n[0])),
+            job,
+            run: n[1],
+            code: None,
+            signal: None,
+            bytes: None,
+            mark: (!mark.is_empty()).then_some(mark.as_str()),
+            scope: (!scope.is_empty()).then_some(scope.as_str()),
+        };
+        let _ = serde_json::to_writer(&mut *out, &f);
+        out.push(b'\n');
+        self.dirty = true;
+    }
+
+    /// Write the jobs' entries into `out` in order, until it is a batch, the jobs are drained, or the limit.
+    pub(super) async fn round(&mut self, out: &mut Vec<u8>) -> Round {
+        while let Some(at) = self.vanished.pop() {
+            self.vanished_event(out, &at);
+            if out.len() >= BATCH {
+                return Round::Full;
+            }
+        }
+        while let Some(Reverse(Ranked(queued, i))) = self.heap.pop() {
+            let Some((key, step)) = self.srcs[i].next() else {
+                continue;
+            };
+            if merge_lt(&queued, &key) {
+                self.heap.push(Reverse(Ranked(key, i)));
+                continue;
+            }
+            // Nothing from here on is before the end.
+            if self.span.ceil.is_some_and(|c| !merge_lt(&key, &c)) && !matches!(step, Step::Lost) {
+                self.heap.push(Reverse(Ranked(key, i)));
+                return Round::Drained;
+            }
+            // Past a page's end only the context owed to its matches is given.
+            if self.page.is_some_and(|p| !merge_lt(&key, &p))
+                && !matches!(step, Step::Line(_) | Step::Lost)
+                && !(matches!(step, Step::Load) && self.srcs[i].ctx.owed != [0; 2])
+            {
+                continue;
+            }
+            match step {
+                Step::Load => {
+                    self.make_room(i);
+                    if !self.srcs[i].fill(&self.want).await {
+                        self.srcs[i].dry = true;
+                    }
+                    // A read that matches nothing writes nothing, so nothing else lets other tasks run.
+                    tokio::task::yield_now().await;
+                }
+                Step::Started => {
+                    self.srcs[i].started = true;
+                    self.event(out, i, "started", key, None, None);
+                }
+                Step::Lost => {
+                    self.srcs[i].owes = false;
+                    self.event(out, i, "gap", key, None, None);
+                }
+                Step::Gap => {
+                    let bytes = self.srcs[i].gaps.pop_front().and_then(|g| g.1);
+                    self.event(out, i, "gap", key, None, bytes);
+                }
+                Step::Exited => {
+                    let fin = self.srcs[i].fin;
+                    self.srcs[i].exited = true;
+                    self.event(out, i, "exited", key, fin, None);
+                }
+                Step::Line(stream) => {
+                    let src = &mut self.srcs[i];
+                    if let Some(l) = src.ready[stream].pop_front() {
+                        // Lines of one read share its time: the text is made once for a run of them.
+                        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
+                            self.tbuf = (l.ns, times::rfc3339(l.ns));
+                        }
+                        write_line(out, &self.tbuf.1, &src.head[l.stream], &l, Some(&src.tail));
+                        self.sent += 1;
+                    }
+                }
+            }
+            if !matches!(step, Step::Load) {
+                self.srcs[i].gave = true;
+                self.mark = mark_advance(self.mark, key);
+                self.dirty = true;
+                self.moved = true;
+            }
+            if let Some((k, _)) = self.srcs[i].next() {
+                self.heap.push(Reverse(Ranked(k, i)));
+            }
+            if matches!(step, Step::Load) && !self.tailing && self.spent() {
+                return Round::Spent;
+            }
+            if self.limit.is_some_and(|n| self.sent >= n) {
+                return Round::Limit;
+            }
+            if out.len() >= BATCH {
+                return Round::Full;
+            }
+        }
+        Round::Drained
+    }
+
+    pub(super) fn spent(&self) -> bool {
+        self.want.query.is_some() && self.since.elapsed() >= self.budget
+    }
+
+    /// The range's end has passed: wait out any batch now being written, whose bytes may be timed before it.
+    pub(super) async fn settle(&self) {
+        for s in &self.srcs {
+            let output = locked(&s.cell).output.clone();
+            drop(output.lock().await);
+        }
+    }
+
+    /// Nothing of the range is still to come: no line that began inside it is still open.
+    pub(super) fn all_given(&self) -> bool {
+        self.srcs
+            .iter()
+            .all(|s| s.gone || s.fin.is_some() || s.late().is_none())
+    }
+
+    /// How long until the range's end has passed, and every read timed before it is made.
+    pub(super) fn until_over(&self) -> Option<Duration> {
+        (self.times[1] < u64::MAX).then(|| {
+            let at = self.times[1].saturating_add(INDEX_GAP_NS);
+            Duration::from_nanos(at.saturating_sub(times::now_ns()))
+        })
+    }
+
+    /// The end of a tail's one batch: from here it reads as any other.
+    pub(super) fn tail_done(&mut self) {
+        self.tailing = false;
+        for s in &mut self.srcs {
+            s.until = u64::MAX;
+        }
+    }
+}

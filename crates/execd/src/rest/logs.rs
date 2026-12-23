@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use super::jobs::{Answer, answer, bare, json_ok, rpc};
 use super::{ApiError, Call, Op, Query};
 use crate::http::{Body, Request, Resp};
-use crate::jobs::logs::search;
+use crate::jobs::logs::turn;
 
 /// Lines of a read that names no place to read from.
 const DEFAULT_TAIL: u64 = 100;
@@ -325,7 +325,7 @@ impl Stream {
 /// An `error` frame's sentence, and whether it is that another search holds the turn.
 fn error(frame: &Value) -> Option<(&str, bool)> {
     let why = frame.get("error").and_then(Value::as_str)?;
-    let busy = frame.get("code").and_then(Value::as_str) == Some(search::BUSY);
+    let busy = frame.get("code").and_then(Value::as_str) == Some(turn::BUSY);
     Some((why, busy))
 }
 
@@ -359,7 +359,7 @@ async fn read(resp: Resp, asked: Asked<'_>) -> Result<Document, ApiError> {
             }
             // With nothing to give, say why; else give what was read, and that there is more.
             if done.entries.is_empty() && before.is_null() {
-                return Err(ApiError::new(503, search::BUSY, why).retry_after(1));
+                return Err(ApiError::new(503, turn::BUSY, why).retry_after(1));
             }
             more = true;
             break;

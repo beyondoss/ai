@@ -145,7 +145,14 @@ fn production_calls_the_log_kernels() {
     for needle in ["kernel::logs::name_start(", "kernel::logs::retain_admit("] {
         assert!(jobs.contains(needle), "jobs.rs no longer calls {needle}");
     }
-    let reader = read("execd/src/jobs/logs.rs");
+    // The reader is `jobs/logs.rs` and the modules under it, its tests apart.
+    let mut reader = read("execd/src/jobs/logs.rs");
+    for e in std::fs::read_dir(crates().join("execd/src/jobs/logs")).unwrap() {
+        let p = e.unwrap().path();
+        if p.file_name().and_then(|n| n.to_str()) != Some("tests.rs") {
+            reader += &std::fs::read_to_string(p).unwrap();
+        }
+    }
     for needle in [
         "item_time(",
         "given(",
@@ -160,7 +167,7 @@ fn production_calls_the_log_kernels() {
     ] {
         assert!(
             reader.contains(needle),
-            "jobs/logs.rs no longer calls {needle}"
+            "the reader no longer calls {needle}"
         );
     }
     assert!(jobs.contains("kernel::logs::log_stamp("));
