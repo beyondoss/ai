@@ -992,7 +992,7 @@ fn limited(op: u8, limit: u64, mark: &str) -> Vec<u8> {
 
 /// Unix microseconds.
 fn now_us() -> u64 {
-    crate::times::now_ns() / 1_000
+    crate::stamp::now_ns() / 1_000
 }
 
 /// A message with two numbers between its byte and its mark (`X`, `E`).
@@ -1275,10 +1275,6 @@ impl Keeper {
     }
 
     /// Keep `limit` bytes of the job `mark` from now on.
-    #[allow(
-        dead_code,
-        reason = "jobs.rs sends it once it keeps no store of its own"
-    )]
     pub async fn set_limit(&self, mark: &str, limit: u64) -> io::Result<()> {
         self.send(&limited(b'L', limit, mark), &[]).await
     }
@@ -1462,6 +1458,33 @@ pub(crate) fn ask_foreign(
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Heard::Silent,
         Err(_) => Heard::Gone,
     }
+}
+
+/// Tell a keeper this execd did not start to keep `limit` bytes of `mark`, and wait until it has read that.
+/// `false`: it did not say so within `wait`.
+pub(crate) fn tell_foreign(
+    base: &OwnedFd,
+    name: &str,
+    mark: &str,
+    limit: u64,
+    wait: Duration,
+) -> bool {
+    use rustix::net::sockopt::{Timeout, set_socket_timeout};
+    let told = || -> io::Result<bool> {
+        let sock = seqpacket()?;
+        set_socket_timeout(&sock, Timeout::Send, Some(wait))?;
+        set_socket_timeout(&sock, Timeout::Recv, Some(wait))?;
+        rustix::net::connect(&sock, &address(base.as_fd(), name)?)?;
+        if !admitted(sock.as_fd()) {
+            return Ok(false);
+        }
+        send(sock.as_fd(), &limited(b'L', limit, mark), &[])?;
+        let mut ask = vec![b'S'];
+        ask.extend_from_slice(mark.as_bytes());
+        send(sock.as_fd(), &ask, &[])?;
+        Ok(recv(sock.as_fd(), &mut [0u8; 256])?.is_some())
+    };
+    told().unwrap_or(false)
 }
 
 /// Whether the job lost output, from what its keeper said to `S` or `C`; `None`: nothing is known yet.

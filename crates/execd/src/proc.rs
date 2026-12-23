@@ -1002,7 +1002,7 @@ pub(crate) enum Waiter {
 
 impl Waiter {
     /// Create one before the first check, so a change that races the check is kept.
-    pub fn new(hub: &Arc<crate::tail::Hub>, mark: &str) -> Self {
+    pub fn new(hub: &Arc<crate::watch::Hub>, mark: &str) -> Self {
         match fence::of(mark) {
             Some(f) => Self::Cgroup(fence::Watch::new(hub, f)),
             None => Self::Children(ChildEvents::new()),

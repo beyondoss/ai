@@ -156,9 +156,10 @@ pub(crate) struct Entry {
     /// token are written nowhere, so a restart can only say the target is gone.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notify: bool,
-    /// Bytes at the end of the output that could not be read from the spool; 0 for none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub lost: u64,
+    /// Where an ended job's output ends, what was lost of it included: its log says where it has got to, and
+    /// past that is a gap. `None`: not ended, or its end not saved yet, and the log and its keeper say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
     /// A stop of it was accepted (`State::stop_owed`): a restart that finds its group alive carries it out.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stop: bool,
@@ -375,7 +376,7 @@ impl Entry {
         pipes: Option<&str>,
         // A restart already dropped the job's notify target, and no `keep` has given another.
         notify_lost: bool,
-        lost: u64,
+        end: Option<u64>,
     ) -> Option<Self> {
         if k.removed {
             return None;
@@ -466,7 +467,7 @@ impl Entry {
             idem: idem.cloned(),
             boot: boot_id().map(str::to_string),
             notify: crate::job_kernel::notify_record(k.notify, notify_lost),
-            lost,
+            end,
         })
     }
 
@@ -478,7 +479,7 @@ impl Entry {
             self.phase = Saved::Running;
             self.code = self.code.and_then(persist::unended_status);
             self.signal = self.signal.filter(|_| self.code.is_some());
-            (self.at, self.told, self.end_ns) = (None, None, 0);
+            (self.at, self.told, self.end_ns, self.end) = (None, None, 0, None);
         }
         self
     }

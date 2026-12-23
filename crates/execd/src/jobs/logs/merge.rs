@@ -217,7 +217,7 @@ impl Reader {
                 }
                 Some(_) => {}
                 // Not named and not new: what is at or before the mark was given.
-                None if by_mark(born, self.cin.seen, !j.times_lost) => {
+                None if by_mark(born, self.cin.seen, true) => {
                     if j.k.ended() && given(&exit_key(born, j.end_ns), &was) {
                         continue;
                     }
@@ -307,7 +307,7 @@ impl Reader {
         let src = &self.srcs[i];
         out.entry(&Entry {
             kind,
-            t: &times::rfc3339(key.time),
+            t: &stamp::rfc3339(key.time),
             job: &src.job,
             run: src.run,
             code: fin.map(|f| f.code.unwrap_or(-1)),
@@ -323,7 +323,7 @@ impl Reader {
     pub(super) fn vanished_event<A: Answer>(&mut self, out: &mut A, at: &Named) {
         out.entry(&Entry {
             kind: "gap",
-            t: &times::rfc3339(item_time(self.mark.time, at.born())),
+            t: &stamp::rfc3339(item_time(self.mark.time, at.born())),
             job: at.job(),
             run: at.run(),
             mark: at.mark(),
@@ -341,7 +341,7 @@ impl Reader {
         };
         // Lines of one read share its time: the text is made once for a run of them.
         if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
-            self.tbuf = (l.ns, times::rfc3339(l.ns));
+            self.tbuf = (l.ns, stamp::rfc3339(l.ns));
         }
         // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
         let line: Cow<'_, str> = match std::str::from_utf8(&l.text) {
@@ -471,8 +471,7 @@ impl Reader {
     /// The range's end has passed: wait out any batch now being written, whose bytes may be timed before it.
     pub(super) async fn settle(&self) {
         for s in &self.srcs {
-            let output = locked(&s.cell).output.clone();
-            drop(output.lock().await);
+            super::super::output::catch_up(&self.ctx, &s.cell).await;
         }
     }
 
@@ -487,7 +486,7 @@ impl Reader {
     pub(super) fn until_over(&self) -> Option<Duration> {
         (self.times[1] < u64::MAX).then(|| {
             let at = self.times[1].saturating_add(INDEX_GAP_NS);
-            Duration::from_nanos(at.saturating_sub(times::now_ns()))
+            Duration::from_nanos(at.saturating_sub(stamp::now_ns()))
         })
     }
 

@@ -1,6 +1,6 @@
 //! The `logs` op (ADR 0005, L3 to L7): the output of a scope's named jobs, as lines, merged by time, filtered,
-//! resumable by a cursor, optionally followed. Nothing here is a second store: it reads each job's ring
-//! ([`crate::ring::Ring`]) and its time index ([`crate::times::Times`]) where they are, under the job's output lock
+//! resumable by a cursor, optionally followed. Nothing here is a second store: it reads each job's log
+//! ([`crate::log`], through [`super::output`]) where it is, under the job's output lock
 //! ([`super::output`]).
 //!
 //! The parts, each using only those before it:
@@ -18,7 +18,7 @@
 //! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline (L7). Every job of the scope is
 //! read, a named one under its name and an unnamed one under its id; a one-shot command is not a job. A line over [`lines::PART_MAX`] is split into parts of at most that many
 //! bytes, each its own offset, all but the last marked `partial` (never cut short, never dropped). A line's time
-//! is the time of the read that delivered its first byte ([`crate::times::Times::time_at`]). The text is the
+//! is the time of the record that holds its first byte. The text is the
 //! raw bytes as UTF-8 text (a byte that is not UTF-8 is U+FFFD); a match ignores ANSI escapes and the line keeps
 //! them.
 //!
@@ -270,7 +270,7 @@ pub(crate) fn open(
     if q.follow && cin.page.is_some() {
         return Err(bad(400, "a page's cursor does not take follow"));
     }
-    let asked = Range::parse(q.since.as_deref(), q.until.as_deref(), times::now_ns())
+    let asked = Range::parse(q.since.as_deref(), q.until.as_deref(), stamp::now_ns())
         .map_err(|why| bad(400, &why))?;
     let want = Want {
         names: q.names,

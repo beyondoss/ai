@@ -310,6 +310,40 @@ fn outrun() -> io::Error {
     io::Error::other("the log is deleted as fast as it is listed")
 }
 
+/// The log's lowest segment and the text offset of its first byte, given the lowest it was last (`had`):
+/// `None` while that one is still there, or while there is none. Segments go oldest first, so it only rises.
+pub fn lowest(dir: &Path, had: Option<u64>) -> io::Result<Option<(u64, u64)>> {
+    let opened = fault::io(At::LogList, Who::Path(dir), || {
+        rustix::fs::open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    });
+    let at = match opened {
+        Ok(fd) => LogDir {
+            fd,
+            path: dir.to_owned(),
+        },
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(n) = had
+        && at.open(n)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some((lo, hi)) = at.range()? else {
+        return Ok(None);
+    };
+    for n in lo..=hi {
+        if let Some(head) = at.head(n)? {
+            return Ok(Some((n, head.off)));
+        }
+    }
+    Ok(None)
+}
+
 impl Reader {
     pub fn new() -> Self {
         Self::default()
@@ -501,6 +535,60 @@ impl Log<'_> {
             }
         }
         found
+    }
+
+    /// Where a follower that has read nothing yet begins: the newest segment's first byte, so that what is
+    /// before it is not read. The start, where there is no segment.
+    pub fn newest(&self) -> io::Result<Place> {
+        let (Some((lo, mut at)), Some(dir)) = (self.range, &self.dir) else {
+            return Ok(Place::from(0));
+        };
+        loop {
+            if let Some(head) = dir.head(at)? {
+                return Ok(Place::from(head.off));
+            }
+            if at == lo {
+                return Ok(Place::from(0));
+            }
+            at -= 1;
+        }
+    }
+
+    /// For each stream, whether its first byte at or after `off` starts a line: what the header of the segment
+    /// `off` is in says, and the records of it before `off`.
+    pub fn line_starts(&mut self, off: u64) -> io::Result<[bool; 2]> {
+        let Some((lo, hi)) = self.range else {
+            return Ok([true; 2]);
+        };
+        let number = self.last_before(lo, hi, |h| h.off <= off);
+        let Some(head) = self
+            .dir
+            .as_ref()
+            .map(|d| d.head(number))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok([false; 2]);
+        };
+        let mut mid = head.mid;
+        let mut read = self.cursor(number, hi, head.off.into());
+        while let Some(item) = read.next()? {
+            let Item::Data {
+                off: at,
+                stream,
+                bytes,
+                ..
+            } = item
+            else {
+                break;
+            };
+            let before = usize::try_from(off.saturating_sub(at)).unwrap_or(usize::MAX);
+            let Some(last) = bytes[..bytes.len().min(before)].last() else {
+                break;
+            };
+            mid[stream as usize] = *last != b'\n';
+        }
+        Ok(mid.map(|m| !m))
     }
 
     /// The offset of the first byte a read from 0 gives; `None` when it gives none.

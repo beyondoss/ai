@@ -19,7 +19,7 @@ impl Reader {
             return;
         };
         if self.page.is_none() {
-            let now = times::now_ns();
+            let now = stamp::now_ns();
             for s in &self.srcs {
                 let pos = [OUT, ERR].map(|i| s.pos(&self.want, i));
                 let (ended, last) = {
@@ -69,7 +69,7 @@ impl Reader {
                 }
                 // An untold gap is a place only the run's offsets keep.
                 let sealed = j.k.ended() && s.gap_from.is_none() && s.gaps.is_empty();
-                (sealed, !j.times_lost)
+                (sealed, true)
             };
             // A run the mark still answers for and nothing was read of has no offsets of its own.
             if s.after.is_some() && s.at == 0 {

@@ -1,7 +1,6 @@
 //! One job's source: its ring read into the entries that come next from it.
 
-use super::super::output::Guard;
-use super::super::output::Output;
+use super::super::output::{self, Guard, Marks};
 use super::super::*;
 use super::context;
 use super::lines::{ERR, Ln, OUT, Open, Part, pieces, split_lines, usize_of};
@@ -20,47 +19,15 @@ use std::collections::VecDeque;
 /// How much of a job's output one ring read takes.
 pub(super) const CHUNK: usize = 64 * 1024;
 
-/// **All the reader asks of a job's stored output**, with [`Src::read`] and [`output::read_checked`] (the bytes at
-/// an offset, and which are stderr's) and [`bounds`]. What keeps the output is free to change behind these.
-impl Output {
-    /// The oldest offset held, and the one past the newest.
-    pub(super) fn first(&self) -> u64 {
-        self.ring.base
-    }
-
-    pub(super) fn past(&self) -> u64 {
-        self.ring.end()
-    }
-
-    /// Whether stream `s`'s bytes at [`Output::first`] are known to begin a line.
-    pub(super) fn begins_line(&self, s: usize) -> bool {
-        self.ring.line_start(s == ERR)
-    }
-
-    /// Whether stream `s` ends inside a line.
-    pub(super) fn ends_mid_line(&self, s: usize) -> bool {
-        self.ring.open_line(s == ERR)
-    }
-
-    /// The key of the line of the run born at `born` that starts at `pos`.
-    pub(super) fn line_key(&self, born: u64, pos: u64) -> Key {
-        line_key(&self.times, born, pos)
-    }
-
-    /// The offset from which what was read at `ns` or later can be.
-    pub(super) fn since(&self, ns: u64) -> u64 {
-        self.times.since(ns)
-    }
-}
-
 /// The offsets a job's output is held between, as its cell has them published.
 pub(super) fn bounds(job: &Job) -> (u64, u64) {
     (job.out_base, job.out_end)
 }
 
-fn line_key(times: &Times, born: u64, pos: u64) -> Key {
+/// The key of the line of the run born at `born` that starts at `pos`.
+pub(super) fn line_key(marks: &Marks, born: u64, pos: u64) -> Key {
     Key {
-        time: item_time(times.time_at(pos).unwrap_or(born), born),
+        time: item_time(marks.time_at(pos).unwrap_or(born), born),
         job: born,
         pos,
         rank: LINE,
@@ -129,6 +96,8 @@ pub(super) struct Src {
     pub(super) owes: bool,
     pub(super) ready: [VecDeque<Ln>; 2],
     pub(super) open: [Option<Open>; 2],
+    /// When the reads of the lines still to be closed were made.
+    marks: Marks,
     pub(super) ctx: context::Context,
     /// Where its cursor stood when this answer began.
     pub(super) from: [u64; 2],
@@ -212,6 +181,7 @@ impl Src {
             cut_at: [u64::MAX; 2],
             ready: [VecDeque::new(), VecDeque::new()],
             open: [None, None],
+            marks: Marks::default(),
             ctx: context::Context::default(),
             from: [0; 2],
             fresh: false,
@@ -523,11 +493,6 @@ impl Src {
         self.at = next;
     }
 
-    /// For each stream, whether the ring knows its bytes begin a line at `at`: only the ring's base is known.
-    pub(super) fn line_starts(out: &Output, at: u64) -> [bool; 2] {
-        [OUT, ERR].map(|s| at == out.ring.base && out.ring.line_start(s == ERR))
-    }
-
     /// One ring read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
     /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
     /// under it, where its numbers are the ring's.
@@ -560,7 +525,7 @@ impl Src {
             }
             j.output.clone()
         };
-        let out = out.lock_owned().await;
+        let mut out = out.lock_owned().await;
         let (base, end) = {
             let j = locked(&self.cell);
             if j.removed {
@@ -572,8 +537,8 @@ impl Src {
         };
         match cursor_resume(self.at, base, end) {
             Cursor::Next(_) => {}
-            Cursor::Gap { next, .. } => self.evict(w, next, Self::line_starts(&out, next)),
-            // A cursor past the end was refused at the open; the ring never shrinks, so this is a job that restarted
+            Cursor::Gap { next, .. } => out = self.lapped(w, out, next).await?,
+            // A cursor past the end was refused at the open; the output never shrinks, so this is a job that restarted
             // from nothing. Begin at what it has.
             Cursor::Ahead => self.rewind(base),
         }
@@ -581,17 +546,18 @@ impl Src {
         let stop = end.min(self.until);
         let out = if self.at < stop {
             let max = usize_of(stop - self.at).min(piece);
-            let (out, (from, data, ranges)) = self.read(out, self.at, max).await?;
-            if data.is_empty() {
-                // The chunk went away under the read: what is left of it is evicted.
-                self.evict(w, end, [false; 2]);
-                progressed = true;
+            let (mut out, window) = self.read(out, self.at, max).await?;
+            progressed = true;
+            // What was there is gone, from here or a hole further on.
+            if window.from > self.at {
+                out = self.lapped(w, out, window.from).await?;
+            }
+            if window.data.is_empty() {
                 out
             } else {
-                let parts = self.feed(&out.times, w, from, data, &ranges);
-                progressed = true;
+                let parts = self.feed(w, window);
                 let out = self.judged(w, out, parts).await?;
-                self.note_open(&out.times);
+                self.note_open();
                 out
             }
         } else {
@@ -642,10 +608,19 @@ impl Src {
         offset: u64,
         max: usize,
     ) -> Result<(output::Guard, output::Window), String> {
-        match output::read_checked(out, offset, max).await {
+        let upto = output::Upto::of(&locked(&self.cell));
+        match output::read_checked(out, upto, offset, max).await {
             Some((out, Ok(window))) => Ok((out, window)),
             _ => Err(self.unread()),
         }
+    }
+
+    /// Bytes this reader had not read are gone, and the output goes on at `next`.
+    async fn lapped(&mut self, w: &Want, out: Guard, next: u64) -> Result<Guard, String> {
+        let (out, starts) = output::line_starts(out, next).await;
+        let starts = starts.map_err(|_| self.unread())?;
+        self.evict(w, next, starts);
+        Ok(out)
     }
 
     /// The read that could not be made, logged, as the answer's error says it.
@@ -712,10 +687,13 @@ impl Src {
         let mut from = [0u64; 2];
         let mut first = true;
         loop {
-            let out = output.clone().lock_owned().await;
-            let base = out.ring.base;
+            let mut out = output.clone().lock_owned().await;
+            let upto = output::Upto::of(&locked(&self.cell));
+            let base = locked(&self.cell).out_base;
             if first {
-                let at = out.times.since(since).min(out.ring.end());
+                let (guard, at) = output::since(out, upto, since).await;
+                out = guard;
+                let at = at.map_err(|_| self.unread())?.min(upto.end);
                 // At or before what is held: read from the start, where a dropped byte is a gap.
                 if at <= base {
                     return Ok(());
@@ -727,14 +705,16 @@ impl Src {
                 break;
             }
             let lo = ((hi - 1) / CHUNK as u64 * CHUNK as u64).max(base);
-            let (out, (read, data, ranges)) = self.read(out, lo, usize_of(hi - lo)).await?;
+            let (out, window) = self.read(out, lo, usize_of(hi - lo)).await?;
             let (mut after_newline, mut first_byte) = ([None; 2], [None; 2]);
-            pieces(read, data, &ranges, |s, a, piece| {
+            pieces(window.from, window.data, &window.stderr, |s, a, piece| {
                 first_byte[s].get_or_insert(a);
                 if let Some(i) = memchr::memrchr(b'\n', &piece) {
                     after_newline[s] = Some(a + i as u64 + 1);
                 }
             });
+            let (out, starts) = output::line_starts(out, lo).await;
+            let starts = starts.map_err(|_| self.unread())?;
             for (s, (from, done)) in from.iter_mut().zip(&mut done).enumerate() {
                 if *done {
                     continue;
@@ -744,7 +724,7 @@ impl Src {
                     continue;
                 }
                 *from = first_byte[s].unwrap_or(*from);
-                *done = !out.ring.mid_line_at(lo, s == ERR);
+                *done = starts[s];
             }
             hi = lo;
             drop(out);
@@ -774,33 +754,28 @@ impl Src {
     }
 
     /// Take in a read. A part of a long line, and what was cut after it, is handed back to be judged first.
-    pub(super) fn feed(
-        &mut self,
-        t: &Times,
-        w: &Want,
-        from: u64,
-        data: Vec<u8>,
-        ranges: &[(u64, u64)],
-    ) -> Vec<Part> {
+    pub(super) fn feed(&mut self, w: &Want, window: output::Window) -> Vec<Part> {
+        let output::Window {
+            from,
+            data,
+            stderr,
+            marks,
+        } = window;
         let end = from + data.len() as u64;
         let mut later = Vec::new();
-        pieces(from, data, ranges, |s, a, piece| {
-            self.segment(t, w, s, a, piece, &mut later);
+        let open = self.open.iter().flatten().map(|o| o.start);
+        let waiting = self.waiting.iter().flatten().map(|w| w.start);
+        let keep: Vec<u64> = open.chain(waiting).collect();
+        self.marks.take(keep, marks);
+        pieces(from, data, &stderr, |s, a, piece| {
+            self.segment(w, s, a, piece, &mut later);
         });
         self.at = end;
         later
     }
 
     /// `data`, the bytes of stream `s` from offset `a`.
-    fn segment(
-        &mut self,
-        t: &Times,
-        w: &Want,
-        s: usize,
-        mut a: u64,
-        mut data: Bytes,
-        later: &mut Vec<Part>,
-    ) {
+    fn segment(&mut self, w: &Want, s: usize, mut a: u64, mut data: Bytes, later: &mut Vec<Part>) {
         if !w.stream[s] || data.is_empty() {
             return;
         }
@@ -839,7 +814,7 @@ impl Src {
                 partial,
             };
             if later.is_empty() && !part.long() {
-                self.close(t, w, part, None);
+                self.close(w, part, None);
             } else {
                 later.push(part);
             }
@@ -861,20 +836,15 @@ impl Src {
                 continue;
             }
             if !p.long() {
-                self.close(&out.times, w, p, None);
+                self.close(w, p, None);
                 continue;
             }
             let mut message = None;
             if self.verdict[s].as_ref().is_none_or(|v| v.line != p.line) {
                 let (born, job, run, line) = (self.born, &self.job, self.run, p.line);
-                let (guard, judged) = judge(
-                    out,
-                    &self.cell,
-                    s,
-                    line,
-                    |out| line_key(&out.times, born, line).time,
-                    |time, text| w.keep(job, run, s, time, text).is_some(),
-                )
+                let (guard, judged) = judge(out, &self.cell, s, line, born, |time, text| {
+                    w.keep(job, run, s, time, text).is_some()
+                })
                 .await
                 .map_err(|()| self.unread())?;
                 out = guard;
@@ -910,28 +880,28 @@ impl Src {
                 };
                 (v.matched, Box::new(said))
             });
-            self.close(&out.times, w, p, said);
+            self.close(w, p, said);
         }
         Ok(out)
     }
 
     /// The first key among the lines still to be read on for.
-    fn note_open(&mut self, t: &Times) {
+    fn note_open(&mut self) {
         let open = self.open.iter().map(|o| o.as_ref().map(|o| o.start));
         let waiting = self.waiting.iter().map(|w| w.as_ref().map(|w| w.start));
         self.opened = open
             .zip(waiting)
             .enumerate()
             .filter_map(|(s, (o, w))| o.or(w).filter(|&start| page_holds(start, self.cut_at[s])))
-            .map(|start| line_key(t, self.born, start))
+            .map(|start| line_key(&self.marks, self.born, start))
             .min_by_key(|&k| Ranked(k, ()));
     }
 
     /// One line (or part) is whole: time it, drop it if the cursor says it was given, apply the filters, queue it.
     /// `judged`: the verdict on its line and what it says, for a part of a long one.
-    fn close(&mut self, t: &Times, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
+    fn close(&mut self, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
         let (s, start) = (p.stream, p.start);
-        let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
+        let ns = item_time(self.marks.time_at(start).unwrap_or(self.born), self.born);
         self.announce_gap(start, ns);
         let (judged, said) = match judged {
             Some((matched, said)) => (Some(matched), Some(said)),

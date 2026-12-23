@@ -1,90 +1,74 @@
-//! A job's output and its one owner: the ring, the time index, the journal and the spool, behind a lock of
-//! their own, apart from the job's cell.
+//! A job's output as execd holds it: the spool, whose `log/` the keeper writes and execd only reads.
+//!
+//! **Reading.** Every read lists the log afresh ([`crate::log::read`]); it needs no lock against the writer. It
+//! is told where the job's published output ends ([`Upto`]) and never answers past it, so a client's offset
+//! is never one a later read calls ahead of the job. Every read is disk, so every read is off the runtime.
+//!
+//! **Publishing.** A running job's `out_base`, `out_end` and `last_ns` are published by its [`Follower`], woken
+//! by a watch on `log/`. It keeps the reader's place, so a wake costs the new records and nothing else. Its end
+//! is published once, by [`finish`], with what was lost.
+//!
+//! **A failure to look is never an empty log.** A read refused is an error that keeps the position; a follower
+//! keeps looking; nothing is deleted for it.
 //!
 //! **Lock order: `map` then `cell`, and `output` then `cell`; a cell's lock is a leaf.** Nothing that holds a
 //! cell (or the map) takes an output's lock, and no I/O happens under a cell's lock: the runtime thread takes
 //! every cell's lock ([`super::Jobs::alive`], `list`), so a disk that stops answering under one would stop the
-//! server. The output's lock is async: the runtime only ever *awaits* it, and a thread blocks on it
-//! ([`try_thread`]). Whoever holds it is the only one that reads or changes the ring, and publishes the
-//! ring's `base` and `end` to the cell before letting go, so under this lock the cell's numbers are the
-//! ring's.
+//! server. The output's lock only orders a deletion against the reads and the syncs in flight.
 //!
-//! **A removal and a batch in flight** (ai#810). A batch takes this lock before the kernel's `Push` and holds it
-//! through the journal's write. A removal marks the cell under the cell's lock and then deletes the files under
-//! this one ([`delete`]), so it either waits for the batch or the batch is refused (`Discard`).
-//!
-//! **A removal and an ended job's `fsync`** (`jobs::sync_output`). The sync holds [`Output::files`], not this
-//! lock, so reads go on; a deletion lets go of the output, then takes the files before it unlinks.
+//! **A removal and an ended job's `fsync`** (`jobs::sync_output`). The sync holds [`Output::files`], not the
+//! output, so reads go on; a deletion lets go of the output, then takes the files before it unlinks.
 //! Order: output, then files.
 
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use nix::sys::inotify::WatchDescriptor;
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio_util::sync::CancellationToken;
 
+use super::{Job, JobCell};
+use crate::Ctx;
 use crate::fault::{self, At, Who};
-use crate::proc;
-use crate::ring::Ring;
-use crate::tail::{Journal, Spool};
-use crate::times::Times;
+use crate::log::format::Stream;
+use crate::log::read::{Item, Place, Reader, lowest};
+use crate::proc::{self, locked};
+use crate::spool::Spool;
+use crate::watch::{Hub, Wake};
 
+/// The most stderr ranges of one answer: it stops before the next.
+const RANGES_MAX: usize = 1024;
+
+#[derive(Default)]
 pub(crate) struct Output {
-    pub ring: Ring,
-    /// When each read of the output happened ([`Times`]); written with the ring.
-    pub times: Times,
-    /// The unfinished chunk, on disk beside the ring ([`Journal`]); `None` for a job with no spool.
-    pub journal: Option<Journal>,
-    /// Where the output goes while the job runs ([`Spool`]), until it is removed or dropped.
+    /// Where the job's log is, until it is removed or dropped; `None` for a job with none.
     pub spool: Option<Spool>,
-    /// Bytes past the ring's end that could not be read from the spool: the output ends that much
-    /// later, and a read of them is a gap.
-    pub lost: u64,
     /// The spool's files: an ended job's `fsync` holds them, and a deletion takes them before it unlinks.
     pub files: Arc<Mutex<()>>,
+    /// A test's job writes its own log, here.
+    #[cfg(test)]
+    pub(crate) test: Option<(tempfile::TempDir, crate::log::write::Writer)>,
 }
 
 pub(crate) type Shared = Arc<Mutex<Output>>;
 pub(crate) type Guard = OwnedMutexGuard<Output>;
-pub(crate) use crate::ring::Window;
+
+/// A job's log, held open without its output's lock.
+#[derive(Clone)]
+pub(crate) struct LogAt {
+    dir: PathBuf,
+    /// Keeps the descriptor `dir` goes through.
+    _hold: Option<Arc<OwnedFd>>,
+}
 
 impl Output {
-    /// An output with no files: a job before its spool is made, or one with none.
-    pub fn new(ring: Ring) -> Self {
+    pub fn new(spool: Spool) -> Self {
         Self {
-            ring,
-            times: Times::memory(),
-            journal: None,
-            spool: None,
-            lost: 0,
-            files: Arc::default(),
-        }
-    }
-
-    /// [`Ring::trim`], and the time index with it. Whether anything left.
-    pub fn trim(&mut self) -> bool {
-        let base = self.ring.base;
-        self.ring.trim();
-        let left = self.ring.base != base;
-        if left {
-            self.times.trim(self.ring.base);
-        }
-        left
-    }
-
-    /// Where the job's output ends: the ring's end, and past it what was lost.
-    pub fn end(&self) -> u64 {
-        self.ring.end().saturating_add(self.lost)
-    }
-
-    /// [`Ring::read`], with what was lost past the ring's end answered as a gap (no bytes, at the end), or, where
-    /// the disk refused the first byte of it, why. Bytes read before a refusal are answered, and the read that goes
-    /// on from them is told.
-    fn window_checked(&self, offset: u64, max: usize) -> std::io::Result<Window> {
-        if self.lost > 0 && offset >= self.ring.end() {
-            return Ok((self.end(), Vec::new(), Vec::new()));
-        }
-        match self.ring.read_checked(offset, max) {
-            ((_, data, _), Some(e)) if data.is_empty() => Err(e),
-            (window, _) => Ok(window),
+            spool: Some(spool),
+            ..Self::default()
         }
     }
 
@@ -92,29 +76,536 @@ impl Output {
         Arc::new(Mutex::new(self))
     }
 
-    /// Drop what is held, in memory and as handles: what to delete is handed back.
-    fn let_go(&mut self) -> Unlink {
-        let chunks = self.ring.evict_all();
-        self.times.drop_all();
-        self.journal = None;
-        Unlink {
-            chunks,
-            spool: self.spool.take(),
-            files: self.files.clone(),
+    pub(crate) fn log(&self) -> Option<LogAt> {
+        #[cfg(test)]
+        if let Some((dir, _)) = &self.test {
+            return Some(LogAt {
+                dir: dir.path().join(crate::log::write::DIR),
+                _hold: None,
+            });
         }
-    }
-
-    /// The job ended and its output is all read: an ended job holds no descriptor.
-    pub fn close(&mut self) {
-        self.ring.close_pack();
-        self.times.close();
-        self.journal = None;
+        self.spool.as_ref().map(|s| LogAt {
+            dir: s.log_dir(),
+            _hold: Some(s.guard()),
+        })
     }
 }
 
-/// A starting job's output, before it has a spool.
-pub(crate) fn fresh(retain: usize, ctx: &crate::Ctx) -> Shared {
-    Output::new(Ring::new(retain, ctx.spool.new_job(), ctx.ring_layout())).shared()
+/// How far a job's output goes, as its cell publishes it.
+#[derive(Clone, Copy)]
+pub(crate) struct Upto {
+    pub end: u64,
+    /// Nothing more will be written: what the log lacks below `end` is a gap.
+    pub ended: bool,
+}
+
+impl Upto {
+    pub fn of(j: &Job) -> Self {
+        Self {
+            end: j.out_end,
+            ended: j.k.ended(),
+        }
+    }
+}
+
+/// When each record of a window was read: `(its first offset in the window, unix ns)`, ascending.
+#[derive(Default)]
+pub(crate) struct Marks(Vec<(u64, u64)>);
+
+impl Marks {
+    /// The time of the record that holds `off`, if a window had it.
+    pub fn time_at(&self, off: u64) -> Option<u64> {
+        let i = self.0.partition_point(|&(at, _)| at <= off);
+        i.checked_sub(1).map(|i| self.0[i].1)
+    }
+
+    /// Keep what says the time of each of `keep` and no more, then take in a window's.
+    pub fn take(&mut self, keep: impl IntoIterator<Item = u64>, window: Marks) {
+        let mut kept: Vec<(u64, u64)> = keep
+            .into_iter()
+            .filter_map(|off| {
+                let i = self.0.partition_point(|&(at, _)| at <= off);
+                i.checked_sub(1).map(|i| self.0[i])
+            })
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        let from = window.0.first().map_or(u64::MAX, |m| m.0);
+        kept.retain(|m| m.0 < from);
+        kept.extend(window.0);
+        self.0 = kept;
+    }
+}
+
+/// Bytes of a job's output from `from`, which is past the offset asked for when what was there is gone.
+#[derive(Default)]
+pub(crate) struct Window {
+    pub from: u64,
+    pub data: Vec<u8>,
+    /// `(start, length)` of each run of stderr in `data`.
+    pub stderr: Vec<(u64, u64)>,
+    pub marks: Marks,
+}
+
+/// One read of a job's log, on a thread that may block. `place` is a follower's: where its last read
+/// stopped, so that the next costs no listing.
+fn read_log(
+    at: Option<&LogAt>,
+    upto: Upto,
+    offset: u64,
+    max: usize,
+    place: &mut Option<Place>,
+) -> std::io::Result<Window> {
+    let mut w = Window {
+        from: offset,
+        ..Window::default()
+    };
+    let Some(at) = at else {
+        // No log at all: an ended job's output is gone whole.
+        if upto.ended {
+            w.from = offset.max(upto.end);
+        }
+        return Ok(w);
+    };
+    let max = usize::try_from(upto.end.saturating_sub(offset)).map_or(max, |n| n.min(max));
+    if max == 0 {
+        return Ok(w);
+    }
+    let mut reader = Reader::new();
+    let at_place = place.take().filter(|p| p.off == offset && !upto.ended);
+    let mut log = match at_place {
+        Some(p) => reader.follow(&at.dir, p)?,
+        None => reader.open(&at.dir, || Ok(upto.ended.then_some(upto.end)))?,
+    };
+    let mut cursor = log.read(at_place.unwrap_or_else(|| offset.into()));
+    // Whether the last record was given whole, so that the cursor's place is where this window ends.
+    let mut whole = true;
+    loop {
+        match cursor.next() {
+            Ok(Some(Item::Gap { to, .. })) => {
+                if !w.data.is_empty() {
+                    whole = false;
+                    break;
+                }
+                w.from = to.min(upto.end);
+                if to >= upto.end {
+                    break;
+                }
+            }
+            Ok(Some(Item::Data {
+                off,
+                stream,
+                time,
+                bytes,
+                ..
+            })) => {
+                if off >= upto.end {
+                    break;
+                }
+                if w.data.is_empty() {
+                    w.from = off;
+                }
+                let len = w.data.len();
+                let left = usize::try_from(upto.end - off).unwrap_or(usize::MAX);
+                let n = bytes.len().min(max - len).min(left);
+                if stream == Stream::Stderr {
+                    let full = w.stderr.len() == RANGES_MAX;
+                    match w.stderr.last_mut() {
+                        Some(last) if last.0 + last.1 == off => last.1 += n as u64,
+                        _ if full => {
+                            whole = false;
+                            break;
+                        }
+                        _ => w.stderr.push((off, n as u64)),
+                    }
+                }
+                w.marks.0.push((off, time.saturating_mul(1000)));
+                w.data.extend_from_slice(&bytes[..n]);
+                whole = n == bytes.len();
+                if w.data.len() >= max {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            // What came before is answered; the read that goes on from it is told.
+            Err(e) if w.data.is_empty() => return Err(e),
+            Err(_) => {
+                whole = false;
+                break;
+            }
+        }
+    }
+    *place = whole.then(|| cursor.place());
+    Ok(w)
+}
+
+/// [`read_log`] off the runtime, holding the output's lock, which is handed back. `None`: it panicked.
+pub(crate) async fn read_checked(
+    out: Guard,
+    upto: Upto,
+    offset: u64,
+    max: usize,
+) -> Option<(Guard, std::io::Result<Window>)> {
+    let at = out.log();
+    proc::off_runtime(move || {
+        let w = read_log(at.as_ref(), upto, offset, max, &mut None);
+        Some((out, w))
+    })
+    .await
+}
+
+/// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go
+/// of by whoever read, never handed back.
+pub(crate) async fn window(
+    out: Guard,
+    upto: Upto,
+    offset: u64,
+    max: usize,
+    mut place: Option<Place>,
+) -> Option<(std::io::Result<Window>, Option<Place>)> {
+    let at = out.log();
+    proc::off_runtime(move || {
+        let _held = out;
+        let w = read_log(at.as_ref(), upto, offset, max, &mut place);
+        Some((w, place))
+    })
+    .await
+}
+
+/// A question of the log that reads no window, off the runtime. A panic is a refusal.
+async fn ask<T: Send + 'static>(
+    out: Guard,
+    ended: Option<u64>,
+    f: impl FnOnce(&mut crate::log::read::Log<'_>) -> std::io::Result<T> + Send + 'static,
+) -> (Guard, std::io::Result<Option<T>>) {
+    let at = out.log();
+    let answer = proc::off_runtime(move || {
+        let answer = at.map(|at| {
+            let mut reader = Reader::new();
+            let mut log = reader.open(&at.dir, || Ok(ended))?;
+            f(&mut log)
+        });
+        Some(answer.transpose())
+    })
+    .await;
+    let answer = answer.unwrap_or_else(|| Err(std::io::Error::other("the read panicked")));
+    (out, answer)
+}
+
+/// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
+pub(crate) async fn line_starts(out: Guard, off: u64) -> (Guard, std::io::Result<[bool; 2]>) {
+    let (out, answer) = ask(out, None, move |log| log.line_starts(off)).await;
+    (out, answer.map(|a| a.unwrap_or([true; 2])))
+}
+
+/// The offset from which what was read at `ns` or later can be.
+pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> (Guard, std::io::Result<u64>) {
+    let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log| {
+        log.first_at(ns / 1000)
+    })
+    .await;
+    (out, answer.map(|a| a.flatten().unwrap_or(upto.end)))
+}
+
+/// What a look at a running job's log found, kept from one to the next.
+#[derive(Default)]
+struct Look {
+    place: Option<Place>,
+    /// The lowest segment's number and the offset of its first byte.
+    lo: Option<(u64, u64)>,
+    end: u64,
+    /// The last record's time, unix microseconds.
+    last: u64,
+}
+
+impl Look {
+    /// Take in what was written since the last one. A refusal keeps what was found before it.
+    fn again(&mut self, at: &LogAt) -> std::io::Result<()> {
+        if let Some(found) = lowest(&at.dir, self.lo.map(|l| l.0))? {
+            self.lo = Some(found);
+        }
+        let mut reader = Reader::new();
+        let place = match self.place {
+            Some(p) => p,
+            None => reader.open(&at.dir, || Ok(None))?.newest()?,
+        };
+        self.end = self.end.max(place.off);
+        // Nothing was ever written and nothing is there: a read from 0 finds that without a claim.
+        let mut log = reader.follow(&at.dir, place)?;
+        let mut cursor = log.read(place);
+        loop {
+            let (end, time) = match cursor.next() {
+                Ok(Some(Item::Data {
+                    off, bytes, time, ..
+                })) => (off + bytes.len() as u64, Some(time)),
+                Ok(Some(Item::Gap { to, .. })) => (to, None),
+                Ok(None) => break,
+                Err(e) => {
+                    self.place = Some(cursor.place());
+                    return Err(e);
+                }
+            };
+            self.end = self.end.max(end);
+            self.last = time.unwrap_or(self.last).max(self.last);
+        }
+        self.place = Some(cursor.place());
+        Ok(())
+    }
+}
+
+/// [`Look::again`] off the runtime.
+async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
+    let mut theirs = std::mem::take(look);
+    let done = proc::off_runtime(move || {
+        let done = theirs.again(&at);
+        Some((theirs, done))
+    })
+    .await;
+    match done {
+        Some((theirs, done)) => {
+            *look = theirs;
+            done
+        }
+        None => Err(std::io::Error::other("the read panicked")),
+    }
+}
+
+/// Tell the cell what a look found. Whether anything a reader sees moved.
+fn publish(j: &mut Job, look: &Look) -> bool {
+    j.unseen = false;
+    if j.tombstoned || j.k.removed {
+        return false;
+    }
+    let (base, end) = (j.out_base, j.out_end);
+    j.out_end = j.out_end.max(look.end);
+    if let Some((_, lo)) = look.lo {
+        j.out_base = j.out_base.max(lo.min(j.out_end));
+    }
+    j.last_ns = j.last_ns.max(look.last.saturating_mul(1000));
+    (base, end) != (j.out_base, j.out_end)
+}
+
+/// The publisher of one running job's output. The cell holds it, and lets go of it at the job's end or
+/// removal.
+pub(crate) struct Follower {
+    at: LogAt,
+    look: Mutex<Look>,
+    wake: Arc<Wake>,
+    done: CancellationToken,
+    watch: Option<(Arc<Hub>, WatchDescriptor)>,
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        if let Some((hub, wd)) = self.watch.take() {
+            hub.unwatch(wd);
+        }
+    }
+}
+
+/// How often a log with no watch is looked at, and the longest wait between tries of a refused read.
+const POLL: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
+fn read_backoff(failed: u32) -> Duration {
+    Duration::from_millis(10u64 << failed.min(7)).min(BACKOFF_MAX)
+}
+
+/// Follow the job's log, whose directory its keeper has made, until the job ends or is removed.
+pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
+    let out = locked(cell).output.clone();
+    let Some(at) = out.lock().await.log() else {
+        return;
+    };
+    let wake = Arc::new(Wake::default());
+    let watch = match ctx.hub.watch(&at.dir, &wake) {
+        Ok(wd) => Some((ctx.hub.clone(), wd)),
+        Err(e) => {
+            crate::log_warn!("cannot watch a job's log, so it is polled: {e}");
+            None
+        }
+    };
+    let follower = Arc::new(Follower {
+        at,
+        look: Mutex::default(),
+        wake,
+        done: CancellationToken::new(),
+        watch,
+    });
+    {
+        let mut j = locked(cell);
+        if j.k.removed || j.tombstoned {
+            return;
+        }
+        j.follow = Some(follower.clone());
+    }
+    // Before anyone is told of the job: what it already printed is there.
+    let first = follower.catch_up(ctx, cell).await;
+    let (ctx, cell) = (ctx.clone(), cell.clone());
+    tokio::spawn(async move {
+        let mut failed = 0u32;
+        let mut done = first;
+        loop {
+            match done {
+                Ok(()) => failed = 0,
+                Err(e) => {
+                    if failed == 0 {
+                        let mark = locked(&cell).mark.clone();
+                        crate::log_error!("cannot read a job's output mark={mark}: {e}; retrying");
+                    }
+                    failed = failed.saturating_add(1);
+                }
+            }
+            let poll = if failed > 0 {
+                Some(read_backoff(failed))
+            } else {
+                follower.watch.is_none().then_some(POLL)
+            };
+            tokio::select! {
+                () = follower.wake.notified() => {}
+                () = tokio::time::sleep(poll.unwrap_or(POLL)), if poll.is_some() => {}
+                () = follower.done.cancelled() => return,
+            }
+            done = follower.catch_up(&ctx, &cell).await;
+        }
+    });
+}
+
+impl Follower {
+    /// Publish what the log holds now.
+    pub(crate) async fn catch_up(&self, ctx: &Ctx, cell: &JobCell) -> std::io::Result<()> {
+        let mut look = self.look.lock().await;
+        // The end is [`finish`]'s to publish from here.
+        if self.done.is_cancelled() {
+            return Ok(());
+        }
+        let done = look_at(self.at.clone(), &mut look).await;
+        let moved = publish(&mut locked(cell), &look);
+        if moved {
+            ctx.jobs.bump_output();
+        }
+        done
+    }
+
+    pub(crate) fn stop(&self) {
+        self.done.cancel();
+    }
+}
+
+/// Publish what a job's log holds now: after its keeper was told to do something.
+pub(crate) async fn catch_up(ctx: &Ctx, cell: &JobCell) {
+    let follower = locked(cell).follow.clone();
+    if let Some(f) = follower
+        && let Err(e) = f.catch_up(ctx, cell).await
+    {
+        crate::log_warn!("cannot read a job's output: {e}");
+    }
+}
+
+/// What a start or a restart finds of a log before the server answers for it: publish it, or mark the job as
+/// not yet looked at. `true`: looked.
+pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> bool {
+    let mut look = Look::default();
+    match look.again(at) {
+        Ok(()) => {
+            publish(j, &look);
+            true
+        }
+        Err(e) => {
+            crate::log_error!("cannot read a job's output mark={}: {e}", j.mark);
+            j.unseen = true;
+            false
+        }
+    }
+}
+
+/// Where an ended job's output ends, given where its log does and what was lost: a keeper's verdict that
+/// says further decides, and a loss it gives no end for is of unknown size, one byte. Never a clean end.
+pub(crate) fn lost_end(stated: Option<u64>, log_end: u64) -> u64 {
+    match stated {
+        Some(end) if end > log_end => end,
+        _ => log_end.saturating_add(1),
+    }
+}
+
+/// The job's processes are gone and its keeper has answered: publish where its output ends, once and for good.
+/// Idempotent. A log that cannot be read is tried as long as the kernel says (TR4, TR5), and what still cannot
+/// be is declared lost; its files are kept.
+pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
+    let follower = locked(cell).follow.take();
+    if let Some(f) = &follower {
+        f.stop();
+    }
+    let out = locked(cell).output.clone();
+    let (at, spool) = {
+        let out = out.lock().await;
+        (out.log(), out.spool.as_ref().map(Spool::access))
+    };
+    let mut look = match &follower {
+        Some(f) => std::mem::take(&mut *f.look.lock().await),
+        None => Look::default(),
+    };
+    let mut gave_up = false;
+    if let Some(at) = at {
+        let mut failed = 0u32;
+        while let Err(e) = look_at(at.clone(), &mut look).await {
+            if locked(cell).k.removed {
+                return;
+            }
+            if failed == 0 {
+                let mark = locked(cell).mark.clone();
+                crate::log_error!("cannot read a job's output mark={mark}: {e}; retrying");
+            }
+            failed = failed.saturating_add(1);
+            if crate::job_kernel::tail::read_gives_up(true, failed) {
+                gave_up = true;
+                break;
+            }
+            tokio::time::sleep(read_backoff(failed)).await;
+        }
+    }
+    let lost = gave_up || locked(cell).pipes_lost;
+    let stated = match (lost, spool) {
+        (true, Some(dir)) => proc::off_runtime(move || crate::pipes::lost_left(&dir)).await,
+        _ => None,
+    };
+    {
+        let mut j = locked(cell);
+        if j.k.removed || j.tombstoned {
+            return;
+        }
+        publish(&mut j, &look);
+        if lost {
+            let had = j.out_end;
+            j.out_end = lost_end(stated, had);
+            crate::log_error!(
+                "a job's output is incomplete mark={} lost_bytes={}: readers see a gap",
+                j.mark,
+                j.out_end - had
+            );
+        }
+    }
+    ctx.jobs.bump_output();
+}
+
+/// The bytes of output job `j` may keep now: what it asked for, or the running jobs' level.
+pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
+    let level = ctx.jobs.running.level().load(Ordering::Acquire);
+    (j.retain as u64).min(level)
+}
+
+/// [`Output::files`] is all a deletion waits for: the spool goes, and a reader holding a segment finishes.
+/// The cell is already marked (`removed`, or `tombstoned`). Blocking, for a thread of its own, and idempotent.
+fn delete(out: &Mutex<Output>) {
+    let (spool, files) = {
+        let mut o = out.blocking_lock();
+        (o.spool.take(), o.files.clone())
+    };
+    let _files = files.blocking_lock();
+    if let Some(spool) = spool {
+        spool.remove();
+    }
 }
 
 /// Run `f`, which may block on an output's lock, on a thread of its own. `None`: no thread could be made, and
@@ -147,84 +638,66 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
         Some(ran) => ran.is_some(),
         None => {
             for out in &outputs {
-                let gone = out.lock().await.let_go();
-                let _files = gone.files.clone().lock_owned().await;
-                gone.unlink();
+                let (spool, files) = {
+                    let mut o = out.lock().await;
+                    (o.spool.take(), o.files.clone())
+                };
+                let _files = files.lock_owned().await;
+                if let Some(spool) = spool {
+                    spool.remove();
+                }
             }
             true
         }
     }
 }
 
-/// [`Ring::read`] for a caller on the runtime: inline when the window is in memory, else on a thread of its own,
-/// which holds the lock while it reads. `None`: the read panicked.
-pub(crate) async fn read_checked(
-    out: Guard,
-    offset: u64,
-    max: usize,
-) -> Option<(Guard, std::io::Result<Window>)> {
-    if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        let w = out.window_checked(offset, max);
-        return Some((out, w));
-    }
-    proc::off_runtime(move || {
-        let w = out.window_checked(offset, max);
-        Some((out, w))
-    })
-    .await
-}
-
-/// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go of by
-/// whoever read, never handed back.
-pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<std::io::Result<Window>> {
-    if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
-        return Some(out.window_checked(offset, max));
-    }
-    proc::off_runtime(move || Some(out.window_checked(offset, max))).await
-}
-
 #[cfg(test)]
-#[allow(clippy::expect_used)]
-impl super::Job {
-    /// What the tail does to an output, for a test's job: push, and publish.
-    pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+impl Job {
+    /// What a keeper and the follower do, for a test's job: append at `ns`, and publish.
+    pub(crate) fn push_at(&mut self, data: &[u8], stderr: bool, ns: u64) {
+        use crate::log::format::RECORD;
+        use std::os::fd::AsFd as _;
+        let retain = self.retain as u64;
         let mut o = self.output.try_lock().expect("unshared");
-        o.ring.push(data, stderr);
-        (self.out_base, self.out_end) = (o.ring.base, o.end());
+        let (_, writer) = o.test.get_or_insert_with(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let spool = std::fs::File::open(dir.path()).unwrap();
+            let writer = crate::log::write::Writer::sized(
+                spool.as_fd(),
+                "test",
+                retain,
+                retain.clamp(1, crate::log::format::SEGMENT),
+            )
+            .unwrap();
+            (dir, writer)
+        });
+        for piece in data.chunks(crate::log::format::RECORD_MAX) {
+            let mut frame = vec![0; RECORD];
+            frame.extend_from_slice(piece);
+            let stream = if stderr {
+                Stream::Stderr
+            } else {
+                Stream::Stdout
+            };
+            writer
+                .ready()
+                .unwrap()
+                .append(stream, &mut frame, ns / 1000)
+                .unwrap();
+        }
+        let at = o.log().unwrap();
+        drop(o);
+        assert!(look_now(self, &at));
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {
+        self.push_at(data, stderr, crate::stamp::now_ns());
     }
 
     pub(crate) fn window(&self, offset: u64, max: usize) -> Window {
-        self.output
-            .try_lock()
-            .expect("unshared")
-            .ring
-            .read(offset, max)
-    }
-}
-
-/// Delete what the output holds on disk: a removal, or the retention dropping it. The cell is already marked
-/// (`removed`, or `tombstoned`), so a batch that takes the lock afterwards writes nothing. Blocking, for a thread
-/// of its own ([`delete_all`]), and idempotent.
-fn delete(out: &Mutex<Output>) {
-    let gone = out.blocking_lock().let_go();
-    let _files = gone.files.blocking_lock();
-    gone.unlink();
-}
-
-/// What a deletion unlinks, once it holds the output's files.
-struct Unlink {
-    chunks: Vec<std::path::PathBuf>,
-    spool: Option<Spool>,
-    files: Arc<Mutex<()>>,
-}
-
-impl Unlink {
-    fn unlink(&self) {
-        if let Some(sp) = &self.spool {
-            sp.remove();
-        }
-        for f in &self.chunks {
-            let _ = fault::io(At::OutputRemove, Who::Path(f), || std::fs::remove_file(f));
-        }
+        let at = self.output.try_lock().expect("unshared").log();
+        read_log(at.as_ref(), Upto::of(self), offset, max, &mut None).expect("readable")
     }
 }

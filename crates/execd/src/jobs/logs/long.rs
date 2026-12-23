@@ -1,11 +1,11 @@
 //! A line longer than a part: read whole from the ring, judged once, and let go of. Every part of it goes by that
 //! verdict. The decision is `execd_jobs::logs` ([`line_is`]).
 
-use super::super::output::{Guard, Output};
+use super::super::output::{self, Guard};
 use super::super::*;
 use super::lines::{PART_MAX, pieces};
 use super::source::{CHUNK, bounds};
-use execd_jobs::logs::{LINE_MAX, LineIs, line_is};
+use execd_jobs::logs::{LINE_MAX, LineIs, item_time, line_is};
 use logs_query::summarize;
 use tokio::sync::Mutex;
 
@@ -48,14 +48,15 @@ struct Whole {
     lost: bool,
 }
 
-/// Judge the line of stream `s` that begins at `line`. `keep` is the query, over the line's time and its text.
+/// Judge the line of stream `s` that begins at `line`, of the run born at `born`. `keep` is the query, over the
+/// line's time and its text.
 /// `Err`: output still held could not be read.
 pub(super) async fn judge(
     mut out: Guard,
     cell: &JobCell,
     s: usize,
     line: u64,
-    time: impl Fn(&Output) -> u64,
+    born: u64,
     keep: impl FnOnce(u64, &[u8]) -> bool,
 ) -> Result<(Guard, Judged), ()> {
     // The turn is never waited for with the output held: that job writes on while another's long line is judged.
@@ -73,24 +74,34 @@ pub(super) async fn judge(
     let mut whole = Whole {
         text: Vec::with_capacity(usize::try_from(LINE_MAX).unwrap_or(0) + CHUNK),
         ended: false,
-        lost: line < out.first(),
+        lost: line < bounds(&locked(cell)).0,
     };
     let mut at = line;
+    // When the line's first byte was read.
+    let mut time = None;
     loop {
         if whole.lost || whole.ended || whole.text.len() as u64 > LINE_MAX {
             break;
         }
-        if at >= out.past() {
+        let upto = {
             let j = locked(cell);
-            whole.ended = j.k.ended() && at >= bounds(&j).1;
-            drop(j);
-            break;
-        }
-        let Some((guard, Ok((from, data, ranges)))) = output::read_checked(out, at, CHUNK).await
-        else {
+            if at >= bounds(&j).1 {
+                whole.ended = j.k.ended();
+                break;
+            }
+            output::Upto::of(&j)
+        };
+        let Some((guard, Ok(window))) = output::read_checked(out, upto, at, CHUNK).await else {
             return Err(());
         };
         out = guard;
+        time = time.or(window.marks.time_at(line));
+        let output::Window {
+            from,
+            data,
+            stderr: ranges,
+            ..
+        } = window;
         if from != at || data.is_empty() {
             whole.lost = true;
             break;
@@ -126,7 +137,7 @@ pub(super) async fn judge(
             let said = summarize(&whole.text);
             let verdict = Verdict {
                 line,
-                matched: keep(time(&out), &whole.text),
+                matched: keep(item_time(time.unwrap_or(born), born), &whole.text),
                 unsearched: false,
                 level: said.level.filter(|l| l.len() <= LEVEL_MAX),
             };

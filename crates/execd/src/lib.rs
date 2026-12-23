@@ -21,7 +21,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -57,14 +57,20 @@ mod pipes;
 mod proc;
 mod refused;
 mod rest;
+// The stores the one log replaced: nothing calls them, and they go once `jobs/logs` has settled.
+#[allow(dead_code)]
 mod ring;
 mod rmtree;
 mod runas;
 mod spool;
+mod stamp;
+#[allow(dead_code)]
 mod tail;
 mod term;
+#[allow(dead_code)]
 mod times;
 mod wall;
+mod watch;
 
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
@@ -154,8 +160,6 @@ pub const ENDED_ENTRY_MS: u64 = 24 * 60 * 60 * 1000;
 /// what it wrote meanwhile), so the bound can delay a write but never drop one.
 pub const DISK_WRITERS: usize = 8;
 
-// Hot lanes hold at most half the writers (`execd_jobs::tail::HOT_LANES`).
-const _: () = assert!(job_kernel::tail::HOT_LANES * 2 <= DISK_WRITERS);
 /// Ended jobs whose output is synced at once. A bound of its own, never a [`DISK_WRITERS`] turn: a disk that
 /// hangs an `fsync` must not stop a start, whose claim and save take those turns.
 const OUTPUT_SYNCS: usize = 8;
@@ -585,8 +589,8 @@ pub(crate) struct Ctx {
     pub spool: spool::JobsDir,
     /// Where everything started here is born (`Options::cgroup_parent`).
     pub cgroups: fence::Base,
-    /// Wakes a job's tail when its spool file is written (`tail.rs`).
-    pub tails: Arc<tail::Hub>,
+    /// Wakes a job's follower when its log changes (`watch.rs`).
+    pub hub: Arc<watch::Hub>,
     /// The kernel's socket tables, for every connection that watches its peer (`http::peer_lost`).
     pub sockets: http::Sockets,
     /// Set when a shutdown begins: a held job's client leaving with it is not a client leaving.
@@ -609,8 +613,6 @@ pub(crate) struct Ctx {
     pub disk_slots: Arc<tokio::sync::Semaphore>,
     /// Permits for the [`OUTPUT_SYNCS`] ended jobs whose output is being synced (`jobs::sync_output`).
     pub sync_slots: tokio::sync::Semaphore,
-    /// Hot lanes held now (`execd_jobs::tail::lane_take`).
-    pub hot_lanes: AtomicUsize,
     /// The keeper of the jobs' pipes (`pipes.rs`), started with the server and again if it ends.
     pub pipes: std::sync::Mutex<Option<Arc<pipes::Keeper>>>,
     /// Held across a replacement keeper's start, so the starts that need one share it.
@@ -626,16 +628,6 @@ impl Ctx {
         self.in_flight.hold();
         self.activity_changed();
         Held(self.clone())
-    }
-
-    /// How this server keeps a job's held chunks on disk: the pack when it was asked for and the
-    /// jobs directory's filesystem can punch a hole, one file per chunk otherwise.
-    pub fn ring_layout(&self) -> crate::ring::Layout {
-        if self.spool.pack() {
-            crate::ring::Layout::Pack
-        } else {
-            crate::ring::Layout::PerChunk
-        }
     }
 
     /// The retirement lease's clock in ms (`execd_jobs::retire::Clock`): it runs across a sleep the
@@ -925,7 +917,7 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         jobs,
         spool,
         cgroups,
-        tails: tail::Hub::new()?,
+        hub: watch::Hub::new()?,
         stopping: std::sync::atomic::AtomicBool::new(false),
         restarting: std::sync::atomic::AtomicBool::new(false),
         groups: proc::Groups::new(ledger_on),
@@ -945,7 +937,6 @@ pub fn serve(listener: tokio::net::TcpListener, opts: Options) -> std::io::Resul
         ),
         disk_slots,
         sync_slots: tokio::sync::Semaphore::new(OUTPUT_SYNCS),
-        hot_lanes: AtomicUsize::new(0),
         pipes: std::sync::Mutex::new(None),
         pipes_starting: tokio::sync::Mutex::new(()),
         activity,

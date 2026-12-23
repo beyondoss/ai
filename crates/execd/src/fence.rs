@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::tail::Wake;
+use crate::watch::Wake;
 use nix::sys::inotify::WatchDescriptor;
 
 use crate::fault::{self, At, Who};
@@ -512,12 +512,12 @@ pub(crate) async fn removed() {
 /// one `inotify` instance, not by a scan. Dropping it removes the watch.
 pub(crate) struct Watch {
     fence: Arc<Fence>,
-    hub: Arc<crate::tail::Hub>,
+    hub: Arc<crate::watch::Hub>,
     wd: Option<WatchDescriptor>,
 }
 
 impl Watch {
-    pub fn new(hub: &Arc<crate::tail::Hub>, fence: Arc<Fence>) -> Self {
+    pub fn new(hub: &Arc<crate::watch::Hub>, fence: Arc<Fence>) -> Self {
         let wd = hub
             .watch(&fence.dir.join("cgroup.events"), &fence.changed)
             .ok();

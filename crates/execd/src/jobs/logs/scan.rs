@@ -1,14 +1,13 @@
 //! The scan backwards: where the newest lines of a read begin.
 
-use super::super::output::Guard;
-use super::super::output::Output;
+use super::super::output::{self, Guard, Marks};
 use super::super::*;
 use super::lines::{ERR, OUT, Open, pieces, split_lines, usize_of};
 use super::long::{Judged, judge};
 use super::merge::Reader;
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
-use super::source::{CHUNK, Src, bounds, mid_line};
+use super::source::{CHUNK, Src, bounds, line_key, mid_line};
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::{
     AnswerEnd, Key, LINE, STARTED, answer_more, given, item_time, mark_advance, merge_lt,
@@ -108,13 +107,13 @@ pub(super) fn offer(
     newest: &mut Newest,
     src: &Src,
     w: &Want,
-    held: &Output,
+    held: &Marks,
     c: u64,
     f: Found,
     text: &[u8],
     judged: Option<bool>,
 ) {
-    let key = held.line_key(src.born, f.start);
+    let key = line_key(held, src.born, f.start);
     if f.line < c
         && src
             .matches(w, f.stream, f.start, &key, text, judged)
@@ -137,6 +136,7 @@ async fn judged_offer(
     src: &Src,
     w: &Want,
     mut out: Guard,
+    marks: &Marks,
     c: u64,
     f: Found,
     text: &[u8],
@@ -150,14 +150,9 @@ async fn judged_offer(
     // With no query every line counts, and there is nothing to read it whole for.
     if w.query.is_some() && verdict[s].is_none_or(|v| v.0 != f.line) {
         let (born, line) = (src.born, f.line);
-        let (guard, judged) = judge(
-            out,
-            &src.cell,
-            s,
-            line,
-            |out| out.line_key(born, line).time,
-            |time, text| w.keep(&src.job, src.run, s, time, text).is_some(),
-        )
+        let (guard, judged) = judge(out, &src.cell, s, line, born, |time, text| {
+            w.keep(&src.job, src.run, s, time, text).is_some()
+        })
         .await
         .map_err(|()| src.unread())?;
         out = guard;
@@ -170,7 +165,7 @@ async fn judged_offer(
         }
     }
     let judged = verdict[s].filter(|v| v.0 == f.line).map(|v| v.1);
-    offer(newest, src, w, &out, c, f, text, judged);
+    offer(newest, src, w, marks, c, f, text, judged);
     Ok(out)
 }
 
@@ -196,6 +191,7 @@ pub(super) async fn window(
     let mut has = [false; 2];
     let mut tops = [None; 2];
     let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
+    let mut marks = Marks::default();
     let mut at_from = Vec::new();
     // A search judges a long line once; `unfinished` names the one it can give nothing of yet.
     let mut verdict: [Option<(u64, bool)>; 2] = [None; 2];
@@ -206,13 +202,17 @@ pub(super) async fn window(
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let mut out = output.clone().lock_owned().await;
-        let base = out.first();
+        let base = bounds(&locked(&src.cell)).0;
         if !begun || at < base {
-            // The first chunk, or the ring evicted under the scan: begin again at what is held.
+            // The first chunk, or the output dropped under the scan: begin again at what is held.
             lo = c.saturating_sub(depth).max(base);
             at = lo;
             bottom = lo <= base;
-            skip = [OUT, ERR].map(|s| !(lo == base && out.begins_line(s)));
+            let (guard, starts) = output::line_starts(out, lo).await;
+            out = guard;
+            let starts = starts.map_err(|_| src.unread())?;
+            skip = [OUT, ERR].map(|s| !(lo == base && starts[s]));
+            marks = Marks::default();
             first = [lo; 2];
             has = [false; 2];
             open = [None, None];
@@ -243,6 +243,7 @@ pub(super) async fn window(
                     src,
                     w,
                     out,
+                    &marks,
                     c,
                     f,
                     &text,
@@ -251,13 +252,16 @@ pub(super) async fn window(
                 )
                 .await?;
             }
+            let (guard, at_end) = output::line_starts(out, end).await;
+            out = guard;
+            let at_end = at_end.map_err(|_| src.unread())?;
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
                     // What is not given is read on from its first byte.
                     Some(o) if unfinished[s] == Some(o.line) => Some(o.line),
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
-                    None if !has[s] && !out.ends_mid_line(s) => Some(end),
+                    None if !has[s] && at_end[s] => Some(end),
                     None => None,
                 };
             }
@@ -276,7 +280,8 @@ pub(super) async fn window(
                         .min(c),
                 )
             };
-            at_from.push(from.map_or(0, |f| out.line_key(born, f).time));
+            drop(out);
+            at_from.push(from.map_or(0, |f| line_key(&marks, born, f).time));
             return Ok(Some(Window {
                 lines: newest
                     .held
@@ -292,46 +297,56 @@ pub(super) async fn window(
             }));
         }
         let max = usize_of(end - at).min(CHUNK);
-        let (guard, (from, data, ranges)) = src.read(out, at, max).await?;
+        let (guard, window) = src.read(out, at, max).await?;
         out = guard;
-        if data.is_empty() {
+        // Nothing, or what was to be read is gone: the run is read from its start.
+        if window.data.is_empty() || window.from > at {
             return Ok(None);
         }
-        let next = from + data.len() as u64;
-        pieces(from, data, &ranges, |s, mut a, mut piece| {
-            if !w.stream[s] {
-                return;
-            }
-            has[s] |= a < c;
-            if skip[s] {
-                let Some(i) = memchr::memchr(b'\n', &piece) else {
+        let next = window.from + window.data.len() as u64;
+        let opened = open.iter().flatten().map(|o| o.start);
+        let keep: Vec<u64> = opened.chain(first).chain([lo]).collect();
+        marks.take(keep, window.marks);
+        pieces(
+            window.from,
+            window.data,
+            &window.stderr,
+            |s, mut a, mut piece| {
+                if !w.stream[s] {
                     return;
-                };
-                skip[s] = false;
-                piece = piece.slice(i + 1..);
-                a += i as u64 + 1;
-                first[s] = a;
-            }
-            split_lines(&mut open[s], a, piece, &mut |start, line, text, partial| {
-                let found = Found {
-                    index,
-                    stream: s,
-                    start,
-                    line,
-                };
-                if w.query.is_some() && (partial || start != line) {
-                    later.push((found, text));
-                } else {
-                    offer(&mut newest, src, w, &out, c, found, &text, None);
                 }
-            });
-        });
+                has[s] |= a < c;
+                if skip[s] {
+                    let Some(i) = memchr::memchr(b'\n', &piece) else {
+                        return;
+                    };
+                    skip[s] = false;
+                    piece = piece.slice(i + 1..);
+                    a += i as u64 + 1;
+                    first[s] = a;
+                }
+                split_lines(&mut open[s], a, piece, &mut |start, line, text, partial| {
+                    let found = Found {
+                        index,
+                        stream: s,
+                        start,
+                        line,
+                    };
+                    if w.query.is_some() && (partial || start != line) {
+                        later.push((found, text));
+                    } else {
+                        offer(&mut newest, src, w, &marks, c, found, &text, None);
+                    }
+                });
+            },
+        );
         for (f, text) in later.drain(..) {
             out = judged_offer(
                 &mut newest,
                 src,
                 w,
                 out,
+                &marks,
                 c,
                 f,
                 &text,
@@ -424,8 +439,13 @@ impl Reader {
                     bound = ceil;
                 }
                 // No line at or past the end's time is in: the scan begins where those do.
-                let past = output.lock().await.since(ceil.time.saturating_add(1));
-                top = past.clamp(base, end);
+                let upto = output::Upto { end, ended: sealed };
+                let out = output.clone().lock_owned().await;
+                let past = output::since(out, upto, ceil.time.saturating_add(1))
+                    .await
+                    .1;
+                // Refused: the scan begins at the end, and says the error there.
+                top = past.map_or(end, |past| past.clamp(base, end));
             }
             at.push((top, SCAN, [None; 2]));
             if (end > base || !sealed) && !given(&bound, &self.span.floor) {
@@ -585,9 +605,9 @@ impl Reader {
                 .unwrap_or(end);
             src.started = given(&started_key(src.born), &mark);
             src.gave = src.started;
-            let (end_ns, base, lost_times) = {
+            let (end_ns, base) = {
                 let j = locked(&src.cell);
-                (j.end_ns, bounds(&j).0, j.times_lost)
+                (j.end_ns, bounds(&j).0)
             };
             src.exited = sealed && given(&exit_key(src.born, end_ns), &mark);
             src.bound = mark_advance(
@@ -597,8 +617,8 @@ impl Reader {
                     ..mark
                 },
             );
-            // Left out of the cursor as given, unless it cannot be resumed by time.
-            src.gone |= src.exited && !lost_times;
+            // Left out of the cursor as given.
+            src.gone |= src.exited;
             // A run whose ring dropped bytes, and whose oldest held is in reach of the page, is read from the
             // start: its gap comes where its first line does, and the mark says what of it is not asked for. So
             // is one whose bytes went away under the scan.

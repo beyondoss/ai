@@ -80,9 +80,6 @@ points! {
     EndOutputSynced "end.output_synced" STEP Blocking "jobs.rs: an ended job's output is synced, its row not saved";
     EndSaved "end.saved" STEP Blocking "jobs.rs: an ended job's row is saved";
     OutputSyncBegin "output.sync.begin" STEP Blocking "jobs.rs: an ended job's output sync has not begun";
-    TailBatch "tail.batch" STEP Blocking "jobs.rs: a batch has output to write";
-    JournalBeforeRecord "journal.before_record" STEP Blocking "jobs.rs: a chunk is in the ring, not in the journal";
-    JournalFlushed "journal.flushed" STEP Blocking "jobs.rs: the journal records a push that wrote a chunk; `who` is the pack";
     RingChunkWritten "ring.chunk.written" STEP Blocking "ring.rs: a chunk is in the pack; `who` is the pack";
     UploadStaged "upload.staged" STEP Async "rest/archive.rs: an upload is staged and checked, not committed";
     UploadJournaled "upload.journaled" STEP Async "rest/archive.rs: the apply's steps are journaled, none run";
@@ -137,10 +134,8 @@ points! {
     TimesUnlink "times.unlink" EFFECT Blocking "times.rs: a temporary removed, or an index the disk refused";
     TimesAppend "times.append" WRITE Blocking "times.rs: a record appended";
     SpoolMkdir "spool.mkdir" EFFECT Blocking "spool.rs: a directory of the spool";
-    SpoolCreate "spool.create" EFFECT Blocking "spool.rs: a job's output file";
+    SpoolOpen "spool.open" EFFECT Blocking "spool.rs: a job's spool looked at after a restart";
     SpoolRemove "spool.remove" EFFECT Blocking "spool.rs: a spool removed";
-    SpoolProbe "spool.probe" EFFECT Blocking "spool.rs: the scratch file of the hole-punch probe";
-    SpoolPunchProbe "spool.punch_probe" EFFECT Blocking "spool.rs: the probe's punch";
     SpoolRead "spool.read" PASS Blocking "tail.rs: one read of a job's output file";
     TailPunch "tail.punch" EFFECT Blocking "tail.rs: what was read returned to the filesystem";
     RingRead "ring.read" EFFECT Blocking "ring.rs: bytes of a chunk on disk read back";
@@ -172,7 +167,6 @@ points! {
     TermTty "term.tty" EFFECT Blocking "term.rs: the terminal given to its user";
     TermFrame "term.frame" WRITE Blocking "term.rs: a frame from the keeper to execd";
     TermRequest "term.request.write" WRITE Async "term.rs: a frame from execd to the keeper";
-    LaneThread "lane.thread" EFFECT Blocking "jobs.rs: a tail's own thread";
     LogCreate "log.create" EFFECT Blocking "log/write.rs: the one log's directory or a segment made";
     LogHeader "log.header" WRITE Blocking "log/write.rs: a segment's header";
     LogAppend "log.append" WRITE Blocking "log/write.rs: a record";
@@ -182,7 +176,6 @@ points! {
     LogOpen "log.open" EFFECT Blocking "log/read.rs: a segment opened";
     LogRead "log.read" EFFECT Blocking "log/read.rs: a segment read";
     OutputThread "output.thread" EFFECT Blocking "jobs/output.rs: a thread for a job's output";
-    OutputRemove "output.remove" EFFECT Blocking "jobs/output.rs: a job's file removed";
     SyncThread "sync.thread" EFFECT Blocking "durable.rs: one fsync's thread";
     FilesMkdir "files.mkdir" EFFECT Blocking "rest/fsops.rs: a missing parent";
     FilesRmdir "files.rmdir" EFFECT Blocking "rest/fsops.rs: a parent taken back";

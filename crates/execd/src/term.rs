@@ -514,7 +514,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                             let done = ready.append(
                                 Stream::Stdout,
                                 &mut buf[..RECORD + n],
-                                crate::times::now_ns() / 1_000,
+                                crate::stamp::now_ns() / 1_000,
                             );
                             let refused = match done {
                                 Ok(done) => {
