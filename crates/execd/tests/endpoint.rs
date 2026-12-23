@@ -335,15 +335,7 @@ async fn a_client_that_leaves_mid_stream_loses_its_command() {
     ))
     .await
     .unwrap();
-    let pid: i32 = loop {
-        if let Some(p) = std::fs::read_to_string(&pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-        {
-            break p;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let pid: i32 = support::number_in(&pidfile).await;
     assert!(alive(pid));
     drop(sock);
     wait_gone(pid).await;
@@ -381,15 +373,7 @@ async fn shutdown_kills_every_running_group() {
     let mut req = run("sh", &["-c", &script]);
     req["job"] = json!({ "op": "start", "scope": "s", "id": "ab", "hold": false, "label": "t" });
     assert_eq!(post(addr, &[], &req).await.status, 200);
-    let pid: i32 = loop {
-        if let Some(p) = std::fs::read_to_string(&pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-        {
-            break p;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let pid: i32 = support::number_in(&pidfile).await;
     assert!(alive(pid));
     assert_eq!(server.shutdown().await, 1);
     wait_gone(pid).await;
@@ -575,11 +559,7 @@ async fn output_over_the_cap_is_an_error_and_exactly_at_it_is_the_whole_output()
     );
     assert!(!a.json().as_object().unwrap().contains_key("stdout"));
     // The group, backgrounded sleep included, was killed.
-    let pid: i32 = std::fs::read_to_string(&pidfile)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid: i32 = support::number_in(&pidfile).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let leftovers = std::fs::read_dir("/proc")
         .unwrap()

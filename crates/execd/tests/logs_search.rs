@@ -1149,3 +1149,57 @@ async fn context_stops_at_a_line_left_out() {
         assert_eq!(left, 2, "tail {tail}");
     }
 }
+
+/// The threads of `pid` kept for reads.
+fn read_threads(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+        .filter(|t| {
+            std::fs::read_to_string(t.path().join("comm")).is_ok_and(|n| n.trim() == "execd-read")
+        })
+        .count()
+}
+
+/// Output on disk is read on a thread that stays for the next piece: one made for each waits its turn on a busy
+/// CPU every time (`mut_read_thread_per_piece`).
+#[tokio::test]
+async fn a_search_reads_on_a_thread_that_stays() {
+    let fx = rig();
+    fx.start("api", &json_lines("api", 20_000)).await;
+    fx.ended(&["api"]).await;
+    let found = fx.get(&[("query", "no-such-text")]).await;
+    assert_eq!(
+        entries(&found)
+            .iter()
+            .filter(|e| e["type"] == "line")
+            .count(),
+        0
+    );
+    let kept = read_threads(fx.execd.pid());
+    assert!(kept >= 1, "no thread stayed after the reads");
+}
+
+/// Where no thread can be made, a read goes to one that is kept; with none it fails, to be tried again. It is
+/// never made on the runtime, which a disk that hangs would hang.
+#[tokio::test]
+async fn with_no_thread_for_a_read_it_takes_a_kept_one_or_says_try_again() {
+    let fx = rig();
+    fx.start("api", &json_lines("api", 20_000)).await;
+    fx.ended(&["api"]).await;
+    let params = [("query", "level:error"), ("limit", "10000")];
+    fx.points.fail("proc.thread", 11);
+    let r = fx.rest.call("GET", &url(&params), &[], b"").await;
+    assert_error(&r, 500, "internal_error");
+    assert!(
+        fx.points.count("proc.thread") > 0,
+        "the point was not reached"
+    );
+    fx.points.clear();
+    let (with, _) = fx.all(&params, 600_000).await;
+    assert!(!with.is_empty());
+    // The thread that read is kept: no other is needed.
+    fx.points.fail("proc.thread", 11);
+    let (kept, _) = fx.all(&params, 600_000).await;
+    assert_eq!(with, kept);
+}

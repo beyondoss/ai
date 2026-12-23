@@ -333,17 +333,18 @@ class AsyncHttpTransport:
 
     async def _open_raw(
         self,
-        body: bytes,
+        body: bytes | None,
         timeout_ms: int,
         *,
         refresh: bool = False,
         heartbeat_seconds: int | None = None,
+        target: _http.Target | None = None,
     ) -> _Response | _Refusal:
         deadline = time.monotonic() + timeout_ms / 1000 + _wire.GRACE_S
         beat = _wire.check_heartbeat(heartbeat_seconds)
         extra = [] if beat is None else [(_wire.HEARTBEAT_HEADER, str(beat))]
         request = _http.build_request(
-            self._target, self._headers + await self._bearer(refresh) + extra, body
+            target or self._target, self._headers + await self._bearer(refresh) + extra, body
         )
         t = self._target
         try:
@@ -383,7 +384,7 @@ class AsyncHttpTransport:
         await resp.close()
         if parsed.status == 401 and callable(self._token) and not refresh:
             return await self._open_raw(
-                body, timeout_ms, refresh=True, heartbeat_seconds=heartbeat_seconds
+                body, timeout_ms, refresh=True, heartbeat_seconds=heartbeat_seconds, target=target
             )
         return _Refusal(parsed.status, _wire.retry_after_s(parsed.headers), err_body)
 
@@ -491,6 +492,26 @@ class AsyncHttpTransport:
             await got.close()
             raise _wire.not_a_stream(self.url)
         return AsyncJobOpened(got.status, lines=_Lines(got, silence_ms / 1000), close=got.close)
+
+    async def logs_open(self, params: list[tuple[str, str]], follow: bool) -> AsyncJobOpened:
+        """One ``GET /v1/logs`` with these parameters: what the endpoint answered, never retried. With
+        ``follow`` a success's ``lines`` are the stream's; otherwise, and for a refusal, the one line is the
+        body."""
+        ms = _wire.STREAM_DEADLINE_MS if follow else DEFAULT_TIMEOUT_MS
+        target = _http.parse_url(_wire.logs_url(self.url, params))
+        got = await self._open_raw(None, ms, target=target)
+        if isinstance(got, _Refusal):
+            return AsyncJobOpened(got.status, got.retry_after_s, lines=_one_line(got.body))
+        if not follow:
+            try:
+                answer = await got.read_capped(_wire.LOGS_MAX_RESPONSE)
+            finally:
+                await got.close()
+            return AsyncJobOpened(got.status, lines=_one_line(answer))
+        if not _http.is_ndjson(got.headers):
+            await got.close()
+            raise _wire.not_a_stream(self.url)
+        return AsyncJobOpened(got.status, lines=_Lines(got, _wire.SILENCE_S), close=got.close)
 
     _env_proved = False
 

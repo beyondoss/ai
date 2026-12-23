@@ -69,6 +69,7 @@ variables alone ([Configuration](#configuration)).
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
 | `crates/execd-sim`             | the simulator's pure half (not published): plan, history, and the oracle of `docs/PROMISES.md`                                                                                                                                                                                              |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
+| `src/reads.rs`                 | the threads a job's output on disk is read on: kept, execd's own, bounded (64 places)                                                                                                                                                                                                       |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
 | `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
@@ -1211,9 +1212,17 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
   `out_end` always has its bytes behind it.
 - `read`, a stream and `logs` answer from the cell alone when there are no bytes to send. Otherwise they await the output and look at the cell
   again (under the output's lock its numbers are the ring's). Bytes in the unfinished chunk are copied on the runtime; a window with bytes on
-  disk is read on a thread of its own (`output::read`), and a stream reads up to 512 KiB a hop (`READ_AHEAD`) and cuts its frames from
-  that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is stuck waits, and only it does; a stream keeps
-  sending heartbeats while it waits.
+  disk is read on a thread of execd's own that is kept for the next read (`src/reads.rs`), and a stream reads up to 512 KiB a hop
+  (`READ_AHEAD`) and cuts its frames from that: a hop a 64 KiB frame cost `attach` a third of its rate. The thread is kept because one
+  made for each piece waits for its first turn on a busy CPU, some milliseconds each time, where one that was asleep runs at once: a
+  search over 8 MiB beside a program that uses the CPU took 1.5 s for 40 ms of work, and takes 45 ms. A read the disk never answers
+  cannot be cancelled. It keeps its thread, one of 64 places and its job's output lock until the disk does, so a job has at most one
+  such read, and a stream of that job keeps sending heartbeats while it waits. It takes nothing of the runtime's blocking pool (the
+  archive, the journal and the listener), and no stop or restart waits for it. With every place taken, a read fails after 5 s as one
+  the disk refused does, and nothing is moved past. A caller that leaves while its read waits never has it begun. Where no thread can
+  be made, a read takes a kept one when it is free, and with none it fails the same way: it is never made on the runtime, which a
+  disk that hangs would hang (`tests/reads.rs`, `tests/logs_search.rs`; `mut_read_thread_per_piece`,
+  `mut_read_on_runtime_pool`, `mut_read_no_place_bound`).
 - A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
 
@@ -1423,6 +1432,8 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG31 context gives exactly the lines within N of a match, each once                                                                                                                                                                                   | `context_step`                                          | `mut_context_after_one_more`, `mut_context_drops_after`                                                                                             |
 | LG32 held lines are the newest N that fit in 256 KiB                                                                                                                                                                                                  | `context_keeps`                                         | `mut_context_keeps_one_less`, `mut_context_ignores_bytes`                                                                                           |
 | LG34 after a tail a new match brings every line before it; else each line goes by what was given                                                                                                                                                      | `window_owes`                                           | `mut_context_lead_by_own_place`                                                                                                                     |
+| LG39 the rest of a cut line is read once, and a cursor keeps that it was met                                                                                                                                                                          | `fragment_resume`                                       | `mut_fragment_read_again`, `mut_fragment_forgets_seen`                                                                                              |
+| LG38 a gap is entered before every line after its loss                                                                                                                                                                                                | `gap_upto`                                              | `mut_gap_at_the_first_line_closed`                                                                                                                  |
 | LG37 a cursor never passes a loss that was not told                                                                                                                                                                                                   | `cursor_before_loss`                                    | `mut_cursor_passes_an_untold_gap`                                                                                                                   |
 | LG35 a part of a long line ends between characters                                                                                                                                                                                                    | `part_end`                                              | `mut_part_cuts_a_character`                                                                                                                         |
 | LG42 a search leaves out a line over the cap and counts it once                                                                                                                                                                                       | `long_part`                                             | `mut_long_line_silent`                                                                                                                              |
@@ -1642,6 +1653,12 @@ writing it again (about 20 MB/s of output).
 
 Costs (`benches/logs_query.py`, and `tail_cost` in `src/jobs/logs/tests.rs`): the answer is built from chunks of the ring and
 written in batches of 32 KiB through the stream's bounded channel, so a slow reader stalls the query, not the job.
+
+By the job a person comes to do (watch, open, a crash, jump to a time, scroll back, hunt, context, charts, fields, an
+agent's errors, the view left open): `benches/logs_jtbd.sh` builds the shipped musl binary and the TypeScript SDK, and
+prints for seeded sandboxes the time each takes from the first request to the last byte, its requests, its CPU, what it
+slows the customer's own work, and execd's Pss before, at its peak and a minute after. It needs `sandbox.logs()`
+(`sdk/ts/sandbox`); h and i need a build with the fields and aggregations routes (`INSIGHT_BIN`).
 
 **Shutdown.** Two signals stop execd, and they differ in what happens to jobs (service-init sends `SIGTERM` for a sandbox stop and
 `SIGHUP` for a restart of execd, `workload_signal`). Both stop the accept loop and drop every open connection; the kernel then decides
