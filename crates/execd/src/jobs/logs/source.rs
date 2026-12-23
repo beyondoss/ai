@@ -11,9 +11,9 @@ use super::select::Want;
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
-    Cursor, GAP, Key, LINE, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts, gap_upto,
-    given, in_span, item_time, mark_advance, merge_lt, page_holds, page_reads, rewind_owes,
-    vanished_owes,
+    Cursor, GAP, Key, LINE, LongPart, cursor_before_loss, cursor_resume, fragment_resume, gap_cuts,
+    gap_upto, given, in_span, item_time, long_part, mark_advance, merge_lt, page_holds, page_reads,
+    rewind_owes, vanished_owes,
 };
 use logs_query::Summary;
 use std::collections::VecDeque;
@@ -946,22 +946,66 @@ impl Src {
                     Judged::Unfinished { .. } => Verdict {
                         line,
                         matched: true,
-                        unsearched: false,
+                        too_long: false,
                         level: None,
                     },
                 });
             }
-            let said = self.verdict[s].as_ref().map(|v| {
-                let said = Said {
-                    level: v.level.clone(),
-                    message: message.filter(|_| p.start == p.line),
-                    unsearched: v.unsearched && w.query.is_some(),
-                };
-                (v.matched, Box::new(said))
-            });
-            self.close(&out.times, w, p, said);
+            let Some(v) = self.verdict[s].as_ref() else {
+                continue;
+            };
+            match long_part(w.query.is_some(), v.too_long, p.start == p.line) {
+                LongPart::Read => {
+                    let said = Said {
+                        level: v.level.clone(),
+                        message: message.filter(|_| p.start == p.line),
+                    };
+                    let said = (v.matched, Box::new(said));
+                    self.close(&out.times, w, p, Some(said));
+                }
+                LongPart::Count => self.skip_line(&out.times, p),
+                LongPart::Drop => {}
+            }
         }
         Ok(out)
+    }
+
+    /// A line a search leaves out, at its first part: queued in its place, to be counted as the merge passes it, so
+    /// a cursor taken before then reads it again and one taken after is past it. Context does not reach across it.
+    fn skip_line(&mut self, t: &Times, p: Part) {
+        let (s, start) = (p.stream, p.start);
+        let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
+        let born = self.born;
+        self.announce_gap(start, |at| item_time(t.time_at(at).unwrap_or(born), born));
+        let l = Ln {
+            stream: s,
+            skipped: true,
+            seen: false,
+            start,
+            line: p.line,
+            said: None,
+            ns,
+            partial: false,
+            matched: false,
+            cut: false,
+            owed: u8::try_from(self.ctx.owed[s]).unwrap_or(u8::MAX),
+            text: Bytes::new(),
+        };
+        let key = self.line_key(&l);
+        self.bound = mark_advance(self.bound, key);
+        let past = self.page.is_some_and(|p| !merge_lt(&key, &p));
+        let given = self.after.is_some_and(|m| given(&key, &m));
+        if !self.span.holds(&key) || !page_holds(start, self.cut_at[s]) {
+            return;
+        }
+        // Context stops here whoever counts the line: a page or a resume that does not must give the same lines.
+        self.ctx.restart(s, 0);
+        // Not this answer's to count: past its page, given by an earlier one, or before a tail's oldest match,
+        // where it is read only on the way to the lines of context.
+        if !past && !given && start >= self.ctx.quiet[s] {
+            self.fresh = true;
+            self.ready[s].push_back(l);
+        }
     }
 
     /// The first key among the lines still to be read on for.
@@ -989,6 +1033,7 @@ impl Src {
         };
         let mut l = Ln {
             stream: s,
+            skipped: false,
             seen: false,
             start,
             line: p.line,
@@ -1023,7 +1068,6 @@ impl Src {
                 Box::new(Said {
                     level: read.level,
                     message: read.message,
-                    unsearched: false,
                 })
             });
         }

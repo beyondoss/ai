@@ -67,8 +67,17 @@ pub(crate) fn clean(line: &[u8]) -> Cow<'_, str> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     match strip_colour(line) {
-        Cow::Borrowed(b) => String::from_utf8_lossy(b),
-        Cow::Owned(b) => Cow::Owned(String::from_utf8_lossy(&b).into_owned()),
+        Cow::Borrowed(b) => text_of(b),
+        Cow::Owned(b) => Cow::Owned(text_of(&b).into_owned()),
+    }
+}
+
+/// `b` as text, what is not UTF-8 replaced. Nearly every line is, and std checks that several times faster than
+/// the lossy read does.
+fn text_of(b: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(b) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(b),
     }
 }
 
@@ -130,6 +139,50 @@ pub(crate) fn object(text: &str) -> Option<Map<String, Value>> {
         return None;
     }
     serde_json::from_str(text).ok()
+}
+
+/// [`object`] with only the members a lookup of one of `names` can reach: a key that is a name, or what a name
+/// has before one of its dots. The line is read whole, so it is an object exactly when [`object`] says so.
+pub(crate) fn named(text: &str, names: &[String]) -> Option<Map<String, Value>> {
+    if !looks_like_object(text) {
+        return None;
+    }
+    let mut json = serde_json::Deserializer::from_str(text);
+    let kept = json.deserialize_map(Named(names)).ok()?;
+    json.end().ok()?;
+    Some(kept)
+}
+
+struct Named<'n>(&'n [String]);
+
+impl<'de> Visitor<'de> for Named<'_> {
+    type Value = Map<String, Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut kept = Map::new();
+        while let Some(Text(key)) = map.next_key()? {
+            let reached = self.0.iter().any(|name| {
+                name.strip_prefix(&*key).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with('.') && !cfg!(feature = "mut_named_forgets_dotted")
+                })
+            });
+            if reached {
+                // A repeated key's last value wins, as in `object`.
+                if !(cfg!(feature = "mut_named_keeps_first") && kept.contains_key(&*key)) {
+                    let value = map.next_value()?;
+                    kept.insert(key.into_owned(), value);
+                    continue;
+                }
+            }
+            map.next_value_seed(Skip)?;
+        }
+        Ok(kept)
+    }
 }
 
 /// A value a `level` or a `message` can be taken from.

@@ -874,27 +874,130 @@ async fn a_search_waits_for_a_long_line_to_end() {
     assert!(got.ends_with("x needle"));
 }
 
-/// A line over 1 MiB is not searched: a search gives it whatever it asks, saying so.
+/// What one answer says it left out.
+fn left_out(d: &Value) -> u64 {
+    d.get("skipped_long_lines").map_or(0, |n| {
+        let n = n.as_u64().unwrap();
+        assert!(n > 0, "absent when none: {d}");
+        n
+    })
+}
+
+/// A line over 1 MiB is not searched: a search leaves it out and says how many it left out, each once however the
+/// read is cut: one answer, a line at a time, a budget that is always spent, a tail and the pages before it, with
+/// context, and followed. A read with no query gives every line.
 #[tokio::test]
-async fn a_line_too_long_to_search_is_given_saying_so() {
+async fn a_search_counts_each_line_too_long_to_search_once() {
     let fx = rig();
+    let huge = |n: u32| format!("head -c {n} /dev/zero | tr '\\0' x; echo");
     fx.start(
-        "web",
-        "head -c 1100000 /dev/zero | tr '\\0' x; echo; echo needle",
+        "a",
+        &format!(
+            "echo needle-1; {}; echo hay; echo needle-2; {}; echo needle-3; echo hay",
+            huge(1_100_000),
+            huge(1_200_000)
+        ),
     )
     .await;
-    fx.ended(&["web"]).await;
-    let d = fx.get(&[("query", "needle")]).await;
-    let got = entries(&d);
-    let got = lines(&got);
-    let unsearched: usize = got
+    fx.ended(&["a"]).await;
+    // A run with nothing to find: its long line is left out all the same.
+    fx.start("b", &format!("{}; echo hay", huge(1_100_000)))
+        .await;
+    fx.ended(&["b"]).await;
+    const NEEDLES: [&str; 3] = ["needle-1", "needle-2", "needle-3"];
+    let found = |all: &[Value]| {
+        let mut texts = texts(all);
+        texts.retain(|t| t.starts_with("needle"));
+        texts.sort_unstable();
+        texts
+    };
+    let small = |all: &[Value]| assert!(texts(all).iter().all(|t| t.len() < 100));
+
+    let one = fx.get(&[("query", "needle")]).await;
+    assert_eq!(left_out(&one), 3, "{one}");
+    assert_eq!(found(&entries(&one)), NEEDLES);
+    small(&entries(&one));
+
+    // Read on from each cursor until there is no more.
+    for (params, budget) in [
+        (vec![("query", "needle"), ("limit", "1")], 600_000),
+        (vec![("query", "needle"), ("limit", "10000")], 0),
+        (
+            vec![("query", "needle"), ("context", "2"), ("limit", "1")],
+            600_000,
+        ),
+    ] {
+        fx.points.set("logs.budget", budget);
+        let (mut got, mut cursor, mut left) = (Vec::new(), String::new(), 0);
+        for answer in 0.. {
+            assert!(answer < 1000, "reading on does not end: {params:?}");
+            let mut p = params.clone();
+            if !cursor.is_empty() {
+                p.push(("cursor", &cursor));
+            }
+            let d = fx.get(&p).await;
+            left += left_out(&d);
+            got.extend(entries(&d));
+            if d["more"] != true {
+                break;
+            }
+            cursor = d["cursor"].as_str().unwrap().to_owned();
+        }
+        fx.points.set("logs.budget", 600_000);
+        assert_eq!(left, 3, "{params:?}");
+        assert_eq!(found(&got), NEEDLES, "{params:?}");
+        small(&got);
+    }
+
+    // The newest matches, then the pages before them.
+    for tail in ["1", "2", "3", "10"] {
+        let mut d = fx.get(&[("query", "needle"), ("tail", tail)]).await;
+        let (mut got, mut left) = (entries(&d), left_out(&d));
+        while let Some(before) = d["before"].as_str().map(str::to_owned) {
+            d = fx
+                .get(&[("query", "needle"), ("tail", tail), ("before", &before)])
+                .await;
+            got.extend(entries(&d));
+            left += left_out(&d);
+        }
+        assert_eq!(left, 3, "tail {tail}");
+        assert_eq!(found(&got), NEEDLES, "tail {tail}");
+        small(&got);
+    }
+
+    // A follow says it on its cursor frames.
+    let mut stream = fx
+        .rest
+        .open(
+            "GET",
+            &url(&[("query", "needle"), ("follow", "true")]),
+            &[],
+            b"",
+        )
+        .await;
+    let (mut left, mut lines) = (0, 0);
+    while left < 3 || lines < 3 {
+        let frame = stream
+            .next(Duration::from_secs(30))
+            .await
+            .expect("the follow says what it left out");
+        if frame.get("cursor").is_some() {
+            left += left_out(&frame);
+        } else if frame["type"] == "line" {
+            lines += 1;
+        }
+    }
+    assert_eq!(left, 3);
+
+    let (all, _) = fx.all(&[("limit", "10000")], 600_000).await;
+    let x: usize = texts(&all)
         .iter()
-        .filter(|l| l["unsearched"] == true)
-        .map(|l| l["line"].as_str().unwrap().len())
+        .filter(|t| t.starts_with('x'))
+        .map(String::len)
         .sum();
-    assert_eq!(unsearched, 1_100_000);
-    assert_eq!(got.last().unwrap()["line"], "needle");
-    assert!(got.last().unwrap().get("unsearched").is_none());
+    assert_eq!(x, 3_400_000);
+    let plain = fx.get(&[("limit", "10000")]).await;
+    assert!(plain.get("skipped_long_lines").is_none());
 }
 
 /// Pieces of 4 KiB, as many reads of many runs at once make them, give what whole pieces give: lines cut between
@@ -921,5 +1024,128 @@ async fn small_pieces_give_the_same_entries() {
         fx.points.set("logs.pool", 4 << 20);
         assert_eq!(once(&small), once(&whole), "{params:?}");
         assert!(!whole.is_empty());
+    }
+}
+
+/// Pages back over answers cut at their bytes (1 MiB), and between the parts of a long line: together they are
+/// every entry once, and each stops at its cap, control bytes written as six among them.
+#[tokio::test]
+async fn pages_back_cut_by_bytes_and_inside_a_long_line_miss_nothing() {
+    let fx = rig();
+    // 40 lines of 60 000 bytes, a line of four parts among them, and ten of control bytes.
+    fx.start(
+        "web",
+        "y=$(head -c 60000 /dev/zero | tr '\\0' y); i=1; while [ $i -le 20 ]; do echo \"$i $y\"; i=$((i+1)); done; \
+         head -c 200000 /dev/zero | tr '\\0' z; echo; \
+         i=1; while [ $i -le 10 ]; do head -c 30000 /dev/zero | tr '\\0' '\\001'; echo; i=$((i+1)); done; \
+         i=21; while [ $i -le 40 ]; do echo \"$i $y\"; i=$((i+1)); done",
+    )
+    .await;
+    fx.ended(&["web"]).await;
+    let (all, _) = fx.all(&[("limit", "10000")], 600_000).await;
+    assert_eq!(lines(&all).len(), 54);
+    for tail in ["1", "10000"] {
+        let mut pages: Vec<Vec<Value>> = Vec::new();
+        let mut before = String::new();
+        loop {
+            let mut params = vec![("tail", tail)];
+            if !before.is_empty() {
+                params.push(("before", &before));
+            }
+            let r = fx.rest.call("GET", &url(&params), &[], b"").await;
+            assert_eq!(r.status, 200);
+            assert!(r.body.len() < (1 << 20) + 4096, "{} bytes", r.body.len());
+            let d = r.json();
+            pages.push(entries(&d));
+            let Some(b) = d["before"].as_str() else {
+                break;
+            };
+            before = b.to_owned();
+            assert!(pages.len() < 200, "paging back does not end");
+        }
+        assert!(pages.len() > 1, "nothing was cut");
+        let paged: Vec<Value> = pages.into_iter().rev().flatten().collect();
+        assert_eq!(once(&paged), once(&all), "tail {tail}");
+    }
+}
+
+/// Context does not reach across a line that was left out: the matches just before and just after it bring the
+/// lines on their own side of it, however the read is cut, and it is counted once.
+#[tokio::test]
+async fn context_stops_at_a_line_left_out() {
+    let fx = rig();
+    let huge = "head -c 1100000 /dev/zero | tr '\\0' x; echo";
+    fx.start(
+        "a",
+        &format!("for i in 1 2 3 4 5; do echo p$i; done; echo match-1; {huge}; echo match-2; for i in 1 2 3 4 5; do echo s$i; done"),
+    )
+    .await;
+    fx.ended(&["a"]).await;
+    // After a match, nothing past the line left out.
+    fx.start(
+        "b",
+        &format!("echo q1; echo q2; echo q3; echo match-3; echo r1; {huge}; echo r2; echo r3"),
+    )
+    .await;
+    fx.ended(&["b"]).await;
+    let want = [
+        "match-1", "match-2", "match-3", "p3", "p4", "p5", "q1", "q2", "q3", "r1", "s1", "s2", "s3",
+    ];
+    let sorted = |all: &[Value]| {
+        let mut t = texts(all);
+        t.sort_unstable();
+        t
+    };
+    let params = [("query", "match"), ("context", "3")];
+
+    let one = fx.get(&params).await;
+    assert_eq!(sorted(&entries(&one)), want);
+    assert_eq!(left_out(&one), 2);
+
+    for (limit, budget) in [("1", 600_000), ("10000", 0)] {
+        fx.points.set("logs.budget", budget);
+        let (mut got, mut cursor, mut left) = (Vec::new(), String::new(), 0);
+        for answer in 0.. {
+            assert!(answer < 1000, "reading on does not end");
+            let mut p = params.to_vec();
+            p.push(("limit", limit));
+            if !cursor.is_empty() {
+                p.push(("cursor", &cursor));
+            }
+            let d = fx.get(&p).await;
+            left += left_out(&d);
+            got.extend(entries(&d));
+            if d["more"] != true {
+                break;
+            }
+            cursor = d["cursor"].as_str().unwrap().to_owned();
+        }
+        fx.points.set("logs.budget", 600_000);
+        assert_eq!(sorted(&got), want, "limit {limit}, budget {budget}");
+        assert_eq!(left, 2, "limit {limit}, budget {budget}");
+    }
+
+    // Pages back may give a line of context on both sides of their edge, and none that a read forward does not.
+    for tail in ["1", "2", "3"] {
+        let (mut got, mut left, mut before) = (Vec::new(), 0, String::new());
+        for page in 0.. {
+            assert!(page < 100, "paging back does not end");
+            let mut p = params.to_vec();
+            p.push(("tail", tail));
+            if !before.is_empty() {
+                p.push(("before", &before));
+            }
+            let d = fx.get(&p).await;
+            left += left_out(&d);
+            got.extend(entries(&d));
+            let Some(b) = d["before"].as_str() else {
+                break;
+            };
+            before = b.to_owned();
+        }
+        let mut texts = sorted(&got);
+        texts.dedup();
+        assert_eq!(texts, want, "tail {tail}");
+        assert_eq!(left, 2, "tail {tail}");
     }
 }

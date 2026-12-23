@@ -18,6 +18,8 @@ pub(super) const STREAMS: [&str; 2] = ["stdout", "stderr"];
 /// One line (or part of one) ready for the merge.
 pub(super) struct Ln {
     pub(super) stream: usize,
+    /// No line to give: it stands for one a search left out, to be counted in its place.
+    pub(super) skipped: bool,
     /// The cursor's mark says an entry at its place was given.
     pub(super) seen: bool,
 

@@ -30,7 +30,8 @@ const SHORT_ERR: u64 = 16;
 /// Some of a skipped line's rest was met (stdout, stderr).
 const SEEN_OUT: u64 = 32;
 const SEEN_ERR: u64 = 64;
-/// Where in the flags the context lines owed on each stream are.
+/// Where in the flags the context lines owed on each stream are: shifts, not flag values, so the counts sit in
+/// bits 8-15 and 16-23, above the flags.
 const OWED: [u32; 2] = [8, 16];
 
 /// Where a cursor leaves a run that something was read of, per stream (stdout, stderr).
