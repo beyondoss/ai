@@ -1269,6 +1269,10 @@ impl Keeper {
     }
 
     /// Keep `limit` bytes of the job `mark` from now on.
+    #[allow(
+        dead_code,
+        reason = "jobs.rs sends it once it keeps no store of its own"
+    )]
     pub async fn set_limit(&self, mark: &str, limit: u64) -> io::Result<()> {
         self.send(&limited(b'L', limit, mark), &[]).await
     }
