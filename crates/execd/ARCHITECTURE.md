@@ -1473,7 +1473,10 @@ that is not there is one: its bytes are gone.
 **Memory.** A run is read (one 64 KiB ring read under its output lock) only when its next entry could come next, and at
 most `LOADED_MAX` runs hold output at once (`over_budget`); another lets go and is read again from its place. A batch is
 about 32 KiB, a tail's candidates are keys, and the cursor is bounded (`lemma_cursor_bounded`). Nothing is written to
-disk. The reader yields to the runtime after every chunk.
+disk. The reader yields to the runtime after every chunk. A reader whose client takes nothing for
+`STALLED` (100 ms) lets go of every run's loaded output (`Reader::give`) and reads it again from its place, so what a
+stuck follower holds does not grow with the programs (`tests/logs_memory.rs`). A REST document is gathered as the
+JSON it is sent as, its entries written once.
 
 **Filters** run when a line closes, before it is queued (`Want::keep`, the one place a query is tested; `Src::matches` is the one filter of the forward read and the
 tail's scan): `stream`, and
