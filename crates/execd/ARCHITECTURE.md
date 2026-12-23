@@ -1971,6 +1971,24 @@ flight, so the host never reads execd as idle. `timeout_ms` kills the command, b
 be read; after an hour with nothing taken execd closes the connection, which ends all of it as any disconnect does. `tests/endpoint.rs` runs a command that
 writes 256 MiB against a client that never reads and asserts it stalls and stays stalled.
 
+### What answers gathered whole cost
+
+A logs document and a range of a job's output (`GET /v1/logs`, `GET /v1/jobs/{id}/output`) are built whole before they are
+sent, so they share one budget of 8 MiB (`rest/held.rs`). A request takes the most its answer can be before anything is
+read, gives back the rest once the size is known, and holds that until the bytes have left execd. Two searches at most
+hold room while they read, so a waiting search cannot keep reads that take no turn out. With no room within a search's
+wait it is told `503 search_busy`, as a search is. A follower waiting for a line holds nothing. A client that takes
+nothing for the body idle limit is cut off and its bytes come back; a slow one that reads is not.
+`tests/answer_budget.rs`, red under `mut_answers_unbudgeted` and `mut_answers_never_cut`.
+
+On one vCPU and 512 MiB, 64 tails of 563 KiB at once: peak RSS 41.7 MB without the budget and 13.0 MB with it, p50 770 ms
+and 306 ms, none told busy; one caller 10 ms both ways.
+
+An HTTP/2 stream cannot be closed by closing its connection, so it is handed copies of 64 KiB and giving it up lets
+go of the answer (`mut_answers_shared_over_http2`). Not covered: what hyper still holds of such a stream (those
+copies) stays until the connection ends, and what a connection has delivered is counted over all its streams, so one
+other stream that moves keeps a stalled one waiting. The RPC `read` op takes no room.
+
 ### How it is tested against a plain process
 
 `tests/differential.rs` generates seeded shell programs (arbitrary bytes on both streams, sizes from 0 to several MiB, stdin,

@@ -1,0 +1,156 @@
+//! **One budget for every answer gathered whole before it is sent** (a logs document, a range of a job's output).
+//!
+//! A request takes the most its answer can be before anything is read, gives back what it did not need as soon as
+//! the size is known, and holds the rest until the bytes have left execd. With none to take within the time a
+//! search waits for its turn, it is told what a search is told then. A client that takes nothing for
+//! [`body_idle`](super::files::body_idle) is cut off and its bytes come back (`tests/answer_budget.rs`).
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
+
+use super::files::Sink;
+use super::jobs::json_bytes_ok;
+use super::{ApiError, Call};
+use crate::fault::{self, At, Who};
+use crate::http::{Body, Resp, Transport};
+use crate::jobs::logs::{BUSY_WHY, turn};
+
+/// All that answers hold at once, in KiB.
+const BUDGET_KIB: u32 = 8 << 10;
+/// The most a document of logs can be: the 1 MiB it stops at, what one entry adds, and the buffer's growth.
+pub(super) const DOCUMENT_KIB: u32 = 2 << 10;
+/// How many searches hold room while they wait for the turn and read: the rest of the budget stays for reads
+/// that take no turn.
+const SEARCHES: usize = 2;
+/// What is handed to the response at once.
+const CHUNK: usize = 64 << 10;
+
+fn knob(at: At) -> Option<u64> {
+    fault::knob(at, Who::Execd).and_then(|v| v.parse().ok())
+}
+
+fn budget() -> u32 {
+    static OF: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *OF.get_or_init(|| {
+        knob(At::AnswerBudget).map_or(BUDGET_KIB, |n| u32::try_from(n).unwrap_or(BUDGET_KIB))
+    })
+}
+
+fn free() -> &'static Semaphore {
+    static FREE: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    FREE.get_or_init(|| Semaphore::new(budget() as usize))
+}
+
+static SEARCHING: Semaphore = Semaphore::const_new(SEARCHES);
+
+/// Room taken from the budget for one answer.
+pub(super) struct Room {
+    held: Option<SemaphorePermit<'static>>,
+    searching: Option<SemaphorePermit<'static>>,
+}
+
+fn busy() -> ApiError {
+    ApiError::new(503, turn::BUSY, BUSY_WHY).retry_after(1)
+}
+
+/// Room for an answer of at most `kib`, waiting as long as a search waits for its turn. One larger than the whole
+/// budget takes all of it, and so is alone.
+pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
+    if cfg!(feature = "mut_answers_unbudgeted") {
+        return Ok(Room {
+            held: None,
+            searching: None,
+        });
+    }
+    let wait = knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis);
+    let taking = async {
+        let searching = if search {
+            Some(SEARCHING.acquire().await.ok()?)
+        } else {
+            None
+        };
+        let held = free().acquire_many(kib.min(budget())).await.ok()?;
+        Some(Room {
+            held: Some(held),
+            searching,
+        })
+    };
+    tokio::time::timeout(wait, taking)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(busy)
+}
+
+/// The bytes of one answer and the room they hold, until the last piece of them is let go of.
+struct Held {
+    body: Vec<u8>,
+    start: usize,
+    _room: Option<SemaphorePermit<'static>>,
+    /// Dropped with the bytes: what says they have left.
+    _gone: oneshot::Sender<()>,
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        &self.body[self.start..]
+    }
+}
+
+/// Answer `body[start..]`, holding of `room` what it takes until it has left.
+pub(super) fn send(call: &Call, mut body: Vec<u8>, start: usize, room: Room) -> Resp {
+    body.shrink_to_fit();
+    let len = body.len() - start;
+    // The turn's place is for reading; what is held from here is the answer's own size.
+    drop(room.searching);
+    let mut held = room.held;
+    if let Some(all) = &mut held {
+        let spare = all
+            .num_permits()
+            .saturating_sub(body.len().div_ceil(1 << 10));
+        drop(all.split(spare));
+    }
+    let (gone, left) = oneshot::channel();
+    let mut rest = Bytes::from_owner(Held {
+        body,
+        start,
+        _room: held,
+        _gone: gone,
+    });
+    let (tx, rx) = mpsc::channel(1);
+    let conn = call.parts.extensions.get::<Transport>().cloned();
+    // HTTP/2 keeps what a stream's client will not take for as long as the connection lasts, and it is not closed
+    // under the other streams: it is handed copies, so giving the stream up lets go of the answer and its room.
+    let copied = !conn.as_ref().is_some_and(Transport::cuts);
+    let sink = Sink::new(tx, conn);
+    let mut resp = json_bytes_ok(200, Bytes::new());
+    *resp.body_mut() = Body::Stream(rx);
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_LENGTH,
+        hyper::header::HeaderValue::from(len as u64),
+    );
+    tokio::spawn(async move {
+        while !rest.is_empty() {
+            let mut piece = rest.split_to(rest.len().min(CHUNK));
+            if copied && !cfg!(feature = "mut_answers_shared_over_http2") {
+                piece = Bytes::copy_from_slice(&piece);
+            }
+            let taken = if cfg!(feature = "mut_answers_never_cut") {
+                sink.tx.send(piece).await.is_ok()
+            } else {
+                sink.send(piece).await
+            };
+            if !taken {
+                return;
+            }
+        }
+        drop(rest);
+        if !cfg!(feature = "mut_answers_never_cut") {
+            // Handed over is not taken: what the connection still has of it is watched too.
+            sink.finish_when(left).await;
+        }
+    });
+    resp
+}

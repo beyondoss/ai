@@ -596,6 +596,9 @@ mut_merge_time_descending = [
 mut_merge_ignores_run = [
   "beyond-execd-jobs/mut_merge_ignores_run",
 ] # the order does not tell two runs apart (LG8)
+mut_answers_unbudgeted = [] # an answer gathered whole takes no room from the budget (`tests/answer_budget.rs`)
+mut_answers_never_cut = [] # a client that takes nothing of such an answer keeps its room
+mut_answers_shared_over_http2 = []
 mut_logs_hides_unnamed = [] # a job with no name is left out of the logs (P12)
 mut_rest_logs_grants_all = [] # GET /v1/logs reads every scope without asking `log_grant` (L4)
 mut_logs_ignores_scope = [] # the op reads every scope's jobs whatever the request names (L4)
