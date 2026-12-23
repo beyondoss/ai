@@ -269,13 +269,15 @@ impl Writer {
             return Err(io::Error::other("no segment is open"));
         };
         loop {
-            let (who, put) = (Who::Mark(&self.mark), |b: &[u8]| {
-                rustix::io::write(seg.as_fd(), b)
-            });
+            let who = Who::Mark(&self.mark);
             let wrote = if header {
-                fault::write(At::LogHeader, who, buf, put)
+                fault::write(At::LogHeader, who, buf, |b| {
+                    rustix::io::write(seg.as_fd(), b)
+                })
             } else {
-                fault::write(At::LogAppend, who, buf, put)
+                fault::write(At::LogAppend, who, buf, |b| {
+                    rustix::io::write(seg.as_fd(), b)
+                })
             };
             match wrote {
                 Ok(0) => return Err(Errno::NOSPC.into()),
