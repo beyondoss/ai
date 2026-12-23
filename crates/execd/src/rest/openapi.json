@@ -3478,6 +3478,14 @@
             "type": "integer",
             "description": "First frame of a held start: the process group id."
           },
+          "name": {
+            "type": "string",
+            "description": "First frame of a held start: the name it was started under, if any."
+          },
+          "run": {
+            "type": "integer",
+            "description": "First frame of a held start: which start under its name this is. Present with `name`."
+          },
           "mark": {
             "type": "string",
             "description": "Held start: the incarnation id."
@@ -3655,6 +3663,14 @@
             "type": "string",
             "description": "This incarnation's id; pass it as `mark` to guard against id reuse."
           },
+          "name": {
+            "type": "string",
+            "description": "The name it was started under. Absent for a job with none."
+          },
+          "run": {
+            "type": "integer",
+            "description": "Which start under its name this is, as in `GET /v1/logs`. Present with `name`."
+          },
           "fenced": {
             "type": "boolean",
             "description": "The job runs in its own cgroup, so no child escapes it."
@@ -3687,6 +3703,14 @@
         "properties": {
           "id": {
             "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "The name it was started under. Absent for a job with none."
+          },
+          "run": {
+            "type": "integer",
+            "description": "Which start under its name this is, as in `GET /v1/logs`. Present with `name`."
           },
           "command": {
             "type": "string"
