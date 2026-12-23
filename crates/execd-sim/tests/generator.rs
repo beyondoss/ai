@@ -215,6 +215,8 @@ fn coverage_counts_only_what_the_history_shows() {
                     query: None,
                     from: None,
                     limit: None,
+                    before: None,
+                    follow_ms: None,
                 },
             ),
             step(
@@ -257,6 +259,8 @@ fn coverage_counts_only_what_the_history_shows() {
                         query: None,
                         from: None,
                         limit: None,
+                        before: None,
+                        follow_ms: None,
                     },
                 ),
                 done(2),
@@ -279,6 +283,8 @@ fn coverage_counts_only_what_the_history_shows() {
                     query: None,
                     from: None,
                     limit: None,
+                    before: None,
+                    follow_ms: None,
                 },
             ),
             done(2),
@@ -292,6 +298,8 @@ fn coverage_counts_only_what_the_history_shows() {
                     query: None,
                     from: None,
                     limit: None,
+                    before: None,
+                    follow_ms: None,
                 },
             ),
             done(2),
@@ -381,4 +389,13 @@ fn a_plan_that_waits_on_itself_is_refused() {
     assert!(dies.check().is_err());
     let lost = Plan::new(0, vec![call(1, 1, Op::Get { run: "r".into() })]);
     assert!(lost.check().is_err());
+}
+
+#[test]
+fn every_plan_of_readers_runs_to_its_end() {
+    for seed in 0..5_000 {
+        let p = execd_sim::readers::generate_readers(seed);
+        p.check()
+            .unwrap_or_else(|why| panic!("seed {seed}: {why}\n{p:#?}"));
+    }
 }

@@ -79,7 +79,9 @@ impl Plan {
                         return Err(format!("step {}: held and never released", step.id));
                     }
                 }
-                Act::Job { step: call, .. } | Act::Finish { step: call } => {
+                Act::Job { step: call, .. }
+                | Act::Finish { step: call }
+                | Act::Say { step: call } => {
                     if !self.call(*call).is_some_and(|(_, op)| op.starts()) {
                         return Err(format!("step {}: {call} starts no command", step.id));
                     }
@@ -148,9 +150,20 @@ impl Plan {
                         point,
                         fault: PointFault::Hold,
                     } => {
-                        // A held reader of logs holds nothing a job's end or the stream of its output needs.
-                        let beside = matches!(self.call(*held), Some((_, Op::Logs { .. })))
-                            && matches!(self.call(id), Some((_, Op::Attach { .. })));
+                        // A held reader of logs holds nothing a job's start, end or output needs, and only a
+                        // search waits for another's turn; a command held at its end holds no reader.
+                        let beside = match (self.call(*held), self.call(id)) {
+                            (Some((_, Op::Logs { .. })), Some((_, other))) => matches!(
+                                other,
+                                Op::Attach { .. } | Op::Start { .. } | Op::Logs { query: None, .. }
+                            ),
+                            _ => false,
+                        };
+                        // A command held at its end has answered its start, and holds nothing of anyone
+                        // else's.
+                        let beside = beside
+                            || point.starts_with("end.")
+                                && matches!(self.call(*held), Some((_, Op::Start { .. })));
                         (own || id != *held)
                             && !beside
                             && !ancestors.get(held).is_some_and(|a| a.contains(&id))

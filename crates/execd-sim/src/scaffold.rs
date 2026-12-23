@@ -232,6 +232,8 @@ impl Build {
                     query: Some("*".into()),
                     from: None,
                     limit: None,
+                    before: None,
+                    follow_ms: None,
                 }
             }
             K::Write => {

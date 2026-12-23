@@ -39,6 +39,8 @@ pub struct Book {
     token: Option<u64>,
     /// The cursor each logs call was answered with, by its id.
     cursors: BTreeMap<u32, String>,
+    /// The token each was given for the page before it.
+    befores: BTreeMap<u32, String>,
 }
 
 pub struct Wire {
@@ -348,10 +350,24 @@ impl Wire {
                 query,
                 from,
                 limit,
+                before,
+                follow_ms,
             } => {
                 let limit = limit.unwrap_or(10_000);
-                let on = from.and_then(|f| lock(&self.book).cursors.get(&f).cloned());
-                let on = on.map_or_else(String::new, |c| format!("&cursor={}", encode(&c)));
+                // A place that was not given is asked for all the same, and refused: the call is then no read
+                // of another kind.
+                let kept = |kept: &BTreeMap<u32, String>, id: &u32| {
+                    encode(kept.get(id).map_or("none", String::as_str))
+                };
+                let mut on = from.map_or_else(String::new, |f| {
+                    format!("&cursor={}", kept(&lock(&self.book).cursors, &f))
+                });
+                if let Some(b) = before {
+                    on += &format!("&before={}", kept(&lock(&self.book).befores, b));
+                }
+                if let Some(ms) = follow_ms {
+                    on += &format!("&follow_ms={ms}");
+                }
                 let cut = tail.map_or_else(|| format!("limit={limit}"), |n| format!("tail={n}"));
                 let query: String = query
                     .iter()
@@ -447,9 +463,14 @@ impl Wire {
                 let body = r.body().await?;
                 if matches!(op, Op::Logs { .. })
                     && let Ok(doc) = serde_json::from_slice::<Value>(&body)
-                    && let Some(cursor) = doc["cursor"].as_str()
                 {
-                    lock(&self.book).cursors.insert(step, cursor.to_string());
+                    let mut book = lock(&self.book);
+                    if let Some(cursor) = doc["cursor"].as_str() {
+                        book.cursors.insert(step, cursor.to_string());
+                    }
+                    if let Some(before) = doc["before"].as_str() {
+                        book.befores.insert(step, before.to_string());
+                    }
                 }
                 Ok(self.answer(scope, op, request.expect, &r, &body))
             }
@@ -562,6 +583,7 @@ impl Wire {
                     gaps,
                     exited: runs,
                     more: doc["more"] == json!(true),
+                    older: doc["before"].is_string(),
                 }
             }
             Op::Write { value, .. } => {

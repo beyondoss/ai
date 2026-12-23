@@ -960,6 +960,7 @@ fn p3_logs(ix: &Index<'_>, v: &mut Verdict) {
                     gaps,
                     exited,
                     more,
+                    ..
                 },
             )),
         ) = (c.op, c.answer)
@@ -1035,24 +1036,77 @@ fn said_of<'a>(
         .collect()
 }
 
-/// P3, for a reader that keeps its cursor: once it has read to the end of a settled execd (an empty answer that
-/// says no more), what its answers gave together is every line and the exit of every run of its scope, or a gap.
-/// An answer that stays empty with lines never given is how a mark that passed them looks.
+/// What the answers of a chain of logs calls gave, oldest first, and the call the chain began with.
+struct Chain<'a, 'h> {
+    root: &'a Call<'h>,
+    lines: Vec<Line>,
+    gaps: Vec<(String, Option<u64>)>,
+    exited: Vec<String>,
+}
+
+impl<'h> Index<'h> {
+    /// `leaf` and every call it goes on from, by the cursor (`from`) or by the page before (`before`). `None`
+    /// when one of them was not answered with lines: the reader then has no place to go on from.
+    fn chain<'a>(&'a self, leaf: &'a Call<'h>) -> Option<Chain<'a, 'h>> {
+        let mut chain = Chain {
+            root: leaf,
+            lines: Vec::new(),
+            gaps: Vec::new(),
+            exited: Vec::new(),
+        };
+        // Read on by cursor, what a call went on from is older; page by page back, it is newer.
+        let forward = matches!(leaf.op, Op::Logs { from: Some(_), .. });
+        loop {
+            let Some((
+                _,
+                Answer::Lines {
+                    lines,
+                    gaps,
+                    exited,
+                    ..
+                },
+            )) = chain.root.answer
+            else {
+                return None;
+            };
+            let Op::Logs { from, before, .. } = chain.root.op else {
+                return None;
+            };
+            let at = if forward { 0 } else { chain.lines.len() };
+            chain.lines.splice(at..at, lines.iter().cloned());
+            chain.gaps.extend(gaps.iter().cloned());
+            chain.exited.extend(exited.iter().cloned());
+            let Some(on) = (*from).or(*before) else {
+                return Some(chain);
+            };
+            chain.root = self.calls.iter().find(|c| c.id == on)?;
+        }
+    }
+}
+
+/// P3, for a reader that keeps its place. Read on by cursor to the end of a settled execd (an empty answer that
+/// says no more), or back page by page to where nothing is older: what its answers gave together is every line
+/// and the exit of every run of its scope, or a gap. An answer that stays empty with lines never given is how a
+/// mark that passed them looks. A reader that began with a tail is owed this of the runs started after its first
+/// answer.
 fn p3_follow(ix: &Index<'_>, v: &mut Verdict) {
     let Some(settled) = ix.settled else {
         return;
     };
-    let read_on: BTreeSet<u32> = ix
+    let gone_on: BTreeSet<u32> = ix
         .calls
         .iter()
         .filter_map(|c| match c.op {
-            Op::Logs { from, .. } => *from,
+            Op::Logs { from, before, .. } => (*from).or(*before),
             _ => None,
         })
         .collect();
-    'chain: for leaf in &ix.calls {
+    for leaf in &ix.calls {
         let Op::Logs {
-            tail: None, query, ..
+            tail,
+            query,
+            before,
+            ..
         } = leaf.op
         else {
             continue;
@@ -1060,55 +1114,47 @@ fn p3_follow(ix: &Index<'_>, v: &mut Verdict) {
         let Some((
             at,
             Answer::Lines {
-                lines: last,
-                gaps: last_gaps,
-                exited: last_exited,
-                more: false,
+                lines,
+                gaps,
+                exited,
+                more,
+                older,
             },
         )) = leaf.answer
         else {
             continue;
         };
-        if read_on.contains(&leaf.id)
+        let back = before.is_some();
+        // The end of what there is to read: forward, an empty answer; back, nothing older.
+        let end = if back {
+            !older
+        } else {
+            tail.is_none() && !more && lines.is_empty() && gaps.is_empty() && exited.is_empty()
+        };
+        if gone_on.contains(&leaf.id)
             || query.as_deref().is_some_and(|q| q != "*")
             || leaf.sent < settled
-            || !(last.is_empty() && last_gaps.is_empty() && last_exited.is_empty())
+            || !end
         {
             continue;
         }
-        let (mut lines, mut gaps, mut exited) = (Vec::new(), Vec::new(), Vec::new());
-        let mut link = leaf;
-        loop {
-            let Some((
-                _,
-                Answer::Lines {
-                    lines: l,
-                    gaps: g,
-                    exited: e,
-                    ..
-                },
-            )) = link.answer
-            else {
-                continue 'chain;
-            };
-            lines.splice(0..0, l.iter().cloned());
-            gaps.splice(0..0, g.iter().cloned());
-            exited.splice(0..0, e.iter().cloned());
-            let Op::Logs { from, .. } = link.op else {
-                continue 'chain;
-            };
-            let Some(from) = from else { break };
-            let Some(before) = ix.calls.iter().find(|c| c.id == *from) else {
-                continue 'chain;
-            };
-            link = before;
-        }
-        // Every run of the scope, the ones no answer spoke of among them.
+        let Some(mut chain) = ix.chain(leaf) else {
+            continue;
+        };
+        let Op::Logs { tail: began, .. } = chain.root.op else {
+            continue;
+        };
+        let (root_sent, root_at) = (
+            chain.root.sent,
+            chain.root.answer.map_or(usize::MAX, |a| a.0),
+        );
+        // Every run of the scope the reader is owed, the ones no answer spoke of among them.
         let runs: BTreeSet<&str> = ix
             .calls
             .iter()
             .filter(|c| c.scope == leaf.scope && matches!(c.op, Op::Start { .. }))
             .filter(|c| matches!(c.answer, Some((_, Answer::Started { .. }))))
+            .filter(|c| back || began.is_none() || c.sent > root_at)
             .filter_map(|c| c.op.run())
             .collect();
         // A run that finished is owed its exit.
@@ -1121,17 +1167,29 @@ fn p3_follow(ix: &Index<'_>, v: &mut Verdict) {
                 && ix.incarnations(run).len() == 1
                 && ix.deaths.is_empty()
                 && !ix.removal_asked(run)
-                && !exited.iter().any(|e: &String| e == run)
+                && !chain.exited.iter().any(|e| e == run)
             {
                 v.accuse(
                     Promise::P3,
-                    vec![link.sent, at],
+                    vec![root_sent, at],
                     format!("{run}: it ended, and a reader that read to the end was not told"),
                 );
                 return;
             }
         }
-        logs_skip_nothing_unsaid(ix, v, (link.sent, at), runs, &lines, &gaps, &exited);
+        // Pages say a loss where it is met, which may be on two of them: no count is made of their gaps.
+        if back {
+            chain.gaps.iter_mut().for_each(|g| g.1 = None);
+        }
+        logs_skip_nothing_unsaid(
+            ix,
+            v,
+            (root_sent, at),
+            runs,
+            &chain.lines,
+            &chain.gaps,
+            &chain.exited,
+        );
     }
 }
 

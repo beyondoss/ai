@@ -255,9 +255,16 @@ pub fn main(sock: &Path, daemon: bool, spawn: bool) -> std::io::Result<i32> {
         let job = job.clone();
         std::thread::spawn(move || read_input(&job));
     }
-    // "finish", or the end of the connection: the director is gone.
-    if line(&mut control).is_none() {
-        return Ok(0);
+    // "say" any number of times, then "finish"; or the end of the connection: the director is gone.
+    loop {
+        match line(&mut control) {
+            None => return Ok(0),
+            Some(l) if l.trim().trim_matches('"') == "say" => {
+                job.say(false, 0);
+                job.say(true, 0);
+            }
+            Some(_) => break,
+        }
     }
     job.say(false, 0);
     job.say(true, 0);

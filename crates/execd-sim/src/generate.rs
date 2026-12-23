@@ -194,6 +194,8 @@ impl World {
                 query: None,
                 from: None,
                 limit: None,
+                before: None,
+                follow_ms: None,
             },
             K::Write => {
                 let path = path(rng);

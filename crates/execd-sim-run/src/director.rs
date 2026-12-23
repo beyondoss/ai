@@ -49,7 +49,9 @@ const HUNG_MOST: Duration = Duration::from_secs(40);
 const NOTICE: Duration = Duration::from_millis(100);
 /// How long what a stopped or wiped server still holds is given to go.
 /// The most answers read to bring a kept cursor to the end.
-const DRAINS: usize = 50;
+const DRAINS: usize = 100;
+/// The lines a page of the director's own asks for.
+const PAGE_LINES: u32 = 7;
 const DRAIN: Duration = Duration::from_secs(3);
 /// What a request a plan sent may add to a wait: requests queued on one another take turns.
 const PER_CALL: Duration = Duration::from_millis(20);
@@ -1361,6 +1363,7 @@ impl Director<'_> {
                 Ok(true)
             }
             Act::Finish { step } => Ok(self.finish(id, *step)),
+            Act::Say { step } => Ok(self.say(id, *step)),
             Act::Place { path, what } => {
                 self.machine.place(path, what)?;
                 self.placed.push((path.clone(), what.clone()));
@@ -1512,6 +1515,34 @@ impl Director<'_> {
         false
     }
 
+    /// Tell the command step `start` started to write more. True once it is told, or cannot be.
+    fn say(&mut self, id: u32, start: u32) -> bool {
+        let Some(run) = self
+            .plan
+            .call(start)
+            .and_then(|(_, op)| op.run().map(str::to_string))
+        else {
+            return true;
+        };
+        if self.doomed.contains(&run) || self.unanswered(&run) {
+            return true;
+        }
+        let call_over = self.calls.get(&start).is_some_and(|c| !c.open);
+        let gone = call_over && self.machine.of_run(&run).is_empty();
+        let job = self.jobs.entry(run).or_default();
+        if job.told || (job.connected && job.conns.is_empty()) || (!job.connected && gone) {
+            return true;
+        }
+        if job.connected {
+            for control in job.conns.values() {
+                let _ = control.send("say".into());
+            }
+            return true;
+        }
+        job.finishing.push(id);
+        false
+    }
+
     /// The longest wait for what the plan itself made: its requests may be queued on one another.
     fn patience(&self, wait: Duration) -> Duration {
         let calls = u32::try_from(self.calls.len()).unwrap_or(u32::MAX);
@@ -1650,19 +1681,28 @@ impl Director<'_> {
             .flat_map(|(r, j)| j.finishing.iter().map(|s| (r.clone(), *s)))
             .collect();
         for (run, step) in waiting {
-            let Some(Act::Finish { step: start }) = self
-                .plan
-                .steps
-                .iter()
-                .find(|s| s.id == step)
-                .map(|s| &s.act)
+            let Some((start, ends)) =
+                self.plan
+                    .steps
+                    .iter()
+                    .find(|s| s.id == step)
+                    .and_then(|s| match s.act {
+                        Act::Finish { step } => Some((step, true)),
+                        Act::Say { step } => Some((step, false)),
+                        _ => None,
+                    })
             else {
                 continue;
             };
             if let Some(job) = self.jobs.get_mut(&run) {
                 job.finishing.retain(|s| *s != step);
             }
-            if self.finish(step, *start) {
+            let over = if ends {
+                self.finish(step, start)
+            } else {
+                self.say(step, start)
+            };
+            if over {
                 self.states.insert(step, State::Over);
             }
         }
@@ -1836,11 +1876,11 @@ impl Director<'_> {
     /// Read every logs reader that keeps its place on to the end, as a follower would: until an answer gives
     /// nothing and says there is no more.
     async fn drain_readers(&mut self) -> std::io::Result<()> {
-        let read_on: BTreeSet<u32> = self
+        let gone_on: BTreeSet<u32> = self
             .calls
             .values()
             .filter_map(|c| match c.op {
-                Op::Logs { from, .. } => from,
+                Op::Logs { from, before, .. } => from.or(before),
                 _ => None,
             })
             .collect();
@@ -1848,15 +1888,45 @@ impl Director<'_> {
             .calls
             .iter()
             .filter(|(id, c)| {
-                !read_on.contains(id) && matches!(c.answer, Some(Answer::Lines { .. }))
+                !gone_on.contains(id) && matches!(c.answer, Some(Answer::Lines { .. }))
             })
-            .filter(|(_, c)| matches!(c.op, Op::Logs { tail: None, .. }))
+            .filter(|(_, c)| matches!(c.op, Op::Logs { before: None, .. }))
             .map(|(id, c)| (*id, c.scope.clone(), c.op.clone()))
+            .collect();
+        // Whoever read a tail or a page reads once more from the newest line back to the oldest.
+        let pagers: BTreeMap<String, Op> = self
+            .calls
+            .values()
+            .filter_map(|c| match &c.op {
+                Op::Logs {
+                    tail,
+                    query,
+                    before,
+                    ..
+                } if tail.is_some() || before.is_some() => Some((
+                    c.scope.clone(),
+                    Op::Logs {
+                        tail: Some(PAGE_LINES),
+                        query: query.clone(),
+                        from: None,
+                        limit: None,
+                        before: None,
+                        follow_ms: None,
+                    },
+                )),
+                _ => None,
+            })
             .collect();
         for (mut last, scope, mut op) in readers {
             for _ in 0..DRAINS {
-                if let Op::Logs { from, .. } = &mut op {
-                    *from = Some(last);
+                if let Op::Logs {
+                    tail,
+                    from,
+                    follow_ms,
+                    ..
+                } = &mut op
+                {
+                    (*tail, *from, *follow_ms) = (None, Some(last), None);
                 }
                 last = self.ask(&scope, op.clone()).await?;
                 let Some(Answer::Lines {
@@ -1864,6 +1934,7 @@ impl Director<'_> {
                     gaps,
                     exited,
                     more,
+                    ..
                 }) = self.calls.get(&last).and_then(|c| c.answer.as_ref())
                 else {
                     break;
@@ -1871,6 +1942,21 @@ impl Director<'_> {
                 if lines.is_empty() && gaps.is_empty() && exited.is_empty() && !more {
                     break;
                 }
+            }
+        }
+        for (scope, mut op) in pagers {
+            let mut last = self.ask(&scope, op.clone()).await?;
+            for _ in 0..DRAINS {
+                if !matches!(
+                    self.calls.get(&last).and_then(|c| c.answer.as_ref()),
+                    Some(Answer::Lines { older: true, .. })
+                ) {
+                    break;
+                }
+                if let Op::Logs { before, .. } = &mut op {
+                    *before = Some(last);
+                }
+                last = self.ask(&scope, op.clone()).await?;
             }
         }
         Ok(())

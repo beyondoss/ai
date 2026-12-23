@@ -10,6 +10,7 @@ pub mod history;
 pub mod ops;
 pub mod oracle;
 pub mod plan;
+pub mod readers;
 mod register;
 mod scaffold;
 pub mod shrink;

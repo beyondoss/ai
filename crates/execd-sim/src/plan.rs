@@ -87,6 +87,10 @@ pub enum Act {
     Finish {
         step: u32,
     },
+    /// Tell the command step `step` started to write a little more and go on running.
+    Say {
+        step: u32,
+    },
     /// Put something at `path` that execd's own operations cannot make.
     Place {
         path: String,
@@ -152,7 +156,8 @@ impl Plan {
                 Act::Inject { step, .. }
                 | Act::Release { step, .. }
                 | Act::Job { step, .. }
-                | Act::Finish { step } => Some(step),
+                | Act::Finish { step }
+                | Act::Say { step } => Some(step),
                 _ => None,
             };
             if step.after.iter().any(|a| !before.contains(&a.step()))

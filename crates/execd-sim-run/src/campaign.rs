@@ -15,6 +15,7 @@ use execd_sim::history::{Event, History, Op, PointFault};
 use execd_sim::ops::OpKind;
 use execd_sim::oracle::{Verdict, judge};
 use execd_sim::plan::{Act, After, Plan, Step};
+use execd_sim::readers;
 use execd_sim::sweep::{Combo, Outside, PointTable, Reach, Strike, combos, plan, unswept};
 use tokio::task::JoinSet;
 
@@ -55,6 +56,8 @@ pub struct Campaign {
     pub runs: Arc<AtomicU64>,
     /// Plans of file operations only.
     pub files: bool,
+    /// Plans of logs readers only.
+    pub readers: bool,
 }
 
 pub struct Ran {
@@ -138,7 +141,9 @@ impl Campaign {
     }
 
     pub fn generate(&self, seed: u64, table: &PointTable, reach: &Reach, tried: &Coverage) -> Plan {
-        if self.files {
+        if self.readers {
+            readers::generate_readers(seed)
+        } else if self.files {
             files::generate_files(seed, table, reach, tried)
         } else {
             generate(seed, table, reach, tried)
@@ -475,7 +480,7 @@ fn crowd(mut plan: Plan) -> Plan {
     }
     // A command is not ended before its clients have gone.
     for step in &mut plan.steps[at + 1..] {
-        if matches!(step.act, Act::Finish { .. }) {
+        if matches!(step.act, Act::Finish { .. } | Act::Say { .. }) {
             step.after.extend(gone.iter().cloned());
         }
     }
@@ -739,6 +744,7 @@ pub async fn hits_each(
         out: c.out.clone(),
         runs: c.runs.clone(),
         files: c.files,
+        readers: c.readers,
     };
     let (mut i, mut hits) = (0, vec![0; wanted.len()]);
     other

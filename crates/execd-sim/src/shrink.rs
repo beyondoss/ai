@@ -50,7 +50,8 @@ impl Plan {
                 Act::Inject { step, .. }
                 | Act::Release { step, .. }
                 | Act::Job { step, .. }
-                | Act::Finish { step } => ids.contains(step),
+                | Act::Finish { step }
+                | Act::Say { step } => ids.contains(step),
                 _ => false,
             };
             if orphan {

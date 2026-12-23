@@ -808,6 +808,7 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
         exited: Vec::new(),
         // What is judged here is each line and their order, not that none is left out.
         more: true,
+        older: false,
     };
     h.call(
         Op::Logs {
@@ -815,6 +816,8 @@ fn logged(tail: Option<u32>, lines: &[&str]) -> H {
             query: None,
             from: None,
             limit: None,
+            before: None,
+            follow_ms: None,
         },
         answer,
     );
@@ -842,6 +845,7 @@ fn p3_a_log_of_every_line_leaves_none_out_unsaid() {
             gaps: gap.map(|n| ("r1".into(), Some(n))).into_iter().collect(),
             exited: exited.then(|| "r1".into()).into_iter().collect(),
             more: false,
+            older: false,
         };
         h.call(
             Op::Logs {
@@ -849,6 +853,8 @@ fn p3_a_log_of_every_line_leaves_none_out_unsaid() {
                 query: None,
                 from: None,
                 limit: None,
+                before: None,
+                follow_ms: None,
             },
             answer,
         );
@@ -1110,12 +1116,15 @@ fn p3_a_reader_that_keeps_its_place_is_owed_every_line_and_exit() {
             query: None,
             from,
             limit: None,
+            before: None,
+            follow_ms: None,
         };
         let answer = |lines: Vec<Line>, exited: bool| Answer::Lines {
             lines,
             gaps: Vec::new(),
             exited: exited.then(|| "r1".into()).into_iter().collect(),
             more: false,
+            older: false,
         };
         let mut h = H::default();
         h.start("r1", None);

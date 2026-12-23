@@ -142,6 +142,12 @@ pub enum Op {
         /// The most lines an answer may hold.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// The page before the one the logs call of this id was answered with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<u32>,
+        /// Wait this long for something to say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow_ms: Option<u32>,
     },
     /// `over`: only if the file still holds this value (`If-Match` of its tag).
     Write {
@@ -228,6 +234,9 @@ pub enum Answer {
         /// The answer was cut short and says there is more.
         #[serde(default)]
         more: bool,
+        /// The answer says there is a page before it.
+        #[serde(default)]
+        older: bool,
     },
     /// A stat: the file's size, `None` for no file.
     Size(Option<u64>),
