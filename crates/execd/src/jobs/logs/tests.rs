@@ -2718,7 +2718,8 @@ async fn a_read_on_to_a_stop_inside_a_record_gives_nothing_past_it() {
         false,
         2_000_000_001,
     );
-    let out = locked(&job.cell).output.clone().lock_owned().await;
+    let out = locked(&job.cell).output.clone();
+    let out = out.lock_owned().await;
     let src = Src::new(job.cell.clone(), job.born, "s".into(), "j0".into(), 1);
     let (_, window) = src.read_on(out, 0, CHUNK, CHUNK as u64).await.unwrap();
     assert_eq!((window.from, window.data.len()), (0, CHUNK));
