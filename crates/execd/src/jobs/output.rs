@@ -80,6 +80,9 @@ const PLACES: usize = 40;
 struct Warm {
     hints: Vec<Hint>,
     held: Option<Held>,
+    /// While a request has it [`Pin`]ned: the older segment last read, so that a search going through a segment
+    /// opens it once and reads it on the runtime. A search takes one direction, so one is enough.
+    older: Option<Held>,
     /// Somebody read since the follower's last look.
     read: bool,
     /// The job writes no more, or is being removed: nothing is held again, except while a request has it
@@ -97,8 +100,11 @@ impl Drop for Pin {
     fn drop(&mut self) {
         let mut warm = locked(&self.0);
         warm.pins -= 1;
-        if warm.pins == 0 && warm.ended {
-            warm.held = None;
+        if warm.pins == 0 {
+            warm.older = None;
+            if warm.ended {
+                warm.held = None;
+            }
         }
     }
 }
@@ -142,7 +148,8 @@ fn hold(places: &Places, held: Held, ended: bool) {
     holders.push(Arc::downgrade(places));
     while holders.len() > HELD_MAX {
         if let Some(oldest) = holders.remove(0).upgrade() {
-            locked(&oldest).held = None;
+            let mut oldest = locked(&oldest);
+            (oldest.held, oldest.older) = (None, None);
         }
     }
 }
@@ -190,8 +197,14 @@ impl Warm {
         }
         self.hints.insert(i, h);
         if self.hints.len() > PLACES {
-            // The oldest output goes first, as the log's does.
-            self.hints.remove(0);
+            // The oldest output goes first, as the log's does; never the one just kept, or a search that goes back
+            // would find none of its own.
+            self.hints
+                .remove(if i == 0 && !cfg!(feature = "mut_log_places_lowest") {
+                    PLACES
+                } else {
+                    0
+                });
         }
     }
 }
@@ -288,6 +301,7 @@ fn read_log(
     upto: Upto,
     offset: u64,
     max: usize,
+    whole_records: bool,
     place: &mut Option<Place>,
 ) -> std::io::Result<Window> {
     let mut w = Window {
@@ -319,10 +333,14 @@ fn read_log(
     let newest = log.newest_held();
     let mut cursor = log.read(from);
     let mut passed = Vec::new();
-    let whole = gather(&mut cursor, upto, max, &mut w, &mut passed)?;
+    let whole = gather(&mut cursor, upto, max, whole_records, &mut w, &mut passed)?;
     *place = whole.then(|| cursor.place());
+    let older = cursor.older_held();
     let mut warm = locked(&at.warm);
     passed.into_iter().for_each(|h| warm.note(h));
+    if warm.pins > 0 {
+        warm.older = older.or_else(|| warm.older.take());
+    }
     drop(warm);
     if let Some(held) = newest {
         hold(&at.warm, held, upto.ended);
@@ -336,6 +354,7 @@ fn gather(
     cursor: &mut Cursor<'_>,
     upto: Upto,
     max: usize,
+    whole_records: bool,
     w: &mut Window,
     passed: &mut Vec<Hint>,
 ) -> std::io::Result<bool> {
@@ -375,7 +394,12 @@ fn gather(
                 }
                 let len = w.data.len();
                 let left = usize::try_from(upto.end - off).unwrap_or(usize::MAX);
-                let n = bytes.len().min(max - len).min(left);
+                let room = if whole_records && !cfg!(feature = "mut_log_windows_split") {
+                    bytes.len()
+                } else {
+                    max - len
+                };
+                let n = bytes.len().min(room).min(left);
                 if stream == Stream::Stderr {
                     let full = w.stderr.len() == RANGES_MAX;
                     match w.stderr.last_mut() {
@@ -390,7 +414,14 @@ fn gather(
                 w.marks.0.push((off, time.saturating_mul(1000)));
                 w.data.extend_from_slice(&bytes[..n]);
                 whole = n == bytes.len();
-                if w.data.len() >= max {
+                let full = if whole_records && !cfg!(feature = "mut_log_windows_split") {
+                    // Ending where the buffer does: a window that ends inside one has the next read, and check,
+                    // all of it again.
+                    w.data.len() >= max / 2 && cursor.drained()
+                } else {
+                    w.data.len() >= max
+                };
+                if full {
                     break;
                 }
             }
@@ -419,6 +450,7 @@ fn read_held(
     upto: Upto,
     offset: u64,
     max: usize,
+    whole_records: bool,
     place: &mut Option<Place>,
 ) -> Option<Window> {
     let at = at?;
@@ -432,12 +464,18 @@ fn read_held(
     let (held, from) = {
         let mut warm = locked(&at.warm);
         warm.read = true;
-        let held = warm.held.clone()?;
-        let here = |h: &Hint| h.number == held.number && h.off <= offset;
-        let from = match place.filter(|p| p.off == offset && p.hint().is_some_and(|h| here(&h))) {
-            Some(p) => p,
-            None => Place::seeded(offset, warm.near(offset).filter(here)?),
-        };
+        let at_place = place.filter(|p| p.off == offset);
+        let hint = at_place
+            .and_then(|p| p.hint())
+            .or_else(|| warm.near(offset))?;
+        let held = [&warm.held, &warm.older]
+            .into_iter()
+            .flatten()
+            .find(|h| h.number == hint.number && hint.off <= offset)?
+            .clone();
+        let from = at_place
+            .filter(|p| p.hint() == Some(hint))
+            .unwrap_or_else(|| Place::seeded(offset, hint));
         (held, from)
     };
     HERE.with(|reader| {
@@ -448,9 +486,18 @@ fn read_held(
             from: offset,
             ..Window::default()
         };
-        let whole = gather(&mut cursor, upto, max, &mut w, &mut Vec::new()).ok()?;
+        let whole = gather(
+            &mut cursor,
+            upto,
+            max,
+            whole_records,
+            &mut w,
+            &mut Vec::new(),
+        )
+        .ok()?;
         // Short: the segment ends here, or a gap, or a disk read is owed. The long way says which.
-        if w.from != offset || w.data.len() < max {
+        let least = if whole_records { max / 2 } else { max };
+        if w.from != offset || w.data.len() < least {
             return None;
         }
         *place = whole.then(|| cursor.place());
@@ -470,13 +517,16 @@ pub(crate) async fn read_checked(
     upto: Upto,
     offset: u64,
     max: usize,
+    whole_records: bool,
 ) -> Option<(Guard, std::io::Result<Window>)> {
     let at = out.log();
-    if let Some(w) = read_held(at.as_ref(), upto, offset, max, &mut None) {
+    if let Some(w) = read_held(at.as_ref(), upto, offset, max, whole_records, &mut None) {
+        // A search that stays on the runtime still lets the others run.
+        tokio::task::yield_now().await;
         return Some((out, Ok(w)));
     }
     reads::run(out, move |out| {
-        let w = read_log(at.as_ref(), upto, offset, max, &mut None);
+        let w = read_log(at.as_ref(), upto, offset, max, whole_records, &mut None);
         Some((out, w))
     })
     .await
@@ -493,12 +543,12 @@ pub(crate) async fn window(
     mut place: Option<Place>,
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
-    if let Some(w) = read_held(at.as_ref(), upto, offset, max, &mut place) {
+    if let Some(w) = read_held(at.as_ref(), upto, offset, max, false, &mut place) {
         return Some((Ok(w), place));
     }
     reads::run(out, move |out| {
         let _held = out;
-        let w = read_log(at.as_ref(), upto, offset, max, &mut place);
+        let w = read_log(at.as_ref(), upto, offset, max, false, &mut place);
         Some((w, place))
     })
     .await
@@ -1174,6 +1224,6 @@ impl Job {
 
     pub(crate) fn window(&self, offset: u64, max: usize) -> Window {
         let at = self.output.try_lock().expect("unshared").log();
-        read_log(at.as_ref(), Upto::of(self), offset, max, &mut None).expect("readable")
+        read_log(at.as_ref(), Upto::of(self), offset, max, false, &mut None).expect("readable")
     }
 }

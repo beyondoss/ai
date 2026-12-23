@@ -430,3 +430,36 @@ async fn a_reader_that_starts_to_wait_ends_the_followers_rest() {
         asked.elapsed()
     );
 }
+
+/// A job that printed `kib` KiB of 100-byte lines and ended.
+async fn printed(a: SocketAddr, name: &str, kib: usize) {
+    let script = format!("yes '{}' | head -c {}", "y".repeat(99), kib << 10);
+    job(a, name, &script).await;
+    ended(a, name).await;
+}
+
+/// Bytes execd has asked the kernel to read.
+fn read_bytes(pid: u32) -> u64 {
+    let io = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+    let line = io.lines().find(|l| l.starts_with("rchar:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// A search that finds nothing goes through the output twice, back for where to begin and forward, and reads each
+/// record once each way. `mut_log_windows_split`: a record cut by a chunk's end is read again.
+/// `mut_log_places_lowest`: going back, a segment is walked from its start for every chunk.
+#[tokio::test]
+async fn a_search_reads_a_record_once_each_way() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let kib = 6 << 10;
+    printed(a, "big", kib).await;
+    let rest = Rest::new(a, None);
+    let before = read_bytes(execd.pid());
+    let r = rest
+        .call("GET", "/v1/logs?scope=s&query=absent", &[], b"")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.json());
+    let read = (read_bytes(execd.pid()) - before) >> 10;
+    assert!(read < (kib as u64) * 9 / 4, "{read} KiB read of {kib}");
+}

@@ -340,7 +340,7 @@ pub(super) async fn window(
             }));
         }
         let max = usize_of(end - at).min(CHUNK);
-        let (guard, window) = src.read(out, at, max).await?;
+        let (guard, window) = src.read_on(out, at, max).await?;
         out = guard;
         // Nothing, or what was to be read is gone: the run is read from its start.
         if window.data.is_empty() || window.from > at {
