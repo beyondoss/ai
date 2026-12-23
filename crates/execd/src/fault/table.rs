@@ -105,8 +105,10 @@ points! {
     LogsBudget "logs.budget" KNOB Blocking "jobs/logs/turn.rs: how long one answer of a log search reads, in ms";
     LogsWait "logs.wait" KNOB Blocking "jobs/logs/turn.rs: how long a log search waits for its turn, in ms";
     LogsPool "logs.pool" KNOB Blocking "jobs/logs/turn.rs: the bytes all log reads share to load output with";
+    FollowRest "follow.rest" KNOB Blocking "jobs/output.rs: how long a follower nobody waits on rests, in ms";
     ReadPlaces "read.places" KNOB Blocking "reads.rs: how many reads of output on disk may be under way";
     ReadWait "read.wait" KNOB Blocking "reads.rs: how long a read of output waits for a place, in ms";
+    KeeperTurn "keeper.turn" KNOB Blocking "pipes.rs: set, a turn's time is not counted";
     LogsChunk "logs.chunk" STEP Async "jobs/logs/scan.rs: a search holds the turn and is about to read on";
     LedgerForceFold "ledger.force_fold" KNOB Blocking "ledger.rs: fold at this write, whatever the log's size";
     UploadChunk "upload.chunk_steps" KNOB Blocking "rest/archive/journal.rs: how many apply steps a run takes";
@@ -157,6 +159,7 @@ points! {
     LogList "log.list" EFFECT Blocking "log/read.rs: a log listed";
     LogOpen "log.open" EFFECT Blocking "log/read.rs: a segment opened";
     LogRead "log.read" EFFECT Blocking "log/read.rs: a segment read";
+    LogNowait "log.nowait" EFFECT Blocking "log/read.rs: a segment read from the page cache, on the runtime";
     OutputThread "output.thread" EFFECT Blocking "jobs/output.rs: a thread for a job's output";
     SyncThread "sync.thread" EFFECT Blocking "durable.rs: one fsync's thread";
     FilesMkdir "files.mkdir" EFFECT Blocking "rest/fsops.rs: a missing parent";

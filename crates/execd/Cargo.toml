@@ -373,6 +373,7 @@ mut_pipe_done_while_blocked = [
   "beyond-execd-jobs/mut_pipe_done_while_blocked",
 ] # K6-K9
 mut_pipe_never_done = ["beyond-execd-jobs/mut_pipe_never_done"] # K6-K9
+mut_turn_passes_sibling = ["beyond-execd-jobs/mut_turn_passes_sibling"] # tests/turns.rs
 mut_pipe_keeper_death_silent = [
   "beyond-execd-jobs/mut_pipe_keeper_death_silent",
 ] # K6-K9
@@ -498,9 +499,6 @@ mut_context_lead_by_own_place = [
 mut_fragment_read_again = [
   "beyond-execd-jobs/mut_fragment_read_again",
 ] # LG39
-mut_fragment_forgets_seen = [
-  "beyond-execd-jobs/mut_fragment_forgets_seen",
-] # LG39
 mut_gap_at_the_first_line_closed = [
   "beyond-execd-jobs/mut_gap_at_the_first_line_closed",
 ] # LG38
@@ -558,20 +556,27 @@ mut_logs_cursor_repeats = [] # a cursor names the first line of the batch, not t
 mut_op_in_handler = [] # a job operation runs in its request's handler and is dropped with it (`tests/faults.rs`)
 # Mutations of the ledger's write path and of recovery, used only by `tests/ledger.rs`'s red runs.
 mut_ledger_write_inline = [] # a change of a job's life writes the ledger on the runtime's thread
-mut_read_thread_per_piece = [] # a thread is made for each piece of output read
-mut_read_on_runtime_pool = [] # output is read on the runtime's blocking pool, which its end waits for
 mut_read_no_place_bound = [] # reads under way are not bounded
+mut_log_read_on_thread = [] # every read of a log is made on a thread, none from the segment held
+mut_log_held_unbounded = []
+mut_log_awaited_rests = [] # a reader that starts to wait does not end the follower's rest (`tests/reads.rs`)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [
   "beyond-execd-jobs/mut_ledger_no_retry",
 ] # a ledger write that failed waits for the next change of some job's life (`tests/cleanup.rs`)
-mut_job_holds_spool = [] # a job's output goes straight to its spool files, which it can truncate (`crates/execd-sim-run`, catalogue R3)
+mut_level_forgets_segment = ["beyond-execd-jobs/mut_level_forgets_segment"]
 mut_cgroup_leak_silent = [] # a cgroup that cannot be removed is not said (`crates/execd-sim-run`, catalogue R7b)
 mut_spool_leak_silent = [] # a spool that cannot be removed is not said (`crates/execd-sim-run`, catalogue R9c)
 mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, the runtime's for a one-shot (`fence.rs`)
+mut_cgroup_left_for_good = [] # a cgroup that could not be removed is not tried again until a restart (`fence.rs`)
 mut_ledger_never_folds = [] # the log is never folded back into the table: it grows without bound
 mut_ledger_trusts_checksum = [] # a record is applied whether or not its checksum matches
-mut_ledger_ignores_base = [] # a log is applied to whatever table is there, not the one it names
+mut_ledger_ignores_base = [
+  "beyond-execd-jobs/mut_ledger_ignores_base",
+] # a log is applied to whatever table is there, not the one it names
+mut_ledger_reuses_table_number = [
+  "beyond-execd-jobs/mut_ledger_reuses_table_number",
+] # a whole write takes a number already used
 mut_ledger_appends_past_tail = [
   "beyond-execd-jobs/mut_ledger_appends_past_tail",
 ] # a log whose last record was cut short is appended to, not folded

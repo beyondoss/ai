@@ -205,7 +205,6 @@ impl Reader {
                     src.resumed = [OUT, ERR].map(|s| mid_line(left.at[s], left.line[s]));
                     src.frag = left.at;
                     src.skip = left.skip;
-                    src.saw = left.seen;
                     src.exited = left.exited;
                     src.ctx.cut = left.short;
                     src.ctx.owed = left.owed.map(|n| n.min(self.want.context));

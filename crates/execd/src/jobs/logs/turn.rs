@@ -60,7 +60,7 @@ impl Live {
         Self
     }
 
-    /// How much of one of its `runs` runs the next ring read takes ([`read_piece`]). The pool is
+    /// How much of one of its `runs` runs the next log read takes ([`read_piece`]). The pool is
     /// [`LOADED_POOL`], or what a test says (`logs.pool`: bytes).
     pub(super) fn piece(&self, runs: usize) -> usize {
         let pool = fault::knob(At::LogsPool, Who::Execd)

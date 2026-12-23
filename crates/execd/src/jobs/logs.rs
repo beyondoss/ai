@@ -9,7 +9,7 @@
 //! - `long`: a line longer than a part, judged whole.
 //! - `select`: whether a line counts. `context`: the lines around a match. `entry`: an entry, and its JSON.
 //! - `answer`: the sink a read writes to.
-//! - `source`: one job's ring as the entries that come next from it. `cursor`: what `cursor` and `before` hold.
+//! - `source`: one job's log as the entries that come next from it. `cursor`: what `cursor` and `before` hold.
 //! - `merge`: the jobs of a read, written in order. `scan`: backwards, to where a tail begins. `commit`: the
 //!   `cursor` and `before` frames. `drive`: the loop. Here: the entry points and how a request is read.
 //!
@@ -25,7 +25,7 @@
 //! **One list.** A read is one list of entries: `line`, `started` (the run's start), `exited` (its end) and `gap`
 //! (the time of the next line it gives). Each has a key `(time, run, place, rank)` ([`execd_jobs::logs::Key`]),
 //! and a read is the entries in key order ([`execd_jobs::logs::merge_lt`]), so each run's own lines keep their
-//! order and an exit never sorts before the run's last line. A run is read (one ring read of [`source::CHUNK`] bytes under
+//! order and an exit never sorts before the run's last line. A run is read (one log read of [`source::CHUNK`] bytes under
 //! its lock) only when its next entry could come next, and at most [`execd_jobs::logs::LOADED_MAX`] runs hold
 //! output at once: another is let go of and read again from its place. A line is held back only until it ends: an
 //! unterminated last line of a running job is not delivered (the cursor stays before it), and is delivered when it
@@ -40,12 +40,12 @@
 //! finished run that was read costs nothing, and the cursor is bounded by the runs still open
 //! ([`execd_jobs::logs::cursor_lists`]); finished runs read part of the way are named too while the text stays under
 //! [`execd_jobs::logs::CURSOR_CHARS`] (`lemma_cursor_bounded`). A resume of a named run goes through
-//! [`execd_jobs::logs::cursor_resume`]: a byte in the ring is read; one the ring evicted is one `gap` entry whose
+//! [`execd_jobs::logs::cursor_resume`]: a byte in the log is read; one the log evicted is one `gap` entry whose
 //! `bytes` is the distance from where the reader was to the first line it is given (the evicted bytes and the
-//! fragment of the line that was cut at the ring's edge, [`execd_jobs::logs::gap_cuts`]); one past the job's end
+//! fragment of the line that was cut at the log's edge, [`execd_jobs::logs::gap_cuts`]); one past the job's end
 //! is `409`.
 //!
-//! **Tail** (`tail: N`, never with a cursor or a `limit`): the reader scans the rings backwards from their ends,
+//! **Tail** (`tail: N`, never with a cursor or a `limit`): the reader scans the logs backwards from their ends,
 //! the runs with the newest output first, until no unread line could be among the newest `N + 1`
 //! ([`execd_jobs::logs::tail_reads`]), keeping keys and sizes only. Then it reads forward from the `N`th as any
 //! resume does ([`execd_jobs::logs::tail_start`]): every entry from the oldest of those lines on. With no more

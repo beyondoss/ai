@@ -34,7 +34,7 @@ use super::{Job, JobCell};
 use crate::Ctx;
 use crate::fault::{self, At, Who};
 use crate::log::format::Stream;
-use crate::log::read::{Item, Place, Reader, lowest};
+use crate::log::read::{Cursor, Held, Hint, Item, Place, Reader, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
 use crate::reads;
@@ -50,6 +50,8 @@ pub(crate) struct Output {
     pub spool: Option<Spool>,
     /// The spool's files: an ended job's `fsync` holds them, and a deletion takes them before it unlinks.
     pub files: Arc<Mutex<()>>,
+    /// Where reads of the log have been.
+    warm: Places,
     /// A test's job writes its own log, here.
     #[cfg(test)]
     pub(crate) test: Option<(tempfile::TempDir, Option<crate::log::write::Writer>)>,
@@ -64,6 +66,134 @@ pub(crate) struct LogAt {
     dir: PathBuf,
     /// Keeps the descriptor `dir` goes through.
     _hold: Option<Arc<OwnedFd>>,
+    warm: Places,
+}
+
+/// How far apart the places kept are, and how many: a read walks at most about this far to its offset.
+const NEAR: u64 = 8 * 1024;
+const PLACES: usize = 40;
+
+/// What reads of a job's log have found, so that the next need not look for it again: records to begin at,
+/// ascending by offset, and, while the job runs and is read, its newest segment held open. Under a lock of its
+/// own, taken for a lookup and never across I/O.
+#[derive(Default)]
+struct Warm {
+    hints: Vec<Hint>,
+    held: Option<Held>,
+    /// Somebody read since the follower's last look.
+    read: bool,
+    /// The job writes no more, or is being removed: nothing is held again, except while a request has it
+    /// [`Pin`]ned.
+    ended: bool,
+    /// Requests under way that read this output more than once.
+    pins: u32,
+}
+
+/// A request that reads one output again and again (a search, a page of the logs): while it lasts, the segment
+/// it opened is kept for its next read, a finished program's too, within [`HELD_MAX`]. Nothing is left after it.
+pub(crate) struct Pin(Places);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut warm = locked(&self.0);
+        warm.pins -= 1;
+        if warm.pins == 0 && warm.ended {
+            warm.held = None;
+        }
+    }
+}
+
+impl Output {
+    pub(crate) fn pin(&self) -> Pin {
+        locked(&self.warm).pins += 1;
+        Pin(self.warm.clone())
+    }
+}
+
+/// The most outputs that hold a segment open at once, whatever the jobs and readers. Past it, the one that was
+/// given its segment longest ago lets go, and its next read opens it again.
+const HELD_MAX: usize = if cfg!(feature = "mut_log_held_unbounded") {
+    usize::MAX
+} else {
+    16
+};
+
+/// Who holds a segment, the longest first.
+static HOLDERS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Warm>>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Keep `held` open for the next read of the same output. A job that has ended (`ended`, as its reader saw it)
+/// holds one only while a request has it pinned.
+fn hold(places: &Places, held: Held, ended: bool) {
+    {
+        let mut warm = locked(places);
+        if (ended || warm.ended) && warm.pins == 0 && !cfg!(feature = "mut_log_held_unbounded") {
+            return;
+        }
+        warm.held = Some(held);
+        warm.read = true;
+    }
+    // Never a `Warm`'s lock held while this one is taken.
+    let mut holders = locked(&HOLDERS);
+    holders.retain(|h| {
+        h.upgrade()
+            .is_some_and(|other| !Arc::ptr_eq(&other, places))
+    });
+    holders.push(Arc::downgrade(places));
+    while holders.len() > HELD_MAX {
+        if let Some(oldest) = holders.remove(0).upgrade() {
+            locked(&oldest).held = None;
+        }
+    }
+}
+
+type Places = Arc<std::sync::Mutex<Warm>>;
+
+impl Warm {
+    /// A look stands at `place`. A segment that is no longer the newest is let go of: retention may delete it,
+    /// and its disk must come back. One nobody read since the follower's last look (`woken`: this is one; a
+    /// reader's own look comes before its read and says nothing) is let go of too.
+    fn looked(&mut self, place: Option<Place>, woken: bool) {
+        let at = place.and_then(|p| p.hint()).map(|h| h.number);
+        if (woken && !std::mem::take(&mut self.read))
+            || self.held.as_ref().is_some_and(|h| Some(h.number) != at)
+        {
+            self.held = None;
+        }
+    }
+
+    /// The job writes no more.
+    fn end(&mut self) {
+        self.ended = true;
+        if self.pins == 0 {
+            self.held = None;
+        }
+    }
+
+    /// The last record kept at or before `off`.
+    fn near(&self, off: u64) -> Option<Hint> {
+        let i = self.hints.partition_point(|h| h.off <= off);
+        i.checked_sub(1).map(|i| self.hints[i])
+    }
+
+    /// Keep `h`: it takes the place of the one before it when the two before are still close, so that the last
+    /// two places a follower stood at are both there.
+    fn note(&mut self, h: Hint) {
+        let i = self.hints.partition_point(|k| k.off < h.off);
+        if self.hints.get(i).is_some_and(|k| k.off == h.off) {
+            self.hints[i] = h;
+            return;
+        }
+        if i >= 2 && h.off - self.hints[i - 2].off < NEAR {
+            self.hints[i - 1] = h;
+            return;
+        }
+        self.hints.insert(i, h);
+        if self.hints.len() > PLACES {
+            // The oldest output goes first, as the log's does.
+            self.hints.remove(0);
+        }
+    }
 }
 
 impl Output {
@@ -84,11 +214,13 @@ impl Output {
             return Some(LogAt {
                 dir: dir.path().join(crate::log::write::DIR),
                 _hold: None,
+                warm: self.warm.clone(),
             });
         }
         self.spool.as_ref().map(|s| LogAt {
             dir: s.log_dir(),
             _hold: Some(s.guard()),
+            warm: self.warm.clone(),
         })
     }
 }
@@ -144,6 +276,8 @@ impl Marks {
 pub(crate) struct Window {
     pub from: u64,
     pub data: Vec<u8>,
+    /// For each stream, whether its first byte at or after `from` starts a line. Of a window with data.
+    pub starts: [bool; 2],
     /// `(start, length)` of each run of stderr in `data`.
     pub stderr: Vec<(u64, u64)>,
     pub marks: Marks,
@@ -175,14 +309,48 @@ fn read_log(
     }
     let mut reader = Reader::new();
     let at_place = place.take().filter(|p| p.off == offset && !upto.ended);
+    let near = locked(&at.warm).near(offset);
     let mut log = match at_place {
         Some(p) => reader.follow(&at.dir, p)?,
         None => reader.open(&at.dir, || Ok(upto.ended.then_some(upto.end)))?,
     };
-    let mut cursor = log.read(at_place.unwrap_or_else(|| offset.into()));
+    let from = at_place.unwrap_or_else(|| match near {
+        Some(h) => Place::seeded(offset, h),
+        None => offset.into(),
+    });
+    let newest = log.newest_held();
+    let mut cursor = log.read(from);
+    let mut passed = Vec::new();
+    let whole = gather(&mut cursor, upto, max, &mut w, &mut passed)?;
+    *place = whole.then(|| cursor.place());
+    let mut warm = locked(&at.warm);
+    passed.into_iter().for_each(|h| warm.note(h));
+    drop(warm);
+    if let Some(held) = newest {
+        hold(&at.warm, held, upto.ended);
+    }
+    Ok(w)
+}
+
+/// Fill `w` from `cursor` up to `max` bytes, noting in `passed` the records it was at. Whether the last record
+/// was given whole, so that the cursor's place is where this window ends.
+fn gather(
+    cursor: &mut Cursor<'_>,
+    upto: Upto,
+    max: usize,
+    w: &mut Window,
+    passed: &mut Vec<Hint>,
+) -> std::io::Result<bool> {
     // Whether the last record was given whole, so that the cursor's place is where this window ends.
     let mut whole = true;
     loop {
+        if let Some(h) = cursor.place().hint()
+            && passed
+                .last()
+                .is_none_or(|l| h.off.saturating_sub(l.off) >= NEAR)
+        {
+            passed.push(h);
+        }
         match cursor.next() {
             Ok(Some(Item::Gap { to, .. })) => {
                 if !w.data.is_empty() {
@@ -204,7 +372,8 @@ fn read_log(
                 if off >= upto.end {
                     break;
                 }
-                if w.data.is_empty() {
+                let first = w.data.is_empty();
+                if first {
                     w.from = off;
                 }
                 let len = w.data.len();
@@ -224,6 +393,9 @@ fn read_log(
                 w.marks.0.push((off, time.saturating_mul(1000)));
                 w.data.extend_from_slice(&bytes[..n]);
                 whole = n == bytes.len();
+                if first {
+                    w.starts = cursor.starts();
+                }
                 if w.data.len() >= max {
                     break;
                 }
@@ -237,8 +409,59 @@ fn read_log(
             }
         }
     }
-    *place = whole.then(|| cursor.place());
-    Ok(w)
+    passed.extend(cursor.place().hint());
+    Ok(whole)
+}
+
+thread_local! {
+    /// The reader of the reads made where they are asked for.
+    static HERE: std::cell::RefCell<Reader> = std::cell::RefCell::default();
+}
+
+/// [`read_log`] where it is asked for, on the runtime: of the segment held, from a place in it, and only what
+/// the page cache holds, so that no disk is waited for. `None`: it takes more than that.
+fn read_held(
+    at: Option<&LogAt>,
+    upto: Upto,
+    offset: u64,
+    max: usize,
+    place: &mut Option<Place>,
+) -> Option<Window> {
+    let at = at?;
+    if cfg!(feature = "mut_log_read_on_thread") {
+        return None;
+    }
+    let max = usize::try_from(upto.end.checked_sub(offset)?).map_or(max, |n| n.min(max));
+    if max == 0 {
+        return None;
+    }
+    let (held, from) = {
+        let mut warm = locked(&at.warm);
+        warm.read = true;
+        let held = warm.held.clone()?;
+        let here = |h: &Hint| h.number == held.number && h.off <= offset;
+        let from = match place.filter(|p| p.off == offset && p.hint().is_some_and(|h| here(&h))) {
+            Some(p) => p,
+            None => Place::seeded(offset, warm.near(offset).filter(here)?),
+        };
+        (held, from)
+    };
+    HERE.with(|reader| {
+        let mut reader = reader.try_borrow_mut().ok()?;
+        let mut log = reader.held(&held);
+        let mut cursor = log.read(from);
+        let mut w = Window {
+            from: offset,
+            ..Window::default()
+        };
+        let whole = gather(&mut cursor, upto, max, &mut w, &mut Vec::new()).ok()?;
+        // Short: the segment ends here, or a gap, or a disk read is owed. The long way says which.
+        if w.from != offset || w.data.len() < max {
+            return None;
+        }
+        *place = whole.then(|| cursor.place());
+        Some(w)
+    })
 }
 
 /// No place or no thread for a read: it fails as one the disk refused does.
@@ -255,6 +478,9 @@ pub(crate) async fn read_checked(
     max: usize,
 ) -> Option<(Guard, std::io::Result<Window>)> {
     let at = out.log();
+    if let Some(w) = read_held(at.as_ref(), upto, offset, max, &mut None) {
+        return Some((out, Ok(w)));
+    }
     reads::run(out, move |out| {
         let w = read_log(at.as_ref(), upto, offset, max, &mut None);
         Some((out, w))
@@ -273,6 +499,9 @@ pub(crate) async fn window(
     mut place: Option<Place>,
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
+    if let Some(w) = read_held(at.as_ref(), upto, offset, max, &mut place) {
+        return Some((Ok(w), place));
+    }
     reads::run(out, move |out| {
         let _held = out;
         let w = read_log(at.as_ref(), upto, offset, max, &mut place);
@@ -290,14 +519,14 @@ type Answered<T> = Option<(Guard, std::io::Result<T>)>;
 async fn ask<T: Send + 'static>(
     out: Guard,
     ended: Option<u64>,
-    f: impl FnOnce(&mut crate::log::read::Log<'_>) -> std::io::Result<T> + Send + 'static,
+    f: impl FnOnce(&mut crate::log::read::Log<'_>, &LogAt) -> std::io::Result<T> + Send + 'static,
 ) -> Answered<Option<T>> {
     let at = out.log();
     reads::run(out, move |out| {
         let answer = at.map(|at| {
             let mut reader = Reader::new();
             let mut log = reader.open(&at.dir, || Ok(ended))?;
-            f(&mut log)
+            f(&mut log, &at)
         });
         Some((out, answer.transpose()))
     })
@@ -305,15 +534,9 @@ async fn ask<T: Send + 'static>(
     .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
-/// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
-pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<[bool; 2]> {
-    let (out, answer) = ask(out, None, move |log| log.line_starts(off)).await?;
-    Some((out, answer.map(|a| a.unwrap_or([true; 2]))))
-}
-
 /// The offset from which what was read at `ns` or later can be.
 pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> Answered<u64> {
-    let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log| {
+    let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log, _| {
         // A record says its time in microseconds: the first one at or past `ns`.
         log.first_at(ns.div_ceil(1000))
     })
@@ -349,7 +572,36 @@ impl Look {
         // Nothing was ever written and nothing is there: a read from 0 finds that without a claim.
         let mut log = reader.follow(&at.dir, place)?;
         self.torn = log.torn();
-        let mut cursor = log.read(place);
+        self.take_in(at, log.read(place))
+    }
+
+    /// [`Look::again`] where it is asked, on the runtime: only what was appended to the segment held, and only
+    /// what the page cache holds. `false`: it takes the long way, which goes on from what this found. For a log
+    /// whose directory has not changed since the last long look: the same segments are there.
+    fn again_here(&mut self, at: &LogAt) -> bool {
+        if cfg!(feature = "mut_log_read_on_thread") {
+            return false;
+        }
+        let Some(place) = self.place else {
+            return false;
+        };
+        let Some(held) = locked(&at.warm).held.clone() else {
+            return false;
+        };
+        if place.hint().is_none_or(|h| h.number != held.number) {
+            return false;
+        }
+        HERE.with(|reader| {
+            let Ok(mut reader) = reader.try_borrow_mut() else {
+                return false;
+            };
+            let mut log = reader.held(&held);
+            self.take_in(at, log.read(place)).is_ok()
+        })
+    }
+
+    /// Read `cursor` to the end of what is there.
+    fn take_in(&mut self, at: &LogAt, mut cursor: Cursor<'_>) -> std::io::Result<()> {
         loop {
             let (end, time) = match cursor.next() {
                 Ok(Some(Item::Data {
@@ -366,6 +618,9 @@ impl Look {
             self.last = time.unwrap_or(self.last).max(self.last);
         }
         self.place = Some(cursor.place());
+        if let Some(h) = cursor.place().hint() {
+            locked(&at.warm).note(h);
+        }
         Ok(())
     }
 }
@@ -413,7 +668,7 @@ pub(crate) async fn fresh(ctx: &Arc<Ctx>, cells: impl IntoIterator<Item = JobCel
                 };
                 // Bounded, so that readers of a job whose look hangs do not pile up behind it.
                 if let Ok(look) = tokio::time::timeout(FRESH, f.look.lock()).await
-                    && let Err(e) = f.look_held(look, &ctx, &cell).await
+                    && let Err(e) = f.look_held(look, &ctx, &cell, false).await
                 {
                     crate::log_warn!("cannot read a job's output: {e}");
                 }
@@ -448,6 +703,8 @@ pub(crate) struct Follower {
     at: LogAt,
     look: Mutex<Look>,
     wake: Arc<Wake>,
+    /// A reader started to wait ([`awaited`]): ends an [`UNWATCHED`] rest.
+    awaited: tokio::sync::Notify,
     done: CancellationToken,
     watch: Option<(Arc<Hub>, WatchDescriptor)>,
 }
@@ -469,6 +726,27 @@ const BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// total the levels are set from, a job's lowest offset after its keeper dropped segments, and the activity an
 /// end's publication raises.
 const UNWATCHED: Duration = Duration::from_millis(5);
+
+fn rest() -> Duration {
+    fault::knob(At::FollowRest, Who::Execd)
+        .and_then(|ms| ms.parse().ok())
+        .map_or(UNWATCHED, Duration::from_millis)
+}
+
+/// A reader is about to wait for these jobs to write: none of their followers rests on. A permit is stored for
+/// one that is not resting yet, so there is no moment at which this is lost; what was written during a rest
+/// woke its follower and is looked at now. Not for a reader that only asks ([`fresh`]): the rest is what keeps a
+/// writing job cheap.
+pub(crate) fn awaited<'a>(cells: impl IntoIterator<Item = &'a JobCell>) {
+    if cfg!(feature = "mut_log_awaited_rests") {
+        return;
+    }
+    for cell in cells {
+        if let Some(f) = &locked(cell).follow {
+            f.awaited.notify_one();
+        }
+    }
+}
 
 /// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
 fn read_backoff(failed: u32) -> Duration {
@@ -493,6 +771,7 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
         at,
         look: Mutex::default(),
         wake,
+        awaited: tokio::sync::Notify::new(),
         done: CancellationToken::new(),
         watch,
     });
@@ -522,7 +801,8 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
             }
             if failed == 0 && ctx.jobs.changed.receiver_count() == 0 {
                 tokio::select! {
-                    () = tokio::time::sleep(UNWATCHED) => {}
+                    () = tokio::time::sleep(rest()) => {}
+                    () = follower.awaited.notified() => {}
                     () = follower.done.cancelled() => return,
                 }
             }
@@ -545,7 +825,7 @@ impl Follower {
     /// Publish what the log holds now.
     pub(crate) async fn catch_up(&self, ctx: &Ctx, cell: &JobCell) -> std::io::Result<()> {
         let look = self.look.lock().await;
-        self.look_held(look, ctx, cell).await
+        self.look_held(look, ctx, cell, true).await
     }
 
     async fn look_held(
@@ -553,12 +833,24 @@ impl Follower {
         mut look: MutexGuard<'_, Look>,
         ctx: &Ctx,
         cell: &JobCell,
+        woken: bool,
     ) -> std::io::Result<()> {
         // The end is [`finish`]'s to publish from here.
         if self.done.is_cancelled() {
             return Ok(());
         }
-        let done = look_at(self.at.clone(), &mut look).await;
+        // Taken first: a change after it is seen by the next look.
+        let listed = self.watch.is_some() && !self.wake.listed();
+        let done = if listed && look.again_here(&self.at) {
+            Ok(())
+        } else {
+            let done = look_at(self.at.clone(), &mut look).await;
+            if done.is_err() {
+                self.wake.list_again();
+            }
+            done
+        };
+        locked(&self.at.warm).looked(look.place, woken);
         let moved = {
             let mut j = locked(cell);
             j.unseen &= done.is_err();
@@ -572,6 +864,8 @@ impl Follower {
 
     pub(crate) fn stop(&self) {
         self.done.cancel();
+        // A job that will write no more holds no segment open.
+        locked(&self.at.warm).end();
     }
 }
 
@@ -741,10 +1035,11 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
     ctx.jobs.bump_output();
 }
 
-/// The bytes of output job `j` may keep now: what it asked for, or the running jobs' level.
+/// The text job `j`'s writer is told to keep now: what it asked for, or less than the running jobs' level
+/// ([`execd_jobs::running::level_retain`]).
 pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
     let level = ctx.jobs.running.level().load(Ordering::Acquire);
-    (j.retain as u64).min(level)
+    execd_jobs::running::level_retain(j.retain as u64, level, crate::log::format::SEGMENT)
 }
 
 /// [`Output::files`] is all a deletion waits for: the spool goes, and a reader holding a segment finishes.
@@ -752,6 +1047,7 @@ pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
 fn delete(out: &Mutex<Output>) {
     let (spool, files) = {
         let mut o = out.blocking_lock();
+        locked(&o.warm).end();
         (o.spool.take(), o.files.clone())
     };
     let _files = files.blocking_lock();
@@ -792,6 +1088,7 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
             for out in &outputs {
                 let (spool, files) = {
                     let mut o = out.lock().await;
+                    locked(&o.warm).end();
                     (o.spool.take(), o.files.clone())
                 };
                 let _files = files.lock_owned().await;
@@ -805,10 +1102,26 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
+fn at_of(output: &Shared) -> LogAt {
+    output.try_lock().expect("unshared").log().expect("a log")
+}
+
+#[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 impl Job {
     /// What a keeper and the follower do, for a test's job: append at `ns`, and publish.
     pub(crate) fn push_at(&mut self, data: &[u8], stderr: bool, ns: u64) {
+        self.keep(data, stderr, ns);
+        assert!(matches!(
+            look_now(self, &at_of(&self.output)),
+            Looked::At { torn: false }
+        ));
+    }
+
+    /// What a keeper does alone: the log has `data`, and may have dropped what was old, before the job's numbers
+    /// say either.
+    pub(crate) fn keep(&mut self, data: &[u8], stderr: bool, ns: u64) {
         use crate::log::format::RECORD;
         use std::os::fd::AsFd as _;
         let retain = self.retain as u64;
@@ -840,9 +1153,6 @@ impl Job {
                 .append(stream, &mut frame, ns / 1000)
                 .unwrap();
         }
-        let at = o.log().unwrap();
-        drop(o);
-        assert!(matches!(look_now(self, &at), Looked::At { torn: false }));
     }
 
     pub(crate) fn push(&mut self, data: &[u8], stderr: bool) {

@@ -1,5 +1,5 @@
 //! The one total for the output kept of all running jobs (P23): whether a start's claim fits, what each job
-//! may keep when the jobs together want more than the total, and the retention its ring is then given.
+//! may keep when the jobs together want more than the total, and the retention its log is then given.
 //!
 //! A job **wants** the server's retention (`default`), or what its start asked for. The **level** is the most
 //! any job may keep: max-min fair, so the largest want loses first and no job that wants less than an even
@@ -170,6 +170,30 @@ pub fn claim(want: u64, default: u64, others: u64, total: u64) -> (r: Claim)
     }
 }
 
+/// The text a running job's writer is told to keep: what it wants while the level allows it, else so much that the
+/// log keeps no more than the level. The writer keeps at least what it is told and under a `segment` more
+/// (`execd_log::retire`, L1), so under a level that `segment` comes off first; when the level is under a segment
+/// the writer is told nothing, and keeps its newest segment alone.
+pub fn level_retain(want: u64, level: u64, segment: u64) -> (r: u64)
+    requires
+        segment > 0,
+    ensures
+        level >= want ==> r == want,
+        // Told this, "under `r + segment`" is at most the level.
+        level < want && level + 1 >= segment ==> r + segment == level + 1,
+        level < want && level + 1 < segment ==> r == 0,
+{
+    if level >= want {
+        want
+    } else if cfg!(feature = "mut_level_forgets_segment") {
+        level
+    } else if level >= segment - 1 {
+        level - (segment - 1)
+    } else {
+        0
+    }
+}
+
 } // verus!
 
 #[cfg(test)]
@@ -214,5 +238,13 @@ mod tests {
         // The default is never refused, and no total refuses nothing.
         assert_eq!(claim(8, 8, 1000, 100), Claim::Fits);
         assert_eq!(claim(1000, 8, 1000, 0), Claim::Fits);
+    }
+
+    /// `mut_level_forgets_segment`: a job over the level is told a segment less, so what it keeps is within it.
+    #[test]
+    fn a_shrunk_job_keeps_no_more_than_the_level() {
+        assert_eq!(level_retain(8, 8, 4), 8);
+        assert_eq!(level_retain(80, 10, 4), 7);
+        assert_eq!(level_retain(80, 2, 4), 0);
     }
 }

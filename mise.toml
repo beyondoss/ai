@@ -163,10 +163,10 @@ done
 '''
 
 [tasks."verify:execd-jobs-persist-mutants"]
-description = "crates/execd-jobs under each of the ledger order's mut_* features (PS1 to PS8): every proof must go red (a Verus verification failure, not a build error). Pairs with `verify:kernels`, which must be green without a feature, and `test:persist-model-mutants`."
+description = "crates/execd-jobs under each of the ledger order's mut_* features (PS1 to PS9): every proof must go red (a Verus verification failure, not a build error). Pairs with `verify:kernels`, which must be green without a feature, and `test:persist-model-mutants`."
 run = '''
 set -u
-for m in mut_ledger_appends_after_failure mut_ledger_appends_past_tail mut_ledger_appends_after_restart mut_ledger_sync_skipped mut_ledger_sync_clears_debt mut_ledger_no_retry mut_end_before_output_synced mut_unvouched_output_ended mut_recover_drops_announced_status mut_recover_trusts_unsynced_status mut_recover_vouches_found_over; do
+for m in mut_ledger_appends_after_failure mut_ledger_appends_past_tail mut_ledger_appends_after_restart mut_ledger_sync_skipped mut_ledger_sync_clears_debt mut_ledger_no_retry mut_end_before_output_synced mut_unvouched_output_ended mut_recover_drops_announced_status mut_recover_trusts_unsynced_status mut_recover_vouches_found_over mut_ledger_ignores_base mut_ledger_reuses_table_number; do
   out=$(KERNEL_CRATES=crates/execd-jobs .github/scripts/verify-kernels.sh --features "$m" 2>&1) && { echo "proof stayed green under $m" >&2; exit 1; }
   line=$(grep -E "verification results:: .* [1-9][0-9]* errors" <<<"$out") || { echo "$m: failed without a Verus verification result (build error?)" >&2; exit 1; }
   echo "red under $m: $line"
@@ -177,7 +177,7 @@ done
 description = "The ledger's model (crates/execd/tests/persist_model.rs) under each of the ledger order's mut_* features: every run must find its property red. Pairs with `verify:execd-jobs-persist-mutants`."
 run = '''
 set -u
-for m in mut_ledger_appends_after_failure mut_ledger_appends_past_tail mut_ledger_appends_after_restart mut_ledger_sync_skipped mut_ledger_sync_clears_debt mut_ledger_no_retry mut_end_before_output_synced mut_unvouched_output_ended mut_recover_drops_announced_status mut_recover_trusts_unsynced_status mut_recover_vouches_found_over; do
+for m in mut_ledger_appends_after_failure mut_ledger_appends_past_tail mut_ledger_appends_after_restart mut_ledger_sync_skipped mut_ledger_sync_clears_debt mut_ledger_no_retry mut_end_before_output_synced mut_unvouched_output_ended mut_recover_drops_announced_status mut_recover_trusts_unsynced_status mut_recover_vouches_found_over mut_ledger_ignores_base mut_ledger_reuses_table_number; do
   cargo test -p beyond-execd --locked --features "$m" --test persist_model the_mutation >/dev/null 2>&1 || { echo "model did not go red under $m" >&2; exit 1; }
   echo "model red under $m"
 done

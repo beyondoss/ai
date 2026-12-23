@@ -1047,7 +1047,7 @@ fn ended_row(i: usize, at: u64) -> Value {
 
 fn write_ledger(state: &Path, rows: Vec<Value>) {
     std::fs::create_dir_all(state).unwrap();
-    let file = json!({ "version": 2, "jobs": rows });
+    let file = json!({ "version": execd::__ledger::VERSION, "table": 1, "jobs": rows });
     std::fs::write(
         state.join("execd-jobs.json"),
         serde_json::to_vec(&file).unwrap(),

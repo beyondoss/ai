@@ -84,7 +84,7 @@ async fn hang(
 }
 
 /// With one job's read hung: another job's output is read, a command runs, a running job is stopped, and the
-/// signal ends execd in its time (`mut_read_on_runtime_pool`: the runtime's end waits for the read).
+/// signal ends execd in its time.
 async fn goes_on_and_ends(signal: nix::sys::signal::Signal) -> (Execd, i32) {
     let points = Points::new();
     let mut execd = Execd::start(&[], &[points.env()]);
@@ -181,6 +181,8 @@ async fn a_read_with_no_place_says_so_and_one_left_is_never_begun() {
     }
     let rest = Rest::new(a, None);
     // What one such read reads of the disk.
+    // The count of a request that is not the output's first: what one finds spares the next a read.
+    assert_eq!(rest.call("GET", &logs("first"), &[], b"").await.status, 200);
     let before = points.count("log.read");
     assert_eq!(rest.call("GET", &logs("first"), &[], b"").await.status, 200);
     let one = points.count("log.read") - before;
@@ -279,6 +281,91 @@ async fn with_every_place_hung_the_rest_goes_on() {
     }
 }
 
+/// The segments execd holds open.
+fn segments(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|to| to.to_string_lossy().contains("/seg."))
+        .count()
+}
+
+async fn job_op(a: SocketAddr, job: Value) -> Value {
+    let r = post(a, &[], &json!({ "command": "true", "job": job })).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    r.json()
+}
+
+async fn rows(a: SocketAddr) -> Vec<Value> {
+    let listed = job_op(a, json!({ "op": "list", "scope": "s" })).await;
+    listed["jobs"].as_array().cloned().unwrap()
+}
+
+/// Read every job named twice: the second read is one that can find its segment held.
+async fn read_all(a: SocketAddr, names: &[String]) {
+    for _ in 0..2 {
+        for id in names {
+            job_op(
+                a,
+                json!({ "op": "read", "scope": "s", "id": id, "offset": 0, "max": 100 }),
+            )
+            .await;
+        }
+    }
+}
+
+/// Descriptors, and the disk under them, do not grow with the programs: a finished one holds no segment however
+/// often it is read, running ones that are read hold a fixed number between them
+/// (`mut_log_held_unbounded` holds one for each), and none once they are over.
+#[tokio::test]
+async fn segments_held_open_do_not_grow_with_the_programs() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let finished: Vec<String> = (0..1000).map(|i| format!("f{i}")).collect();
+    for name in &finished {
+        job(a, name, "echo done").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while rows(a).await.iter().any(|j| j["state"] != "ended") {
+        assert!(Instant::now() < deadline, "the programs did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    read_all(a, &finished).await;
+    assert_eq!(segments(execd.pid()), 0, "finished programs hold segments");
+    let tail = Rest::new(a, None)
+        .call("GET", "/v1/logs?scope=s&tail=200", &[], b"")
+        .await;
+    assert_eq!(tail.status, 200);
+    assert_eq!(segments(execd.pid()), 0, "a request leaves segments held");
+
+    let running: Vec<String> = (0..100).map(|i| format!("r{i}")).collect();
+    for name in &running {
+        job(a, name, "echo on; exec sleep 300").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rows(a)
+        .await
+        .iter()
+        .any(|j| j["state"] != "ended" && j["outputEnd"] != 3)
+    {
+        assert!(Instant::now() < deadline, "the programs said nothing");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    read_all(a, &running).await;
+    let held = segments(execd.pid());
+    assert!((1..=16).contains(&held), "{held} segments held");
+
+    job_op(
+        a,
+        json!({ "op": "kill", "scope": "s", "ids": running, "grace_ms": 100 }),
+    )
+    .await;
+    for name in &running {
+        ended(a, name).await;
+    }
+    assert_eq!(segments(execd.pid()), 0, "ended programs hold segments");
+}
+
 /// A follower's look the disk does not answer holds one of the looks' places, never a reader's last one.
 #[tokio::test]
 async fn a_hung_look_leaves_readers_a_place() {
@@ -303,4 +390,43 @@ async fn a_hung_look_leaves_readers_a_place() {
         .call("GET", &logs("done"), &[], b"")
         .await;
     assert_eq!(read.status, 200, "{}", read.json());
+}
+
+/// A follower rests after a look nobody waited for. A reader that then starts to wait ends the rest, so a line
+/// written after it asked is not held back by it (`mut_log_awaited_rests`). The rest is made a minute long, so
+/// that only its end by the reader brings the line in time.
+#[tokio::test]
+async fn a_reader_that_starts_to_wait_ends_the_followers_rest() {
+    let points = Points::new();
+    points.set("follow.rest", 60_000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.02; done; echo now; exec sleep 300",
+        go.display()
+    );
+    job(a, "quiet", &script).await;
+    let rest = Rest::new(a, None);
+    let first = rest
+        .call("GET", "/v1/logs?scope=s&job=quiet", &[], b"")
+        .await;
+    let cursor = first.json()["cursor"].as_str().unwrap().to_owned();
+    let on = format!("/v1/logs?scope=s&job=quiet&follow_ms=10000&cursor={cursor}");
+    let waiting = tokio::spawn(async move { Rest::new(a, None).call("GET", &on, &[], b"").await });
+    // The reader is waiting, and has looked: what is written from here is the follower's to see.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let asked = Instant::now();
+    std::fs::write(&go, "").unwrap();
+    let answer = waiting.await.unwrap().json();
+    assert!(
+        answer["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["line"] == "now"),
+        "after {:?}: {answer}",
+        asked.elapsed()
+    );
 }

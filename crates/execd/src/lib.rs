@@ -69,6 +69,12 @@ mod watch;
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
 };
+/// The version of the jobs ledger this execd reads, for a test that writes one.
+#[doc(hidden)]
+pub mod __ledger {
+    pub const VERSION: u32 = crate::ledger::VERSION;
+}
+
 /// The table of test points (`fault/table.rs`), for the tests and the simulation that direct them.
 #[doc(hidden)]
 pub mod __points {
@@ -154,7 +160,7 @@ pub const DISK_WRITERS: usize = 8;
 const OUTPUT_SYNCS: usize = 8;
 
 /// Descriptors one request in flight holds at most (measured on the binary: a stream or a one-shot
-/// 3, a job start 4: the connection's socket and two pipes or spool files).
+/// 3, a job start 4: the connection's socket and two pipes).
 const FDS_PER_REQUEST: u64 = 4;
 
 /// [`Options::max_in_flight`] for a soft `RLIMIT_NOFILE` of `soft` (`None`: unlimited, so no cap):
@@ -226,7 +232,7 @@ pub type RouteHook = Arc<dyn Fn(HttpRequest) -> Route + Send + Sync>;
 
 /// How long an ended job keeps what it holds, and what the server does about it. Two tiers, one
 /// sweeper (`jobs::sweep`): the **output** is dropped first (a *tombstone*: the entry keeps its
-/// offsets, `state`, code and end, the ring goes to `base == end`, and a late reader gets the status
+/// offsets, `state`, code and end, the log goes to `base == end`, and a late reader gets the status
 /// plus a gap), and the **entry** is taken later, and only through the gate `remove` takes.
 ///
 /// Every number is a knob, and every off value (`0`) is exactly what execd always did: nothing is
@@ -316,7 +322,7 @@ pub struct Options {
     /// How long an ended job keeps its output and its entry, and what the ceilings are; see
     /// [`Retention`]. All four off is what execd always did.
     pub retention: Retention,
-    /// Where the retained output of kept jobs is spooled, as chunk files under a directory of
+    /// Where the retained output of kept jobs is spooled, as logs under a directory of
     /// execd's own (mode 0700); `None` is `$TMPDIR`, else `/tmp`. Use a disk-backed directory:
     /// on tmpfs the output is RAM.
     pub jobs_dir: Option<PathBuf>,
@@ -326,7 +332,7 @@ pub struct Options {
     /// [`Handle::activity`]); the ones that ended keep the status they ended with; one whose group
     /// is gone ends with its shell's saved status, else `-1`. Each entry names the job's spool
     /// directory (`ledger.rs`): its output is in files (`spool.rs`), so it writes through the
-    /// restart, and the new execd rebuilds its ring and answers `read` at the same offsets. A
+    /// restart, and the new execd rebuilds its log and answers `read` at the same offsets. A
     /// shutdown of this server leaves a job's group running when this is set, and kills it when not.
     /// `None`: nothing is kept, as before. Use a directory that dies with the machine the jobs run
     /// on (tmpfs): a ledger that outlives its processes only names groups that are gone.
@@ -373,7 +379,7 @@ pub struct Options {
     /// At most this many requests in flight (a stream, a one-shot, a job start: everything but the
     /// health paths and a request the route hook claims); one more is answered `503` with
     /// `retry-after: 1` and holds nothing. Each holds descriptors (3 or 4 measured: its socket and its
-    /// pipes or spool files), so a limit sized from `RLIMIT_NOFILE` ([`stream_limit`]) keeps the
+    /// pipes), so a limit sized from `RLIMIT_NOFILE` ([`stream_limit`]) keeps the
     /// descriptors from running out under the requests execd already took. `None` (the default here,
     /// and `EXECD_MAX_STREAMS=0`) is no cap: the descriptor limit alone ends it.
     pub max_in_flight: Option<usize>,

@@ -941,3 +941,56 @@ fn a_headerless_newest_over_a_lost_name_still_reads() {
     let mut log = reader.open(&job.dir(), running).unwrap();
     assert_eq!(log.end().unwrap(), Some(segments[n - 2].1));
 }
+
+/// What a read gives first says, for both streams, whether they start a line there: from any byte, and from
+/// where the output goes on when retention took the byte asked for. A tail of a line is never said to start one.
+#[test]
+fn a_reads_first_bytes_say_whether_each_stream_starts_a_line_there() {
+    // Every record in a segment of its own.
+    let mut job = Job::new(1 << 20, 1);
+    let writes = [
+        (Stream::Stdout, &b"ab"[..]),
+        (Stream::Stderr, b"e\nf"),
+        (Stream::Stdout, b"cd\ng"),
+        (Stream::Stderr, b"h\n"),
+        (Stream::Stdout, b"i\n"),
+    ];
+    for (stream, data) in writes {
+        job.put(stream, data);
+    }
+    let all: Vec<(Stream, u8)> = writes
+        .iter()
+        .flat_map(|&(s, data)| data.iter().map(move |&b| (s, b)))
+        .collect();
+    let starts = |off: u64| {
+        [Stream::Stdout, Stream::Stderr].map(|of| {
+            let before = &all[..off as usize];
+            let last = before.iter().rev().find(|b| b.0 == of);
+            last.is_none_or(|b| b.1 == b'\n')
+        })
+    };
+    let dir = job.dir();
+    let mut reader = Reader::new();
+    let mut check = |from: u64| {
+        let mut log = reader.open(&dir, running).unwrap();
+        let mut read = log.read(from);
+        loop {
+            match read.next().unwrap().expect("data") {
+                Item::Gap { .. } => {}
+                Item::Data { off, .. } => {
+                    assert_eq!(read.starts(), starts(off), "from {from}, data at {off}");
+                    return off;
+                }
+            }
+        }
+    };
+    for off in 0..all.len() as u64 {
+        assert_eq!(check(off), off);
+    }
+    for number in [0u64, 1, 2] {
+        fs::remove_file(dir.join(format!("seg.{number:016x}"))).unwrap();
+        for off in 0..all.len() as u64 {
+            check(off);
+        }
+    }
+}

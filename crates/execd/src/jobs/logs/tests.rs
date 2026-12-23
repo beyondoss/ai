@@ -116,7 +116,6 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                     at: [1000, 1000],
                     line: [1000, 1000],
                     skip: [false; 2],
-                    seen: [false; 2],
                     exited: false,
                     short: [false; 2],
                     owed: [0; 2],
@@ -630,7 +629,7 @@ async fn p11_a_thousand_finished_runs_leave_a_small_cursor() {
     }
 }
 
-/// P3: a ring that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
+/// P3: a log that laps a tail between its scan and its read loses nothing silently: the next read says the gap.
 #[tokio::test]
 async fn a_tail_lapped_by_its_job_says_the_gap() {
     let ctx = ctx();
@@ -668,7 +667,7 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     assert_eq!(gap.expect("no gap")["bytes"], whole, "{next:?}");
 }
 
-/// P5, P3: a ring that has dropped output, paged back to its start: every line held once, and one gap with
+/// P5, P3: a log that has dropped output, paged back to its start: every line held once, and one gap with
 /// the bytes dropped, the same as a read from the start tells.
 #[tokio::test]
 async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
@@ -679,7 +678,7 @@ async fn p5_paging_back_a_lapped_ring_ends_at_one_gap() {
         job.output = Default::default();
         (job.out_base, job.out_end) = (0, 0);
         for i in 0..lines {
-            // 71 bytes, so the ring's first byte is inside a line.
+            // 71 bytes, so the log's first byte is inside a line.
             let ns = 2_000_000_000 + i * 2_000_000;
             job.push_at(format!("{i:070}\n").as_bytes(), false, ns);
         }
@@ -981,7 +980,7 @@ async fn p11_interleaved_finished_runs_leave_a_cursor_under_2048() {
     }
 }
 
-// Inside: the reread happens only where the scan reaches the first byte a lapped ring holds, which a job's
+// Inside: the reread happens only where the scan reaches the first byte a lapped log holds, which a job's
 // 8 MiB floor puts at a place a test cannot choose.
 #[tokio::test]
 async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
@@ -990,7 +989,7 @@ async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
     let mut job = start(&ctx, 0, 1_000, dir.path());
     locked(&job.cell).retain = 16;
     locked(&job.cell).output = Default::default();
-    // One whole chunk, which the ring drops, and then less than a tail's first step.
+    // One whole chunk, which the log drops, and then less than a tail's first step.
     let filler = "x".repeat(crate::frame::FRAME_MAX - 1);
     let text = format!("{filler}\nold-ERR\nx1\nx2\nx3\na\nb\nnew-ERR\n");
     job.write(&text, false, 2_000_000_000);
@@ -1089,7 +1088,7 @@ async fn p3_dropped_output_keeps_its_size_and_a_removed_run_has_none() {
     }
 }
 
-/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full rings.
+/// Not a test of anything: what `tail=200` costs with 1, 10 and 100 full logs.
 /// `cargo test --release -p beyond-execd --lib tail_cost -- --ignored --nocapture`
 #[tokio::test]
 #[ignore = "a measurement"]
@@ -1248,7 +1247,7 @@ fn an_entry_is_what_serde_writes() {
     }
 }
 
-/// A reader that lets go of everything it loaded after every batch, of a ring that has lapped, gives what one
+/// A reader that lets go of everything it loaded after every batch, of a log that has lapped, gives what one
 /// that never does gives: nothing lost, repeated or told twice.
 #[tokio::test]
 async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
@@ -1316,7 +1315,7 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
 }
 
 /// No byte is skipped without a gap (#885's promise), whatever is let go of and loaded again: a writer laps the
-/// ring while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
+/// log while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
 /// Each line begins where the last ended, or a gap counts at least what lies between; none comes twice.
 #[tokio::test]
 async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
@@ -1416,7 +1415,7 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     assert!(gaps > 100, "the ring was not lapped: {gaps}");
 }
 
-/// A cursor inside a long line whose start the ring has since dropped: the line cannot be judged, so what is left
+/// A cursor inside a long line whose start the log has since dropped: the line cannot be judged, so what is left
 /// of it is given, and it is not counted as too long to search.
 #[tokio::test]
 async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
@@ -1524,4 +1523,173 @@ fn a_tail_never_counts_an_entry_short() {
             }
         }
     }
+}
+
+/// A line of 58 bytes that says its number.
+fn numbered(i: u64) -> String {
+    format!("{i:08}{}\n", "y".repeat(50))
+}
+
+/// A follower over a job of the given retention, to be driven a round at a time.
+struct Following {
+    cell: JobCell,
+    r: Reader,
+    out: Stream,
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+}
+
+fn following(retain: usize, query: crate::LogsQuery, write: impl FnOnce(&mut Job)) -> Following {
+    let ctx = ctx();
+    let mut job = named_job("m");
+    job.retain = retain;
+    job.output = Default::default();
+    (job.out_base, job.out_end) = (0, 0);
+    write(&mut job);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+    let r = open(&ctx, query, false).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+    Following { cell, r, out, rx }
+}
+
+impl Following {
+    /// Rounds until everything read is delivered; panics on a reader that does not get there.
+    async fn drain(&mut self) -> Vec<Value> {
+        let mut got = Vec::new();
+        // As a follower woken by a write: every run is asked again.
+        self.r.queue();
+        for _ in 0..10_000 {
+            let round = self.r.round(&mut self.out).await;
+            if self.out.held() > 0 {
+                let _ = self.out.hand(false).await;
+                let frames = self.rx.recv().await.unwrap();
+                let lines = frames.split(|&b| b == b'\n').filter(|l| !l.is_empty());
+                got.extend(lines.map(|l| serde_json::from_slice::<Value>(l).unwrap()));
+            }
+            if matches!(round, Round::Drained) {
+                return got;
+            }
+        }
+        panic!("never drained");
+    }
+}
+
+/// The text of each line given, of one stream or both.
+fn texts<'a>(got: &'a [Value], stream: Option<&str>) -> Vec<&'a str> {
+    got.iter()
+        .filter(|e| e["type"] == "line" && stream.is_none_or(|s| e["stream"] == s))
+        .map(|e| e["line"].as_str().unwrap())
+        .collect()
+}
+
+fn whole(line: &str) -> bool {
+    line.len() == 58 && line[..8].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A job that writes several times its retention between any two reads: every read gives a gap and whole lines,
+/// whether or not the job's numbers have caught up with what its log dropped.
+#[tokio::test]
+async fn a_follower_that_is_outwritten_moves_on_every_time() {
+    let mut f = following(16 * 1024, crate::LogsQuery::default(), |job| {
+        job.push(numbered(0).as_bytes(), false);
+    });
+    f.drain().await;
+    let mut n = 1;
+    for turn in 0..20 {
+        let flood = |job: &mut Job, n: &mut u64, seen: bool| {
+            for _ in 0..1000 {
+                let line = numbered(*n);
+                match seen {
+                    true => job.push(line.as_bytes(), false),
+                    false => job.keep(line.as_bytes(), false, 2_000_000_000 + *n),
+                }
+                *n += 1;
+            }
+        };
+        if turn % 2 == 1 {
+            // All the job's numbers know of is gone, and they do not yet say what there is instead.
+            flood(&mut locked(&f.cell), &mut n, false);
+            let early = f.drain().await;
+            assert!(texts(&early, None).iter().all(|l| whole(l)), "{early:?}");
+        }
+        flood(&mut locked(&f.cell), &mut n, true);
+        let got = f.drain().await;
+        let lines = texts(&got, None);
+        assert!(
+            got.iter().any(|e| e["type"] == "gap"),
+            "turn {turn}: no gap"
+        );
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| whole(l)),
+            "turn {turn}: {lines:?}"
+        );
+        assert_eq!(
+            lines.last(),
+            Some(&numbered(n - 1).trim_end()),
+            "turn {turn}"
+        );
+    }
+}
+
+/// A stream inside a line when the log drops its start stays silent for as long as it likes: what it writes of
+/// that line later is never a line.
+#[tokio::test]
+async fn the_rest_of_a_dropped_line_written_later_is_not_a_line() {
+    let mut f = following(16 * 1024, crate::LogsQuery::default(), |job| {
+        job.push(b"a line begun", true);
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    f.drain().await;
+    locked(&f.cell).push(b" and ended\nafter\n", true);
+    let got = f.drain().await;
+    assert_eq!(texts(&got, Some("stderr")), ["after"]);
+}
+
+/// `since`, where one stream has written nothing from there back to where the log begins and is inside a line.
+#[tokio::test]
+async fn since_never_gives_the_rest_of_a_dropped_line() {
+    // Ahead of the log's own start, so that the times written are the times kept.
+    let later = stamp::now_ns() + 3_600_000_000_000;
+    let since = later + 1_000_000;
+    let query = crate::LogsQuery {
+        since: Some(crate::stamp::rfc3339(since)),
+        ..Default::default()
+    };
+    let mut f = following(16 * 1024, query, |job| {
+        job.push_at(b"a line begun", true, later);
+        for i in 0..1000 {
+            job.push_at(numbered(i).as_bytes(), false, later);
+        }
+        job.push_at(b" and ended\nafter\n", true, since + 1_000);
+    });
+    let got = f.drain().await;
+    assert_eq!(texts(&got, Some("stderr")), ["after"]);
+}
+
+/// A tail whose log drops what it was about to scan, before the job's numbers say so: the newest lines asked for,
+/// whole, and no more.
+#[tokio::test]
+async fn a_tail_outrun_by_retention_still_gives_only_what_was_asked() {
+    let query = crate::LogsQuery {
+        tail: Some(5),
+        ..Default::default()
+    };
+    let mut f = following(6 * 1024, query, |job| {
+        for i in 0..1000 {
+            job.push(numbered(i).as_bytes(), false);
+        }
+    });
+    for i in 1000..1030 {
+        locked(&f.cell).keep(numbered(i).as_bytes(), false, stamp::now_ns());
+    }
+    f.r.find_tail(5).await;
+    f.r.tail = None;
+    let got = f.drain().await;
+    let want: Vec<String> = (995..1000)
+        .map(|i| numbered(i).trim_end().to_owned())
+        .collect();
+    assert_eq!(texts(&got, None), want);
 }

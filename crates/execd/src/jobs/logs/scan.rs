@@ -17,7 +17,7 @@ use execd_jobs::logs::{
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// How much of a ring's end a tail scans first; each further step doubles it.
+/// How much of a log's end a tail scans first; each further step doubles it.
 pub(super) const SCAN: u64 = 8 * 1024;
 
 /// A line a tail might give: its key, its size and where it is. Ordered by key.
@@ -91,7 +91,7 @@ pub(super) struct Window {
     pub(super) skipped: Vec<Cand>,
     /// The scan read to `end`.
     pub(super) ended: bool,
-    /// `lo` was the ring's first byte: there is nothing older.
+    /// `lo` was the log's first byte: there is nothing older.
     pub(super) bottom: bool,
 }
 
@@ -212,6 +212,8 @@ pub(super) async fn window(
     let mut has = [false; 2];
     let mut tops = [None; 2];
     let (mut lo, mut at, mut bottom, mut begun) = (0, 0, false, false);
+    // Whether each stream's next byte, at `at`, starts a line; and where the output is known to be held from.
+    let (mut line_next, mut held) = ([false; 2], 0);
     let mut marks = Marks::default();
     // A search judges a long line once; `unfinished` names the one it can give nothing of yet.
     let mut verdict: [Option<(u64, bool, bool)>; 2] = [None; 2];
@@ -223,22 +225,15 @@ pub(super) async fn window(
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let mut out = output.clone().lock_owned().await;
-        let base = bounds(&locked(&src.cell)).0;
+        src.pin.get_or_init(|| out.pin());
+        let base = bounds(&locked(&src.cell)).0.max(held);
         if !begun || at < base {
             // The first chunk, or the output dropped under the scan: begin again at what is held.
             lo = c.saturating_sub(depth).max(base);
             at = lo;
             bottom = lo <= base;
             // Only what is at the base is known to start a line; past it a scan finds a newline first.
-            let mut starts = [false; 2];
-            if lo == base {
-                let (guard, known) = output::line_starts(out, lo)
-                    .await
-                    .ok_or_else(|| src.unread())?;
-                out = guard;
-                starts = known.map_err(|_| src.unread())?;
-            }
-            skip = starts.map(|s| !s);
+            (skip, line_next) = ([true; 2], [false; 2]);
             marks = Marks::default();
             first = [lo; 2];
             has = [false; 2];
@@ -282,18 +277,13 @@ pub(super) async fn window(
                 )
                 .await?;
             }
-            let (guard, at_end) = output::line_starts(out, end)
-                .await
-                .ok_or_else(|| src.unread())?;
-            out = guard;
-            let at_end = at_end.map_err(|_| src.unread())?;
             for (s, top) in tops.iter_mut().enumerate() {
                 *top = match &open[s] {
                     // What is not given is read on from its first byte.
                     Some(o) if unfinished[s] == Some(o.line) => Some(o.line),
                     Some(o) => Some(o.start),
                     None if bottom || (has[s] && !skip[s]) => Some(end),
-                    None if !has[s] && at_end[s] => Some(end),
+                    None if !has[s] && line_next[s] => Some(end),
                     None => None,
                 };
             }
@@ -335,9 +325,20 @@ pub(super) async fn window(
         let max = usize_of(end - at).min(CHUNK);
         let (guard, window) = src.read(out, at, max).await?;
         out = guard;
-        // Nothing, or what was to be read is gone: the run is read from its start.
-        if window.data.is_empty() || window.from > at {
+        // Nothing, or all that was to be scanned is gone: the run is read from its start.
+        if window.data.is_empty() || (window.from > at && window.from >= c) {
             return Ok(None);
+        }
+        // Output dropped under the scan: begin again at what is held, which is further on each time.
+        if window.from > at {
+            (held, begun) = (window.from, false);
+            continue;
+        }
+        if at == lo {
+            line_next = window.starts;
+            if bottom {
+                skip = window.starts.map(|s| !s);
+            }
         }
         let next = window.from + window.data.len() as u64;
         let opened = open.iter().flatten().flat_map(|o| [o.start, o.line]);
@@ -348,6 +349,7 @@ pub(super) async fn window(
             window.data,
             &window.stderr,
             |s, mut a, mut piece| {
+                line_next[s] = piece.ends_with(b"\n");
                 if !w.stream[s] {
                     return;
                 }
@@ -497,7 +499,7 @@ impl Reader {
         let mut newest = Newest::new(want_lines, span);
         // The runs whose bytes went away under the scan.
         let mut unscanned = vec![false; self.srcs.len()];
-        // The runs whose scan reached the ring's first byte.
+        // The runs whose scan reached the log's first byte.
         let mut bottomed = vec![false; self.srcs.len()];
         let tops_at: Vec<u64> = at.iter().map(|a| a.0).collect();
         // What the steps met that a search leaves out.
@@ -668,7 +670,7 @@ impl Reader {
             );
             // Left out of the cursor as given.
             src.gone |= src.exited;
-            // A run whose ring dropped bytes, and whose oldest held is in reach of the page, is read from the
+            // A run whose log dropped bytes, and whose oldest held is in reach of the page, is read from the
             // start: its gap comes where its first line does, and the mark says what of it is not asked for. So
             // is one whose bytes went away under the scan.
             if unscanned[i] || (base > 0 && (bottomed[i] || base == end)) {

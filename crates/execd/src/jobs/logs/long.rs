@@ -1,4 +1,4 @@
-//! A line longer than a part: read whole from the ring, judged once, and let go of. Every part of it goes by that
+//! A line longer than a part: read whole from the log, judged once, and let go of. Every part of it goes by that
 //! verdict. The decision is `execd_jobs::logs` ([`line_is`]).
 
 use super::super::output::{self, Guard};
@@ -52,7 +52,7 @@ struct Whole {
 /// line's time and its text.
 /// `Err`: output still held could not be read.
 ///
-/// A line whose start the ring has dropped is not judged: what is left of it is given (to a search too, so nothing
+/// A line whose start the log has dropped is not judged: what is left of it is given (to a search too, so nothing
 /// it may have asked for is hidden), unless that alone is past [`LINE_MAX`]. What was dropped unread is a gap, as
 /// any eviction is.
 pub(super) async fn judge(

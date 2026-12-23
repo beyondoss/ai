@@ -65,15 +65,23 @@ fn internal(why: impl std::fmt::Display) -> ApiError {
     ApiError::new(500, "internal_error", format!("archive failed: {why}"))
 }
 
+/// Said in these words so that a client need not ask the sandbox why it was refused.
+fn read_only() -> ApiError {
+    ApiError::new(403, "permission_denied", "read-only file system")
+}
+
 /// An I/O error as the file routes' statuses.
 fn io_error(e: &std::io::Error) -> ApiError {
-    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied, StorageFull};
+    use std::io::ErrorKind::{
+        NotADirectory, NotFound, PermissionDenied, ReadOnlyFilesystem, StorageFull,
+    };
     // ENOSPC is `StorageFull`; a quota (EDQUOT) is its own errno and the same answer.
     if e.raw_os_error() == Some(nix::errno::Errno::EDQUOT as i32) {
         return ApiError::new(507, "disk_full", "no space left on the device");
     }
     match e.kind() {
         NotFound => ApiError::new(404, "not_found", "no such file or directory"),
+        ReadOnlyFilesystem => read_only(),
         PermissionDenied => ApiError::new(403, "permission_denied", "permission denied"),
         NotADirectory => ApiError::new(
             400,
@@ -88,7 +96,9 @@ fn io_error(e: &std::io::Error) -> ApiError {
 /// A command's stderr as the file routes' statuses.
 fn stderr_error(stderr: &str) -> ApiError {
     let lower = stderr.to_ascii_lowercase();
-    if lower.contains("permission denied") || lower.contains("operation not permitted") {
+    if lower.contains("read-only file system") {
+        read_only()
+    } else if lower.contains("permission denied") || lower.contains("operation not permitted") {
         ApiError::new(403, "permission_denied", "permission denied")
     } else if lower.contains("no such file") {
         ApiError::new(404, "not_found", "no such file or directory")
@@ -392,6 +402,13 @@ async fn put(mut call: Call) -> Result<Resp, ApiError> {
         }
     };
     let target = join(&anchor, &rest);
+    // Asked of the target first: the stage is made beside it, maybe on another filesystem, where the
+    // refusal would be that one's (a `permission denied` for the directory above a read-only mount).
+    let on = anchor.clone();
+    let flags = blocking(move || nix::sys::statvfs::statvfs(&on).map(|s| s.flags())).await?;
+    if flags.is_ok_and(|f| f.contains(nix::sys::statvfs::FsFlags::ST_RDONLY)) {
+        return Err(read_only());
+    }
     // The stage lives beside the target (or, for a target that does not exist yet, in its deepest directory
     // that does), so the final step is a rename on one filesystem. Its name does not hold the target's, which may
     // be as long as a name can be.

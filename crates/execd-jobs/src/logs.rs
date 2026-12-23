@@ -23,7 +23,7 @@
 //! | [`over_budget`] | how many runs' output a read holds at once |
 //! | [`insight_step`] | whether a chart or a list of fields counted every line, or says it did not |
 //! | [`long_part`] | a search leaves out a line over the cap and counts it once |
-//! | [`read_piece`] | how much of a run one ring read takes, so that all reads together load a bounded amount |
+//! | [`read_piece`] | how much of a run one log read takes, so that all reads together load a bounded amount |
 //! | [`search_stops`], [`answer_more`] | when a search whose time budget is spent may end its answer, and that every answer ended early says so |
 //! | [`context_step`], [`context_keeps`] | which lines around a match are given, each once, and what the held lines may take |
 //! | [`page_reads`] | what a page back reads past its end: only the context of its own matches |
@@ -157,13 +157,13 @@ pub const INDEX_GAP_NS: u64 = 1_000_000;
 pub enum Cursor {
     /// The cursor's byte is held: read from it.
     Next(u64),
-    /// The ring evicted `lost` bytes the cursor had not read: say so, then read from `next`.
+    /// The log evicted `lost` bytes the cursor had not read: say so, then read from `next`.
     Gap { lost: u64, next: u64 },
     /// The cursor is past the end of what the job wrote: not a position of this job (`409`).
     Ahead,
 }
 
-/// LG7, LG7-live: a cursor at `at`, for a ring holding `[base, end)`.
+/// LG7, LG7-live: a cursor at `at`, for a log holding `[base, end)`.
 ///
 /// - LG7: a cursor in the window answers its own byte (no byte skipped, none repeated); one below `base`
 ///   answers a gap of exactly the bytes between it and the oldest byte held (never silent, never larger or
@@ -196,8 +196,8 @@ pub fn cursor_resume(at: u64, base: u64, end: u64) -> (c: Cursor)
     Cursor::Gap { lost: base - at, next: base }
 }
 
-/// LG11, LG11-live: a stream's reader was at `at` and the ring now begins at `next` (`at < next`: bytes of it
-/// were evicted). `starts_line`: the ring knows the first byte it holds of the stream begins a line (the
+/// LG11, LG11-live: a stream's reader was at `at` and the log now begins at `next` (`at < next`: bytes of it
+/// were evicted). `starts_line`: the log knows the first byte it holds of the stream begins a line (the
 /// evicted bytes of the stream ended on a newline, or it had none). The reader skips to the next newline
 /// exactly when bytes were evicted and the first byte held does not begin a line: the fragment of the line that
 /// was cut is dropped and nothing else is.
@@ -352,7 +352,7 @@ pub fn mark_advance(mark: Key, k: Key) -> (r: Key)
 /// LG21: whether a run the cursor does not name is resumed from the mark: it was born by `seen`, and its times
 /// can be trusted against the mark (`timed`). A run whose time index the disk refused is timed otherwise after a
 /// restart, so what is "at or before the mark" of it is not what was given: it is read from the start of its
-/// ring, which may repeat entries and never skips one. (The read that does so names it, so it repeats once.)
+/// log, which may repeat entries and never skips one. (The read that does so names it, so it repeats once.)
 pub fn by_mark(born: u64, seen: u64, timed: bool) -> (r: bool)
     ensures
         r <==> (born <= seen && timed),
@@ -667,7 +667,7 @@ pub fn over_budget(loaded: usize) -> (r: bool)
 /// What all the reads of the process share, to load output with.
 pub const LOADED_POOL: u64 = 4_194_304;
 
-/// The least and the most one ring read takes.
+/// The least and the most one log read takes.
 pub const PIECE_MIN: u64 = 4_096;
 pub const PIECE_MAX: u64 = 65_536;
 
@@ -681,7 +681,7 @@ pub open spec fn pieces_held(readers: u64, runs: u64) -> int {
     (if readers == 0 { 1 } else { readers as int }) * holders(runs)
 }
 
-/// LG41: how much one ring read takes, for one of `readers` reads (at least one) over `runs` runs. A read alone
+/// LG41: how much one log read takes, for one of `readers` reads (at least one) over `runs` runs. A read alone
 /// over up to `LOADED_POOL / PIECE_MAX` runs takes [`PIECE_MAX`].
 ///
 /// - LG41: what every reader may hold at once, `readers` times its runs times a piece, is within the pool, or,
@@ -735,20 +735,15 @@ pub fn read_piece(pool: u64, readers: u64, runs: u64) -> (r: u64)
 // The rest of a cut line.
 // ---------------------------------------------------------------------------------------------
 
-/// LG39, LG39-live: what a cursor keeps of a stream inside the rest of a cut line, `began` being where it began
-/// to skip, `read` how far the reader has read, and `seen` whether a byte of the rest was met: a place, and
-/// `seen`. Every byte of the stream before `read` was looked at and ends no line, so none is read again. A
-/// reader that goes on from there meets none of those bytes, so it must be told there is a rest: one that has
-/// met none and is caught up takes what comes next for a whole line.
-pub fn fragment_resume(began: u64, read: u64, seen: bool) -> (r: (u64, bool))
+/// LG39: what a cursor keeps of a stream inside the rest of a cut line, `began` being where it began to skip
+/// and `read` how far the reader has read. Every byte of the stream before `read` was looked at and ends no
+/// line, so none is read again.
+pub fn fragment_resume(began: u64, read: u64) -> (r: u64)
     ensures
-        r.0 >= began && r.0 >= read,
-        r.0 == began || r.0 == read,
-        r.1 == seen,
+        r >= began && r >= read,
+        r == began || r == read,
 {
-    let at = if cfg!(feature = "mut_fragment_read_again") || began > read { began } else { read };
-    let seen = !cfg!(feature = "mut_fragment_forgets_seen") && seen;
-    (at, seen)
+    if cfg!(feature = "mut_fragment_read_again") || began > read { began } else { read }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -8,7 +8,7 @@
 //! - opens the pty (at the size asked), spawns the session helper (`... session ...`: `setsid`, the
 //!   slave as the controlling terminal, then `exec` of the command, which is a session leader) and
 //!   waits for it to be ready;
-//! - copies the master into the job's `out` spool file (its own stdout), so the same ring, offsets
+//! - copies the master into the job's log (its own stdout), so the same log, offsets
 //!   and restart resume as every job's apply;
 //! - serves execd on `term.sock` in the job's spool directory (`0700`; a peer must be execd's uid,
 //!   `SO_PEERCRED`): positional writes, sizes, the shell's exit;
