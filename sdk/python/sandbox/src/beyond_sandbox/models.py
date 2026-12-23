@@ -366,3 +366,72 @@ class JobInfo:
     seen: int
     output_end: int  # the offset after the newest byte
     output_start: int  # the offset of the oldest byte still kept
+
+
+# ---- logs ------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _LogBase:
+    #: When it happened, RFC 3339 with nanoseconds.
+    t: str
+    #: The job's name, or its id when it has none.
+    job: str
+    #: Which run of the name; 0 for an unnamed job.
+    run: int
+    #: With ``all_scopes`` only.
+    scope: str | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogLine(_LogBase):
+    """A line of output. ``line`` is the text exactly as written."""
+
+    stream: Literal["stdout", "stderr"]
+    #: Where its first byte is in the job's output.
+    offset: int
+    line: str
+    #: The line's level and message, when it has them.
+    level: str | None = None
+    message: str | None = None
+    #: A part of a line longer than 64 KiB; the next part continues it.
+    partial: bool = False
+    #: With ``context``: ``True`` on the lines that matched.
+    match: bool | None = None
+    type: Literal["line"] = "line"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogStarted(_LogBase):
+    """A run started."""
+
+    type: Literal["started"] = "started"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogExited(_LogBase):
+    """A run ended: ``code`` is the exit code (128 + ``signal`` when a signal killed it)."""
+
+    code: int
+    signal: int | None = None
+    type: Literal["exited"] = "exited"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class LogGap(_LogBase):
+    """Output that is missing here: ``bytes`` of it, when the sandbox knows (not for a program that was
+    removed)."""
+
+    bytes: int | None = None
+    type: Literal["gap"] = "gap"
+
+
+LogEntry = Union[LogLine, LogStarted, LogExited, LogGap]
+
+
+@dataclass(frozen=True, slots=True)
+class LogReconnecting:
+    """A ``follow`` stream is being reopened: how many attempts have failed, and for how long."""
+
+    attempts: int
+    since_ms: int

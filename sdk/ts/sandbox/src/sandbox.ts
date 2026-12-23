@@ -6,6 +6,8 @@ import type { Capabilities, FilesOptions } from "./files.js";
 import { HttpTransport } from "./http.js";
 import type { HttpTransportOptions } from "./http.js";
 import { Jobs } from "./jobs.js";
+import { Logs } from "./logs.js";
+import type { LogsOptions } from "./logs.js";
 import type { Frame, RunOptions, RunResult, Transport } from "./transport.js";
 
 /**
@@ -114,6 +116,14 @@ export class Sandbox {
       stdoutText: text(r.stdout),
       stderrText: text(r.stderr),
     };
+  }
+
+  /**
+   * The output of the sandbox's jobs (those of `sb.jobs`' scope) as typed entries, in time order. Without `follow`
+   * it reads to the end; with it, it stays open, reopening a lost connection where it stopped. See {@link Logs}.
+   */
+  logs(options?: LogsOptions): Logs {
+    return new Logs(this.transport, this.jobs.name, options);
   }
 
   /**
