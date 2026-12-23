@@ -25,7 +25,7 @@ vstd = "=0.0.0-2026-11-01-0251"
 verify = true
 
 [features]
-mut_level_forgets_segment = [] # a job over the level is told the level, and keeps up to a segment over it
+mut_level_below_share = [] # a job over the level is told less than the level, and keeps less than its share
 mut_window_before_base = [] # a read starts below the oldest byte held (R1)
 mut_read_gives_up_running = [] # a running job's unread output is declared lost (TR4)
 mut_read_never_gives_up = [] # an ended job waits for a read for ever (TR5, the liveness partner of TR4)

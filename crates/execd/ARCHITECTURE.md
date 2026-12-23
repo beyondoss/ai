@@ -619,19 +619,16 @@ The decisions are `execd_jobs::running` (Verus); `src/jobs/budget.rs` holds the 
 - **The level.** When the wants pass the total (more defaults than fit, around claims already taken), no job keeps
   more than the level (`water_level`): max-min fair, so the largest loses first, down to an even share `total / n`,
   with no floor under it. A claim is honoured when taken and shrinks like any job if later starts crowd it. A job's
-  writer keeps at least what it is told and under a 256 KiB segment more (`execd_log::retire`), so a job over the
-  level is told the level less a segment (`level_retain`) and keeps at most the level; with a level under one
-  segment (more than 1,024 jobs at 256 MiB) it keeps its newest segment alone. A job under its want can keep up to a
-  segment over it, so running programs together may pass the total by up to one 256 KiB segment each. It is disk,
-  not memory. What goes is a gap with its size.
+  writer is told the level (`level_retain`) and keeps at least what it is told, and under a 256 KiB segment more
+  (`execd_log::retire`): a job never keeps less than its share, and running programs together may pass the total by
+  up to one 256 KiB segment each. It is disk, not memory. What goes is a gap with its size.
 - **When.** The level is computed when a job starts, ends or is removed, and after a restart, never on a write. Its writer is told it. A start that lowers it trims every job holding more before its own command runs
   (`jobs::shrink`); a job whose output is locked just then (a disk not answering, a read) is trimmed when it is free.
   A level that rises lets a job keep more from then on; nothing dropped comes back.
 - **The end.** A job that ends gives its want back and its output is the ended budget's.
 
-**The worst case on disk.** The limits count output's text. A job whose writer is over its level keeps at most the
-level; one under its want can keep up to one 256 KiB segment over it, so running programs together can pass the total
-by up to 256 KiB each. Record headers come on top: a log never holds more than `2 × limit / 256 KiB + 2` segments
+**The worst case on disk.** The limits count output's text. A job keeps up to one 256 KiB segment over what its
+writer is told, its want or the level, so running programs together can pass the total by up to 256 KiB each. Record headers come on top: a log never holds more than `2 × limit / 256 KiB + 2` segments
 (`Writer::cap`). What a job has written and its keeper has not yet read sits in the pipe.
 
 The ended budget's own exceptions remain: the sweep leaves a job with a stream open, a callback owed or a sync under
