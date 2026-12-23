@@ -293,6 +293,48 @@ async fn a_quiet_poll_ends_with_its_document_while_the_budget_is_full() {
     drop(full);
 }
 
+/// A count makes nothing of its answer while it reads, so it takes its room when it has counted: with the largest
+/// chart there is running, a page is given at once, and the chart after it.
+#[tokio::test]
+async fn a_count_that_is_reading_holds_no_room() {
+    let points = Points::new();
+    // Room for one document: a count that took its own before reading would leave a page none.
+    points.set("answers.budget", 2048);
+    points.set("logs.wait", 30_000);
+    let execd = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    printed(a, "big", 1 << 10).await;
+    // The most room a chart can ask for, more than the whole budget here.
+    let chart = json!({
+        "start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z", "granularity": 2_592_000,
+        "calculations": [{ "op": "p99", "field": "f".repeat(128) }],
+        "breakdowns": ["a".repeat(128), "b".repeat(128), "c".repeat(128), "d".repeat(128)],
+    })
+    .to_string();
+    points.hold("logs.chunk");
+    let counting = tokio::spawn(async move {
+        let kind = [("content-type", "application/json")];
+        Rest::new(a, None)
+            .call(
+                "POST",
+                "/v1/logs/aggregations?scope=s",
+                &kind,
+                chart.as_bytes(),
+            )
+            .await
+    });
+    points.reached("logs.chunk", 1).await;
+    let began = Instant::now();
+    let page = Rest::new(a, None)
+        .call("GET", "/v1/logs?scope=s&tail=10", &[], b"")
+        .await;
+    assert_eq!(page.status, 200, "{}", page.json());
+    assert!(began.elapsed() < Duration::from_secs(10), "it waited");
+    points.release("logs.chunk");
+    let counted = counting.await.unwrap();
+    assert_eq!(counted.status, 200, "{}", counted.json());
+}
+
 /// The two counting routes take room as a search does: told they are busy while the budget is full, and giving it
 /// back, so that one after another is answered in a budget that holds one (`mut_answers_unbudgeted`: never told).
 #[tokio::test]

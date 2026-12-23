@@ -5,15 +5,16 @@
 //! cells, and between all of them [`MAX_ENTRIES`] distinct values and [`MAX_BINS`] percentile
 //! counters (plus what one value adds past that). Percentiles are `sketches-ddsketch`'s.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use sketches_ddsketch::{Config, DDSketch};
 
-use crate::fields::{Doc, truncate};
+use crate::fields::{Doc, Table};
 use crate::level::{LEVEL_KEYS, MESSAGE_KEYS};
-use crate::record::Meta;
+use crate::record::{Meta, clean};
+use crate::tree::Tree;
 
 pub const MAX_GROUPS: usize = 50;
 /// Groups × calculations × buckets: a long window or many calculations leaves room for fewer groups.
@@ -191,14 +192,21 @@ pub struct Aggregator {
     first_ms: i64,
     step_ms: i64,
     buckets: usize,
+    /// Where in `cells` a group is, by its values.
+    groups: Table<usize, Vec<String>>,
     /// Per group: its cells, `calculations × buckets`.
-    groups: HashMap<Vec<String>, Vec<Cell>>,
+    cells: Vec<Vec<Cell>>,
     entries: usize,
     /// Percentile counters held.
     bins: usize,
     capped: Capped,
-    /// The members of a line's object the chart reads.
-    names: Vec<String>,
+    /// The members of a line's object the chart reads; `None` for a chart that reads none, whose lines are not
+    /// parsed.
+    names: Option<Vec<String>>,
+    /// What one line is read into, used again for the next: counting a line allocates nothing but what is new.
+    tree: Tree,
+    key: Vec<String>,
+    number: String,
 }
 
 impl Aggregator {
@@ -247,20 +255,29 @@ impl Aggregator {
             }
         }
         request.granularity_s = Some(step_s);
-        let names = LEVEL_KEYS
-            .into_iter()
-            .chain(MESSAGE_KEYS)
-            .map(str::to_owned)
-            .chain(request.breakdowns.iter().cloned())
-            .chain(request.calculations.iter().filter_map(|c| c.field.clone()))
-            .collect();
+        let fields = request.calculations.iter().filter_map(|c| c.field.as_ref());
+        let mut names = Vec::new();
+        for name in request.breakdowns.iter().chain(fields) {
+            match name.as_str() {
+                // Facts about the line, not members of it.
+                "job" | "run" | "stream" | "timestamp" => {}
+                "level" => names.extend(LEVEL_KEYS.map(str::to_owned)),
+                "message" => names.extend(MESSAGE_KEYS.map(str::to_owned)),
+                _ => names.push(name.clone()),
+            }
+        }
+        let key = vec![String::new(); request.breakdowns.len()];
         Ok(Aggregator {
-            names,
+            names: (!names.is_empty()).then_some(names),
+            tree: Tree::default(),
+            key,
+            number: String::new(),
             request,
             first_ms,
             step_ms,
             buckets: buckets as usize,
-            groups: HashMap::new(),
+            groups: Table::default(),
+            cells: Vec::new(),
             entries: 0,
             bins: 0,
             capped: Capped::default(),
@@ -280,10 +297,17 @@ impl Aggregator {
 
     /// Count one line. One outside the window is ignored.
     pub fn add(&mut self, line: &[u8], meta: &Meta<'_>) {
-        if self.holds(meta) {
-            let doc = Doc::new(line, meta, &self.names);
-            self.count(meta.time_ms, &doc);
+        if !self.holds(meta) {
+            return;
         }
+        let text = clean(line);
+        // Taken out while the line is counted: what is read from them is borrowed while `self` is written.
+        let mut tree = std::mem::take(&mut self.tree);
+        let names = self.names.take();
+        let doc = Doc::new(&text, meta, &mut tree, names.as_deref());
+        self.count(meta.time_ms, &doc);
+        tree.give_back();
+        (self.tree, self.names) = (tree, names);
     }
 
     /// Count a line too long to read fields from, of which its facts and `level` are known. Whether the chart
@@ -315,22 +339,34 @@ impl Aggregator {
 
     fn count(&mut self, time_ms: i64, doc: &Doc<'_>) {
         let slot = ((time_ms - self.first_ms) / self.step_ms) as usize;
-        let mut key = Vec::with_capacity(self.request.breakdowns.len());
-        for field in &self.request.breakdowns {
-            let mut value = doc.value(field).unwrap_or_default();
-            self.capped.values |= truncate(&mut value, GROUP_BYTES);
-            key.push(value);
+        for (field, kept) in self.request.breakdowns.iter().zip(&mut self.key) {
+            kept.clear();
+            let cut = doc.value(field, &mut self.number, |value| {
+                let end = value.floor_char_boundary(GROUP_BYTES);
+                kept.push_str(&value[..end]);
+                end < value.len()
+            });
+            self.capped.values |= cut.unwrap_or_default();
         }
         let width = self.request.calculations.len() * self.buckets;
         let room = MAX_GROUPS.min(MAX_CELLS / width);
-        if !self.groups.contains_key(&key) && self.groups.len() >= room {
-            self.capped.lines_dropped += 1;
+        // One lookup a line; the key is copied for a group's first line alone.
+        let place = match self.groups.get(self.key.as_slice()) {
+            Some(&place) => place,
+            None if self.cells.len() < room => {
+                self.groups.insert(self.key.clone(), self.cells.len());
+                self.cells
+                    .push((0..width).map(|_| Cell::default()).collect());
+                self.cells.len() - 1
+            }
+            None => {
+                self.capped.lines_dropped += 1;
+                return;
+            }
+        };
+        let Some(cells) = self.cells.get_mut(place) else {
             return;
-        }
-        let cells = self
-            .groups
-            .entry(key)
-            .or_insert_with(|| (0..width).map(|_| Cell::default()).collect());
+        };
         for (i, calc) in self.request.calculations.iter().enumerate() {
             let Some(cell) = cells.get_mut(i * self.buckets + slot) else {
                 continue;
@@ -339,12 +375,14 @@ impl Aggregator {
             match calc.op {
                 Op::Count => cell.count += 1,
                 Op::CountDistinct => {
-                    let Some(value) = doc.value(field) else {
+                    let hash = |value: &str| {
+                        let mut h = DefaultHasher::new();
+                        value.hash(&mut h);
+                        h.finish()
+                    };
+                    let Some(h) = doc.value(field, &mut self.number, hash) else {
                         continue;
                     };
-                    let mut h = DefaultHasher::new();
-                    value.hash(&mut h);
-                    let h = h.finish();
                     if !cell.seen.contains(&h) {
                         if self.entries < MAX_ENTRIES {
                             cell.seen.insert(h);
@@ -388,7 +426,15 @@ impl Aggregator {
         let timestamps = (0..self.buckets)
             .map(|i| self.first_ms + i as i64 * self.step_ms)
             .collect();
-        let mut groups: Vec<_> = self.groups.into_iter().collect();
+        let mut cells = self.cells;
+        let mut groups: Vec<_> = self
+            .groups
+            .into_iter()
+            .map(|(key, place)| {
+                let cells = cells.get_mut(place).map(std::mem::take);
+                (key, cells.unwrap_or_default())
+            })
+            .collect();
         groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         if groups.is_empty() {
             groups.push((

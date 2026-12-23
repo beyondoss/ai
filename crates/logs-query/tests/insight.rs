@@ -306,3 +306,43 @@ fn a_long_line_leaves_no_buffer_behind() {
         catalog.line_buffers()
     );
 }
+
+/// A chart reads only the members it names, and finds in them what a read of the whole object finds: a dotted name
+/// as written or one object down, the first value in an array, a key's last value, and the words a `level` and a
+/// `message` may be under. A line that is not an object is its own message.
+#[test]
+fn a_chart_reads_what_it_names_of_a_line() {
+    let mut agg = Aggregator::new(AggRequest {
+        start_ms: 0,
+        end_ms: 60_000,
+        breakdowns: ["user.plan", "status", "level", "message"]
+            .map(str::to_owned)
+            .to_vec(),
+        ..AggRequest::default()
+    })
+    .unwrap();
+    for line in [
+        r#"{"user":{"plan":"pro"},"status":[[200],500],"severity":"ERR","msg":"a","skipped":{"plan":1}}"#,
+        r#"{"user.plan":"free","status":1,"status":2.5,"log":{"level":40},"fields":{"message":"b"}}"#,
+        r#"{"user":[{"x":1},{"plan":null},{"plan":"team"}],"status":true,"message":"\u001b[31mc"}"#,
+        "plain words",
+    ] {
+        agg.add(line.as_bytes(), &at(1));
+    }
+    let groups: Vec<Vec<String>> = agg
+        .finish()
+        .series
+        .into_iter()
+        .map(|s| s.group.into_iter().map(|(_, v)| v).collect())
+        .collect();
+    let of = |v: [&str; 4]| v.map(str::to_owned).to_vec();
+    assert_eq!(
+        groups,
+        [
+            of(["", "", "", "plain words"]),
+            of(["free", "2.5", "warn", "b"]),
+            of(["pro", "200", "error", "a"]),
+            of(["team", "true", "", "c"]),
+        ]
+    );
+}

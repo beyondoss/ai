@@ -1,8 +1,9 @@
 //! **One budget for every answer gathered whole before it is sent** (a logs document, a range of a job's output).
 //!
-//! A request takes the most its answer can be before anything is read, gives back what it did not need as soon as
-//! the size is known, and holds the rest until the bytes have left execd. With none to take within the time a
-//! search waits for its turn, it is told what a search is told then. A client that takes nothing for
+//! A request takes the most its answer can be before anything of it exists: before anything is read, or, for a
+//! count, whose read makes nothing of the answer and has its own cap, once it is counted ([`place`]). It gives back
+//! what it did not need as soon as the size is known, and holds the rest until the bytes have left execd. With none
+//! to take within the time a search waits for its turn, it is told what a search is told then. A client that takes nothing for
 //! [`body_idle`](super::files::body_idle) is cut off and its bytes come back (`tests/answer_budget.rs`).
 
 use std::time::Duration;
@@ -65,13 +66,50 @@ fn busy() -> ApiError {
     ApiError::new(503, turn::BUSY, BUSY_WHY).retry_after(1)
 }
 
+/// How long room or a place is waited for.
+fn patience() -> Duration {
+    knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis)
+}
+
+/// A search's place and no room yet: for a count, which takes its room ([`Room::take`]) when it has counted, so
+/// that the budget is others' while it reads. No more counts run at once than there are places.
+pub(super) async fn place() -> Result<Room, ApiError> {
+    if cfg!(feature = "mut_answers_unbudgeted") {
+        return Ok(Room::none());
+    }
+    let searching = tokio::time::timeout(patience(), SEARCHING.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(busy)?;
+    Ok(Room {
+        held: None,
+        searching: Some(searching),
+    })
+}
+
+impl Room {
+    /// Take room for an answer of at most `kib`, once it can be said that there is one.
+    pub(super) async fn take(&mut self, kib: u32) -> Result<(), ApiError> {
+        if cfg!(feature = "mut_answers_unbudgeted") {
+            return Ok(());
+        }
+        let held = tokio::time::timeout(patience(), free().acquire_many(kib.min(budget())))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(busy)?;
+        self.held = Some(held);
+        Ok(())
+    }
+}
+
 /// Room for an answer of at most `kib`, waiting as long as a search waits for its turn. One larger than the whole
 /// budget takes all of it, and so is alone.
 pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
     if cfg!(feature = "mut_answers_unbudgeted") {
         return Ok(Room::none());
     }
-    let wait = knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis);
     let taking = async {
         let searching = if search {
             Some(SEARCHING.acquire().await.ok()?)
@@ -84,7 +122,7 @@ pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
             searching,
         })
     };
-    tokio::time::timeout(wait, taking)
+    tokio::time::timeout(patience(), taking)
         .await
         .ok()
         .flatten()
