@@ -73,7 +73,7 @@ variables alone ([Configuration](#configuration)).
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
 | `crates/execd-sim`             | the simulator's pure half (not published): plan, history, and the oracle of `docs/PROMISES.md`                                                                                                                                                                                              |
 | `src/notify.rs`                | notify: the sender that drives the `exec-notify` kernel                                                                                                                                                                                                                                     |
-| `src/reads.rs`                 | the threads a job's output on disk is read on: kept, execd's own, bounded (64 places; looks for a job's end have 16 of their own)                                                                                                                                                                                                       |
+| `src/reads.rs`                 | the threads a job's output on disk is read on: kept, execd's own, bounded (64 places; looks for a job's end have 16 of their own)                                                                                                                                                           |
 | `src/proc.rs`                  | spawning, the reaper that collects every child, process groups by syscall, the subreaper                                                                                                                                                                                                    |
 | `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
@@ -473,16 +473,10 @@ change and spawn goes through `fault::io` or `fault::write` (`tests/points.rs` f
 a hold can be put on any of them. The two keepers and the file helper are processes of their own that reach the same
 socket, handed on to them where their environment is cleared. `src/fault/table.rs` is the list.
 
-**Output streams.** (`src/ring.rs` does the I/O; which offsets are held, where a read starts, which chunks retention drops and which bytes are stderr are the Verus-proven kernel `crates/execd-ring`, R1 to R6 in its docs, and `ring.rs`'s tests hold the whole to a plain `Vec` under random pushes, reads and refused chunks.) The ring keeps which pipe each byte came from, one bit per byte: an in-memory bitmap for the unfinished tail,
-allocated at the job's first stderr byte, and 8 KiB of bits for each full chunk — in the chunk's stride in the job's pack, or,
-where the jobs directory cannot punch a hole, in a `.e` sidecar (same `0600`, `O_NOFOLLOW`) beside the chunk's own file. Only a
-chunk that holds a stderr byte gets its bits written, and the ring remembers which chunks have any (one byte each, in memory) so a
-stdout-only chunk is one `pread`; a hole where the bits would be is zeros, which is "no stderr", so the memory is an optimisation
-and never a source of truth. Eviction takes the bits with the chunk (the stride is punched, or the sidecar unlinked); bits that
-cannot be written turn the chunk into a gap, so bytes are never read back mislabelled. `read` answers
-`stderr_ranges` (absolute `[from, len]`, ascending, disjoint, at most `RANGES_MAX` = 1024: the window is cut before the range that
-would exceed it, so an alternating writer cannot grow an answer), and a job stream's frames are keyed `stdout` or `stderr` and
-never span a change of stream. Arrival order between the two files is the order the job's tail read them: a buffer from each in turn (see "A job's output is a file").
+**Output streams.** Every record of the log says which pipe it was read from. A read answers `stderr_ranges` (absolute
+`[from, len]`, ascending, disjoint, at most `RANGES_MAX` = 1024: the window is cut before the range that would exceed it,
+so an alternating writer cannot grow an answer), and a job stream's frames are keyed `stdout` or `stderr` and never span a
+change of stream. The two streams are in the order the keeper read the pipes (see "One log a job").
 
 **Stdin.** `start` with `stdin_open` spawns with a piped stdin (default `/dev/null`: a job that reads to EOF must not hang) and
 the answer echoes `stdin: true`. The job holds a `JobStdin`: the pipe behind an async (FIFO) mutex, `written` (a `watch`), a
@@ -500,8 +494,8 @@ master is held by a **keeper**, one small process per terminal (execd's own bina
 a restart or crash of execd does not hang the terminal up, as it does not end a kept job. The keeper opens the pty, spawns the
 **session helper** (`... session ...`: `setsid`, `TIOCSCTTY` on the slave before any user switch, the slave on 0, 1 and 2, then
 `exec`; under `EXECD_RUN_AS` the command is the `run` helper, which switches after the terminal is the command's, and the slave is
-chowned to the target), copies the master into the job's `out` spool file (its own stdout: the same spool, ring, offsets,
-journal and resume as every job; `err` has no writer, so a terminal's output is stdout alone), and serves execd on
+chowned to the target), copies the master into the job's `out` spool file (its own stdout: the same spool, log, offsets
+and resume as every job; `err` has no writer, so a terminal's output is stdout alone), and serves execd on
 `<spool>/term.sock` (the spool directory is `0700`; a peer must be execd's uid, `SO_PEERCRED`; the first frame, `Ready`,
 carries a format version, the session's group, the count of input that landed and the size). It blocks in `poll` with no
 timeout, so an idle terminal costs no wakeups, and holds one 64 KiB buffer and at most one write in flight.
@@ -626,11 +620,9 @@ The decisions are `execd_jobs::running` (Verus); `src/jobs/budget.rs` holds the 
   refused.
 - **The level.** When the wants pass the total (more defaults than fit, around claims already taken), no job keeps
   more than the level (`water_level`): max-min fair, so the largest loses first, down to an even share `total / n`,
-  with no floor under it. A claim is honoured when taken and shrinks like any job if later starts crowd it. A ring
-  given a level under its want keeps at most the level, or its unfinished chunk (`ring_retain`, then
-  `execd_ring::evict`). What goes is a gap with its size.
-- **When.** The level is computed when a job starts, ends or is removed, and after a restart, never on a write. A ring
-  reads it at each push. A start that lowers it trims every job holding more before its own command runs
+  with no floor under it. A claim is honoured when taken and shrinks like any job if later starts crowd it. A log
+  given a level under its want keeps at most the level, rounded up to whole segments. What goes is a gap with its size.
+- **When.** The level is computed when a job starts, ends or is removed, and after a restart, never on a write. The log's writer reads it at each append. A start that lowers it trims every job holding more before its own command runs
   (`jobs::shrink`); a job whose output is locked just then (a disk not answering, a read) is trimmed when it is free.
   A level that rises lets a job keep more from then on; nothing dropped comes back.
 - **The end.** A job that ends gives its want back and its output is the ended budget's.
