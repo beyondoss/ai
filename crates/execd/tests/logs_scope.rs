@@ -103,7 +103,9 @@ async fn without_a_grant_a_request_sees_only_its_own_scope() {
     )
     .await;
     assert_eq!(st, 403, "all_scopes without a hook is refused");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// L4: the hook decides, per request, from its headers: granted, `all_scopes` reads both scopes (each line says
@@ -144,7 +146,9 @@ async fn the_embedders_grant_is_the_one_way_to_read_another_scope() {
         only,
         vec![(Some("b".into()), "cache".into(), "from-b".into())]
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 async fn get(rest: &Rest, headers: &[(&str, &str)], query: &str) -> Value {
@@ -216,7 +220,9 @@ async fn rest_reads_another_scope_only_with_the_grant() {
             .await;
         assert_error(&r, 400, "invalid_request");
     }
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// L5: a follower attached for longer than the connection's idle timeout leaves the server idle (it is not in
@@ -262,7 +268,9 @@ async fn a_follower_is_not_activity_and_still_gets_the_next_line() {
     // Leaving it ends it; the count never went up for it again.
     drop(f);
     until("idle", || server.activity() == execd::Activity::default()).await;
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// L5 over REST: a `follow=true` that has caught up gives its count back too.
@@ -291,5 +299,7 @@ async fn a_rest_follower_is_not_activity() {
     })
     .await;
     drop(f);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

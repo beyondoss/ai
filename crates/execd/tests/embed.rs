@@ -66,7 +66,9 @@ async fn an_authorizer_passes_the_full_conformance_verifier() {
     let no = post(server.local_addr(), &[], &run("true", &[])).await;
     assert_eq!(no.status, 401);
     assert_eq!(no.body, br#"{"error":"unauthorized"}"#);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -89,7 +91,9 @@ async fn an_authorizer_decides_and_the_health_paths_skip_it() {
     for path in ["/livez", "/healthz"] {
         assert_eq!(send(addr, "GET", path, &[], b"").await.status, 200);
     }
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -118,7 +122,9 @@ async fn an_authorizer_runs_once_per_request_before_the_body_is_read() {
     assert!(buf[..n].starts_with(b"HTTP/1.1 401"));
     send(server.local_addr(), "GET", "/livez", &[], b"").await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -141,7 +147,7 @@ async fn an_authorizer_counts_as_auth_on_a_network_listener() {
     o.authorizer = Some(accept_header("k"));
     execd::serve(ports::tokio_listener_all().await, o)
         .unwrap()
-        .shutdown()
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
         .await;
 }
 
@@ -225,7 +231,9 @@ async fn an_idle_http1_connection_is_closed_by_the_timeout() {
         (Duration::from_millis(900)..Duration::from_millis(2500)).contains(&took),
         "{took:?}"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -249,7 +257,9 @@ async fn an_idle_h2_connection_gets_a_goaway_by_the_timeout() {
         (Duration::from_millis(900)..Duration::from_millis(2500)).contains(&took),
         "{took:?}"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A request on a kept-alive connection starts the idle clock over.
@@ -270,7 +280,9 @@ async fn a_request_resets_the_idle_clock() {
         (Duration::from_millis(900)..Duration::from_millis(2500)).contains(&took),
         "{took:?}"
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A stream is a request in flight however long it lasts, even when it only heartbeats.
@@ -287,7 +299,9 @@ async fn a_five_second_stream_with_heartbeats_is_not_cut_over_http1() {
     let frames = a.frames();
     assert_eq!(frames.last().unwrap(), &json!({ "exit_code": 0 }));
     assert!(frames.iter().any(|f| f == &json!({})), "no heartbeat");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -315,7 +329,9 @@ async fn a_five_second_stream_with_heartbeats_is_not_cut_over_h2() {
         .await
         .expect("no GOAWAY after the stream")
         .unwrap();
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 // --- activity -------------------------------------------------------------------------------------
@@ -373,7 +389,9 @@ async fn in_flight_counts_a_v11_call_a_stream_and_a_client_that_leaves() {
         server.activity().in_flight == 0
     })
     .await;
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -395,7 +413,9 @@ async fn the_health_paths_never_count() {
     assert_eq!(send(addr, "GET", "/healthz", &[], b"").await.status, 200);
     assert_eq!(server.activity().in_flight, 1);
     call.await.unwrap();
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 fn job_req(op: Value, command: Option<(&str, &[&str])>) -> Value {
@@ -481,7 +501,9 @@ async fn running_kept_lists_a_kept_job_until_it_ends_or_is_removed() {
         server.activity().running_kept.is_empty()
     })
     .await;
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// Each transition moves the counter: request start, request end, job kept, kept job ended, job
@@ -526,7 +548,9 @@ async fn activity_changed_fires_for_each_transition() {
     rx.mark_unchanged();
     assert_eq!(post(addr, &[], &remove).await.status, 200);
     assert!(bumped(&mut rx).await, "job removed");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A kept job that prints is not activity: a host that lets idle machines sleep would never let one with a chatty
@@ -577,7 +601,9 @@ async fn a_kept_jobs_output_is_not_activity() {
     .await
     .expect("the follower saw the lines");
     assert!(!rx.has_changed().unwrap(), "output moved the activity view");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A host that lets idle machines sleep reads each kept terminal from `activity()`: its group, its
@@ -720,7 +746,9 @@ async fn an_embedder_openapi_replaces_the_served_bytes_only() {
     )
     .await;
     assert_eq!((t.status, t.body.clone()), (rpc.status, rpc.body.clone()));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// The default is the checked-in document.
@@ -730,5 +758,7 @@ async fn openapi_defaults_to_the_checked_in_document() {
     let got = send(server.local_addr(), "GET", "/openapi.json", &[], b"").await;
     assert_eq!(got.status, 200);
     assert_eq!(got.body, include_bytes!("../src/rest/openapi.json"));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

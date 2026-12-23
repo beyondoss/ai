@@ -316,15 +316,6 @@ impl Base {
 /// How many empty cgroups a server keeps: the commands it runs at once, in the common case.
 const POOL_MAX: usize = 16;
 
-/// Guards a one-shot's lease: given back on every way out.
-pub(crate) struct Lease<'a>(pub &'a Base, pub &'a str);
-
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        self.0.give_back(self.1);
-    }
-}
-
 /// The job's cgroup, if it has one that is up.
 pub(crate) fn of(mark: &str) -> Option<Arc<Fence>> {
     locked(registry()).get(mark).cloned()

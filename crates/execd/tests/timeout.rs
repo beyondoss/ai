@@ -62,7 +62,9 @@ async fn a_hung_command_is_killed_with_its_group_and_answered_124() {
     // The backgrounded grandchild died with the group: its marker never appears.
     tokio::time::sleep(Duration::from_millis(4500)).await;
     assert!(!marker.exists(), "the grandchild outlived the timeout");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// The order the test above must not depend on, forced: output the command has not produced by the
@@ -80,7 +82,9 @@ async fn output_not_printed_by_the_deadline_is_not_in_the_answer() {
     let body = a.json();
     assert_eq!(body["exit_code"], 124);
     assert_eq!(body["stdout"], "");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -105,5 +109,7 @@ async fn a_command_that_finishes_in_time_is_unaffected_and_no_timeout_means_no_d
     )
     .await;
     assert_eq!(a.json()["stdout"], "ZG9uZQo=");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

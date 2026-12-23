@@ -44,7 +44,9 @@ async fn every_byte_value_comes_back_on_both_streams() {
     assert_eq!(a["exit_code"], 5);
     assert_eq!(a["stdout"], b64(&all));
     assert_eq!(a["stderr"], b64(&all));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -52,7 +54,9 @@ async fn both_fields_are_present_even_when_empty() {
     let (server, _dir) = start(|_| {}).await;
     let a = ask(&server, json!({ "command": "true" })).await;
     assert_eq!(a, json!({ "exit_code": 0, "stdout": "", "stderr": "" }));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -65,7 +69,9 @@ async fn a_command_that_cannot_start_is_127_with_its_reason_as_stderr() {
         .decode(a["stderr"].as_str().unwrap())
         .unwrap();
     assert!(!reason.is_empty());
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -85,7 +91,9 @@ async fn the_deadline_note_is_appended_to_the_stderr_bytes() {
         .unwrap();
     assert!(err.starts_with(b"\xfe\n"), "{err:?}");
     assert!(err.ends_with(b"command exceeded its timeout"), "{err:?}");
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -94,7 +102,9 @@ async fn stdin_bytes_come_back_through_cat() {
     let all: Vec<u8> = (0..=255u8).collect();
     let a = ask(&server, json!({ "command": "cat", "stdin": b64(&all) })).await;
     assert_eq!(a["stdout"], b64(&all));
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -114,7 +124,9 @@ async fn the_cap_is_on_the_decoded_bytes() {
     )
     .await;
     assert_eq!(over.status, 422);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -127,5 +139,7 @@ async fn a_stdin_that_is_not_base64_is_a_400() {
     )
     .await;
     assert_eq!(a.status, 400);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }

@@ -164,7 +164,9 @@ async fn check_activity(filtered: bool) {
     assert_eq!(server.activity().in_flight, 0);
     drop(tx);
     assert_eq!(seen.load(Ordering::SeqCst), 1);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// The authorizer decides first: a refused claimed request never reaches the hook.
@@ -182,7 +184,9 @@ async fn the_authorizer_still_applies_to_a_claimed_path() {
     let (resp, _tx) = open_echo(server.local_addr(), &[("x-key", "k")]).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(seen.load(Ordering::SeqCst), 1);
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 /// A hook that declines leaves execd as it was: the full verifier passes, the authorizer runs once per
@@ -240,7 +244,9 @@ async fn unclaimed_paths_behave_as_without_a_hook() {
             .status,
         405
     );
-    server.shutdown().await;
+    server
+        .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+        .await;
 }
 
 #[tokio::test]
@@ -283,6 +289,8 @@ async fn only_selected_paths_enter_the_hook_authorizer() {
             200
         );
         assert_eq!(calls.load(Ordering::SeqCst), 6);
-        server.shutdown().await;
+        server
+            .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+            .await;
     }
 }

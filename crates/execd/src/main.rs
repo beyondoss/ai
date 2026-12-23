@@ -329,7 +329,11 @@ async fn run(
 
     let stop = wait_for_signal().await;
     let killed = match stop {
-        execd::job_kernel::Stop::Term => server.shutdown().await,
+        execd::job_kernel::Stop::Term => {
+            server
+                .shutdown(std::time::Instant::now() + execd::STOP_DEADLINE)
+                .await
+        }
         execd::job_kernel::Stop::Hup => server.restart().await,
     };
     execd::log_info!("execd stopped killed_groups={killed}");
