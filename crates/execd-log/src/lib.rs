@@ -15,11 +15,24 @@
 //! - It lists the directory first, and looks at nothing past the newest number listed: the writer makes a segment
 //!   only when the one before is finished, so every one below the newest listed was whole before it was looked at.
 //!   What does not check in one is lost and not still on its way.
-//! - It opens each number of that range **by name**: a listing that misses one just made must not read as a gap.
+//!   A listing is not atomic: it may miss a name made or deleted while it ran, and show one deleted. So the range is
+//!   only a range: it opens each number in it **by name**, and then the numbers **below** its lowest, down to the
+//!   first that is not there. The writer deletes oldest first, so nothing below that one is there either. It lists
+//!   once a read. An empty listing gives an empty answer, which says nothing about the end of the output.
+//! - A segment is handed to [`read`] one at a time, each call from where the last ended.
 //! - A segment that is not found was deleted (or lost its name to a power cut): [`Look::Nothing`]. Any other refusal
 //!   to open, read or list is [`Look::Failed`] or [`Listed::Failed`], and is never a reason to delete.
 //! - It holds no segment open while it waits for a client, and one at a time while it reads.
 //!
+//! **Progress, against a writer that never stops.** Assumed (fairness): the segment that held the newest record when
+//! the reader listed is still there when the reader opens it, which is to say the writer does not write a whole limit
+//! of output in that time. Then the read ends at or past that record (L5, L8), so the reader is further on with every
+//! read and each gap it tells is measured from a header that checks. Without the assumption no protocol moves a
+//! reader: everything it listed may be gone before it opens it, and it answers with nothing and lists again.
+//!
+//! **Damage** inside a record is what the checksum catches: the segment is given up from there, and the next header
+//! says how much. **Several readers** share nothing: each lists, opens and keeps its own place; all one does to
+//! another is pin, by an open file, a segment the writer deleted.
 //! **Disk.** The writer asks [`retire`] after every record, so the text on disk is at least the limit (L1) and
 //! under the limit and one segment. A reader holds at most the one segment it is reading, deleted or not: with `r`
 //! readers, at most `r` segments more, for as long as one read of a segment takes.
@@ -33,6 +46,7 @@
 //! | L5 | complete: every record that checks is given, and no gap covers one | [`read`] |
 //! | L6 | with [`honest`], the bytes given are the bytes written, at the offsets they were written | [`lemma_honest`] |
 //! | L7 | a directory that could not be listed refuses; it is never an empty log | [`read_log`] |
+//! | L8 | an answer ends at or past every record that checks in what it was given | [`read`] |
 
 // The proofs index `Vec`s; a slice would be one more view to prove through.
 #![allow(clippy::ptr_arg)]
@@ -622,6 +636,10 @@ pub fn read(blocks: &Vec<Block>, from: u64) -> (a: Answer)
         ordered(blocks@) ==> forall|j: int| 0 <= j < a.pieces@.len() ==> clear_of(blocks@, #[trigger] a.pieces@[j]),
         !a.refused && ordered(blocks@) ==> forall|b: int, i: int| #[trigger]
             kept(blocks@, b, i) && rec_end(blocks@, b, i) > from ==> given(blocks@, a.pieces@, b, i),
+        // L8, what a reader's progress rests on: the answer ends at or past every record that checks. One record
+        // past `from` that the reader could open is enough to move it.
+        !a.refused && ordered(blocks@) ==> forall|b: int, i: int| #[trigger]
+            kept(blocks@, b, i) ==> rec_end(blocks@, b, i) <= a.end,
 {
     let mut ps: Vec<Piece> = Vec::new();
     let mut pos = from;
@@ -681,6 +699,17 @@ pub fn read(blocks: &Vec<Block>, from: u64) -> (a: Answer)
     proof {
         reveal(so_far);
         reveal(all_given);
+        if !refused && ordered(blocks@) {
+            assert forall|c: int, i: int| #[trigger] kept(blocks@, c, i) implies rec_end(blocks@, c, i) <= pos by {
+                if rec_end(blocks@, c, i) > from {
+                    assert(given(blocks@, ps@, c, i));
+                    let j = choose|j: int|
+                        0 <= j < ps@.len() && (#[trigger] ps@[j]) is Data && ps@[j]->block == c && ps@[j]->rec == i
+                            && to_of(ps@[j]) == rec_end(blocks@, c, i);
+                    lemma_ends(ps@, from as int, pos as int, j);
+                }
+            }
+        }
     }
     Answer { pieces: ps, end: pos, refused }
 }
