@@ -805,3 +805,20 @@ fn find(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
             .then(|| find(&e.path(), name))?
     })
 }
+
+/// Stderr the keeper left to gather is read before stdout written after it, at a job's end too: many small
+/// stderr writes, one of stdout, and an end at once, many times over.
+#[tokio::test]
+async fn stderr_left_to_gather_is_not_passed_by_stdout_at_the_end() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let script = "i=0; while [ $i -lt 200 ]; do printf e >&2; i=$((i+1)); done; printf o";
+    let mut expected = vec![b'e'; 200];
+    expected.push(b'o');
+    for run in 0..50 {
+        let id = format!("g{run}");
+        start(a, &id, script).await;
+        ended(a, &id).await;
+        assert_eq!(output(a, &id).await, expected, "run {run}");
+    }
+}

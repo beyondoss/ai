@@ -320,10 +320,20 @@ impl Job {
         Some(n)
     }
 
-    /// Read pipe `i`, which the loop found readable or whose wait is over, its waiting sibling first:
-    /// what waited was written first.
+    /// The pipes in the order they are to be read, `first` before the other when neither waits: a waiting one
+    /// was written first, and of two that wait the one whose wait began first.
+    fn order(&self, first: usize) -> [usize; 2] {
+        let other = 1 - first;
+        match (self.wait[first], self.wait[other]) {
+            (None, Some(_)) => [other, first],
+            (Some(mine), Some(theirs)) if theirs < mine => [other, first],
+            _ => [first, other],
+        }
+    }
+
+    /// Read pipe `i`, which the loop found readable or whose wait is over, and its sibling if that one waits.
     fn read(&mut self, i: usize, buf: &mut [u8]) {
-        for k in [1 - i, i] {
+        for k in self.order(i) {
             if (k == i || self.wait[k].is_some())
                 && let Some(n) = {
                     self.wait[k] = None;
@@ -338,9 +348,10 @@ impl Job {
 
     /// Read what was owed when execd asked.
     fn settle(&mut self, buf: &mut [u8]) {
-        // A stop or a job's end waits for nothing.
+        // A stop or a job's end waits for nothing, but what waited is still read first.
+        let order = self.order(0);
         self.wait = [None; 2];
-        for i in 0..2 {
+        for i in order {
             while self.owed[i] > 0 {
                 let max = usize::try_from(self.owed[i]).unwrap_or(usize::MAX);
                 if self.pump(i, buf, max).is_none() {
