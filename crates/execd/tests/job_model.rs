@@ -2374,8 +2374,15 @@ impl Model for Jobs {
     }
 }
 
+/// The checker on every core: the faithful runs explore the whole space, so what they find and count does
+/// not depend on the order.
+fn whole(m: Jobs) -> impl Checker<Jobs> {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    m.checker().threads(cores).spawn_bfs().join()
+}
+
 fn check(m: Jobs) {
-    let checker = m.checker().spawn_bfs().join();
+    let checker = whole(m);
     println!(
         "{} states, {} unique",
         checker.state_count(),
@@ -2540,7 +2547,7 @@ fn faithful_terminal() {
 /// to: after a removal and a restart of its id, the REUSE run has no such state.
 #[test]
 fn a_stream_never_follows_a_successor() {
-    let checker = REUSE.checker().spawn_bfs().join();
+    let checker = whole(REUSE);
     let name = "J9: a stream follows the job it attached to, not a later job of its id";
     assert!(checker.discovery(name).is_none(), "J9 is red");
     // The kernel's rule, on its own: a lookup that finds another job finds nothing.

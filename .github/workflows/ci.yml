@@ -94,14 +94,28 @@ jobs:
   # parallel (measured 430-630s each, run 40155114591). One archive (`cargo nextest archive`: the test
   # binaries plus the non-test binaries `CARGO_BIN_EXE_*` points at) replaces nine compiles.
   #
+  # One archive per area rather than one of the workspace: the three build at once (about 2 minutes
+  # each against 5 for one), and a shard downloads only what it runs (gateway 140 MB, not 1.4 GB).
+  #
   # The artifact lives one day (`retention-days: 1`, the minimum): it is only read by this run's own
   # shards, and a rerun of a shard inside that day still finds it.
   archive:
-    name: build tests
+    name: build tests (${{ matrix.area }})
     needs: changes
     if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # `rest` is the complement, so a new crate lands there. cache-warm.yml builds the same three.
+        include:
+          - area: gateway
+            packages: -p beyond-gateway
+          - area: agent
+            packages: -p beyond-agent
+          - area: rest
+            packages: --workspace --exclude beyond-gateway --exclude beyond-agent
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -113,12 +127,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - run: cargo nextest archive --workspace --locked --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst"
+      - run: cargo nextest archive ${{ matrix.packages }} --locked --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst"
         timeout-minutes: 20
       # Already zstd-compressed: level 0 skips a second, useless pass over it.
       - uses: actions/upload-artifact@v4
         with:
-          name: tests-archive
+          name: tests-archive-${{ matrix.area }}
           path: ${{ runner.temp }}/tests.tar.zst
           retention-days: 1
           compression-level: 0
@@ -154,9 +168,11 @@ jobs:
       matrix:
         include:
           - name: gateway-unit
+            archive: gateway
             filter: package(beyond-gateway) and kind(lib)
             extra: ""
           - name: gateway-e2e
+            archive: gateway
             filter: package(beyond-gateway) and kind(test)
             extra: ""
           # The agent package is split rather than run whole. Two reasons, both learned
@@ -167,12 +183,14 @@ jobs:
           # will localize it inside the package, and each piece is small enough to stand a materially
           # better chance of simply passing.
           - name: agent-lib
+            archive: agent
             filter: package(beyond-agent) and (kind(lib) or kind(bin))
             extra: ""
           # Same agent-lib filter with QuickJS linked, plus the Code Mode eval harness (catalog
           # tokens + real-MCP composition). Default shards must not enable `code-mode` (that is the
           # density-default graph); this shard is the only one that compiles the interpreter.
           - name: agent-code-mode
+            archive: agent
             filter: package(beyond-agent) and (kind(lib) or kind(bin) or binary(code_mode_eval))
             extra: "--features code-mode"
           # agent-rest was one shard, 369-447s of test time: the critical path of the whole run once
@@ -193,33 +211,44 @@ jobs:
           # run (196 tests, 228s), and as these two halves. Cause not found; the halves are the
           # measured-good grouping.
           - name: agent-exec
+            archive: agent
             filter: package(beyond-agent) and binary(=it) and (test(/^[^:]*conformance[^:]*::/) or test(/^[^:]*exec_[^:]*::/)) and not test(/^[^:]*serve[^:]*::/) and not test(/^exec_endpoint_live::/) and not test(/^[^:]*notify_e2e[^:]*::/)
             extra: ""
           - name: agent-jobs
+            archive: agent
             filter: package(beyond-agent) and binary(=it) and (test(/^[^:]*jobs[^:]*::/) or test(/^[^:]*notify[^:]*::/)) and not (test(/^[^:]*conformance[^:]*::/) or test(/^[^:]*exec_[^:]*::/)) and not test(/^[^:]*serve[^:]*::/) and not test(/^exec_endpoint_live::/) and not test(/^[^:]*notify_e2e[^:]*::/)
             extra: ""
           - name: agent-rest
+            archive: agent
             filter: package(beyond-agent) and binary(=it) and not (test(/^[^:]*conformance[^:]*::/) or test(/^[^:]*exec_[^:]*::/) or test(/^[^:]*jobs[^:]*::/) or test(/^[^:]*notify[^:]*::/)) and not test(/^[^:]*serve[^:]*::/) and not test(/^exec_endpoint_live::/) and not test(/^[^:]*notify_e2e[^:]*::/)
             extra: ""
           # exec notify's end-to-end matrix and randomized orderings: real replicas behind a ring,
           # each case in three endpoint modes. Minutes of wall clock between them, so their own
           # shard rather than a slice of agent-rest's 10-minute budget.
           - name: agent-notify-e2e
+            archive: agent
             filter: package(beyond-agent) and binary(=it) and test(/^[^:]*notify_e2e[^:]*::/)
             extra: ""
           - name: agent-serve
+            archive: agent
             filter: package(beyond-agent) and binary(=it) and test(/^[^:]*serve[^:]*::/)
             extra: ""
           # The catch-all: every package the shards above do not own, selected by complement rather
-          # than by name. Every shard compiles the whole workspace, so a crate missing from a
+          # than by name. The `rest` archive is the whole workspace less those two, so a crate missing from a
           # name list looks covered and is run by no one — demo, fleet-sim, test-support and verify
           # sat in exactly that state. Naming the two packages the other shards carve up means a new
           # crate lands here by default. The verify `*_live` binaries are in this set but list no
           # cells without VERIFY_LIVE=1 (they spend real money), so they run zero tests here; they
           # run under the `verify` tasks, not in PR CI.
-          # job_model is not here: it runs optimized in `execd models` (see there).
           - name: workspace-rest
-            filter: not (package(beyond-gateway) or package(beyond-agent)) and not (package(beyond-execd) and binary(=job_model))
+            archive: rest
+            filter: not (package(beyond-gateway) or package(beyond-agent) or package(beyond-execd))
+            extra: ""
+          # execd's suite, its own shard: it was two thirds of workspace-rest's time. job_model is not
+          # here: it runs optimized in `execd models` (see there).
+          - name: execd
+            archive: rest
+            filter: package(beyond-execd) and not binary(=job_model)
             extra: ""
           # The remote-exec path against a **real, isolated target**, not a mock. Every other test of
           # it runs commands on the same machine, which proves the wiring and nothing about a
@@ -228,6 +257,7 @@ jobs:
           # — and it is what a large share of real sandboxes actually are. Running against a
           # GNU-flavoured image would quietly skip the code path most likely to be wrong.
           - name: exec-live
+            archive: agent
             filter: package(beyond-agent) and binary(=it) and test(/^exec_endpoint_live::/)
             extra: ""
     steps:
@@ -264,7 +294,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: matrix.name != 'agent-code-mode'
         with:
-          name: tests-archive
+          name: tests-archive-${{ matrix.archive }}
           path: ${{ runner.temp }}
       # Compile is a separate step from the run. agent-rest links many integration-test
       # binaries; that compile cannot leak a `serve` daemon.
@@ -411,19 +441,26 @@ jobs:
   # The ci profile's one retry stays: it absorbs a one-off timeout from a starved poll, while a real
   # race like D248 (red in most single runs) still fails both tries in at least one iteration.
   gateway-stress:
-    name: gateway stress (contended CPUs)
+    name: gateway stress (contended CPUs, ${{ matrix.shard }}/3)
     needs: [archive, changes]
     # Merge queue and dispatch only. It has failed on 4 PRs in the run history, and costs ~10 minutes
     # of saturated runner on every push; the queue runs it before anything lands on main.
     if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # The five runs, over three runners: one after another they were the queue's longest chain.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { shard: 1, runs: 2 }
+          - { shard: 2, runs: 2 }
+          - { shard: 3, runs: 1 }
     env:
       STRESS_FILTER: >-
         package(beyond-gateway) and (binary(=claims_reliability) or binary(reliability_*) or binary(billing_*) or binary(=claims_billing) or binary(=claims_billing_integrity) or binary(=cancellation) or binary(=cut_short) or binary(=claims_streaming) or binary(=capture) or binary(=tenant_concurrency) or (kind(lib) and test(capture_sink::))) and not test(=rss_plateaus_under_sustained_load_and_large_bodies)
-      # ~2 minutes an iteration on a 4-vCPU hosted runner under the hogs (measured ~1 minute on a
-      # 16-core dev box restricted to 4 CPUs with 4 hogs), so ~10 minutes in all.
-      STRESS_RUNS: "5"
+      # ~1.5 minutes an iteration on a 4-vCPU hosted runner under the hogs.
+      STRESS_RUNS: ${{ matrix.runs }}
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -433,7 +470,7 @@ jobs:
       # The archive's test binaries, unpacked as in `test` (same path, same `target/`).
       - uses: actions/download-artifact@v4
         with:
-          name: tests-archive
+          name: tests-archive-gateway
           path: ${{ runner.temp }}
       - name: unpack tests
         run: tar -I zstd -xf "$RUNNER_TEMP/tests.tar.zst" && mkdir -p target/tmp
@@ -477,9 +514,11 @@ jobs:
         run: |
           reports=()
           for i in $(seq "$STRESS_RUNS"); do reports+=("$RUNNER_TEMP/junit-$i.xml"); done
-          python3 -I .github/scripts/flaky-report.py "gateway-stress (${STRESS_RUNS} runs)" "${reports[@]}"
-  # The release build is the long pole; running it alongside the others (not after them) is most of
-  # the wall-clock win.
+          python3 -I .github/scripts/flaky-report.py "gateway-stress ${{ matrix.shard }}/3 (${STRESS_RUNS} runs)" "${reports[@]}"
+  # Does the release profile compile, and do its binaries carry no test seam. Without LTO and with 16
+  # codegen units: those took most of this job and change neither answer (with less dead code removed
+  # the seam scan sees more, not less). The shipped binaries are built by release-agent.yml,
+  # release-execd.yml and publish.yml with the full profile.
   build:
     name: build (release)
     # Merge queue and dispatch only: 4 failures in the run history, ~10 minutes of release compile
@@ -489,6 +528,9 @@ jobs:
     if: github.event_name != 'pull_request' && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
@@ -613,7 +655,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/3", "1/3", "2/3"]
+        # The sweep and the fixed seeds are split between them; the new seeds get what is left of
+        # `--seconds`, two minutes at least, on each.
+        shard: ["0/8", "1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -640,7 +684,7 @@ jobs:
         run: |
           sudo target/debug/execd-sim ci --shard '${{ matrix.shard }}' \
             --corpus crates/execd-sim-run/corpus --baseline "$RUNNER_TEMP/execd-main" \
-            --run-id '${{ github.run_id }}' --seconds 660 --summary "$GITHUB_STEP_SUMMARY" --out sim-failures
+            --run-id '${{ github.run_id }}' --seconds 270 --summary "$GITHUB_STEP_SUMMARY" --out sim-failures
         timeout-minutes: 15
       - name: upload failing plans
         if: always()
@@ -695,6 +739,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v4
+      # Restore-only here: cache-warm.yml writes this key on main.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: execd-models
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
