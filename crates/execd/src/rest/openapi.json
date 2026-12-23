@@ -1621,6 +1621,19 @@
               "conflict"
             ]
           },
+          "500": {
+            "description": "Kept output could not be read. Nothing past it was given: the same cursor reads it once the disk answers. Error codes: `internal_error`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "x-error-codes": [
+              "internal_error"
+            ]
+          },
           "503": {
             "description": "Try again: the server is full or retiring, or other searches held the turn too long (searches run one at a time). Error codes: `overloaded`, `retiring`, `search_busy`.",
             "content": {

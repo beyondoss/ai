@@ -1,9 +1,10 @@
 //! The merge: the jobs of a read, and their entries written in order.
 
 use super::super::*;
+use super::answer::Answer;
 use super::cursor::{Given, Named, query_hash};
-use super::frames::{EventFrame, line_tail, write_line};
-use super::lines::{ERR, OUT};
+use super::entry::Entry;
+use super::lines::{ERR, OUT, STREAMS};
 use super::order::{Ranked, Span, ZERO, exit_key, started_key};
 use super::select::Want;
 use super::source::{Fin, Src, Step};
@@ -12,6 +13,7 @@ use execd_jobs::logs::{
     INDEX_GAP_NS, Key, by_mark, given, item_time, mark_advance, merge_lt, over_budget,
     vanished_owes,
 };
+use logs_query::summarize;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Instant;
@@ -20,7 +22,7 @@ use std::time::Instant;
 pub(super) const BATCH: usize = 32 * 1024;
 
 /// A query in progress.
-pub(super) struct Reader {
+pub(crate) struct Reader {
     pub(super) ctx: Arc<Ctx>,
     /// `Some`: this scope's jobs; `None`: every scope's (`all_scopes`, granted).
     pub(super) scope: Option<String>,
@@ -72,6 +74,8 @@ pub(super) struct Reader {
     pub(super) turn: Option<turn::Turn>,
     /// The text of the last time written.
     pub(super) tbuf: (u64, String),
+    /// Why kept output could not be read: the read ends here.
+    pub(super) failed: Option<String>,
 }
 
 pub(super) enum Round {
@@ -81,6 +85,8 @@ pub(super) enum Round {
     Drained,
     /// The limit was reached.
     Limit,
+    /// Output could not be read ([`Reader::failed`]).
+    Failed,
     /// Output was read with the search's time budget spent: the answer may end here.
     Spent,
 }
@@ -126,6 +132,7 @@ impl Reader {
             moved: false,
             turn: None,
             tbuf: (0, String::new()),
+            failed: None,
         }
     }
 
@@ -178,10 +185,6 @@ impl Reader {
             if let Some(&[_, out, err]) = self.cuts.iter().find(|c| c[0] == born) {
                 src.cut_at = [out, err];
             }
-            src.tail = line_tail(
-                src.mark.as_deref(),
-                self.scope.is_none().then_some(src.scope.as_str()),
-            );
             self.known.insert(born);
             self.seen = self.seen.max(born);
             match self.cin.open.get(&born).map(Named::left) {
@@ -284,19 +287,19 @@ impl Reader {
         }
     }
 
-    pub(super) fn event(
+    pub(super) fn event<A: Answer>(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut A,
         i: usize,
-        r#type: &'static str,
+        kind: &'static str,
         key: Key,
         fin: Option<Fin>,
         bytes: Option<u64>,
     ) {
         let src = &self.srcs[i];
-        let f = EventFrame {
-            r#type,
-            t: times::rfc3339(key.time),
+        out.entry(&Entry {
+            kind,
+            t: &times::rfc3339(key.time),
             job: &src.job,
             run: src.run,
             code: fin.map(|f| f.code.unwrap_or(-1)),
@@ -304,34 +307,60 @@ impl Reader {
             bytes,
             mark: src.mark.as_deref(),
             scope: self.scope.is_none().then_some(src.scope.as_str()),
-        };
-        let _ = serde_json::to_writer(&mut *out, &f);
-        out.push(b'\n');
+            ..Entry::default()
+        });
     }
 
     /// A run that is gone, told once: a `gap` with no size, timed where the reader was.
-    pub(super) fn vanished_event(&mut self, out: &mut Vec<u8>, at: &Named) {
-        let f = EventFrame {
-            r#type: "gap",
-            t: times::rfc3339(item_time(self.mark.time, at.born())),
+    pub(super) fn vanished_event<A: Answer>(&mut self, out: &mut A, at: &Named) {
+        out.entry(&Entry {
+            kind: "gap",
+            t: &times::rfc3339(item_time(self.mark.time, at.born())),
             job: at.job(),
             run: at.run(),
-            code: None,
-            signal: None,
-            bytes: None,
             mark: at.mark(),
             scope: at.scope(),
-        };
-        let _ = serde_json::to_writer(&mut *out, &f);
-        out.push(b'\n');
+            ..Entry::default()
+        });
         self.dirty = true;
     }
 
+    /// The first line ready on stream `stream` of job `i`.
+    fn line<A: Answer>(&mut self, out: &mut A, i: usize, stream: usize) {
+        let src = &mut self.srcs[i];
+        let Some(l) = src.ready[stream].pop_front() else {
+            return;
+        };
+        // Lines of one read share its time: the text is made once for a run of them.
+        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
+            self.tbuf = (l.ns, times::rfc3339(l.ns));
+        }
+        let said = l.said.map_or_else(|| summarize(&l.text), |said| *said);
+        out.entry(&Entry {
+            kind: "line",
+            t: &self.tbuf.1,
+            job: &src.job,
+            run: src.run,
+            stream: Some(STREAMS[l.stream]),
+            offset: Some(l.start),
+            level: said.level.as_deref(),
+            message: said.message.as_deref(),
+            matched: l.matched,
+            context_cut: l.cut,
+            line: Some(String::from_utf8_lossy(&l.text)),
+            partial: l.partial,
+            mark: src.mark.as_deref(),
+            scope: self.scope.is_none().then_some(src.scope.as_str()),
+            ..Entry::default()
+        });
+        self.sent += 1;
+    }
+
     /// Write the jobs' entries into `out` in order, until it is a batch, the jobs are drained, or the limit.
-    pub(super) async fn round(&mut self, out: &mut Vec<u8>) -> Round {
+    pub(super) async fn round<A: Answer>(&mut self, out: &mut A) -> Round {
         while let Some(at) = self.vanished.pop() {
             self.vanished_event(out, &at);
-            if out.len() >= BATCH {
+            if out.held() >= BATCH {
                 return Round::Full;
             }
         }
@@ -358,8 +387,13 @@ impl Reader {
             match step {
                 Step::Load => {
                     self.make_room(i);
-                    if !self.srcs[i].fill(&self.want).await {
-                        self.srcs[i].dry = true;
+                    match self.srcs[i].fill(&self.want).await {
+                        Ok(true) => {}
+                        Ok(false) => self.srcs[i].dry = true,
+                        Err(why) => {
+                            self.failed = Some(why);
+                            return Round::Failed;
+                        }
                     }
                     // A read that matches nothing writes nothing, so nothing else lets other tasks run.
                     tokio::task::yield_now().await;
@@ -381,17 +415,7 @@ impl Reader {
                     self.srcs[i].exited = true;
                     self.event(out, i, "exited", key, fin, None);
                 }
-                Step::Line(stream) => {
-                    let src = &mut self.srcs[i];
-                    if let Some(l) = src.ready[stream].pop_front() {
-                        // Lines of one read share its time: the text is made once for a run of them.
-                        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
-                            self.tbuf = (l.ns, times::rfc3339(l.ns));
-                        }
-                        write_line(out, &self.tbuf.1, &src.head[l.stream], &l, Some(&src.tail));
-                        self.sent += 1;
-                    }
-                }
+                Step::Line(stream) => self.line(out, i, stream),
             }
             if !matches!(step, Step::Load) {
                 self.srcs[i].gave = true;
@@ -408,7 +432,7 @@ impl Reader {
             if self.limit.is_some_and(|n| self.sent >= n) {
                 return Round::Limit;
             }
-            if out.len() >= BATCH {
+            if out.held() >= BATCH {
                 return Round::Full;
             }
         }

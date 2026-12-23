@@ -525,6 +525,9 @@ A word or `"phrase"` is found anywhere in the line, any case. `field:value` read
 `query` filters lines only: `started`, `exited` and `gap` are given for every run selected. A line over 64 KiB is
 matched part by part.
 
+Output that is still kept but cannot be read from disk is `500 internal_error` (on the stream, an `error` frame with
+`code: read_failed`), never a `gap`: the same `cursor` reads it once the disk answers.
+
 Searches run one at a time in a sandbox: another waits its turn, and one that waited too long is `503 search_busy`
 (send it again). A search stops when its caller leaves.
 

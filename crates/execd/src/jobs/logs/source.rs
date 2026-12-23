@@ -3,8 +3,7 @@
 use super::super::output::Output;
 use super::super::*;
 use super::context;
-use super::frames::line_head;
-use super::lines::{ERR, Ln, OUT, Open, STREAMS, pieces, split_lines, usize_of};
+use super::lines::{ERR, Ln, OUT, Open, pieces, split_lines, usize_of};
 use super::order::{Ranked, Span, exit_key, line_key, started_key};
 use super::select::Want;
 use crate::fault::{self, At, Who};
@@ -12,6 +11,7 @@ use execd_jobs::logs::{
     Cursor, GAP, Key, LINE, cursor_resume, gap_cuts, given, in_span, item_time, mark_advance,
     merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
 };
+use logs_query::Summary;
 use std::collections::VecDeque;
 
 /// How much of a job's output one ring read takes.
@@ -42,13 +42,9 @@ pub(super) struct Fin {
 pub(super) struct Src {
     pub(super) cell: JobCell,
     pub(super) born: u64,
-    /// The members of its line frames, per stream ([`line_head`]).
-    pub(super) head: [Vec<u8>; 2],
     pub(super) scope: String,
-    /// The job's mark, where the entries carry it: the library's read only ([`read`]).
+    /// The job's mark, where the entries carry it: the library's read only ([`super::read`]).
     pub(super) mark: Option<String>,
-    /// The members that end its line frames ([`line_tail`]).
-    pub(super) tail: Vec<u8>,
     /// Its name, or its id when it has none.
     pub(super) job: String,
     pub(super) run: u64,
@@ -110,12 +106,10 @@ pub(super) struct Src {
 impl Src {
     pub(super) fn new(cell: JobCell, born: u64, scope: String, job: String, run: u64) -> Self {
         Self {
-            head: [OUT, ERR].map(|s| line_head(&job, run, STREAMS[s])),
             cell,
             born,
             scope,
             mark: None,
-            tail: Vec::new(),
             job,
             run,
             at: 0,
@@ -213,10 +207,18 @@ impl Src {
     }
 
     /// Whether a line is one this read is about: the one filter of the forward read and of a tail's scan.
-    pub(super) fn matches(&self, w: &Want, s: usize, start: u64, key: &Key, text: &[u8]) -> bool {
-        self.span.ending(self.page).holds(key)
-            && page_holds(start, self.cut_at[s])
-            && w.keep(&self.job, self.run, s, key.time, text)
+    /// `None`: it is not; else what [`Want::keep`] read of it.
+    pub(super) fn matches(
+        &self,
+        w: &Want,
+        s: usize,
+        start: u64,
+        key: &Key,
+        text: &[u8],
+    ) -> Option<Option<Summary>> {
+        let held = self.span.ending(self.page).holds(key) && page_holds(start, self.cut_at[s]);
+        held.then(|| w.keep(&self.job, self.run, s, key.time, text))
+            .flatten()
     }
 
     /// The offset of the first line of stream `s` this reader has not been given.
@@ -369,9 +371,10 @@ impl Src {
     /// One ring read. `true`: something was read or decided; `false`: nothing more now. The output's lock is
     /// taken only when the cell's numbers say there is something to do with it, and the cell is looked at again
     /// under it, where its numbers are the ring's.
-    pub(super) async fn fill(&mut self, w: &Want) -> bool {
+    /// `Err`: output still held could not be read; nothing of this reader has moved past it.
+    pub(super) async fn fill(&mut self, w: &Want) -> Result<bool, String> {
         if let Some(since) = self.seek.take() {
-            self.seek(w, since).await;
+            self.seek(w, since).await?;
         }
         if w.query.is_some() {
             fault::point(At::LogsChunk, Who::Execd).await;
@@ -381,7 +384,7 @@ impl Src {
             if j.removed {
                 drop(j);
                 self.lose();
-                return false;
+                return Ok(false);
             }
             let behind = !matches!(
                 cursor_resume(self.at, j.out_base, j.out_end),
@@ -390,10 +393,10 @@ impl Src {
             if !behind && self.at >= j.out_end && !(self.fin.is_none() && j.k.ended()) {
                 drop(j);
                 self.caught_up();
-                return false;
+                return Ok(false);
             }
             if !behind && self.at >= self.until && self.at < j.out_end {
-                return false;
+                return Ok(false);
             }
             j.output.clone()
         };
@@ -403,7 +406,7 @@ impl Src {
             if j.removed {
                 drop(j);
                 self.lose();
-                return false;
+                return Ok(false);
             }
             (j.out_base, j.out_end)
         };
@@ -418,11 +421,7 @@ impl Src {
         let stop = end.min(self.until);
         let out = if self.at < stop {
             let max = usize_of(stop - self.at).min(CHUNK);
-            let Some((out, (from, data, ranges))) = output::read(out, self.at, max).await else {
-                crate::log_warn!("logs: cannot read the output of job {}", self.job);
-                self.evict(w, end, [false; 2]);
-                return true;
-            };
+            let (out, (from, data, ranges)) = self.read(out, self.at, max).await?;
             if data.is_empty() {
                 // The chunk went away under the read: what is left of it is evicted.
                 self.evict(w, end, [false; 2]);
@@ -455,7 +454,26 @@ impl Src {
                 progressed = true;
             }
         }
-        progressed
+        Ok(progressed)
+    }
+
+    /// One read of the job's output, or why it could not be made.
+    pub(super) async fn read(
+        &self,
+        out: output::Guard,
+        offset: u64,
+        max: usize,
+    ) -> Result<(output::Guard, output::Window), String> {
+        match output::read_checked(out, offset, max).await {
+            Some((out, Ok(window))) => Ok((out, window)),
+            _ => {
+                crate::log_warn!("logs: cannot read the output of job {}", self.job);
+                Err(format!(
+                    "cannot read the output of job {} run {}: try again",
+                    self.job, self.run
+                ))
+            }
+        }
     }
 
     /// The run is gone: what of it was not given never will be, and the reader is told.
@@ -487,10 +505,10 @@ impl Src {
 
     /// Set each stream to begin at the first line of it that can be `since` or later, scanning nothing before
     /// the index's answer but that line's own start.
-    pub(super) async fn seek(&mut self, w: &Want, since: u64) {
+    pub(super) async fn seek(&mut self, w: &Want, since: u64) -> Result<(), String> {
         // Every entry of a run born since then is inside.
         if self.born >= since {
-            return;
+            return Ok(());
         }
         let output = locked(&self.cell).output.clone();
         let (mut hi, mut done) = (0, [false; 2]);
@@ -503,7 +521,7 @@ impl Src {
                 let at = out.times.since(since).min(out.ring.end());
                 // At or before what is held: read from the start, where a dropped byte is a gap.
                 if at <= base {
-                    return;
+                    return Ok(());
                 }
                 (hi, from, first) = (at, [at; 2], false);
                 done = [!w.stream[0], !w.stream[1]];
@@ -512,11 +530,7 @@ impl Src {
                 break;
             }
             let lo = ((hi - 1) / CHUNK as u64 * CHUNK as u64).max(base);
-            let Some((out, (read, data, ranges))) = output::read(out, lo, usize_of(hi - lo)).await
-            else {
-                crate::log_warn!("logs: cannot read the output of job {}", self.job);
-                return;
-            };
+            let (out, (read, data, ranges)) = self.read(out, lo, usize_of(hi - lo)).await?;
             let (mut after_newline, mut first_byte) = ([None; 2], [None; 2]);
             pieces(read, data, &ranges, |s, a, piece| {
                 first_byte[s].get_or_insert(a);
@@ -549,6 +563,7 @@ impl Src {
             .map(|s| self.below[s])
             .min()
             .unwrap_or(0);
+        Ok(())
     }
 
     /// Caught up, and a stream that has shown no byte since the eviction has no fragment to drop (the ring
@@ -636,6 +651,7 @@ impl Src {
             cut: false,
             owed: 0,
             text,
+            said: None,
         };
         let key = self.line_key(&l);
         self.bound = mark_advance(self.bound, key);
@@ -651,7 +667,9 @@ impl Src {
         // What was given is still read through the context, which decides what it brought.
         l.seen = self.after.is_some_and(|m| given(&key, &m));
         self.fresh |= !l.seen;
-        let matched = self.matches(w, s, start, &key, &l.text);
+        let found = self.matches(w, s, start, &key, &l.text);
+        let matched = found.is_some();
+        l.said = found.flatten().map(Box::new);
         self.ctx
             .take(w.context, l, matched, self.by_tail, &mut self.ready[s]);
     }

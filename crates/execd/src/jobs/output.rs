@@ -44,8 +44,7 @@ pub(crate) struct Output {
 
 pub(crate) type Shared = Arc<Mutex<Output>>;
 pub(crate) type Guard = OwnedMutexGuard<Output>;
-/// What [`Ring::read`] answers: where the bytes start, the bytes, and their stderr ranges.
-pub(crate) type Window = (u64, Vec<u8>, Vec<(u64, u64)>);
+pub(crate) use crate::ring::Window;
 
 impl Output {
     /// An output with no files: a job before its spool is made, or one with none.
@@ -82,6 +81,17 @@ impl Output {
             return (self.end(), Vec::new(), Vec::new());
         }
         self.ring.read(offset, max)
+    }
+
+    /// [`Self::window`], or the error that kept bytes still held from being read.
+    fn window_checked(&self, offset: u64, max: usize) -> std::io::Result<Window> {
+        if self.lost > 0 && offset >= self.ring.end() {
+            return Ok((self.end(), Vec::new(), Vec::new()));
+        }
+        match self.ring.read_checked(offset, max) {
+            (_, Some(e)) => Err(e),
+            (window, None) => Ok(window),
+        }
     }
 
     pub fn shared(self) -> Shared {
@@ -161,6 +171,23 @@ pub(crate) async fn read(out: Guard, offset: u64, max: usize) -> Option<(Guard, 
     }
     proc::off_runtime(move || {
         let w = out.window(offset, max);
+        Some((out, w))
+    })
+    .await
+}
+
+/// [`read`] for a reader that must not take a refused read for bytes that are gone (the logs).
+pub(crate) async fn read_checked(
+    out: Guard,
+    offset: u64,
+    max: usize,
+) -> Option<(Guard, std::io::Result<Window>)> {
+    if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
+        let w = out.window_checked(offset, max);
+        return Some((out, w));
+    }
+    proc::off_runtime(move || {
+        let w = out.window_checked(offset, max);
         Some((out, w))
     })
     .await

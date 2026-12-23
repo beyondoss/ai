@@ -28,6 +28,8 @@ pub(super) struct Ln {
     /// The context lines still owed when it was read: where a resume from it stands.
     pub(super) owed: u8,
     pub(super) text: Bytes,
+    /// Its `level` and `message`, where the query read them. Boxed: most lines have none, and many wait.
+    pub(super) said: Option<Box<logs_query::Summary>>,
 }
 
 /// A line of a stream that has not ended yet.

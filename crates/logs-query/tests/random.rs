@@ -3,7 +3,7 @@
 //! back. Seeds are fixed, and a failure prints the query and the line.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use logs_query::{MAX_QUERY_BYTES, Meta, parse};
+use logs_query::{MAX_QUERY_BYTES, Meta, parse, summarize};
 use serde_json::{Map, Value};
 
 struct Rng(u64);
@@ -542,6 +542,22 @@ fn random_queries_agree_with_the_rules() {
             };
             let want = judge(&q, &line, &meta);
             let shown = || String::from_utf8_lossy(&line.raw).into_owned();
+            // `find` is the same answer, and what it read of the line is what `summarize` reads.
+            let found = parsed.find(&line.raw, &meta);
+            assert_eq!(
+                found.is_some(),
+                want,
+                "find, query {text:?} line {:?}",
+                shown()
+            );
+            if let Some(Some(said)) = found {
+                assert_eq!(
+                    said,
+                    summarize(&line.raw),
+                    "query {text:?} line {:?}",
+                    shown()
+                );
+            }
             assert_eq!(
                 parsed.matches_without_prefilter(&line.raw, &meta),
                 want,

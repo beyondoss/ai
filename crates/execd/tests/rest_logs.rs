@@ -429,7 +429,7 @@ async fn p5_paging_back_from_the_newest_while_a_program_prints() {
         assert!(Instant::now() < deadline, "{doc}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    let mut got = numbers(&lines_of(&first), "web#");
+    let mut got = numbers(&lines_of(&first), "web");
     assert_eq!(got.len(), 100);
     let mut started = of(&first, "started").len();
     let mut before = first["before"].clone();
@@ -551,11 +551,11 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     let execd = Execd::start(&[], &[points.env()]);
     let a = SocketAddr::V4(execd.addr);
     let rest = Rest::new(a, None);
-    start_in(a, "s", "web", &counted("web#", 20_000, false)).await;
+    start_in(a, "s", "web", &counted("web", 20_000, false)).await;
     ended(a, "s", &["web"]).await;
     let first = get(&rest, "scope=s&since=1h&limit=100").await;
     assert_eq!(
-        numbers(&lines_of(&first), "web#"),
+        numbers(&lines_of(&first), "web"),
         (1..=100).collect::<Vec<_>>()
     );
     let cursor = first["cursor"].as_str().unwrap();
@@ -593,7 +593,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     let again = get(&rest, &next).await;
     assert!(of(&again, "gap").is_empty(), "{again}");
     assert_eq!(
-        numbers(&lines_of(&again), "web#"),
+        numbers(&lines_of(&again), "web"),
         (101..=200).collect::<Vec<_>>()
     );
 }

@@ -30,12 +30,15 @@ pub struct Summary {
 /// The `level` and `message` of a line. A plain line has neither to show: its text is the message.
 pub fn summarize(line: &[u8]) -> Summary {
     let text = clean(line);
-    let Some(map) = object(&text) else {
-        return Summary::default();
-    };
-    Summary {
-        level: level_of(&map).map(Cow::into_owned),
-        message: message_of(&map).map(Cow::into_owned),
+    object(&text).as_ref().map(Summary::of).unwrap_or_default()
+}
+
+impl Summary {
+    pub(crate) fn of(map: &Map<String, Value>) -> Summary {
+        Summary {
+            level: level_of(map).map(Cow::into_owned),
+            message: message_of(map).map(Cow::into_owned),
+        }
     }
 }
 

@@ -1,7 +1,7 @@
+use super::answer::Stream;
 use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
-use super::frames::{line_head, line_tail, write_line};
-use super::lines::{ERR, Ln, OUT, PART_MAX, STREAMS};
+use super::lines::{ERR, PART_MAX};
 use super::merge::Reader;
 use super::order::ZERO;
 use super::select::Want;
@@ -9,7 +9,6 @@ use super::*;
 use std::collections::HashMap;
 
 use execd_jobs::logs::item_time;
-use serde::Serialize;
 
 fn ctx() -> Arc<Ctx> {
     let activity = Arc::new(tokio::sync::watch::Sender::new(0));
@@ -36,91 +35,6 @@ fn ctx() -> Arc<Ctx> {
         activity,
         sockets: Default::default(),
     })
-}
-
-/// The hand-written line frame is `serde_json`'s of the same members, byte for byte.
-#[test]
-fn a_line_frame_is_what_serde_writes() {
-    #[derive(Serialize)]
-    struct Frame<'a> {
-        r#type: &'a str,
-        t: &'a str,
-        job: &'a str,
-        run: u64,
-        stream: &'a str,
-        offset: u64,
-        line: &'a str,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        partial: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mark: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        scope: Option<&'a str>,
-    }
-    let texts: [&[u8]; 10] = [
-        b"",
-        b"plain text 12345",
-        b"quote \" back \\ slash",
-        b"tab\tnl\nbell\x07 del\x7f",
-        "unicode \u{e9}\u{4e16}\u{1f600}".as_bytes(),
-        b"bad \xff\xfe utf8 \xc3",
-        &[b'x'; 31],
-        &[b'x'; 33],
-        b"0123456789012345678901234567890\"2",
-        b"0123456789012345678901234567890123456789012345678901234567890\"\x01\x1f\x08\x0c\r y",
-    ];
-    for text in texts {
-        for (partial, mark, scope) in [
-            (false, None, None),
-            (true, Some("m\"k"), Some("sc\"ope")),
-            (false, Some("m"), None),
-            (false, None, Some("s")),
-        ] {
-            for (name, run, st, offset) in [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)] {
-                let l = Ln {
-                    stream: st,
-                    seen: false,
-                    start: offset,
-                    ns: 0,
-                    partial,
-                    matched: false,
-                    cut: false,
-                    owed: 0,
-                    text: Bytes::copy_from_slice(text),
-                };
-                let t = times::rfc3339(1_700_000_000_123_456_789);
-                let mut got = Vec::new();
-                let tail = line_tail(mark, scope);
-                write_line(
-                    &mut got,
-                    &t,
-                    &line_head(name, run, STREAMS[st]),
-                    &l,
-                    Some(&tail),
-                );
-                let lossy = String::from_utf8_lossy(text);
-                let mut want = serde_json::to_vec(&Frame {
-                    r#type: "line",
-                    t: &t,
-                    job: name,
-                    run,
-                    stream: STREAMS[st],
-                    offset,
-                    line: &lossy,
-                    partial,
-                    mark,
-                    scope,
-                })
-                .unwrap();
-                want.push(b'\n');
-                assert_eq!(
-                    String::from_utf8_lossy(&got),
-                    String::from_utf8_lossy(&want)
-                );
-                assert_eq!(got, want);
-            }
-        }
-    }
 }
 
 fn named_job(mark: &str) -> Job {
@@ -211,7 +125,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
     };
     let mut r = Reader::new(ctx.clone(), Some("s".into()), want, None, None, cin);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
-    let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+    let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = run(&mut r, true, None, &mut sink).await;
     drop(sink);
     let frame = rx.recv().await.expect("a frame: the follow ended silently");
@@ -357,7 +271,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
     query.scope = Some("s".into());
     let mut r = open(ctx, query, false).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-    let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+    let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let collect = tokio::spawn(async move {
         let mut got = Vec::new();
         while let Some(chunk) = rx.recv().await {
@@ -776,7 +690,8 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     }
     let base = locked(&cell).out_base;
     assert!(base > 6, "the ring did not lap the scan: base {base}");
-    let mut out = Vec::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = r.round(&mut out).await;
     r.tail_done();
     let cursor = r.cursor();
@@ -856,7 +771,7 @@ async fn p1_a_follower_cut_twenty_times_misses_and_repeats_nothing() {
         };
         let mut r = open(&ctx, query, false).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
-        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
         let follower = tokio::spawn(async move {
             let _ = run(&mut r, true, None, &mut sink).await;
         });
@@ -1025,7 +940,7 @@ async fn p6_a_followed_range_ends_when_it_has_passed() {
         };
         let mut r = open(&ctx, query, false).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
         let follower = tokio::spawn(async move {
             let _ = run(&mut r, true, None, &mut sink).await;
         });
@@ -1238,7 +1153,7 @@ async fn tail_cost() {
             let start = std::time::Instant::now();
             let mut r = open(&ctx, query, false).unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-            let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+            let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
             let read = tokio::spawn(async move {
                 let mut n = 0;
                 while let Some(c) = rx.recv().await {

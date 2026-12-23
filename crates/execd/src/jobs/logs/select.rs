@@ -1,7 +1,7 @@
 //! Selection: whether a line counts. `query=` is `logs_query` (`crates/logs-query/RULES.md`).
 
 use super::lines::STREAMS;
-use logs_query::{Meta, Query};
+use logs_query::{Meta, Query, Summary};
 
 /// What the query asks to see: which runs and streams, and which of their lines.
 pub(super) struct Want {
@@ -15,17 +15,26 @@ pub(super) struct Want {
 
 impl Want {
     /// Whether the query takes the line of `job`'s `run` on stream `s`, read at `ns`: its exact bytes and its
-    /// facts. With no query every line does.
-    pub(super) fn keep(&self, job: &str, run: u64, s: usize, ns: u64, text: &[u8]) -> bool {
-        self.query.as_ref().is_none_or(|(_, q)| {
-            let meta = Meta {
-                job,
-                run,
-                stream: STREAMS[s],
-                time_ms: i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX),
-            };
-            q.matches(text, &meta)
-        })
+    /// facts. With no query every line does. `None`: it does not; else the line's `level` and `message`, where
+    /// deciding read them.
+    pub(super) fn keep(
+        &self,
+        job: &str,
+        run: u64,
+        s: usize,
+        ns: u64,
+        text: &[u8],
+    ) -> Option<Option<Summary>> {
+        let Some((_, q)) = &self.query else {
+            return Some(None);
+        };
+        let meta = Meta {
+            job,
+            run,
+            stream: STREAMS[s],
+            time_ms: i64::try_from(ns / 1_000_000).unwrap_or(i64::MAX),
+        };
+        q.find(text, &meta)
     }
 }
 
