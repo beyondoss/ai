@@ -133,6 +133,8 @@ pub(super) async fn run<A: Answer>(
 ) -> Result<(), Cut> {
     let ctx = r.ctx.clone();
     let mut changed = ctx.jobs.changed.subscribe();
+    // The first answer says the newest line there is when it was asked: later ones are told by the subscription.
+    super::super::output::fresh(&ctx, r.srcs.iter().map(|s| s.cell.clone())).await;
     let mut framed = false;
     // A follow of a search says when it first catches up, so a long poll knows its cursor is past the backlog.
     let mut behind = follow && r.want.query.is_some();

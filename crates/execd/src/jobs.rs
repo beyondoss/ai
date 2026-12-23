@@ -1289,9 +1289,7 @@ async fn read_job(
         };
         (want == 0 && !j.unseen).then(|| answered(status_of(j), window))
     };
-    if locked(cell).unseen {
-        output::catch_up(ctx, cell).await;
-    }
+    output::fresh(ctx, [cell.clone()]).await;
     let out = {
         let j = locked(cell);
         if !guard_ok(mark, &j.mark) {
@@ -2117,6 +2115,8 @@ async fn serve_op(
             // is gone.
             fault::point(At::AttachLookup, Who::Scope(&job.scope)).await;
             let output = job.output.unwrap_or(true);
+            // An offset a reader got from the log is never past the end it is judged against.
+            output::fresh(ctx, [cell.clone()]).await;
             // The mark and the stream's start are the kernel's (M1, M4 to M6), read under one lock —
             // and the stream is registered in that same lock (`Watching::open`), so the retention's
             // attached-stream veto never sees this job at `streams == 0` after it has been told to
@@ -2350,6 +2350,7 @@ async fn serve_op(
             // ended entries — what the old ceiling held — is answered byte for byte as before, since
             // `more` is absent unless rows were left out.
             let cells = jobs.in_scope(&job.scope, Pick::All);
+            output::fresh(ctx, cells.iter().map(|c| c.1.clone())).await;
             let mut ended: Vec<(u64, usize)> = Vec::new();
             for (i, (_, cell)) in cells.iter().enumerate() {
                 let j = locked(cell);
@@ -4410,6 +4411,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             pipes_lost |= saved.is_none();
         }
         let gone = gone && saved.is_none();
+        // A lost job whose row names no spool: what it wrote is not known.
+        pipes_lost |=
+            !tombstoned && saved.is_none() && kernel::loses_unsaid(how, &state, e.spool.is_some());
         // A running job takes its share once it is in the table.
         let runs = !state.ended();
         // A row from before the stamps has only its seconds.
@@ -5076,6 +5080,13 @@ pub(crate) fn rest_notify(ctx: &Ctx, scope: &str, id: &str) -> Value {
 }
 
 /// One job's row as `GET /v1/jobs/{id}` shows it: the `list` row plus `notify`. `None`: no such job.
+/// [`output::fresh`] for [`rest_row`].
+pub(crate) async fn rest_fresh(ctx: &Arc<Ctx>, scope: &str, id: &str) {
+    if let Some(cell) = ctx.jobs.get(&(scope.to_string(), id.to_string())) {
+        output::fresh(ctx, [cell]).await;
+    }
+}
+
 /// The row does not depend on the list's bound: a job the list leaves out has one.
 pub(crate) fn rest_row(ctx: &Ctx, scope: &str, id: &str) -> Option<Value> {
     let cell = ctx.jobs.get(&(scope.to_string(), id.to_string()))?;

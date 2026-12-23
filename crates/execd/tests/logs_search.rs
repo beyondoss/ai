@@ -456,7 +456,11 @@ async fn a_tail_out_of_time_says_where_it_got_to() {
     let fx = rig();
     fx.start(
         "api",
-        &format!("echo needle; {}; echo needle", json_lines("api", 8000)),
+        // The last line comes well after the flood: the two pipes are read in no order between them.
+        &format!(
+            "echo needle; {}; sleep 0.2; echo needle",
+            json_lines("api", 8000)
+        ),
     )
     .await;
     fx.ended(&["api"]).await;
