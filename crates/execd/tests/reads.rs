@@ -541,7 +541,6 @@ async fn a_finished_programs_output_read_again_lists_and_opens_nothing() {
     for read in [
         "/v1/logs?scope=s&job=big&tail=100".to_owned(),
         format!("/v1/logs?scope=s&job=big&limit=100&cursor={cursor}"),
-        "/v1/jobs/big/output?scope=s&offset=3000000&max=4096".to_owned(),
     ] {
         let once = rest.call("GET", &read, &[], b"").await;
         assert_eq!(once.status, 200, "{read}");
@@ -553,4 +552,56 @@ async fn a_finished_programs_output_read_again_lists_and_opens_nothing() {
     }
     job_op(a, json!({ "op": "remove", "scope": "s", "ids": ["big"] })).await;
     assert_eq!(segments(execd.pid()), 0, "a removed job holds a segment");
+}
+
+/// The offset each segment of the logs under `dir` begins at, as its header says, ascending.
+fn segment_offsets(dir: &std::path::Path) -> Vec<u64> {
+    let mut offs = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            offs.extend(segment_offsets(&entry.path()));
+        } else if entry.file_name().to_string_lossy().starts_with("seg.") {
+            let head = std::fs::read(entry.path()).unwrap();
+            offs.push(u64::from_le_bytes(head[16..24].try_into().unwrap()));
+        }
+    }
+    offs.sort_unstable();
+    offs
+}
+
+/// A window of output inside one segment, read again, takes no thread either, wherever the reads before left
+/// places: a search leaves one after a segment's last record, at the very offset where the next segment begins,
+/// and a read just past it begins in the next one. A window over two segments is read on a thread every time, since
+/// one older segment is held, and lists the log as any such read does: the directory opened, and its entries.
+#[tokio::test]
+async fn a_finished_programs_window_past_a_segments_start_is_read_from_the_segment_held() {
+    let points = Points::new();
+    let jobs = tempfile::tempdir().unwrap();
+    let settings = [("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())];
+    let execd = Execd::start(&settings, &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    printed(a, "big", 6 << 10).await;
+    let rest = Rest::new(a, None);
+    let none = "/v1/logs?scope=s&job=big&query=absent";
+    assert_eq!(rest.call("GET", none, &[], b"").await.status, 200);
+
+    let offs = segment_offsets(jobs.path());
+    assert!(offs.len() > 3, "{offs:?}");
+    let did = || (points.count("log.list"), points.count("log.open"));
+    for &start in &offs[1..] {
+        for (offset, lists) in [(start + 100, 0), (start - 100, 2)] {
+            let read = format!("/v1/jobs/big/output?scope=s&offset={offset}&max=4096");
+            let once = rest.call("GET", &read, &[], b"").await;
+            assert_eq!(once.status, 200, "{read}");
+            let before = did();
+            let again = rest.call("GET", &read, &[], b"").await;
+            assert_eq!(again.body, once.body, "{read}");
+            let after = did();
+            assert_eq!(after.0 - before.0, lists, "{read}: listed again");
+            if lists == 0 {
+                assert_eq!(after.1, before.1, "{read}: opened again");
+            }
+        }
+    }
 }

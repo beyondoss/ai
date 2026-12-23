@@ -1,8 +1,9 @@
 //! **One budget for every answer gathered whole before it is sent** (a logs document, a range of a job's output).
 //!
-//! A request takes the most its answer can be before anything is read, gives back what it did not need as soon as
-//! the size is known, and holds the rest until the bytes have left execd. With none to take within the time a
-//! search waits for its turn, it is told what a search is told then. A client that takes nothing for
+//! A request takes the most its answer can be before anything of it exists: before anything is read, or, for a
+//! count, whose read makes nothing of the answer and has its own cap, once it is counted ([`counting`]). It gives back
+//! what it did not need as soon as the size is known, and holds the rest until the bytes have left execd. With none
+//! to take within the time a search waits for its turn, it is told what a search is told then. A client that takes nothing for
 //! [`body_idle`](super::files::body_idle) is cut off and its bytes come back (`tests/answer_budget.rs`).
 
 use std::time::Duration;
@@ -44,11 +45,15 @@ fn free() -> &'static Semaphore {
 }
 
 static SEARCHING: Semaphore = Semaphore::const_new(SEARCHES);
+/// One count at a time holds what it counts with and the result it makes of that: so the bound of one
+/// (`logs-query`'s, `tests/memory.rs` there) is the bound of all.
+static COUNTING: Semaphore = Semaphore::const_new(1);
 
 /// Room taken from the budget for one answer.
 pub(super) struct Room {
     held: Option<SemaphorePermit<'static>>,
-    searching: Option<SemaphorePermit<'static>>,
+    /// A search's place, or the count's: given back when the answer is made.
+    place: Option<SemaphorePermit<'static>>,
 }
 
 impl Room {
@@ -56,7 +61,7 @@ impl Room {
     pub(super) fn none() -> Self {
         Self {
             held: None,
-            searching: None,
+            place: None,
         }
     }
 }
@@ -65,15 +70,73 @@ fn busy() -> ApiError {
     ApiError::new(503, turn::BUSY, BUSY_WHY).retry_after(1)
 }
 
+/// How long room or a place is waited for.
+fn patience() -> Duration {
+    knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis)
+}
+
+/// The count's place and no room yet: a count takes its room ([`Room::take`]) when it has counted, so that the
+/// budget is others' while it reads. One request counts at a time; one that waits holds nothing.
+pub(super) async fn counting() -> Result<Room, ApiError> {
+    if cfg!(feature = "mut_answers_unbudgeted") {
+        return Ok(Room::none());
+    }
+    let place = tokio::time::timeout(patience(), COUNTING.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(busy)?;
+    Ok(Room {
+        held: None,
+        place: Some(place),
+    })
+}
+
+impl Room {
+    /// Take room for an answer of at most `kib`, once it can be said that there is one.
+    pub(super) async fn take(&mut self, kib: u32) -> Result<(), ApiError> {
+        if cfg!(feature = "mut_answers_unbudgeted") {
+            return Ok(());
+        }
+        let held = tokio::time::timeout(patience(), free().acquire_many(kib.min(budget())))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(busy)?;
+        self.held = Some(held);
+        Ok(())
+    }
+
+    /// Take what an answer of `bytes` needs over what was taken: for one whose size was not all known before it
+    /// was made. One larger than the whole budget takes all of it.
+    pub(super) async fn cover(&mut self, bytes: usize) -> Result<(), ApiError> {
+        let Some(held) = &mut self.held else {
+            return Ok(());
+        };
+        let want = u32::try_from(bytes.div_ceil(1 << 10))
+            .unwrap_or(u32::MAX)
+            .min(budget());
+        let more = want.saturating_sub(u32::try_from(held.num_permits()).unwrap_or(u32::MAX));
+        if more > 0 {
+            let extra = tokio::time::timeout(patience(), free().acquire_many(more))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(busy)?;
+            held.merge(extra);
+        }
+        Ok(())
+    }
+}
+
 /// Room for an answer of at most `kib`, waiting as long as a search waits for its turn. One larger than the whole
 /// budget takes all of it, and so is alone.
 pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
     if cfg!(feature = "mut_answers_unbudgeted") {
         return Ok(Room::none());
     }
-    let wait = knob(At::LogsWait).map_or(turn::SEARCH_WAIT, Duration::from_millis);
     let taking = async {
-        let searching = if search {
+        let place = if search {
             Some(SEARCHING.acquire().await.ok()?)
         } else {
             None
@@ -81,10 +144,10 @@ pub(super) async fn room(kib: u32, search: bool) -> Result<Room, ApiError> {
         let held = free().acquire_many(kib.min(budget())).await.ok()?;
         Some(Room {
             held: Some(held),
-            searching,
+            place,
         })
     };
-    tokio::time::timeout(wait, taking)
+    tokio::time::timeout(patience(), taking)
         .await
         .ok()
         .flatten()
@@ -110,8 +173,8 @@ impl AsRef<[u8]> for Held {
 pub(super) fn send(call: &Call, mut body: Vec<u8>, start: usize, room: Room) -> Resp {
     body.shrink_to_fit();
     let len = body.len() - start;
-    // The turn's place is for reading; what is held from here is the answer's own size.
-    drop(room.searching);
+    // The place is for reading and making the answer; what is held from here is the answer's own size.
+    drop(room.place);
     let mut held = room.held;
     if let Some(all) = &mut held {
         let spare = all
@@ -160,4 +223,26 @@ pub(super) fn send(call: &Call, mut body: Vec<u8>, start: usize, room: Room) -> 
         }
     });
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an answer turns out to be over what was taken for it is taken before it is sent.
+    #[tokio::test]
+    async fn an_answer_over_its_estimate_holds_all_of_itself() {
+        let mut room = Room::none();
+        assert!(room.take(1).await.is_ok());
+        assert!(room.cover((10 << 10) + 1).await.is_ok());
+        assert_eq!(
+            room.held.as_ref().map(SemaphorePermit::num_permits),
+            Some(11)
+        );
+        assert!(room.cover(1).await.is_ok());
+        assert_eq!(
+            room.held.as_ref().map(SemaphorePermit::num_permits),
+            Some(11)
+        );
+    }
 }
