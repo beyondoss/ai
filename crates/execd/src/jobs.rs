@@ -4196,9 +4196,9 @@ impl Tailing {
             }
             self.journal(&mut out, data, stderr, pushed)
         });
-        if drained != Drained::Stopped {
-            self.out.blocking_lock().ring.punch_evicted();
-        }
+        // Owed on every way out. A batch that panics skips this: what it owes stays on the ring and the tail,
+        // and the retry's batch pays it.
+        self.out.blocking_lock().ring.punch_evicted();
         drained
     }
 
