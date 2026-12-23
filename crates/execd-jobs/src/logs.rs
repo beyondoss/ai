@@ -903,6 +903,30 @@ pub fn cursor_before_loss(at: u64, lost: Option<u64>) -> (r: u64)
     }
 }
 
+/// LG38, LG38-live: where a loss ends for a reader: the first byte after it of any line it has seen, `closed`
+/// being the line that ended first and `out` and `err` the lines of each stream still open. A line that began
+/// earlier may end later; were the gap entered at the one that ended, the earlier one would sort before it
+/// and be given ahead of its gap.
+pub fn gap_upto(closed: u64, out: Option<u64>, err: Option<u64>) -> (r: u64)
+    ensures
+        r <= closed,
+        out matches Some(o) ==> r <= o,
+        err matches Some(e) ==> r <= e,
+        r == closed || out == Some(r) || err == Some(r),
+{
+    if cfg!(feature = "mut_gap_at_the_first_line_closed") {
+        return closed;
+    }
+    let mut r = closed;
+    if let Some(o) = out && o < r {
+        r = o;
+    }
+    if let Some(e) = err && e < r {
+        r = e;
+    }
+    r
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lines longer than a part.
 // ---------------------------------------------------------------------------------------------

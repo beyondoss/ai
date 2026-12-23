@@ -12,8 +12,8 @@ use super::select::Want;
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
-    Cursor, GAP, Key, LINE, cursor_before_loss, cursor_resume, gap_cuts, given, in_span, item_time,
-    mark_advance, merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
+    Cursor, GAP, Key, LINE, cursor_before_loss, cursor_resume, gap_cuts, gap_upto, given, in_span,
+    item_time, mark_advance, merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
 };
 use std::collections::VecDeque;
 
@@ -348,15 +348,18 @@ impl Src {
         w.stream[s] && self.skip[s] && self.lost(s).is_none()
     }
 
-    /// The gap, told once the first line after it is known (`upto`: where that line starts, `time`: when it was
-    /// read). From here a skipping stream's cursor is where the ring began, with `cut` set, not the offset before
+    /// The gap, told once a line after it has ended. It is entered at the first line in offset order, that one or
+    /// one still open ([`gap_upto`]), at the time `time` gives for it, so it sorts before all of them.
+    /// From here a skipping stream's cursor is where the ring began, with `cut` set, not the offset before
     /// the gap.
-    pub(super) fn announce_gap(&mut self, upto: u64, time: u64) {
+    pub(super) fn announce_gap(&mut self, closed: u64, time: impl Fn(u64) -> u64) {
         let Some(from) = self.gap_from.take() else {
             return;
         };
+        let open = |s: usize| self.open[s].as_ref().map(|o| o.start);
+        let upto = gap_upto(closed, open(OUT), open(ERR));
         let key = Key {
-            time,
+            time: time(upto),
             job: self.born,
             pos: upto,
             rank: GAP,
@@ -789,6 +792,13 @@ impl Src {
     /// Close the parts a read left, judging each long line once.
     async fn judged(&mut self, w: &Want, mut out: Guard, parts: Vec<Part>) -> Guard {
         let mut dropped = [false; 2];
+        // Parts held back to be judged may begin before the one closed first.
+        if let Some(first) = parts.iter().map(|p| p.start).min() {
+            let born = self.born;
+            self.announce_gap(first, |at| {
+                item_time(out.times.time_at(at).unwrap_or(born), born)
+            });
+        }
         for p in parts {
             let s = p.stream;
             if dropped[s] {
@@ -865,7 +875,8 @@ impl Src {
     fn close(&mut self, t: &Times, w: &Want, p: Part, judged: Option<(bool, Box<Said>)>) {
         let (s, start) = (p.stream, p.start);
         let ns = item_time(t.time_at(start).unwrap_or(self.born), self.born);
-        self.announce_gap(start, ns);
+        let born = self.born;
+        self.announce_gap(start, |at| item_time(t.time_at(at).unwrap_or(born), born));
         let (judged, said) = match judged {
             Some((matched, said)) => (Some(matched), Some(said)),
             None => (None, None),
@@ -931,7 +942,7 @@ impl Src {
         }
         // No line after it (all of it was dropped): it is told with the end.
         self.opened = None;
-        self.announce_gap(self.at, fin.end_ns);
+        self.announce_gap(self.at, |_| fin.end_ns);
         self.exited |= !in_span(&exit_key(self.born, fin.end_ns), &self.span.floor, None);
         self.fin = Some(fin);
     }

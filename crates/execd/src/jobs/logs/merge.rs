@@ -383,6 +383,29 @@ impl Reader {
                     self.event(out, i, "exited", key, fin, None);
                 }
                 Step::Line(stream) => {
+                    // A line past a loss never goes out ahead of its gap. The keys see to it; this holds to it,
+                    // so that whatever breaks that is loud and the loss still told.
+                    let src = &self.srcs[i];
+                    let early = src.ready[stream]
+                        .front()
+                        .is_some_and(|l| src.lost(stream).is_some_and(|lost| l.start >= lost));
+                    if early {
+                        crate::log_error!(
+                            "logs: a line of job {} was about to be given before the gap ahead of it",
+                            src.job
+                        );
+                        debug_assert!(
+                            !early,
+                            "a line of job {} before its gap: stream {stream} at {:?}, lost at {:?}, queued {}",
+                            src.job,
+                            src.ready[stream].front().map(|l| l.start),
+                            src.lost(stream),
+                            src.gaps.len(),
+                        );
+                        if let Some((k, bytes, _)) = self.srcs[i].gaps.pop_front() {
+                            self.event(out, i, "gap", k, None, bytes);
+                        }
+                    }
                     let src = &mut self.srcs[i];
                     if let Some(l) = src.ready[stream].pop_front() {
                         // Lines of one read share its time: the text is made once for a run of them.
