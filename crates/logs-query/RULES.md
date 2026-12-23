@@ -134,8 +134,12 @@ throughout.
 ## Refused
 
 A query is refused, never partly run, with what was wrong and, where the library says, at which
-character (counted from 1): `missing keyword TO at character 11`. Where it says nothing: `the query
-could not be read`. Also refused: boost (`^2`, a list has no ranking), `*:*`, `@2`, a range with no
+character (counted from 1): `missing keyword TO at character 11`. A comparison with nothing after
+it at the end of the query names the end: `expected a value after ... at character 10` for
+`status:>=`. Where it says nothing: `the query
+could not be read`.
+execd answers a refused query `400 invalid_query`, and names the place beside the sentence too, as `at`, counted from 0.
+Also refused: boost (`^2`, a list has no ranking), `*:*`, `@2`, a range with no
 field, `name:>=` with nothing after it, and `IN` as a bare word.
 
 Limits: 512 bytes, 256 KiB compiled per pattern.

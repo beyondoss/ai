@@ -90,6 +90,7 @@ mut_page_forgets_open_line = [] # `before` carries no offsets of a run still wri
 mut_vanished_run_silent = [] # a run gone before it was read is not announced (LG26)
 mut_rewind_always_gaps = [] # a gap is told where nothing was dropped (LG27)
 mut_read_holds_every_run = [] # a read holds output of every run at once (LG20)
+mut_read_piece_whole = [] # every ring read takes a whole piece, however many reads and runs share the memory (LG41)
 mut_search_stops_unprogressed = [] # a search ends an answer that got nowhere, so asking again does the same work for ever (LG29)
 mut_search_stop_drops_runs = [] # a search stops over more runs read part of the way than a cursor keeps (LG29)
 mut_search_stop_mid_rescan = [] # a search stops inside the part of a run its mark says was given (LG29)

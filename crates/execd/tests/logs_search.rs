@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use support::Execd;
 use support::http::post;
 use support::points::Points;
-use support::rest::{Rest, assert_error};
+use support::rest::{Rest, assert_error, assert_error_with};
 
 struct Fx {
     execd: Execd,
@@ -196,7 +196,7 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
         .rest
         .call("GET", &url(&[("query", "name:[1 TO 2")]), &[], b"")
         .await;
-    assert_error(&r, 400, "invalid_request");
+    assert_error_with(&r, 400, "invalid_query", &[("at", json!(12))]);
     assert!(
         r.json()["error"].to_string().contains("at character "),
         "{}",
@@ -204,13 +204,13 @@ async fn a_query_that_is_wrong_is_refused_where_it_is_wrong() {
     );
     // Refused with no position to name: too long.
     let long = "a".repeat(600);
-    for p in [
-        ("context", "51"),
-        ("contains", "a"),
-        ("query", long.as_str()),
+    for (p, code) in [
+        (("context", "51"), "invalid_request"),
+        (("contains", "a"), "invalid_request"),
+        (("query", long.as_str()), "invalid_query"),
     ] {
         let r = fx.rest.call("GET", &url(&[p]), &[], b"").await;
-        assert_error(&r, 400, "invalid_request");
+        assert_error(&r, 400, code);
     }
     // The op's old filters are refused, never ignored: ignored, they would give every line.
     for job in [
@@ -699,6 +699,52 @@ async fn a_cursor_with_context_stays_small_over_many_finished_runs() {
     assert_eq!(once(&got), once(&full));
 }
 
+/// A search whose answer cannot end at its budget (a run read part of the way does not fit in its cursor) lets a
+/// search that waits read first, not after the whole of it.
+#[tokio::test]
+async fn a_search_that_cannot_stop_yet_still_lets_others_read() {
+    let fx = rig();
+    // 8 MB, a match every hundred lines.
+    fx.start(
+        "big",
+        "awk 'BEGIN{for(i=0;i<80000;i++) printf \"%s %092d\\n\", (i%100==1)?\"needle\":\"hay   \", i}'",
+    )
+    .await;
+    fx.ended(&["big"]).await;
+    fx.start("tiny", "echo needle").await;
+    fx.ended(&["tiny"]).await;
+    // Running programs with long names fill the cursor, so the big run cannot be named in it part way.
+    for i in 0..24 {
+        fx.start(
+            &format!("r{i:02}-{}", "n".repeat(56)),
+            "echo up; exec sleep 300",
+        )
+        .await;
+    }
+    fx.points.hold("logs.chunk");
+    fx.points.set("logs.budget", 0);
+    fx.points.set("logs.wait", 120_000);
+    let read = |params: &'static [(&'static str, &'static str)]| {
+        let rest = Rest::new(fx.addr, None);
+        tokio::spawn(async move {
+            let r = rest.call("GET", &url(params), &[], b"").await;
+            assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+            Instant::now()
+        })
+    };
+    let first = read(&[("query", "needle"), ("since", "1h"), ("limit", "10000")]);
+    fx.points.reached("logs.chunk", 1).await;
+    let second = read(&[("query", "needle"), ("job", "tiny")]);
+    // Both have asked for the turn.
+    fx.points.reached("logs.wait", 2).await;
+    fx.points.release("logs.chunk");
+    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+    assert!(
+        second < first,
+        "the second search was answered after the first"
+    );
+}
+
 /// A JSON line of about 100 KB: `status` and `word` lie past the first 64 KiB, `needle-across` across it.
 fn long_json() -> &'static str {
     "pad() { head -c $1 /dev/zero | tr '\\0' x; }; \
@@ -849,4 +895,31 @@ async fn a_line_too_long_to_search_is_given_saying_so() {
     assert_eq!(unsearched, 1_100_000);
     assert_eq!(got.last().unwrap()["line"], "needle");
     assert!(got.last().unwrap().get("unsearched").is_none());
+}
+
+/// Pieces of 4 KiB, as many reads of many runs at once make them, give what whole pieces give: lines cut between
+/// reads, a lapped ring, context and a search among them.
+#[tokio::test]
+async fn small_pieces_give_the_same_entries() {
+    let fx = rig();
+    for n in 0..2 {
+        fx.start(
+            &format!("w{n}"),
+            "awk 'BEGIN{for(i=0;i<90000;i++) printf \"%s %093d\\n\", (i%1000==1)?\"needle\":\"hay   \", i}'",
+        )
+        .await;
+    }
+    fx.ended(&["w0", "w1"]).await;
+    for params in [
+        vec![("limit", "10000")],
+        vec![("query", "needle"), ("context", "3"), ("limit", "10000")],
+        vec![("tail", "500")],
+    ] {
+        let (whole, _) = fx.all(&params, 600_000).await;
+        fx.points.set("logs.pool", 0);
+        let (small, _) = fx.all(&params, 600_000).await;
+        fx.points.set("logs.pool", 4 << 20);
+        assert_eq!(once(&small), once(&whole), "{params:?}");
+        assert!(!whole.is_empty());
+    }
 }

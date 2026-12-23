@@ -22,6 +22,12 @@ pub(crate) enum Refused {
     BadName,
     /// A log cursor used with other filters than the query that gave it.
     CursorQuery,
+    /// A log `query` that is not one: what is wrong with it, and where when that is certain, as a count of
+    /// characters from 0.
+    InvalidQuery {
+        why: String,
+        at: Option<usize>,
+    },
     /// `retain_bytes` is outside what a job may keep.
     BadRetain {
         floor: u64,
@@ -84,6 +90,7 @@ impl Refused {
             | Self::BadKey
             | Self::BadName
             | Self::CursorQuery
+            | Self::InvalidQuery { .. }
             | Self::BadRetain { .. }
             | Self::BadSignal
             | Self::BadNotify(_)
@@ -117,6 +124,7 @@ impl Refused {
             Self::BadKey => "invalid_idempotency_key",
             Self::BadName => "invalid_job_name",
             Self::CursorQuery => "cursor_query_mismatch",
+            Self::InvalidQuery { .. } => "invalid_query",
             Self::BadRetain { .. } => "invalid_retain_bytes",
             Self::RetainOver { .. } => "retain_over_budget",
             Self::NameTaken => "name_taken",
@@ -154,6 +162,7 @@ impl Refused {
             Self::CursorQuery => {
                 "the cursor was made by a different query: start again without it".into()
             }
+            Self::InvalidQuery { why, .. } => why.clone(),
             Self::BadRetain { floor, cap } => {
                 format!("retain_bytes: an integer from {floor} to {cap}")
             }
@@ -215,6 +224,14 @@ impl Refused {
         }
     }
 
+    /// Where in a `query` the mistake is, for the refusal that knows.
+    pub(crate) fn at(&self) -> Option<usize> {
+        match self {
+            Self::InvalidQuery { at, .. } => *at,
+            _ => None,
+        }
+    }
+
     /// The RPC's body.
     fn body(&self) -> Value {
         let error = self.sentence();
@@ -232,7 +249,12 @@ impl Refused {
                 json!({ "error": error, "written": written })
             }
             Self::KeyConflict => json!({ "error": error, "code": "key_conflict" }),
-            Self::CursorQuery => json!({ "error": error, "code": self.code() }),
+            Self::CursorQuery | Self::InvalidQuery { at: None, .. } => {
+                json!({ "error": error, "code": self.code() })
+            }
+            Self::InvalidQuery { at: Some(at), .. } => {
+                json!({ "error": error, "code": self.code(), "at": at })
+            }
             _ => json!({ "error": error }),
         }
     }
@@ -286,6 +308,14 @@ mod tests {
                 Refused::CursorQuery,
                 400,
                 r#"{"code":"cursor_query_mismatch","error":"the cursor was made by a different query: start again without it"}"#,
+            ),
+            (
+                Refused::InvalidQuery {
+                    why: "expected a value after `a:>` at character 4".into(),
+                    at: Some(3),
+                },
+                400,
+                r#"{"at":3,"code":"invalid_query","error":"expected a value after `a:>` at character 4"}"#,
             ),
             (
                 Refused::BadName,

@@ -98,6 +98,21 @@ done
 description = "A terminal's keeper in a release build: 30 idle keepers, each under 1 MiB of Pss (crates/execd/tests/keeper_size.rs, compiled only without debug assertions)."
 run = "cargo test --release -p beyond-execd --locked --test keeper_size -- --nocapture"
 
+[tasks."build:execd-memory"]
+description = "execd as it ships to a sandbox, less the profile-guided step: a static, non-PIE musl release build (what `test:execd-memory` measures)."
+run = """
+t="$(uname -m)-unknown-linux-musl"
+rustup target add "$t" >/dev/null
+cc="CC_$(echo "$t" | tr '-' '_')"
+ln="CARGO_TARGET_$(echo "$t" | tr 'a-z-' 'A-Z_')_LINKER"
+env "$cc=musl-gcc" "$ln=musl-gcc" RUSTFLAGS="${RUSTFLAGS:-} -C relocation-model=static" cargo build --release --locked -p beyond-execd --bin execd --target "$t"
+"""
+
+[tasks."test:execd-memory"]
+description = "execd's memory limit: its Pss idle, after a burst of programs and after log reads (crates/execd/benches/memory.py, the `gate` scenario). Under 30 s once built."
+depends = ["build:execd-memory"]
+run = "python3 -I crates/execd/benches/memory.py --bin target/$(uname -m)-unknown-linux-musl/release/execd --scenarios gate --n 1 --no-thp"
+
 [tasks."test:execd-answer-mutants"]
 description = "Red runs for the list/read answer differential (crates/execd/src/jobs.rs, `answer_tests`): eight mutants of the wire — a field dropped, a key renamed, keys reordered, a value retyped, a number reformatted, a null lost, the `more` count dropped, empty `stderr_ranges` sent — must each turn it red. Green only when every one does."
 run = "python3 crates/execd/scripts/answer-mutants.py"

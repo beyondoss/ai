@@ -1,9 +1,6 @@
 //! Where an entry sorts, and what a read is between: the keys of the kernel, as the reader holds them.
 
-use super::super::*;
-use execd_jobs::logs::{
-    EXITED, Key, LINE, STARTED, in_span, item_time, merge_lt, time_ceil, time_floor,
-};
+use execd_jobs::logs::{EXITED, Key, STARTED, in_span, merge_lt, time_ceil, time_floor};
 
 /// The mark before everything.
 pub(super) const ZERO: Key = Key {
@@ -28,16 +25,6 @@ pub(super) fn exit_key(born: u64, end_ns: u64) -> Key {
         job: born,
         pos: u64::MAX,
         rank: EXITED,
-    }
-}
-
-/// The key of the line starting at `pos` of the run born at `born`.
-pub(super) fn line_key(times: &Times, born: u64, pos: u64) -> Key {
-    Key {
-        time: item_time(times.time_at(pos).unwrap_or(born), born),
-        job: born,
-        pos,
-        rank: LINE,
     }
 }
 

@@ -7,12 +7,13 @@
 //!
 //! - `lines`: bytes into lines. `order`: the keys entries sort by. `turn`: a search's budget.
 //! - `long`: a line longer than a part, judged whole.
-//! - `select`: whether a line counts. `context`: the lines around a match. `frames`: an entry's text.
+//! - `select`: whether a line counts. `context`: the lines around a match. `entry`: an entry, and its JSON.
+//! - `answer`: the sink a read writes to.
 //! - `source`: one job's ring as the entries that come next from it. `cursor`: what `cursor` and `before` hold.
 //! - `merge`: the jobs of a read, written in order. `scan`: backwards, to where a tail begins. `commit`: the
 //!   `cursor` and `before` frames. `drive`: the loop. Here: the entry points and how a request is read.
 //!
-//! A new kind of answer over the same lines takes `source` and `merge` and leaves the reader alone.
+//! A new kind of answer over the same lines is an [`Answer`] and leaves the reader alone.
 //!
 //! **A line** is the bytes of one stream (`stdout` or `stderr`) up to a newline (L7). Every job of the scope is
 //! read, a named one under its name and an unnamed one under its id; a one-shot command is not a job. A line over [`lines::PART_MAX`] is split into parts of at most that many
@@ -87,11 +88,12 @@
 //! **Scope** (L4): the request's own. The one exception is `all_scopes`, which only an embedder that set
 //! [`crate::Options::log_grant`] can allow; otherwise it is `403`.
 
+mod answer;
 mod commit;
 mod context;
 mod cursor;
 mod drive;
-mod frames;
+mod entry;
 mod lines;
 mod long;
 mod merge;
@@ -105,13 +107,15 @@ mod source;
 mod tests;
 pub(crate) mod turn;
 
+pub(crate) use answer::{Answer, BUSY_WHY, Commit, Failure};
 use bytes::Bytes;
+pub(crate) use drive::drive;
+pub(crate) use entry::{Entry, Order};
 
 use super::*;
 use crate::refused::Refused;
 use cursor::{Given, decode_cursor, decode_place, query_hash};
-use drive::drive;
-use merge::Reader;
+pub(crate) use merge::Reader;
 use range::Range;
 use select::Want;
 
@@ -121,13 +125,14 @@ pub(crate) const TAIL_MAX: u64 = 10_000;
 /// The lines of a page back when `tail` names none.
 pub(crate) const PAGE: u64 = 100;
 
+/// Why `all_scopes` may not be asked by a request that was not granted it.
+pub(crate) const NOT_GRANTED: &str =
+    "all_scopes is not granted to this request: a logs request sees its own scope";
+
 /// `logs`: the request's own scope, or every scope when granted and asked.
 pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
     if job.all_scopes && !req.log_granted {
-        return http::error_response(
-            403,
-            "all_scopes is not granted to this request: a logs request sees its own scope",
-        );
+        return http::error_response(403, NOT_GRANTED);
     }
     if job.match_.is_some() || job.where_.is_some() {
         return http::error_response(400, "`match` and `where` are gone: send `query`");
@@ -148,15 +153,48 @@ pub(super) fn serve(ctx: &Arc<Ctx>, req: &Request, job: JobReq) -> Resp {
         until: job.until,
         before: job.before,
     };
-    let reader = match open(ctx, query, false) {
-        Ok(r) => r,
-        Err(e) if e.code.is_some() => return Refused::CursorQuery.resp(),
-        Err(e) => return http::error_response(e.status, &e.message),
-    };
+    match open(ctx, query, false) {
+        Ok(reader) => stream(reader, follow, req.hold.clone(), req.beat),
+        Err(e) => match refused(&e) {
+            Some(r) => r.resp(),
+            None => http::error_response(e.status, &e.message),
+        },
+    }
+}
+
+/// A refusal with a code of its own, as the library says it.
+fn refusal(r: &Refused) -> crate::LogsError {
+    crate::LogsError {
+        status: r.status(),
+        code: Some(r.code()),
+        message: r.sentence(),
+        at: r.at(),
+    }
+}
+
+/// [`refusal`] read back.
+pub(crate) fn refused(e: &crate::LogsError) -> Option<Refused> {
+    e.code.map(|code| {
+        if code == Refused::CursorQuery.code() {
+            return Refused::CursorQuery;
+        }
+        Refused::InvalidQuery {
+            why: e.message.clone(),
+            at: e.at,
+        }
+    })
+}
+
+/// The reader's NDJSON as an answer's body.
+pub(crate) fn stream(
+    reader: Reader,
+    follow: bool,
+    hold: Option<std::sync::Weak<http::Hold>>,
+    beat: Duration,
+) -> Resp {
     let (resp, out) = http::stream_response();
-    let hold = req.hold.clone();
-    let sink = Sink::new(out, req.beat, None);
-    tokio::spawn(drive(reader, follow, hold, sink));
+    let out = answer::Stream::new(Sink::new(out, beat, None));
+    tokio::spawn(drive(reader, follow, hold, out));
     resp
 }
 
@@ -170,17 +208,22 @@ pub(crate) fn read(
     let follow = query.follow;
     let reader = open(ctx, query, true)?;
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let sink = Sink::new(tx, ctx.opts.heartbeat, None);
-    tokio::spawn(drive(reader, follow, None, sink));
+    let out = answer::Stream::new(Sink::new(tx, ctx.opts.heartbeat, None));
+    tokio::spawn(drive(reader, follow, None, out));
     Ok(rx)
 }
 
 /// The query's reader, its cursor checked against the jobs it names. The one place `logs` is parsed.
-fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crate::LogsError> {
+pub(crate) fn open(
+    ctx: &Arc<Ctx>,
+    q: crate::LogsQuery,
+    marks: bool,
+) -> Result<Reader, crate::LogsError> {
     let bad = |status, message: &str| crate::LogsError {
         status,
         code: None,
         message: message.to_string(),
+        at: None,
     };
     let stream = match q.stream.as_deref() {
         None | Some("" | "both") => [true, true],
@@ -196,7 +239,14 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
             decode_cursor(c).ok_or_else(|| bad(400, "cursor is not one this endpoint gave"))?
         }
     };
-    let query = select::parse(q.query.as_deref()).map_err(|why| bad(400, &why))?;
+    let query = select::parse(q.query.as_deref()).map_err(|e| {
+        let refused = Refused::InvalidQuery {
+            why: e.to_string(),
+            // The parser counts from 1.
+            at: e.at.map(|at| at.saturating_sub(1)),
+        };
+        refusal(&refused)
+    })?;
     let context = q.context.unwrap_or(0);
     if context > context::CONTEXT_MAX {
         return Err(bad(
@@ -243,12 +293,7 @@ fn open(ctx: &Arc<Ctx>, q: crate::LogsQuery, marks: bool) -> Result<Reader, crat
     };
     let hash = query_hash(q.scope.as_deref(), &want);
     if (resumed && cin.query != hash) || place.as_ref().is_some_and(|(p, _)| p.q != hash) {
-        let refused = Refused::CursorQuery;
-        return Err(crate::LogsError {
-            status: refused.status(),
-            code: Some(refused.code()),
-            message: refused.sentence(),
-        });
+        return Err(refusal(&Refused::CursorQuery));
     }
     // A relative time was fixed by the first request: what resumes or scrolls back from it carries it.
     let times = match &place {

@@ -2,7 +2,7 @@
 """Which jobs a change can affect, from the crate graph rather than a hand-kept list of crates.
 
 usage: affected.py < changed-files     (one repo-relative path per line)
-prints `execd=`, `sim=` and `clients=` lines, each `true` or `false`.
+prints `execd=`, `sim=`, `memory=`, `clients=` and `agent=` lines, each `true` or `false`.
 
 A job is affected by a change under any workspace crate it builds: the crates named below and every
 workspace crate they link (normal and build dependencies), or under one of the paths given beside
@@ -24,6 +24,9 @@ JOBS = {
         r"^crates/sandbox/|^crates/agent/src/exec_endpoint",
     ),
     "sim": (["beyond-execd", "beyond-execd-sim-run"], r"^$"),
+    # The memory limit: what execd's binary is built from, the script that measures it (under the crate) and
+    # how both are run.
+    "memory": (["beyond-execd"], r"^Cargo\.(toml|lock)$|^mise\.toml$"),
     # The harness, the drivers, execd behind them, the SDKs and their shared scenarios, and the
     # agent's reference implementation of the file helpers and its oracle.
     "clients": (
@@ -31,6 +34,8 @@ JOBS = {
         r"^sdk/|^mise\.toml$|^crates/agent/src/(exec_endpoint|tools/fs/|tools/exec\.rs)"
         r"|^crates/agent/tests/(sdk_conformance|shellfs_props_env/)",
     ),
+    # MCP Apps interop and MCP Events conformance run the real `agent serve`, so anything it links.
+    "agent": (["beyond-agent"], r"^mise\.toml$"),
 }
 # An edit to the jobs, or to this file, runs them.
 ALWAYS = r"^\.github/workflows/ci\.yml$|^\.github/scripts/affected\.py$"

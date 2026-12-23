@@ -488,6 +488,8 @@ mut_attach_ignores_removed = [] # an attach of a job taken after its lookup stre
 # Mutations of the `logs` op, used by the red runs of `tests/job_logs_op.rs` and `tests/logs_scope.rs`.
 mut_logs_search_outlives_caller = [] # a search whose caller left reads on and keeps its turn
 mut_logs_follower_counts = [] # a follower that has caught up stays counted in flight (L5)
+mut_logs_search_keeps_turn = [] # a search that cannot end at its budget keeps the turn (`tests/logs_search.rs`)
+mut_logs_stalled_reader_holds = [] # a reader that cannot send keeps the output it loaded (`tests/logs_memory.rs`)
 mut_tail_keeps_one_more = [
   "beyond-execd-jobs/mut_tail_keeps_one_more",
 ] # a tail of n answers n+1 lines (LG12)
@@ -569,6 +571,9 @@ mut_tail_stops_when_full = [
 mut_tail_start_past_oldest = [
   "beyond-execd-jobs/mut_tail_start_past_oldest",
 ] # a tail reads on from past its oldest line (LG19)
+mut_read_piece_whole = [
+  "beyond-execd-jobs/mut_read_piece_whole",
+] # every log read takes whole pieces (`tests/logs_memory.rs`)
 mut_read_holds_every_run = [
   "beyond-execd-jobs/mut_read_holds_every_run",
 ] # a read holds output of every run at once (LG20)

@@ -1,15 +1,17 @@
+use super::answer::Answer as _;
+use super::answer::Stream;
 use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
-use super::frames::{line_head, line_tail, write_line};
-use super::lines::{ERR, Ln, OUT, PART_MAX, STREAMS};
+use super::lines::{ERR, PART_MAX};
 use super::merge::Reader;
+use super::merge::Round;
 use super::order::ZERO;
 use super::select::Want;
 use super::*;
+use execd_jobs::logs::AnswerEnd;
 use std::collections::HashMap;
 
 use execd_jobs::logs::item_time;
-use serde::Serialize;
 
 fn ctx() -> Arc<Ctx> {
     let activity = Arc::new(tokio::sync::watch::Sender::new(0));
@@ -36,93 +38,6 @@ fn ctx() -> Arc<Ctx> {
         activity,
         sockets: Default::default(),
     })
-}
-
-/// The hand-written line frame is `serde_json`'s of the same members, byte for byte.
-#[test]
-fn a_line_frame_is_what_serde_writes() {
-    #[derive(Serialize)]
-    struct Frame<'a> {
-        r#type: &'a str,
-        t: &'a str,
-        job: &'a str,
-        run: u64,
-        stream: &'a str,
-        offset: u64,
-        line: &'a str,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        partial: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        mark: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        scope: Option<&'a str>,
-    }
-    let texts: [&[u8]; 10] = [
-        b"",
-        b"plain text 12345",
-        b"quote \" back \\ slash",
-        b"tab\tnl\nbell\x07 del\x7f",
-        "unicode \u{e9}\u{4e16}\u{1f600}".as_bytes(),
-        b"bad \xff\xfe utf8 \xc3",
-        &[b'x'; 31],
-        &[b'x'; 33],
-        b"0123456789012345678901234567890\"2",
-        b"0123456789012345678901234567890123456789012345678901234567890\"\x01\x1f\x08\x0c\r y",
-    ];
-    for text in texts {
-        for (partial, mark, scope) in [
-            (false, None, None),
-            (true, Some("m\"k"), Some("sc\"ope")),
-            (false, Some("m"), None),
-            (false, None, Some("s")),
-        ] {
-            for (name, run, st, offset) in [("web", 1, ERR, 0u64), ("a\"b\\c", 7, OUT, u64::MAX)] {
-                let l = Ln {
-                    stream: st,
-                    seen: false,
-                    start: offset,
-                    line: offset,
-                    said: None,
-                    ns: 0,
-                    partial,
-                    matched: false,
-                    cut: false,
-                    owed: 0,
-                    text: Bytes::copy_from_slice(text),
-                };
-                let t = times::rfc3339(1_700_000_000_123_456_789);
-                let mut got = Vec::new();
-                let tail = line_tail(mark, scope);
-                write_line(
-                    &mut got,
-                    &t,
-                    &line_head(name, run, STREAMS[st]),
-                    &l,
-                    Some(&tail),
-                );
-                let lossy = String::from_utf8_lossy(text);
-                let mut want = serde_json::to_vec(&Frame {
-                    r#type: "line",
-                    t: &t,
-                    job: name,
-                    run,
-                    stream: STREAMS[st],
-                    offset,
-                    line: &lossy,
-                    partial,
-                    mark,
-                    scope,
-                })
-                .unwrap();
-                want.push(b'\n');
-                assert_eq!(
-                    String::from_utf8_lossy(&got),
-                    String::from_utf8_lossy(&want)
-                );
-                assert_eq!(got, want);
-            }
-        }
-    }
 }
 
 fn named_job(mark: &str) -> Job {
@@ -214,7 +129,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
     };
     let mut r = Reader::new(ctx.clone(), Some("s".into()), want, None, None, cin);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
-    let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+    let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = run(&mut r, true, None, &mut sink).await;
     drop(sink);
     let frame = rx.recv().await.expect("a frame: the follow ended silently");
@@ -360,7 +275,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
     query.scope = Some("s".into());
     let mut r = open(ctx, query, false).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-    let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+    let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let collect = tokio::spawn(async move {
         let mut got = Vec::new();
         while let Some(chunk) = rx.recv().await {
@@ -779,7 +694,8 @@ async fn a_tail_lapped_by_its_job_says_the_gap() {
     }
     let base = locked(&cell).out_base;
     assert!(base > 6, "the ring did not lap the scan: base {base}");
-    let mut out = Vec::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
     let _ = r.round(&mut out).await;
     r.tail_done();
     let cursor = r.cursor();
@@ -859,7 +775,7 @@ async fn p1_a_follower_cut_twenty_times_misses_and_repeats_nothing() {
         };
         let mut r = open(&ctx, query, false).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
-        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
         let follower = tokio::spawn(async move {
             let _ = run(&mut r, true, None, &mut sink).await;
         });
@@ -1028,7 +944,7 @@ async fn p6_a_followed_range_ends_when_it_has_passed() {
         };
         let mut r = open(&ctx, query, false).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-        let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+        let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
         let follower = tokio::spawn(async move {
             let _ = run(&mut r, true, None, &mut sink).await;
         });
@@ -1241,7 +1157,7 @@ async fn tail_cost() {
             let start = std::time::Instant::now();
             let mut r = open(&ctx, query, false).unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-            let mut sink = Sink::new(tx, Duration::from_secs(60), None);
+            let mut sink = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
             let read = tokio::spawn(async move {
                 let mut n = 0;
                 while let Some(c) = rx.recv().await {
@@ -1300,4 +1216,228 @@ async fn tail_cost() {
             );
         }
     }
+}
+
+/// Each entry is written by hand as `serde_json` writes the struct of those members, byte for byte, in both
+/// orders.
+#[test]
+fn an_entry_is_what_serde_writes() {
+    let texts = [
+        "",
+        "plain text 12345",
+        "quote \" back \\ slash",
+        "tab\tnl\nbell\u{7} del\u{7f}\u{8}\u{c}\r\u{1}",
+        "unicode \u{e9}\u{4e16}\u{1f600}",
+        "0123456789012345678901234567890\"2",
+        "0123456789012345678901234567890123456789012345678901234567890\"\u{1f}",
+    ];
+    for text in texts {
+        let full = Entry {
+            kind: "line",
+            t: "2026-12-22T17:00:00.000000000Z",
+            job: text,
+            run: u64::MAX,
+            stream: Some("stderr"),
+            offset: Some(0),
+            level: Some(text),
+            message: Some(text),
+            matched: true,
+            context_cut: true,
+            unsearched: true,
+            line: Some(text.into()),
+            partial: true,
+            code: Some(-1),
+            signal: Some(i32::MAX),
+            bytes: Some(10),
+            mark: Some(text),
+            scope: Some(text),
+        };
+        let bare = Entry {
+            kind: "gap",
+            t: "2026-12-22T17:00:00.000000000Z",
+            job: text,
+            ..Entry::default()
+        };
+        for e in [full, bare] {
+            // A `Value` sorts its names: the document's order.
+            let mut document = Vec::new();
+            e.write(Order::Document, &mut document);
+            let value: Value = serde_json::from_slice(&document).unwrap();
+            assert_eq!(String::from_utf8_lossy(&document), value.to_string());
+            let mut stream = Vec::new();
+            e.write(Order::Stream, &mut stream);
+            assert_eq!(serde_json::from_slice::<Value>(&stream).unwrap(), value);
+            assert!(stream.starts_with(b"{\"type\":"));
+            assert_eq!(stream.len(), document.len());
+        }
+    }
+}
+
+/// A reader that lets go of everything it loaded after every batch, of a ring that has lapped, gives what one
+/// that never does gives: nothing lost, repeated or told twice.
+#[tokio::test]
+async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
+    let ctx = ctx();
+    let dir = tempfile::tempdir().unwrap();
+    for j in 0..3u64 {
+        let mut job = named_job(&format!("m{j}"));
+        job.name = Some(format!("j{j}"));
+        let ring = Ring::new(
+            128 * 1024,
+            dir.path().join(format!("j{j}")),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        for i in 0..4096u64 {
+            let at = job.output.try_lock().unwrap().ring.end();
+            let ns = 2_000_000_000 + (i * 3 + j) * 2_000_000;
+            job.output.try_lock().unwrap().times.record(at, ns);
+            // Some on stderr for one job; the others' stderr skips to the end.
+            job.push(format!("{j}-{i:068}\n").as_bytes(), j == 0 && i % 7 == 0);
+        }
+        assert!(job.out_base > 0);
+        locked(&ctx.jobs.map).insert(("s".into(), format!("j{j}")), Arc::new(Mutex::new(job)));
+    }
+    let want = ask(&ctx, crate::LogsQuery::default()).await.entries;
+    let query = crate::LogsQuery {
+        scope: Some("s".into()),
+        ..Default::default()
+    };
+    let mut r = open(&ctx, query, false).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+    let (mut got, mut batches) = (Vec::new(), 0);
+    loop {
+        let drained = matches!(r.round(&mut out).await, Round::Drained);
+        let _ = out.hand(false).await;
+        for line in rx.recv().await.unwrap().split(|&b| b == b'\n') {
+            if !line.is_empty() {
+                got.push(serde_json::from_slice::<Value>(line).unwrap());
+            }
+        }
+        if drained {
+            break;
+        }
+        r.let_go();
+        assert!(
+            !r.srcs
+                .iter()
+                .any(|s| { s.loaded() && s.gap_from.is_none() && s.gaps.is_empty() })
+        );
+        batches += 1;
+    }
+    assert!(batches > 5);
+    assert_eq!(ids(&got), ids(&want));
+    let gaps = |of: &[Value]| {
+        of.iter()
+            .filter(|e| e["type"] == "gap")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(gaps(&got), gaps(&want));
+}
+
+/// No byte is skipped without a gap (#885's promise), whatever is let go of and loaded again: a writer laps the
+/// ring while a reader with 4 KiB pieces lets go after every batch and now and then goes on from its cursor.
+/// Each line begins where the last ended, or a gap counts at least what lies between; none comes twice.
+#[tokio::test]
+async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
+    // Enough reads that each takes the least piece.
+    let _crowd: Vec<_> = (0..1000).map(|_| super::turn::Live::new()).collect();
+    let (mut gaps, mut overstated) = (0, 0);
+    for seed in 1..=60u64 {
+        let ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = named_job("m");
+        let ring = Ring::new(
+            192 * 1024,
+            dir.path().join("job"),
+            crate::ring::Layout::PerChunk,
+        );
+        job.output = Output::new(ring).shared();
+        (job.out_base, job.out_end) = (0, 0);
+        let cell: JobCell = Arc::new(Mutex::new(job));
+        locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+        let mut rng = Rng(seed);
+        let mut ns = 2_000_000_000u64;
+        let mut write = |rng: &mut Rng, most: u64| {
+            for _ in 0..rng.below(most) {
+                // Some lines longer than a part.
+                let len = match rng.below(40) {
+                    0 => 70_000 + rng.below(30_000),
+                    1..=4 => 1_000 + rng.below(8_000),
+                    _ => 1 + rng.below(200),
+                };
+                let mut j = locked(&cell);
+                let at = j.output.try_lock().unwrap().ring.end();
+                ns += 2_000_000;
+                j.output.try_lock().unwrap().times.record(at, ns);
+                j.push(format!("{}\n", "x".repeat(len as usize)).as_bytes(), false);
+            }
+        };
+        write(&mut rng, 400);
+        let query = |cursor: Option<String>| crate::LogsQuery {
+            scope: Some("s".into()),
+            cursor,
+            ..Default::default()
+        };
+        let mut r = open(&ctx, query(None), false).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let mut out = Stream::new(Sink::new(tx, Duration::from_secs(60), None));
+        let (mut got, mut rounds) = (Vec::new(), 0);
+        loop {
+            let round = r.round(&mut out).await;
+            r.cursor_frame(&mut out, false, AnswerEnd::Drained);
+            if out.held() > 0 {
+                let _ = out.hand(false).await;
+                for line in rx.recv().await.unwrap().split(|&b| b == b'\n') {
+                    if !line.is_empty() {
+                        got.push(serde_json::from_slice::<Value>(line).unwrap());
+                    }
+                }
+            }
+            let drained = matches!(round, Round::Drained);
+            rounds += 1;
+            if rounds < 40 {
+                let most = if rng.below(8) == 0 { 2_000 } else { 30 };
+                write(&mut rng, most);
+            } else if drained {
+                break;
+            }
+            r.let_go();
+            if drained || rng.below(4) == 0 {
+                // As a client does: the next answer goes on from the last cursor frame.
+                if let Some(cursor) = got.iter().rev().find_map(|f| f["cursor"].as_str()) {
+                    r = open(&ctx, query(Some(cursor.to_owned())), false).unwrap();
+                }
+            }
+        }
+        let (mut expected, mut told) = (0u64, 0u64);
+        for e in &got {
+            if e["type"] == "gap" {
+                told += e["bytes"].as_u64().expect("a gap's size");
+                gaps += 1;
+            } else if e["type"] == "line" {
+                let at = e["offset"].as_u64().unwrap();
+                assert!(
+                    at >= expected,
+                    "seed {seed}: {at} comes again, {expected} next"
+                );
+                assert!(
+                    at - expected <= told,
+                    "seed {seed}: {} bytes before {at} skipped, a gap told {told}",
+                    at - expected
+                );
+                overstated += u64::from(told > at - expected);
+                let part = e["partial"] == true;
+                expected = at + e["line"].as_str().unwrap().len() as u64 + u64::from(!part);
+                told = 0;
+            }
+        }
+        let end = locked(&cell).out_end;
+        assert_eq!(expected, end, "seed {seed}: the read stops short");
+    }
+    eprintln!("gaps {gaps}, told more than was lost {overstated}");
+    assert!(gaps > 100, "the ring was not lapped: {gaps}");
 }

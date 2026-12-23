@@ -1,6 +1,7 @@
 //! What commits an answer: the cursor and `before` of what was written, and when a search may end on them.
 
 use super::super::*;
+use super::answer::{Answer, Commit};
 use super::cursor::{CursorDoc, Left, Named, PlaceDoc, to_token, wire_key};
 use super::lines::{ERR, OUT};
 use super::merge::Reader;
@@ -134,7 +135,7 @@ impl Reader {
     }
 
     /// End a batch: the cursor frame that names what it gave, and whether the answer ends here with more to give.
-    pub(super) fn cursor_frame(&mut self, out: &mut Vec<u8>, always: bool, end: AnswerEnd) {
+    pub(super) fn cursor_frame<A: Answer>(&mut self, out: &mut A, always: bool, end: AnswerEnd) {
         if !self.dirty && !always {
             return;
         }
@@ -145,22 +146,13 @@ impl Reader {
 
     /// The frame that commits what came before it: the cursor (none for a page back that is whole), and once,
     /// what is older. `more`: the answer ends short of what there is to give.
-    pub(super) fn frame(&mut self, out: &mut Vec<u8>, cursor: Option<String>, end: AnswerEnd) {
-        let mut f = serde_json::Map::new();
-        if let Some(c) = cursor {
-            f.insert("cursor".into(), c.into());
-            if self.range_over {
-                f.insert("end".into(), true.into());
-            }
-        }
-        if let Some(b) = self.before.take() {
-            f.insert("before".into(), b.map_or(Value::Null, Value::from));
-        }
-        if std::mem::take(&mut self.more) | answer_more(end) {
-            f.insert("more".into(), true.into());
-        }
-        let _ = serde_json::to_writer(&mut *out, &f);
-        out.push(b'\n');
+    pub(super) fn frame<A: Answer>(&mut self, out: &mut A, cursor: Option<String>, end: AnswerEnd) {
+        out.commit(Commit {
+            before: self.before.take(),
+            end: cursor.is_some() && self.range_over,
+            cursor,
+            more: std::mem::take(&mut self.more) | answer_more(end),
+        });
     }
 
     /// Whether this answer of a search, its budget spent, ends here ([`search_stops`]).
@@ -175,6 +167,6 @@ impl Reader {
             .srcs
             .iter()
             .any(|s| s.after.is_some() && s.fin.is_none() && !s.dry && s.at > 0 && !s.fresh);
-        search_stops(true, progressed, self.cursor_doc().1, rescanning)
+        search_stops(self.spent(), progressed, self.cursor_doc().1, rescanning)
     }
 }
