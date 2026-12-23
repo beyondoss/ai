@@ -15,7 +15,7 @@
 //! CI runs fixed seeds and case counts. Locally: `DIFFERENTIAL_CASES=N`, `DIFFERENTIAL_SEED=S`,
 //! `DIFFERENTIAL_STEPS=N` (ops per sequence), `DIFFERENTIAL_BACKENDS=a,b` and
 //! `DIFFERENTIAL_DRIVERS=rust,ts` widen, move or narrow the search. `mise run test:differential`. The tests are `#[ignore]`d so the
-//! workspace test shards, which have no drivers built, leave them to the clients job, which runs them with
+//! workspace test shards, which have no drivers built, leave them to CI's differential job, which runs them with
 //! `--include-ignored`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
@@ -117,31 +117,31 @@ fn drive(backend: &str, default_cases: u64, seed: u64) {
 }
 
 #[test]
-#[ignore = "needs built drivers and execd; run by `mise run test:differential` (the clients job)"]
+#[ignore = "needs built drivers and execd; run by `mise run test:differential` (CI's differential job)"]
 fn local_plain() {
     drive("local-plain", 80, 0xd1ff_0001);
 }
 
 #[test]
-#[ignore = "needs built drivers and execd; run by `mise run test:differential` (the clients job)"]
+#[ignore = "needs built drivers and execd; run by `mise run test:differential` (CI's differential job)"]
 fn local_posix_grep() {
     drive("local-grep", 60, 0xd1ff_0003);
 }
 
 #[test]
-#[ignore = "needs built drivers and execd; run by `mise run test:differential` (the clients job)"]
+#[ignore = "needs built drivers and execd; run by `mise run test:differential` (CI's differential job)"]
 fn local_busybox_rungs() {
     drive("local-busybox-grep", 60, 0xd1ff_0004);
 }
 
 #[test]
-#[ignore = "needs built drivers and execd; run by `mise run test:differential` (the clients job)"]
+#[ignore = "needs built drivers and execd; run by `mise run test:differential` (CI's differential job)"]
 fn alpine() {
     drive("alpine", 40, 0xd1ff_0005);
 }
 
 #[test]
-#[ignore = "needs built drivers and execd; run by `mise run test:differential` (the clients job)"]
+#[ignore = "needs built drivers and execd; run by `mise run test:differential` (CI's differential job)"]
 fn debian_runas() {
     drive("debian-runas", 40, 0xd1ff_0006);
 }

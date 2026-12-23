@@ -31,7 +31,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
-use execd_jobs::keeper::{K, KAct, KEv, Shell, exit_status, start, step};
+use crate::decided::Decided;
+use execd_jobs::keeper::{K, KAct, KEv, Shell, exit_status, start};
 use execd_jobs::{
     Expected, KEEPER_VERSION, Keeper, Peer, PeerCred, Reply, Size, admit_peer, keeper_of,
 };
@@ -295,7 +296,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
         i32::try_from(std::os::unix::process::parent_id()).unwrap_or(0),
     )
     .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok());
-    let mut k = start(Size { cols, rows });
+    let mut k = Decided::new(start(Size { cols, rows }));
     let mut conn: Option<UnixStream> = None;
     let mut frames = Frames::default();
     let mut ready = false;
@@ -309,7 +310,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     macro_rules! event {
         ($ev:expr, $data:expr) => {{
             let ev: KEv = $ev;
-            let act: KAct = step(&mut k, ev);
+            let act: KAct = k.step(ev);
             if let Some(sz) = act.set_size {
                 let _ = set_size(&master, sz);
             }

@@ -1308,30 +1308,6 @@ async fn a_job_whose_leftover_closed_its_pipes_still_ends() {
     assert_no_panic(&e);
 }
 
-/// A job's tail goes to a hot lane only where the kernel says so, and keeps it as the kernel says: a
-/// source-text check (the shell is the tail's task and a thread, with no other seam). A tail is drained on the
-/// runtime only where no thread can be made, and by the retired path kept for its red run.
-#[test]
-fn production_takes_and_keeps_a_lane_only_as_the_kernel_says() {
-    let src = include_str!("../src/jobs.rs");
-    let prod = &src[..src.find("#[cfg(test)]").expect("test module")];
-    for needle in [
-        "kernel::tail::lane_take(attached, lanes, permit.is_some())",
-        "kernel::tail::lane_keep(attached)",
-    ] {
-        assert_eq!(
-            prod.matches(needle).count(),
-            1,
-            "{needle} is not the one decision"
-        );
-    }
-    assert_eq!(
-        prod.matches("self.drain_here(1)").count(),
-        2,
-        "another batch runs on the runtime"
-    );
-}
-
 /// [`send_raw_and_leave`] of an RPC.
 async fn send_and_leave(e: &Execd, body: &Value, when: impl Fn() -> bool) {
     let body = serde_json::to_vec(body).unwrap();
@@ -1431,6 +1407,34 @@ async fn a_job_operation_with_its_client_attached_is_one_request_in_flight() {
     until("the grace", || async { termed.exists() }).await;
     assert_eq!(retire_work(&e).await, 2, "the job and one kill");
     assert_eq!(killing.await.unwrap().status, 200);
+}
+
+/// The helper that does a file operation under `EXECD_RUN_AS` is counted apart from its request (RT5), so a
+/// client that leaves cannot make the server idle under it. `tests/rest_inflight_job.rs` has the other two paths.
+#[tokio::test]
+async fn a_run_as_write_whose_client_leaves_counts_until_it_lands() {
+    use tokio::io::AsyncWriteExt as _;
+    let points = Points::new();
+    points.hold("files.rename");
+    let e = Execd::start_as_root(&[("EXECD_RUN_AS", "nobody")], &[points.env()]);
+    let target = e.dir.path().join("delayed");
+    let put = format!(
+        "PUT /v1/files?path={} HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\ndone",
+        target.display()
+    );
+    let mut client = tokio::net::TcpStream::connect(addr(&e)).await.unwrap();
+    client.write_all(put.as_bytes()).await.unwrap();
+    points.reached("files.rename", 1).await;
+    assert_eq!(
+        retire_work(&e).await,
+        2,
+        "the request and, apart from it, its job"
+    );
+    drop(client);
+    until("the request to go", || async { retire_work(&e).await == 1 }).await;
+    assert!(!target.exists());
+    points.release("files.rename");
+    until("the write to land", || async { target.exists() }).await;
 }
 
 /// A held job still dies with its client, also one that leaves before the start has answered: the start runs on to

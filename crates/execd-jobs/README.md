@@ -209,12 +209,12 @@ What stays outside:
 - Accessors that only reshape a field (`State::kind`, `Named::as_str`) and the one-line `Table`
   methods that call the proven decisions.
 - That the shell calls the kernel for every decision, in the right order under the right lock: the
-  structure test (`tests/production.rs`) and the model.
+  integration tests (red under the `mut_*` features) and the model.
 - The fairness assumptions F1-F3 of L1 and L2: the environment delivers the events.
 - J11's ordering. The kernel proves the ledger (`Held`) and the check (`may_deliver`); that the reaper frees a number in the
   same exclusion in which it collects the last member, and that a signal checks and sends inside the exclusion that keeps the
   reaper out (`proc::sweep`, `proc::signal_job`), is the shell's: model-checked in `crates/execd/tests/os_model.rs` (the
   real `Held` and `may_deliver` against an OS actor: exits, reaper passes, foreign reuse of the number, a later job on it, a
-  decision delivered late) and pinned by its source-text check `production_signals_only_held_groups`. Not covered: a host
+  decision delivered late) and by `proc`'s own tests (a group that is not held is not signalled; one sender takes the exclusion as an argument). Not covered: a host
   without the subreaper (init reaps orphans outside the exclusion), and the supervisor's by-number observation of a group
   while a foreign group holds the number (it delays the end, never a signal).
