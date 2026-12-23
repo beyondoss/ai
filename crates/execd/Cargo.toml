@@ -571,7 +571,12 @@ mut_rmdir_on_caller = [] # a busy cgroup is waited for on the caller's thread, t
 mut_cgroup_left_for_good = [] # a cgroup that could not be removed is not tried again until a restart (`fence.rs`)
 mut_ledger_never_folds = [] # the log is never folded back into the table: it grows without bound
 mut_ledger_trusts_checksum = [] # a record is applied whether or not its checksum matches
-mut_ledger_ignores_base = [] # a log is applied to whatever table is there, not the one it names
+mut_ledger_ignores_base = [
+  "beyond-execd-jobs/mut_ledger_ignores_base",
+] # a log is applied to whatever table is there, not the one it names
+mut_ledger_reuses_table_number = [
+  "beyond-execd-jobs/mut_ledger_reuses_table_number",
+] # a whole write takes a number already used
 mut_ledger_appends_past_tail = [
   "beyond-execd-jobs/mut_ledger_appends_past_tail",
 ] # a log whose last record was cut short is appended to, not folded

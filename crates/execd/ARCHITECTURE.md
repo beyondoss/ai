@@ -724,7 +724,8 @@ Each of the three costs that scales with the table is answered here:
     `a_record_that_does_not_checksum_is_not_applied`). The load marks such a log for a fold, so the next write rewrites it rather
     than appending behind the fragment, where every later record would be unreadable.
   - **The fold is the old state or the new one, never a mix.** `execd-jobs.json` is written aside, synced, renamed, its
-    directory synced; then `execd-jobs.log` is replaced by a new one whose header names that file by length and checksum. A crash
+    directory synced; then `execd-jobs.log` is replaced by a new one whose header names that file by its number, length and checksum. The number is new at every
+    whole write, so a table that holds what an earlier one did (jobs added and then removed) is still another table. A crash
     between the two leaves the new table with a log that names the old one, and the log is dropped
     (`a_crash_between_the_fold_and_its_log_leaves_the_new_table`). The log in force therefore always names its table.
   - **The answer still implies the change is written.** The change's own record is written (and, for a keyed start's claim, the
@@ -742,7 +743,7 @@ Each of the three costs that scales with the table is answered here:
     appends to the log it read ("What a machine crash keeps"), which also repairs a torn tail
     (`a_record_cut_short_is_dropped_and_the_log_folded`).
   - **No version to serve.** A sandbox gets the binary it was built for, so the ledger owes no older execd anything and
-    there is no compatibility flag to keep. `execd-jobs.json` keeps the version-1 shape and the log names it by length and
+    there is no compatibility flag to keep. `execd-jobs.json` is the whole table and the log names it by number, length and
     checksum because those are the cheap whole-table form and the fold's identity check, not because a rollback reads them; the
     version markers stay as a diagnostic. What is mandatory is same-build recovery, and it is what the four guarantees above
     are: a restarted execd reads exactly what it wrote, a torn tail is dropped rather than resurrecting or losing a job, and a

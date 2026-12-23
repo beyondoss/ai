@@ -6,14 +6,14 @@
 //! (`jobs::recover`).
 //!
 //! **A file of the table, and a log of the changes since it.** `execd-jobs.json` is the table as one
-//! file: `{"version":VERSION,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
+//! file: `{"version":3,"table":N,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
 //! new one, never half of one. `execd-jobs.log` is what has happened to it since: one framed record per
 //! change of a job's life, each the job's whole row (or the fact that its row is gone), a length and a
 //! checksum in front of it so a record cut short by a crash is dropped instead of believed. A life
 //! change appends its record; nothing rewrites the table. The log is folded back into a new
 //! `execd-jobs.json` when it outgrows [`LOG_MIN`] or the size of the table it sits on, and its own
-//! header names the file it was written against by length and checksum, so a log of a compaction that
-//! did not finish is dropped rather than applied over a file it does not describe.
+//! header names the file it was written against by number, length and checksum, so a log of a compaction
+//! that did not finish is dropped rather than applied over a file it does not describe.
 //!
 //! Why: the file used to be replaced whole on **every** change of a job's life, 1.16 MB written per
 //! start→end→remove cycle at 1024 ended entries and 4.6 MB at the 4096 ceiling — 26/46/134 ms a cycle,
@@ -63,16 +63,16 @@ use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 
 /// The table, whole: the write every life change made before this crate appended, and still the form a
 /// fold, a retention sweep and a keyed start's claim leave behind. Its shape is the whole table because
-/// that is what a full write wants to be and what [`LOG`]'s header names by length and checksum — no
+/// that is what a full write wants to be and what [`LOG`]'s header names by number, length and checksum — no
 /// other execd reads it, since a sandbox gets the binary it was built for.
 const FILE: &str = "execd-jobs.json";
 /// The changes since [`FILE`], one framed record each.
 const LOG: &str = "execd-jobs.log";
 /// What a table that does not parse, and its log, are renamed with.
 const ASIDE: &str = ".unreadable";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 /// [`LOG`]'s own format: its header and its framing.
-const LOG_VERSION: u32 = 1;
+const LOG_VERSION: u32 = 2;
 /// The most a record may claim to be. A row of a full table is ~350 bytes and the longest argv is
 /// bounded; a longer length is a corrupt one, and the record is not read.
 const RECORD_MAX: u64 = 1 << 20;
@@ -240,6 +240,9 @@ pub(crate) enum Saved {
 #[derive(Serialize)]
 struct FileRef<'a> {
     version: u32,
+    /// Which table this is: every whole write takes the next number ([`persist::next_table`]), so no two are
+    /// the same bytes, whatever their rows.
+    table: u64,
     jobs: &'a [Entry],
     marks: Vec<MarkRow<'a>>,
 }
@@ -247,6 +250,7 @@ struct FileRef<'a> {
 #[derive(Deserialize)]
 struct File {
     version: u32,
+    table: u64,
     jobs: Vec<Entry>,
     /// Serde-default: a file written before the marks existed has none, and its rows' runs are the marks.
     #[serde(default)]
@@ -346,12 +350,14 @@ enum Record {
     Del { scope: String, id: String },
 }
 
-/// [`LOG`]'s header: which [`FILE`] its records belong to. A file is named by what it is (its length and
-/// its checksum), so a log written against a table that is no longer there — a compaction that renamed
-/// its file and crashed before its log — is a log of nothing, and is dropped.
+/// [`LOG`]'s header: which [`FILE`] its records belong to, by the table's number, length and checksum
+/// ([`persist::log_names`]), so a log written against a table that is no longer there — a fold that renamed
+/// its file and crashed before its log — is a log of nothing, and is dropped. The number is what tells two
+/// tables of the same rows apart: all jobs added and then removed is the table that was there before them.
 #[derive(Serialize, Deserialize)]
 struct Head {
     version: u32,
+    table: u64,
     len: u64,
     crc: u32,
 }
@@ -642,7 +648,11 @@ struct Log {
     base: HashMap<(String, String), Entry>,
     /// The bytes of records in the log.
     bytes: u64,
-    /// The length and checksum of the [`FILE`] the log on disk names.
+    /// The number, length and checksum of the [`FILE`] the log on disk names.
+    number: u64,
+    /// The greatest table number that may be on disk, in either file: taken before a fold writes anything, so
+    /// one that fails or is cut half way never has its number used again.
+    used: u64,
     len: u64,
     crc: u32,
     /// The bytes [`FILE`] takes: the log may grow to as much before it is folded.
@@ -664,6 +674,8 @@ impl Log {
             file: None,
             base: HashMap::new(),
             bytes: 0,
+            number: 0,
+            used: 0,
             len: 0,
             crc: 0,
             table: 0,
@@ -960,9 +972,12 @@ impl Ledger {
         let bytes = read(FILE)?.unwrap_or_default();
         known_version(&dir.join(FILE), &bytes, VERSION)?;
         let log = read(LOG)?;
+        let mut logged = 0;
         if let Some(head) = log.as_deref().and_then(|l| l.split(|&b| b == b'\n').next()) {
             known_version(&dir.join(LOG), head, LOG_VERSION)?;
+            logged = serde_json::from_slice::<Head>(head).map_or(0, |h| h.table);
         }
+        let mut number = 0;
         // A file that is absent or unreadable is not a table a log can sit on: the next write folds
         // instead. (A directory nothing has written yet takes its first change as a fold of a one-row
         // table, so from then on a log always sits on a file.)
@@ -971,6 +986,7 @@ impl Ledger {
         let mut saved = Marks::default();
         let rows = match serde_json::from_slice::<File>(&bytes) {
             Ok(f) if f.version == VERSION => {
+                number = f.table;
                 for m in &f.marks {
                     saved.raise(&m.scope, &m.name, m.run);
                 }
@@ -985,6 +1001,8 @@ impl Ledger {
         };
         saved.note(&rows);
         let mut st = Log {
+            number,
+            used: number.max(logged),
             len: bytes.len() as u64,
             crc: crc32(&bytes),
             table: bytes.len() as u64,
@@ -994,7 +1012,7 @@ impl Ledger {
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
         if let Some(raw) = log.filter(|_| !self.was_set_aside()) {
-            st.bytes = replay(&raw, (st.len, st.crc), &mut rows);
+            st.bytes = replay(&raw, (st.number, st.len, st.crc), &mut rows);
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
         // appending after the fragment would leave every later record unreadable behind it.
@@ -1055,26 +1073,33 @@ impl Ledger {
     /// file it was written against. The table's bytes are synced before the log's rename, so no crash
     /// leaves a log naming a file whose bytes are not on disk.
     fn fold(&self, dir: &Path, st: &mut Log, durable: bool, rows: &[Entry]) -> std::io::Result<()> {
+        // Nothing to write: the table on disk holds exactly these rows and the log holds nothing. (Never for a
+        // durable write: "the same rows as last time" is not "on disk".) The marks only rise from rows, so the
+        // same rows are the same marks.
+        let same = rows.len() == st.base.len()
+            && rows
+                .iter()
+                .all(|e| st.base.get(&(e.scope.clone(), e.id.clone())) == Some(e));
+        if !durable && !st.repair && st.bytes == 0 && same {
+            return Ok(());
+        }
+        let number = persist::next_table(st.used);
+        st.used = number;
         let bytes = serde_json::to_vec(&FileRef {
             version: VERSION,
+            table: number,
             jobs: rows,
             marks: st.marks.rows(),
         })
         .map_err(std::io::Error::other)?;
         let crc = crc32(&bytes);
-        // Nothing to write: the file holds exactly these bytes and the log holds nothing, so the pair on
-        // disk is the state that was just read — a restart that adopted nothing new, on a clean log. (Never
-        // for a durable write: "the same bytes as last time" is not "on disk".)
-        if !durable && !st.repair && st.bytes == 0 && st.len == bytes.len() as u64 && st.crc == crc
-        {
-            return Ok(());
-        }
         // The table's bytes are on disk before the log that names them.
         replace(dir, FILE, &bytes, true, durable)?;
         // The one window the pair is not written as one step: the table is renamed, its log is not.
         fault::point_blocking(At::LedgerFolding, Who::Path(dir));
         st.file = None;
         st.bytes = 0;
+        st.number = number;
         st.len = bytes.len() as u64;
         st.crc = crc;
         st.table = st.len;
@@ -1083,7 +1108,7 @@ impl Ledger {
             .iter()
             .map(|e| ((e.scope.clone(), e.id.clone()), e.clone()))
             .collect();
-        replace(dir, LOG, &header(st.len, crc)?, durable, durable)?;
+        replace(dir, LOG, &header(number, st.len, crc)?, durable, durable)?;
         self.syncs.renamed.store(true, Ordering::Release);
         self.syncs.unwritten.store(false, Ordering::Release);
         Ok(())
@@ -1155,7 +1180,7 @@ impl Rows {
 /// limit counts). Everything from the first record that does not hold together — a length that runs
 /// past the end, a checksum that does not match, bytes that are not a record — is left alone, and
 /// `rows.repair` says so, so the next write folds instead of appending past it.
-fn replay(raw: &[u8], (len, crc): (u64, u32), rows: &mut Rows) -> u64 {
+fn replay(raw: &[u8], (number, len, crc): (u64, u64, u32), rows: &mut Rows) -> u64 {
     let Some(nl) = raw.iter().position(|&b| b == b'\n') else {
         // No header: a log that cannot be read at all (an empty file is one that was made and never
         // used, which is not a repair).
@@ -1165,8 +1190,7 @@ fn replay(raw: &[u8], (len, crc): (u64, u32), rows: &mut Rows) -> u64 {
     match serde_json::from_slice::<Head>(&raw[..nl]) {
         Ok(h)
             if h.version == LOG_VERSION
-                && (cfg!(feature = "mut_ledger_ignores_base")
-                    || (h.len == len && h.crc == crc)) => {}
+                && persist::log_names(h.table, h.len, h.crc, number, len, crc) => {}
         _ => {
             // A log of another file: a fold renamed its file and died before its log, so its records
             // are in that file already and dropping them costs nothing.
@@ -1219,11 +1243,12 @@ fn frame(buf: &mut Vec<u8>, r: &Record) -> Result<(), ()> {
     Ok(())
 }
 
-/// [`LOG`]'s header: the file its records belong to, named by length and checksum, and a newline so the
+/// [`LOG`]'s header: the file its records belong to, named by number, length and checksum, and a newline so the
 /// records read on from it.
-fn header(len: u64, crc: u32) -> std::io::Result<Vec<u8>> {
+fn header(table: u64, len: u64, crc: u32) -> std::io::Result<Vec<u8>> {
     let mut head = serde_json::to_vec(&Head {
         version: LOG_VERSION,
+        table,
         len,
         crc,
     })
@@ -1241,7 +1266,7 @@ fn append(dir: &Path, st: &mut Log, buf: &[u8]) -> std::io::Result<bool> {
         // A log that is not there is made, header first: a state directory nothing has written yet
         // (a first job, or one that ran with `append` off) gets its log at its first change.
         if !dir.join(LOG).exists() {
-            replace(dir, LOG, &header(st.len, st.crc)?, false, false)?;
+            replace(dir, LOG, &header(st.number, st.len, st.crc)?, false, false)?;
             made = true;
         }
         let opened = fs::OpenOptions::new()
@@ -1349,6 +1374,43 @@ mod tests {
             "seen": 0, "started": 0,
         }))
         .unwrap()
+    }
+
+    /// A fold cut between its two renames leaves the new table with the old log. With the rows added and
+    /// then removed, the new table holds what the old one did; its number is what drops the log. Red under
+    /// `mut_ledger_reuses_table_number`.
+    #[test]
+    fn a_removed_row_stays_removed_when_its_fold_is_cut_between_the_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.save_whole(Vec::new);
+        assert!(ledger.save(|| vec![row("a")]));
+        let log = fs::read(dir.path().join(LOG)).unwrap();
+        ledger.save_whole(Vec::new);
+        fs::write(dir.path().join(LOG), &log).unwrap();
+        assert!(Ledger::at(dir.path()).load().unwrap().is_empty());
+    }
+
+    /// A number taken is never taken again: not by the execd that reads the files a half write left.
+    #[test]
+    fn a_table_number_is_never_used_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path());
+        ledger.save_whole(|| vec![row("a")]);
+        let number = |name: &str| {
+            let raw = fs::read(dir.path().join(name)).unwrap();
+            let line = raw.split(|&b| b == b'\n').next().unwrap();
+            serde_json::from_slice::<serde_json::Value>(line).unwrap()["table"]
+                .as_u64()
+                .unwrap()
+        };
+        // The log names a later table than the one there: the table's write was lost, the log's was not.
+        fs::write(dir.path().join(LOG), header(9, 0, 0).unwrap()).unwrap();
+        let next = Ledger::at(dir.path());
+        assert_eq!(next.load().unwrap().len(), 1);
+        next.save_whole(Vec::new);
+        assert_eq!(number(FILE), 10);
+        assert_eq!(number(LOG), 10);
     }
 
     /// A stop that ended every job leaves the ledger empty, and a save already on its way (a job's end
