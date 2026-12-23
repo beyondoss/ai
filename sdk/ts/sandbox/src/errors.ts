@@ -81,6 +81,16 @@ export class EndpointError extends SandboxError {
   }
 }
 
+/**
+ * Other log searches held the sandbox's one search turn for longer than `busyTimeoutMs` (they run one at a
+ * time). Nothing was lost: read again, from `logs.cursor` when there is one.
+ */
+export class SearchBusyError extends EndpointError {
+  constructor(detail: string, options?: { cause?: unknown }) {
+    super(detail, 503, options);
+  }
+}
+
 /** The endpoint lacks the capability (it does not stream; it has no jobs). */
 export class NotOfferedError extends SandboxError {
   constructor(detail: string, options?: { cause?: unknown }) {

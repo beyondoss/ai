@@ -166,4 +166,29 @@ d("logs against a loopback execd", () => {
       true,
     );
   });
+
+  // Full logs: three programs, each near all execd keeps of one. A search of them takes many turns, so
+  // with eight at once most are told `search_busy`.
+  it(
+    "eight searches at once over full logs all end with the full result",
+    async () => {
+      const sb = await connect();
+      await Promise.all(
+        [0, 1, 2].map(() => run(sb, rows(35_000, 200, 1_000))),
+      );
+      const search = async (options: object) =>
+        numbers(await collect(sb.logs({ query: "HIT", ...options }))).sort((
+          a,
+          b,
+        ) => a - b);
+      const want = upTo(0, 35).flatMap((i) => Array(3).fill(500 + 1_000 * i));
+      const got = await Promise.all(
+        upTo(0, 8).map((i) =>
+          search(i % 2 ? { tail: 1_000 } : { since: "1h" })
+        ),
+      );
+      for (const each of got) expect(each).toEqual(want);
+    },
+    300_000,
+  );
 });

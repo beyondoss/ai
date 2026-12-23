@@ -9,6 +9,7 @@ import {
   InvalidRequestError,
   NotOfferedError,
   Sandbox,
+  SearchBusyError,
   TransportError,
 } from "../src/index.js";
 import type { LogEntry, Logs, LogsOptions } from "../src/index.js";
@@ -37,7 +38,9 @@ interface Conn {
   status?: number;
   retryAfter?: number;
   error?: unknown;
-  /** Beside the error. */
+  /** `skipped_long_lines` on the answer. */
+  skipped?: number;
+  /** Beside the error, or a refusal's code. */
   code?: string | undefined;
   /** The range is over: the last cursor frame says so, and the body ends. */
   over?: boolean;
@@ -72,7 +75,7 @@ async function server(
     if (conn.status !== undefined) {
       return fail(
         conn.status,
-        conn.status === 409 ? "conflict" : "busy",
+        conn.code ?? (conn.status === 409 ? "conflict" : "busy"),
         conn.retryAfter ? { "retry-after": String(conn.retryAfter) } : {},
       );
     }
@@ -93,7 +96,12 @@ async function server(
         const to = Math.min(at + batch, log.length);
         for (const e of log.slice(at, to)) body += `${JSON.stringify(e)}\n`;
         at = to;
-        body += `${JSON.stringify({ cursor: cursorOf(at, query) })}\n`;
+        body += `${
+          JSON.stringify({
+            cursor: cursorOf(at, query),
+            ...(at >= log.length && { skipped_long_lines: conn.skipped }),
+          })
+        }\n`;
       }
       if (conn.over) {
         body += `${
@@ -137,6 +145,7 @@ async function server(
       cursor: before === null ? cursorOf(to, query) : null,
       before: from > 0 ? String(from) : null,
       more,
+      skipped_long_lines: conn.skipped,
     }));
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -331,6 +340,39 @@ describe("logs with follow", () => {
     ]);
     expect(offsets(await all(busy.sandbox.logs(follow)))).toEqual(range(0, 4));
     expect(busy.seen).toHaveLength(2);
+  });
+
+  it("a busy search is waited for, and after `busyTimeoutMs` thrown as its own error", async () => {
+    const once = await server(lines(0, 2), [{
+      status: 503,
+      code: "search_busy",
+      retryAfter: 1,
+    }]);
+    expect(offsets(await all(once.sandbox.logs()))).toEqual(range(0, 2));
+    expect(once.seen).toHaveLength(2);
+    for (const options of [{}, follow]) {
+      const s = await server(lines(0, 2), [{
+        status: 503,
+        code: "search_busy",
+        retryAfter: 1,
+      }]);
+      const logs = s.sandbox.logs({ ...options, busyTimeoutMs: 500 });
+      expect(await failure(all(logs))).toBeInstanceOf(SearchBusyError);
+      expect(s.seen).toHaveLength(1);
+    }
+  });
+
+  it("counts the lines a search left out for their size", async () => {
+    const s = await server(lines(0, 2), [{ skipped: 3 }, {
+      skipped: 2,
+      over: true,
+    }]);
+    const paged = s.sandbox.logs();
+    await all(paged);
+    expect(paged.skippedLongLines).toBe(3);
+    const followed = s.sandbox.logs(follow);
+    await all(followed);
+    expect(followed.skippedLongLines).toBe(2);
   });
 
   it("a `409` on a reconnect is raised, never hidden by starting over", async () => {

@@ -17,6 +17,7 @@ import {
   NotOfferedError,
   ProtocolError,
   SandboxError,
+  SearchBusyError,
   TimeoutError,
   TooLargeError,
   TransportError,
@@ -78,6 +79,10 @@ export interface LogsOptions {
   query?: string;
   /** Only this program, or these. */
   job?: string | string[];
+  /** Only this run of the name ({@link LogEntry.run}). */
+  run?: number;
+  /** Only this stream's lines. Default both. */
+  stream?: "stdout" | "stderr" | "both";
   /** `"10m"`, `"2h"`, an RFC 3339 time or a `Date`. Included. */
   since?: string | Date;
   /** As `since`. Not included. A `follow` ends once it has passed. */
@@ -96,6 +101,11 @@ export interface LogsOptions {
   cursor?: string;
   /** The page before an earlier read's {@link Logs.before}. */
   before?: string;
+  /**
+   * How long to wait while other searches hold the sandbox's search turn before throwing `SearchBusyError`.
+   * Counted from the first busy answer, and again after each answer that gets through. Default 30 000.
+   */
+  busyTimeoutMs?: number;
   /** Stops the read. A `follow` loop then ends; any other read throws, since it is not complete. */
   signal?: AbortSignal;
   /** Called at each failed attempt to reopen a `follow` stream. It keeps trying until you stop it. */
@@ -111,6 +121,7 @@ const DEFAULT_TAIL = 100;
  * read newest first and given oldest first. One answer is at most about 1 MiB.
  */
 const HELD_MAX = 4 * 1024 * 1024;
+const BUSY_TIMEOUT_MS = 30_000;
 const BACKOFF_FIRST_MS = 100;
 const BACKOFF_MAX_MS = 5_000;
 
@@ -127,6 +138,8 @@ export class Logs implements AsyncIterable<LogEntry> {
   before: string | undefined;
   /** A `tail` that holds fewer lines than asked because what it may hold was reached; `before` goes on. */
   truncated = false;
+  /** Lines over 1 MiB that a `query` left out, unsearched, in what has been read so far. */
+  skippedLongLines = 0;
   readonly #entries: AsyncGenerator<LogEntry, void, void>;
 
   constructor(
@@ -161,7 +174,12 @@ export class Logs implements AsyncIterable<LogEntry> {
     put(q, "before", o.before);
     put(q, "tail", o.tail);
     put(q, "limit", pageLimit(remaining));
-    let page = await fetchPage(transport, q, o);
+    const fetch = async (q: URLSearchParams): Promise<Page> => {
+      const page = await fetchPage(transport, q, o);
+      this.skippedLongLines += page.skipped;
+      return page;
+    };
+    let page = await fetch(q);
     this.before = page.before;
 
     if (newest) {
@@ -184,7 +202,7 @@ export class Logs implements AsyncIterable<LogEntry> {
           while (rest.more && rest.cursor !== undefined && held <= HELD_MAX) {
             q = new URLSearchParams(filters);
             put(q, "cursor", rest.cursor);
-            const next = await fetchPage(transport, q, o);
+            const next = await fetch(q);
             if (next.entries.length === 0 && next.cursor === rest.cursor) {
               throw noProgress();
             }
@@ -204,7 +222,7 @@ export class Logs implements AsyncIterable<LogEntry> {
         q = new URLSearchParams(filters);
         put(q, "before", before);
         put(q, "tail", want - got);
-        page = await fetchPage(transport, q, o);
+        page = await fetch(q);
         paged = true;
         if (page.more && page.entries.length === 0 && page.before === before) {
           throw noProgress();
@@ -237,7 +255,7 @@ export class Logs implements AsyncIterable<LogEntry> {
       q = new URLSearchParams(filters);
       put(q, "cursor", this.cursor);
       put(q, "limit", pageLimit(remaining));
-      page = await fetchPage(transport, q, o);
+      page = await fetch(q);
       this.before = page.before;
     }
   }
@@ -258,6 +276,7 @@ export class Logs implements AsyncIterable<LogEntry> {
     let connected = false;
     let attempts = 0;
     let since = 0;
+    const busy = new Busy(o);
     for (;;) {
       const q = new URLSearchParams(filters);
       if (resume === undefined) {
@@ -270,14 +289,20 @@ export class Logs implements AsyncIterable<LogEntry> {
 
       let opened: JobOpened | undefined;
       let retryAfterS = 0;
+      let turnLost: { retryAfterS: number; why: string } | undefined;
       try {
         opened = await openLogs(transport, q, true, o.signal);
         if (opened.status >= 300) {
-          const retry = k.classify("other", opened.status).t === "retry";
-          if (!connected || !retry) {
-            throw refused(opened, await bodyOf(opened), connected, o.query);
+          const body = await bodyOf(opened);
+          if (isSearchBusy(opened.status, body)) {
+            turnLost = { retryAfterS: opened.retryAfterS, why: text(body) };
+          } else {
+            const retry = k.classify("other", opened.status).t === "retry";
+            if (!connected || !retry) {
+              throw refused(opened, body, connected, o.query);
+            }
+            retryAfterS = opened.retryAfterS;
           }
-          retryAfterS = opened.retryAfterS;
         } else {
           connected = true;
           let pending: LogEntry[] = [];
@@ -285,8 +310,11 @@ export class Logs implements AsyncIterable<LogEntry> {
           for await (const line of opened.lines) {
             const f = frameOf(line);
             attempts = 0;
-            // Another search held the turn too long: a dropped stream, to be opened again.
-            if (f.error !== undefined && f.code === "search_busy") break;
+            // Another search held the turn too long: wait, and open again.
+            if (f.error !== undefined && f.code === "search_busy") {
+              turnLost = { retryAfterS: 0, why: String(f.error) };
+              break;
+            }
             if (f.error !== undefined) throw stopped(f.error, f.code);
             if (f.entry !== undefined) {
               held += line.length;
@@ -299,6 +327,8 @@ export class Logs implements AsyncIterable<LogEntry> {
               continue;
             }
             if (f.cursor === undefined) continue; // a heartbeat
+            busy.through();
+            this.skippedLongLines += f.skipped ?? 0;
             this.before = f.before ?? this.before;
             if (f.more) this.truncated = true;
             for (const [i, e] of pending.entries()) {
@@ -327,6 +357,11 @@ export class Logs implements AsyncIterable<LogEntry> {
         opened?.close();
       }
       if (o.signal?.aborted) return;
+      if (turnLost !== undefined) {
+        await busy.wait(turnLost);
+        if (o.signal?.aborted) return;
+        continue;
+      }
       // The stream ended without saying so: it was dropped, and is opened again.
       if (attempts === 0) since = Date.now();
       attempts++;
@@ -351,6 +386,8 @@ function filtersOf(scope: string, o: LogsOptions): URLSearchParams {
   for (const j of typeof o.job === "string" ? [o.job] : o.job ?? []) {
     q.append("job", j);
   }
+  put(q, "run", o.run);
+  put(q, "stream", o.stream);
   put(q, "query", o.query);
   put(q, "since", o.since instanceof Date ? o.since.toISOString() : o.since);
   put(q, "until", o.until instanceof Date ? o.until.toISOString() : o.until);
@@ -418,12 +455,52 @@ async function bodyOf(opened: JobOpened): Promise<Uint8Array> {
   return concat(parts);
 }
 
+/** The waits for the sandbox's search turn since an answer last got through. */
+class Busy {
+  #since: number | undefined;
+
+  readonly #o: LogsOptions;
+
+  constructor(o: LogsOptions) {
+    this.#o = o;
+  }
+
+  through(): void {
+    this.#since = undefined;
+  }
+
+  /** Waits as `Retry-After` says (a second without one) and up to a quarter more, or throws once it is too long. */
+  async wait(said: { retryAfterS: number; why: string }): Promise<void> {
+    const now = Date.now();
+    this.#since ??= now;
+    const ms = (said.retryAfterS || 1) * 1000 * (1 + Math.random() / 4);
+    const limit = this.#o.busyTimeoutMs ?? BUSY_TIMEOUT_MS;
+    if (now + ms - this.#since > limit) {
+      throw new SearchBusyError(
+        `the sandbox was busy with other log searches for ${limit} ms: ${said.why}`,
+      );
+    }
+    await pause(ms, this.#o.signal);
+  }
+}
+
+/** A `503` that says other searches held the turn: not a failure, only a wait. */
+function isSearchBusy(status: number, body: Uint8Array): boolean {
+  if (status !== 503) return false;
+  try {
+    return errorParts(json(body).error).code === "search_busy";
+  } catch {
+    return false;
+  }
+}
+
 interface Page {
   entries: LogEntry[];
   cursor: string | undefined;
   before: string | undefined;
   more: boolean;
   size: number;
+  skipped: number;
 }
 
 async function fetchPage(
@@ -431,25 +508,42 @@ async function fetchPage(
   q: URLSearchParams,
   o: LogsOptions,
 ): Promise<Page> {
-  const opened = await openLogs(transport, q, false, o.signal);
-  try {
-    const body = await bodyOf(opened);
-    if (opened.status >= 300) throw refused(opened, body, false, o.query);
-    const v = json(body);
-    if (!Array.isArray(v.entries) || typeof v.more !== "boolean") {
-      throw new ProtocolError("unreadable logs answer: no `entries` or `more`");
+  const busy = new Busy(o);
+  for (;;) {
+    const opened = await openLogs(transport, q, false, o.signal);
+    try {
+      const body = await bodyOf(opened);
+      if (isSearchBusy(opened.status, body)) {
+        await busy.wait({
+          retryAfterS: opened.retryAfterS,
+          why: text(body),
+        });
+        continue;
+      }
+      return pageOf(opened, body, o);
+    } finally {
+      opened.close();
     }
-    return {
-      entries: v.entries.map(entryOf),
-      cursor: optional(v.cursor),
-      before: optional(v.before),
-      more: v.more,
-      size: body.length,
-    };
-  } finally {
-    opened.close();
   }
 }
+
+function pageOf(opened: JobOpened, body: Uint8Array, o: LogsOptions): Page {
+  if (opened.status >= 300) throw refused(opened, body, false, o.query);
+  const v = json(body);
+  if (!Array.isArray(v.entries) || typeof v.more !== "boolean") {
+    throw new ProtocolError("unreadable logs answer: no `entries` or `more`");
+  }
+  return {
+    entries: v.entries.map(entryOf),
+    cursor: optional(v.cursor),
+    before: optional(v.before),
+    more: v.more,
+    size: body.length,
+    skipped: count(v.skipped_long_lines),
+  };
+}
+
+const count = (v: unknown): number => (typeof v === "number" ? v : 0);
 
 const optional = (v: unknown): string | undefined =>
   typeof v === "string" ? v : undefined;
@@ -496,6 +590,7 @@ interface LogFrame {
   more?: boolean;
   end?: boolean;
   error?: unknown;
+  skipped?: number;
   /** The error frame's, beside it. */
   code?: unknown;
 }
@@ -510,6 +605,7 @@ function frameOf(line: Uint8Array): LogFrame {
     before: optional(v.before),
     more: v.more === true,
     end: v.end === true,
+    skipped: count(v.skipped_long_lines),
   };
 }
 

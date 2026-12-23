@@ -94,6 +94,11 @@ class EndpointError(SandboxError):
     kind = "endpoint"
 
 
+class SearchBusyError(EndpointError):
+    """Other log searches held the sandbox's one search turn for longer than ``busy_timeout_ms`` (they run one at a
+    time). Nothing was lost: read again, from ``cursor`` when there is one."""
+
+
 class NotOfferedError(SandboxError):
     """The endpoint or transport lacks the capability (no stream, no jobs, …)."""
 

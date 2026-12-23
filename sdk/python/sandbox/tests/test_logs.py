@@ -32,6 +32,7 @@ from beyond_sandbox import (
     LogReconnecting,
     NotOfferedError,
     Sandbox,
+    SearchBusyError,
     TransportError,
 )
 
@@ -53,8 +54,10 @@ class Conn:
     end: bool = False
     status: int | None = None
     error: object = None
-    #: Beside the error.
+    #: Beside the error, or a refusal's code.
     code: str | None = None
+    #: ``skipped_long_lines`` on the answer.
+    skipped: int = 0
     #: The range is over: the last cursor frame says so, and the body ends.
     over: bool = False
 
@@ -126,7 +129,7 @@ class Server:
         if url.path != "/v1/logs":
             return fail(404, "not_found")
         if conn.status is not None:
-            return fail(conn.status, "conflict" if conn.status == 409 else "busy")
+            return fail(conn.status, conn.code or ("conflict" if conn.status == 409 else "busy"))
         query = f"{one('query') or ''}.{'+'.join(q.get('job', []))}"
         at = 0
         if (cursor := one("cursor")) is not None:
@@ -139,6 +142,13 @@ class Server:
             if tail is not None:
                 at = max(0, size - int(tail))
             body = frames(self.entries, at, query)
+            if conn.skipped:
+                body += (
+                    json.dumps(
+                        {"cursor": cursor_of(size, query), "skipped_long_lines": conn.skipped}
+                    )
+                    + "\n"
+                )
             if conn.over:
                 body += json.dumps({"cursor": cursor_of(size, query), "end": True}) + "\n"
             if conn.error is not None:
@@ -169,6 +179,7 @@ class Server:
             "cursor": cursor_of(to, query) if before is None else None,
             "before": str(start) if start > 0 else None,
             "more": more,
+            "skipped_long_lines": conn.skipped,
         }
         send(200, "application/json", json.dumps(page))
 
@@ -324,6 +335,27 @@ def test_a_search_that_lost_its_turn_is_read_again(serve: Serve) -> None:
     sb, s = serve(4, Conn(error="busy", code="search_busy"), Conn(over=True))
     assert offsets(list(sb.logs(follow=True))) == list(range(4))
     assert len(s.seen) == 2
+
+
+def test_a_busy_search_is_waited_for_then_raised_as_its_own_error(serve: Serve) -> None:
+    busy = Conn(status=503, code="search_busy")
+    sb, s = serve(2, busy)
+    assert offsets(list(sb.logs())) == list(range(2)) and len(s.seen) == 2
+    for follow in (False, True):
+        sb, s = serve(2, busy)
+        with pytest.raises(SearchBusyError):
+            list(sb.logs(follow=follow, busy_timeout_ms=500))
+        assert len(s.seen) == 1
+
+
+def test_counts_the_lines_a_search_left_out_for_their_size(serve: Serve) -> None:
+    sb, _ = serve(2, Conn(skipped=3), Conn(skipped=2, over=True))
+    paged = sb.logs()
+    list(paged)
+    assert paged.skipped_long_lines == 3
+    followed = sb.logs(follow=True)
+    list(followed)
+    assert followed.skipped_long_lines == 2
 
 
 def test_a_409_on_a_reconnect_is_raised(serve: Serve) -> None:

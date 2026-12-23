@@ -28,6 +28,7 @@ from .errors import (
     NotOfferedError,
     ProtocolError,
     SandboxError,
+    SearchBusyError,
     TimeoutError,
     TooLargeError,
     TransportError,
@@ -41,6 +42,7 @@ DEFAULT_TAIL = 100
 #: The most entry text held before it is handed over: one batch of a stream, or the pages of one ``tail``, which are
 #: read newest first and given oldest first. One answer is at most about 1 MiB.
 HELD_MAX = 4 * 1024 * 1024
+BUSY_TIMEOUT_MS = 30_000
 _BACKOFF_FIRST_MS = 100
 _BACKOFF_MAX_MS = 5_000
 
@@ -54,6 +56,8 @@ class Query:
     scope: str
     query: str | None = None
     job: str | Sequence[str] | None = None
+    run: int | None = None
+    stream: str | None = None
     since: str | dt.datetime | None = None
     until: str | dt.datetime | None = None
     tail: int | None = None
@@ -64,6 +68,7 @@ class Query:
     cursor: str | None = None
     before: str | None = None
     on_reconnecting: Any = None
+    busy_timeout_ms: int = BUSY_TIMEOUT_MS
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +79,7 @@ class _Item:
     cursor: str | None = None
     before: str | None = None
     truncated: bool = False
+    skipped: int = 0
 
 
 def _time(name: str, value: str | dt.datetime | None) -> str | None:
@@ -93,6 +99,8 @@ def _filters(q: Query) -> Params:
     jobs = [q.job] if isinstance(q.job, str) else list(q.job or ())
     out += [("job", j) for j in jobs]
     return out + _params(
+        ("run", q.run),
+        ("stream", q.stream),
         ("query", q.query),
         ("since", _time("since", q.since)),
         ("until", _time("until", q.until)),
@@ -217,19 +225,70 @@ class _Page:
     before: str | None
     more: bool
     size: int
+    skipped: int
 
 
-def _fetch(params: Params) -> Generator[Any, Any, _Page]:
-    opened = yield OpenLogs(params, follow=False)
-    body = yield from _lines()
-    yield Release()
+class _Busy:
+    """The waits for the sandbox's search turn since an answer last got through."""
+
+    def __init__(self, limit_ms: int) -> None:
+        self.limit_ms = limit_ms
+        self.since: int | None = None
+
+    def through(self) -> None:
+        self.since = None
+
+    def wait(self, retry_after_s: int, why: str) -> Sleep:
+        """As ``Retry-After`` says (a second without one) and up to a quarter more, or raises once it is too long."""
+        now = K.now_ms()
+        if self.since is None:
+            self.since = now
+        ms = (retry_after_s or 1) * (1000 + K.draw() % 251)
+        if now + ms - self.since > self.limit_ms:
+            raise SearchBusyError(
+                f"the sandbox was busy with other log searches for {self.limit_ms} ms: {why}",
+                status=503,
+            )
+        return Sleep(now + ms)
+
+
+def _search_busy(status: int, body: bytes) -> bool:
+    """A ``503`` that says other searches held the turn: not a failure, only a wait."""
+    if status != 503:
+        return False
+    try:
+        return _error_parts(_object(body).get("error"))[0] == "search_busy"
+    except ProtocolError:
+        return False
+
+
+def _fetch(params: Params, busy_ms: int) -> Generator[Any, Any, _Page]:
+    busy = _Busy(busy_ms)
+    while True:
+        opened = yield OpenLogs(params, follow=False)
+        body = yield from _lines()
+        yield Release()
+        if not _search_busy(opened.status, body):
+            break
+        yield busy.wait(opened.retry_after_s, body.decode("utf-8", "replace"))
     if opened.status >= 300:
         raise _refused(opened.status, body, False)
     v = _object(body)
     entries, more = v.get("entries"), v.get("more")
     if not isinstance(entries, list) or not isinstance(more, bool):
         raise ProtocolError("unreadable logs answer: no `entries` or `more`")
-    return _Page([_entry(e) for e in entries], v.get("cursor"), v.get("before"), more, len(body))
+    return _Page(
+        [_entry(e) for e in entries],
+        v.get("cursor"),
+        v.get("before"),
+        more,
+        len(body),
+        _count(v.get("skipped_long_lines")),
+    )
+
+
+def _count(v: object) -> int:
+    return v if isinstance(v, int) else 0
 
 
 def _no_progress() -> ProtocolError:
@@ -239,12 +298,17 @@ def _no_progress() -> ProtocolError:
 
 
 def _give(
-    entries: list[LogEntry], cursor: str | None, before: str | None, truncated: bool = False
+    entries: list[LogEntry],
+    cursor: str | None,
+    before: str | None,
+    truncated: bool = False,
+    skipped: int = 0,
 ) -> Generator[Any, Any, None]:
     """Emit ``entries``; the last carries the cursor that covers them all (alone, if there are none)."""
     for e in entries[:-1]:
-        yield Emit(_Item(e, None, before, truncated))
-    yield Emit(_Item(entries[-1] if entries else None, cursor, before, truncated))
+        yield Emit(_Item(e, None, before, truncated, skipped))
+        skipped = 0  # counted once
+    yield Emit(_Item(entries[-1] if entries else None, cursor, before, truncated, skipped))
 
 
 def _once(entries: list[LogEntry]) -> list[LogEntry]:
@@ -272,6 +336,7 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
     context = (q.context or 0) > 0
     pages: list[list[LogEntry]] = []  # newest first here; each is in time order
     got = held = 0
+    skipped = page.skipped
     paged = q.before is not None
     cursor = page.cursor
     while True:
@@ -282,7 +347,10 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
         if more and page.cursor is not None and (paged or context):
             rest = page
             while rest.more and rest.cursor is not None and held <= HELD_MAX:
-                following = yield from _fetch([*filters, ("cursor", rest.cursor)])
+                following = yield from _fetch(
+                    [*filters, ("cursor", rest.cursor)], q.busy_timeout_ms
+                )
+                skipped += following.skipped
                 if not following.entries and following.cursor == rest.cursor:
                     raise _no_progress()
                 entries += following.entries
@@ -294,7 +362,10 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
         got += _line_count(entries)
         if not more or before is None or got >= want or held > HELD_MAX:
             break
-        page = yield from _fetch(filters + _params(("before", before), ("tail", want - got)))
+        page = yield from _fetch(
+            filters + _params(("before", before), ("tail", want - got)), q.busy_timeout_ms
+        )
+        skipped += page.skipped
         paged = True
         if page.more and not page.entries and page.before == before:
             raise _no_progress()
@@ -302,7 +373,7 @@ def _newest(q: Query, filters: Params, page: _Page) -> Generator[Any, Any, None]
     # Two pages with `context` can share a line.
     if context:
         everything = _once(everything)
-    yield from _give(everything, cursor, before, more and got < want)
+    yield from _give(everything, cursor, before, more and got < want, skipped)
 
 
 def _read(q: Query) -> Op[None]:
@@ -314,14 +385,16 @@ def _read(q: Query) -> Op[None]:
         or (q.cursor is None and q.since is None and q.limit is None)
     )
     first = _params(("cursor", q.cursor), ("before", q.before), ("tail", q.tail))
-    page = yield from _fetch(filters + first + _params(("limit", _page_limit(remaining))))
+    page = yield from _fetch(
+        filters + first + _params(("limit", _page_limit(remaining))), q.busy_timeout_ms
+    )
     if newest:
         yield from _newest(q, filters, page)
         return
 
     cursor = q.cursor
     while True:
-        yield from _give(page.entries, page.cursor, page.before)
+        yield from _give(page.entries, page.cursor, page.before, skipped=page.skipped)
         if remaining is not None:
             remaining -= _line_count(page.entries)
         if not page.more or (remaining is not None and remaining <= 0):
@@ -330,7 +403,8 @@ def _read(q: Query) -> Op[None]:
             raise _no_progress()
         cursor = page.cursor
         page = yield from _fetch(
-            filters + _params(("cursor", cursor), ("limit", _page_limit(remaining)))
+            filters + _params(("cursor", cursor), ("limit", _page_limit(remaining))),
+            q.busy_timeout_ms,
         )
 
 
@@ -344,6 +418,7 @@ def _follow(q: Query) -> Op[None]:
     resume: str | None = None
     connected = False
     attempts = since_ms = 0
+    busy = _Busy(q.busy_timeout_ms)
     while True:
         start = (
             _params(("cursor", q.cursor), ("before", q.before), ("tail", q.tail))
@@ -352,13 +427,17 @@ def _follow(q: Query) -> Op[None]:
         )
         params = filters + start + _params(("limit", _page_limit(remaining)), ("follow", "true"))
         retry_after_s = 0
+        turn_lost: tuple[int, str] | None = None
         try:
             opened = yield OpenLogs(params, follow=True)
             if opened.status >= 300:
-                if not connected or k.classify("other", opened.status) != K.Class("retry"):
-                    body = yield from _lines()
+                body = yield from _lines()
+                if _search_busy(opened.status, body):
+                    turn_lost = (opened.retry_after_s, body.decode("utf-8", "replace"))
+                elif not connected or k.classify("other", opened.status) != K.Class("retry"):
                     raise _refused(opened.status, body, connected)
-                retry_after_s = opened.retry_after_s
+                else:
+                    retry_after_s = opened.retry_after_s
             else:
                 connected = True
                 pending: list[LogEntry] = []
@@ -369,8 +448,9 @@ def _follow(q: Query) -> Op[None]:
                     frame = _object(raw) if raw else {}
                     attempts = 0
                     if "error" in frame:
-                        # Another search held the turn too long: a dropped stream, to be opened again.
+                        # Another search held the turn too long: wait, and open again.
                         if frame.get("code") == "search_busy":
+                            turn_lost = (0, str(frame["error"]))
                             break
                         raise _stopped(frame["error"], frame.get("code"))
                     if "type" in frame:
@@ -384,17 +464,20 @@ def _follow(q: Query) -> Op[None]:
                     cursor = frame.get("cursor")
                     if not isinstance(cursor, str):
                         continue  # a heartbeat
+                    busy.through()
+                    skipped = _count(frame.get("skipped_long_lines"))
                     before = frame.get("before") or before
                     truncated = truncated or frame.get("more") is True
                     for i, e in enumerate(pending):
                         last = i == len(pending) - 1
                         if remaining is not None and _counts(e):
                             remaining -= 1
-                        yield Emit(_Item(e, cursor if last else None, before, truncated))
+                        yield Emit(_Item(e, cursor if last else None, before, truncated, skipped))
+                        skipped = 0  # counted once
                         if remaining == 0:
                             return
                     if not pending:
-                        yield Emit(_Item(None, cursor, before, truncated))
+                        yield Emit(_Item(None, cursor, before, truncated, skipped))
                     if frame.get("end") is True:
                         return  # the range is over: the only end a follow has of its own
                     resume = cursor
@@ -404,6 +487,9 @@ def _follow(q: Query) -> Op[None]:
             if not connected:
                 raise
         yield Release()
+        if turn_lost is not None:
+            yield busy.wait(*turn_lost)
+            continue
         # The stream ended without saying so: it was dropped, and is opened again.
         if attempts == 0:
             since_ms = K.now_ms()
@@ -427,16 +513,20 @@ class _Stream:
     before: str | None
     #: A ``tail`` that holds fewer lines than asked because the answer was cut short; ``before`` goes on.
     truncated: bool
+    #: Lines over 1 MiB that a ``query`` left out, unsearched, in what has been read so far.
+    skipped_long_lines: int
 
     def __init__(self, q: Query) -> None:
         self.cursor = q.cursor
         self.before = None
         self.truncated = False
+        self.skipped_long_lines = 0
 
     def _take(self, item: _Item) -> LogEntry | None:
         self.cursor = item.cursor or self.cursor
         self.before = item.before or self.before
         self.truncated = self.truncated or item.truncated
+        self.skipped_long_lines += item.skipped
         return item.entry
 
 

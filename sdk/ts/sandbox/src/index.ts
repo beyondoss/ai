@@ -93,6 +93,7 @@ export {
   EndpointError,
   errorFor,
   InvalidQueryError,
+  SearchBusyError,
   InvalidRequestError,
   IoError,
   IsDirectoryError,

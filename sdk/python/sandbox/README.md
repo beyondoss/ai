@@ -234,7 +234,9 @@ with the same filters. It moves once per batch, so stopping inside a batch gives
 `cursor_query_mismatch`) is raised, never answered by starting over. A bad `query` raises
 `InvalidQueryError`, whose `at` (when the sandbox is sure) is the index into your string where it goes wrong. A `tail`
 is read whole before the first entry: past about 4 MiB it gives the newest lines, sets `truncated`, and `before` reads
-the older ones. `AsyncSandbox.logs()` is the same, with
+the older ones. Searches run one at a time in a
+sandbox: a busy one is waited for (`busy_timeout_ms`, default 30 s) and only then raised, as `SearchBusyError`.
+`skipped_long_lines` counts the lines over 1 MiB a `query` left out. `AsyncSandbox.logs()` is the same, with
 `async for`.
 
 ```python

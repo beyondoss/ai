@@ -227,7 +227,7 @@ Every wire op is one level down, under the wire's names, with nothing hidden: `s
 ### Logs
 
 `sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
-`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `since`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `run`, `stream`, `since`,
 `until`, `tail`, `limit` (lines in all), `context`, `follow` and `allScopes`. Without `follow` it reads to the end.
 With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
 ends once that time has passed; leave the loop, or abort
@@ -237,6 +237,8 @@ filters. It moves once per batch, so stopping inside a batch gives that batch ag
 A bad `query` throws `InvalidQueryError`, whose `at` (when the sandbox is sure) is the index into your string where it
 goes wrong. A `tail` is read whole before the first entry: past about 4 MiB it gives the newest lines, sets
 `logs.truncated`, and `logs.before` reads the older ones.
+Searches run one at a time in a sandbox: a busy one is waited for (`busyTimeoutMs`, default 30 s) and only then thrown,
+as `SearchBusyError`. `logs.skippedLongLines` counts the lines over 1 MiB a `query` left out.
 
 ```ts
 // Watch for trouble, with crashes in place.

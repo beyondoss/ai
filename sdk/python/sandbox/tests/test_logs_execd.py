@@ -11,6 +11,7 @@ import itertools
 import os
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
@@ -217,5 +218,39 @@ def test_async_follows_over_cuts_reads_a_long_tail_and_falls_behind(
         sb = await AsyncSandbox.connect(execd_url, scope=scope())
         job = await sb.jobs.start("sh", ["-c", BEHIND])
         _fell_behind(await read(sb, True, stall=job.wait(), follow=True))
+
+    asyncio.run(main())
+
+
+# Full logs: three programs, each near all execd keeps of one. A search of them takes many turns, so with eight at
+# once most are told ``search_busy``.
+FULL = rows(35_000, 200, 1_000)
+EVERY_HIT = sorted(3 * list(range(500, 35_000, 1_000)))
+
+
+def test_eight_searches_at_once_over_full_logs_all_end_with_the_full_result(execd_url: str) -> None:
+    sb = Sandbox.connect(execd_url, scope=scope())
+    for job in [sb.jobs.start("sh", ["-c", FULL]) for _ in range(3)]:
+        job.wait()
+
+    def search(i: int) -> list[int]:
+        logs = sb.logs(query="HIT", tail=1_000) if i % 2 else sb.logs(query="HIT", since="1h")
+        return sorted(numbers(list(logs)))
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(search, range(8))) == [EVERY_HIT] * 8
+
+
+def test_eight_async_searches_at_once_over_full_logs(execd_url: str) -> None:
+    async def main() -> None:
+        sb = await AsyncSandbox.connect(execd_url, scope=scope())
+        for job in [await sb.jobs.start("sh", ["-c", FULL]) for _ in range(3)]:
+            await job.wait()
+
+        async def search(i: int) -> list[int]:
+            logs = sb.logs(query="HIT", tail=1_000) if i % 2 else sb.logs(query="HIT", since="1h")
+            return sorted(numbers([e async for e in logs]))
+
+        assert await asyncio.gather(*(search(i) for i in range(8))) == [EVERY_HIT] * 8
 
     asyncio.run(main())
