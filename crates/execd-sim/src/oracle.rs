@@ -245,24 +245,6 @@ impl<'h> Index<'h> {
         })
     }
 
-    /// Whether an answer at `now` may lack the end of `run`'s output: the power was lost, and execd had
-    /// not said the job ended (an ended job's output is on disk before anyone is told).
-    fn tail_may_be_lost(&self, run: &str, now: usize) -> bool {
-        self.losses.iter().filter(|l| **l < now).any(|l| {
-            let told = self.calls.iter().any(|c| match (c.op, c.answer) {
-                (
-                    Op::Output { run: r, .. } | Op::Attach { run: r, .. },
-                    Some((at, Answer::Output { done, .. })),
-                ) => r == run && *done && at < *l,
-                (Op::List, Some((at, Answer::Rows(rows)))) => {
-                    at < *l && rows.iter().any(|r| r.run == run && r.ended.is_some())
-                }
-                _ => false,
-            });
-            !(self.h.ledger_durable && told)
-        })
-    }
-
     /// Whether a power cut before event `now` found `run`'s ended row on the disk.
     fn row_was_on_disk(&self, run: &str, now: usize) -> bool {
         self.losses.iter().filter(|l| **l < now).any(|l| {
@@ -285,18 +267,21 @@ impl<'h> Index<'h> {
     /// window ARCHITECTURE.md states: the job's ended row was not on the disk at the cut (by what the syncs had
     /// recorded), and it came back lost (-1). The row is written only once the output is synced, so a job
     /// that has its row on the disk has its output there too.
-    fn cut_took_tail(&self, run: &str, now: usize) -> bool {
-        self.losses.iter().filter(|l| **l < now).any(|l| {
-            let on_disk = self.seen.iter().find_map(|(at, w)| match w {
-                Witness::DurableEnded { runs } if at > l => Some(runs),
-                _ => None,
-            });
-            on_disk.is_some_and(|runs| !runs.iter().any(|r| r == run))
-                && self.calls.iter().any(|c| {
-                    matches!(c.answer, Some((a, Answer::Rows(rows)))
+    fn cut_took_tail(&self, run: &str, since: usize, now: usize) -> bool {
+        self.losses
+            .iter()
+            .filter(|l| (since..now).contains(*l))
+            .any(|l| {
+                let on_disk = self.seen.iter().find_map(|(at, w)| match w {
+                    Witness::DurableEnded { runs } if at > l => Some(runs),
+                    _ => None,
+                });
+                on_disk.is_some_and(|runs| !runs.iter().any(|r| r == run))
+                    && self.calls.iter().any(|c| {
+                        matches!(c.answer, Some((a, Answer::Rows(rows)))
                         if a > *l && rows.iter().any(|r| r.run == run && r.ended == Some(-1)))
-                })
-        })
+                    })
+            })
     }
 
     /// Whether a retire accounts for `c` being turned away at `at`. A lease nobody commits runs out
@@ -757,7 +742,13 @@ fn served_right(
         // An answer of nothing from where it was asked says no end.
         if *done && !(from == asked && chunks.is_empty()) {
             let (end, first) = *ended.get_or_insert((offset, at));
-            if end != offset {
+            // It may move only where the cut took the tail: told before the ended row was on the disk.
+            let taken = from > asked
+                && chunks.iter().all(|k| k.data.is_empty())
+                && ix.cut_took_tail(run, first, at);
+            if end != offset && taken {
+                ended = Some((offset, at));
+            } else if end != offset {
                 v.accuse(
                     Promise::P3,
                     vec![first, at],
@@ -787,9 +778,9 @@ fn served_right(
             && let Some(exit) = finished
             && offset != total
             && !(offset < total
-                && ((*from > asked
+                && ((from > asked
                     && chunks.iter().all(|k| k.data.is_empty())
-                    && ix.cut_took_tail(run, at))
+                    && ix.cut_took_tail(run, 0, at))
                     || ix.lost_unsaved(run, at)
                     || ix.output_dropped(run)))
         {

@@ -603,6 +603,27 @@ fn p3_across_a_power_loss() {
 }
 
 #[test]
+fn p3_an_end_told_moves_only_where_the_cut_took_it() {
+    let moved = |loss: Fault, on_disk: &[&str]| {
+        let mut h = H::default();
+        h.start("r1", Some("k"));
+        h.wrote("r1", "1\n2\n");
+        h.exited("r1", 0);
+        h.output("r1", 0, 0, "1\n2\n", true);
+        h.events.push(Event::Fault(loss));
+        h.events.push(Event::Witness(Witness::DurableEnded {
+            runs: on_disk.iter().map(|r| r.to_string()).collect(),
+        }));
+        h.output("r1", 0, 1, "", true);
+        h.settle(&[("r1", &[])], &[("r1", Some(-1))]);
+        h
+    };
+    moved(Fault::PowerLoss, &[]).holds();
+    moved(Fault::PowerLoss, &["r1"]).breaks(P3);
+    moved(Fault::KillExecd, &[]).breaks(P3);
+}
+
+#[test]
 fn p4_across_a_power_loss() {
     let twice = |durable: bool| {
         let mut h = H::default();
