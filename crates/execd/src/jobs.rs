@@ -4626,7 +4626,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
     }
     // A spool no job in the table owns (its job ended, or was removed, before the restart, or whose
     // output the retention dropped after the ledger named it and before it was unlinked).
-    if ctx.jobs.ledger.enabled() {
+    if ctx.jobs.ledger.enabled() && !ctx.jobs.ledger.was_set_aside() {
         let keep: Vec<&Path> = adopted.iter().map(std::path::PathBuf::as_path).collect();
         Spool::retain(base, &keep);
     }
