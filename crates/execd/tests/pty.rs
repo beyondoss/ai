@@ -534,6 +534,12 @@ async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failu
         std::fs::read_to_string(dir.path().join("status")).unwrap(),
         "74 0\n"
     );
+    // Its word on where the output ended: `hi` and the terminal's `\r\n`, none of them kept.
+    assert!(
+        dir.path().join("lost.0000000000000004").is_file(),
+        "no verdict: {:?}",
+        std::fs::read_dir(dir.path()).unwrap().collect::<Vec<_>>()
+    );
     // The keeper ends (the master read EIO once the shell was gone).
     let deadline = Instant::now() + Duration::from_secs(10);
     while keeper.0.try_wait().unwrap().is_none() {
@@ -955,4 +961,25 @@ async fn a_terminals_keeper_names_its_job_at_its_points() {
     assert!(!mark.is_empty());
     let at = points.arrivals("log.append");
     assert_eq!(at[0].job.as_deref(), Some(mark), "{at:?}");
+}
+
+/// What a terminal printed and the disk would not take is a gap of exactly its size, never a clean end.
+#[tokio::test]
+async fn a_terminals_dropped_output_is_told_as_a_gap() {
+    let points = support::points::Points::new();
+    points.fail("log.append", nix::libc::ENOSPC);
+    let e = Execd::start(&[], &[points.env()]);
+    let a = SocketAddr::V4(e.addr);
+    term(a, "t", "echo hi; sleep 300", 80, 24).await;
+    let row = ended(a, "t").await;
+    let v = job(
+        a,
+        json!({"op":"read","scope":"s","id":"t", "offset":0,"max":100}),
+    )
+    .await;
+    assert_eq!(
+        (&v["offset"], &v["end"]),
+        (&json!(4), &json!(4)),
+        "{row} {v}"
+    );
 }

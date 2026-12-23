@@ -82,8 +82,9 @@ use crate::proc::locked;
 
 /// The helper mode.
 pub(crate) const KEEP_PIPES: &str = "keep-pipes";
-/// In a job's spool: the keeper's verdict, an empty file: `whole`, or `lost.<where the output ended, 16 hex>`.
-const WHOLE: &str = "whole";
+/// In a job's spool: the keeper's verdict, an empty file: `done.<end>`, or `lost.<end>` when some of the output
+/// was not kept, where `end` (16 hex) is where the output ended, what was lost included.
+const DONE: &str = "done";
 const LOST: &str = "lost";
 /// The most descriptors of a message (`X`).
 const FDS: usize = 4;
@@ -232,26 +233,7 @@ impl Job {
         // then says lost, size unknown: never the other way round. Where a lost one's output ended is in
         // its name, which needs no block of a full disk.
         if self.leaves {
-            let name = match lost {
-                true => format!("{LOST}.{:016x}", self.end),
-                false => WHOLE.to_string(),
-            };
-            let left = fault::io(At::KeeperVerdict, Who::Mark(&self.mark), || {
-                rustix::fs::openat(
-                    &self.dir,
-                    name.as_str(),
-                    OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::from_raw_mode(0o600),
-                )
-            });
-            if let Err(e) = left
-                && e != Errno::NOENT
-            {
-                say!(
-                    "execd keeper: cannot record a job's verdict mark={}: {e}",
-                    self.mark
-                );
-            }
+            leave_verdict(self.dir.as_fd(), lost, self.end, &self.mark);
         }
     }
 
@@ -1464,30 +1446,56 @@ async fn recv_async(sock: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<Optio
     }
 }
 
+/// Leave a keeper's verdict in the spool `dir`, as a name, which needs no block of a full disk. One that
+/// cannot be left is heard by the execd that asks, and by no later one, which then says lost, size unknown:
+/// never the other way round.
+pub(crate) fn leave_verdict(dir: BorrowedFd<'_>, lost: bool, end: u64, mark: &str) {
+    let name = format!("{}.{end:016x}", if lost { LOST } else { DONE });
+    let left = fault::io(At::KeeperVerdict, Who::Mark(mark), || {
+        rustix::fs::openat(
+            dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+    });
+    if let Err(e) = left
+        && e != Errno::NOENT
+    {
+        say!("execd keeper: cannot record a job's verdict mark={mark}: {e}");
+    }
+}
+
+/// A keeper's word on a job that is over: whether some of its output was not kept, and where it ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Done(u64),
+    Lost(u64),
+}
+
 /// The verdict a keeper left in the spool.
 fn left(dir: &Path) -> Option<bool> {
-    verdicts(dir).map(|(name, _)| name == LOST)
+    let said = verdict_left(dir).ok().flatten();
+    said.map(|v| matches!(v, Verdict::Lost(_)))
 }
 
-/// Where a keeper that lost some of the output said it ended, from the verdict it left in `dir`. `None`
-/// with output lost (the keeper's word is missing): a gap of unknown size, never a clean end.
-pub(crate) fn lost_left(dir: &Path) -> Option<u64> {
-    verdicts(dir).and_then(|(_, end)| end)
-}
-
-/// The verdict file in `dir`: `whole` or `lost`, and where a lost one says the output ended. **A failure to
-/// look is not "no verdict"**, which says output was lost: it is tried again for about a second before it is
-/// taken for one, loudly.
-fn verdicts(dir: &Path) -> Option<(&'static str, Option<u64>)> {
-    let look = || -> io::Result<Option<(&'static str, Option<u64>)>> {
+/// The verdict a keeper left in `dir`. **A failure to look is not "no verdict"**, which says output was lost:
+/// it is tried again for about a second, and then it is an error.
+pub(crate) fn verdict_left(dir: &Path) -> io::Result<Option<Verdict>> {
+    let look = || -> io::Result<Option<Verdict>> {
         let mut found = None;
         for entry in fault::io(At::KeeperVerdict, Who::Path(dir), || std::fs::read_dir(dir))? {
             let name = entry?.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name == WHOLE {
-                found = Some((WHOLE, None));
-            } else if let Some(end) = name.strip_prefix(LOST).and_then(|n| n.strip_prefix('.')) {
-                return Ok(Some((LOST, u64::from_str_radix(end, 16).ok())));
+            let Some((word, end)) = name.to_str().and_then(|n| n.split_once('.')) else {
+                continue;
+            };
+            let Ok(end) = u64::from_str_radix(end, 16) else {
+                continue;
+            };
+            match word {
+                DONE => found = Some(Verdict::Done(end)),
+                LOST => return Ok(Some(Verdict::Lost(end))),
+                _ => {}
             }
         }
         Ok(found)
@@ -1495,19 +1503,16 @@ fn verdicts(dir: &Path) -> Option<(&'static str, Option<u64>)> {
     let mut wait = Duration::from_millis(20);
     loop {
         match look() {
-            Ok(found) => return found,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Ok(found) => return Ok(found),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) if wait < Duration::from_secs(1) => {
                 say!("execd: cannot look for a job's verdict: {e}; retrying");
                 std::thread::sleep(wait);
                 wait *= 2;
             }
             Err(e) => {
-                crate::log_error!(
-                    "cannot look for a job's verdict dir={}: {e}: its output is said lost",
-                    dir.display()
-                );
-                return None;
+                crate::log_error!("cannot look for a job's verdict dir={}: {e}", dir.display());
+                return Err(e);
             }
         }
     }

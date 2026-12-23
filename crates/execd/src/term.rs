@@ -322,6 +322,8 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     let me = rustix::process::getuid();
 
     // What one event does: the kernel decides, this performs.
+    // Bytes of the terminal's output read and not put in the log: the disk refused them.
+    let mut dropped = 0u64;
     macro_rules! event {
         ($ev:expr, $data:expr) => {{
             let ev: KEv = $ev;
@@ -346,6 +348,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             if act.write_status
                 && let Some((code, signal)) = exit_status(&k)
             {
+                // All there is to read has been: the keeper's word on where the output ended, before the
+                // status that execd ends the job on.
+                crate::pipes::leave_verdict(spool.as_fd(), k.failed, log.end() + dropped, &job_mark());
                 write_status(code, signal);
             }
             if act.send_ready {
@@ -508,6 +513,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         break;
                     }
                     Ok(n) => {
+                        let mut refused = true;
                         if !k.failed
                             && let Some(ready) = log.ready()
                         {
@@ -516,7 +522,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                                 &mut buf[..RECORD + n],
                                 crate::stamp::now_ns() / 1_000,
                             );
-                            let refused = match done {
+                            refused = match done {
                                 Ok(done) => {
                                     if let Some(e) = done.unlink {
                                         eprintln!("execd keeper: cannot delete old output: {e}");
@@ -525,9 +531,12 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                                 }
                                 Err(_) => true,
                             };
-                            // Fail closed (Q6): the kernel ends the terminal; what is left to
-                            // read is dropped, not kept past a gap.
-                            if refused && event!(KEv::SpoolFailed, &[]) {
+                        }
+                        // Fail closed (Q6): the kernel ends the terminal; what is left to read is dropped,
+                        // not kept past a gap, and counted into where the output ended.
+                        if refused {
+                            dropped += n as u64;
+                            if !k.failed && event!(KEv::SpoolFailed, &[]) {
                                 return finish();
                             }
                         }

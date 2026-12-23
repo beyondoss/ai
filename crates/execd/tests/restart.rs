@@ -1154,7 +1154,7 @@ async fn a_restart_that_cannot_read_a_log_keeps_it_and_refuses_the_reads() {
     let second = Execd::start(&settings, &[points.env()]);
     let a2 = SocketAddr::V4(second.addr);
     for id in ["j", "r"] {
-        let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": id, "offset": 0 } });
+        let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": id, "offset": 0, "max": 100 } });
         let refused = post(a2, &[], &body).await;
         assert_eq!(refused.status, 500, "{id}: {}", second.log());
     }
@@ -1225,5 +1225,75 @@ async fn a_power_cut_that_took_the_newest_segments_ends_the_job_with_a_gap() {
     assert_eq!(
         read_at(a, "j", kept).await,
         (kept + 1, Vec::new(), kept + 1)
+    );
+}
+
+/// The end of a job comes from its keeper's word, never from a look that failed: a job that ends while its log
+/// cannot be listed is told with the end it has, or refused, never `done` with less, and once the log can be
+/// read every byte comes. With a ledger (the keeper's verdict is a name in the spool) and without (its answer).
+#[tokio::test]
+async fn a_job_that_ends_while_its_log_cannot_be_read_loses_nothing() {
+    let want = b"0123456789012345678901234567890123456789";
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    for settings in [vec![], vec![("EXECD_STATE_DIR", ledger.to_str().unwrap())]] {
+        let points = Points::new();
+        points.fail("log.list", nix::libc::EIO);
+        let execd = Execd::start(&settings, &[points.env()]);
+        let a = SocketAddr::V4(execd.addr);
+        start(a, "j", "printf 0123456789012345678901234567890123456789").await;
+        until(a, "j", "ended").await;
+        let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } });
+        let refused = post(a, &[], &body).await;
+        assert_eq!(refused.status, 500, "{}", execd.log());
+        points.clear();
+        let (from, data, end) = read_at(a, "j", 0).await;
+        assert_eq!(
+            (from, data.as_slice(), end),
+            (0, &want[..], 40),
+            "{}",
+            execd.log()
+        );
+    }
+}
+
+/// With no verdict (the keeper died) and a log that cannot be read, the end is not made up: the job is over, its
+/// reads are refused, its row saves no end, and the next start that can read the log settles it.
+#[tokio::test]
+async fn a_lost_job_whose_log_cannot_be_read_is_settled_by_a_start_that_can() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    let pid = start(a, "j", "printf 0123456789; exec sleep 300").await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read_at(a, "j", 0).await.1.len() < 10 {
+        assert!(Instant::now() < deadline, "nothing was printed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let keeper: i32 = keeper_of(&execd).parse().unwrap();
+    crash(&mut execd);
+    for p in [keeper, i32::try_from(pid).unwrap()] {
+        let p = rustix::process::Pid::from_raw(p).unwrap();
+        rustix::process::kill_process(p, rustix::process::Signal::KILL).unwrap();
+    }
+    let points = Points::new();
+    points.fail("log.list", nix::libc::EIO);
+    let mut execd = Execd::start(&settings, &[points.env()]);
+    let a = SocketAddr::V4(execd.addr);
+    until(a, "j", "ended").await;
+    let body = json!({ "command": "true", "job": { "op": "read", "scope": "s", "id": "j", "offset": 0, "max": 100 } });
+    assert_eq!(post(a, &[], &body).await.status, 500, "{}", execd.log());
+    crash(&mut execd);
+    let execd = Execd::start(&settings, &[]);
+    let a = SocketAddr::V4(execd.addr);
+    until(a, "j", "ended").await;
+    let (from, data, end) = read_at(a, "j", 0).await;
+    assert_eq!(
+        (from, data.as_slice(), end),
+        (0, &b"0123456789"[..], 11),
+        "{}",
+        execd.log()
     );
 }

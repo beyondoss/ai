@@ -615,3 +615,51 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
+
+/// A table that does not parse is set aside, not believed and not thrown away: execd starts with no jobs and
+/// deletes no job's output. The next start, on the ledger this one wrote, sweeps what it does not name.
+#[tokio::test]
+async fn a_ledger_that_does_not_parse_is_set_aside_and_deletes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = root.path().join("ledger");
+    let jobs = root.path().join("jobs");
+    std::fs::create_dir(&jobs).unwrap();
+    let env = [
+        ("EXECD_STATE_DIR", ledger.to_str().unwrap()),
+        ("EXECD_JOBS_DIR", jobs.to_str().unwrap()),
+    ];
+    let logs = || -> usize {
+        std::fs::read_dir(&jobs)
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).into_iter().flatten().flatten())
+            .filter(|spool| spool.path().join("log").is_dir())
+            .count()
+    };
+    let mut execd = Execd::start(&env, &[]);
+    start(addr(&execd), "j", "echo kept").await;
+    until_state(addr(&execd), "j", "ended").await;
+    execd.child.kill().unwrap();
+    execd.child.wait().unwrap();
+    std::fs::write(
+        ledger.join("execd-jobs.json"),
+        b"{\"version\":2,\"jobs\":[{",
+    )
+    .unwrap();
+
+    let mut execd = Execd::start(&env, &[]);
+    let listed = op(addr(&execd), json!({ "op": "list", "scope": "s" })).await;
+    assert_eq!(listed["jobs"], json!([]), "{}", execd.log());
+    assert!(
+        ledger.join("execd-jobs.json.unreadable").is_file(),
+        "{}",
+        execd.log()
+    );
+    assert!(execd.log().contains("does not parse"), "{}", execd.log());
+    assert_eq!(logs(), 1, "the job's output was deleted: {}", execd.log());
+    execd.child.kill().unwrap();
+    execd.child.wait().unwrap();
+
+    let execd = Execd::start(&env, &[]);
+    assert_eq!(logs(), 0, "nothing names it any more: {}", execd.log());
+}

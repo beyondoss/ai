@@ -35,6 +35,7 @@ use crate::Ctx;
 use crate::fault::{self, At, Who};
 use crate::log::format::Stream;
 use crate::log::read::{Item, Place, Reader, lowest};
+use crate::pipes::Verdict;
 use crate::proc::{self, locked};
 use crate::spool::Spool;
 use crate::watch::{Hub, Wake};
@@ -501,15 +502,21 @@ impl Follower {
 }
 
 /// Publish what a job's log holds now: after its keeper was told to do something, or for a reader of a job
-/// whose log has not been looked at yet.
-pub(crate) async fn catch_up(ctx: &Ctx, cell: &JobCell) {
-    let (follower, unseen, out) = {
+/// whose log has not been looked at yet. An ended job's end not known yet is settled by it.
+pub(crate) async fn catch_up(ctx: &Arc<Ctx>, cell: &JobCell) {
+    let (follower, unseen, ended, out) = {
         let j = locked(cell);
-        (j.follow.clone(), j.unseen, j.output.clone())
+        (j.follow.clone(), j.unseen, j.k.ended(), j.output.clone())
     };
+    if unseen && ended {
+        finish(ctx, cell, true).await;
+        if !locked(cell).unseen {
+            ctx.save_jobs().await;
+        }
+        return;
+    }
     let done = match follower {
         Some(f) => f.catch_up(ctx, cell).await,
-        // An ended job, which nothing follows.
         None if unseen => match out.lock().await.log() {
             Some(at) => {
                 let mut look = Look::default();
@@ -554,12 +561,12 @@ pub(crate) fn look_now(j: &mut Job, at: &LogAt) -> Looked {
     }
 }
 
-/// Where an ended job's output ends, given where its log does and what was lost: a keeper's verdict that
-/// says further decides, and a loss it gives no end for is of unknown size, one byte. Never a clean end.
+/// A loss moves the end past what the log shows: to where the keeper says the output ended, and a loss it
+/// gives no end for is of unknown size, one byte. Never a clean end.
 ///
 /// **The one place a loss moves an end**, from the log's and never from the end already told: however often it
 /// is applied, at this start or the next, an end once told stays where it is.
-pub(crate) fn tell_loss(j: &mut Job, stated: Option<u64>, log_end: u64) {
+fn tell_loss(j: &mut Job, stated: Option<u64>, log_end: u64) {
     let end = match stated {
         Some(end) if end > log_end => end,
         _ => log_end.saturating_add(1),
@@ -572,10 +579,39 @@ pub(crate) fn tell_loss(j: &mut Job, stated: Option<u64>, log_end: u64) {
     );
 }
 
+/// Publish where an ended job's output ends. **The end comes from the keeper's word, never from a look that
+/// failed**: its verdict says it, and only with none (the keeper died) is it what the log shows. `log_end`:
+/// `None` when the log could not be looked at; `unheard`: a loss no verdict says (the keeper ended holding
+/// bytes, or the newest segments say nothing). `false`: the end is not known yet, and nothing is made up.
+pub(crate) fn settle_end(
+    j: &mut Job,
+    verdict: Option<Verdict>,
+    log_end: Option<u64>,
+    unheard: bool,
+) -> bool {
+    match (verdict, log_end) {
+        // What the log lacks below it is a gap of its size.
+        (Some(Verdict::Done(end)), _) => j.out_end = j.out_end.max(end),
+        (Some(Verdict::Lost(end)), Some(log_end)) => tell_loss(j, Some(end), log_end),
+        (Some(Verdict::Lost(end)), None) => {
+            j.out_end = j.out_end.max(end);
+            crate::log_error!(
+                "a job's output is incomplete mark={} end={end}: readers see a gap",
+                j.mark
+            );
+        }
+        (None, Some(log_end)) if unheard => tell_loss(j, None, log_end),
+        (None, Some(log_end)) => j.out_end = j.out_end.max(log_end),
+        (None, None) => return false,
+    }
+    true
+}
+
 /// The job's processes are gone and its keeper has answered: publish where its output ends, once and for good.
-/// Idempotent. A log that cannot be read is tried as long as the kernel says (TR4, TR5), and what still cannot
-/// be is declared lost; its files are kept.
-pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
+/// Idempotent. With no verdict and a log that cannot be read, the job's end is told with its output not known
+/// yet ([`Job::unseen`]): reads are refused, and the next look that works, or the next start, settles it.
+/// `once`: one look, for a reader that asks again; else as many as the kernel says (TR4, TR5).
+pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell, once: bool) {
     let follower = locked(cell).follow.take();
     if let Some(f) = &follower {
         f.stop();
@@ -585,11 +621,17 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
         let out = out.lock().await;
         (out.log(), out.spool.as_ref().map(Spool::access))
     };
+    let said = locked(cell).said;
+    // `None`: it could not be looked for. (A panicked thread answers that too.)
+    let verdict = match (said, spool) {
+        (None, Some(dir)) => proc::off_runtime(move || crate::pipes::verdict_left(&dir).ok()).await,
+        (said, _) => Some(said),
+    };
     let mut look = match &follower {
         Some(f) => std::mem::take(&mut *f.look.lock().await),
         None => Look::default(),
     };
-    let mut gave_up = false;
+    let mut looked = true;
     if let Some(at) = at {
         let mut failed = 0u32;
         while let Err(e) = look_at(at.clone(), &mut look).await {
@@ -598,32 +640,29 @@ pub(crate) async fn finish(ctx: &Arc<Ctx>, cell: &JobCell) {
             }
             if failed == 0 {
                 let mark = locked(cell).mark.clone();
-                crate::log_error!("cannot read a job's output mark={mark}: {e}; retrying");
+                crate::log_error!("cannot read a job's output mark={mark}: {e}");
             }
             failed = failed.saturating_add(1);
-            if crate::job_kernel::tail::read_gives_up(true, failed) {
-                gave_up = true;
+            if once || crate::job_kernel::tail::read_gives_up(true, failed) {
+                looked = false;
                 break;
             }
             tokio::time::sleep(read_backoff(failed)).await;
         }
     }
-    // Nothing writes the log any more: a segment that says nothing is output that was lost.
-    let lost = gave_up || look.torn || locked(cell).pipes_lost;
-    let stated = match (lost, spool) {
-        (true, Some(dir)) => proc::off_runtime(move || crate::pipes::lost_left(&dir)).await,
-        _ => None,
-    };
     {
         let mut j = locked(cell);
         if j.k.removed || j.tombstoned {
             return;
         }
-        j.unseen = false;
         publish(&mut j, &look);
-        if lost {
-            tell_loss(&mut j, stated, look.end);
-        }
+        let log_end = looked.then_some(look.end);
+        // Nothing writes the log any more: a segment that says nothing is output that was lost.
+        let unheard = look.torn || j.pipes_lost;
+        j.unseen = match verdict {
+            Some(verdict) => !settle_end(&mut j, verdict, log_end, unheard),
+            None => true,
+        };
     }
     ctx.jobs.bump_output();
 }

@@ -40,8 +40,8 @@
 //! `fsync` could not write, so syncing the same file again proves nothing). A keyed start's claim ([`Ledger::claim`]) is
 //! synced before it answers. A job's output is synced before its end is recorded (`jobs::settle`).
 //!
-//! The files are `0600` in a `0700` directory. A file that does not parse is read as empty and never
-//! trusted; so is a log whose records stop making sense, from there on. A file or a log that names a
+//! The files are `0600` in a `0700` directory. A file that does not parse is never trusted: it and its log are
+//! set aside under another name ([`ASIDE`]), the start begins with no jobs and deletes no output. So is a log whose records stop making sense, from there on. A file or a log that names a
 //! version this execd does not know stops the start: another execd wrote it, and read as empty every
 //! job it names would be lost and its output deleted. A change of either format changes its version.
 
@@ -68,6 +68,8 @@ use crate::job_kernel::{Claim, Persist, Phase, Size, State, Term};
 const FILE: &str = "execd-jobs.json";
 /// The changes since [`FILE`], one framed record each.
 const LOG: &str = "execd-jobs.log";
+/// What a table that does not parse, and its log, are renamed with.
+const ASIDE: &str = ".unreadable";
 const VERSION: u32 = 2;
 /// [`LOG`]'s own format: its header and its framing.
 const LOG_VERSION: u32 = 1;
@@ -552,6 +554,7 @@ pub(crate) struct Ledger {
     /// Asks the sync thread for a pass. It holds one request, so a pass in flight and one pending are all there are.
     sync: Option<mpsc::SyncSender<()>>,
     syncs: Arc<Syncs>,
+    aside: std::sync::atomic::AtomicBool,
 }
 
 /// What the ledger, its sync thread and the retry (`jobs::start_ledger_retry`) tell each other.
@@ -678,6 +681,7 @@ impl Ledger {
             state: std::sync::Mutex::new(Log::none()),
             sync: None,
             syncs: Arc::default(),
+            aside: Default::default(),
         }
     }
 
@@ -734,6 +738,7 @@ impl Ledger {
                     state: std::sync::Mutex::new(Log::none()),
                     sync: Some(tx),
                     syncs,
+                    aside: Default::default(),
                 }
             }
             Err(e) => {
@@ -904,7 +909,34 @@ impl Ledger {
         }
     }
 
-    /// The saved jobs: none if there is no file, or it is not one of ours. The rows of [`FILE`] with the
+    /// The table did not parse: it and its log are kept under another name for whoever can read them, and this
+    /// start begins with none. **Nothing they named is deleted** ([`Self::was_set_aside`]).
+    fn set_aside(&self, dir: &Path) -> std::io::Result<()> {
+        for name in [FILE, LOG] {
+            let (from, to) = (dir.join(name), dir.join(format!("{name}{ASIDE}")));
+            let renamed = fault::io(At::LedgerRename, Who::Path(&from), || {
+                fs::rename(&from, &to)
+            });
+            match renamed {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.aside.store(true, Ordering::Release);
+        crate::log_error!(
+            "the jobs ledger does not parse; set aside as {}{ASIDE}, starting with no jobs and deleting no output",
+            dir.join(FILE).display()
+        );
+        Ok(())
+    }
+
+    /// Whether this start set a ledger aside: what it does not name may be what that one named.
+    pub fn was_set_aside(&self) -> bool {
+        self.aside.load(Ordering::Acquire)
+    }
+
+    /// The saved jobs: none if there is no file, or it is not one of ours (it is set aside). The rows of [`FILE`] with the
     /// records of [`LOG`] applied over them, in the order the table had them — which is the order `list`
     /// answers in, so a restart never reorders a client's answer.
     /// A file that is there and cannot be read, or that another version of execd wrote, is an error, not
@@ -946,8 +978,8 @@ impl Ledger {
             }
             _ if bytes.is_empty() => Vec::new(),
             _ => {
-                crate::log_error!("the jobs ledger does not parse; starting with none");
                 unreadable = true;
+                self.set_aside(dir)?;
                 Vec::new()
             }
         };
@@ -961,7 +993,7 @@ impl Ledger {
         let mut rows = Rows::of(rows, saved);
         // The records since it. Read even with `append` off: a log a previous run of this execd left
         // names changes this file does not have, and the first whole write puts them in it.
-        if let Some(raw) = log {
+        if let Some(raw) = log.filter(|_| !self.was_set_aside()) {
             st.bytes = replay(&raw, (st.len, st.crc), &mut rows);
         }
         // A log whose records stop holding together (a cut-off last one) is folded at the next write:
