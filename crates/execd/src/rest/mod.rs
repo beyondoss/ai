@@ -14,6 +14,7 @@ pub(crate) mod archive;
 pub(crate) mod exec;
 pub(crate) mod files;
 pub(crate) mod fsops;
+mod held;
 pub(crate) mod insight;
 pub(crate) mod jobs;
 pub(crate) mod logs;

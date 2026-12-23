@@ -105,6 +105,7 @@ points! {
     RecoverLoaded "recover.loaded" STEP Blocking "jobs.rs: the saved jobs are read";
     RecoverJob "recover.job" STEP Blocking "jobs.rs: one saved job is about to be recovered";
     RecoverSaved "recover.saved" STEP Blocking "jobs.rs: the recovered table is saved";
+    AnswerBudget "answers.budget" KNOB Blocking "rest/held.rs: what answers gathered whole may hold at once, in KiB";
     BodyIdle "body.idle" KNOB Blocking "rest/files.rs: how long a body may make no progress, in ms";
     PeerIdle "peer.idle" KNOB Blocking "http.rs: how long a peer may take nothing of its answers, in ms";
     SearchBudget "search.budget" KNOB Blocking "rest/fsops.rs: `<bytes>:<entries>`, or `off`";

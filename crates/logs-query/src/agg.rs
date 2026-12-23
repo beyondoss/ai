@@ -26,7 +26,7 @@ pub const MAX_BINS: usize = 1 << 19;
 pub const MAX_CALCULATIONS: usize = 8;
 pub const MAX_BREAKDOWNS: usize = 4;
 /// A group's value is kept up to this many bytes.
-const GROUP_BYTES: usize = 256;
+pub const GROUP_BYTES: usize = 256;
 /// Percentiles are within this of a value that was seen.
 const ERROR: f64 = 0.01;
 /// Magnitudes up to this count as 0 in a percentile.
@@ -265,6 +265,17 @@ impl Aggregator {
             bins: 0,
             capped: Capped::default(),
         })
+    }
+
+    /// The most groups an answer of this chart can have, and its buckets.
+    pub fn most_cells(&self) -> (usize, usize) {
+        let width = self.request.calculations.len() * self.buckets;
+        let groups = if self.request.breakdowns.is_empty() {
+            1
+        } else {
+            MAX_GROUPS.min(MAX_CELLS / width)
+        };
+        (groups, self.buckets)
     }
 
     /// Count one line. One outside the window is ignored.

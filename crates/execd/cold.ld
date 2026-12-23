@@ -8,10 +8,14 @@ SECTIONS
 {
   .text.cold_counts : ALIGN(64K)
   {
-    *(.text.*insight*
-      .text.*logs_query3agg* .text.*logs_query..agg*
-      .text.*logs_query6fields* .text.*logs_query..fields*
-      .text.*sketches_ddsketch*)
+    /* A mangled name starts with `_`: `.text.hot.*` and `.text.startup.*`, which a profile-guided build orders
+       itself, are left where it put them. */
+    *(.text._*insight* .text.unlikely._*insight*
+      .text._*logs_query3agg* .text.unlikely._*logs_query3agg*
+      .text._*logs_query..agg* .text.unlikely._*logs_query..agg*
+      .text._*logs_query6fields* .text.unlikely._*logs_query6fields*
+      .text._*logs_query..fields* .text.unlikely._*logs_query..fields*
+      .text._*sketches_ddsketch* .text.unlikely._*sketches_ddsketch*)
   }
 }
 INSERT AFTER .text;

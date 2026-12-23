@@ -12,16 +12,15 @@
 use bytes::Bytes;
 use execd_jobs::logs::{InsightStep, insight_step};
 use logs_query::{
-    AggRequest, AggResult, Aggregator, Calculation, FieldCatalog, Fields, Meta, Op as CalcOp,
-    parse_time,
+    AggRequest, AggResult, Aggregator, Calculation, FieldCatalog, Fields, GROUP_BYTES, MAX_FIELDS,
+    Meta, Op as CalcOp, TOP, VALUE_BYTES, parse_time,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
-use super::jobs::json_ok;
 use super::logs::{Gathered, ended, form_query, gather, number, reader, scope_of};
-use super::{ApiError, Call, Op, Query, decode, read_body};
+use super::{ApiError, Call, Op, Query, decode, held, read_body};
 use crate::LogsQuery;
 use crate::exec::Cut;
 use crate::http::{self, Resp};
@@ -31,6 +30,17 @@ use crate::jobs::logs::{Answer, Commit, Entry, Failure};
 // PLACEHOLDER: row 15 of the logs design (search limits, measured in the smallest sandbox) sets it, with
 // `SEARCH_BUDGET`.
 const TURNS: u32 = 10;
+
+/// The longest name a chart takes for a `field` or a breakdown: the longest the field list gives. An answer writes
+/// them again in every series.
+const NAME_BYTES: usize = VALUE_BYTES;
+/// A byte of a string is at most this many bytes of JSON.
+const ESCAPED: usize = 6;
+/// What an answer of either kind says around its lists: the cursor, the times, what was capped.
+const AROUND: usize = 8 << 10;
+/// The most a field list can be: every field, its name and its commonest values as long as they may be.
+const FIELDS_MOST: usize =
+    AROUND + MAX_FIELDS * (ESCAPED * VALUE_BYTES + 128 + TOP * (ESCAPED * VALUE_BYTES + 40));
 
 pub(crate) async fn serve(call: Call, op: Op) -> Resp {
     let line = http::Line::new("job", "true");
@@ -81,6 +91,8 @@ pub(super) struct Tally {
     /// The time of the newest line counted, and of the newest output dropped before it could be: 0 for none.
     until: u64,
     reaches_from: u64,
+    /// The room its answer holds ([`held`]), here so that it is held while the reader's task runs.
+    room: Option<held::Room>,
     /// Line bytes since the last hand.
     pending: usize,
     failed: Option<Failure>,
@@ -178,8 +190,19 @@ impl Counted {
 }
 
 /// Count what `query` reads into `into`, until it is all read or time is up.
-async fn count(call: &Call, query: LogsQuery, into: Counts) -> Result<(Counts, Counted), ApiError> {
+async fn count(
+    call: &Call,
+    query: LogsQuery,
+    into: Counts,
+    most: usize,
+) -> Result<(Counts, Counted, held::Room), ApiError> {
     let mut reader = reader(call, query)?;
+    // A count takes the searches' turn, so it takes their room as a search does.
+    let room = held::room(
+        u32::try_from(most.div_ceil(1 << 10)).unwrap_or(u32::MAX),
+        true,
+    )
+    .await?;
     reader.count(TURNS);
     let sink = gather(reader, false, |caller| {
         Gathered::Count(Box::new(Tally {
@@ -192,6 +215,7 @@ async fn count(call: &Call, query: LogsQuery, into: Counts) -> Result<(Counts, C
             unread: 0,
             until: 0,
             reaches_from: 0,
+            room: Some(room),
             pending: 0,
             failed: None,
         }))
@@ -224,7 +248,8 @@ async fn count(call: &Call, query: LogsQuery, into: Counts) -> Result<(Counts, C
         skipped: tally.skipped,
         unread: tally.unread,
     };
-    Ok((tally.into, counted))
+    let room = tally.room.unwrap_or_else(held::Room::none);
+    Ok((tally.into, counted, room))
 }
 
 async fn fields(call: &Call) -> Result<Resp, ApiError> {
@@ -257,13 +282,39 @@ async fn fields(call: &Call) -> Result<Resp, ApiError> {
         ..LogsQuery::default()
     };
     let into = Counts::Fields(FieldCatalog::default());
-    let (into, counted) = count(call, query, into).await?;
+    let (into, counted, room) = count(call, query, into, FIELDS_MOST).await?;
     let mut doc = match into {
         Counts::Fields(catalog) => fields_doc(catalog.finish()),
         Counts::Chart(_) => Map::new(),
     };
     counted.say(&mut doc);
-    Ok(json_ok(200, &Value::Object(doc)))
+    Ok(answer(call, doc, room))
+}
+
+/// The document, holding of `room` what it takes until it has left.
+fn answer(call: &Call, doc: Map<String, Value>, room: held::Room) -> Resp {
+    held::send(call, Value::Object(doc).to_string().into_bytes(), 0, room)
+}
+
+/// The most a chart of at most `groups` groups over `buckets` buckets can be.
+fn chart_most(request: &AggRequest, groups: usize, buckets: usize) -> usize {
+    let group: usize = request
+        .breakdowns
+        .iter()
+        .map(|name| ESCAPED * (name.len() + GROUP_BYTES) + 8)
+        .sum();
+    // No calculation is `count`.
+    let fields = request
+        .calculations
+        .iter()
+        .map(|c| c.field.as_ref().map_or(0, |f| ESCAPED * f.len()));
+    let written = fields
+        .map(|f| 200 + f + group)
+        .sum::<usize>()
+        .max(200 + group);
+    let series = request.calculations.len().max(1) * groups;
+    // A time is 23 bytes, a number and its comma at most 25.
+    AROUND + buckets * 23 + groups * written + series * buckets * 25
 }
 
 fn fields_doc(found: Fields) -> Map<String, Value> {
@@ -356,14 +407,24 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
             Ok(Calculation { op, field })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    let aggregator = Aggregator::new(AggRequest {
+    let breakdowns = chart.breakdowns.unwrap_or_default();
+    let names = calculations.iter().filter_map(|c| c.field.as_ref());
+    if names.chain(&breakdowns).any(|n| n.len() > NAME_BYTES) {
+        return Err(ApiError::invalid_request(format!(
+            "a `field` or breakdown name is at most {NAME_BYTES} bytes"
+        )));
+    }
+    let request = AggRequest {
         start_ms,
         end_ms,
         granularity_s: chart.granularity,
         calculations,
-        breakdowns: chart.breakdowns.unwrap_or_default(),
-    })
-    .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+        breakdowns,
+    };
+    let aggregator =
+        Aggregator::new(request.clone()).map_err(|e| ApiError::invalid_request(e.to_string()))?;
+    let (groups, buckets) = aggregator.most_cells();
+    let most = chart_most(&request, groups, buckets);
     // A cursor goes with its window: the reader's says nothing of `start` and `end`.
     let window = format!("{start_ms}.{end_ms}.");
     let cursor = match chart.cursor.as_deref().filter(|c| !c.is_empty()) {
@@ -382,14 +443,14 @@ async fn aggregations(mut call: Call) -> Result<Resp, ApiError> {
         cursor,
         ..LogsQuery::default()
     };
-    let (into, mut counted) = count(&call, query, Counts::Chart(aggregator)).await?;
+    let (into, mut counted, room) = count(&call, query, Counts::Chart(aggregator), most).await?;
     counted.rest = counted.rest.map(|c| format!("{window}{c}"));
     let mut doc = match into {
         Counts::Chart(a) => chart_doc(a.finish(), start_ms, end_ms),
         Counts::Fields(_) => Map::new(),
     };
     counted.say(&mut doc);
-    Ok(json_ok(200, &Value::Object(doc)))
+    Ok(answer(&call, doc, room))
 }
 
 /// A count as the history API writes it: a whole number has no fraction.

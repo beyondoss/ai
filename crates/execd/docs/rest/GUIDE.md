@@ -569,9 +569,12 @@ c "$H/v1/logs/aggregations?scope=s" -d '{
 ```
 
 `op` is `count` (no `field`), or `count_distinct`, `sum`, `avg`, `max`, `min`, `p50`, `p75`, `p90`, `p95`, `p99` or
-`p999` of a `field`; percentiles are within 1% of a value seen. A count equals the lines the same `query` returns, a part
+`p999` of a `field`; a `field` or breakdown name is at most 128 bytes; percentiles are within 1% of a value seen. A count equals the lines the same `query` returns, a part
 of a line over 64 KiB counting as one. `reaches_from` is not null when older output was dropped: what is before it is
 missing from the counts.
+
+A count and a field list take a search's turn, and hold room among the answers being sent as a search does: with
+none to be had in time they are `503 search_busy`.
 
 A `query` leaves out a line over 1 MiB, as on `GET /v1/logs`, and the answer says how many in `skipped_long_lines`:
 they are not counted. A `query` that is not one is `400 invalid_query`, with `at`.
