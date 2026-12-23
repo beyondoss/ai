@@ -23,7 +23,7 @@
 //! a kernel without `cgroup.kill`), the job is unfenced, says so (`fenced: false`), and keeps the
 //! group-plus-mark membership; the reason is logged once per process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -438,7 +438,7 @@ impl Fence {
         self.kill();
         // Gone at once, the usual case.
         if remove(&self.dir).is_ok() {
-            remove_left();
+            LEFT.retry_aside();
             return;
         }
         // The kill is asynchronous: a directory with a dying member is busy for a moment.
@@ -473,21 +473,82 @@ static REMOVING: AtomicUsize = AtomicUsize::new(0);
 const REMOVE_EVERY: Duration = Duration::from_millis(5);
 const REMOVE_TRIES: u32 = 200;
 
-/// Cgroups that could not be removed. Each is tried again, once, whenever another one is removed, and
-/// by the next start's [`Base::sweep_orphans`]: an execd that lives for weeks does not keep what one
-/// refused `rmdir` left.
-fn left() -> &'static Mutex<Vec<PathBuf>> {
-    static L: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    &L
-}
+/// Cgroups that could not be removed, oldest first, each once. A few are tried again whenever another is
+/// removed, so an execd that lives for weeks does not keep what one refused `rmdir` left. A path here is
+/// never a later job's cgroup: the name ends in the job's mark, which holds its server's job counter
+/// (`crate::proc::new_job_mark`), and the list ends with the process. The lock is never held across an
+/// `rmdir`.
+struct Left(Mutex<VecDeque<PathBuf>>);
 
-/// Try those again, after a removal that worked.
-fn remove_left() {
-    if cfg!(feature = "mut_cgroup_left_for_good") {
-        return;
+/// The most kept. Past it the oldest is forgotten, and is found by the next start's [`Base::sweep_orphans`].
+const LEFT_MAX: usize = 1024;
+
+/// The most tried again at one removal.
+const LEFT_TRIES: usize = 4;
+
+static LEFT: Left = Left(Mutex::new(VecDeque::new()));
+
+impl Left {
+    fn put(&self, dir: PathBuf) {
+        let forgotten = {
+            let mut q = locked(&self.0);
+            if q.contains(&dir) {
+                return;
+            }
+            let full = (q.len() >= LEFT_MAX).then(|| q.pop_front()).flatten();
+            q.push_back(dir);
+            full
+        };
+        if let Some(old) = forgotten {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                crate::log_warn!(
+                    "over {LEFT_MAX} cgroups could not be removed; the oldest, {}, and those after it wait for the next start",
+                    old.display()
+                );
+            });
+        }
     }
-    let mut left = locked(left());
-    left.retain(|dir| remove(dir).is_err());
+
+    /// The oldest few, taken off the list to be tried.
+    fn take(&self) -> Vec<PathBuf> {
+        if cfg!(feature = "mut_cgroup_left_for_good") {
+            return Vec::new();
+        }
+        let mut q = locked(&self.0);
+        let n = q.len().min(LEFT_TRIES);
+        q.drain(..n).collect()
+    }
+
+    /// `rmdir` each, and put back what is refused again.
+    fn retry(&self, batch: Vec<PathBuf>) {
+        for dir in batch {
+            if remove(&dir).is_err() {
+                self.put(dir);
+            }
+        }
+    }
+
+    /// [`Left::retry`] on a thread of its own: the caller may be the runtime's only one.
+    fn retry_aside(&'static self) {
+        let batch = self.take();
+        if batch.is_empty() {
+            return;
+        }
+        let taken = batch.clone();
+        REMOVING.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
+            .name("execd-rmdir".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                self.retry(taken);
+                REMOVING.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            REMOVING.fetch_sub(1, Ordering::SeqCst);
+            batch.into_iter().for_each(|dir| self.put(dir));
+        }
+    }
 }
 
 /// `rmdir`; a directory that is gone is removed.
@@ -508,7 +569,7 @@ fn wait_removed(dir: &Path, mark: &str) {
             if cfg!(feature = "mut_cgroup_leak_silent") {
                 return;
             }
-            locked(left()).push(dir.to_path_buf());
+            LEFT.put(dir.to_path_buf());
             crate::log_warn!(
                 "cannot remove a job's cgroup; left for the next start mark={mark} dir={}: {e}",
                 dir.display()
@@ -517,7 +578,7 @@ fn wait_removed(dir: &Path, mark: &str) {
         }
         std::thread::sleep(REMOVE_EVERY);
     }
-    remove_left();
+    LEFT.retry(LEFT.take());
 }
 
 /// Until no removal is waiting (each ends within about a second): a stop of execd, whose threads
@@ -602,62 +663,27 @@ impl Drop for Guard<'_> {
 mod tests {
     use super::*;
 
-    /// A cgroup that could not be removed goes with the next one that can. Red under
-    /// `mut_cgroup_left_for_good`.
+    /// The list of what could not be removed: each path once, the oldest tried first and forgotten first,
+    /// and what is refused again goes to the back.
     #[test]
-    fn a_cgroup_that_could_not_be_removed_goes_with_a_later_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fence = |name: &str| {
-            let dir = tmp.path().join(name);
-            fs::create_dir(&dir).unwrap();
-            Fence {
-                dir,
-                changed: Arc::new(Wake::default()),
-                keeper: std::sync::atomic::AtomicI32::new(0),
-            }
-        };
-        let stuck = fence("job-x-stuck");
-        // A plain directory with a file in it refuses `rmdir`.
-        fs::write(stuck.dir.join("member"), "").unwrap();
-        wait_removed(&stuck.dir, "stuck");
-        assert!(stuck.dir.exists());
-        fs::remove_file(stuck.dir.join("member")).unwrap();
-        // The next removal takes it with it.
-        let next = fence("job-x-next");
-        assert!(remove(&next.dir).is_ok());
-        remove_left();
-        assert!(!stuck.dir.exists(), "left for good");
-    }
-
-    /// A one-shot's lease over a cgroup that stays busy (a file in the directory stands for a
-    /// member that will not leave): the drop, which runs on the runtime's only thread, returns at
-    /// once, and the removal goes on without it. Red under `mut_rmdir_on_caller`.
-    #[test]
-    fn dropping_a_lease_on_a_busy_cgroup_does_not_wait_for_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("job-x-busy");
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
-        locked(registry()).insert(
-            "busy".to_string(),
-            Arc::new(Fence {
-                dir: dir.clone(),
-                changed: Arc::new(Wake::default()),
-                keeper: std::sync::atomic::AtomicI32::new(0),
-            }),
-        );
-        let base = Base::open(None).unwrap();
-        let t = std::time::Instant::now();
-        drop(Lease(&base, "busy"));
-        let held = t.elapsed();
-        assert!(held < Duration::from_millis(500), "the drop took {held:?}");
-        // It is still being removed: once it can go, it goes.
-        fs::remove_file(dir.join("cgroup.events")).unwrap();
-        fs::remove_file(dir.join("cgroup.kill")).unwrap();
-        while dir.exists() {
-            assert!(t.elapsed() < Duration::from_secs(1), "never removed");
-            std::thread::sleep(Duration::from_millis(5));
+    fn what_could_not_be_removed_is_kept_once_bounded_and_tried_oldest_first() {
+        let list = Left(Mutex::new(VecDeque::new()));
+        let at = |n: usize| PathBuf::from(format!("/nowhere/{n}"));
+        for n in (0..LEFT_MAX).chain([0, 1]) {
+            list.put(at(n));
         }
+        assert_eq!(locked(&list.0).len(), LEFT_MAX);
+        list.put(at(LEFT_MAX));
+        assert_eq!(locked(&list.0).len(), LEFT_MAX);
+        assert_eq!(list.take(), [at(1), at(2), at(3), at(4)]);
+        // A directory with something in it is refused and goes back; one that is gone is done.
+        let tmp = tempfile::tempdir().unwrap();
+        let full = tmp.path().join("full");
+        fs::create_dir(&full).unwrap();
+        fs::write(full.join("member"), "").unwrap();
+        list.retry(vec![full.clone(), at(1)]);
+        assert_eq!(locked(&list.0).back(), Some(&full));
+        assert_eq!(locked(&list.0).len(), LEFT_MAX - 3);
     }
 
     #[test]

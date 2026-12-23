@@ -1928,6 +1928,17 @@ fn said(log: &str, path: &str) -> bool {
         .any(|l| (l.contains(" WARN ") || l.contains(" ERROR ")) && l.contains(mark))
 }
 
+/// execd has logged that it could not remove the cgroup `name`: its own sentences for that, and no other
+/// warning that happens to hold the mark.
+fn said_cgroup(log: &str, name: &str) -> bool {
+    const SENTENCES: [&str; 2] = [
+        "cannot remove a job's cgroup; left for the next start",
+        "a job's cgroup is left for the next start",
+    ];
+    log.lines()
+        .any(|l| SENTENCES.iter().any(|s| l.contains(s)) && l.contains(name))
+}
+
 /// The cgroups (`name`, empty) nothing accounts for. One execd said it could not remove is accounted for
 /// by that, and does not use up one of the `pooled` places: it did, and the pool's own cgroup was then
 /// reported as left behind (seed 120).
@@ -1937,7 +1948,7 @@ fn unexplained<'a>(
     log: &str,
 ) -> Vec<&'a str> {
     let mut left = Vec::new();
-    for (name, empty) in cgroups.filter(|(name, _)| !said(log, name)) {
+    for (name, empty) in cgroups.filter(|(name, _)| !said_cgroup(log, name)) {
         if pooled > 0 && empty {
             pooled -= 1;
         } else {
@@ -1957,6 +1968,12 @@ mod tests {
         let all = [("job-o-1d", true), ("job-o-3f", true), ("job-o-fd", true)];
         // One command ran: one empty cgroup may be kept. `1d` is said, so `3f` is the pool's.
         assert_eq!(unexplained(all.into_iter(), 1, log), ["job-o-fd"]);
+        // Another warning that holds the name accounts for nothing.
+        let other = "t ERROR cannot kill what runs in a job's cgroup dir=/x/job-o-3f error=no";
+        assert_eq!(
+            unexplained([("job-o-3f", true)].into_iter(), 0, other),
+            ["job-o-3f"]
+        );
         // A cgroup with something in it is never the pool's.
         assert_eq!(
             unexplained([("job-o-3f", false)].into_iter(), 1, ""),
