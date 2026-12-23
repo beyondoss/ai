@@ -17,9 +17,11 @@ variables alone ([Configuration](#configuration)).
 | `src/config.rs`                | the binary's settings: every `EXECD_*` variable, parsed once at startup, and the usage text                                                                                                                                                                                                 |
 | `src/log.rs`                   | the logger: one text line per event to stderr, level via `EXECD_LOG` / `log::set_level`, no subscriber                                                                                                                                                                                      |
 | `src/log/format.rs`            | the one log's bytes (format 4): segment names, headers, records, CRC32C                                                                                                                                                                                                                     |
-| `src/log/write.rs`             | the one log's writer (the output keeper's, not called yet): append, start a segment, retire, a refused write kept, gathering                                                                                                                                                                |
-| `src/log/read.rs`              | the one log's reader (execd's, not called yet): list, newest opened first, judge, `execd_log::read` in slices from one record's buffer; gaps, mid-line drop, never an empty answer for a failure                                                                                            |
+| `src/log/write.rs`             | the one log's writer (the output keeper's): append, start a segment, retire, a refused write kept, gathering |
+| `src/log/read.rs`              | the one log's reader (execd's): list, newest opened first, judge, `execd_log::read` in slices from one record's buffer; gaps, mid-line drop, never an empty answer for a failure |
 | `src/decided.rs`               | the keepers' state, which only the kernel can write: reads through `Deref`, changes by `step`/`pstep`                                                                                                                                                                                       |
+| `src/watch.rs` | one `inotify` instance a server, and whom each watch wakes |
+| `src/stamp.rs` | the wall clock, as the job log stamps and says it |
 | `src/durable.rs`               | the `fsync`s of the ledger and of an ended job's output                                                                                                                                                                                                                                     |
 | `src/fault.rs`                 | test points (debug builds only): `point` between two steps, `io` and `write` around every effect; see "Test points"                                                                                                                                                                         |
 | `src/fault/table.rs`           | every point by name, the words it obeys and whether a task or a thread waits there                                                                                                                                                                                                          |
@@ -50,7 +52,7 @@ variables alone ([Configuration](#configuration)).
 | `src/jobs/logs/order.rs`       | where an entry sorts and what a read is between, in the kernel's keys                                                                                                                                                                                                                       |
 | `src/jobs/logs/select.rs`      | whether a line counts: the filters and `query=`                                                                                                                                                                                                                                             |
 | `src/jobs/logs/context.rs`     | the lines around each match (`context`)                                                                                                                                                                                                                                                     |
-| `src/jobs/logs/source.rs`      | one job's ring read into the entries that come next from it                                                                                                                                                                                                                                 |
+| `src/jobs/logs/source.rs`      | one job's log read into the entries that come next from it |
 | `src/jobs/logs/merge.rs`       | the jobs of a read, their entries written in order                                                                                                                                                                                                                                          |
 | `src/jobs/logs/scan.rs`        | the scan backwards for a tail and a page back                                                                                                                                                                                                                                               |
 | `src/jobs/logs/commit.rs`      | the `cursor` and `before` frames, and when a search may end on them                                                                                                                                                                                                                         |
@@ -60,12 +62,12 @@ variables alone ([Configuration](#configuration)).
 | `src/jobs/logs/drive.rs`       | the loop of one read, until it ends or its caller leaves                                                                                                                                                                                                                                    |
 | `src/jobs/logs/turn.rs`        | a search's time budget, and the turn searches take                                                                                                                                                                                                                                          |
 | `src/jobs/logs/range.rs`       | `since` and `until` as written, resolved once to nanoseconds                                                                                                                                                                                                                                |
-| `src/jobs/budget.rs`           | the running jobs' output budget: their wants and the level each ring reads (`execd_jobs::running`)                                                                                                                                                                                          |
-| `src/jobs/output.rs`           | a job's output and its lock: ring, time index, journal and spool under one owner, never locked with a cell's lock held                                                                                                                                                                      |
+| `src/jobs/budget.rs`           | the running jobs' output budget: their wants and the level each keeper is told (`execd_jobs::running`) |
+| `src/jobs/output.rs`           | a job's output as execd holds it: reading its log, the follower that publishes a running job's offsets, and its end |
 | `src/kept.rs`                  | a job the output keeper starts, with a ledger: the spawn it is sent, how it starts it, and the status it leaves in the spool                                                                                                                                                                |
-| `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and copies them into the spool, and execd's side of it                                                                                                                                                                               |
-| `src/ring.rs`                  | the job output ring's I/O: the pack (one file a job, a stride a chunk), the tail, the bits' storage; every decision is `crates/execd-ring`                                                                                                                                                  |
-| `src/times.rs`                 | a job's time index: for each read its tail made, the ring offset of its first byte and the unix time; a line's time is that of the read that delivered its first byte (ADR 0005, L3)                                                                                                        |
+| `src/pipes.rs`                 | the output keeper: holds jobs' stdout and stderr pipes and writes them to each job's log, and execd's side of it |
+| `src/ring.rs`                  | the store the one log replaced; nothing calls it                                                                                                                                                  |
+| `src/times.rs`                 | the time index the one log replaced; nothing calls it |
 | `crates/execd-ring`            | the ring's offset, retention and stderr-label decisions, pure and proven in Verus (R1 to R6, `execd::ring`)                                                                                                                                                                                 |
 | `crates/execd-jobs`            | the job table's decisions, pure and proven in Verus (`execd::job_kernel`); `tests/job_model.rs` model-checks them                                                                                                                                                                           |
 | `crates/execd-wire`            | the heartbeat wait (W1), the one-shot's first answer (W2) and which processes a job's signal reaches (W3), pure and proven in Verus (`execd::wire_kernel`); `exec.rs` and `proc.rs` call them                                                                                               |
@@ -75,8 +77,8 @@ variables alone ([Configuration](#configuration)).
 | `src/wall.rs`                  | a wait for a moment on the wall clock (a `CLOCK_REALTIME` `timerfd`): what a deadline that must outlast a sleep is waited with                                                                                                                                                              |
 | `src/fence.rs`                 | a job's cgroup: made at its start, its members, `populated`, `cgroup.kill`, adopted at a restart, removed at the end; every decision is `execd-jobs::fence`                                                                                                                                 |
 | `crates/execd-cgroup`          | the `unsafe` steps of the fence: a child writes itself into its cgroup before it execs, a job's in a `pre_exec` closure, a one-shot's as the first step of a `CLONE_VM \| CLONE_VFORK` clone (`spawn_joined`)                                                                               |
-| `src/spool.rs`                 | the jobs directory: where a kept job's retained output lives, the hole-punch probe and punch, and stale-directory cleanup                                                                                                                                                                   |
-| `src/tail.rs`                  | a job's output spool: the two `O_APPEND` files its stdout and stderr are kept in, execd's tail of them (woken by one `inotify`), and the spool's directory                                                                                                                                  |
+| `src/spool.rs`                 | the jobs directory, each job's spool in it, and stale-directory cleanup |
+| `src/tail.rs`                  | the spool files' tail and journal the one log replaced; nothing calls it |
 | `src/ledger.rs`                | the jobs ledger: the one typed value kept across a restart of execd — the table as one file and a log of the changes since, appended per life change and folded when it outgrows the table, and each name's run high-water mark (`marks`), which outlives the rows                          |
 | `src/frame.rs`                 | streaming frame encoding                                                                                                                                                                                                                                                                    |
 | `src/answer.rs`                | the `list` and `read` answers, serialized straight into one buffer: their shapes, and how their bytes are pinned                                                                                                                                                                            |
@@ -1149,7 +1151,16 @@ execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs
   so a write to the spool that hangs holds them all; it is the same disk each job wrote to itself before.
 - **What a job sees.** `isatty` is false, as before. `/dev/stdout`, `/dev/stderr` and `/proc/self/fd/N` open with `>`, `>>` or
   read-write and erase nothing. `lseek` and `pwrite` on fd 1 fail with `ESPIPE`, as for a one-shot.
-- **Order.** Each stream is in order and labelled; how the two interleave is approximate, as it was with two files.
+- **Order.** Each stream is exact, in order and labelled. Between the two, the log holds the order the keeper read in, and
+  it is fixed once served. **Promised:** a write the keeper read before the program wrote to the other stream keeps its
+  place. **Not promised:** writes that reach both pipes between two of the keeper's reads have no order it can know; the
+  pipe written first (the kernel lists ready pipes in that order: they are watched edge-triggered) is read first and
+  whole, so a later write of it can be read ahead of an earlier write of the other. A pipe left to gather (a burst of
+  small writes) is out of the poll for 200 us and so records no order: it is read before its sibling, always, so what a
+  burst left in it stays ahead of what came after, and bytes it was given after a write to the sibling, before the keeper
+  woke for that write, land ahead of it. Only a stream in a burst gathers (two small reads within 400 us). Red without
+  the sibling-first read: `a_pipe_left_to_gather_is_read_before_its_sibling`; the promise:
+  `stdout_and_stderr_keep_their_order_wherever_the_pipes_can_tell_it`.
 - **Upgrade in place.** A job started by an execd without pipes has no keeper in its row: its stdout is the spool file, the tail
   reads it as before and no keeper is asked. No separate read path exists; the case lasts until the last such job is removed.
 - **Embedding.** The keeper is a process when the binary can be re-exec'd (the host called `helper_main`, or set
@@ -1159,136 +1170,72 @@ execd".) It is single-threaded over `epoll`, holds 64 KiB of buffer for all jobs
 Decisions are `execd_jobs::keeper::pstep` (K6 to K8) and `output_lost` (K9), proven in Verus and run by `tests/keeper_model.rs`;
 `tests/job_pipes.rs` drives the binary.
 
-The files are always under the jobs directory (`EXECD_JOBS_DIR`, a disk), never the state directory (S7: `job_kernel::spool_root`,
-which `spool_base` calls: with a ledger the stable directory, else the server's own, and there is no variant for the state directory). With `EXECD_STATE_DIR` they are in `<jobs>/execd-spool-<tag>/<mark>/` (`<tag>` hashes the state directory's path, so two ledgers in one jobs directory never clean up each other; `0700`, files `0600`, `O_EXCL`,
-`O_NOFOLLOW`), a directory no execd removes when it stops, which survives the process: the ledger names each job's spool by its
-path, so a restart finds it there. That name does not match `execd-jobs-<uid>-<pid>-<random>`, so the stale-directory cleanup at
-start never reads it. Without a state directory they are in this execd's own `execd-jobs-...` directory and die with it, as the
-jobs' ledger would not have kept them anyway. The state directory holds the ledger and nothing else: in a sandbox it is a tmpfs,
-where 8 MiB per job would be RAM and part of every memory snapshot. The spool's directory goes when the job is removed, and at a
-restart for every spool no recovered job names (`Spool::retain` over `<jobs>/execd-spool-<tag>`).
+**Where the files are.** Always under the jobs directory (`EXECD_JOBS_DIR`, a disk), never the state directory (S7:
+`job_kernel::spool_root`, which `spool_base` calls: with a ledger the stable directory, else the server's own). With
+`EXECD_STATE_DIR` they are in `<jobs>/execd-spool-<tag>/<mark>/` (`<tag>` hashes the state directory's path, so two
+ledgers in one jobs directory never clean up each other; `0700`, files `0600`, `O_EXCL`, `O_NOFOLLOW`), a directory no
+execd removes when it stops: the ledger names each job's spool by its path, so a restart finds it there. Without a state
+directory they are in this execd's own `execd-jobs-...` directory and die with it. The spool goes when the job is removed
+or its output dropped, and at a restart for every spool no recovered job names (`Spool::retain`). A new spool writes one
+byte and takes it away, so a start on a full disk is refused (`507`) rather than left waiting.
 
-**The stable directory is a trust boundary.** Its name is predictable and the jobs directory is shared (`/var/tmp` is world-writable), while execd (root) deletes inside it. `JobsDir::open` makes it non-recursively with mode `0700` and, every start, `lstat`s it: a real directory (never a link), owned by execd's uid, mode `0700`; anything else is refused and execd does not start (fail closed, logged). The directory is opened once (`O_DIRECTORY|O_NOFOLLOW`) and checked with `fstat` on the descriptor, and that descriptor is the only handle used afterwards: `Spool::create` makes a job's directory and files with `mkdirat` and `openat(O_NOFOLLOW|O_CREAT|O_EXCL)`, `Spool::at` and `Spool::retain` open and remove by name relative to it, and the opens that remain path-based (the tail, the journal, the ring) go through `/proc/self/fd/<n>` of the job's own held directory. A link swapped in at the stable directory's name after start is never followed (`a_link_swapped_in_after_start_is_not_followed`). The ledger still records the real name. A process that plants a link or a directory there gets a refusal, and nothing outside is touched.
+**The stable directory is a trust boundary.** Its name is predictable and the jobs directory is shared (`/var/tmp` is
+world-writable), while execd (root) deletes inside it. `JobsDir::open` makes it non-recursively with mode `0700` and, every
+start, `lstat`s it: a real directory (never a link), owned by execd's uid, mode `0700`; anything else is refused and execd
+does not start (fail closed, logged). The directory is opened once (`O_DIRECTORY|O_NOFOLLOW`) and checked with `fstat` on
+the descriptor, and that descriptor is the only handle used afterwards: `Spool::create`, `Spool::at` and `Spool::retain`
+work relative to it, and the opens that remain path-based (the log) go through `/proc/self/fd/<n>`. A link swapped in at
+the stable directory's name after start is never followed (`a_link_swapped_in_after_start_is_not_followed`).
 
-**The tail.** One task per job reads each file from its own offset into the job's ring (offsets, stderr labels and retention
-are still `crates/execd-ring`'s, R1-R6), a buffer from each file in turn, and does all of it (reads, chunk and journal writes, punching) on a thread off the runtime (`proc::off_runtime`), 16 rounds per batch, so a slow disk stalls that job's tail and no connection (one exception, below: a hot lane for a job with a reader attached). The tail never slows the job: the keeper writes to disk, never to the tail, so a tail that falls behind lets the file grow, one batch in flight per job. A file gives
-no readiness, so one `inotify` instance per server (`tail::Hub`) wakes the job's tail on `IN_MODIFY`: a write reaches the ring
-as soon as it reached it through a pipe, with no polling. The task always reads to the end before it waits, so a lost or doubled
-wake costs nothing, and a queue overflow wakes every tail. Bytes read are returned to the filesystem in 64 KiB steps
-(`FALLOC_FL_PUNCH_HOLE`), so between batches a spool holds what execd has not read plus under 64 KiB per stream.
-**Both punches are once a batch** (the spool's read prefix, and the pack's evicted strides): a punch writes its
-range to disk first (ext4), so one a piece made one disk write of 64 KiB, waited for, per 64 KiB of output. During
-a batch up to what it read stays held (2 MiB of spool, as much of pack), and every batch holds a `DISK_WRITERS` turn
-(a hot lane's permit is one, and the batch run on the runtime when no thread can be made keeps its caller's), so all
-jobs together hold back at most 8 × 4 MiB = 32 MiB, under `RECLAIM_ROOM`. With under `RECLAIM_ROOM` (128 MiB) free,
-or none known, each piece is punched as it goes, so a chunk is never refused for room a punch would have made
-(`tail::reclaim_now`, TR7, TR8). A crash mid-batch leaves evicted strides unpunched; recovery cuts the ring to the
-journal's end, then applies retention and punches (`Ring::settle`), in that order, so nothing is punched above the cut.
-**A chunk the disk will not give back is not a gap.** A `read` or a stream answers every byte before it; one that starts
-at it is refused (`read`, `/output`: `500`, `attach`: a last frame) with `cannot read the output`, and the caller asks again
-from the offset it reached (`tests/faults.rs`). A `read` that finds no byte below the end with no error (a short or
-missing file) is refused the same way; a stream tells those bytes as a gap.
-**A read that fails is not the end of the file.** The offset stays, the failure is logged with the job's mark, and the read is
-tried again (20 ms, doubling to 1 s) for as long as the job lives: the bytes are in the file. Once the job has ended, after
-`READ_TRIES` (8, about 1.3 s) failures the rest is declared lost (`execd_jobs::tail`, TR4 to TR6): the output ends that many
-bytes past what was read (the file's length less the offset; 1 when even that cannot be asked), a read, a stream and `logs`
-answer it as a **gap**, an ERROR names the job, and the ledger row keeps the count (`lost`) so a restart does not answer a
-complete output. A batch that panics is the same loss. So is a recovered job whose named spool cannot be opened. Red under
-`mut_read_error_is_eof` (`tests/silent.rs`).
+**One log a job.** The output is one log of segments, `<spool>/log/seg.<16 hex>`, format 4 (`src/log/format.rs`): a
+segment header with the text offset of its first byte, then one record a pipe read, each with its stream, its time and a
+CRC32C. The keeper alone writes it (`src/log/write.rs`); execd only reads (`src/log/read.rs`). There is no other file:
+no index, journal or saved offset. A segment is at least 256 KiB before the next begins, and whole segments go, oldest
+first, when the limit no longer needs them (`execd_log::retire`): a job keeps at least its limit and up to one segment
+more. What is read from the log, and what is a gap, is `execd_log::read` (L1-L10).
 
-A job needs no settle of its pipes (read until they close, go quiet 100 ms, or one pipe's worth of late bytes): when the shell
-exits or the group empties, the keeper is asked for what they hold, then execd reads the files to their ends. A restarted execd opens a recovered job's files and reads from the
-exact byte it stopped at (X1-X3, below), so what the job wrote while execd was down, on each stream and labelled, is read back.
+**Reading** (`jobs/output.rs`). `read`, `attach`, `/output` and `logs` list the log afresh, off the runtime, and are told
+where the job's published end is: nothing past it is answered. An answer is exact bytes, an exact gap (a window that
+starts past the offset asked for), or an error that keeps the place (`cannot read the output`); an empty answer below the
+end is that error. No lock is needed against the writer: a reader that holds a segment the keeper unlinks reads it whole.
+A stream keeps the reader's place, so following lists nothing.
 
-**A job's output has its own lock, and no I/O happens under a cell's** (`jobs/output.rs`). The ring, the time index, the journal and the spool
-are one `Output` behind an async mutex. The job's cell keeps only memory: the kernel state, the streams, and the output's `out_base` and `out_end` as
-last published. **Lock order: map, then cell; output, then cell; a cell's lock is a leaf** (nothing holding a cell or the map takes an output).
-The runtime thread only ever _awaits_ an output lock; only a thread of its own blocks on it (`output::try_thread`). Where no
-thread can be made (a process at its limit) the runtime does the work itself so that a job can still end, with the lock awaited
-first and the tail's only tried: it never blocks on a lock a waiting reader needs the runtime to release. This matters because the one runtime
-thread takes every cell's lock (`Jobs::alive`, `list`): a write that never returned under a cell would stop the whole server.
+**Publishing.** A running job's `out_base`, `out_end` and the time of its last record are published to its cell by its
+follower, woken by one `inotify` watch on `log/` (`src/watch.rs`). It reads the new records from where it stopped and looks
+for the lowest segment only when that one is gone. A refused look is logged, tried again (20 ms, doubling to 1 s), and
+changes nothing already published.
 
-- The tail takes the output, asks the kernel's `Push` of the cell, lets the cell go, writes times, ring and journal, then publishes `out_base` and
-  `out_end` to the cell. Publishing comes after the journal, so no client learns of a byte a restart could put at another offset, and a published
-  `out_end` always has its bytes behind it.
-- `read`, a stream and `logs` answer from the cell alone when there are no bytes to send. Otherwise they await the output and look at the cell
-  again (under the output's lock its numbers are the ring's). Bytes in the unfinished chunk are copied on the runtime; a window with bytes on
-  disk is read on a thread of its own (`output::read`), and a stream reads up to 512 KiB a hop (`READ_AHEAD`) and cuts its frames from
-  that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is stuck waits, and only it does; a stream keeps
-  sending heartbeats while it waits.
-- A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
-  lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
+**A job's end.** The keeper is asked for its verdict, then `output::finish` publishes the end: where the log ends, or, when
+output was lost, where the verdict's name says it ended (`lost.<16 hex>`), or one byte past the log when nothing says (a
+loss of unknown size). Never a clean end over a loss. An end is moved by a loss once, from the log's end
+(`output::tell_loss`), and is saved in the job's row as soon as it is final, before the row says ended, so an end once told
+never moves. A log that cannot be read at a job's end is tried `READ_TRIES` times (`execd_jobs::tail`, TR4 and TR5) and
+then declared lost; its files are kept.
+
+**The limit.** A keeper is told what its job may keep when it takes it, and again each time the running jobs' level moves
+it (`jobs::shrink`), a terminal's keeper and one from a previous execd included; a start waits until they have read it.
+
+**Recovery is the reader.** A restart opens each job's log, publishes what it finds before the server answers, and follows
+it. There is nothing to rebuild or make agree. A log that cannot be looked at is not an empty one: the job's reads are
+refused, and looked at again, and nothing is deleted. A spool the row names that is certainly not there is a gap to the
+saved end, or of unknown size. A power cut's torn or missing page ends a segment there; the next header's offset, or the
+ended job's saved end, sizes the gap.
+
+**A job's output has its own lock, and no I/O happens under a cell's.** `Output` is the spool and its files' lock; the
+output's lock only orders a deletion against the reads and the sync in flight. **Lock order: map, then cell; output, then
+cell; a cell's lock is a leaf** (nothing holding a cell or the map takes an output). The runtime thread only ever _awaits_
+an output lock; only a thread of its own blocks on it (`output::try_thread`). A removal and the retention mark the cell
+(`removed`, `tombstoned` with `out_base = out_end`) and delete the spool on a thread. A removal's answer waits for that; a
+handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
 
 **The sync of an ended job's output** (`jobs::sync_output`, `durable.rs`) holds that output's files (`Output::files`), no
-output's or cell's lock, on a thread of its own, after its sync turn is taken. A removal and the retention take the files
-before they unlink, so neither takes them from under the sync (`a_removal_waits_for_an_output_sync_in_flight`, red under
-`mut_output_sync_unlocked`); reads do not wait for it. With no thread to sync on it is a failed sync (logged, counted),
-never an `fsync` on the runtime.
+output's or cell's lock, on a thread of its own, after its sync turn is taken: every segment, `log/`, the spool and the
+directories that name it, before the row says ended. A removal and the retention take the files before they unlink
+(`a_removal_waits_for_an_output_sync_in_flight`, red under `mut_output_sync_unlocked`); reads do not wait for it. With no
+thread to sync on it is a failed sync (logged, counted), never an `fsync` on the runtime.
 
-`tests/faults.rs` holds one job's journal write, chunk write and chunk read and is served `list`, another job's `read` and `/livez`
-(`a_stuck_journal_write_does_not_stall_list_or_another_jobs_read`, `..._chunk_write_...`, `..._chunk_read_...`, the last red under
-`mut_ring_read_inline`).
-
-Measured (release builds, one 8-CPU builder, both sides alternating, medians of 5 rounds of `benches/jobs_io.py` and
-`benches/jobs_first_byte.py`): write to an attached client p50/p95 0.49/0.68 ms before and 0.46/0.72 after; `read` of 8 MiB 232 and
-229 MB/s; `true` while 16 jobs write flat out p99 1.04 and 1.01 ms. `attach` from the oldest offset is slower, 1,240 to 1,090 MB/s
-(-12%): the bytes on disk are now read on another thread and cross to the runtime's core. The live path adds no copy and no
-allocation a piece; a stream catching up holds one read of up to 512 KiB.
-
-**Resuming at an offset (X1-X3).** Each ledger entry names its job's spool directory (`spool`), and in it, beside the two files,
-are the ring's chunks (`ring/chunks`, one file: see "One file a job's chunks" below) and `journal`: the cursors of `out` and `err` at its start, then every piece execd consumed
-and has not yet written to a chunk, in the order it ring-ed it, with its stream. It is appended before the bytes read are returned
-to the filesystem and replaced (written aside, renamed) whenever the ring flushes a chunk, so it never holds more than the
-unfinished chunk and a byte is always in a spool file or the journal. A batch holds the job's **output** lock from before the kernel's `Push`
-through the journal write, and a removal marks the job (`let_go`) and then deletes its directory under that lock (`output::delete`), so no journal
-write runs against a directory being removed: a write that did could re-create `journal` after `remove_dir_all` had listed it and leave the
-directory behind (`a_removal_waits_for_the_journal_write_of_a_batch_in_flight`).
-
-**A journal write that fails** (a full disk, a short write) leaves the file with a fragment or without pieces. The next record rewrites it whole
-(written aside, renamed) before anything is appended to it again, and until a write succeeds the tail returns none of the spool's bytes to the
-filesystem, so what the journal does not hold is still in `out` and `err`: a crash then recovers the exact bytes, or, where chunks outran the
-journal, restarts from the files with the logged gap below (`tests/restart.rs`; red under `mut_journal_appends_behind_fragment` and
-`mut_journal_punches_while_broken`). Logged once a job.
-
-A restarted execd takes the chunks, then replays the
-journal, then reads each file from `execd_jobs::resume`: each stream resumes at its cursor plus its journalled bytes (X1), and the
-ring ends at the bytes consumed, `out + err` (X2), so a client's offset names the same byte before and after the restart, with
-the same stderr labels, and `read` at that offset answers the next byte with no gap. A journalled byte a chunk already holds is
-skipped (`replay_skip`, X3), so none is served twice; a crash between the journal's record of a chunk and its replacement
-is that case. A crash between a chunk's write and the journal's record leaves chunks ahead of the journal: they are cut back to
-its first byte (`chunks_kept`, X5; `Ring::cut`), the journal rebuilds what it holds, and the files, which give back only
-what the journal holds, give the rest again. Nothing past the journal's end was told to a client, so no offset moves and
-there is no gap (`mut_chunks_past_journal_kept`).
-With no journal, or one that disagrees with the chunks (`restart_cold`), the ring starts empty at the first chunk boundary past
-every offset the last one can have told (`cold_base`, X4) and the files are read from what they still hold: every reader is
-told one gap, bytes may repeat after it, and no offset goes back. The ring's offsets are then ahead of the file cursors by a
-`skew`, 8 bytes beside the journal, which `rebuild` adds and the next cold restart counts. Where the files replay the last ring
-exactly (nothing punched, one stream only, no skew) offsets stay where they were and there is no gap. A time index that cannot
-be read or written back never costs output: it is removed and the job's times are lost (LG21). Logged. Proven in Verus (`resume`, `replay_skip`; `mut_resume_cursor_lags`, `mut_resume_end_drops_journal`,
-`mut_resume_replays_chunked` are red); `tests/restart.rs` drives a crash mid-write and compares the answer before and after.
-
-**A pack that cannot be opened for writing at a restart is still recovered**, read through a read-only open, and the next
-chunk opens it again. Recovering nothing would start the output over and delete what the pack holds
-(`tests/restart.rs`).
-
-**After a power cut a file can have a hole where the next read starts.** The punch of what was read is metadata and can
-reach the disk when the journal appends that allowed it did not. A row saved by another boot whose `out` or `err` has a hole
-there is not read further: the ring keeps what the chunks and journal give back, and the output ends in a gap of the bytes
-the files hold past that point (`Tail::holed`; `tests/restart.rs`). No offset moves. On the same boot the page cache holds
-every append, so nothing is checked.
-
-A job's ring chunks therefore live in its spool (`<jobs>/execd-spool-<tag>/<mark>/ring/chunks` with a ledger), and the disk under it is a
-dependency: a job needs room to start (`507` when the disk is full, `500` for any other reason its spool cannot be made), and a job writing to a full disk blocks (above).
-
-**One file a job's chunks (`ring/chunks`).** A chunk file a 64 KiB means one inode per 64 KiB of output, and a create plus a close per chunk and an open plus a close per chunk read: 129 names for an 8 MiB job, and a chunk's creation measured at 36-45 us on this host, more than the 7 us it takes to copy the bytes into it (`reports/CAPY-13.md` in the crew's drive counts it). So a job's chunks are one file, at a stride of 72 KiB: chunk _k_'s bytes at `k * 72 KiB` and its 8 KiB of bits at `+ 64 KiB`. A chunk's offset is arithmetic on its index, never a table and never anything a client sends (`ring.rs`, `slot`), and:
-
-- **A chunk's bytes go down first and its bits after them, so the file's length is the record of which chunks are whole.** Chunk _k_ is whole when the length reaches the end of its payload (bits or not); a length that stops inside a payload is a chunk the crash cut short, and it is not counted — its offsets read back as the gap they are, never as zeros. A crash between a chunk's bytes and its bits is the window a chunk file and its sidecar have today: the bytes are there and the labels are missing, which reads as stdout. A chunk the disk refuses takes the file back to where the ring's window starts (`set_len`), so no half-written stride survives it.
-- **Eviction is a punch**, of all the strides a batch evicted at once. `FALLOC_FL_PUNCH_HOLE` of the chunk's stride frees its blocks and leaves its length, which is the stream's byte count. A hole reads as zeros, so **recovery takes the base from the file's first data byte** (`lseek(SEEK_DATA)`, rounded up to a stride), never from the length alone: a chunk the ring no longer holds is never served as data that never existed. The ring holds one descriptor for it while it writes (so a flush is one `pwrite`, not a create and a close) and drops it when the job ends, so an ended job holds none and a `read` opens the file once, not once a chunk (`Ring::close_pack`).
-- **The capability is probed once.** Its eviction is a punch, so on a filesystem without `FALLOC_FL_PUNCH_HOLE` (NFS, SMB, some FUSE) the pack would grow with the job's whole output. `spool::punch_hole_supported` asks the jobs directory's filesystem once — a two-page scratch file, one page punched, removed — and remembers the answer per directory; where it says no, the ring writes one file a chunk (and its `.e`), exactly the layout this build had before, with an `unlink` for eviction, and execd logs why at start. There is no flag to ask for the fallback: it is the filesystem's answer, not an operator's.
-- **How each chunk ends is recorded (`ring/chunks.ends`).** One version byte, then two bytes per chunk index (stdout's and stderr's last-byte kind: none, newline, other; `0` is not recorded), one `pwrite` a chunk, never punched. A recovered ring reads it: the chunks held get their endings back and the evicted bytes end as the nearest earlier chunk with a byte of the stream says, so a line at the base is served and a `gap` counts exactly the evicted bytes after a restart too (LOG5; `gap_cuts` decides, the record is only its input). A chunk with no record (a crash between its bytes and its record, a refused write, or the walk running into one) ends mid-line, the old answer. A ring directory an older build wrote has no such file: it recovers with the old behaviour (a fragment-or-line at the base is skipped to the next newline) and logs it. `mut_ring_recovers_blind` (the record not read) turns the ring's `a_recovered_ring_knows_whether_its_base_is_a_line_start` and `job_logs_op`'s `a_line_at_the_ring_edge_is_served_after_a_restart_too` red.
-- **A restart reads what is on disk, whatever this build prefers.** A `ring/chunks` file is the pack; a run of `%010x` files is the per-chunk layout, which a job that spanned an upgrade keeps for its life. Either way the journal's first byte (`floor`) is where the ring has to reach: a pack that stops short of it lost a chunk the journal had advanced past (a machine crash can order the journal's rename before the chunk's bytes; a process crash cannot), and everything before the journal's byte is the gap it was before the crash — the same gap a per-chunk file cut short leaves.
-
-Measured on this host, one 8 MiB job (`head -c 8388608 /dev/zero`, 128 chunks, `strace -f -y -ff`): 4 names in the spool instead of 129, 11.2 execd syscalls per 64 KiB instead of 13.2, and a chunk's 8 KiB of labels no longer a file each. `tests/pack.rs` holds it: one file for 8 MiB, the punchless fallback (a fault seam, since an NFS mount is not available here) across a restart, the torn stride rebuilt from the journal, a pack the journal had outrun declared as a gap with no zeros served, `read` and `attach` answering the same bytes, and the stride keeping every chunk's bytes and labels its own. `ring.rs` runs its differential test over both layouts, checks that no held chunk sits on a hole, and recovers a ring directory an older build wrote — served as it is and continued as it is, so a job that spans the upgrade keeps the layout it started with. The mutations, each red: `mut_pack_keeps_short_tail` (a torn stride counted as a chunk: the torn test and the ring's own go red), `mut_pack_ignores_punch_probe` (the pack used where the filesystem cannot punch: the fallback test goes red), `mut_pack_stride_overlap` (the bits where the next chunk's bytes go: the stride test goes red), `mut_pack_ignores_journal_floor` (a pack that stops short of the journal's first byte kept as it is, its chunk served as zeros: the journal-outran test and the ring's own go red).
+`src/ring.rs`, `src/tail.rs`, `src/times.rs` and `crates/execd-ring` are the stores this replaced. Nothing calls them;
+they go once `jobs/logs` has settled.
 
 ### A job's name, run, retention and time index (LG1-LG9, ADR 0005)
 
@@ -1345,51 +1292,9 @@ The scope's names are indexed (`Map::names`: scope, name, the runs the table hol
 changed only through `Map::insert` and `Map::take`, so a start's admission, its name decision and its insert are one
 critical section, and a named start reads the name's runs, not the table.
 
-**The time index (LG4-LG6).** For every read the tail makes into a job's ring, `times.rs` records (ring offset of the
-first byte, unix ns): a line's time is the entry with the greatest offset at or below its first byte, so it is the time of
-the read that delivered that byte. The record is a 16-byte append to `times` in the job's spool, in the same batch,
-under the same output lock, as the journal's piece, and before it: the order is index, ring, journal, so every byte
-on disk anywhere has its entry on disk or is covered by the one before it. There is no fsync and no second write path:
-a read within a millisecond (`INDEX_GAP_NS`) of the last indexed one shares its record, and a line's time, the time
-execd read it, is early by less than that. Once the index holds 65,536 records (`INDEX_DENSE`, 1 MiB) a read takes one
-only if 64 bytes (`INDEX_BYTES`) have been read since the last or a second (`INDEX_WAIT_NS`) has passed, so a time can
-then be early by under a second; eviction brings the count, and the precision, back. So the index of a ring of `R`
-bytes holds at most `65,536 + (R + 64 KiB) / 64` records, and one for each second it spans in which under 64 bytes were
-read: for the 8 MiB ring 197,632 records, 3.02 MiB; for a larger `retain_bytes`, 1 MiB + (`R` + 64 KiB) / 4. The vector
-may have reserved up to twice that, and the file holds up to twice the records before it is folded. In memory it
-is a sorted `Vec` bounded by the ring's window: when the ring evicts, `trim` drops all but the entry that covers the new
-base (`index_cover`), and the file is folded (written aside, renamed) when it holds more than twice the index and 256
-records.
-
-The index is synced only with an ended job's output ("What a machine crash keeps"), so after a machine crash mid-job (power loss or a kernel panic, not a crash of execd, which loses
-nothing the kernel holds) the file may be missing its newest records, or hold records for bytes the ring's or journal's
-files did not keep. `index_load` takes the file through the sorted rule and cuts it at the ring's end, so what survives
-is always sorted and never past the bytes; the cost is that a line whose own record was lost takes the time of the
-nearest earlier surviving entry (its time is early, never later than the true one, and its order among the job's lines
-is unchanged). That is acceptable: a running job's output has no fsync either, so a machine crash already loses a tail of
-the log, and the time is a display and merge key accurate to the read, not a record of truth; an fsync per record would
-add a disk flush to every millisecond of output, the hottest path, for a value the lost bytes make moot.
-
-It survives a restart as the ring does (X1-X3): `rebuild` loads the file after the ring and journal are back, takes it
-through `index_load` cut at the ring's end (an entry for a read whose bytes were not recovered is dropped, and the read
-that returns them indexes it again; a torn record, a repeated one or a clock that stepped back cannot unsort it), and
-writes the result back so what is appended next is in order with it. A job restarted without a journal (`restart_cold`)
-starts an empty index at its empty ring. A file that cannot be written back (a full disk) is removed: the lines keep
-their times until the next restart, and the job is one with lost times. No failure of the index drops output. A job whose output the retention dropped drops its index with the spool.
-Proven in Verus (`index_push`, `index_load`, `index_cover`): the index is sorted, offsets strictly increasing and times
-never decreasing, for every input and after any number of restarts; a read a millisecond on is never dropped while the
-index is under `INDEX_DENSE` records, nor one with 64 new bytes or a second on after (LG4-live); and a restart keeps
-every record of a sorted file (LG5-live). A write the disk refuses is logged once and stops the file (an append after a short write would
-misalign every record after it); the in-memory index goes on, and a restart reads the records that landed.
-
-**Cursor, order and tail (LG7-LG9, LG13-LG20).** `cursor_resume(at, base, end)` is where a read that names an offset
-starts: its own byte when the ring holds it, a gap of exactly `base - at` bytes then `base` when it does not, a refusal
-only for an offset past the end. Every entry of a read has a key `(time, run, place, rank)`, and `merge_lt` is the one
-order. A cursor says "every entry up to this key was given" (`given`, `mark_advance`) and names only the runs that differ
-(`may_omit`, `cursor_lists`): `lemma_omitted_run_resumes_exactly` is why a run left out resumes exactly, and
-`lemma_cursor_bounded` why the cursor is bounded by the runs still open. A run is known to a cursor by the stamp it was
-born with (`log_stamp`: never shared, never earlier than an earlier one), taken under the table's lock as it is inserted,
-so a reader that has seen a stamp has seen every run born before it.
+**A line's time** is the time of the log record that holds its first byte: microseconds, written by the keeper in the same
+record as the bytes, never decreasing within a job. There is no separate index to lose, so `since` is a search of segment
+headers and then records (`Log::first_at`), and a restart reads the same times back.
 
 | property                                                                                                                                                                                                                                              | `execd_jobs::logs`                                      | red under                                                                                                                                           |
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1552,10 +1457,6 @@ drops what the mark says was given (`window_owes`).
 `context`; not `limit`, `tail` or `follow`): a cursor used with others is `400 cursor_query_mismatch`
 (`Refused::CursorQuery`), for REST, the op and `Handle::logs`.
 
-**Lost times (LG21).** A time-index write the disk refuses removes the `times` file, so a restarted execd knows that
-job's times are not the ones given before (`Times::stopped`). Such a run is never left out of a cursor (`may_omit`) and
-one a cursor does not name is read from the start of its ring (`by_mark`): entries may repeat once; none is skipped.
-
 **Gaps.** `cursor_resume` said `Gap` (the ring evicted bytes the reader had not read): one `gap` per eviction, before the
 next line, whose `bytes` is the distance from where the reader was to the first line it is given (the evicted bytes and
 the fragment of the line cut at the ring's edge, which is dropped). The ring says whether a stream's evicted bytes ended
@@ -1599,8 +1500,7 @@ by arriving; execd does nothing for that.
 | the client leaves                                                                      | the stream's send fails; the reader and its chunk buffers are dropped; nothing is held in the job (no `streams` count)                            |
 | the job is removed under a query                                                       | its source is dropped; no entry, and it is not in the next cursor                                                                                 |
 | the ring evicts what the reader had not read (a slow follower, a resume from far back) | one `gap` with the byte count, then the surviving suffix; the cursor never names an evicted byte                                                  |
-| the time index has no entry for a line (no read was recorded)                          | the line takes the run's birth                                                                                                                    |
-| a restart of execd with a time index the disk had refused to take                      | that job is read again from the start by a cursor that does not name it: entries may repeat, none is skipped                                      |
+| no record gives a line a time (what was read is gone)                          | the line takes the run's birth                                                                                                                    |
 | a restart of execd                                                                     | marks and offsets persist (the ledger, the spool): a resume from a cursor before the crash gives no gap and no duplicate (`tests/job_logs_op.rs`) |
 | a `where` value that is not a string, an unknown `stream`, a cursor that is not ours   | `400` before any byte                                                                                                                             |
 
@@ -1930,7 +1830,7 @@ cold callers. No limit here is invented: each is the spec's, the agent's own, or
 | Job output                    | the last 8 MiB per job (`JOB_OUTPUT_RETENTION`), in whole chunks of 64 KiB **on disk** (`EXECD_JOBS_DIR`), so between 8 MiB and 8 MiB plus one chunk, in one file at a 72 KiB stride a chunk (`ring/chunks`); in memory, one unfinished chunk and one byte per full chunk | The spec: the endpoint keeps at least the last 8 MiB.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | a chunk's eviction; the job's `remove`, `kill` with `remove`, or `wipe`; shutdown | 256 MiB over the running jobs ("Running jobs: one total")                                                                                                                                         |
 | Job table                     | one entry per job started and not removed                                                                                                                                                                                                                                 | The agent keeps at most `MAX_YIELDED_JOBS` (4) + `MAX_INTENDED_JOBS` (8) running and `MAX_ENDED_JOBS` (8) ended per session and removes them with the session, so a session holds at most 20 entries. execd adds no second limit; an ended job whose client never removes it stays until execd exits.                                                                                                                                                                                                                                                                                                              | `remove`, `wipe`, `kill` with `remove`                                            | N sessions hold N times 20 entries, 160 MiB of files at the floor                                                                                                                                 |
 | Job `read`                    | at most the output held                                                                                                                                                                                                                                                   | A read cannot ask for more than the ring has.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | the answer being sent                                                             | N answers of at most 8 MiB plus a chunk, base64 encoded                                                                                                                                           |
-| Job tail                      | one task per job                                                                                                                                                                                                                                                          | It reads the job's two spool files into the ring and ends with the job: the group is empty and the files are read to their ends. Its spool holds the unread bytes plus under 64 KiB per stream.                                                                                                                                                                                                                                                                                                                                                                                                                    | as stated                                                                         | 2N tasks for N running jobs                                                                                                                                                                       |
+| Job follower                  | one task per running job                                                                                                                                                                                                                                                          | It reads the job's two spool files into the ring and ends with the job: the group is empty and the files are read to their ends. Its spool holds the unread bytes plus under 64 KiB per stream.                                                                                                                                                                                                                                                                                                                                                                                                                    | as stated                                                                         | 2N tasks for N running jobs                                                                                                                                                                       |
 | Job supervisor                | one task per job                                                                                                                                                                                                                                                          | Ends when the shell has exited, its group is empty and the end is recorded.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | the end                                                                           | N tasks for N running jobs                                                                                                                                                                        |
 | Callback attempts             | one in flight per job, 30 s each, 12 per count                                                                                                                                                                                                                            | N16, N18: a count is over within 723 s however the receiver behaves.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | the verdict, the 12th failure, a new `keep`, or the job's removal                 | N attempts at once, one request each, none pooled                                                                                                                                                 |
 | Callback client               | one `reqwest` client, built on the first attempt, with no idle connection kept                                                                                                                                                                                            | A deployment that never keeps a job with `notify` never builds it. A token never sits on a pooled socket.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | process exit                                                                      | built once                                                                                                                                                                                        |
@@ -2018,63 +1918,15 @@ which is loom's atomic under `--cfg beyond_loom`: `mise run test:loom` explores 
 two and three racing callers and of a release racing an arrival, and the first four models go red
 under a load-then-add version of `enter_within`.
 
-**Job output is written off the runtime.** The reads, ring chunk writes, journal appends and hole
-punching (`tail.rs` `Tail::drain_batch`, driven from `jobs.rs` `Tailing::flush`) run on a thread
-(`proc::off_runtime`), in batches of up to `tail::ROUNDS` = 16 rounds per file, and each batch holds
-one of the eight turns of `DISK_WRITERS` (`Ctx::disk_turn`) — the same turn the retention sweep's
-ledger write and unlinks take (`jobs.rs` `sweep`), so there is one gate for all off-loop disk work
-and the threads are bounded however many jobs write and sweeps run. Nothing is queued in memory: the
-spool file is the queue, written by the output keeper, so a slow disk makes the tail fall behind and the
-file grow, and never blocks another connection. A tail that finds no turn waits for one (logged at
-debug).
-
-One exception, decided by the kernel (`execd_jobs::tail::lane_take` and `lane_keep`, TR1 to TR3): a job with a
-stream open, while fewer than `HOT_LANES` = 4 lanes are held server-wide and a writer turn is free, drains on a
-**hot lane**: a thread of its own (`Tailing::hot`, `run_lane`) that holds one of the eight turns for as long as
-the reader is attached and sleeps on a condition variable the hub signals when a file is written. A write
-reaches the ring with no hop to a pool thread and no wait for a turn (the hop is the largest single wait of
-a keystroke, below). Nothing runs on the runtime: a stuck write stalls that thread and nobody else, as on the
-pool (`a_stuck_hot_lane_does_not_stall_an_unrelated_caller`). The lane ends, and returns its turn, when the last
-reader leaves or the job ends; a job over the bound, or with no free turn, uses the pool as before
-(`hot_lanes_are_bounded_and_end_with_their_last_reader`). Order, offsets, the journal's append before a punch,
-and what a replay after a crash returns are the same on both paths: one drainer per job at a time, the same
-cursors in the same order. A batch that read no full buffer has read both files to their ends and is idle
-without a further round of empty reads.
-
-The pool is a constant, not a knob. It bounds disk queue depth — how many writes are outstanding
-against the disk at once — not CPU, because each writer is a blocking thread that spends its time in
-`write`; eight is the depth the measurements above and every shipped default were taken at. There is
-no "write on the runtime" mode to select: that was the bug this change fixes (a stuck write held the
-runtime thread and every caller with it), and it lives on only as the test-only `mut_tail_write_inline`
-mutation, under which `a_stuck_output_write_does_not_stall_an_unrelated_caller` goes red.
-
-A job's **end** is recorded after its last flush (`supervise_after` → `flush`), so a disk that stops
-answering defers that job's `ended` state, and its retention, until the disk answers again. It defers
-no other job's end and never stalls the runtime; before this change the same wait ran on the runtime
-and stalled every caller instead.
-
-**The retention sweep takes the same turn.** Its decision is made in memory first (the output is
-evicted and the spool taken), then `Ctx::disk_turn` before the closure that writes the ledger and
-unlinks: with every turn held by a stuck batch, the decision shows at once (a read is a gap) and its
-durable side waits, bounded by the disk answering. It is one pass at a time by construction (one
-retention task, sequential sweeps), and the ledger-before-unlinks order is unchanged. The ordering
-across a crash is `tests/retention.rs` `a_crash_after_the_ledger_write_leaves_no_spool_behind`
-(`sweep_after_save=exit`); the turn is `a_retention_sweep_waits_for_a_disk_writer_turn`, red when
-`disk_turn` is deleted.
-
-**Ordering and durability** are the ones the ring and the journal already had: one tail task per job,
-one batch at a time, the journal appended before the batch punches the spool's bytes, and nothing
-else writes the ring. Ordering across batches is covered by
-`output_past_one_batch_keeps_its_order_and_every_byte` (4.9 MB through a stuck disk, every byte once,
-contiguous offsets), which goes red when a batch advances its offset short of what it read; durability
-across a crash is `tests/restart.rs` (`a_client_resumes_at_its_offset_across_a_crash_with_no_gap`),
-which goes red when the journal append is removed.
+**Job output is read off the runtime.** execd writes none of it: the output keeper does, one process for all jobs, so a
+slow disk holds the keeper and the jobs that fill their pipes, never a connection. Every read of a log (a request's, a
+stream's, the follower's look) runs on a thread of its own (`proc::off_runtime`), and a stuck read stalls only its
+asker (`a_stuck_log_read_does_not_stall_list_or_another_jobs_read`). `DISK_WRITERS` (8) turns bound the retention
+sweep's ledger write and unlinks: the decision is made in memory first (a read is a gap at once), then the durable side
+waits for a turn. The ledger is written before the unlinks
+(`a_crash_after_the_ledger_write_leaves_no_spool_behind`).
 
 **Tests** (`tests/faults.rs` unless named):
-`a_stuck_output_write_does_not_stall_an_unrelated_caller` (red under `mut_tail_write_inline`);
-`writer_threads_are_bounded_to_eight_and_the_rest_wait` (red without the semaphore, and red if
-`EXECD_DISK_WRITERS` is ever read again);
-`output_past_one_batch_keeps_its_order_and_every_byte`;
 `a_connection_with_no_descriptor_left_is_refused_503_not_left_waiting`;
 `with_shedding_off_a_connection_past_the_descriptor_limit_waits_as_before`;
 `a_request_past_the_cap_is_answered_503_with_a_reason_and_recovers`; `max_streams_zero_is_no_cap`;
@@ -2082,8 +1934,7 @@ which goes red when the journal append is removed.
 raise and the sizing are seen on a limit this machine does not have);
 `the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start`;
 `with_raise_nofile_zero_the_soft_limit_is_left_as_inherited`; `stream_limit` (in `lib.rs`) and the
-`admit` loom models. A stuck disk is a director holding
-`tail.batch`, which also says how many batches are held and the most there ever were. No test sleeps to reach a
+`admit` loom models. No test sleeps to reach a
 state.
 
 ## Deviations from the reference mock
@@ -2280,8 +2131,7 @@ permit to the first read); the frame is built at 173 and sent at 175; the client
 constraint is that hop, then the request itself. Three changes, each on that path and none of them a
 decision the kernel does not make:
 
-- a job with a reader attached drains on a hot lane (the kernel's `lane_take` and `lane_keep`, above), already
-  awake and already holding its writer turn: the hop is gone;
+- (these numbers were measured with the tail and its hot lanes, both gone; measure again before quoting them)
 - a batch that read no full buffer is idle without one more round of empty reads (that round was a second,
   empty hop to a writer thread for every echo);
 - the keeper writes a key to the master as soon as the frame arrives instead of after one more `poll`, and

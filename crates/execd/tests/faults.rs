@@ -712,7 +712,10 @@ async fn a_stuck_log_read_does_not_stall_list_or_another_jobs_read() {
     let a = addr(&e);
     let request = job_op(json!({ "op": "read", "id": "slow", "offset": 0, "max": 100 }));
     let stuck = tokio::spawn(async move { post(a, &[], &request).await });
-    hold.parked().await;
+    // The read in question is the one held: arrivals at the point before it was held do not count.
+    hold.points
+        .until("the read to be held", |p| p.held("log.read") == 1)
+        .await;
     // The reads after this one go through.
     hold.points.pass_new("log.read");
     the_rest_is_served(&e, false).await;

@@ -415,7 +415,7 @@ fn seed(state: &Path, n: usize, at: u64) {
     let rows: Vec<Value> = (0..n).map(|i| ended_row(i, at)).collect();
     std::fs::write(
         state.join("execd-jobs.json"),
-        serde_json::to_vec(&json!({ "version": 1, "jobs": rows })).unwrap(),
+        serde_json::to_vec(&json!({ "version": 2, "jobs": rows })).unwrap(),
     )
     .unwrap();
 }
@@ -475,7 +475,7 @@ async fn a_restart_keeps_the_tables_order() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
         state.join("execd-jobs.json"),
-        serde_json::to_vec(&json!({ "version": 1, "jobs": rows })).unwrap(),
+        serde_json::to_vec(&json!({ "version": 2, "jobs": rows })).unwrap(),
     )
     .unwrap();
     let mut e = Execd::start(&settings(&state, &jobs, None), &[]);
@@ -591,7 +591,7 @@ async fn a_restart_does_not_scan_the_proc_table_once_per_ended_row() {
     let rows: Vec<Value> = (0..N).map(|i| ended_row(i, at)).collect();
     std::fs::write(
         state.join("execd-jobs.json"),
-        serde_json::to_vec(&json!({ "version": 1, "jobs": rows })).unwrap(),
+        serde_json::to_vec(&json!({ "version": 2, "jobs": rows })).unwrap(),
     )
     .unwrap();
 

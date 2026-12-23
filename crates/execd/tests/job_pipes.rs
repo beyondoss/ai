@@ -829,3 +829,35 @@ async fn a_gathered_pipe_is_read_again_within_a_fraction_of_a_millisecond() {
     let median = gaps[gaps.len() / 2];
     assert!(median < 700, "reads {median} us apart");
 }
+
+/// The order of stdout and stderr, over 200 runs each. A write the keeper read before the program wrote to the
+/// other stream keeps its place: so, with 10 ms between them (far more than the keeper takes to wake on a loaded
+/// host), the order is the program's. Writes that reach both pipes between two of the keeper's reads have no
+/// order it can know: the pipe written first is read first and whole. So with a few hundred microseconds or
+/// nothing between, the second stdout write may join the first, ahead of the stderr one, and that is all: each
+/// stream is in order, and what was written first is first.
+#[tokio::test]
+async fn stdout_and_stderr_keep_their_order_wherever_the_pipes_can_tell_it() {
+    let execd = Execd::start(&[], &[]);
+    let a = SocketAddr::V4(execd.addr);
+    for (name, gap) in [
+        ("apart", "sleep 0.01;"),
+        ("close", "sleep 0.0003;"),
+        ("none", ""),
+    ] {
+        let script = format!("printf AAA; {gap} printf BBB >&2; {gap} printf CCC");
+        let mut joined = 0;
+        for run in 0..200 {
+            let id = format!("{name}{run}");
+            start(a, &id, &script).await;
+            ended(a, &id).await;
+            let got = output(a, &id).await;
+            if got == b"AAACCCBBB" && name != "apart" {
+                joined += 1;
+            } else {
+                assert_eq!(got, b"AAABBBCCC", "{name}, run {run}");
+            }
+        }
+        println!("{name}: {joined} of 200 runs read the two stdout writes together");
+    }
+}
