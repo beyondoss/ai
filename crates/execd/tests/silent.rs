@@ -122,12 +122,13 @@ async fn lost_output_is_a_gap(fault: impl Fn(&Points)) {
     fault(&f.points);
     f.open();
     ended(e, "j").await;
+    // Nothing of it was ever read, so how much there was is unknown: one byte says it.
     assert_eq!(
         read(e, "j", 0).await,
-        (6, 6, Vec::new()),
+        (1, 1, Vec::new()),
         "a complete answer"
     );
-    assert_eq!(row(e, "j").await["outputEnd"], 6);
+    assert_eq!(row(e, "j").await["outputEnd"], 1);
     let a = post(
         addr(e),
         &[],
@@ -135,27 +136,26 @@ async fn lost_output_is_a_gap(fault: impl Fn(&Points)) {
     )
     .await;
     let frames = a.frames();
-    assert!(frames.iter().any(|f| f["gap"] == 6), "{frames:?}");
+    assert!(frames.iter().any(|f| f["gap"] == 1), "{frames:?}");
     assert!(e.log().contains(&mark), "not logged: {}", e.log());
 }
 
-/// Red under `mut_read_error_is_eof`.
 #[tokio::test]
-async fn a_spool_that_cannot_be_read_at_the_end_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap(|p| p.fail("spool.read", nix::libc::EIO)).await;
+async fn a_log_that_cannot_be_read_at_the_end_is_a_gap_and_is_logged() {
+    lost_output_is_a_gap(|p| p.fail("log.read", nix::libc::EIO)).await;
 }
 
 #[tokio::test]
-async fn a_tail_batch_that_panics_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap(|p| p.panic("spool.read")).await;
+async fn a_look_at_the_log_that_panics_is_a_gap_and_is_logged() {
+    lost_output_is_a_gap(|p| p.panic("log.read")).await;
 }
 
 #[tokio::test]
-async fn a_spool_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
+async fn a_log_read_that_fails_for_a_while_is_retried_and_loses_nothing() {
     let f = Faulted::start();
     let e = &f.execd;
     let mark = f.gated("j", "exec sleep 300").await;
-    f.points.fail("spool.read", nix::libc::EIO);
+    f.points.fail("log.read", nix::libc::EIO);
     f.open();
     until("the failure in the log", async || {
         e.log()
@@ -272,9 +272,9 @@ fn spool(jobs: &Path, mark: &str) -> PathBuf {
         .expect("the job's spool")
 }
 
-/// A recovered job whose spool cannot be opened is not a job that printed nothing.
+/// A recovered job whose spool is not there is not a job that printed nothing.
 #[tokio::test]
-async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
+async fn a_spool_that_is_gone_after_a_restart_is_a_gap() {
     let state = tempfile::tempdir().unwrap();
     let jobs = tempfile::tempdir().unwrap();
     let s = state.path().join("ledger");
@@ -290,9 +290,7 @@ async fn a_spool_that_cannot_be_opened_after_a_restart_is_a_gap() {
     ended(&first, "j").await;
     first.child.kill().unwrap();
     first.child.wait().unwrap();
-    let out = spool(jobs.path(), &mark).join("out");
-    std::fs::remove_file(&out).unwrap();
-    std::fs::create_dir(&out).unwrap();
+    std::fs::remove_dir_all(spool(jobs.path(), &mark)).unwrap();
     let mut second = Execd::start(&settings, &[]);
     let (offset, end, data) = read(&second, "j", 0).await;
     assert!(

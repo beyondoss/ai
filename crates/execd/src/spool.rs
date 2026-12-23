@@ -29,13 +29,14 @@
 //! whose jobs directory cannot punch keeps one file per chunk.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io;
+use std::io::{self, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::sync::Arc;
 
 use crate::fault::{self, At, Who};
 use nix::fcntl::{OFlag, open, openat};
 use nix::sys::stat::{Mode, fstat, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -601,14 +602,36 @@ pub(crate) struct Spool {
 }
 
 impl Spool {
-    /// Create `<base>/<mark>`, `0700`: the keeper makes the job's log in it.
+    /// Create `<base>/<mark>`, `0700`: the keeper makes the job's log in it. **A disk with no room for that
+    /// refuses the start** rather than leaving a job that only waits: a byte is written and taken away.
     pub fn create(base: &Base, mark: &str) -> io::Result<Self> {
-        base.make_dir(mark)?;
-        Ok(Self {
+        const ROOM: &str = "room";
+        let dir = base.make_dir(mark)?;
+        let spool = Self {
             dir: base.path().join(mark),
             base: base.clone(),
             mark: mark.to_string(),
+        };
+        let room = openat(
+            &dir,
+            ROOM,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(io::Error::from)
+        .and_then(|fd| {
+            fault::write_all(At::SpoolCreate, Who::Mark(mark), b"\n", |b| {
+                File::from(fd).write_all(b)
+            })
         })
+        .and_then(|()| unlinkat(&dir, ROOM, UnlinkatFlags::NoRemoveDir).map_err(io::Error::from));
+        match room {
+            Ok(()) => Ok(spool),
+            Err(e) => {
+                spool.remove();
+                Err(e)
+            }
+        }
     }
 
     /// The spool at `dir`, which a previous execd made (the ledger names it). `None`: it is not in `base`,

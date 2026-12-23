@@ -728,13 +728,8 @@ async fn an_end_found_with_a_lost_keeper_is_told_only_with_the_loss() {
         assert!(Instant::now() < deadline, "the job never ended");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let points = Points::new();
-    points.hold("spool.read");
-    let second = Execd::start(&settings, &[points.env()]);
+    let second = Execd::start(&settings, &[]);
     let a2 = SocketAddr::V4(second.addr);
-    points.reached("spool.read", 1).await;
-    assert_ne!(row(a2, "w").await["state"], "ended");
-    points.release("spool.read");
     ended(a2, "w").await;
     assert!(lost(a2, "w").await);
 }

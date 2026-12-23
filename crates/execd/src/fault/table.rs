@@ -134,6 +134,7 @@ points! {
     TimesUnlink "times.unlink" EFFECT Blocking "times.rs: a temporary removed, or an index the disk refused";
     TimesAppend "times.append" WRITE Blocking "times.rs: a record appended";
     SpoolMkdir "spool.mkdir" EFFECT Blocking "spool.rs: a directory of the spool";
+    SpoolCreate "spool.create" WRITE Blocking "spool.rs: a new job's spool asked for room";
     SpoolOpen "spool.open" EFFECT Blocking "spool.rs: a job's spool looked at after a restart";
     SpoolRemove "spool.remove" EFFECT Blocking "spool.rs: a spool removed";
     SpoolRead "spool.read" PASS Blocking "tail.rs: one read of a job's output file";

@@ -580,9 +580,11 @@ async fn a_job_writing_over_8_mib_shows_retention_in_the_offset() {
     assert_eq!(o["end"].as_u64(), Some(total as u64));
     let kept_from = o["offset"].as_u64().unwrap();
     assert!(kept_from > 0, "offset 0 was not clamped: {o}");
+    // At least the 8 MiB, and at most one segment of 256 KiB (and one read) more.
+    let kept = total as u64 - kept_from;
     assert!(
-        total as u64 - kept_from <= 8 * MIB as u64,
-        "more than 8 MiB retained: {o}"
+        (8 * MIB as u64..=8 * MIB as u64 + (320 << 10)).contains(&kept),
+        "{kept} bytes retained: {o}"
     );
     assert_eq!(unb64(&o["data"]), b"x");
     // The same window through the RPC.

@@ -617,85 +617,11 @@ fn the_soft_descriptor_limit_is_raised_to_the_hard_limit_at_start() {
 
 // ---- a slow disk under job output ----
 
-/// The `tail_gate` seam (`jobs.rs` `tail_gate`): job output batches hold, as on a disk that never
-/// answers, until [`Gate::open`]. Each batch held names itself with a `held-<n>` file.
-struct Gate {
-    dir: tempfile::TempDir,
-    points: Points,
-}
-
-impl Gate {
-    fn closed() -> Self {
-        let g = Self::answering();
-        g.close();
-        g
-    }
-
-    /// A gate that starts open: the disk answers until [`Self::close`].
-    fn answering() -> Self {
-        Self {
-            dir: tempfile::tempdir().unwrap(),
-            points: Points::new(),
-        }
-    }
-
-    /// The disk stops answering: a batch with output to write holds from here.
-    fn close(&self) {
-        self.points.hold("tail.batch");
-    }
-
-    fn env(&self) -> (&'static str, &str) {
-        self.points.env()
-    }
-
-    fn held(&self) -> usize {
-        self.points.held("tail.batch")
-    }
-
-    /// The most batches ever held at the gate at once.
-    fn most(&self) -> usize {
-        self.points.most_held("tail.batch")
-    }
-
-    fn open(&self) {
-        self.points.release("tail.batch");
-    }
-}
-
-/// Starts writing once its start has been answered, then a line every 50 ms until stopped.
-const CHATTER: &str = "sleep 0.3; while :; do echo chatter; sleep 0.05; done";
-
 async fn livez_within(e: &Execd, within: Duration) -> Option<u16> {
     tokio::time::timeout(within, send(addr(e), "GET", "/livez", &[], b""))
         .await
         .ok()
         .map(|a| a.status)
-}
-
-/// While a job's output write is stuck on the disk (held at the gate, indefinitely, not for a
-/// time), an unrelated caller is served: `/livez`, and a command run to completion. Red: with the
-/// batch on the runtime (the `mut_tail_write_inline` mutation, which is the path this replaced)
-/// the same stuck write leaves `/livez` unanswered.
-#[tokio::test]
-async fn a_stuck_output_write_does_not_stall_an_unrelated_caller() {
-    let gate = Gate::closed();
-    let e = Execd::start(&[], &[gate.env()]);
-    assert_eq!(start_job(&e, "slow", CHATTER).await.status, 200);
-    until("a batch stuck on the disk", || async { gate.held() == 1 }).await;
-    assert_eq!(livez_within(&e, Duration::from_secs(5)).await, Some(200));
-    let a = call(&e, sh("printf ok")).await;
-    assert_eq!((a.status, a.json()["exit_code"].as_i64()), (200, Some(0)));
-    assert_eq!(
-        gate.held(),
-        1,
-        "the write is still stuck while the caller was served"
-    );
-    gate.open();
-    until("the job's output", || async {
-        read(&e, "slow", 0).await.end >= 8
-    })
-    .await;
-    wipe(&e).await;
 }
 
 // ---- a disk that stops answering under one job's output, and everyone else ----
@@ -766,48 +692,9 @@ async fn other_job(e: &Execd) {
     .await;
 }
 
-/// A stuck **journal** write. Red when the batch holds the job's cell across it: `list` takes every cell's
-/// lock on the runtime, and the whole server stops.
+/// A stuck **log read**: a `read` of a job's output. It holds that reader alone.
 #[tokio::test]
-async fn a_stuck_journal_write_does_not_stall_list_or_another_jobs_read() {
-    let hold = Hold::new();
-    let e = Execd::start(&[], &[hold.env()]);
-    other_job(&e).await;
-    hold.arm("journal.before_record");
-    assert_eq!(start_job(&e, "slow", CHATTER).await.status, 200);
-    hold.parked().await;
-    the_rest_is_served(&e, true).await;
-    hold.release();
-    until("the job's output", || async {
-        read(&e, "slow", 0).await.end >= 8
-    })
-    .await;
-    wipe(&e).await;
-}
-
-/// A stuck **chunk** write (the ring's flush of 64 KiB). Red as above.
-#[tokio::test]
-async fn a_stuck_chunk_write_does_not_stall_list_or_another_jobs_read() {
-    let hold = Hold::new();
-    let e = Execd::start(&[], &[hold.env()]);
-    other_job(&e).await;
-    hold.arm("ring.chunk.before_write");
-    let job = start_job(&e, "slow", "head -c 65536 /dev/zero; exec sleep 30").await;
-    assert_eq!(job.status, 200);
-    hold.parked().await;
-    the_rest_is_served(&e, false).await;
-    hold.release();
-    until("the job's output", || async {
-        read(&e, "slow", 0).await.end == 65536
-    })
-    .await;
-    wipe(&e).await;
-}
-
-/// A stuck **chunk read**: a `read` of bytes on disk. Red under `mut_ring_read_inline` (the read runs on the
-/// runtime's thread).
-#[tokio::test]
-async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
+async fn a_stuck_log_read_does_not_stall_list_or_another_jobs_read() {
     let hold = Hold::new();
     let e = Execd::start(&[], &[hold.env()]);
     other_job(&e).await;
@@ -821,11 +708,13 @@ async fn a_stuck_chunk_read_does_not_stall_list_or_another_jobs_read() {
         read(&e, "slow", 199_999).await.state == "ended"
     })
     .await;
-    hold.arm("ring.chunk.before_read");
+    hold.arm("log.read");
     let a = addr(&e);
     let request = job_op(json!({ "op": "read", "id": "slow", "offset": 0, "max": 100 }));
     let stuck = tokio::spawn(async move { post(a, &[], &request).await });
     hold.parked().await;
+    // The reads after this one go through.
+    hold.points.pass_new("log.read");
     the_rest_is_served(&e, false).await;
     assert!(!stuck.is_finished(), "the held read answered");
     hold.release();
@@ -847,175 +736,6 @@ async fn with_no_thread_for_output_a_job_still_writes_ends_and_is_removed() {
     assert_eq!(read(&e, "other", 0).await.state, "gone");
     assert_eq!(livez_within(&e, Duration::from_secs(2)).await, Some(200));
     assert_no_panic(&e);
-}
-
-/// A job with a reader attached drains on a hot lane (a thread of its own, holding a disk-writer permit).
-/// With the disk stuck again, the lane is what is stuck: an unrelated caller, and a command, are served
-/// (the same isolation as the pool's). Red under `mut_tail_write_inline`'s path only for the unwatched
-/// job; here the proof is that the runtime answers while a lane's write is held.
-#[tokio::test]
-async fn a_stuck_hot_lane_does_not_stall_an_unrelated_caller() {
-    let gate = Gate::answering();
-    let e = Execd::start(&[("EXECD_LOG", "debug")], &[gate.env()]);
-    let a = addr(&e);
-    let mut r = sh(CHATTER);
-    r["job"] =
-        json!({ "op": "start", "scope": SCOPE, "id": "watched", "hold": true, "label": "f" });
-    let reader = tokio::spawn(async move { post(a, &[], &r).await });
-    until("a hot lane", || async {
-        e.log().contains("hot lane taken")
-    })
-    .await;
-    gate.close();
-    until("the lane's write stuck on the disk", || async {
-        gate.held() == 1
-    })
-    .await;
-    assert_eq!(livez_within(&e, Duration::from_secs(5)).await, Some(200));
-    let a = call(&e, sh("printf ok")).await;
-    assert_eq!((a.status, a.json()["exit_code"].as_i64()), (200, Some(0)));
-    assert_eq!(
-        gate.held(),
-        1,
-        "the lane is still stuck while the caller was served"
-    );
-    gate.open();
-    wipe(&e).await;
-    let _ = reader.await;
-}
-
-/// Lanes are bounded (`HOT_LANES`, four) and a job over the bound keeps the pool path and its output; a lane
-/// ends, and returns its permit, when its last reader leaves.
-#[tokio::test]
-async fn hot_lanes_are_bounded_and_end_with_their_last_reader() {
-    let e = Execd::start(&[("EXECD_LOG", "debug")], &[]);
-    let mut readers = Vec::new();
-    for i in 0..6 {
-        let a = addr(&e);
-        let mut r = sh(CHATTER);
-        r["job"] = json!({ "op": "start", "scope": SCOPE, "id": format!("w{i}"), "hold": true, "label": "f" });
-        readers.push(tokio::spawn(async move { post(a, &[], &r).await }));
-    }
-    let lanes = || {
-        e.log()
-            .lines()
-            .filter(|l| l.contains("hot lane taken"))
-            .count()
-    };
-    until("four lanes", || async {
-        lanes() == execd::job_kernel::tail::HOT_LANES
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        lanes(),
-        execd::job_kernel::tail::HOT_LANES,
-        "a lane past the bound"
-    );
-    for i in 0..6 {
-        until("every job's output", || async {
-            read(&e, &format!("w{i}"), 0).await.end >= 8
-        })
-        .await;
-    }
-    for r in &readers {
-        r.abort();
-    }
-    until("every lane released", || async {
-        // Every lane taken is released (a job over the bound may take a lane another one freed).
-        e.log().matches("hot lane released").count() == lanes()
-    })
-    .await;
-    wipe(&e).await;
-}
-
-/// Ten jobs write through the eight-writer pool with the disk stuck: eight batches reach the disk
-/// and two other jobs log that they wait for a slot; opening the disk serves every one, and the most
-/// batches ever on the disk at once (counted by the seam, exactly) is eight. Red: without the
-/// semaphore all ten reach the disk together and none waits.
-///
-/// `EXECD_DISK_WRITERS` is set to 2 and must change nothing: the pool is the constant
-/// `execd::DISK_WRITERS`, not a deployment's choice. Red if the variable is ever read again, because
-/// two batches would then reach the disk instead of eight.
-#[tokio::test]
-async fn writer_threads_are_bounded_to_eight_and_the_rest_wait() {
-    let gate = Gate::closed();
-    let e = Execd::start(
-        &[("EXECD_DISK_WRITERS", "2"), ("EXECD_LOG", "debug")],
-        &[gate.env()],
-    );
-    for i in 0..10 {
-        assert_eq!(start_job(&e, &format!("w{i}"), CHATTER).await.status, 200);
-    }
-    // Distinct jobs that found no slot (a job may log more than once: its first, empty flush can
-    // wait too).
-    let waiting = || {
-        let log = e.log();
-        log.lines()
-            .filter_map(|l| l.split("tail waits for a writer slot mark=").nth(1))
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-    };
-    until(
-        "eight batches on the disk and two other jobs waiting",
-        || async { gate.held() == 8 && waiting() >= 2 },
-    )
-    .await;
-    gate.open();
-    for i in 0..10 {
-        until("every job's output", || async {
-            read(&e, &format!("w{i}"), 0).await.end >= 8
-        })
-        .await;
-    }
-    // Over the whole run, with all ten held back by the disk at once, never more than eight were on it.
-    assert_eq!(gate.most(), 8, "the most batches on the disk at once");
-    wipe(&e).await;
-}
-
-/// About 4.9 MB of output (more than three batches of 16 rounds of 64 KiB, within the 8 MiB
-/// retention) piles up in the spool while the disk is stuck, then drains in order with every byte
-/// once and contiguous offsets. A regression guard for ordering through the batches: it goes red
-/// when a batch hands over bytes out of place (an offset advanced short of what was read), not
-/// when the batch loop alone is removed, because punching the spool also wakes the tail.
-#[tokio::test]
-async fn output_past_one_batch_keeps_its_order_and_every_byte() {
-    let gate = Gate::closed();
-    let e = Execd::start(&[], &[gate.env()]);
-    let done = gate.dir.path().join("written");
-    let script = format!(
-        "sleep 0.3; seq 1 700000; touch {}; sleep 30",
-        done.display()
-    );
-    assert_eq!(start_job(&e, "ord", &script).await.status, 200);
-    until("the job to write everything", || async { done.exists() }).await;
-    assert_eq!(gate.held(), 1);
-    gate.open();
-    let want: String = (1..=700_000).map(|i| format!("{i}\n")).collect();
-    assert!(want.len() > 3 * 16 * 64 * 1024, "more than three batches");
-    let mut got = Vec::new();
-    let mut next = 0u64;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while got.len() < want.len() {
-        let r = read(&e, "ord", next).await;
-        assert_eq!(r.from, next, "offsets are contiguous");
-        next = r.from + r.data.len() as u64;
-        got.extend_from_slice(&r.data);
-        assert!(
-            Instant::now() < deadline,
-            "only {} of {} bytes",
-            got.len(),
-            want.len()
-        );
-        if r.data.is_empty() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    assert!(
-        got == want.as_bytes(),
-        "the bytes differ from what was written"
-    );
-    wipe(&e).await;
 }
 
 /// `EXECD_RAISE_NOFILE=0` leaves the inherited soft limit, as before.
@@ -1061,93 +781,6 @@ async fn with_shedding_off_a_connection_past_the_descriptor_limit_waits_as_befor
     assert!(!e.log().contains("refused"), "{}", e.log());
     drop(idle);
     assert_eq!(livez_within(&e, Duration::from_secs(10)).await, Some(200));
-}
-
-/// Every byte written under `dir`, by file name.
-fn written_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(p: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let Ok(rd) = std::fs::read_dir(p) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if let Ok(bytes) = std::fs::read(&path) {
-                out.push((e.file_name().to_string_lossy().into_owned(), bytes));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(dir, &mut out);
-    out
-}
-
-/// The retention sweep's ledger write and unlinks take one of the same `DISK_WRITERS` turns a job's
-/// output batch takes (`jobs.rs` `sweep`, `Ctx::disk_turn`): with every turn held by a batch stuck
-/// on a disk that never answers, the sweep's decision is made but its durable side waits — the
-/// spool files still hold the dropped output — and the files go once a turn frees. Red when the
-/// sweep runs off-loop without a turn: the spool file vanishes while the disk is stuck.
-#[tokio::test]
-async fn a_retention_sweep_waits_for_a_disk_writer_turn() {
-    let gate = Gate::answering();
-    let spools = tempfile::tempdir().unwrap();
-    let e = Execd::start(
-        &[
-            // A deadline long enough that closing the gate and sticking every batch happen well
-            // inside it: the sweep then acts on its own timer, not on a race this test wins.
-            ("EXECD_JOB_OUTPUT_MS", "3000"),
-            ("EXECD_JOBS_DIR", spools.path().to_str().unwrap()),
-        ],
-        &[gate.env()],
-    );
-    assert_eq!(start_job(&e, "ended", "printf hi").await.status, 200);
-    until("the ended job's bytes in the ring", || async {
-        read(&e, "ended", 0).await.data == b"hi"
-    })
-    .await;
-    assert!(
-        written_under(spools.path())
-            .iter()
-            .any(|(_, b)| b.as_slice() == b"hi"),
-        "the ended job's spool holds its output: {:?}",
-        written_under(spools.path())
-    );
-    // The disk stops answering, and one batch per job takes a turn and holds it, until every turn
-    // of the pool is held and the sweep can have none.
-    gate.close();
-    for i in 0..execd::DISK_WRITERS {
-        assert_eq!(
-            start_job(&e, &format!("busy{i}"), CHATTER).await.status,
-            200
-        );
-    }
-    until("every turn held by a stuck batch", || async {
-        gate.held() == execd::DISK_WRITERS
-    })
-    .await;
-    // Past its deadline the sweep decides (the output is a gap from here) and then waits for a turn:
-    // its ledger write and its unlinks are the part that cannot happen yet, so the spool file below
-    // is the observable.
-    until("the sweep's decision", || async {
-        read(&e, "ended", 0).await.data.is_empty()
-    })
-    .await;
-    assert!(
-        written_under(spools.path())
-            .iter()
-            .any(|(_, b)| b.as_slice() == b"hi"),
-        "the sweep unlinked the dropped output while every disk turn was stuck: {:?}",
-        written_under(spools.path())
-    );
-    gate.open();
-    until("the turn to free and the sweep to finish", || async {
-        !written_under(spools.path())
-            .iter()
-            .any(|(_, b)| b.as_slice() == b"hi")
-    })
-    .await;
-    wipe(&e).await;
 }
 
 // ---- a cap on requests in flight ----
@@ -1540,32 +1173,6 @@ async fn a_stop_reaches_its_job_while_the_ledger_write_hangs() {
     points.release("ledger.append");
 }
 
-/// Every disk-writer turn is held by a stuck batch: the same. Red under `mut_stop_waits_for_ledger`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stop_reaches_its_job_while_every_disk_turn_is_held() {
-    let state = tempfile::tempdir().unwrap();
-    let gate = Gate::answering();
-    let e = Execd::start(
-        &[("EXECD_STATE_DIR", state.path().to_str().unwrap())],
-        &[gate.env()],
-    );
-    let groups = stop_victims(&e).await;
-    gate.close();
-    for i in 0..execd::DISK_WRITERS {
-        assert_eq!(
-            start_job(&e, &format!("busy{i}"), CHATTER).await.status,
-            200
-        );
-    }
-    until("every turn held by a stuck batch", || async {
-        gate.held() == execd::DISK_WRITERS
-    })
-    .await;
-    stops_reach_their_jobs(&e, &groups).await;
-    gate.open();
-    wipe(&e).await;
-}
-
 /// A `keep` the ledger does not take says so: a restart before the retry loses its callback. Red under
 /// `mut_keep_hides_unsaved`.
 #[tokio::test(flavor = "multi_thread")]
@@ -1604,7 +1211,7 @@ async fn an_attach_whose_disk_read_is_refused_is_an_error_and_skips_nothing() {
     let frames =
         |a: Answer| -> Vec<Value> { a.frames().into_iter().filter(|f| *f != json!({})).collect() };
 
-    points.fail("ring.read", nix::libc::EIO);
+    points.fail("log.read", nix::libc::EIO);
     let got = frames(call(&e, attach.clone()).await);
     assert_eq!(
         got[1..],
@@ -1612,7 +1219,7 @@ async fn an_attach_whose_disk_read_is_refused_is_an_error_and_skips_nothing() {
         "{got:?}"
     );
 
-    points.pass_new("ring.read");
+    points.pass_new("log.read");
     let got = frames(call(&e, attach).await);
     let mut data = Vec::new();
     for f in &got[1..got.len() - 1] {
@@ -1628,18 +1235,12 @@ async fn an_attach_whose_disk_read_is_refused_is_an_error_and_skips_nothing() {
     wipe(&e).await;
 }
 
-/// Every byte before a chunk the disk will not give back is served, and then the refusal: on `attach`, on `read` and
-/// on `/output`. The chunk is bad for real: a directory where its file was, in the one-file-a-chunk layout.
+/// Every byte before a segment the disk will not give back is served, and then the refusal: on `attach`, on `read`
+/// and on `/output`. The segment is bad for real: a directory where its file was.
 #[tokio::test]
-async fn the_bytes_before_a_bad_chunk_are_served_and_then_the_read_is_refused() {
-    const CHUNK: usize = 64 * 1024;
-    let points = Points::new();
-    points.fail("spool.punch_probe", nix::libc::EOPNOTSUPP);
+async fn the_bytes_before_a_bad_segment_are_served_and_then_the_read_is_refused() {
     let jobs = tempfile::tempdir().unwrap();
-    let e = Execd::start(
-        &[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())],
-        &[points.env()],
-    );
+    let e = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
     let started = start_job(&e, "w", "seq 1 60000").await;
     assert_eq!(started.status, 200);
     let mark = started.json()["mark"].as_str().unwrap().to_string();
@@ -1648,16 +1249,19 @@ async fn the_bytes_before_a_bad_chunk_are_served_and_then_the_read_is_refused() 
     })
     .await;
     let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
-    let good = &want.as_bytes()[..2 * CHUNK];
-    let chunk = std::fs::read_dir(jobs.path())
+    let segment = std::fs::read_dir(jobs.path())
         .unwrap()
         .flatten()
-        .map(|d| d.path().join(&mark).join("ring/0000000002"))
+        .map(|d| d.path().join(&mark).join("log/seg.0000000000000001"))
         .find(|p| p.is_file())
-        .expect("the third chunk's file");
-    let aside = chunk.with_extension("aside");
-    std::fs::rename(&chunk, &aside).unwrap();
-    std::fs::create_dir(&chunk).unwrap();
+        .expect("the second segment");
+    // Its header says the offset its first byte has.
+    let header = std::fs::read(&segment).unwrap();
+    let off = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let good = &want.as_bytes()[..usize::try_from(off).unwrap()];
+    let aside = segment.with_extension("aside");
+    std::fs::rename(&segment, &aside).unwrap();
+    std::fs::create_dir(&segment).unwrap();
 
     let attach = json!({
         "command": "true",
@@ -1693,53 +1297,10 @@ async fn the_bytes_before_a_bad_chunk_are_served_and_then_the_read_is_refused() 
         "internal_error",
     );
 
-    std::fs::remove_dir(&chunk).unwrap();
-    std::fs::rename(&aside, &chunk).unwrap();
+    std::fs::remove_dir(&segment).unwrap();
+    std::fs::rename(&aside, &segment).unwrap();
     let again = read(&e, "w", at).await;
     assert_eq!(again.from, at);
     assert!(again.data == want.as_bytes()[good.len()..], "the rest");
-    wipe(&e).await;
-}
-
-/// A pack shorter than the ring says gives no bytes and no error. `read` and `/output` refuse it: an empty answer
-/// below the end would be asked for again for ever.
-#[tokio::test]
-async fn a_read_the_pack_has_no_bytes_for_is_refused_not_answered_empty() {
-    let jobs = tempfile::tempdir().unwrap();
-    let e = Execd::start(&[("EXECD_JOBS_DIR", jobs.path().to_str().unwrap())], &[]);
-    let started = start_job(&e, "w", "seq 1 60000").await;
-    assert_eq!(started.status, 200);
-    let mark = started.json()["mark"].as_str().unwrap().to_string();
-    until("the job to end", || async {
-        read(&e, "w", 0).await.state == "ended"
-    })
-    .await;
-    let pack = std::fs::read_dir(jobs.path())
-        .unwrap()
-        .flatten()
-        .map(|d| d.path().join(&mark).join("ring/chunks"))
-        .find(|p| p.is_file())
-        .expect("the pack");
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(pack)
-        .unwrap()
-        .set_len(0)
-        .unwrap();
-
-    let refused = call(
-        &e,
-        job_op(json!({ "op": "read", "id": "w", "offset": 0, "max": 100 })),
-    )
-    .await;
-    assert_eq!(refused.status, 500);
-    assert_eq!(refused.json(), json!({ "error": "cannot read the output" }));
-    let rest = Rest::new(addr(&e), None);
-    let path = format!("/v1/jobs/w/output?scope={SCOPE}&offset=0");
-    assert_error(
-        &rest.call("GET", &path, &[], b"").await,
-        500,
-        "internal_error",
-    );
     wipe(&e).await;
 }

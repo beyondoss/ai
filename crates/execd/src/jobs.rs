@@ -4388,15 +4388,16 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         let output = spool.map_or_else(output::Output::default, output::Output::new);
         let log = output.log().filter(|_| !tombstoned);
         // Output the ledger names and nothing is there for is output lost, not a job that printed nothing.
-        let gone = !tombstoned && saved.is_none() && e.spool.is_some() && kernel::keeps_spool(how);
-        let gone = gone && log.is_none();
+        let gone =
+            !tombstoned && e.spool.is_some() && kernel::keeps_spool(how) && output.spool.is_none();
         if gone {
             crate::log_error!(
                 "a job's output cannot be found mark={}: readers see a gap",
                 e.mark
             );
-            pipes_lost = true;
+            pipes_lost |= saved.is_none();
         }
+        let gone = gone && saved.is_none();
         // A running job takes its share once it is in the table.
         let runs = !state.ended();
         // A row from before the stamps has only its seconds.
