@@ -195,7 +195,7 @@ jobs:
         run: cargo build -p beyond-execd -p beyond-sandbox-conformance -p beyond-sandbox-mcp
       - if: steps.cache.outputs.cache-hit != 'true'
         run: cargo test -p beyond-sandbox-conformance --test differential --no-run
-  # ci.yml's `mcp events conformance` job: a dev build of the agent (`mise run eval:mcp-events-conformance`
+  # ci.yml's `mcp` job: a dev build of the agent (`mise run eval:mcp-events-conformance`
   # runs `cargo build -p beyond-agent`).
   mcp-events:
     name: warm (mcp events conformance)

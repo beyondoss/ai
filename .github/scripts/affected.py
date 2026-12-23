@@ -2,7 +2,7 @@
 """Which jobs a change can affect, from the crate graph rather than a hand-kept list of crates.
 
 usage: affected.py < changed-files     (one repo-relative path per line)
-prints `execd=`, `sim=`, `memory=`, `clients=`, `mcpapps=` and `agent=` lines, each `true` or `false`.
+prints `execd=`, `sim=`, `memory=`, `clients=` and `agent=` lines, each `true` or `false`.
 
 A job is affected by a change under any workspace crate it builds: the crates named below and every
 workspace crate they link (normal and build dependencies), or under one of the paths given beside
@@ -35,7 +35,6 @@ JOBS = {
         r"|^crates/agent/tests/(sdk_conformance|shellfs_props_env/)",
     ),
     # MCP Apps interop and MCP Events conformance run the real `agent serve`, so anything it links.
-    "mcpapps": (["beyond-agent"], r"^$"),
     "agent": (["beyond-agent"], r"^mise\.toml$"),
 }
 # An edit to the jobs, or to this file, runs them.

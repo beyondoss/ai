@@ -546,7 +546,9 @@ fn sweep_plans(reach: &Reach, shard: (usize, usize)) -> Vec<(String, Plan)> {
     combos(&table(), reach)
         .iter()
         .enumerate()
-        .filter(|(i, _)| i % shard.1 == shard.0)
+        // Not `i % n`: what a combination costs recurs in the list (by its fault), and a shard count
+        // that shares the period gave some shards only the slow ones.
+        .filter(|(i, _)| (i + i / shard.1) % shard.1 == shard.0)
         .flat_map(|(_, combo)| {
             let one = plan(combo);
             // A point that stays broken is also met by three clients who go away.
@@ -734,6 +736,21 @@ fn promise(signature: &str) -> &str {
 
 /// How many of `times` runs of `plan` broke `wanted`.
 pub async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, wanted: &str) -> u64 {
+    hits_each(c, cfg, plan, times, &[wanted])
+        .await
+        .first()
+        .copied()
+        .unwrap_or(0)
+}
+
+/// [`hits`] for every shape in `wanted`, from one set of runs.
+pub async fn hits_each(
+    c: &Campaign,
+    cfg: &Arc<Config>,
+    plan: &Plan,
+    times: u64,
+    wanted: &[&str],
+) -> Vec<u64> {
     let other = Campaign {
         cfg: cfg.clone(),
         jobs: c.jobs,
@@ -741,7 +758,7 @@ pub async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, want
         runs: c.runs.clone(),
         files: c.files,
     };
-    let (mut i, mut hits) = (0, 0);
+    let (mut i, mut hits) = (0, vec![0; wanted.len()]);
     other
         .each(
             |_| {
@@ -751,11 +768,12 @@ pub async fn hits(c: &Campaign, cfg: &Arc<Config>, plan: &Plan, times: u64, want
                 })
             },
             |ran| {
-                hits += u64::from(ran.result.is_ok_and(|(o, v)| {
-                    signatures(&o.history, &v)
-                        .iter()
-                        .any(|s| shape(s) == wanted)
-                }));
+                if let Ok((o, v)) = ran.result {
+                    let broke = signatures(&o.history, &v);
+                    for (n, w) in hits.iter_mut().zip(wanted) {
+                        *n += u64::from(broke.iter().any(|s| shape(s) == *w));
+                    }
+                }
                 false
             },
         )
