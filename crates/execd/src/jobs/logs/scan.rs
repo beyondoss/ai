@@ -219,7 +219,7 @@ pub(super) async fn window(
     let mut unfinished: [Option<u64>; 2] = [None; 2];
     let mut later: Vec<(Found, Bytes)> = Vec::new();
     loop {
-        if w.query.is_some() {
+        if w.searches() {
             fault::point(At::LogsChunk, Who::Execd).await;
         }
         let mut out = output.clone().lock_owned().await;
@@ -422,6 +422,7 @@ pub(super) async fn step_back(
         stream: [s == OUT, s == ERR],
         query: None,
         context: 0,
+        counted: false,
     };
     let (mut c, mut depth, mut start, mut found) = (anchor, SCAN, of, 0);
     while found < n && c > 0 {

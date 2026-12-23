@@ -44,11 +44,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the file helper's answer to execd: a message between execd's own processes",
     ),
     (
-        "ring.rs",
-        "fuzz_ring_with",
-        "the fuzz target's scratch directory",
-    ),
-    (
         "rest/archive.rs",
         "read_capped",
         "drains a child's stderr into nothing",

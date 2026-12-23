@@ -1248,3 +1248,17 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod mark_tests {
+    use super::new_job_mark;
+
+    /// A mark ends in its server's job counter, so one server makes no mark twice. What is kept by a
+    /// mark's name rests on it (`fence.rs`, the cgroups still to remove).
+    #[test]
+    fn a_mark_ends_in_its_counter() {
+        for seq in [0, 1, 0x10, u64::MAX] {
+            assert_eq!(new_job_mark(seq)[16..], format!("{seq:x}"));
+        }
+    }
+}

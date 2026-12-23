@@ -1166,7 +1166,7 @@ fn read_threads(pid: u32) -> usize {
 }
 
 /// Output on disk is read on a thread that stays for the next piece: one made for each waits its turn on a busy
-/// CPU every time (`mut_read_thread_per_piece`).
+/// CPU every time.
 #[tokio::test]
 async fn a_search_reads_on_a_thread_that_stays() {
     let fx = rig();

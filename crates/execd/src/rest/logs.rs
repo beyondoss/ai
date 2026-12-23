@@ -56,7 +56,7 @@ pub(crate) async fn serve(call: Call, _op: Op) -> Resp {
 }
 
 /// The query string with a `+` in `query` read as the space a form sends it for (`curl --data-urlencode`).
-fn form_query(raw: &str) -> String {
+pub(super) fn form_query(raw: &str) -> String {
     let pairs: Vec<String> = raw
         .split('&')
         .map(|p| match p.strip_prefix("query=") {
@@ -67,7 +67,36 @@ fn form_query(raw: &str) -> String {
     pairs.join("&")
 }
 
-fn number(q: &Query, key: &str) -> Result<Option<u64>, ApiError> {
+/// The scope a request reads: its own (`scope`, default `""`), or `None` for every scope, which only the
+/// embedder's grant for this request's headers allows. Asked once, as for the RPC.
+pub(super) fn scope_of(call: &Call, q: &Query) -> Result<Option<String>, ApiError> {
+    let all = match q.get("all_scopes") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(ApiError::invalid_request("`all_scopes` is true or false")),
+    };
+    if !all {
+        return Ok(Some(q.get("scope").unwrap_or("").to_owned()));
+    }
+    if q.get("scope").is_some() {
+        return Err(ApiError::invalid_request(
+            "`all_scopes` reads every scope: it takes no `scope`",
+        ));
+    }
+    let granted = cfg!(feature = "mut_rest_logs_grants_all")
+        || call
+            .ctx
+            .opts
+            .log_grant
+            .as_ref()
+            .is_some_and(|grant| grant(&call.parts.headers));
+    if !granted {
+        return Err(refusal(403, NOT_GRANTED));
+    }
+    Ok(None)
+}
+
+pub(super) fn number(q: &Query, key: &str) -> Result<Option<u64>, ApiError> {
     q.get(key)
         .map(|v| {
             v.parse::<u64>().map_err(|_| {
@@ -92,7 +121,7 @@ fn refusal(status: u16, message: &str) -> ApiError {
 }
 
 /// The reader of `query`, or its refusal.
-fn reader(call: &Call, query: LogsQuery) -> Result<Reader, ApiError> {
+pub(super) fn reader(call: &Call, query: LogsQuery) -> Result<Reader, ApiError> {
     open(&call.ctx, query, false).map_err(|e| match refused(&e) {
         Some(r) => super::jobs::api(r),
         None => refusal(e.status, &e.message),
@@ -100,7 +129,7 @@ fn reader(call: &Call, query: LogsQuery) -> Result<Reader, ApiError> {
 }
 
 /// The error a read that could not go on is.
-fn ended(f: Failure) -> ApiError {
+pub(super) fn ended(f: Failure) -> ApiError {
     match f {
         Failure::Refused(why) => ApiError::new(409, "conflict", why),
         Failure::Busy => ApiError::new(503, turn::BUSY, BUSY_WHY).retry_after(1),
@@ -109,7 +138,7 @@ fn ended(f: Failure) -> ApiError {
 }
 
 /// Run a read into `out` on a task of its own, to its end or until this request is dropped.
-async fn gather<A: Answer>(
+pub(super) async fn gather<A: Answer>(
     reader: Reader,
     follow: bool,
     out: impl FnOnce(mpsc::Sender<Bytes>) -> A,
@@ -178,22 +207,11 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             let placed = ["cursor", "since", "limit", "before"];
             (!placed.iter().any(|k| given(k))).then_some(DEFAULT_TAIL)
         });
-    let all_scopes = match q.get("all_scopes") {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => {
-            return Err(ApiError::invalid_request("`all_scopes` is true or false"));
-        }
-    };
-    if all_scopes && q.get("scope").is_some() {
-        return Err(ApiError::invalid_request(
-            "`all_scopes` reads every scope: it takes no `scope`",
-        ));
-    }
+    let scope = scope_of(call, &q)?;
     let text = |k: &str| q.get(k).map(str::to_owned);
     let number_of = |k: &str| number(&q, k);
     let query = LogsQuery {
-        scope: (!all_scopes).then(|| q.get("scope").unwrap_or("").to_owned()),
+        scope,
         names: jobs.clone(),
         run: number_of("run")?,
         stream: text("stream"),
@@ -209,18 +227,6 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
         until: text("until"),
         before: text("before"),
     };
-    // Asked once, from this request's own headers, as for the RPC.
-    let granted = all_scopes
-        && (cfg!(feature = "mut_rest_logs_grants_all")
-            || call
-                .ctx
-                .opts
-                .log_grant
-                .as_ref()
-                .is_some_and(|grant| grant(&call.parts.headers)));
-    if all_scopes && !granted {
-        return Err(refusal(403, NOT_GRANTED));
-    }
     if follow {
         let reader = reader(call, query)?;
         let beat = http::beat_of(&call.parts.headers, call.ctx.opts.heartbeat);

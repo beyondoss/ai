@@ -58,24 +58,23 @@ mod proc;
 mod reads;
 mod refused;
 mod rest;
-// The stores the one log replaced: nothing calls them, and they go once `jobs/logs` has settled.
-#[allow(dead_code)]
-mod ring;
 mod rmtree;
 mod runas;
 mod spool;
 mod stamp;
-#[allow(dead_code)]
-mod tail;
 mod term;
-#[allow(dead_code)]
-mod times;
 mod wall;
 mod watch;
 
 pub use notify::{
     ATTEMPT_TIMEOUT, CallbackAttempt, CallbackKind, NOTIFY_VERSION, NotifyTarget, parse_notify,
 };
+/// The version of the jobs ledger this execd reads, for a test that writes one.
+#[doc(hidden)]
+pub mod __ledger {
+    pub const VERSION: u32 = crate::ledger::VERSION;
+}
+
 /// The table of test points (`fault/table.rs`), for the tests and the simulation that direct them.
 #[doc(hidden)]
 pub mod __points {
@@ -89,11 +88,6 @@ pub mod __fuzz {
     /// if the server would answer `400`. Never panics.
     pub fn request(bytes: &[u8]) -> bool {
         crate::http::fuzz_request(bytes)
-    }
-
-    /// Hold the job output ring to a reference buffer over the operations `bytes` describe.
-    pub fn ring(bytes: &[u8]) {
-        crate::ring::fuzz_ring(bytes);
     }
 }
 
@@ -337,7 +331,7 @@ pub struct Options {
     /// on are adopted into the table (listable, signalled, removed, and counted by
     /// [`Handle::activity`]); the ones that ended keep the status they ended with; one whose group
     /// is gone ends with its shell's saved status, else `-1`. Each entry names the job's spool
-    /// directory (`ledger.rs`): its output is files it inherits (`tail.rs`), so it writes through the
+    /// directory (`ledger.rs`): its output is in files (`spool.rs`), so it writes through the
     /// restart, and the new execd rebuilds its ring and answers `read` at the same offsets. A
     /// shutdown of this server leaves a job's group running when this is set, and kills it when not.
     /// `None`: nothing is kept, as before. Use a directory that dies with the machine the jobs run

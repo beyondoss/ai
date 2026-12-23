@@ -278,6 +278,7 @@ pub(crate) fn open(
         stream,
         query,
         context,
+        counted: false,
     };
     let limit = q.limit.filter(|&n| n > 0);
     let place = match q.before.as_deref().filter(|b| !b.is_empty()) {

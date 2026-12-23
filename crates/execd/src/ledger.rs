@@ -6,7 +6,7 @@
 //! (`jobs::recover`).
 //!
 //! **A file of the table, and a log of the changes since it.** `execd-jobs.json` is the table as one
-//! file: `{"version":1,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
+//! file: `{"version":VERSION,"jobs":[...]}`, written aside and renamed, so a reader sees the old file or the
 //! new one, never half of one. `execd-jobs.log` is what has happened to it since: one framed record per
 //! change of a job's life, each the job's whole row (or the fact that its row is gone), a length and a
 //! checksum in front of it so a record cut short by a crash is dropped instead of believed. A life
@@ -22,7 +22,7 @@
 //! Only what a restart cannot learn from the OS is kept: the job's address, its label, its mark (how
 //! its processes are found again, wherever they went), the kernel's [`State`] (phase, claim, what
 //! the model has seen) and, once it has them, the shell's status and the end's. Its output is not in it: the entry names the job's spool directory
-//! (`Entry::spool`, see `tail.rs`), where the job's files, the journal and the ring's chunks are,
+//! (`Entry::spool`), where the job's log is,
 //! and a restarted execd rebuilds the ring from there.
 //!
 //! **The mark of a name's runs.** A removed job's row is gone from both files, but its run is not forgotten: the
@@ -70,7 +70,7 @@ const FILE: &str = "execd-jobs.json";
 const LOG: &str = "execd-jobs.log";
 /// What a table that does not parse, and its log, are renamed with.
 const ASIDE: &str = ".unreadable";
-const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 2;
 /// [`LOG`]'s own format: its header and its framing.
 const LOG_VERSION: u32 = 1;
 /// The most a record may claim to be. A row of a full table is ~350 bytes and the longest argv is
@@ -121,8 +121,8 @@ pub(crate) struct Entry {
     pub born: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub end_ns: u64,
-    /// The directory of the job's output (`tail.rs`): its two files, its journal and its ring's
-    /// chunks. A restarted execd, and whoever clears stale directories at its start, keep what
+    /// The directory of the job's output (`spool.rs`), which holds its log. A restarted execd, and whoever
+    /// clears stale directories at its start, keep what
     /// this names. `None` for a job with no spool.
     #[serde(default)]
     pub spool: Option<String>,
