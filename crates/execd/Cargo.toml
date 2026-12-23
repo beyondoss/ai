@@ -533,6 +533,15 @@ mut_context_ignores_bytes = [
 mut_context_lead_by_own_place = [
   "beyond-execd-jobs/mut_context_lead_by_own_place",
 ] # LG34
+mut_fragment_read_again = [
+  "beyond-execd-jobs/mut_fragment_read_again",
+] # LG39
+mut_fragment_forgets_seen = [
+  "beyond-execd-jobs/mut_fragment_forgets_seen",
+] # LG39
+mut_gap_at_the_first_line_closed = [
+  "beyond-execd-jobs/mut_gap_at_the_first_line_closed",
+] # LG38
 mut_cursor_passes_an_untold_gap = [
   "beyond-execd-jobs/mut_cursor_passes_an_untold_gap",
 ] # LG37
@@ -554,6 +563,9 @@ mut_tail_stops_when_full = [
 mut_tail_start_past_oldest = [
   "beyond-execd-jobs/mut_tail_start_past_oldest",
 ] # a tail reads on from past its oldest line (LG19)
+mut_long_line_silent = [
+  "beyond-execd-jobs/mut_long_line_silent",
+] # a search does not say what it left out (`tests/logs_search.rs`)
 mut_read_piece_whole = [
   "beyond-execd-jobs/mut_read_piece_whole",
 ] # every log read takes whole pieces (`tests/logs_memory.rs`)
@@ -586,6 +598,9 @@ mut_resume_needs_room = [] # a restart on a full disk declares a job's output lo
 mut_journal_appends_behind_fragment = [] # after a failed journal write the next record is appended behind the fragment (`tests/restart.rs`)
 mut_journal_punches_while_broken = [] # the spool's bytes are returned although the journal does not hold them (`tests/restart.rs`)
 mut_ring_read_inline = [] # a read of a chunk on disk runs on the runtime's thread (`tests/faults.rs`)
+mut_read_thread_per_piece = [] # a thread is made for each piece of output read
+mut_read_on_runtime_pool = [] # output is read on the runtime's blocking pool, which its end waits for
+mut_read_no_place_bound = [] # reads under way are not bounded
 mut_tail_write_inline = [] # a job's output batch is written on the runtime, one round at a time (the path #744 removed)
 mut_recover_scans_ended = [] # recovery asks `/proc` for every row, including one saved as ended
 mut_ledger_no_retry = [

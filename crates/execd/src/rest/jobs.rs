@@ -39,7 +39,7 @@ async fn run(mut call: Call, op: Op) -> Result<Resp, ApiError> {
         Op::JobStart => start(&mut call).await,
         Op::JobList => list(&call).await,
         Op::JobWipe => wipe(&call).await,
-        Op::JobGet => get(&call),
+        Op::JobGet => get(&call).await,
         Op::JobPatch => patch(&mut call).await,
         Op::JobDelete => delete(&call).await,
         Op::JobOutput => output(&call).await,
@@ -322,8 +322,9 @@ async fn list(call: &Call) -> Result<Resp, ApiError> {
     Ok(json_ok(200, &doc))
 }
 
-fn get(call: &Call) -> Result<Resp, ApiError> {
+async fn get(call: &Call) -> Result<Resp, ApiError> {
     let t = target(call, &[])?;
+    jobs::rest_fresh(&call.ctx, &t.scope, &t.id).await;
     match jobs::rest_row(&call.ctx, &t.scope, &t.id) {
         Some(row) => Ok(json_ok(200, &row)),
         None => Err(not_found()),

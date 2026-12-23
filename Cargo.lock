@@ -587,6 +587,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
+ "tempfile",
  "tokio",
 ]
 
@@ -682,6 +683,7 @@ dependencies = [
  "memchr",
  "rapidfuzz",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "tantivy-query-grammar",

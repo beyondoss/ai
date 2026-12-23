@@ -27,7 +27,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use nix::sys::inotify::WatchDescriptor;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use super::{Job, JobCell};
@@ -37,6 +37,7 @@ use crate::log::format::Stream;
 use crate::log::read::{Item, Place, Reader, lowest};
 use crate::pipes::Verdict;
 use crate::proc::{self, locked};
+use crate::reads;
 use crate::spool::Spool;
 use crate::watch::{Hub, Wake};
 
@@ -240,7 +241,13 @@ fn read_log(
     Ok(w)
 }
 
-/// [`read_log`] off the runtime, holding the output's lock, which is handed back. `None`: it panicked.
+/// No place or no thread for a read: it fails as one the disk refused does.
+fn no_reader() -> std::io::Error {
+    std::io::Error::other("no reader is free")
+}
+
+/// [`read_log`] on a reader thread ([`reads`]), holding the output's lock, which is handed back. `None`: it
+/// panicked.
 pub(crate) async fn read_checked(
     out: Guard,
     upto: Upto,
@@ -248,11 +255,12 @@ pub(crate) async fn read_checked(
     max: usize,
 ) -> Option<(Guard, std::io::Result<Window>)> {
     let at = out.log();
-    proc::off_runtime(move || {
+    reads::run(out, move |out| {
         let w = read_log(at.as_ref(), upto, offset, max, &mut None);
         Some((out, w))
     })
     .await
+    .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
 /// [`read_checked`] for a caller that may wait on its client before it looks at the answer: the lock is let go
@@ -265,48 +273,52 @@ pub(crate) async fn window(
     mut place: Option<Place>,
 ) -> Option<(std::io::Result<Window>, Option<Place>)> {
     let at = out.log();
-    proc::off_runtime(move || {
+    reads::run(out, move |out| {
         let _held = out;
         let w = read_log(at.as_ref(), upto, offset, max, &mut place);
         Some((w, place))
     })
     .await
+    .unwrap_or_else(|_| Some((Err(no_reader()), None)))
 }
 
-/// A question of the log that reads no window, off the runtime. A panic is a refusal.
+/// What a question of the log answered, and the lock it was asked under; `None`: the thread that had both
+/// panicked.
+type Answered<T> = Option<(Guard, std::io::Result<T>)>;
+
+/// A question of the log that reads no window, on a reader thread.
 async fn ask<T: Send + 'static>(
     out: Guard,
     ended: Option<u64>,
     f: impl FnOnce(&mut crate::log::read::Log<'_>) -> std::io::Result<T> + Send + 'static,
-) -> (Guard, std::io::Result<Option<T>>) {
+) -> Answered<Option<T>> {
     let at = out.log();
-    let answer = proc::off_runtime(move || {
+    reads::run(out, move |out| {
         let answer = at.map(|at| {
             let mut reader = Reader::new();
             let mut log = reader.open(&at.dir, || Ok(ended))?;
             f(&mut log)
         });
-        Some(answer.transpose())
+        Some((out, answer.transpose()))
     })
-    .await;
-    let answer = answer.unwrap_or_else(|| Err(std::io::Error::other("the read panicked")));
-    (out, answer)
+    .await
+    .unwrap_or_else(|out| Some((out, Err(no_reader()))))
 }
 
 /// For each stream (stdout, stderr), whether its first byte at or after `off` starts a line.
-pub(crate) async fn line_starts(out: Guard, off: u64) -> (Guard, std::io::Result<[bool; 2]>) {
-    let (out, answer) = ask(out, None, move |log| log.line_starts(off)).await;
-    (out, answer.map(|a| a.unwrap_or([true; 2])))
+pub(crate) async fn line_starts(out: Guard, off: u64) -> Answered<[bool; 2]> {
+    let (out, answer) = ask(out, None, move |log| log.line_starts(off)).await?;
+    Some((out, answer.map(|a| a.unwrap_or([true; 2]))))
 }
 
 /// The offset from which what was read at `ns` or later can be.
-pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> (Guard, std::io::Result<u64>) {
+pub(crate) async fn since(out: Guard, upto: Upto, ns: u64) -> Answered<u64> {
     let (out, answer) = ask(out, upto.ended.then_some(upto.end), move |log| {
         // A record says its time in microseconds: the first one at or past `ns`.
         log.first_at(ns.div_ceil(1000))
     })
-    .await;
-    (out, answer.map(|a| a.flatten().unwrap_or(upto.end)))
+    .await?;
+    Some((out, answer.map(|a| a.flatten().unwrap_or(upto.end))))
 }
 
 /// What a look at a running job's log found, kept from one to the next.
@@ -358,21 +370,62 @@ impl Look {
     }
 }
 
-/// [`Look::again`] off the runtime.
+/// [`Look::again`] on a reader thread.
 async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
-    let mut theirs = std::mem::take(look);
-    let done = proc::off_runtime(move || {
+    let done = reads::look(std::mem::take(look), move |mut theirs| {
         let done = theirs.again(&at);
         Some((theirs, done))
     })
     .await;
     match done {
-        Some((theirs, done)) => {
+        Ok(Some((theirs, done))) => {
             *look = theirs;
             done
         }
-        None => Err(std::io::Error::other("the read panicked")),
+        Ok(None) => Err(std::io::Error::other("the read panicked")),
+        Err(unread) => {
+            *look = unread;
+            Err(no_reader())
+        }
     }
+}
+
+/// How long a reader waits for the looks made for it: a job whose disk does not answer holds back no other's
+/// answer for longer.
+const FRESH: Duration = Duration::from_secs(1);
+
+/// Look at each job's log before a reader is told where its output ends, so that what the log holds when the
+/// reader asks is in the answer ([`UNWATCHED`] delays only looks nobody asked for). A look that outlasts
+/// [`FRESH`] goes on, and is published when it ends.
+pub(crate) async fn fresh(ctx: &Arc<Ctx>, cells: impl IntoIterator<Item = JobCell>) {
+    let looks: Vec<_> = cells
+        .into_iter()
+        .filter(|cell| {
+            let j = locked(cell);
+            j.follow.is_some() || j.unseen
+        })
+        .map(|cell| {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let follower = locked(&cell).follow.clone();
+                let Some(f) = follower else {
+                    return catch_up(&ctx, &cell).await;
+                };
+                // Bounded, so that readers of a job whose look hangs do not pile up behind it.
+                if let Ok(look) = tokio::time::timeout(FRESH, f.look.lock()).await
+                    && let Err(e) = f.look_held(look, &ctx, &cell).await
+                {
+                    crate::log_warn!("cannot read a job's output: {e}");
+                }
+            })
+        })
+        .collect();
+    let all = async {
+        for look in looks {
+            let _ = look.await;
+        }
+    };
+    let _ = tokio::time::timeout(FRESH, all).await;
 }
 
 /// Tell the cell what a look found. Whether anything a reader sees moved.
@@ -410,6 +463,12 @@ impl Drop for Follower {
 /// How often a log with no watch is looked at, and the longest wait between tries of a refused read.
 const POLL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
+/// How long a log nobody is waiting on is left after a look: a program writing flat out wakes its follower by
+/// the write, and each wake costs more than what it reads. A reader that waits is told of every change, and one
+/// that asks looks for itself first ([`fresh`]). What may lag by this much is what nobody asked for: the running
+/// total the levels are set from, a job's lowest offset after its keeper dropped segments, and the activity an
+/// end's publication raises.
+const UNWATCHED: Duration = Duration::from_millis(5);
 
 /// The wait before the try after the `failed`th refused read: 20 ms, doubling, a second at most.
 fn read_backoff(failed: u32) -> Duration {
@@ -461,6 +520,12 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
                     failed = failed.saturating_add(1);
                 }
             }
+            if failed == 0 && ctx.jobs.changed.receiver_count() == 0 {
+                tokio::select! {
+                    () = tokio::time::sleep(UNWATCHED) => {}
+                    () = follower.done.cancelled() => return,
+                }
+            }
             let poll = if failed > 0 {
                 Some(read_backoff(failed))
             } else {
@@ -479,7 +544,16 @@ pub(crate) async fn follow(ctx: &Arc<Ctx>, cell: &JobCell) {
 impl Follower {
     /// Publish what the log holds now.
     pub(crate) async fn catch_up(&self, ctx: &Ctx, cell: &JobCell) -> std::io::Result<()> {
-        let mut look = self.look.lock().await;
+        let look = self.look.lock().await;
+        self.look_held(look, ctx, cell).await
+    }
+
+    async fn look_held(
+        &self,
+        mut look: MutexGuard<'_, Look>,
+        ctx: &Ctx,
+        cell: &JobCell,
+    ) -> std::io::Result<()> {
         // The end is [`finish`]'s to publish from here.
         if self.done.is_cancelled() {
             return Ok(());
@@ -746,7 +820,7 @@ impl Job {
                 spool.as_fd(),
                 "test",
                 retain,
-                retain.clamp(1, crate::log::format::SEGMENT),
+                (retain / 4).clamp(1, crate::log::format::SEGMENT),
             )
             .unwrap();
             (dir, Some(writer))

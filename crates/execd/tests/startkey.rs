@@ -494,11 +494,7 @@ async fn an_orphan_of_a_crash_between_the_spawn_and_the_save_is_killed_and_the_r
         let _ = tokio::spawn(async move { post(a, &[], &body).await }).await;
     }
     until("the orphan ran", async || runs(&mark) == 1).await;
-    let pid: u32 = std::fs::read_to_string(&pidfile)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid: u32 = support::number_in(&pidfile).await;
     let alive = |pid: u32| {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .is_ok_and(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))
@@ -580,15 +576,7 @@ async fn an_unfenced_unkeyed_start_cut_off_after_the_spawn_is_killed_at_the_rest
         let body = json!({ "command": "sh", "args": ["-c", sc], "job": job });
         let _ = tokio::spawn(async move { post(a, &[], &body).await }).await;
     }
-    let pid = || {
-        std::fs::read_to_string(&pidfile)
-            .ok()?
-            .trim()
-            .parse::<u32>()
-            .ok()
-    };
-    until("the job ran", async || pid().is_some()).await;
-    let pid = pid().unwrap();
+    let pid: u32 = support::number_in(&pidfile).await;
     let alive = |pid: u32| {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .is_ok_and(|s| !s.rsplit(") ").next().unwrap_or("").starts_with('Z'))

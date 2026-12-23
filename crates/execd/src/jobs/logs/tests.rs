@@ -2,11 +2,14 @@ use super::answer::Answer as _;
 use super::answer::Stream;
 use super::cursor::{Given, Left, Named, query_hash};
 use super::drive::run;
-use super::lines::{ERR, PART_MAX};
+use super::entry::written_len;
+use super::lines::{ERR, Ln, OUT, PART_MAX};
+use super::long::LEVEL_MAX;
 use super::merge::Reader;
 use super::merge::Round;
 use super::order::ZERO;
 use super::select::Want;
+use super::source::Src;
 use super::*;
 use execd_jobs::logs::AnswerEnd;
 use std::collections::HashMap;
@@ -112,6 +115,7 @@ async fn a_follow_that_cannot_resolve_its_cursor_ends_with_an_error_frame() {
                     at: [1000, 1000],
                     line: [1000, 1000],
                     skip: [false; 2],
+                    seen: [false; 2],
                     exited: false,
                     short: [false; 2],
                     owed: [0; 2],
@@ -270,6 +274,8 @@ struct Answer {
     entries: Vec<Value>,
     cursor: Option<String>,
     before: Value,
+    /// The lines it says it left out.
+    skipped: u64,
 }
 
 async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
@@ -291,6 +297,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
         entries: Vec::new(),
         cursor: None,
         before: Value::Null,
+        skipped: 0,
     };
     for line in got.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let f: Value = serde_json::from_slice(line).unwrap();
@@ -301,6 +308,7 @@ async fn ask(ctx: &Arc<Ctx>, mut query: crate::LogsQuery) -> Answer {
         if let Some(c) = f["cursor"].as_str() {
             answer.cursor = Some(c.to_string());
         }
+        answer.skipped += f["skipped_long_lines"].as_u64().unwrap_or(0);
         if let Some(b) = f.get("before") {
             answer.before = b.clone();
         }
@@ -997,6 +1005,36 @@ async fn a_search_of_a_lapped_ring_keeps_the_lines_before_its_match() {
     assert_eq!(lines, ["a", "b", "new-ERR"]);
 }
 
+// Inside: only a bug elsewhere leaves a reader with a line past a loss and no gap entered.
+#[tokio::test]
+async fn a_line_past_a_loss_with_no_gap_entered_still_tells_it() {
+    let ctx = ctx();
+    let cell: JobCell = Arc::new(Mutex::new(named_job("m")));
+    let mut src = Src::new(cell, 1, "s".into(), "svc".into(), 1);
+    (src.gap_from, src.lost_at) = (Some(100), [100, 100]);
+    src.ready[OUT].push_back(Ln {
+        stream: OUT,
+        skipped: false,
+        seen: false,
+        start: 500,
+        line: 500,
+        said: None,
+        ns: 7,
+        partial: false,
+        matched: false,
+        cut: false,
+        owed: 0,
+        text: Bytes::from_static(b"after"),
+    });
+    drop(ctx);
+    let (key, bytes) = src.gap_before(OUT).expect("the loss is told");
+    assert_eq!((key.pos, key.time, bytes), (500, 7, Some(400)));
+    assert!(
+        src.gap_before(OUT).is_none(),
+        "told once, the line goes out"
+    );
+}
+
 /// Not a test of anything: what paging finished runs by cursor costs.
 #[tokio::test]
 #[ignore = "a measurement"]
@@ -1178,7 +1216,6 @@ fn an_entry_is_what_serde_writes() {
             message: Some(text),
             matched: true,
             context_cut: true,
-            unsearched: true,
             line: Some(text.into()),
             partial: true,
             code: Some(-1),
@@ -1251,7 +1288,12 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
         if drained {
             break;
         }
+        assert!(r.live.is_some(), "a reader that has loaded is counted");
         r.let_go();
+        assert!(
+            r.live.is_none() || r.srcs.iter().any(|s| s.loaded()),
+            "a reader that holds nothing is not counted"
+        );
         assert!(
             !r.srcs
                 .iter()
@@ -1369,4 +1411,114 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
     }
     eprintln!("gaps {gaps}, told more than was lost {overstated}");
     assert!(gaps > 100, "the ring was not lapped: {gaps}");
+}
+
+/// A cursor inside a long line whose start the ring has since dropped: the line cannot be judged, so what is left
+/// of it is given, and it is not counted as too long to search.
+#[tokio::test]
+async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
+    let ctx = ctx();
+    let mut job = named_job("m");
+    job.retain = 256 * 1024;
+    job.output = Default::default();
+    (job.out_base, job.out_end) = (0, 0);
+    let cell: JobCell = Arc::new(Mutex::new(job));
+    locked(&ctx.jobs.map).insert(("s".into(), "j".into()), cell.clone());
+    let push = |text: String| {
+        let mut j = locked(&cell);
+        let ns = 2_000_000_000 + j.out_end * 2_000_000;
+        j.push_at(text.as_bytes(), false, ns);
+    };
+    let long = 200_000u64;
+    push(format!("{}\n", "x".repeat(long as usize)));
+    let query = |cursor: Option<String>| crate::LogsQuery {
+        query: Some("xxx".into()),
+        limit: Some(1),
+        cursor,
+        ..Default::default()
+    };
+    let first = ask(&ctx, query(None)).await;
+    let given = first.entries.iter().find(|e| e["type"] == "line").unwrap();
+    let part = given["line"].as_str().unwrap().len() as u64;
+    while locked(&cell).out_base == 0 {
+        push(format!("{}\n", "y".repeat(1000)));
+    }
+    assert!(
+        locked(&cell).out_base <= part,
+        "the cursor's place is still held"
+    );
+    let next = ask(&ctx, query(first.cursor)).await;
+    let rest = next
+        .entries
+        .iter()
+        .find(|e| e["type"] == "line")
+        .expect("what is left of the line");
+    assert_eq!(rest["offset"], part, "{:?}", next.entries);
+    assert!(rest["line"].as_str().unwrap().starts_with("xxx"));
+    assert!(
+        next.entries.iter().all(|e| e["type"] != "gap"),
+        "{:?}",
+        next.entries
+    );
+    assert_eq!(next.skipped, 0);
+}
+
+/// A tail's cap counts at least what a line's entry takes as written, whatever the line, and the longest it can
+/// count is within the cap, so the newest line is always kept.
+#[test]
+fn a_tail_never_counts_an_entry_short() {
+    let control = "\u{1}".repeat(PART_MAX);
+    let texts: [Vec<u8>; 8] = [
+        b"plain".to_vec(),
+        (0..=255).collect(),
+        br#"{"level":50,"message":"a \"q\" \u0001 \\","x":1}"#.to_vec(),
+        br#"  {"severity":"WARNING","msg":"leading space"}"#.to_vec(),
+        b"\x1b[31m{\"level\":10,\"msg\":\"colour\"}\x1b[0m".to_vec(),
+        br#"{"log":{"level":30},"fields":{"message":"nested"}}"#.to_vec(),
+        control.clone().into_bytes(),
+        format!("{{{}", "\u{1}".repeat(PART_MAX - 1)).into_bytes(),
+    ];
+    let (job, scope) = ("web", "a \"scope\"\u{1}");
+    for text in &texts {
+        for (first, partial) in [(true, false), (true, true), (false, true), (false, false)] {
+            // What a part says of its line, at the most it can.
+            let (level, message) = match (first, partial) {
+                (true, false) => {
+                    let s = logs_query::summarize(text);
+                    (s.level, s.message)
+                }
+                _ => (
+                    Some(control[..LEVEL_MAX].to_owned()),
+                    first.then(|| control.clone()),
+                ),
+            };
+            let entry = Entry {
+                kind: "line",
+                t: "2026-12-22T17:00:00.000000000Z",
+                job,
+                run: u64::MAX,
+                stream: Some("stdout"),
+                offset: Some(u64::MAX),
+                level: level.as_deref(),
+                message: message.as_deref(),
+                matched: true,
+                context_cut: true,
+                line: Some(String::from_utf8_lossy(text)),
+                partial: true,
+                scope: Some(scope),
+                ..Entry::default()
+            };
+            for order in [Order::Stream, Order::Document] {
+                let mut out = Vec::new();
+                entry.write(order, &mut out);
+                let counted = written_len(job, scope, text, first, partial);
+                assert!(
+                    (out.len() as u64) < counted,
+                    "{} written, {counted} counted, first {first}, partial {partial}",
+                    out.len()
+                );
+                assert!(counted <= execd_jobs::logs::TAIL_BYTES, "{counted}");
+            }
+        }
+    }
 }

@@ -224,6 +224,42 @@ Every wire op is one level down, under the wire's names, with nothing hidden: `s
 `keep`, `seen`, `kill`, `remove`, `wipe`, `writeStdin`, `resize`, `signal`). It never reconnects and never retries, and its
 `read` keeps the wire's `state: "gone"`.
 
+### Logs
+
+`sb.logs()` is the output of the jobs of `sb.jobs`' scope as one list in time order: each entry is a `line`, `started`,
+`exited` or `gap` (missing output, with its `bytes` when the sandbox knows them), told apart by `type`. It takes `query`, `job` (one or several), `run`, `stream`, `since`,
+`until`, `tail`, `limit` (lines in all), `context`, `follow` and `allScopes`. Without `follow` it reads to the end.
+With it, a lost connection is reopened from the last cursor, so no line is lost or repeated; with `until`, the loop
+ends once that time has passed; leave the loop, or abort
+`signal`, to close it. `logs.cursor` covers what you were given: keep it and pass it back as `cursor`, with the same
+filters. It moves once per batch, so stopping inside a batch gives that batch again. A refusal (`409`,
+`cursor_query_mismatch`) is thrown, never answered by starting over.
+A bad `query` throws `InvalidQueryError`, whose `at` (when the sandbox is sure) is the index into your string where it
+goes wrong. A `tail` is read whole before the first entry: past about 4 MiB it gives the newest lines, sets
+`logs.truncated`, and `logs.before` reads the older ones.
+Searches run one at a time in a sandbox: a busy one is waited for (`busyTimeoutMs`, default 30 s) and only then thrown,
+as `SearchBusyError`. `logs.skippedLongLines` counts the lines over 1 MiB a `query` left out.
+
+```ts
+// Watch for trouble, with crashes in place.
+for await (
+  const e of sb.logs({ query: "level:>=warn", since: "10m", follow: true })
+) {
+  if (e.type === "line") console.log(e.job, e.line);
+  if (e.type === "exited") console.log(e.job, "stopped with", e.code);
+}
+
+// The newest 200 lines of two programs.
+for await (const e of sb.logs({ job: ["api", "worker"], tail: 200 })) {
+  if (e.type === "line") console.log(e.line);
+}
+
+// Read what is new since last time.
+const logs = sb.logs({ cursor: await load() });
+for await (const e of logs) await handle(e);
+await save(logs.cursor);
+```
+
 ### Errors
 
 Every failure is a `SandboxError` with `kind` and `detail`, using the spec's vocabulary: `not_found`, `is_directory`,

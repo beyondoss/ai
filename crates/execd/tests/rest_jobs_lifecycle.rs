@@ -173,20 +173,6 @@ async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
     }
 }
 
-async fn read_pid(path: &Path) -> i32 {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(p) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|t| t.trim().parse().ok())
-        {
-            return p;
-        }
-        assert!(Instant::now() < deadline, "no pid in {}", path.display());
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 async fn wait_gone(pid: i32, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !gone(pid) {
@@ -889,7 +875,7 @@ async fn hangup_unvouched(f: &Fix, via_rest: bool, id: &str) -> Value {
     let first = s.next(Duration::from_secs(20)).await.unwrap();
     assert_started(&first, &[]);
     read_until_stdout(&mut s, "ready").await;
-    let gc = read_pid(&pidfile).await;
+    let gc = support::number_in::<i32>(&pidfile).await;
     assert!(!gone(gc));
     drop(s);
     wait_gone(gc, id).await;
@@ -932,7 +918,7 @@ async fn keeping_a_held_job_first_means_the_hang_up_kills_nothing() {
         };
         let first = s.next(Duration::from_secs(20)).await.unwrap();
         read_until_stdout(&mut s, "ready").await;
-        let gc = read_pid(&pidfile).await;
+        let gc = support::number_in::<i32>(&pidfile).await;
         if via_rest {
             let k = f
                 .rest
@@ -961,7 +947,7 @@ async fn keeping_a_held_job_first_means_the_hang_up_kills_nothing() {
         .await;
         t.next(Duration::from_secs(20)).await.unwrap();
         read_until_stdout(&mut t, "ready").await;
-        let sgc = read_pid(&spid).await;
+        let sgc = support::number_in::<i32>(&spid).await;
         drop(t);
         wait_gone(sgc, "the un-kept sentinel").await;
 
@@ -1653,12 +1639,8 @@ impl Unkillable {
         )
     }
 
-    fn pid(&self) -> i32 {
-        std::fs::read_to_string(&self.pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap()
+    async fn pid(&self) -> i32 {
+        support::number_in(&self.pid_file).await
     }
 
     fn release(&self) {
@@ -1688,8 +1670,7 @@ async fn stop_reports_the_survivors_it_could_not_kill() {
     let f = start_survivor().await;
     let u = unkillable(&f, "stop");
     f.started("", &job("sv", &u.script())).await;
-    until("the root process", async || u.pid_file.exists()).await;
-    let pid = u.pid();
+    let pid = u.pid().await;
     let a = f.stop("", "sv", &json!({ "grace_ms": 200 })).await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     let v = a.json();
@@ -1715,7 +1696,7 @@ async fn stop_reports_the_survivors_it_could_not_kill() {
         .rpc(&rpc_start("", "svrpc", &u2.script(), json!({})))
         .await;
     assert_eq!(p.status, 200);
-    until("the root process", async || u2.pid_file.exists()).await;
+    let u2_pid = u2.pid().await;
     let k = f
         .rpc_ok(json!({ "op": "kill", "scope": "", "ids": ["svrpc"], "grace_ms": 200 }))
         .await;
@@ -1725,7 +1706,7 @@ async fn stop_reports_the_survivors_it_could_not_kill() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p.as_i64() == Some(u2.pid() as i64)),
+            .any(|p| p.as_i64() == Some(u2_pid as i64)),
         "{k}"
     );
     u.release();
@@ -1839,7 +1820,7 @@ async fn delete_stops_a_running_job_then_removes_it_and_frees_the_id() {
         let pidfile = f.execd.dir.path().join(format!("gc-{name}"));
         let id = format!("del-{name}");
         let started = f.started("", &job(&id, &grandchild(&pidfile))).await;
-        let gc = read_pid(&pidfile).await;
+        let gc = support::number_in::<i32>(&pidfile).await;
         if via_rest {
             let a = f.delete("", &id, "").await;
             assert_eq!(a.status, 204, "{}", String::from_utf8_lossy(&a.body));
@@ -1930,8 +1911,7 @@ async fn delete_honours_grace_ms_and_a_job_that_will_not_die_is_409_survivors_an
     // Survivors: the job stays, the error lists them.
     let u = unkillable(&f, "del");
     f.started("", &job("sv", &u.script())).await;
-    until("the root process", async || u.pid_file.exists()).await;
-    let pid = u.pid();
+    let pid = u.pid().await;
     let a = f.delete("", "sv", "grace_ms=200").await;
     assert_eq!(a.status, 409, "{}", String::from_utf8_lossy(&a.body));
     assert_json(&a);
@@ -1969,7 +1949,7 @@ async fn delete_honours_grace_ms_and_a_job_that_will_not_die_is_409_survivors_an
     f.rest
         .rpc(&rpc_start("", "svrpc", &u2.script(), json!({})))
         .await;
-    until("the root process", async || u2.pid_file.exists()).await;
+    let _ = u2.pid().await;
     let k = f
         .rpc_ok(
             json!({ "op": "kill", "scope": "", "ids": ["svrpc"], "grace_ms": 200, "remove": true }),
@@ -2149,8 +2129,7 @@ async fn wipe_reports_survivors_and_keeps_the_job_that_will_not_die() {
     let u = unkillable(&f, "wipe");
     f.started("ws", &job("sv", &u.script())).await;
     f.started("ws", &job("fine", "sleep 300")).await;
-    until("the root process", async || u.pid_file.exists()).await;
-    let pid = u.pid();
+    let pid = u.pid().await;
     let a = f
         .rest
         .call("DELETE", "/v1/jobs?scope=ws&grace_ms=200", &[], b"")
