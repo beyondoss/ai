@@ -14,14 +14,27 @@ fn log(execd: &Execd) -> String {
 
 #[tokio::test]
 async fn it_says_so_loudly_when_nothing_protects_it() {
-    let open = Execd::start(&[], &[]);
-    assert!(
-        log(&open).contains("NO BEARER CONFIGURED"),
-        "{}",
-        log(&open)
-    );
-    let secured = Execd::start(&[], &[("EXECD_BEARER", "x")]);
-    assert!(!log(&secured).contains("NO BEARER"), "{}", log(&secured));
+    let open = started(&Execd::start(&[], &[]));
+    assert!(open.contains("NO BEARER CONFIGURED"), "{open}");
+    let secured = started(&Execd::start(&[], &[("EXECD_BEARER", "x")]));
+    assert!(!secured.contains("NO BEARER"), "{secured}");
+}
+
+/// The log once it has the `listening` line. The port is open before that line is written, and
+/// [`Execd::start`] waits only for the port.
+fn started(execd: &Execd) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = log(execd);
+        if log.contains(" listening listen=") {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "execd never said it listens: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[tokio::test]
