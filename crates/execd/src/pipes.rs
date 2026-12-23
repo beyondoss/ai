@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use execd_jobs::keeper::{P, PEv, keeps, output_lost};
+use execd_jobs::turn::{Next, turn_next};
 use execd_jobs::{Expected, KEEPER_VERSION, Peer, PeerCred, admit_peer};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
 use rustix::event::epoll;
@@ -312,7 +313,7 @@ impl Job {
             if (k == i || self.wait[k].is_some())
                 && let Some(n) = {
                     self.wait[k] = None;
-                    self.pump(k, buf, RECORD_MAX)
+                    self.turn(k, buf)
                 }
             {
                 let now = Instant::now();
@@ -323,6 +324,38 @@ impl Job {
             }
         }
         own
+    }
+
+    /// Pipe `i`'s turn: a read, and more while [`turn_next`] says so. What the last one of `i` read.
+    fn turn(&mut self, i: usize, buf: &mut [u8]) -> Option<usize> {
+        let began = Instant::now();
+        let mut last = self.pump(i, buf, RECORD_MAX)?;
+        let mut reads = 1;
+        loop {
+            // A test that holds a write in a turn asks for it not to be counted.
+            let took = match fault::knob(At::KeeperTurn, Who::Execd) {
+                Some(_) => 0,
+                None => u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            };
+            match turn_next(reads, last == RECORD_MAX, took) {
+                Next::End => break,
+                Next::OtherThenSame => {
+                    let other = 1 - i;
+                    if let Some(n) = self.pump(other, buf, RECORD_MAX) {
+                        let now = Instant::now();
+                        self.wait[other] = self.gather[other].read(n, now).map(|wait| now + wait);
+                        reads += 1;
+                    }
+                }
+                Next::Same => {}
+            }
+            let Some(n) = self.pump(i, buf, RECORD_MAX) else {
+                break;
+            };
+            last = n;
+            reads += 1;
+        }
+        Some(last)
     }
 
     /// Read what was owed when execd asked.
