@@ -111,16 +111,13 @@ impl Job {
     /// Check a read from `from` against what was written, and answer its gaps (those that touch, as one) and
     /// where it ended.
     fn check(&self, from: u64) -> (Vec<(u64, u64)>, u64) {
-        self.check_read(from, None, false)
+        self.check_read(from, None)
     }
 
-    fn check_read(&self, from: u64, ended: Option<u64>, lines: bool) -> (Vec<(u64, u64)>, u64) {
+    fn check_read(&self, from: u64, ended: Option<u64>) -> (Vec<(u64, u64)>, u64) {
         let mut reader = Reader::new();
         let mut log = reader.open(&self.dir(), || Ok(ended)).unwrap();
         let mut read = log.read(from);
-        if lines {
-            read = read.lines();
-        }
         let (mut at, mut gaps) = (from, Vec::new());
         while let Some(item) = read.next().unwrap() {
             match item {
@@ -157,36 +154,6 @@ impl Job {
         }
         assert_eq!(read.place().off, at);
         (merged(gaps), at)
-    }
-
-    /// The gaps a read by lines from 0 must say when `lost` is not there: it, and after it the rest of each line it cut.
-    fn line_gaps(&self, lost: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        let mut gaps = lost.to_vec();
-        for &(_, to) in lost {
-            for stream in [Stream::Stdout, Stream::Stderr] {
-                let mut mid = false;
-                for r in self.recs.iter().filter(|r| r.stream == stream) {
-                    let end = r.off + r.data.len() as u64;
-                    if end <= to {
-                        mid = r.data.last() != Some(&b'\n');
-                        continue;
-                    }
-                    if !mid {
-                        break;
-                    }
-                    let at = r.off.max(to);
-                    let rest = &r.data[(at - r.off) as usize..];
-                    match rest.iter().position(|&b| b == b'\n') {
-                        Some(i) => {
-                            gaps.push((at, at + i as u64 + 1));
-                            break;
-                        }
-                        None => gaps.push((at, end)),
-                    }
-                }
-            }
-        }
-        merged(gaps)
     }
 }
 
@@ -279,12 +246,6 @@ fn what_is_read_is_what_was_written() {
         }
         assert!(end - raw < limit + segment + RECORD_MAX as u64);
         assert_eq!(job.check(0), (all, end));
-        let by_lines = if raw > 0 {
-            job.line_gaps(&[(0, raw)])
-        } else {
-            vec![]
-        };
-        assert_eq!(job.check_read(0, None, true), (by_lines, end));
         for _ in 0..20 {
             let from = base + rand.below(end - base);
             assert_eq!(job.check(from), (vec![], end), "from {from}");
@@ -294,38 +255,6 @@ fn what_is_read_is_what_was_written() {
             assert_eq!(log.time_at(from).unwrap(), Some(time));
             assert_eq!(log.first_at(time).unwrap(), Some(at.max(raw)));
             assert_eq!(log.first_at(time - 1).unwrap(), Some(at.max(raw)));
-
-            let stream = rand.stream();
-            let mut mid = false;
-            let mut first = None;
-            for r in job.recs.iter().filter(|r| r.stream == stream) {
-                for (i, b) in r.data.iter().enumerate() {
-                    let off = r.off + i as u64;
-                    if !mid && off >= from && first.is_none() {
-                        first = Some(off);
-                    }
-                    mid = *b != b'\n';
-                }
-            }
-            assert_eq!(log.line_start(stream, from).unwrap(), first, "from {from}");
-
-            let to = from + rand.below(end - from) + 1;
-            let mut ranges: Vec<(u64, u64)> = Vec::new();
-            for r in job.recs.iter().filter(|r| r.stream == Stream::Stderr) {
-                let (a, b) = (r.off.max(from), (r.off + r.data.len() as u64).min(to));
-                if a < b {
-                    match ranges.last_mut() {
-                        Some(last) if last.1 == a => last.1 = b,
-                        _ => ranges.push((a, b)),
-                    }
-                }
-            }
-            let (got, upto) = log.stderr_ranges(from, to, usize::MAX).unwrap();
-            assert_eq!((&got, upto >= to), (&ranges, true));
-            if ranges.len() > 1 {
-                let cut = log.stderr_ranges(from, to, 1).unwrap();
-                assert_eq!(cut, (ranges[..1].to_vec(), ranges[1].0));
-            }
         }
         assert_eq!(log.first_at(job.now + 1).unwrap(), None);
         // Whatever was read: one record's room, and a slice of the kernel's.
@@ -343,10 +272,6 @@ fn one_byte_records_keep_what_the_cap_allows_and_no_more_disk() {
     }
     let raw = job.segments()[0].1;
     assert_eq!(job.check(0), (vec![(0, raw)], 100_000));
-    assert_eq!(
-        job.check_read(0, None, true),
-        (job.line_gaps(&[(0, raw)]), 100_000)
-    );
     let kept = 100_000 - raw;
     assert!(kept >= 2 * limit / 13 && kept < limit, "{kept}");
     let disk: u64 = job
@@ -511,7 +436,7 @@ fn what_is_lost_in_the_middle_is_a_gap_of_its_size() {
     assert_eq!(job.check(27_000), (vec![], 36_000));
     // Unless the job ended and its ledger row says where.
     assert_eq!(
-        job.check_read(27_000, Some(45_000), false),
+        job.check_read(27_000, Some(45_000)),
         (vec![(36_000, 45_000)], 45_000)
     );
 }
@@ -532,7 +457,7 @@ fn a_newest_segment_that_says_nothing_above_a_missing_one_ends_the_log_below() {
     assert_eq!(job.check(0), (vec![], 27_000));
     assert_eq!(job.check(27_000), (vec![], 27_000));
     assert_eq!(
-        job.check_read(0, Some(45_000), false),
+        job.check_read(0, Some(45_000)),
         (vec![(27_000, 45_000)], 45_000)
     );
     // Nothing below it says anything either.
@@ -618,59 +543,6 @@ fn a_segment_that_will_not_go_is_tried_again_before_a_newer_one() {
     job.writer().set_limit(3000).unwrap();
     assert_eq!(job.segments().len(), 1);
     assert_eq!(job.check(0), (vec![(0, 27_000)], 30_005));
-}
-
-// A gap cuts lines: each stream drops the rest of its own, though it says nothing until much later, and a
-// read that stopped at the gap goes on dropping.
-#[test]
-fn after_a_gap_each_stream_starts_at_a_line() {
-    let mut job = Job::new(1 << 30, 100);
-    let writes: [(Stream, &[u8]); 8] = [
-        (Stream::Stderr, b"err begins "),
-        (Stream::Stdout, &[b'a'; 100]),
-        (Stream::Stdout, &[b'b'; 100]),
-        (Stream::Stdout, b"end of a line\nwhole\n"),
-        (Stream::Stdout, &[b'c'; 100]),
-        (Stream::Stdout, b"\n"),
-        (Stream::Stderr, b"and ends\nerr whole\n"),
-        (Stream::Stdout, b"last\n"),
-    ];
-    for (stream, data) in writes {
-        job.write(stream, data);
-    }
-    let segments = job.segments();
-    // The second segment holds the second record of `a`s and `b`s.
-    let (second, from) = &segments[1];
-    let to = segments[2].1;
-    fs::remove_file(second).unwrap();
-    let lost = vec![(*from, to)];
-    let gaps = job.line_gaps(&lost);
-    assert!(
-        gaps.len() == 2,
-        "stdout's rest and, apart, stderr's: {gaps:?}"
-    );
-    // Every kept byte, unless the caller reads by lines.
-    assert_eq!(job.check(0), (lost, job.end()));
-    assert_eq!(job.check_read(0, None, true), (gaps, job.end()));
-
-    let mut reader = Reader::new();
-    let mut log = reader.open(&job.dir(), running).unwrap();
-    let mut read = log.read(0).lines();
-    while !matches!(read.next().unwrap(), Some(Item::Gap { .. }) | None) {}
-    let place = read.place();
-    let mut read = log.read(place).lines();
-    let mut rest = Vec::new();
-    while let Some(item) = read.next().unwrap() {
-        if let Item::Data { bytes, .. } = item {
-            rest.extend_from_slice(bytes);
-        }
-    }
-    assert!(
-        rest.starts_with(b"whole\n"),
-        "{:?}",
-        String::from_utf8_lossy(&rest)
-    );
-    assert!(rest.ends_with(b"\nerr whole\nlast\n"));
 }
 
 // The newest segment with no header adds nothing and takes nothing: the end is the one before's.
@@ -903,7 +775,7 @@ fn a_full_disk_holds_the_rest_and_goes_on() {
     let ended = writer.end() + writer.give_up();
     assert_eq!(ended, 80_100);
     assert_eq!(
-        job.check_read(0, Some(ended), false),
+        job.check_read(0, Some(ended)),
         (vec![(40_100, 80_100)], ended)
     );
     fs::remove_file(&filler).unwrap();
