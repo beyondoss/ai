@@ -113,7 +113,7 @@ fn a_terminals_command_has_ended_before_what_follows_a_fault_in_its_output() {
     let p = plan(&Combo {
         op: OpKind::Resize,
         strike: Strike::At {
-            point: "term.output.write".into(),
+            point: "log.append".into(),
             fault: PointFault::Fail,
         },
         then: Some(Then::Restart),

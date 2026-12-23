@@ -215,8 +215,7 @@ pub fn plan(combo: &Combo) -> Plan {
     }
     if let Some(then) = combo.then {
         // A terminal writes when its command does, not when a request asks.
-        let writes =
-            matches!(&combo.strike, Strike::At { point, .. } if point == "term.output.write");
+        let writes = matches!(&combo.strike, Strike::At { point, .. } if point == "log.append");
         b.after_the_call(call, then, writes);
     }
     b.finish(0)

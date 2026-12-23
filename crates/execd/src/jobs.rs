@@ -2821,7 +2821,7 @@ async fn launch_term(
     req: &Request,
     cmd: &mut std::process::Command,
     size: Size,
-    out: std::fs::File,
+    limit: u64,
     dir: &Path,
     join: Join,
 ) -> Result<TermLead, Refused> {
@@ -2849,10 +2849,10 @@ async fn launch_term(
         .helper_exe
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("/proc/self/exe"));
-    let mut k = term::keeper_command(&exe, dir, size, cmd, chown, &env);
+    let mut k = term::keeper_command(&exe, dir, size, cmd, chown, &env, limit);
     // The keeper's own errors go where execd's do (its log).
     k.stdin(Stdio::null())
-        .stdout(Stdio::from(out))
+        .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     // The keeper is born in the job's cgroup, and so is the session it starts.
     let mut keeper = proc::spawn(&mut k, join).map_err(|e| {
@@ -3239,8 +3239,9 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
         }
     }
     let lead = match (pty, keeper_out, &spool_dir) {
-        (Some(size), Some(out), Some(dir)) => {
-            match launch_term(ctx, req, &mut cmd, size, out, dir, join).await {
+        (Some(size), Some(_), Some(dir)) => {
+            let limit = locked(&cell).retain as u64;
+            match launch_term(ctx, req, &mut cmd, size, limit, dir, join).await {
                 Ok(t) => {
                     if let Some(f) = fence::of(&mark) {
                         f.set_keeper(t.keeper.pgid);

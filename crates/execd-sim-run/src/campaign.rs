@@ -593,7 +593,7 @@ const UNREACHED: &[(&str, &[&str])] = &[
             "term.exec",
             "term.frame",
             "term.input.write",
-            "term.output.write",
+            "log.append",
             "term.socket",
             "term.spawn",
             "term.status",

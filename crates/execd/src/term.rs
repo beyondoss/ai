@@ -24,6 +24,8 @@
 //! `Write` (position, bytes), `Resize` (cols, rows).
 
 use crate::fault::{self, At, Who};
+use crate::log::format::{RECORD, RECORD_MAX, Stream};
+use crate::log::write::Writer;
 use std::ffi::OsString;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -52,6 +54,8 @@ const WRITTEN: u8 = 2;
 const EXIT: u8 = 3;
 const WRITE: u8 = 16;
 const RESIZE: u8 = 17;
+/// Execd to the keeper: the bytes of output to keep from now on (u64).
+const LIMIT: u8 = 18;
 
 /// A frame, encoded.
 pub(crate) fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
@@ -71,6 +75,14 @@ pub(crate) fn write_frame(at: u64, data: &[u8]) -> Vec<u8> {
     p.extend_from_slice(&at.to_le_bytes());
     p.extend_from_slice(data);
     frame(WRITE, &p)
+}
+
+#[allow(
+    dead_code,
+    reason = "jobs.rs sends it once it keeps no store of its own"
+)]
+pub(crate) fn limit_frame(limit: u64) -> Vec<u8> {
+    frame(LIMIT, &limit.to_le_bytes())
 }
 
 pub(crate) fn resize_frame(size: Size) -> Vec<u8> {
@@ -193,7 +205,7 @@ fn write_status(code: i32, signal: Option<i32>) {
 // The keeper process.
 // ---------------------------------------------------------------------------------------------
 
-/// `keep <spool dir> <cols> <rows> <chown uid|-> <chown gid|-> <cwd|-> <program> <args...>`. Never
+/// `keep <spool dir> <cols> <rows> <bytes of output to keep> <chown uid|-> <chown gid|-> <cwd|-> <program> <args...>`. Never
 /// returns on success until the keeper's end.
 pub(crate) fn keeper_main(args: &[OsString]) -> ExitCode {
     // Its points are its job's, whose mark is in the command's environment and not in its own.
@@ -257,6 +269,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     rustix::pty::unlockpt(&master)?;
     let slave = rustix::pty::ptsname(&master, Vec::new())?;
     set_size(&master, Size { cols, rows })?;
+    let limit: u64 = arg(args, 3)?.parse().map_err(io::Error::other)?;
+    let spool = std::fs::File::open(".")?;
+    let mut log = Writer::create(spool.as_fd(), &job_mark(), limit)?;
     let mut tio = rustix::termios::tcgetattr(&master)?;
     tio.input_modes |= rustix::termios::InputModes::IUTF8;
     rustix::termios::tcsetattr(&master, rustix::termios::OptionalActions::Now, &tio)?;
@@ -271,10 +286,10 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     cmd.arg(crate::runas::HELPER_FLAG)
         .arg(SESSION)
         .arg(slave.to_str().map_err(io::Error::other)?)
-        .arg(arg(args, 3)?)
         .arg(arg(args, 4)?)
         .arg(arg(args, 5)?)
-        .args(&args[6..])
+        .arg(arg(args, 6)?)
+        .args(&args[7..])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -302,9 +317,9 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
     let mut ready = false;
     let mut want_ready = false;
     let mut pending: Option<(Vec<u8>, usize)> = None;
-    let mut buf = vec![0u8; 64 * 1024];
+    // A read of the master lands behind the room for its record's header.
+    let mut buf = vec![0u8; RECORD + RECORD_MAX];
     let me = rustix::process::getuid();
-    let out = rustix::stdio::stdout();
 
     // What one event does: the kernel decides, this performs.
     macro_rules! event {
@@ -485,7 +500,7 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
             }
             // Drain what is there; EAGAIN and EIO are events.
             loop {
-                match rustix::io::read(&master, &mut buf) {
+                match rustix::io::read(&master, &mut buf[RECORD..]) {
                     Ok(0) => {
                         if event!(KEv::MasterEio, &[]) {
                             return finish();
@@ -493,21 +508,27 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         break;
                     }
                     Ok(n) => {
-                        let mut off = 0;
-                        while off < n && !k.failed {
-                            match fault::write(At::TermOutput, Who::Execd, &buf[off..n], |b| {
-                                rustix::io::write(out, b)
-                            }) {
-                                Ok(w) => off += w,
-                                Err(Errno::INTR) => {}
-                                Err(_) => {
-                                    // Fail closed (Q6): the kernel ends the terminal; what is left to
-                                    // read is dropped, not kept past a gap.
-                                    if event!(KEv::SpoolFailed, &[]) {
-                                        return finish();
+                        if !k.failed
+                            && let Some(ready) = log.ready()
+                        {
+                            let done = ready.append(
+                                Stream::Stdout,
+                                &mut buf[..RECORD + n],
+                                crate::times::now_ns() / 1_000,
+                            );
+                            let refused = match done {
+                                Ok(done) => {
+                                    if let Some(e) = done.unlink {
+                                        eprintln!("execd keeper: cannot delete old output: {e}");
                                     }
-                                    break;
+                                    done.blocked.is_some()
                                 }
+                                Err(_) => true,
+                            };
+                            // Fail closed (Q6): the kernel ends the terminal; what is left to
+                            // read is dropped, not kept past a gap.
+                            if refused && event!(KEv::SpoolFailed, &[]) {
+                                return finish();
                             }
                         }
                     }
@@ -594,6 +615,12 @@ fn keeper(args: &[OsString]) -> io::Result<()> {
                         }
                         if before == k.written {
                             send(&mut conn, &frame(WRITTEN, &k.written.to_le_bytes()));
+                        }
+                    }
+                    Ok(Some((LIMIT, p))) if p.len() == 8 => {
+                        let limit = u64::from_le_bytes(p[..8].try_into().unwrap_or([0; 8]));
+                        if let Err(e) = log.set_limit(limit) {
+                            eprintln!("execd keeper: cannot delete old output: {e}");
                         }
                     }
                     Ok(Some((RESIZE, p))) if p.len() == 4 => {
@@ -753,13 +780,15 @@ pub(crate) fn keeper_command(
     cmd: &Command,
     chown: Option<(u32, u32)>,
     env: &[(String, String)],
+    limit: u64,
 ) -> Command {
     let mut k = Command::new(exe);
     k.arg(crate::runas::HELPER_FLAG)
         .arg(KEEP)
         .arg(spool)
         .arg(size.cols.to_string())
-        .arg(size.rows.to_string());
+        .arg(size.rows.to_string())
+        .arg(limit.to_string());
     match chown {
         Some((u, g)) => k.arg(u.to_string()).arg(g.to_string()),
         None => k.arg("-").arg("-"),

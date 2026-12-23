@@ -168,7 +168,6 @@ points! {
     TermExec "term.exec" EFFECT Blocking "term.rs: the session becomes the program";
     TermSocket "term.socket" EFFECT Blocking "term.rs: its socket made or removed";
     TermStatus "term.status" EFFECT Blocking "term.rs: the shell's status left";
-    TermOutput "term.output.write" WRITE Blocking "term.rs: the terminal's output written";
     TermInput "term.input.write" WRITE Blocking "term.rs: bytes typed into the terminal";
     TermTty "term.tty" EFFECT Blocking "term.rs: the terminal given to its user";
     TermFrame "term.frame" WRITE Blocking "term.rs: a frame from the keeper to execd";

@@ -1004,7 +1004,7 @@ fn p3_and_p10_a_terminal_whose_spool_failed_says_so() {
         if let Some(fault) = fault {
             h.events.push(Event::Injected {
                 id: 1,
-                point: "term.output.write".into(),
+                point: "log.append".into(),
                 fault,
             });
         }

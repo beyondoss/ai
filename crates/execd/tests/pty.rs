@@ -443,17 +443,17 @@ async fn a_terminal_whose_keeper_died_is_hung_up() {
 
 /// Q6: a keeper whose spool cannot be written fails closed: it kills the shell, and the end it writes
 /// and tells execd is the failure's (code 74, no signal), not the shell's own `SIGKILL` and not a
-/// terminal that looks alive with its output silently gone. The spool here is `/dev/full`.
+/// terminal that looks alive with its output silently gone. The log's append here finds a full disk.
 #[tokio::test]
 async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failures_code() {
     use std::io::Read as _;
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let full = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
+    // Every record the keeper appends finds a full disk.
+    let points = support::points::Points::new();
+    points.fail("log.append", nix::libc::ENOSPC);
+    let (name, socket) = points.env();
     /// Ends the keeper however the test ends (its master closing hangs the shell up).
     struct Reap(std::process::Child);
     impl Drop for Reap {
@@ -468,6 +468,7 @@ async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failu
         .args([
             "80",
             "24",
+            "1048576",
             "-",
             "-",
             "-",
@@ -481,7 +482,8 @@ async fn a_keeper_whose_spool_cannot_be_written_ends_the_terminal_with_the_failu
             r#"[["PATH","/usr/bin:/bin"]]"#.bytes().map(|b| format!("{b:02x}")).collect::<String>(),
         )
         .stdin(std::process::Stdio::null())
-        .stdout(full)
+        .env(name, socket)
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(Reap)
@@ -951,6 +953,6 @@ async fn a_terminals_keeper_names_its_job_at_its_points() {
     let text = read_until(a, "marked", ";").await;
     let mark = text.split(';').next().unwrap();
     assert!(!mark.is_empty());
-    let at = points.arrivals("term.output.write");
+    let at = points.arrivals("log.append");
     assert_eq!(at[0].job.as_deref(), Some(mark), "{at:?}");
 }

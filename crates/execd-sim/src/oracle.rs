@@ -253,7 +253,7 @@ impl<'h> Index<'h> {
             })
         };
         self.h.events.iter().any(|e| match e {
-            Event::Injected { point, fault, .. } if point == "term.output.write" => match fault {
+            Event::Injected { point, fault, .. } if point == "log.append" => match fault {
                 PointFault::Hold => false,
                 PointFault::Die => listed(LOST),
                 _ => listed(SPOOL_FAILED),
