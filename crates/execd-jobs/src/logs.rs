@@ -918,11 +918,13 @@ pub fn gap_upto(closed: u64, out: Option<u64>, err: Option<u64>) -> (r: u64)
         return closed;
     }
     let mut r = closed;
-    if let Some(o) = out && o < r {
-        r = o;
+    match out {
+        Some(o) if o < r => r = o,
+        _ => {},
     }
-    if let Some(e) = err && e < r {
-        r = e;
+    match err {
+        Some(e) if e < r => r = e,
+        _ => {},
     }
     r
 }
