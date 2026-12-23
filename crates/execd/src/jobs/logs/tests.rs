@@ -1418,7 +1418,6 @@ async fn what_is_let_go_of_and_loaded_again_skips_no_byte_without_a_gap() {
 #[tokio::test]
 async fn the_rest_of_a_long_line_whose_start_was_dropped_is_given() {
     let ctx = ctx();
-    let dir = tempfile::tempdir().unwrap();
     let mut job = named_job("m");
     job.retain = 256 * 1024;
     job.output = Default::default();
