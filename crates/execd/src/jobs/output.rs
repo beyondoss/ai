@@ -167,7 +167,7 @@ pub(crate) async fn read_checked(
         let w = out.window_checked(offset, max);
         return Some((out, w));
     }
-    proc::off_runtime(move || {
+    proc::pooled(move || {
         let w = out.window_checked(offset, max);
         Some((out, w))
     })
@@ -180,7 +180,7 @@ pub(crate) async fn window(out: Guard, offset: u64, max: usize) -> Option<std::i
     if out.ring.in_memory(offset, max) || cfg!(feature = "mut_ring_read_inline") {
         return Some(out.window_checked(offset, max));
     }
-    proc::off_runtime(move || Some(out.window_checked(offset, max))).await
+    proc::pooled(move || Some(out.window_checked(offset, max))).await
 }
 
 #[cfg(test)]

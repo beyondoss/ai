@@ -1210,9 +1210,12 @@ thread takes every cell's lock (`Jobs::alive`, `list`): a write that never retur
   `out_end` always has its bytes behind it.
 - `read`, a stream and `logs` answer from the cell alone when there are no bytes to send. Otherwise they await the output and look at the cell
   again (under the output's lock its numbers are the ring's). Bytes in the unfinished chunk are copied on the runtime; a window with bytes on
-  disk is read on a thread of its own (`output::read`), and a stream reads up to 512 KiB a hop (`READ_AHEAD`) and cuts its frames from
-  that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is stuck waits, and only it does; a stream keeps
-  sending heartbeats while it waits.
+  disk is read on a thread the runtime keeps (`proc::pooled`, tokio's blocking pool), and a stream reads up to 512 KiB a hop
+  (`READ_AHEAD`) and cuts its frames from that: a hop a 64 KiB frame cost `attach` a third of its rate. A read of a job whose disk is
+  stuck waits, and only it does; a stream keeps sending heartbeats while it waits. The thread is kept because one made for each piece
+  waits for its first turn on a busy CPU, some milliseconds each time, where one that was asleep runs at once: a search over 8 MiB
+  beside a program that uses the CPU took 1.5 s for 40 ms of work, and takes 45 ms. Where no thread can be had, the read is made on
+  the runtime (`tests/logs_search.rs`; `mut_read_thread_per_piece` is red there).
 - A removal and the retention mark the cell (`removed`, `tombstoned` with `out_base = out_end`) and delete the files on a thread, under the output's
   lock. A removal's answer waits for that; a handler dropped meanwhile does not stop it, and it counts as work in flight (RT5).
 

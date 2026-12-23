@@ -503,6 +503,36 @@ pub(crate) async fn off_runtime<T: Default + Send + 'static>(
     f.map_or_else(T::default, |f| f())
 }
 
+/// [`off_runtime`] for what is done piece after piece, a read of a job's output: on a thread the runtime keeps
+/// for a while (tokio's blocking pool). A thread made for each piece waits for its first turn on a busy CPU,
+/// some milliseconds every time, where one that was asleep is run at once: a search over 8 MiB took 1.5 s for
+/// 50 ms of work. Where no thread can be made, `f` runs here, as in [`off_runtime`].
+pub(crate) async fn pooled<T: Default + Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    if cfg!(feature = "mut_read_thread_per_piece") {
+        return off_runtime(f).await;
+    }
+    let slot = std::sync::Arc::new(Mutex::new(Some(crate::fault::context::carried_fn(f))));
+    let theirs = slot.clone();
+    // tokio panics where it has no thread and can make none. What it had queued by then finds nothing to do.
+    let spawned = fault::io(At::ProcThread, Who::Execd, || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokio::task::spawn_blocking(move || {
+                let f = locked(&theirs).take();
+                f.map(|f| f())
+            })
+        }))
+        .map_err(|_| std::io::Error::other("no thread for a read"))
+    });
+    if let Ok(task) = spawned {
+        // `Err`: `f` panicked.
+        return task.await.ok().flatten().unwrap_or_default();
+    }
+    let f = locked(&slot).take();
+    f.map_or_else(T::default, |f| f())
+}
+
 /// The variable every job's processes carry (a job's `mark`, unique to it), so that what leaves
 /// the job's process group still belongs to the job: `timeout` and `setsid` put themselves and
 /// their child in groups and sessions of their own, and a daemon double-forks away. The

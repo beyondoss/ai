@@ -923,3 +923,51 @@ async fn small_pieces_give_the_same_entries() {
         assert!(!whole.is_empty());
     }
 }
+
+/// The threads of `pid` the runtime made: its blocking pool, since execd's runtime is one thread.
+fn pool_threads(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+        .filter(|t| {
+            std::fs::read_to_string(t.path().join("comm")).is_ok_and(|n| n.starts_with("tokio"))
+        })
+        .count()
+}
+
+/// Output on disk is read on a thread that stays for the next piece: one made for each waits its turn on a busy
+/// CPU every time (`mut_read_thread_per_piece`).
+#[tokio::test]
+async fn a_search_reads_on_a_thread_that_stays() {
+    let fx = rig();
+    fx.start("api", &json_lines("api", 20_000)).await;
+    fx.ended(&["api"]).await;
+    let found = fx.get(&[("query", "no-such-text")]).await;
+    assert_eq!(
+        entries(&found)
+            .iter()
+            .filter(|e| e["type"] == "line")
+            .count(),
+        0
+    );
+    let kept = pool_threads(fx.execd.pid());
+    assert!(kept >= 1, "no thread stayed after the reads");
+}
+
+/// Where no thread can be had for a read, it is made where the search runs, and the answer is the same.
+#[tokio::test]
+async fn a_search_answers_when_no_thread_can_be_made() {
+    let fx = rig();
+    fx.start("api", &json_lines("api", 20_000)).await;
+    fx.ended(&["api"]).await;
+    let params = [("query", "level:error"), ("limit", "10000")];
+    let (with, _) = fx.all(&params, 600_000).await;
+    fx.points.fail("proc.thread", 11);
+    let (without, _) = fx.all(&params, 600_000).await;
+    assert!(
+        fx.points.count("proc.thread") > 0,
+        "the point was not reached"
+    );
+    assert!(!with.is_empty());
+    assert_eq!(with, without);
+}
