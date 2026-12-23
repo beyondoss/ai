@@ -1320,7 +1320,11 @@ async fn a_reader_that_lets_go_of_what_it_loaded_reads_it_again_exactly() {
             break;
         }
         r.let_go();
-        assert!(!r.srcs.iter().any(|s| s.loaded() && s.gap_from.is_none()));
+        assert!(
+            !r.srcs
+                .iter()
+                .any(|s| { s.loaded() && s.gap_from.is_none() && s.gaps.is_empty() })
+        );
         batches += 1;
     }
     assert!(batches > 5);

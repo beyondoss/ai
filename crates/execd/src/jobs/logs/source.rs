@@ -11,8 +11,8 @@ use super::select::Want;
 use crate::fault::{self, At, Who};
 use execd_jobs::logs::LINE_MAX;
 use execd_jobs::logs::{
-    Cursor, GAP, Key, LINE, cursor_resume, gap_cuts, given, in_span, item_time, mark_advance,
-    merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
+    Cursor, GAP, Key, LINE, cursor_before_loss, cursor_resume, gap_cuts, given, in_span, item_time,
+    mark_advance, merge_lt, page_holds, page_reads, rewind_owes, vanished_owes,
 };
 use logs_query::Summary;
 use std::collections::VecDeque;
@@ -142,10 +142,13 @@ pub(super) struct Src {
     pub(super) saw: [bool; 2],
     /// Where the reader was when the ring evicted bytes it had not read, until the next line says how far the gap went.
     pub(super) gap_from: Option<u64>,
+    /// Where each stream was then, past what it had queued.
+    lost_at: [u64; 2],
     /// Where the ring began when it evicted them: what a skipping stream's cursor keeps once the gap is told.
     pub(super) gap_next: u64,
     /// Gaps to tell: the key and the bytes lost, when that is known.
-    pub(super) gaps: VecDeque<(Key, Option<u64>)>,
+    /// Each with where the loss began for each stream.
+    pub(super) gaps: VecDeque<(Key, Option<u64>, [u64; 2])>,
     pub(super) started: bool,
     pub(super) exited: bool,
     /// The job has ended and every byte of its output is read.
@@ -216,6 +219,7 @@ impl Src {
             frag: [0; 2],
             saw: [false; 2],
             gap_from: None,
+            lost_at: [0; 2],
             gap_next: 0,
             gaps: VecDeque::new(),
             started: false,
@@ -245,7 +249,7 @@ impl Src {
         if !self.started {
             return Some((started_key(self.born), Step::Started));
         }
-        let mut best = self.gaps.front().map(|&(k, _)| (k, Step::Gap));
+        let mut best = self.gaps.front().map(|&(k, ..)| (k, Step::Gap));
         for s in 0..2 {
             if let Some(l) = self.ready[s].front() {
                 let k = self.line_key(l);
@@ -315,10 +319,11 @@ impl Src {
         if !w.stream[s] {
             return self.below[s];
         }
-        // A gap not yet told: a resume from here is told it.
-        if let Some(from) = self.gap_from {
-            return from;
-        }
+        cursor_before_loss(self.reached(s), self.lost(s))
+    }
+
+    /// The offset of the next line of stream `s` to give, whatever was lost before it.
+    fn reached(&self, s: usize) -> u64 {
         if self.skip[s] {
             return self.frag[s];
         }
@@ -344,7 +349,8 @@ impl Src {
     /// Where the line at [`Src::pos`] begins.
     pub(super) fn line_of(&self, w: &Want, s: usize) -> u64 {
         let pos = self.pos(w, s);
-        if !w.stream[s] || self.gap_from.is_some() || self.skip[s] {
+        // Where the cursor was held back before a loss, it is at no line yet known.
+        if !w.stream[s] || self.skip[s] || self.reached(s) != pos {
             return pos;
         }
         if let Some(l) = self.ready[s].front().or_else(|| self.ctx.held[s].front()) {
@@ -359,9 +365,22 @@ impl Src {
         }
     }
 
+    /// Where stream `s` was when output not yet told was lost: the oldest such loss.
+    pub(super) fn lost(&self, s: usize) -> Option<u64> {
+        let queued = self.gaps.front().map(|g| g.2[s]);
+        queued.or(self.gap_from.map(|_| self.lost_at[s]))
+    }
+
     /// The context lines owed at [`Src::pos`].
     pub(super) fn owed_at(&self, s: usize) -> u64 {
-        match self.ready[s].front() {
+        let front = self.ready[s].front();
+        // Context does not reach across a loss.
+        if let Some(lost) = self.lost(s)
+            && front.is_none_or(|l| l.start >= lost)
+        {
+            return 0;
+        }
+        match front {
             Some(l) => u64::from(l.owed),
             None if !self.ctx.held[s].is_empty() => 0,
             None => self.ctx.owed[s],
@@ -371,7 +390,7 @@ impl Src {
     /// Whether stream `s`'s offset is inside a fragment being skipped whose gap has been told: a cursor taken now
     /// says so, so a resume neither serves the fragment nor tells the gap again.
     pub(super) fn in_fragment(&self, w: &Want, s: usize) -> bool {
-        w.stream[s] && self.skip[s] && self.gap_from.is_none()
+        w.stream[s] && self.skip[s] && self.lost(s).is_none()
     }
 
     /// The gap, told once the first line after it is known (`upto`: where that line starts, `time`: when it was
@@ -388,7 +407,8 @@ impl Src {
             rank: GAP,
         };
         if self.after.is_none_or(|m| !given(&key, &m)) && self.span.holds(&key) {
-            self.gaps.push_back((key, Some(upto.saturating_sub(from))));
+            self.gaps
+                .push_back((key, Some(upto.saturating_sub(from)), self.lost_at));
         }
         if !cfg!(feature = "mut_logs_gap_repeats") {
             for s in 0..2 {
@@ -418,8 +438,8 @@ impl Src {
 
     /// Let go of the output held: it is read again from where this reader has got to.
     pub(super) fn release(&mut self, w: &Want) {
-        // A gap still to be told is not a place to read again from.
-        if self.gap_from.is_some() {
+        // A gap still to be told is not a place to read again from: it would be found, and told, twice.
+        if self.gap_from.is_some() || !self.gaps.is_empty() {
             return;
         }
         if let Some(k) = self.pending() {
@@ -454,12 +474,26 @@ impl Src {
     /// base and the evicted bytes of the stream ended on a newline). The reader drops a fragment only when
     /// bytes were lost and the first byte held is not a line start ([`gap_cuts`]).
     pub(super) fn evict(&mut self, w: &Want, next: u64, starts: [bool; 2]) {
+        let had: [u64; 2] = [OUT, ERR].map(|s| self.pos(w, s));
+        // Where each stream's loss begins: past the lines queued from it, which are still given.
+        let lost = [OUT, ERR].map(|s| {
+            if !w.stream[s] {
+                self.below[s]
+            } else if self.skip[s] {
+                self.frag[s]
+            } else if let Some(wait) = &self.waiting[s] {
+                wait.start
+            } else {
+                self.open[s]
+                    .as_ref()
+                    .map_or(self.at.max(self.below[s]), |o| o.start)
+            }
+        });
         let from = (0..2)
             .filter(|&s| w.stream[s])
-            .map(|s| self.pos(w, s))
+            .map(|s| lost[s])
             .min()
             .unwrap_or(self.at);
-        let had: [u64; 2] = [OUT, ERR].map(|s| self.pos(w, s));
         for (s, &start) in starts.iter().enumerate() {
             if !w.stream[s] {
                 continue;
@@ -482,7 +516,9 @@ impl Src {
                 }
             }
         }
-        self.gap_from.get_or_insert(from);
+        if self.gap_from.is_none() {
+            (self.gap_from, self.lost_at) = (Some(from), lost);
+        }
         self.gap_next = next;
         self.at = next;
     }
@@ -659,7 +695,8 @@ impl Src {
                 pos: base,
                 rank: GAP,
             };
-            self.gaps.push_back((key, None));
+            // Its size is not known here; a resume reads from the start and finds it.
+            self.gaps.push_back((key, None, [0; 2]));
         }
     }
 
