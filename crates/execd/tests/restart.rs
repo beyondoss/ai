@@ -1191,3 +1191,63 @@ async fn a_missing_journal_is_one_gap_and_no_offset_goes_back() {
     )
     .await;
 }
+
+/// A crash between a chunk's write and the journal's record of it loses nothing: the chunk is cut, the journal
+/// rebuilds what it holds of it and the files give the rest again, so every line is there once, on its own
+/// stream, with no gap. Red under `mut_chunks_past_journal_kept` (the whole ring is dropped).
+#[tokio::test]
+async fn a_crash_between_a_chunk_and_its_journal_record_loses_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let go = state.path().join("go");
+    let points = Points::new();
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[points.env()]);
+    let a1 = SocketAddr::V4(first.addr);
+    // Several chunks first, so that most of the output is no longer in the spool files; then more than a chunk,
+    // every tenth line on stderr.
+    let script = format!(
+        "awk 'BEGIN{{for(i=1;i<=20000;i++) printf \"out-%07d\\n\", i}}'; {}; \
+         awk 'BEGIN{{for(i=20001;i<=30000;i++) if (i%10) printf \"out-%07d\\n\", i; \
+         else printf \"err-%07d\\n\", i | \"cat >&2\"}}'; exec sleep 300",
+        wait_for(&go)
+    );
+    start(a1, "j", &script).await;
+    output_of(a1, "j", 20_000 * 12).await;
+    points.hold("ring.chunk.written");
+    std::fs::write(&go, b"").unwrap();
+    points.reached("ring.chunk.written", 1).await;
+    points.die("journal.before_record");
+    points.release("ring.chunk.written");
+    support::points::assert_died(first.child.wait().unwrap());
+
+    let second = Execd::start(&settings, &[]);
+    let a2 = SocketAddr::V4(second.addr);
+    let (data, from) = output_of(a2, "j", 30_000 * 12).await;
+    assert_eq!((from, data.len()), (0, 30_000 * 12), "{}", second.log());
+    let (lines, gaps, _) = log_of(a2, None).await;
+    assert_eq!((lines.len(), gaps), (30_000, 0), "{}", second.log());
+    // Each stream's lines, in order, once; `read` says which bytes were stderr's.
+    let (_, ranges) = read_all(a2, "j").await;
+    let (mut out, mut err, mut at) = (Vec::new(), Vec::new(), 0);
+    for (start, len) in ranges {
+        let (start, end) = (start as usize, (start + len) as usize);
+        out.extend_from_slice(&data[at..start]);
+        err.extend_from_slice(&data[start..end]);
+        at = end;
+    }
+    out.extend_from_slice(&data[at..]);
+    let want = |tag: &str, on_err: bool| -> String {
+        (1..=30_000)
+            .filter(|i| on_err == (*i > 20_000 && i % 10 == 0))
+            .map(|i| format!("{tag}-{i:07}\n"))
+            .collect()
+    };
+    assert!(out == want("out", false).as_bytes(), "stdout changed");
+    assert!(err == want("err", true).as_bytes(), "stderr changed");
+    job(
+        a2,
+        json!({"op":"kill","scope":"s","ids":["j"],"grace_ms":200}),
+    )
+    .await;
+}

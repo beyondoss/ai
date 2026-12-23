@@ -2050,6 +2050,33 @@ pub fn resume(out: u64, err: u64, jo: u64, je: u64) -> (r: Resume)
     Resume { out: o, err: e, end }
 }
 
+/// X5, X5-live: where the recovered ring ends before the journal is replayed. `chunk_end`: where the chunk files
+/// end; `from`, `total`: the journal's first ring offset and the bytes it holds. A crash between a chunk's write
+/// and the journal's record leaves chunks holding bytes the journal does not: those bytes were never told to a
+/// client, and are still in the spool files, which give back only what the journal holds. So the chunks from the
+/// journal's first byte on are cut, the journal rebuilds them as far as it goes, and the files are read from
+/// there.
+///
+/// - X5: the ring never goes on from past the journal's end (X2 holds after the replay).
+/// - X5-live: chunks the journal covers are all kept.
+pub fn chunks_kept(chunk_end: u64, from: u64, total: u64) -> (end: u64)
+    requires
+        from as int + total as int <= OFFSET_MAX as int,
+    ensures
+        end <= from + total,
+        chunk_end <= from + total ==> end == chunk_end,
+        chunk_end > from + total ==> end == from,
+{
+    if cfg!(feature = "mut_chunks_past_journal_kept") {
+        return chunk_end;
+    }
+    if chunk_end > from + total {
+        from
+    } else {
+        chunk_end
+    }
+}
+
 /// The step a restart that starts a ring over moves to: the ring's chunk (`execd::ring::FRAME_MAX`).
 pub const COLD_STEP: u64 = 65536;
 

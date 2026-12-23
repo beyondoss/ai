@@ -1223,7 +1223,11 @@ A restarted execd takes the chunks, then replays the
 journal, then reads each file from `execd_jobs::resume`: each stream resumes at its cursor plus its journalled bytes (X1), and the
 ring ends at the bytes consumed, `out + err` (X2), so a client's offset names the same byte before and after the restart, with
 the same stderr labels, and `read` at that offset answers the next byte with no gap. A journalled byte a chunk already holds is
-skipped (`replay_skip`, X3), so none is served twice; a crash between a chunk's write and the journal's replacement is that case.
+skipped (`replay_skip`, X3), so none is served twice; a crash between the journal's record of a chunk and its replacement
+is that case. A crash between a chunk's write and the journal's record leaves chunks ahead of the journal: they are cut back to
+its first byte (`chunks_kept`, X5; `Ring::cut`), the journal rebuilds what it holds, and the files, which give back only
+what the journal holds, give the rest again. Nothing past the journal's end was told to a client, so no offset moves and
+there is no gap (`mut_chunks_past_journal_kept`).
 With no journal, or one that disagrees with the chunks (`restart_cold`), the ring starts empty at the first chunk boundary past
 every offset the last one can have told (`cold_base`, X4) and the files are read from what they still hold: every reader is
 told one gap, bytes may repeat after it, and no offset goes back. The ring's offsets are then ahead of the file cursors by a

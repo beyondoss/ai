@@ -225,6 +225,32 @@ impl Ring {
         self
     }
 
+    /// Drop the chunks from `end` (a chunk boundary) on, from a recovered ring that has no unfinished chunk: the
+    /// files are cut there, so nothing of them, stderr marks included, is read under what is written next.
+    /// `false`: the pack could not be cut.
+    pub fn cut(&mut self, end: u64) -> bool {
+        let old = self.end();
+        if let Some(pack) = self.pack.as_ref() {
+            let len = if end <= self.base { 0 } else { self.slot(end) };
+            let path = self.dir.join(PACK);
+            if fault::io(At::RingTruncate, Who::Path(&path), || pack.set_len(len)).is_err() {
+                return false;
+            }
+        } else {
+            let mut at = self.base.max(end);
+            while at < old {
+                unlink_chunk(&self.chunk_path(at));
+                unlink_chunk(&self.chunk_bits_path(at));
+                at += FRAME_MAX as u64;
+            }
+        }
+        self.base = self.base.min(end);
+        self.files = ((end - self.base) / FRAME_MAX as u64) as usize;
+        self.bits.truncate(self.files);
+        self.recovered();
+        true
+    }
+
     /// The ring of a restart that cannot continue the previous one: nothing held, its first byte at `base`
     /// (a chunk boundary past every offset ever told, [`execd_jobs::cold_base`]), so every reader is told one
     /// gap. `whole`, per stream: the first byte it will be given begins a line. It is recorded as how the

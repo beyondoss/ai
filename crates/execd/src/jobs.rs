@@ -5129,9 +5129,9 @@ fn rebuild(ctx: &Arc<Ctx>, sp: &Spool, retain: usize) -> Option<(Ring, Tail, Jou
     }
     let mut ring =
         Ring::recover(retain, sp.ring_dir(), from, ctx.ring_layout()).holding(sp.guard());
-    let chunk_end = ring.end();
-    if chunk_end > from + total {
-        // Chunks the journal never covered: not one this journal can continue.
+    // Chunks a crash left ahead of the journal go: their bytes are still in the files.
+    let chunk_end = kernel::chunks_kept(ring.end(), from, total);
+    if chunk_end < ring.end() && !ring.cut(chunk_end) {
         return None;
     }
     let (mut at, mut skipped, mut kept) = (from, [0u64; 2], Vec::new());
