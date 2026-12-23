@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use crate::record::looks_like_object;
+use crate::record::{Skip, looks_like_object, reached};
 
 /// Where a string is: in the line, or in `unescaped` (the top bit of `len`). Eight bytes, so that a node is
 /// small: a long line has very many of them.
@@ -164,6 +164,16 @@ impl Tree {
 
     /// The line's object, or `None` for a line that is not one: exactly the lines `object` answers for.
     pub(crate) fn read<'a>(&'a mut self, text: &'a str) -> Option<(Read<'a>, &'a [Node])> {
+        self.read_only(text, None)
+    }
+
+    /// [`Tree::read`] keeping, of the line's own members, those a lookup of one of `only` can reach, as
+    /// [`named`](crate::record::named) does. The line is read whole either way.
+    pub(crate) fn read_only<'a>(
+        &'a mut self,
+        text: &'a str,
+        only: Option<&[String]>,
+    ) -> Option<(Read<'a>, &'a [Node])> {
         if !looks_like_object(text) {
             return None;
         }
@@ -173,7 +183,11 @@ impl Tree {
         self.open_elements.clear();
         self.unescaped.clear();
         let mut json = serde_json::Deserializer::from_str(text);
-        let root = json.deserialize_map(Value { text, tree: self }).ok()?;
+        let top = Top {
+            value: Value { text, tree: self },
+            only,
+        };
+        let root = json.deserialize_map(top).ok()?;
         json.end().ok()?;
         let read = Read { text, tree: self };
         match root {
@@ -296,11 +310,25 @@ impl<'de> Visitor<'de> for Value<'_, 'de> {
         Ok(Item::Array(from, node(tree.elements.len())))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Item, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Item, A::Error> {
+        self.object(map, None)
+    }
+}
+
+impl<'de> Value<'_, 'de> {
+    fn object<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+        only: Option<&[String]>,
+    ) -> Result<Item, A::Error> {
         let Value { text, tree } = self;
         let mark = tree.open.len();
         let mut compact = mark + COMPACT_AT;
         while let Some(key) = map.next_key_seed(Key(Value { text, tree }))? {
+            if only.is_some_and(|names| !reached(str_of(text, &tree.unescaped, key), names)) {
+                map.next_value_seed(Skip)?;
+                continue;
+            }
             let item = map.next_value_seed(Value { text, tree })?;
             tree.open.push(Node { key, item });
             if tree.open.len() >= compact {
@@ -310,5 +338,23 @@ impl<'de> Visitor<'de> for Value<'_, 'de> {
         }
         settle(&mut tree.open, mark, text, &tree.unescaped);
         Ok(Item::Object(node(tree.nodes.len()), tree.close(mark)))
+    }
+}
+
+/// The line's own object.
+struct Top<'t, 'n, 'a> {
+    value: Value<'t, 'a>,
+    only: Option<&'n [String]>,
+}
+
+impl<'de> Visitor<'de> for Top<'_, '_, 'de> {
+    type Value = Item;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Item, A::Error> {
+        self.value.object(map, self.only)
     }
 }
