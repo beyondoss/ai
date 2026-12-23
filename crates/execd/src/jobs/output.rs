@@ -374,7 +374,7 @@ impl Look {
 async fn look_at(at: LogAt, look: &mut Look) -> std::io::Result<()> {
     let done = reads::look(std::mem::take(look), move |mut theirs| {
         let done = theirs.again(&at);
-        (theirs, done)
+        Some((theirs, done))
     })
     .await;
     match done {
