@@ -7,7 +7,7 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 # shellcheck source=/dev/null
 . "$root/.github/scripts/verus.env"
-KERNELS=(crates/exec-notify crates/execd-jobs crates/execd-ring crates/execd-log crates/execd-wire crates/bash-gate crates/job-client)
+KERNELS=(crates/exec-notify crates/execd-jobs crates/execd-log crates/execd-wire crates/bash-gate crates/job-client)
 # KERNEL_CRATES="crates/x" proves only those (a mutation sweep of one crate).
 [[ -n ${KERNEL_CRATES:-} ]] && read -ra KERNELS <<<"$KERNEL_CRATES"
 home=${VERUS_HOME:-$HOME/.cache/verus}

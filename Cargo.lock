@@ -500,7 +500,6 @@ dependencies = [
  "beyond-execd-cgroup",
  "beyond-execd-jobs",
  "beyond-execd-log",
- "beyond-execd-ring",
  "beyond-execd-wire",
  "beyond-logs-query",
  "beyond-test-support",
@@ -554,13 +553,6 @@ name = "beyond-execd-log"
 version = "0.1.0"
 dependencies = [
  "stateright",
- "vstd",
-]
-
-[[package]]
-name = "beyond-execd-ring"
-version = "0.1.0"
-dependencies = [
  "vstd",
 ]
 

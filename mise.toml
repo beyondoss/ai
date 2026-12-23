@@ -80,7 +80,7 @@ run = 'python3 crates/agent/eval/longctx/ab.py run --base "${BASE:?set BASE=<sha
 run = "cargo clippy --all-targets --locked -- -D warnings"
 
 [tasks."verify:kernels"]
-description = "Prove every kernel crate (crates/exec-notify, crates/execd-jobs, crates/execd-ring, crates/execd-log, crates/execd-wire, crates/bash-gate, crates/job-client) with the pinned Verus (.github/scripts/verus.env). Installs Verus under ~/.cache/verus on first use, sha256-checked. `mise run verify:kernels -- --features mut_x` must go red for each mutation of the kernel."
+description = "Prove every kernel crate (crates/exec-notify, crates/execd-jobs, crates/execd-log, crates/execd-wire, crates/bash-gate, crates/job-client) with the pinned Verus (.github/scripts/verus.env). Installs Verus under ~/.cache/verus on first use, sha256-checked. `mise run verify:kernels -- --features mut_x` must go red for each mutation of the kernel."
 run = ".github/scripts/verify-kernels.sh"
 
 [tasks."verify:job-client-mutants"]
@@ -154,7 +154,7 @@ done
 description = "The kernels behind execd's loud failures (TR4 to TR6, RT6, NL1, NL2, W4) under each of their mut_* features: every proof must go red (a Verus verification failure, not a build error). Pairs with `verify:kernels`, which must be green without a feature."
 run = '''
 set -u
-for pair in execd-jobs:mut_read_gives_up_running execd-jobs:mut_read_never_gives_up execd-jobs:mut_read_error_is_eof execd-jobs:mut_reclaim_ignores_room execd-jobs:mut_reclaim_never execd-jobs:mut_lease_ignores_wall execd-jobs:mut_lease_ignores_mono execd-jobs:mut_restart_forgets_notify execd-jobs:mut_keep_leaves_notify_lost execd-wire:mut_start_hides_unsaved; do
+for pair in execd-jobs:mut_read_gives_up_running execd-jobs:mut_read_never_gives_up execd-jobs:mut_read_error_is_eof execd-jobs:mut_lease_ignores_wall execd-jobs:mut_lease_ignores_mono execd-jobs:mut_restart_forgets_notify execd-jobs:mut_keep_leaves_notify_lost execd-wire:mut_start_hides_unsaved; do
   c=${pair%:*} m=${pair#*:}
   out=$(KERNEL_CRATES=crates/$c .github/scripts/verify-kernels.sh --features "$m" 2>&1) && { echo "proof stayed green under $m" >&2; exit 1; }
   line=$(grep -E "verification results:: .* [1-9][0-9]* errors" <<<"$out") || { echo "$m: failed without a Verus verification result (build error?)" >&2; exit 1; }
@@ -267,7 +267,7 @@ run = "cargo audit"
 run = "dprint fmt && cargo fmt"
 
 [tasks."fuzz"]
-description = "Coverage-guided fuzzing of the gateway's byte parsers (`lex|peek|usage|translate|key|signed_id`), execd's (`request|ring`) and the sandbox client's tool-output parsers (`records|colon|stat|listing|base64|frame|jobs|extract`): `mise run fuzz -- <target> [secs]` (default 60s). Crashes land in crates/{gateway,execd,sandbox}/fuzz/artifacts/<target>/."
+description = "Coverage-guided fuzzing of the gateway's byte parsers (`lex|peek|usage|translate|key|signed_id`), execd's (`request`) and the sandbox client's tool-output parsers (`records|colon|stat|listing|base64|frame|jobs|extract`): `mise run fuzz -- <target> [secs]` (default 60s). Crashes land in crates/{gateway,execd,sandbox}/fuzz/artifacts/<target>/."
 run = """
 set -eu
 target="${1:?usage: mise run fuzz -- <target> [secs]}"
@@ -276,7 +276,7 @@ secs="${2:-60}"
 tc="${FUZZ_NIGHTLY:-nightly-2026-04-01}"
 rustup toolchain list | grep -q "^$tc" || rustup toolchain install "$tc" --profile minimal
 case "$target" in
-  request|ring) cd crates/execd/fuzz ;;
+  request) cd crates/execd/fuzz ;;
   records|colon|stat|listing|base64|frame|jobs|extract) cd crates/sandbox/fuzz ;;
   *) cd crates/gateway/fuzz ;;
 esac
