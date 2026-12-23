@@ -1,6 +1,96 @@
 {
   "cases": [
     {
+      "rule": "a pattern on a level read from a synonym",
+      "query": "level:/error/",
+      "line": "{\"level\":\"severe\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a level read from a number",
+      "query": "level:/warn/",
+      "line": "{\"level\":40}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a level read from a number, negated",
+      "query": "NOT level:/error/",
+      "line": "{\"level\":\"severe\"}",
+      "matches": false
+    },
+    {
+      "rule": "a pattern on a level under another key",
+      "query": "level:/fatal/",
+      "line": "{\"severity\":\"PANIC\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a member's number written another way",
+      "query": "status:/500/",
+      "line": "{\"status\":5e2}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a member's number with a point",
+      "query": "status:/1.0/",
+      "line": "{\"status\":1.00}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a boolean",
+      "query": "ok:/true/",
+      "line": "{\"ok\":true}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on the message under another key",
+      "query": "message:/disk full/",
+      "line": "{\"event\":\"disk full\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a value spelled with an escape",
+      "query": "path:/ab-1/",
+      "line": "{\"path\":\"ab\\u002d1\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a value with colour in it",
+      "query": "msg:/error/",
+      "line": "{\"msg\":\"er\\u001b[0mror\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern on a value with colour in the line",
+      "query": "msg:/error/",
+      "line": "{\"msg\":\"er\u001b[0mror\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern in any case beyond ASCII",
+      "query": "msg:/(?i)é-x/",
+      "line": "{\"msg\":\"É-x\"}",
+      "matches": true
+    },
+    {
+      "rule": "a pattern in any case, the Kelvin sign",
+      "query": "msg:/(?i)kelvin/",
+      "line": "{\"msg\":\"Kelvin\"}",
+      "matches": true
+    },
+    {
+      "rule": "a word on a level read from a synonym",
+      "query": "level:error",
+      "line": "{\"level\":\"severe\"}",
+      "matches": true
+    },
+    {
+      "rule": "a range on a level read from a number",
+      "query": "level:>=warn",
+      "line": "{\"lvl\":\"50\"}",
+      "matches": true
+    },
+    {
       "rule": "a pattern with several beginnings",
       "query": "path:/v[0-9]x/",
       "line": "{\"path\":\"/api/v7x\"}",

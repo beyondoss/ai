@@ -36,6 +36,7 @@ mut_number_text_only = [] # "500" is not compared as a number
 mut_and_chain_optional = [] # in `a b AND c` the chain the library marks `?` is read as optional
 mut_prefilter_trusts_escapes = [] # the text prefilter rejects a line that spells a value with \u
 mut_prefilter_takes_one_prefix = [] # a pattern with several beginnings is required to have the first
+mut_prefilter_requires_a_derived_name = [] # `level:/error/` is required of a line that says `severe`
 mut_named_forgets_dotted = [] # `user.plan` does not keep `user`
 mut_named_keeps_first = [] # a repeated key keeps its first value
 mut_value_is_substring = [] # `path:/health` matches `/healthz`

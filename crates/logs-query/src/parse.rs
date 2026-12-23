@@ -245,9 +245,21 @@ fn value_literal(s: &str) -> bool {
     raw_literal(s) && !s.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
 }
 
-/// The text every match of `pattern` begins with, as something the line must hold, when the line spells it as
-/// it is. None for a pattern with no such beginning (an alternation of different words, a leading class).
-fn pattern_needs(pattern: &str) -> Vec<Need> {
+/// Whether what is compared for `field` is text the line spells: a member's own value, or the message, which is
+/// taken as it is. A level is not: it is read under the level's name (`severe` and `17` are `error`, `40` is
+/// `info`), so no text of it may be required of the line.
+fn spelled(field: &Field) -> bool {
+    matches!(field, Field::Path(_) | Field::Message)
+        || cfg!(feature = "mut_prefilter_requires_a_derived_name") && *field == Field::Level
+}
+
+/// The text every match of `pattern` begins with, as something the line must hold, where the line spells what
+/// is compared ([`spelled`]) as it is. None for a pattern with no such beginning (an alternation of different
+/// words, a leading class).
+fn pattern_needs(field: &Field, pattern: &str) -> Vec<Need> {
+    if !spelled(field) {
+        return Vec::new();
+    }
     let Ok(hir) = regex_syntax::Parser::new().parse(pattern) else {
         return Vec::new();
     };
@@ -433,10 +445,11 @@ fn leaf(leaf: &UserInputLeaf) -> Result<Expr, ParseError> {
         UserInputLeaf::Regex { field, pattern } => {
             let field = field.as_deref().map_or(Ok(Field::Text), field_of)?;
             let re = compile(pattern)?;
+            let needs = pattern_needs(&field, pattern);
             term(
                 field,
                 Pred::Regex(re, Said::Pattern(pattern.clone())),
-                pattern_needs(pattern),
+                needs,
             )
         }
         UserInputLeaf::Range {
