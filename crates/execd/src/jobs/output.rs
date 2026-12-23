@@ -78,14 +78,15 @@ const PLACES: usize = 40;
 const STARTS_MAX: usize = 256;
 
 /// What reads of a job's log have found, so that the next need not look for it again: records to begin at,
-/// ascending by offset, and, while the job runs and is read, its newest segment held open. Under a lock of its
+/// ascending by offset, and, once it is read, its newest segment held open. Under a lock of its
 /// own, taken for a lookup and never across I/O.
 #[derive(Default)]
 struct Warm {
     hints: Vec<Hint>,
     held: Option<Held>,
-    /// While a request has it [`Pin`]ned: the older segment last read, so that a search going through a segment
-    /// opens it once and reads it on the runtime. A search takes one direction, so one is enough.
+    /// The older segment last read, so that a search going through a segment opens it once, and a finished
+    /// program's page read again takes no thread. A search takes one direction, so one is enough. A running job's
+    /// is let go of when no request has it [`Pin`]ned: rotated away, its disk must come back.
     older: Option<Held>,
     /// While pinned: `(number, first offset)` of segments the requests have seen, so that a read below them
     /// lists nothing ([`Reader::below`]).
@@ -94,9 +95,10 @@ struct Warm {
     tail: Tail,
     /// Somebody read since the follower's last look.
     read: bool,
-    /// The job writes no more, or is being removed: nothing is held again, except while a request has it
-    /// [`Pin`]ned.
-    ended: bool,
+    /// The job writes no more: what is held stays the log's until the job is removed.
+    finished: bool,
+    /// The job is being removed: nothing is held again, except while a request has it [`Pin`]ned.
+    removed: bool,
     /// Requests under way that read this output more than once.
     pins: u32,
 }
@@ -110,10 +112,12 @@ impl Drop for Pin {
         let mut warm = locked(&self.0);
         warm.pins -= 1;
         if warm.pins == 0 {
-            warm.older = None;
             warm.starts = Vec::new();
             warm.tail = Tail::default();
-            if warm.ended {
+            if !warm.finished || warm.removed {
+                warm.older = None;
+            }
+            if warm.removed {
                 warm.held = None;
             }
         }
@@ -139,12 +143,12 @@ const HELD_MAX: usize = if cfg!(feature = "mut_log_held_unbounded") {
 static HOLDERS: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Warm>>>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Keep `held` open for the next read of the same output. A job that has ended (`ended`, as its reader saw it)
-/// holds one only while a request has it pinned.
-fn hold(places: &Places, held: Held, ended: bool) {
+/// Keep `held` open for the next read of the same output, among the [`HELD_MAX`]. A job being removed holds one
+/// only while a request has it pinned.
+fn hold(places: &Places, held: Held) {
     {
         let mut warm = locked(places);
-        if (ended || warm.ended) && warm.pins == 0 && !cfg!(feature = "mut_log_held_unbounded") {
+        if warm.removed && warm.pins == 0 {
             return;
         }
         warm.held = Some(held);
@@ -181,11 +185,11 @@ impl Warm {
         }
     }
 
-    /// The job writes no more.
-    fn end(&mut self) {
-        self.ended = true;
+    /// The job is being removed: its disk must come back.
+    fn remove(&mut self) {
+        self.removed = true;
         if self.pins == 0 {
-            self.held = None;
+            (self.held, self.older) = (None, None);
         }
     }
 
@@ -206,6 +210,12 @@ impl Warm {
         {
             self.tail = tail;
         }
+    }
+
+    /// Keep the records a read passed, the last first: what is kept last is never the one let go of to make room,
+    /// and that is where the read began, so that the same read again finds it.
+    fn note_all(&mut self, passed: Vec<Hint>) {
+        passed.into_iter().rev().for_each(|h| self.note(h));
     }
 
     /// Keep `h`: it takes the place of the one before it when the two before are still close, so that the last
@@ -382,17 +392,21 @@ fn read_log(
     let tail = cursor.take_tail();
     let mut warm = locked(&at.warm);
     warm.put_tail(tail);
-    passed.into_iter().for_each(|h| warm.note(h));
+    warm.note_all(passed);
+    warm.finished |= upto.ended;
     if warm.pins > 0 {
-        warm.older = older.or_else(|| warm.older.take());
         if starts.len() > STARTS_MAX {
             starts.drain(..starts.len() - STARTS_MAX);
         }
         warm.starts = starts;
     }
+    // A finished program's stays with its newest, which is what bounds how many are held.
+    if warm.pins > 0 || (warm.finished && (newest.is_some() || warm.held.is_some())) {
+        warm.older = older.or_else(|| warm.older.take());
+    }
     drop(warm);
     if let Some(held) = newest {
-        hold(&at.warm, held, upto.ended);
+        hold(&at.warm, held);
     }
     Ok(w)
 }
@@ -472,6 +486,9 @@ fn gather(
                 whole = n == bytes.len();
                 if first {
                     w.starts = cursor.starts();
+                    // Where these records begin: one long record can be the whole window, and then only its
+                    // end would be kept.
+                    passed.extend(cursor.place().hint());
                 }
                 let full = if whole_records && !cfg!(feature = "mut_log_windows_split") {
                     // Ending where the buffer does: a window that ends inside one has the next read, and check,
@@ -577,7 +594,7 @@ fn read_held(
         // the last record a thread's read kept.
         if !cfg!(feature = "mut_log_held_notes_nothing") {
             let mut warm = locked(&at.warm);
-            passed.into_iter().for_each(|h| warm.note(h));
+            warm.note_all(passed);
         }
         Some(Ok(w))
     })
@@ -1010,8 +1027,6 @@ impl Follower {
 
     pub(crate) fn stop(&self) {
         self.done.cancel();
-        // A job that will write no more holds no segment open.
-        locked(&self.at.warm).end();
     }
 }
 
@@ -1212,7 +1227,7 @@ pub(crate) fn limit_of(ctx: &Ctx, j: &Job) -> u64 {
 fn delete(out: &Mutex<Output>) {
     let (spool, files) = {
         let mut o = out.blocking_lock();
-        locked(&o.warm).end();
+        locked(&o.warm).remove();
         (o.spool.take(), o.files.clone())
     };
     let _files = files.blocking_lock();
@@ -1253,7 +1268,7 @@ pub(crate) async fn delete_all(outputs: Vec<Shared>) -> bool {
             for out in &outputs {
                 let (spool, files) = {
                     let mut o = out.lock().await;
-                    locked(&o.warm).end();
+                    locked(&o.warm).remove();
                     (o.spool.take(), o.files.clone())
                 };
                 let _files = files.lock_owned().await;
