@@ -44,7 +44,7 @@ test-threads = 4
 path = "junit.xml"
 
 [profile.ci-model]
-# CI's release-build run of the job-table model (`execd (arm64)` in ci.yml): `ci` with a kill sized to
+# CI's optimized run of the job-table model (`execd models` in ci.yml): `ci` with a kill sized to
 # the model, not to a hung process. The slowest test (faithful_keyed, 6.7M unique states) takes
 # about ten minutes in a debug build and a few in release; the 10-minute kill leaves room for a slow
 # runner, and a model that really grew past it fails by name.
