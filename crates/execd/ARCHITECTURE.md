@@ -1419,6 +1419,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG14 no line is timed before its run was born                                                                                                                                                                                                         | `item_time`                                             | `mut_item_time_before_start`                                                                                                                        |
 | LG15 the mark says which entries were given and never goes back                                                                                                                                                                                       | `given`, `mark_advance`                                 | `mut_mark_follows_last`                                                                                                                             |
 | LG16 a run left out of a cursor resumes exactly                                                                                                                                                                                                       | `may_omit`                                              | `mut_cursor_omits_unsealed`, `mut_cursor_omits_pending`                                                                                             |
+| LG43 the mark covers only what every run is past, and a run resumed by it holds nothing at or before it                                                                                                                                               | `judged_mark`, `to_come`, `after_read`                  | `mut_mark_passes_the_unread`, `mut_logs_names_a_skipped_run`                                                                                        |
 | LG17 a cursor names the open runs, and finished part-read ones only while its text stays under 2,048 characters                                                                                                                                       | `cursor_lists`, `lemma_cursor_bounded`                  | `mut_cursor_lists_done`, `mut_cursor_hints_unbounded`                                                                                               |
 | LG18 a tail reads every run that could hold one of its lines                                                                                                                                                                                          | `tail_reads`                                            | `mut_tail_stops_when_full`                                                                                                                          |
 | LG19 a full tail reads on from exactly its oldest line                                                                                                                                                                                                | `tail_start`                                            | `mut_tail_start_past_oldest`                                                                                                                        |
@@ -1431,7 +1432,7 @@ so a reader that has seen a stamp has seen every run born before it.
 | LG26 a run gone before its end was given is announced                                                                                                                                                                                                 | `vanished_owes`                                         | `mut_vanished_run_silent`                                                                                                                           |
 | LG27 a reader past a run's end is told of a gap only when bytes were dropped                                                                                                                                                                          | `rewind_owes`                                           | `mut_rewind_always_gaps`                                                                                                                            |
 | LG28 a page back gives no line the first answer left to its cursor                                                                                                                                                                                    | `page_holds`, `page_cuts`                               | `mut_page_takes_open_line`, `mut_page_forgets_open_line`                                                                                            |
-| LG29 a search stops only with its cursor past the one it was given and no progress a cursor would lose (live: then it does stop)                                                                                                                      | `search_stops`                                          | `mut_search_stops_unprogressed`, `mut_search_stop_drops_runs`, `mut_search_stop_mid_rescan`, `mut_search_never_stops`                               |
+| LG29 an answer that says more comes with a later cursor (live: past its budget and later, it stops)                                                                                                                                                   | `search_stops`                                          | `mut_search_stops_unprogressed`, `mut_search_never_stops`                                                                                           |
 | LG30 every answer ended early says `more`                                                                                                                                                                                                             | `answer_more`                                           | `mut_search_stop_not_more`                                                                                                                          |
 | LG31 context gives exactly the lines within N of a match, each once                                                                                                                                                                                   | `context_step`                                          | `mut_context_after_one_more`, `mut_context_drops_after`                                                                                             |
 | LG32 held lines are the newest N that fit in 256 KiB                                                                                                                                                                                                  | `context_keeps`                                         | `mut_context_keeps_one_less`, `mut_context_ignores_bytes`                                                                                           |
@@ -1475,7 +1476,9 @@ own `t`.
 page ends at. `before` reads the `tail` (100) newest lines older than that. A tail searches for one line more than asked,
 which is how it knows there is an older one. `since` and `until` bound the keys of a read; a run is read from where its
 time index says the range can begin, after finding that stream's line start from the chunks' recorded endings, and not
-past its first entry at or after `until`. A cursor and a `before` carry the range as resolved. A cursor names each open
+past its first entry at or after `until`. A stream with no line start between the ring's first byte and that place, whose first byte
+held is inside a line, has the run read from the start, which drops the cut line. A stream that lost output inside a line
+drops it up to its newline, also when the reader is caught up with none of it held: the rest may be written later. A cursor and a `before` carry the range as resolved. A cursor names each open
 run with its job, so one that is removed before it was all given is a `gap` with no `bytes`. A run the cursor leaves out
 (finished, everything left of it past the mark) and then removed is not announced. A `before` also carries where the first answer's cursor reads each run still
 writing, so a line not finished then comes from that cursor only (`page_holds`).
@@ -1550,9 +1553,9 @@ tail's scan): `stream`, and
 It filters lines only. `names` and `run` choose the jobs. `limit` ends the answer after that many lines.
 
 **Search budget** (`src/jobs/logs/turn.rs`). An answer of a query reads for `SEARCH_BUDGET`, looked at after each 64 KiB
-chunk; then its cursor frame says `more` (`answer_more`). It stops only once the cursor is past the one it was given,
-every finished run part read fits in the cursor (`cursor_lists`), and no run is inside what its mark says was given
-(`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs are part read. A follow
+chunk; then its cursor frame says `more` (`answer_more`). It stops only once the cursor is past the one it was given
+(`search_stops`): so reading on always ends, and the budget is soft where many overlapping runs must all be read before
+the mark can move. A follow
 says `more` and goes on. A tail out of time stops its backwards scan, answers from where every newer line was read, and
 says `more` and `before` there; the page from it goes on, and stops only below where it began. **One at a time.** A search holds the one turn while it reads (FIFO), and lets go of it at the end of an answer, while
 its client takes no batch for as long as the budget, and while a follow has nothing to read. An answer that is past its budget and cannot end yet (`search_stops`) lets those waiting read first and takes the turn again behind them. One that waits
@@ -1595,6 +1598,16 @@ entered with the line after it and sorts before that line, so other runs' older 
 until the gap itself is given, the run's cursor stays where the loss began (`cursor_before_loss`, LG37) and the run is
 never left out of it. Each gap is told once however a read is cut and resumed. A follow whose
 discovery fails ends with an `{"error": ...}` frame.
+
+**The mark** says that every entry at or before it was judged: given, or, in a search, rejected. It
+passes a rejected line by the rule of a given one, only once every run in the merge is past it
+(`judged_mark`, LG43), so a run not yet read, and a line still open, hold it. A run a cursor does not
+name is read on from it: the read starts at the time index's place for the mark's time (`Src::seek`,
+and with `context` `2n` lines before it, for what is held and owed there), and what the key says the
+mark covers is judged again and holds nothing (`to_come`). Keys are the whole of time, run, offset and
+kind, so lines of one time are neither lost nor repeated. A run whose time index was lost is never
+left out: its offsets carry it on. Because the mark records how far a search has got through lines
+that match nothing, resuming a run costs a lookup, not a reread, and no cursor state.
 
 **Follow** waits on `Jobs::changed`, the signal the tail bumps after every write and every start (the wake-up `attach`
 waits on): `mark_unchanged` before the round, `changed()` after it, so a write between them is not lost; it polls nothing.
