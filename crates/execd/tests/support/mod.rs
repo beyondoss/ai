@@ -391,3 +391,42 @@ impl Drop for Execd {
         let _ = self.child.wait();
     }
 }
+
+/// A tmpfs, unmounted on drop.
+pub struct Disk(pub tempfile::TempDir);
+
+impl Disk {
+    pub fn mount(kib: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = Command::new("sudo")
+            .args(["-n", "mount", "-t", "tmpfs", "-o"])
+            .arg(format!("size={kib}k,mode=1777"))
+            .arg("tmpfs")
+            .arg(dir.path())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            ok,
+            "this test needs a tmpfs mount: root or passwordless `sudo -n`"
+        );
+        Self(dir)
+    }
+
+    pub fn fill(&self) -> std::path::PathBuf {
+        use std::io::Write as _;
+        let path = self.0.path().join("fill");
+        let mut f = std::fs::File::create(&path).unwrap();
+        while f.write_all(&[0u8; 4096]).is_ok() {}
+        path
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = Command::new("sudo")
+            .args(["-n", "umount", "-l"])
+            .arg(self.0.path())
+            .status();
+    }
+}

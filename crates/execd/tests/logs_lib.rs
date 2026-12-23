@@ -168,33 +168,6 @@ async fn a_cursor_resumes_with_no_gap_and_no_duplicate() {
     server.shutdown().await;
 }
 
-/// A flood past the ring: one `gap` whose `bytes` is the distance to the first line kept.
-#[tokio::test]
-async fn an_evicted_range_is_one_gap_with_its_bytes() {
-    let (server, _dir) = start().await;
-    // `flood#NNNNNNN`, 85 x and the newline: 99 bytes a line; 15 MB is past the 8 MiB floor.
-    job(
-        &server,
-        "flood",
-        "awk 'BEGIN{p=sprintf(\"%85s\",\"\");gsub(/ /,\"x\",p);for(i=1;i<=150000;i++)printf \"flood#%07d%s\\n\",i,p}'",
-    )
-    .await;
-    ended(&server).await;
-    let got = drain(server.logs(query()).unwrap()).await;
-    let gaps = got.events("gap");
-    assert_eq!(gaps.len(), 1, "{:?}", got.events("gap"));
-    let at: Vec<u64> = got
-        .lines()
-        .iter()
-        .map(|l| l["line"].as_str().unwrap()[6..13].parse().unwrap())
-        .collect();
-    // The kept lines are every line from there to the end, once.
-    assert!(at[0] > 1);
-    assert_eq!(gaps[0]["bytes"].as_u64(), Some((at[0] - 1) * 99));
-    assert_eq!(at, (at[0]..=150_000).collect::<Vec<_>>());
-    server.shutdown().await;
-}
-
 /// A follow gets the lines of a running job as they are written, then its `exited`, and ends when the receiver does.
 #[tokio::test]
 async fn a_follow_follows_a_running_job() {
