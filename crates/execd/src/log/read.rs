@@ -9,7 +9,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
-use execd_log::{Block, Listed, Look, Piece};
+use execd_log::{Block, LISTINGS, Listed, Look, Piece};
 use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::Errno;
 
@@ -20,13 +20,12 @@ use crate::fault::{self, At, Who};
 const SLICE: usize = 256;
 /// The bytes of a segment held at once: one record of the longest kind.
 const BUF: usize = RECORD + RECORD_MAX;
-/// Listings tried while the newest segment listed is gone by the time it is opened.
-const LISTS: usize = 4;
 
 /// One part of the output.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Item<'a> {
-    /// The bytes `[from, to)` are not there, or are the rest of a line whose start is not.
+    /// The bytes `[from, to)` are not there, or (only by [`Cursor::lines`]) are the rest of a line whose
+    /// start is not.
     Gap { from: u64, to: u64 },
     /// Bytes of one record, from text offset `off`.
     Data {
@@ -45,16 +44,21 @@ pub enum Item<'a> {
 pub struct Place {
     /// The text offset.
     pub off: u64,
+    /// Nothing has been read from here yet.
+    fresh: bool,
     /// The last thing given was a gap: the header output resumes at has not been seen.
     gap: bool,
-    /// Streams whose bytes are dropped up to their next newline: a gap cut their line.
-    drop: [bool; 2],
+    /// For [`Cursor::lines`], each stream's `execd_log::fragment`: what the header where output resumed said,
+    /// until the stream's next bytes, and whether those of a cut line are still being dropped.
+    resumed: [Option<bool>; 2],
+    skipping: [bool; 2],
 }
 
 impl From<u64> for Place {
     fn from(off: u64) -> Self {
         Self {
             off,
+            fresh: true,
             ..Self::default()
         }
     }
@@ -95,7 +99,7 @@ pub struct Log<'r> {
     /// The first and last segment numbers. `None`: no segment, which says nothing about the output's end.
     range: Option<(u64, u64)>,
     /// The last one, opened before any other is read; `None` also when it was refused.
-    newest: Option<File>,
+    newest: Option<(u64, File)>,
     /// An ended job's last offset, from its ledger row.
     ended: Option<u64>,
 }
@@ -120,7 +124,9 @@ struct Segment {
 pub struct Cursor<'a> {
     reader: &'a mut Reader,
     dir: Option<&'a LogDir>,
-    newest: Option<&'a File>,
+    newest: Option<&'a (u64, File)>,
+    /// Whether the rest of a line a gap cut is dropped.
+    lines: bool,
     /// Segments still to open.
     next: u64,
     hi: u64,
@@ -201,24 +207,67 @@ impl LogDir {
         Ok(range)
     }
 
-    /// List, and open the newest segment listed; again when the writer deleted it meanwhile.
-    #[allow(clippy::type_complexity)]
-    fn list(&self) -> io::Result<(Option<(u64, u64)>, Option<File>)> {
-        for _ in 0..LISTS {
-            let Some((lo, hi)) = self.range()? else {
-                return Ok((None, None));
+    /// List, and open the newest segment listed before anything else is read: one with no header yet is
+    /// stepped down from, and one the writer deleted meanwhile has the log listed again. `None`: that happened
+    /// too often.
+    fn list(&self) -> io::Result<Option<Found>> {
+        let mut listed = 0;
+        loop {
+            listed += 1;
+            let Some((lo, mut hi)) = self.range()? else {
+                return Ok(Some(Found::default()));
             };
-            match self.open(hi) {
-                Ok(Some(file)) => return Ok((Some((lo, hi)), Some(file))),
-                Ok(None) => {}
-                // The cursor that reaches it says what comes before, then this.
-                Err(_) => return Ok((Some((lo, hi)), None)),
+            loop {
+                let mut h = [0; HEADER];
+                let file = match self.open(hi) {
+                    Ok(Some(file)) => file,
+                    Ok(None) => break,
+                    // The cursor that reaches it says what comes before, then the error.
+                    Err(_) => return Ok(Some(Found::of(lo, hi, None))),
+                };
+                match self.fill(&file, &mut h, 0) {
+                    Ok(got) if format::judge_header(&h[..got], hi).is_none() => {}
+                    Ok(_) => return Ok(Some(Found::of(lo, hi, Some(file)))),
+                    Err(_) => return Ok(Some(Found::of(lo, hi, None))),
+                }
+                if hi == lo {
+                    return Ok(Some(Found::default()));
+                }
+                hi -= 1;
+            }
+            if !execd_log::list_again(listed, LISTINGS) {
+                return Ok(None);
             }
         }
-        Err(io::Error::other(
-            "the log's newest segment is deleted as fast as it is listed",
-        ))
     }
+}
+
+/// What a listing found.
+#[derive(Default)]
+struct Found {
+    range: Option<(u64, u64)>,
+    newest: Option<(u64, File)>,
+}
+
+impl Found {
+    fn of(lo: u64, hi: u64, file: Option<File>) -> Self {
+        Self {
+            range: Some((lo, hi)),
+            newest: file.map(|f| (hi, f)),
+        }
+    }
+}
+
+/// The kernel's answer to a listing that gave no segments to read, as an error that keeps the position.
+fn refuse(listed: &Listed, why: io::Error) -> io::Result<Found> {
+    match execd_log::read_log(listed, 0).refused {
+        true => Err(why),
+        false => Ok(Found::default()),
+    }
+}
+
+fn outrun() -> io::Error {
+    io::Error::other("the log is deleted as fast as it is listed")
 }
 
 impl Reader {
@@ -226,9 +275,15 @@ impl Reader {
         Self::default()
     }
 
-    /// List the log in `dir`. `ended`: the last offset of an ended job, as its ledger row has it. No
+    /// List the log in `dir`. `ended` reads the last offset an ended job's ledger row saved, `None` for a
+    /// running one; it is asked **before** the listing, so it never speaks of segments the listing missed. No
     /// directory is no output; one that cannot be listed is an error.
-    pub fn open<'r>(&'r mut self, dir: &Path, ended: Option<u64>) -> io::Result<Log<'r>> {
+    pub fn open<'r>(
+        &'r mut self,
+        dir: &Path,
+        ended: impl FnOnce() -> io::Result<Option<u64>>,
+    ) -> io::Result<Log<'r>> {
+        let ended = ended()?;
         let opened = fault::io(At::LogList, Who::Path(dir), || {
             rustix::fs::open(
                 dir,
@@ -236,31 +291,30 @@ impl Reader {
                 Mode::empty(),
             )
         });
-        let listed = match opened {
-            Ok(fd) => {
-                let at = LogDir {
-                    fd,
-                    path: dir.to_owned(),
-                };
-                at.list().map(|(range, newest)| (Some(at), range, newest))
-            }
-            Err(Errno::NOENT) => Ok((None, None, None)),
-            Err(e) => Err(e.into()),
-        };
-        let (dir, range, newest) = match listed {
-            Ok(found) => found,
+        let dir = match opened {
+            Ok(fd) => Some(LogDir {
+                fd,
+                path: dir.to_owned(),
+            }),
+            Err(Errno::NOENT) => None,
             Err(e) => {
-                if execd_log::read_log(&Listed::Failed, 0).refused {
-                    return Err(e);
-                }
-                (None, None, None)
+                refuse(&Listed::Failed, e.into())?;
+                None
             }
+        };
+        let found = match &dir {
+            Some(at) => match at.list() {
+                Ok(Some(found)) => found,
+                Ok(None) => refuse(&Listed::Outrun, outrun())?,
+                Err(e) => refuse(&Listed::Failed, e)?,
+            },
+            None => Found::default(),
         };
         Ok(Log {
             reader: self,
             dir,
-            range,
-            newest,
+            range: found.range,
+            newest: found.newest,
             ended,
         })
     }
@@ -278,11 +332,34 @@ impl Log<'_> {
     /// Read from a text offset, or from where another read was.
     pub fn read(&mut self, from: impl Into<Place>) -> Cursor<'_> {
         let from = from.into();
+        // Past 0 there was output: a log that shows none of it was deleted under the listing, or wholly.
+        let mut failed = None;
+        if self.range.is_none() && self.ended.is_none() && from.off > 0 {
+            failed = self.look_again().err();
+        }
         let (next, hi) = match self.range {
             Some((lo, hi)) => (self.last_before(lo, hi, |h| h.off <= from.off), hi),
             None => (1, 0),
         };
-        self.cursor(next, hi, from)
+        let mut cursor = self.cursor(next, hi, from);
+        cursor.failed = failed;
+        cursor
+    }
+
+    fn look_again(&mut self) -> io::Result<()> {
+        let mut listed = 1;
+        while execd_log::list_again(listed, LISTINGS) {
+            listed += 1;
+            let found = match &self.dir {
+                Some(dir) => dir.list()?,
+                None => None,
+            };
+            if let Some(found) = found.filter(|f| f.range.is_some()) {
+                (self.range, self.newest) = (found.range, found.newest);
+                return Ok(());
+            }
+        }
+        refuse(&Listed::Outrun, outrun()).map(drop)
     }
 
     fn cursor(&mut self, next: u64, hi: u64, place: Place) -> Cursor<'_> {
@@ -299,6 +376,7 @@ impl Log<'_> {
             reader: self.reader,
             dir: self.dir.as_ref(),
             newest: self.newest.as_ref(),
+            lines: false,
             next,
             hi,
             ended: self.ended,
@@ -360,9 +438,12 @@ impl Log<'_> {
 
     /// Where the output ends; `None` when nothing says.
     pub fn end(&mut self) -> io::Result<Option<u64>> {
-        let ended = self.ended;
+        // An ended job's saved end decides. Otherwise the newest segment whose header holds, and its records.
+        if let Some(end) = self.ended {
+            return Ok(Some(end));
+        }
         let (Some((lo, mut at)), Some(dir)) = (self.range, &self.dir) else {
-            return Ok(ended);
+            return Ok(None);
         };
         loop {
             if let Some(head) = dir.head(at)? {
@@ -371,7 +452,7 @@ impl Log<'_> {
                 return Ok(Some(read.place.off));
             }
             if at == lo {
-                return Ok(ended);
+                return Ok(None);
             }
             at -= 1;
         }
@@ -466,6 +547,12 @@ impl Log<'_> {
 }
 
 impl Cursor<'_> {
+    /// Read by lines: after a gap, drop each stream's rest of the line the gap cut.
+    pub fn lines(mut self) -> Self {
+        self.lines = true;
+        self
+    }
+
     /// Where the next read goes on from: after the last item given.
     pub fn place(&self) -> Place {
         self.place
@@ -514,25 +601,25 @@ impl Cursor<'_> {
         let at = r.at + (off - r.off) as usize;
         let bytes = &self.reader.buf[at..at + len as usize];
         self.place.gap = false;
-        let dropping = &mut self.place.drop[r.stream as usize];
-        if *dropping {
-            let cut = match memchr::memchr(b'\n', bytes) {
-                Some(i) => {
-                    *dropping = false;
-                    i as u64 + 1
+        let stream = r.stream as usize;
+        let resumed = self.place.resumed[stream].take();
+        if self.lines {
+            let skipping = self.place.skipping[stream];
+            let (cut, still) = execd_log::fragment(resumed, skipping, bytes);
+            self.place.skipping[stream] = still;
+            if cut > 0 {
+                let cut = cut as u64;
+                if cut == len {
+                    (self.piece, self.done) = (self.piece + 1, 0);
+                } else {
+                    self.done += cut;
                 }
-                None => len,
-            };
-            if cut == len {
-                (self.piece, self.done) = (self.piece + 1, 0);
-            } else {
-                self.done += cut;
+                self.place.off = off + cut;
+                return Item::Gap {
+                    from: off,
+                    to: off + cut,
+                };
             }
-            self.place.off = off + cut;
-            return Item::Gap {
-                from: off,
-                to: off + cut,
-            };
         }
         (self.piece, self.done) = (self.piece + 1, 0);
         self.place.off = off + len;
@@ -551,7 +638,7 @@ impl Cursor<'_> {
     /// Fill the buffer behind what is left of it.
     fn refill(&mut self, seg: &mut Segment) -> io::Result<()> {
         let Some(dir) = self.dir else { return Ok(()) };
-        let Some(file) = seg.file.as_ref().or(self.newest) else {
+        let Some(file) = seg.file.as_ref().or(self.newest.map(|(_, f)| f)) else {
             return Ok(());
         };
         let buf = &mut self.reader.buf;
@@ -568,7 +655,7 @@ impl Cursor<'_> {
     /// Open segment `number` and judge its header.
     fn open(&mut self, number: u64) {
         let Some(dir) = self.dir else { return };
-        let held = number == self.hi && self.newest.is_some();
+        let held = self.newest.is_some_and(|&(n, _)| n == number);
         let file = match held {
             true => None,
             false => match dir.open(number) {
@@ -679,20 +766,21 @@ impl Cursor<'_> {
         if !answer.refused {
             self.failed = None;
         }
-        // A header at or past where the read is speaks of what comes next. After a gap, a stream it says is
-        // mid-line has lost that line's start; otherwise one is still dropped only while it stays mid-line.
-        if let (Some(mid), Look::Seen(at)) = (resumes, head)
-            && at >= self.place.off
-        {
-            let gap = self.place.gap
-                || self
-                    .reader
-                    .pieces
-                    .iter()
-                    .any(|p| matches!(p, Piece::Gap { .. }));
-            for (dropping, mid) in self.place.drop.iter_mut().zip(mid) {
-                *dropping = mid && (gap || *dropping);
-            }
+        // A header at or past where the read is speaks of what comes next: after a gap, and to a read with
+        // nothing behind it, whether each stream resumes mid-line.
+        let Look::Seen(at) = head else { return };
+        let Some(mid) = resumes else { return };
+        let place = &mut self.place;
+        let after = place.gap
+            || self
+                .reader
+                .pieces
+                .iter()
+                .any(|p| matches!(p, Piece::Gap { .. }));
+        if at >= place.off && (after || place.fresh) {
+            place.resumed = mid.map(Some);
+            place.skipping = [false; 2];
         }
+        place.fresh = false;
     }
 }
