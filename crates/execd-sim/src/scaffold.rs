@@ -129,6 +129,13 @@ impl Build {
         job
     }
 
+    /// [`Self::ended_job`] that wrote more than execd keeps in memory: the start of its output is read from disk.
+    pub fn flooded_job(&mut self) -> Job {
+        let job = self.job(false, Some(JobFault::Floods));
+        self.setup(Act::Finish { step: job.start });
+        job
+    }
+
     pub fn file(&mut self, path: &str) -> String {
         let value = self.value();
         self.setup_call(Op::Write {
@@ -207,7 +214,7 @@ impl Build {
                 rows: 40,
             },
             K::Output => Op::Output {
-                run: self.ended_job().run,
+                run: self.flooded_job().run,
                 from: 0,
             },
             K::Attach => Op::Attach {
