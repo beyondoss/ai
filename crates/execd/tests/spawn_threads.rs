@@ -234,6 +234,39 @@ async fn a_burst_of_spawns_has_a_bounded_number_of_threads() {
     }
 }
 
+/// The threads that spawned end once there is nothing to spawn.
+#[tokio::test]
+async fn no_spawning_thread_is_left_after_a_burst() {
+    let e = Execd::start_as_root(&[], &[]);
+    let addr = SocketAddr::V4(e.addr);
+    let asked: Vec<_> = (0..64)
+        .map(|_| {
+            tokio::spawn(async move {
+                send(
+                    addr,
+                    "POST",
+                    "/v1/exec",
+                    &[],
+                    &body(&json!({"command": "true"})),
+                )
+                .await
+            })
+        })
+        .collect();
+    for a in asked {
+        assert_eq!(a.await.unwrap().status, 200);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let left = std::fs::read_dir(format!("/proc/{}/task", e.pid()))
+        .unwrap()
+        .filter(|t| {
+            let comm = t.as_ref().unwrap().path().join("comm");
+            std::fs::read_to_string(comm).is_ok_and(|c| c.trim() == "execd-spawn")
+        })
+        .count();
+    assert_eq!(left, 0);
+}
+
 /// A thread spawning for a client that has left still counts: leaving does not make room for another.
 #[tokio::test]
 async fn clients_that_leave_do_not_raise_the_number_of_spawns_at_once() {

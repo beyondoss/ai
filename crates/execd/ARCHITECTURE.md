@@ -1948,8 +1948,11 @@ each and a job's `trap` running on each.
   after another 200 ms, so a spawn stuck on a disk delays orphans and nothing else.
 - **Spawns are off the serving thread.** A spawn takes as long as the child's `exec`, which reads the program from disk:
   measured on one busy CPU, tens of milliseconds, and as long as the disk on a stuck one. So `proc::spawn` and
-  `proc::spawn_oneshot` run on a thread of their own that ends with them (`proc::off_runtime`), at most `SPAWNS_AT_ONCE` = 8
-  at once; the rest wait their turn. What a spawn needs to outlive its caller goes with it: a one-shot's cgroup lease is given
+  `proc::spawn_oneshot` run on threads of their own (`proc::on_spawner`), at most `SPAWNS_AT_ONCE` = 8; the rest wait their
+  turn. A thread waits `SPAWNER_IDLE` = 100 ms for the next spawn and ends, so a run of spawns pays for one thread and an
+  idle execd has none. A spawn's end wakes the reaper only when a pass left something for it (`OWED`). A job started without
+  a state directory costs about 0.25 ms more CPU than a spawn on the runtime thread did: `std` forks there, copying page
+  tables, and, as we guess, the pages the runtime writes meanwhile fault. What a spawn needs to outlive its caller goes with it: a one-shot's cgroup lease is given
   back only after the child is born, and a child whose caller is gone by then is killed (`proc::Born`). A shutdown ends the groups there are, then waits
   up to 1 s (`BIRTHS_GRACE`) for the spawns under way, whose children end as they enter the closed set. No child has a parent-death signal, which would be
   tied to the thread that made it.

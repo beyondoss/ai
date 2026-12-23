@@ -69,6 +69,84 @@ static BORN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 const SPAWNS_AT_ONCE: usize = 8;
 static SPAWNERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(SPAWNS_AT_ONCE);
 
+/// How long a thread that made a spawn waits for the next one before it ends. A run of spawns pays for
+/// one thread, and an execd with nothing to spawn has none.
+const SPAWNER_IDLE: Duration = Duration::from_millis(100);
+
+/// The threads that make spawns, and the spawns waiting for one.
+struct Spawners {
+    queue: std::collections::VecDeque<Work>,
+    threads: usize,
+    idle: usize,
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+static SPAWNER_THREADS: (Mutex<Spawners>, std::sync::Condvar) = (
+    Mutex::new(Spawners {
+        queue: std::collections::VecDeque::new(),
+        threads: 0,
+        idle: 0,
+    }),
+    std::sync::Condvar::new(),
+);
+
+/// The reaper has left something for when no spawn is under way: a spawn's end wakes it.
+static OWED: AtomicBool = AtomicBool::new(false);
+
+/// Run `work` on a thread that makes spawns: one that waits, else a new one, [`SPAWNS_AT_ONCE`] at most.
+/// Where there is none and none can be made (the process limit), `work` runs here.
+fn on_spawner(work: Work) {
+    let (spawners, more) = &SPAWNER_THREADS;
+    let mut s = locked(spawners);
+    s.queue.push_back(work);
+    if s.queue.len() <= s.idle || s.threads == SPAWNS_AT_ONCE {
+        more.notify_one();
+        return;
+    }
+    s.threads += 1;
+    drop(s);
+    let made = fault::io(At::ProcThread, Who::Execd, || {
+        std::thread::Builder::new()
+            .name("execd-spawn".into())
+            .stack_size(256 << 10)
+            .spawn(spawner)
+    });
+    if made.is_err() {
+        let mut s = locked(spawners);
+        s.threads -= 1;
+        if s.threads == 0 {
+            let left = std::mem::take(&mut s.queue);
+            drop(s);
+            left.into_iter().for_each(|work| work());
+        }
+    }
+}
+
+fn spawner() {
+    let (spawners, more) = &SPAWNER_THREADS;
+    let mut s = locked(spawners);
+    loop {
+        if let Some(work) = s.queue.pop_front() {
+            drop(s);
+            // A panic drops the caller's channel, which tells it; the thread and its count go on.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            s = locked(spawners);
+            continue;
+        }
+        s.idle += 1;
+        let (back, waited) = more
+            .wait_timeout(s, SPAWNER_IDLE)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s = back;
+        s.idle -= 1;
+        if waited.timed_out() && s.queue.is_empty() {
+            s.threads -= 1;
+            return;
+        }
+    }
+}
+
 /// How long the orphans wait for a moment with no spawn under way before the reaper asks for one.
 const ORPHANS_WAIT: Duration = Duration::from_millis(200);
 
@@ -264,11 +342,13 @@ struct Birth(Option<tokio::sync::RwLockReadGuard<'static, ()>>);
 impl Drop for Birth {
     fn drop(&mut self) {
         self.0 = None;
-        BORN.notify_one();
+        if OWED.load(Ordering::SeqCst) {
+            BORN.notify_one();
+        }
     }
 }
 
-/// `make`, a spawn, on a thread that is not one that serves ([`off_runtime`]): the caller waits for the
+/// `make`, a spawn, on a thread that is not one that serves ([`on_spawner`]): the caller waits for the
 /// child's `exec` and nobody else does. `hold` is what must outlive the child's birth (the lease of the
 /// cgroup it is born into): a caller that is gone by then leaves it to the thread, which drops it after
 /// the child is killed.
@@ -279,10 +359,14 @@ async fn born<K: Send + 'static>(
     // Never closed: the permit is there. It goes with the thread, which may outlive the caller.
     let permit = SPAWNERS.acquire().await;
     let birth = Birth(Some(BIRTHS.read().await));
-    // The fields drop in order: the child (killed), what it was born into, its share of the births.
-    let made = off_runtime(move || Some((make(), hold, birth, permit))).await;
-    let (made, hold, _birth, _permit) =
-        made.ok_or_else(|| io::Error::other("the spawn did not finish"))?;
+    let work = crate::fault::context::carried_fn(move || (make(), hold, birth, permit));
+    let (tx, rx) = oneshot::channel();
+    // Unsent (the caller is gone), it drops on the thread, its fields in order: the child (killed),
+    // what it was born into, its share of the births.
+    on_spawner(Box::new(move || drop(tx.send(work()))));
+    let (made, hold, _birth, _permit) = rx
+        .await
+        .map_err(|_| io::Error::other("the spawn did not finish"))?;
     Ok((made?.into_proc()?, hold))
 }
 
@@ -1042,7 +1126,15 @@ pub(crate) fn start_reaper(
         // Since when a pass has left the orphans for later.
         let mut owed: Option<tokio::time::Instant> = None;
         loop {
-            match BIRTHS.try_write() {
+            // Said before the second look: a spawn that ends after it sees it, and wakes this task.
+            let quiet = BIRTHS.try_write().or_else(|_| {
+                OWED.store(true, Ordering::SeqCst);
+                BIRTHS.try_write()
+            });
+            if quiet.is_ok() {
+                OWED.store(false, Ordering::SeqCst);
+            }
+            match quiet {
                 Ok(_quiet) => {
                     sweep(true);
                     owed = None;
@@ -1150,6 +1242,33 @@ mod tests {
 
     use super::*;
     use std::os::unix::process::CommandExt as _;
+
+    /// The reaper sees the `SIGCHLD` of a child it does not know yet, and leaves it: the end of its
+    /// spawn, which registers it, wakes the reaper again.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // One thread, and `forking` is for other tests' threads.
+    async fn a_child_that_exits_before_it_is_registered_is_collected_at_once() {
+        let _forking = forking();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let reaper = start_reaper(stop.clone()).unwrap();
+        let birth = Birth(Some(BIRTHS.read().await));
+        let child = std::process::Command::new("true")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        while stat(pid).map(|(s, _, _)| s) != Some('Z') {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The pass for its signal is over.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (exit, _) = register(pid, i32::try_from(pid).unwrap());
+        drop(birth);
+        let status = tokio::time::timeout(Duration::from_secs(2), exit).await;
+        assert!(status.expect("not collected").unwrap().success());
+        stop.cancel();
+        reaper.await.unwrap();
+    }
 
     /// A zombie is in the group for `kill(-pgid, 0)` and not for the spec: its group is empty.
     #[test]
