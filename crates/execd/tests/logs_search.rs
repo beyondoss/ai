@@ -483,6 +483,66 @@ async fn a_tail_out_of_time_says_where_it_got_to() {
     drop(fx.execd);
 }
 
+/// A job that wrote more and ended after an answer read it to where it then ended is not left out of that
+/// answer's cursor, though the answer gave later entries of others: the next answer gives the rest.
+#[tokio::test]
+async fn a_job_that_ends_behind_an_answers_mark_is_read_to_its_end() {
+    let fx = rig();
+    let gates = tempfile::tempdir().unwrap();
+    let gate = |name: &str| gates.path().join(name);
+    let wait = |name: &str| {
+        format!(
+            "while [ ! -e {} ]; do sleep 0.01; done",
+            gate(name).display()
+        )
+    };
+    fx.start(
+        "a",
+        &format!("echo needle a1; {}; echo needle a2", wait("a")),
+    )
+    .await;
+    let params = [("query", "needle"), ("limit", "100")];
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while texts(&entries(&fx.get(&params).await)) != ["needle a1"] {
+        assert!(Instant::now() < deadline, "a1 was not written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fx.start("b", &format!("{}; echo needle b1", wait("b")))
+        .await;
+
+    let before = fx.points.count("logs.chunk");
+    fx.points.hold("logs.chunk");
+    let rest = Rest::new(fx.addr, None);
+    let path = url(&params);
+    let first = tokio::spawn(async move { rest.call("GET", &path, &[], b"").await.json() });
+    // `a` is read to where it is, found to have no more for now, and `b` is about to be read.
+    for read in 1..3 {
+        fx.points.reached("logs.chunk", before + read).await;
+        fx.points.step("logs.chunk");
+    }
+    fx.points.reached("logs.chunk", before + 3).await;
+    std::fs::write(gate("a"), "").unwrap();
+    fx.ended(&["a"]).await;
+    std::fs::write(gate("b"), "").unwrap();
+    fx.ended(&["b"]).await;
+    fx.points.release("logs.chunk");
+    let first: Value = first.await.unwrap();
+
+    let cursor = first["cursor"].as_str().unwrap().to_owned();
+    let next = fx
+        .get(&[("query", "needle"), ("limit", "100"), ("cursor", &cursor)])
+        .await;
+    let mut all = entries(&first);
+    all.extend(entries(&next));
+    assert_eq!(
+        texts(&all),
+        ["needle a1", "needle b1", "needle a2"],
+        "{first} then {next}"
+    );
+    let ended = all.iter().filter(|e| e["type"] == "exited").count();
+    assert_eq!(ended, 2, "{first} then {next}");
+}
+
 /// Send `GET path` and keep the connection: dropping it is the caller leaving.
 async fn leave_later(addr: SocketAddr, path: &str) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt as _;

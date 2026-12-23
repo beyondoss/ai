@@ -1397,7 +1397,7 @@ which is how it knows there is an older one. `since` and `until` bound the keys 
 log says the range can begin, after finding that stream's line start, and not
 past its first entry at or after `until`. A stream with no line start between the log's oldest byte and that place, whose first byte
 held is inside a line, has the run read from the start, which drops the cut line. A cursor and a `before` carry the range as resolved. A cursor names each open
-run with its job, so one that is removed before it was all given is a `gap` with no `bytes`. A run the cursor leaves out
+run with its job, so one that is removed before it was all given is a `gap` with no `bytes`. A run this read found with no more for now, its end unread, is named whatever has happened to it since: what it wrote afterwards may be timed behind the mark. A run the cursor leaves out
 (finished, everything left of it past the mark) and then removed is not announced. A `before` also carries where the first answer's cursor reads each run still
 writing, so a line not finished then comes from that cursor only (`page_holds`).
 
