@@ -340,7 +340,8 @@ impl Reader {
             return;
         };
         // Lines of one read share its time: the text is made once for a run of them.
-        if self.tbuf.0 != l.ns || self.tbuf.1.is_empty() {
+        let shows = out.shows();
+        if shows && (self.tbuf.0 != l.ns || self.tbuf.1.is_empty()) {
             self.tbuf = (l.ns, times::rfc3339(l.ns));
         }
         // Checked before it is taken apart: nearly every line is UTF-8, and this is the faster way to know.
@@ -351,6 +352,7 @@ impl Reader {
         let mut give = |level: Option<&str>, message: Option<&str>, unsearched: bool| {
             out.entry(&Entry {
                 kind: "line",
+                ns: l.ns,
                 t: &self.tbuf.1,
                 job: &src.job,
                 run: src.run,
@@ -369,6 +371,7 @@ impl Reader {
             });
         };
         match &l.said {
+            _ if !shows => give(None, None, false),
             Some(said) => give(
                 said.level.as_deref(),
                 said.message.as_deref(),

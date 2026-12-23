@@ -116,8 +116,14 @@ async fn gather<A: Answer>(
 ) -> Result<A, ApiError> {
     // Its receiver lives as long as this request: the reader stops when it goes.
     let (caller, _here) = mpsc::channel(1);
-    tokio::spawn(drive(reader, follow, None, out(caller)))
-        .await
+    let work = drive(reader, follow, None, out(caller));
+    // PROTOTYPE: the read on a thread of its own, named so that a bench can lower its priority.
+    let task = if std::env::var_os("EXECD_PROTO_THREAD").is_some() {
+        scan_thread().spawn(work)
+    } else {
+        tokio::spawn(work)
+    };
+    task.await
         .map_err(|_| ApiError::new(500, "internal_error", "the logs read failed"))
 }
 
@@ -141,6 +147,7 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
             "before",
             "follow",
             "follow_ms",
+            "tally",
         ],
         "job",
     )?;
@@ -220,6 +227,9 @@ async fn run(call: &Call) -> Result<Resp, ApiError> {
                 .is_some_and(|grant| grant(&call.parts.headers)));
     if all_scopes && !granted {
         return Err(refusal(403, NOT_GRANTED));
+    }
+    if let Some(kind) = q.get("tally") {
+        return tally(call, query, kind).await;
     }
     if follow {
         let reader = reader(call, query)?;
@@ -499,4 +509,154 @@ impl Answer for Waiter {
     }
 
     fn beat(&mut self) {}
+}
+
+// ---- PROTOTYPE: counts fed straight from the reader, and a thread of its own for reads ----
+
+fn scan_thread() -> &'static tokio::runtime::Handle {
+    static HANDLE: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+    HANDLE.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_name("logscan")
+            .build()
+            .unwrap_or_else(|_| std::process::abort());
+        let handle = rt.handle().clone();
+        let _ = std::thread::Builder::new()
+            .name("logscan".into())
+            .spawn(move || rt.block_on(std::future::pending::<()>()));
+        handle
+    })
+}
+
+enum Count {
+    Fields(logs_query::FieldCatalog),
+    Chart(Box<logs_query::Aggregator>),
+}
+
+struct Tally {
+    caller: mpsc::Sender<Bytes>,
+    count: Count,
+    cursor: Option<String>,
+    more: bool,
+    lines: u64,
+    pending: usize,
+    failed: Option<Failure>,
+}
+
+impl Answer for Tally {
+    fn entry(&mut self, e: &Entry<'_>) {
+        if e.kind != "line" {
+            return;
+        }
+        let line = e.line.as_deref().unwrap_or_default().as_bytes();
+        self.lines += 1;
+        match &mut self.count {
+            Count::Fields(c) => c.add(line),
+            Count::Chart(a) => a.add(
+                line,
+                &logs_query::Meta {
+                    job: e.job,
+                    run: e.run,
+                    stream: e.stream.unwrap_or_default(),
+                    time_ms: i64::try_from(e.ns / 1_000_000).unwrap_or(i64::MAX),
+                },
+            ),
+        }
+        self.pending += line.len();
+    }
+    fn shows(&self) -> bool {
+        false
+    }
+    fn commit(&mut self, c: Commit) {
+        if c.cursor.is_some() {
+            self.cursor = c.cursor;
+        }
+        self.more |= c.more;
+    }
+    fn fail(&mut self, f: Failure) {
+        self.failed = Some(f);
+    }
+    // What the reader takes as a batch: it hands, and yields, as for a sink that writes.
+    fn held(&self) -> usize {
+        self.pending
+    }
+    async fn hand(&mut self, _: bool) -> Result<(), crate::exec::Cut> {
+        self.pending = 0;
+        Ok(())
+    }
+    fn caller(&self) -> mpsc::Sender<Bytes> {
+        self.caller.clone()
+    }
+    async fn quiet(&mut self) -> Result<(), crate::exec::Cut> {
+        std::future::pending().await
+    }
+    fn beat(&mut self) {}
+}
+
+async fn tally(call: &Call, mut query: LogsQuery, kind: &str) -> Result<Resp, ApiError> {
+    use serde_json::{Value, json};
+    let now = i64::try_from(crate::times::now_ns() / 1_000_000).unwrap_or(0);
+    let chart = |op: &str, field: Option<&str>, by: &[&str]| {
+        logs_query::Aggregator::new(logs_query::AggRequest {
+            start_ms: now - 3_600_000,
+            end_ms: now + 120_000,
+            granularity_s: Some(60),
+            calculations: vec![logs_query::Calculation {
+                op: logs_query::Op::parse(op).unwrap_or(logs_query::Op::Count),
+                field: field.map(str::to_owned),
+            }],
+            breakdowns: by.iter().map(|s| (*s).to_owned()).collect(),
+        })
+        .map(|a| Count::Chart(Box::new(a)))
+        .map_err(|e| ApiError::invalid_request(e.to_string()))
+    };
+    let mut count = match kind {
+        "fields" => Count::Fields(logs_query::FieldCatalog::default()),
+        "count" => chart("count", None, &[])?,
+        "p95" => chart("p95", Some("duration_ms"), &["path"])?,
+        _ => return Err(ApiError::invalid_request("tally is fields, count or p95")),
+    };
+    query.tail = None;
+    query.limit = None;
+    let (mut lines, mut reads) = (0u64, 0u32);
+    loop {
+        let out = gather(reader(call, query.clone())?, false, |caller| Tally {
+            caller,
+            count,
+            cursor: query.cursor.clone(),
+            more: false,
+            lines: 0,
+            pending: 0,
+            failed: None,
+        })
+        .await?;
+        if let Some(f) = out.failed {
+            return Err(ended(f));
+        }
+        (lines, reads, count) = (lines + out.lines, reads + 1, out.count);
+        if !out.more {
+            break;
+        }
+        query.cursor = out.cursor;
+    }
+    let doc = match count {
+        Count::Fields(c) => {
+            let found = c.finish();
+            let fields: Vec<Value> = found
+                .fields
+                .into_iter()
+                .map(|f| json!([f.name, f.kind.name(), f.count, f.values, f.capped]))
+                .collect();
+            json!({ "fields": fields })
+        }
+        Count::Chart(a) => {
+            let r = a.finish();
+            json!({ "series": r.series.iter().map(|s| json!([s.group, s.values])).collect::<Vec<_>>() })
+        }
+    };
+    let mut doc = doc;
+    doc["lines"] = json!(lines);
+    doc["reads"] = json!(reads);
+    Ok(json_bytes_ok(200, Bytes::from(doc.to_string())))
 }

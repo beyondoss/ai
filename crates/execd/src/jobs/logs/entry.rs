@@ -6,6 +6,8 @@ use std::borrow::Cow;
 #[derive(Default)]
 pub(crate) struct Entry<'a> {
     pub(crate) kind: &'static str,
+    /// PROTOTYPE: the time as a number, unix ns, for a sink that counts.
+    pub(crate) ns: u64,
     pub(crate) t: &'a str,
     pub(crate) job: &'a str,
     pub(crate) run: u64,
