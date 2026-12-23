@@ -52,18 +52,15 @@ const DRAIN: Duration = Duration::from_secs(3);
 /// What a request a plan sent may add to a wait: requests queued on one another take turns.
 const PER_CALL: Duration = Duration::from_millis(20);
 /// The points that are the disk's: what is held there, a stop's signals and a signal do not wait for.
-const DISK: [&str; 11] = [
+const DISK: [&str; 8] = [
     "ledger.",
-    "journal.",
-    "times.",
     "spool.",
-    "ring.",
     "files.",
     "upload.journal.",
     "upload.stage.",
     "upload.record.",
     "fsync",
-    "tail.punch",
+    "log.",
 ];
 
 fn disk(point: &str) -> bool {

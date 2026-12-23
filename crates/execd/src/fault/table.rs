@@ -168,6 +168,7 @@ points! {
     TermTty "term.tty" EFFECT Blocking "term.rs: the terminal given to its user";
     TermFrame "term.frame" WRITE Blocking "term.rs: a frame from the keeper to execd";
     TermRequest "term.request.write" WRITE Async "term.rs: a frame from execd to the keeper";
+    LogSegment "log.segment" KNOB Blocking "log/write.rs: the bytes at which a segment is finished";
     LogCreate "log.create" EFFECT Blocking "log/write.rs: the one log's directory or a segment made";
     LogHeader "log.header" WRITE Blocking "log/write.rs: a segment's header";
     LogAppend "log.append" WRITE Blocking "log/write.rs: a record";

@@ -63,7 +63,8 @@ pub struct Writer {
 impl Writer {
     /// Make the log's directory in `spool`. `limit` is the bytes of text to keep.
     pub fn create(spool: BorrowedFd<'_>, mark: &str, limit: u64) -> io::Result<Self> {
-        Self::sized(spool, mark, limit, SEGMENT)
+        let size = fault::knob(At::LogSegment, Who::Mark(mark)).and_then(|v| v.parse().ok());
+        Self::sized(spool, mark, limit, size.unwrap_or(SEGMENT))
     }
 
     /// [`Self::create`] with another segment size: for tests and measurement.
