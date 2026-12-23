@@ -1219,8 +1219,9 @@ then declared lost; its files are kept.
 it (`jobs::shrink`), a terminal's keeper and one from a previous execd included; a start waits until they have read it.
 
 **A newest segment that says nothing** (being made, or a name a power cut left without its data) is stepped down
-from, past any missing numbers, to the newest with a header or the start of the log; only the newest listed segment
-gone at its open makes the reader list again, a bounded number of times. Once nothing writes the log, such a segment is
+from to the newest with a header or the start of the log. A missing number below it is stepped past only if the newest
+listed, looked at again, is still there with no header: else the writer deleted it, and the reader lists again, as it
+does when the newest is gone at its open, a bounded number of times. Once nothing writes the log, such a segment is
 a loss, told as a gap (of unknown size unless the end was saved).
 
 **Recovery is the reader.** A restart opens each job's log, publishes what it finds before the server answers, and follows
