@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 # The query grammar. Exact: what a query means must not move under a `cargo update`.
 tantivy-query-grammar = "=0.27.0"
+sketches-ddsketch = "0.4.2"
 
 [features]
 # Each breaks one rule of RULES.md; `tests/rules.rs` must go red under every one.

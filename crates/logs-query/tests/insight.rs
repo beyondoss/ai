@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use logs_query::{
-    AggError, AggRequest, Aggregator, Calculation, FieldCatalog, FieldType, MAX_ENTRIES,
+    AggError, AggRequest, Aggregator, Calculation, FieldCatalog, FieldType, MAX_BINS, MAX_ENTRIES,
     MAX_FIELDS, MAX_GROUPS, MAX_VALUES, Meta, Op,
 };
 
@@ -111,6 +111,24 @@ fn every_cap_is_said() {
     let out = agg.finish();
     assert!(out.capped.entries);
     assert_eq!(out.series[0].values[0], MAX_ENTRIES as f64);
+
+    // Values far apart take a sketch some 35,000 counters: the cap is on all of them together.
+    let ops = vec![calc(Op::P50, "v"), calc(Op::P99, "v")];
+    let mut agg = Aggregator::new(req(ops, &["id"])).unwrap();
+    for i in 0..MAX_GROUPS {
+        for v in ["1e-8", "1e300"] {
+            agg.add(format!(r#"{{"id":{i},"v":{v}}}"#).as_bytes(), &at(0));
+        }
+    }
+    let out = agg.finish();
+    assert!(out.capped.entries);
+    let counted = out.series.iter().filter(|s| s.values[0] != 0.0).count();
+    let most = MAX_BINS / 35_000 + 1;
+    assert!(
+        (most / 2..=most).contains(&counted),
+        "{counted} of {} sketches",
+        out.series.len()
+    );
 
     let mut agg = Aggregator::new(req(Vec::new(), &["id", "long"])).unwrap();
     for i in 0..MAX_GROUPS + 7 {
