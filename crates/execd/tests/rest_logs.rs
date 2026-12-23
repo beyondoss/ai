@@ -567,6 +567,7 @@ async fn a_read_the_disk_refused_is_an_error_and_the_cursor_stays() {
     let cursor = first["cursor"].as_str().unwrap();
     let next = format!("scope=s&limit=100&cursor={cursor}");
 
+    points.fail("log.nowait", nix::libc::EAGAIN);
     points.fail("log.read", nix::libc::EIO);
     let on = format!("/v1/logs?{next}");
     assert_error(
@@ -1180,6 +1181,8 @@ async fn every_entry_and_frame_is_as_the_document_says() {
     let mut entries = Vec::new();
     for q in [
         "scope=s&job=web&job=shot&since=1h",
+        // Alone too: beside the long lines of `web`, its end can fall past the first answer.
+        "scope=s&job=shot&since=1h",
         "scope=s&job=web&since=1h&query=level%3Awarn&context=1",
         "scope=s&job=flood&limit=5",
     ] {
@@ -1217,7 +1220,8 @@ async fn every_entry_and_frame_is_as_the_document_says() {
         )
         .await,
     );
-    points.fail("ring.read", nix::libc::EIO);
+    points.fail("log.nowait", nix::libc::EAGAIN);
+    points.fail("log.read", nix::libc::EIO);
     got.extend(frames(&rest, "scope=s&job=web&since=1h", |f| !f["error"].is_null()).await);
     for member in ["before", "end", "skipped_long_lines", "code"] {
         assert!(

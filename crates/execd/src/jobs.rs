@@ -317,6 +317,8 @@ pub(crate) struct Jobs {
     retention: tokio::sync::Notify,
     /// The running jobs' output budget ([`crate::Options::running_bytes`]).
     running: Budget,
+    /// A stop of execd has killed every group: every row written from now says so (S6, [`record_stopped`]).
+    halted: AtomicBool,
 }
 
 impl Jobs {
@@ -328,6 +330,7 @@ impl Jobs {
             ledger,
             retention: tokio::sync::Notify::new(),
             running: Budget::new(0, 0),
+            halted: AtomicBool::new(false),
         }
     }
 
@@ -407,6 +410,7 @@ impl Jobs {
                 )?;
                 let mut row = row;
                 (row.born, row.end_ns) = (j.born, j.end_ns);
+                row.halted = self.halted.load(Ordering::Acquire);
                 Some(
                     if kernel::persist::says_ended(j.unsynced, j.unvouched, j.tombstoned) {
                         row
@@ -416,11 +420,6 @@ impl Jobs {
                 )
             })
             .collect()
-    }
-
-    /// The server is shutting down and kills every group: nothing is left to recover.
-    pub fn forget(&self) {
-        self.ledger.forget();
     }
 
     fn bump(&self) {
@@ -1453,8 +1452,12 @@ async fn await_ended(ctx: &Ctx, cell: &JobCell, bound: Duration) -> bool {
 }
 
 /// A stop of execd: end every job that has not ended (`SIGTERM`, `SIGKILL` after `grace`), as a
-/// `wipe` of every scope does.
-pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
+/// `wipe` of every scope does. The marks of the groups it ended: their cgroups are still there, for [`release_stopped`].
+pub(crate) async fn stop_all(
+    ctx: &Arc<Ctx>,
+    grace: Duration,
+    by: tokio::time::Instant,
+) -> Vec<String> {
     let cells = locked(&ctx.jobs.map).all();
     let mut owed = Vec::new();
     let mut targets: Vec<(proc::Pg, String)> = cells
@@ -1476,7 +1479,8 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
         .collect();
     stop_jobs(&targets, grace).await;
     for c in owed {
-        if await_owed(ctx, &c, grace).await {
+        let left = (by - STOP_SYNC_WAIT).saturating_duration_since(tokio::time::Instant::now());
+        if await_ended(ctx, &c, left).await {
             let j = locked(&c);
             // A spawn that failed took its entry and has no group.
             if !j.removed {
@@ -1491,11 +1495,69 @@ pub(crate) async fn stop_all(ctx: &Arc<Ctx>, grace: Duration) -> usize {
     for (g, _) in &targets {
         ctx.groups.remove(*g);
     }
-    // The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here).
-    fence::release_all(targets.iter().map(|(_, m)| m.as_str()));
-    fence::removed().await;
-    targets.len()
+    targets.into_iter().map(|(_, mark)| mark).collect()
 }
+
+/// The server is stopping: no job's cgroup outlives it (a restart keeps them, and never gets here). Last in the
+/// stop, and off the runtime, so that a `rmdir` that does not return holds up nothing the ledger needs. What is
+/// not removed by `by` is found by the next start's sweep.
+pub(crate) async fn release_stopped(marks: Vec<String>, by: tokio::time::Instant) {
+    let gone = async {
+        proc::off_runtime(move || fence::release_all(marks.iter().map(String::as_str))).await;
+        fence::removed().await;
+    };
+    let _ = tokio::time::timeout_at(at_least_once(by), gone).await;
+}
+
+/// `by`, or long enough from now for a step that must be tried even when the stop is already late.
+fn at_least_once(by: tokio::time::Instant) -> tokio::time::Instant {
+    by.max(tokio::time::Instant::now() + STOP_LATE_WAIT)
+}
+
+/// S6, after [`stop_all`] and the groups' kill: the ledger keeps every job, so its end and output are read after the
+/// stop. Every step is inside `by`, and what is on disk when execd is killed or the machine is cut off is a ledger
+/// the next start reads: an end that is not in it is lost, as after a crash, and no row runs again (`Entry::halted`).
+///
+/// In this order, so that nothing slow comes before what is cheap: the ends the supervisors see (the kills are
+/// sent), written by appends, which wait for no `fsync`; then each output's sync (`settle`) and the whole ledger,
+/// synced.
+pub(crate) async fn record_stopped(ctx: &Arc<Ctx>, by: tokio::time::Instant) {
+    ctx.jobs.halted.store(true, Ordering::Release);
+    let cells = locked(&ctx.jobs.map).all();
+    let ends_by = by - STOP_SYNC_WAIT;
+    wait_every(&cells, ends_by, |j| j.k.ended()).await;
+    // The rows say `halted` from here: written even when the stop is already late. An append, no `fsync`.
+    let _ = tokio::time::timeout_at(at_least_once(by), ctx.save_jobs()).await;
+    wait_every(&cells, by - STOP_WRITE_WAIT, |j| j.k.ended() && !j.unsynced).await;
+    let wrote = tokio::time::timeout_at(by, ctx.claim_jobs()).await;
+    if !matches!(wrote, Ok(Persist::Durable)) {
+        crate::log_warn!("the jobs ledger was not synced before the stop's deadline");
+    }
+}
+
+/// Wait until `done` holds of every job that is not removed, or `by`.
+async fn wait_every(
+    cells: &[(Key, JobCell)],
+    by: tokio::time::Instant,
+    done: impl Fn(&Job) -> bool,
+) {
+    while tokio::time::Instant::now() < by
+        && !cells.iter().all(|(_, c)| {
+            let j = locked(c);
+            j.removed || done(&j)
+        })
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Of a stop's deadline, what is left for outputs' syncs and the ledger's own after the last wait for an end.
+const STOP_SYNC_WAIT: Duration = Duration::from_millis(2000);
+/// Of it, what is kept for the ledger's synced write.
+const STOP_WRITE_WAIT: Duration = Duration::from_millis(500);
+
+/// What a late step of a stop still gets ([`at_least_once`]).
+const STOP_LATE_WAIT: Duration = Duration::from_millis(250);
 
 /// Fuzz seam: whether `job` is a well-formed job operation (and its `notify`, if it has one, passes
 /// the grammar). Never panics.
@@ -4247,6 +4309,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         }
         let alive = kernel::alive_in_boot(
             same_boot,
+            e.halted,
             may_be_alive(e.phase)
                 && (owed || !proc::job_members(saved_pgid(&e), &e.mark).is_empty()),
         );
@@ -4281,8 +4344,9 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         // R6: the row's status, else what the job's parent left in the spool (a terminal's is its keeper's
         // to say, below).
         let row = stands.then_some(e.code).flatten().map(|c| (c, e.signal));
-        let theirs = left.filter(|_| e.term.is_none() && e.pipes.is_some());
-        if let Some((code, signal)) = kernel::adopted_status(row, theirs) {
+        // A stopped job's keeper is not asked, so whatever was left is read here, a terminal's too.
+        let theirs = left.filter(|_| e.halted || (e.term.is_none() && e.pipes.is_some()));
+        if let Some((code, signal)) = kernel::adopted_status(row, theirs, e.halted) {
             kernel::step(&mut was, Ev::ShellExit { code, signal });
         }
         let (mut state, how, sweep) =
@@ -4708,7 +4772,8 @@ async fn supervise_adopted(ctx: Arc<Ctx>, cell: JobCell, key: Key, pg: proc::Pg)
             kernel::Phase::Exited { code, signal, .. } => Some((code, signal)),
             _ => None,
         };
-        let (code, signal) = kernel::adopted_status(row, left).unwrap_or((kernel::LOST_CODE, None));
+        let (code, signal) =
+            kernel::adopted_status(row, left, false).unwrap_or((kernel::LOST_CODE, None));
         let act = kernel::step(
             &mut j.k,
             Ev::GroupEmpty {
