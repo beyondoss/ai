@@ -411,6 +411,7 @@ mut_pipe_done_while_blocked = [
   "beyond-execd-jobs/mut_pipe_done_while_blocked",
 ] # K6-K9
 mut_pipe_never_done = ["beyond-execd-jobs/mut_pipe_never_done"] # K6-K9
+mut_turn_passes_sibling = ["beyond-execd-jobs/mut_turn_passes_sibling"] # tests/turns.rs
 mut_pipe_keeper_death_silent = [
   "beyond-execd-jobs/mut_pipe_keeper_death_silent",
 ] # K6-K9

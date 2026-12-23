@@ -110,6 +110,7 @@ points! {
     LogsPool "logs.pool" KNOB Blocking "jobs/logs/turn.rs: the bytes all log reads share to load output with";
     ReadPlaces "read.places" KNOB Blocking "reads.rs: how many reads of output on disk may be under way";
     ReadWait "read.wait" KNOB Blocking "reads.rs: how long a read of output waits for a place, in ms";
+    KeeperTurn "keeper.turn" KNOB Blocking "pipes.rs: set, a turn's time is not counted";
     LogsChunk "logs.chunk" STEP Async "jobs/logs/scan.rs: a search holds the turn and is about to read on";
     LedgerForceFold "ledger.force_fold" KNOB Blocking "ledger.rs: fold at this write, whatever the log's size";
     UploadChunk "upload.chunk_steps" KNOB Blocking "rest/archive/journal.rs: how many apply steps a run takes";
