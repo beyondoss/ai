@@ -420,8 +420,13 @@ impl Jobs {
     }
 
     fn bump(&self) {
-        self.changed.send_modify(|v| *v = v.wrapping_add(1));
+        self.bump_output();
         self.bump_activity();
+    }
+
+    /// Output came or went: readers look again. Not activity, or a server that prints would keep an idle machine awake.
+    fn bump_output(&self) {
+        self.changed.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     fn bump_activity(&self) {
@@ -4260,7 +4265,7 @@ impl Tailing {
         }
         // After the journal: no client is told of a byte a restart could put at another offset.
         self.publish(out);
-        self.ctx.jobs.bump();
+        self.ctx.jobs.bump_output();
         if held { Took::Held } else { Took::Unheld }
     }
 
@@ -4317,10 +4322,10 @@ async fn shrink(ctx: &Arc<Ctx>) {
             let mut held = out.lock_owned().await;
             let all = ctx.clone();
             proc::off_runtime(move || trim(&all, &cell, &mut held)).await;
-            ctx.jobs.bump();
+            ctx.jobs.bump_output();
         });
     }
-    ctx.jobs.bump();
+    ctx.jobs.bump_output();
 }
 
 /// Shrink one job's output, under its lock, if it still runs, and publish where it now starts.
