@@ -65,6 +65,7 @@ fn named_job(mark: &str) -> Job {
         last_ns: 0,
         follow: None,
         unseen: false,
+        said: None,
         told: 0,
         stdin: None,
         streams: 0,

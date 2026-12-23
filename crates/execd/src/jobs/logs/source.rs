@@ -574,6 +574,10 @@ impl Src {
         if self.at >= end && self.fin.is_none() {
             let done = {
                 let mut j = locked(&self.cell);
+                // Over, with its output not known yet: never said to be over here.
+                if j.k.ended() && j.unseen {
+                    return Err(self.unread());
+                }
                 // The end as the output's holder left it: a job ends only after its last byte is published.
                 (j.k.ended() && self.at >= j.out_end).then(|| {
                     j.stamp_end();

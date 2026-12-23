@@ -118,8 +118,11 @@ pub(crate) struct Job {
     last_ns: u64,
     /// Publishes the output while the job runs ([`output::follow`]).
     follow: Option<Arc<output::Follower>>,
-    /// Its log has not been looked at since this execd started: its numbers say nothing yet.
+    /// Its numbers say nothing yet: its log has not been looked at since this execd started, or, of an ended
+    /// job with no verdict, its end is not known. Reads are refused until a look works.
     unseen: bool,
+    /// The keeper's word on where its output ended, when this execd heard it say so.
+    said: Option<pipes::Verdict>,
     /// The limit its keeper was last told ([`shrink`]); 0: none yet.
     told: u64,
     /// The job's open stdin, when it was started with `stdin_open`.
@@ -396,8 +399,10 @@ impl Jobs {
                     j.intent,
                     j.keeper.as_deref(),
                     j.notify_lost,
-                    // Final only: a withheld end is not.
-                    (matches!(j.k.phase, kernel::Phase::Ended { .. }) && !j.tombstoned)
+                    // Final only: a withheld end is not, nor one not known.
+                    (matches!(j.k.phase, kernel::Phase::Ended { .. })
+                        && !j.tombstoned
+                        && !j.unseen)
                         .then_some(j.out_end),
                 )?;
                 let mut row = row;
@@ -763,8 +768,9 @@ fn candidate(j: &Job) -> Result<u64, Why> {
     if j.streams > 0 && !cfg!(feature = "mut_retention_ignores_streams") {
         return Err(Why::Attached);
     }
-    // A take deletes the files, which waits for the sync: a disk that hangs one would stall the sweep.
-    if j.unsynced {
+    // A take deletes the files, which waits for the sync: a disk that hangs one would stall the sweep. An output
+    // whose end is not known yet is not dropped for it.
+    if j.unsynced || j.unseen {
         return Err(Why::Syncing);
     }
     if j.notifier.owes() && !cfg!(feature = "mut_retention_ignores_owed") {
@@ -3051,6 +3057,7 @@ async fn start_job(ctx: &Arc<Ctx>, req: &Request, job: &JobReq, committed: &Atom
                                 last_ns: 0,
                                 follow: None,
                                 unseen: false,
+                                said: None,
                                 told: 0,
                                 notify: None,
                                 notify_lost: false,
@@ -3805,10 +3812,15 @@ async fn finish_output(ctx: &Arc<Ctx>, cell: &JobCell) {
     let base = spool_base(ctx);
     let (fd, dir) = (base.guard(), base.access().join(&mark));
     let answer = match &own {
-        Some(k) => k
-            .ask(b'C', &mark)
-            .await
-            .and_then(|(v, _)| pipes::verdict(v)),
+        Some(k) => k.ask(b'C', &mark).await.and_then(|(v, end)| {
+            let lost = pipes::verdict(v)?;
+            locked(cell).said = Some(if lost {
+                pipes::Verdict::Lost(end)
+            } else {
+                pipes::Verdict::Done(end)
+            });
+            Some(lost)
+        }),
         None => None,
     };
     let lost = match answer {
@@ -4013,7 +4025,7 @@ async fn supervise_after(
     // The group is empty: what its pipes still held goes to the log, and then its end is published.
     fault::point_blocking(At::EndGroupEmpty, Who::Mark(&mark));
     finish_output(ctx, cell).await;
-    output::finish(ctx, cell).await;
+    output::finish(ctx, cell, false).await;
     drop(exits);
     fault::point_blocking(At::EndOutputFinished, Who::Mark(&mark));
     // Nothing is left in the job's cgroup: it goes.
@@ -4366,7 +4378,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 pipes::said_lost(pipes::ask_foreign(&fd, name, op, &e.mark, Some(left)), &dir);
             pipes_lost = said.unwrap_or(false);
             // An ended job's keeper has answered: it is not asked again.
-            if how != Recovery::Adopt && said.is_some() {
+            if how != Recovery::Adopt && said == Some(false) {
                 keeper = None;
             }
         }
@@ -4405,12 +4417,25 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             0 => e.started.saturating_mul(1_000_000_000),
             born => born,
         };
+        // What its keeper left, if it is over. `None`: it could not be looked for.
+        let verdict = match &output.spool {
+            Some(s) => pipes::verdict_left(&s.access()).ok(),
+            None => Some(None),
+        };
+        pipes_lost |= matches!(verdict, Some(Some(pipes::Verdict::Lost(_))));
+        // A keeper of its pipes that will not be asked again and left no verdict never finished: a loss.
+        pipes_lost |= e.pipes.is_some()
+            && keeper.is_none()
+            && saved.is_none()
+            && state.ended()
+            && verdict == Some(None);
         let mut job = Job {
             born,
             end_ns: e.end_ns,
             last_ns: 0,
             follow: None,
             unseen: false,
+            said: None,
             told: 0,
             mark: e.mark.clone(),
             fence: fence_path,
@@ -4444,12 +4469,11 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
         };
         // Read before the server answers: what the job had printed is there. A log that cannot be looked at
         // says nothing, and is looked at again.
+        let mut torn = false;
         let looked = match &log {
             Some(at) => match output::look_now(&mut job, at) {
-                output::Looked::At { torn } => {
-                    // With no keeper left to write it, what says nothing is output that was lost.
-                    job.pipes_lost |=
-                        torn && saved.is_none() && job.keeper.is_none() && job.k.ended();
+                output::Looked::At { torn: t } => {
+                    torn = t;
                     true
                 }
                 output::Looked::Refused => false,
@@ -4464,18 +4488,19 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
             && log.is_some()
             && (job.keeper.is_some() || !looked);
         kernel::withhold_end(&mut job.k, unread);
-        if !unread && saved.is_none() && job.k.ended() && job.pipes_lost {
-            // A loss the keeper has already said is told with the end.
-            if !cfg!(feature = "mut_end_told_before_loss") {
-                let stated = log
-                    .is_some()
-                    .then(|| output.spool.as_ref().map(Spool::access))
-                    .flatten()
-                    .and_then(|dir| pipes::lost_left(&dir));
-                // Nothing has moved it past the log's end yet: no row saved one.
-                let log_end = job.out_end;
-                output::tell_loss(&mut job, stated, log_end);
-            }
+        // Over, and nothing to wait for: its end is said now, a loss the keeper has said with it.
+        if !unread
+            && saved.is_none()
+            && !tombstoned
+            && job.k.ended()
+            && !cfg!(feature = "mut_end_told_before_loss")
+        {
+            let log_end = job.out_end;
+            let unheard = torn || job.pipes_lost;
+            job.unseen = match verdict {
+                Some(verdict) => !output::settle_end(&mut job, verdict, Some(log_end), unheard),
+                None => true,
+            };
         }
         if job.end_ns == 0 && job.k.ended() {
             job.end_ns = (job.k.ended_at().saturating_mul(1_000_000_000))
@@ -4577,7 +4602,7 @@ pub(crate) fn recover(ctx: &Arc<Ctx>) -> std::io::Result<()> {
                 // end and the sync.
                 finish_output(&ctx, &cell).await;
                 if saved.is_none() {
-                    output::finish(&ctx, &cell).await;
+                    output::finish(&ctx, &cell, false).await;
                 }
                 tell_end(&ctx, &cell, &key).await;
                 settle(&ctx, &cell).await;
@@ -4667,7 +4692,7 @@ async fn supervise_adopted(ctx: Arc<Ctx>, cell: JobCell, key: Key, pg: proc::Pg)
     drop(exits);
     fence::release(&mark);
     finish_output(&ctx, &cell).await;
-    output::finish(&ctx, &cell).await;
+    output::finish(&ctx, &cell, false).await;
     if cfg!(feature = "mut_end_waits_for_output_sync") {
         let _ = sync_output(&ctx, &cell).await;
     }
@@ -4876,6 +4901,8 @@ async fn follow(
             Data(Option<(output::Guard, output::Upto)>),
             Frame(Bytes),
             End(i32, Option<i32>, u64),
+            /// Over, with its output not known yet.
+            Unsettled,
             Wait,
             Missing,
         }
@@ -4909,6 +4936,9 @@ async fn follow(
                             }
                             // The end time is the one `info` and `list` report: one read of the kernel's phase.
                             (Follow::End(c, signal), _) => {
+                                if j.unseen && output {
+                                    break Next::Unsettled;
+                                }
                                 break Next::End(c, signal, j.k.ended_at());
                             }
                             (Follow::Wait, _) => {
@@ -4992,6 +5022,18 @@ async fn follow(
                     last["ended"] = json!(ended);
                 }
                 sink.put_final(frame::json(&last)).await?;
+                return Ok(StreamEnd::Finished);
+            }
+            Next::Unsettled => {
+                if let Some(cell) = bound(ctx, key, attached) {
+                    output::catch_up(ctx, &cell).await;
+                    if !locked(&cell).unseen {
+                        continue;
+                    }
+                }
+                let _ = sink
+                    .put_final(frame::json(&json!({ "error": "cannot read the output" })))
+                    .await;
                 return Ok(StreamEnd::Finished);
             }
             Next::Missing => {
@@ -5115,6 +5157,7 @@ mod retention_policy_tests {
             last_ns: 0,
             follow: None,
             unseen: false,
+            said: None,
             told: 0,
             notify: None,
             notify_lost: false,
@@ -5505,6 +5548,7 @@ mod answer_tests {
             last_ns: 0,
             follow: None,
             unseen: false,
+            said: None,
             told: 0,
             notify: None,
             notify_lost: false,

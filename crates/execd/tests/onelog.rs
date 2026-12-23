@@ -919,3 +919,25 @@ fn a_run_of_small_reads_is_gathered() {
     assert_eq!(gather.read(4096, us(400)), None, "not small");
     assert_eq!(gather.read(1, us(800)), None, "not soon");
 }
+
+// A power cut: the newest segment has a name and no data, and the one below it lost its name. Where the log ends
+// is where the segment below them begins, never the error of a writer outrunning its listing.
+#[test]
+fn a_headerless_newest_over_a_lost_name_still_reads() {
+    let mut job = Job::new(1 << 20, 64);
+    for _ in 0..6 {
+        job.write(Stream::Stdout, &[b'a'; 64]);
+    }
+    let segments = job.segments();
+    let n = segments.len();
+    File::options()
+        .write(true)
+        .open(&segments[n - 1].0)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    fs::remove_file(&segments[n - 2].0).unwrap();
+    let mut reader = Reader::new();
+    let mut log = reader.open(&job.dir(), running).unwrap();
+    assert_eq!(log.end().unwrap(), Some(segments[n - 2].1));
+}

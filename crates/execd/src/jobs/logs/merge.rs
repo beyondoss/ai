@@ -412,6 +412,10 @@ impl Reader {
                     self.make_room(i);
                     let runs = self.srcs.iter().filter(|s| s.fin.is_none() && !s.dry);
                     let piece = self.live.piece(runs.count());
+                    let cell = self.srcs[i].cell.clone();
+                    if locked(&cell).unseen {
+                        super::super::output::catch_up(&self.ctx, &cell).await;
+                    }
                     match self.srcs[i].fill(&self.want, piece).await {
                         Ok(true) => {}
                         Ok(false) => self.srcs[i].dry = true,

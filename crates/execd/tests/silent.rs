@@ -114,40 +114,23 @@ impl Faulted {
     }
 }
 
-/// Output that could not be read by the job's end is a gap to every reader, and the log names the job.
-async fn lost_output_is_a_gap(fault: impl Fn(&Points)) {
+/// A job whose log cannot be read at its end is told with the end its keeper says, never a shorter one: reads
+/// are refused until the log can be read, and then every byte comes.
+#[tokio::test]
+async fn a_log_that_cannot_be_read_at_the_end_is_refused_and_is_logged() {
     let f = Faulted::start();
     let e = &f.execd;
     let mark = f.gated("j", "true").await;
-    fault(&f.points);
+    f.points.fail("log.read", nix::libc::EIO);
     f.open();
     ended(e, "j").await;
-    // Nothing of it was ever read, so how much there was is unknown: one byte says it.
-    assert_eq!(
-        read(e, "j", 0).await,
-        (1, 1, Vec::new()),
-        "a complete answer"
-    );
-    assert_eq!(row(e, "j").await["outputEnd"], 1);
-    let a = post(
-        addr(e),
-        &[],
-        &json!({"command":"true","job":{"op":"attach","scope":"s","id":"j","offset":0}}),
-    )
-    .await;
-    let frames = a.frames();
-    assert!(frames.iter().any(|f| f["gap"] == 1), "{frames:?}");
+    let body =
+        json!({"command":"true","job":{"op":"read","scope":"s","id":"j","offset":0,"max":100}});
+    assert_eq!(post(addr(e), &[], &body).await.status, 500);
     assert!(e.log().contains(&mark), "not logged: {}", e.log());
-}
-
-#[tokio::test]
-async fn a_log_that_cannot_be_read_at_the_end_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap(|p| p.fail("log.read", nix::libc::EIO)).await;
-}
-
-#[tokio::test]
-async fn a_look_at_the_log_that_panics_is_a_gap_and_is_logged() {
-    lost_output_is_a_gap(|p| p.panic("log.read")).await;
+    f.points.clear();
+    assert_eq!(read(e, "j", 0).await, (0, 6, b"hello\n".to_vec()));
+    assert_eq!(row(e, "j").await["outputEnd"], 6);
 }
 
 #[tokio::test]
