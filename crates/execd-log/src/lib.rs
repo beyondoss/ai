@@ -1,0 +1,820 @@
+//! execd's one log, as pure decisions. A job's output is a log of blocks, numbered for ever, that one process
+//! writes (the output keeper) and another reads (execd) while old blocks' storage is written over.
+//!
+//! **The check.** Every header and record carries a checksum over its block number, its text offset and what it
+//! holds. The shell computes it for the block and offset it *expects*, and hands the kernel only the outcome
+//! ([`Look`]). So one outcome covers bytes of a block's earlier life left by a power cut, a writer that wrote over
+//! them while they were read, a torn write and a damaged disk: none of them is taken, at any offset.
+//!
+//! **The one assumption** is [`honest`]: what checks for a block and an offset is what the writer wrote there. It
+//! is false for one in 2^32 of the candidates that are not (a 32-bit checksum), and a reader tests one candidate a
+//! block before it gives the block up. Every theorem about *content* has it as a hypothesis; nothing else does.
+//!
+//! **Order of a reader's looks**, which the kernel cannot see and the model must: a block's header is looked at
+//! before the records of the block before it. A later block that is there then proves the earlier one was
+//! finished, so what does not check in it is lost and not still on its way.
+//!
+//! | | property | function |
+//! |---|---|---|
+//! | L1 | what is dropped never leaves less than the text limit, unless the block cap is met; and all that can go, goes | [`retire`] |
+//! | L2 | an answer covers `[from, end)` exactly, in order: bytes, or a gap that says how many | [`read`] |
+//! | L3 | every byte given is inside a record that checked, after records that checked, in a block whose header did | [`read`] |
+//! | L4 | "could not look" refuses the answer at that place; it is never nothing there, a gap or the end | [`read`] |
+//! | L5 | complete: every record that checks is given, and no gap covers one | [`read`] |
+//! | L6 | with [`honest`], the bytes given are the bytes written, at the offsets they were written | [`lemma_honest`] |
+
+// The proofs index `Vec`s; a slice would be one more view to prove through.
+#![allow(clippy::ptr_arg)]
+
+use vstd::prelude::*;
+
+verus! {
+
+/// What one look at the store answered. The shell judges a header or a record with its checksum, for the block and
+/// offset it expects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// It checks: a header's text offset, or a record's length.
+    Seen(u64),
+    /// Nothing that checks is there.
+    Nothing,
+    /// Could not look. Never the same as [`Look::Nothing`].
+    Failed,
+}
+
+/// One block as a reader finds it.
+pub struct Block {
+    /// The text offset of its first record, from its header.
+    pub head: Look,
+    /// Its records in order, each with its length.
+    pub recs: Vec<Look>,
+}
+
+/// One part of an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// `len` bytes from offset `off`, of record `rec` of the block at index `block`.
+    Data { block: usize, rec: usize, off: u64, len: u64 },
+    /// The bytes `[from, to)` are not there.
+    Gap { from: u64, to: u64 },
+}
+
+/// A read's answer.
+pub struct Answer {
+    pub pieces: Vec<Piece>,
+    /// Where the pieces end.
+    pub end: u64,
+    /// The store could not be looked at past `end`: an error, not the end of the output.
+    pub refused: bool,
+}
+
+pub open spec fn len_of(l: Look) -> int {
+    match l {
+        Look::Seen(n) => n as int,
+        _ => 0,
+    }
+}
+
+/// The bytes of the first `n` records.
+pub open spec fn sum(recs: Seq<Look>, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        sum(recs, n - 1) + len_of(recs[n - 1])
+    }
+}
+
+/// The first `n` records of a block whose header says `o` all check, hold a byte each at least, and end at an
+/// offset there is.
+pub open spec fn good(recs: Seq<Look>, o: int, n: int) -> bool {
+    n <= recs.len() && forall|j: int|
+        0 <= j < n ==> (#[trigger] recs[j]) is Seen && len_of(recs[j]) >= 1 && o + sum(recs, j + 1) <= u64::MAX as int
+}
+
+/// Record `i` of block `b` is one a reader can trust: its header checks, and so does it and all before it.
+pub open spec fn kept(blocks: Seq<Block>, b: int, i: int) -> bool {
+    0 <= b < blocks.len() && blocks[b].head is Seen && 0 <= i && good(blocks[b].recs@, len_of(blocks[b].head), i + 1)
+}
+
+pub open spec fn rec_off(blocks: Seq<Block>, b: int, i: int) -> int {
+    len_of(blocks[b].head) + sum(blocks[b].recs@, i)
+}
+
+pub open spec fn rec_end(blocks: Seq<Block>, b: int, i: int) -> int {
+    len_of(blocks[b].head) + sum(blocks[b].recs@, i + 1)
+}
+
+/// The blocks that check do not overlap and are given oldest first.
+pub open spec fn ordered(blocks: Seq<Block>) -> bool {
+    &&& forall|a: int, b: int|
+        #![trigger blocks[a], blocks[b]]
+        0 <= a < b < blocks.len() && blocks[a].head is Seen && blocks[b].head is Seen ==> len_of(blocks[a].head)
+            <= len_of(blocks[b].head)
+    &&& forall|a: int, i: int, b: int|
+        #![trigger kept(blocks, a, i), blocks[b]]
+        kept(blocks, a, i) && a < b < blocks.len() && blocks[b].head is Seen ==> rec_end(blocks, a, i) <= len_of(
+            blocks[b].head,
+        )
+}
+
+pub open spec fn from_of(p: Piece) -> int {
+    match p {
+        Piece::Data { off, .. } => off as int,
+        Piece::Gap { from, .. } => from as int,
+    }
+}
+
+pub open spec fn to_of(p: Piece) -> int {
+    match p {
+        Piece::Data { off, len, .. } => off as int + len as int,
+        Piece::Gap { to, .. } => to as int,
+    }
+}
+
+/// L2: the pieces cover `[from, end)`, each beginning where the one before ended, none empty.
+pub open spec fn tiles(ps: Seq<Piece>, from: int, end: int) -> bool {
+    &&& ps.len() == 0 ==> end == from
+    &&& ps.len() > 0 ==> from_of(ps[0]) == from && to_of(ps[ps.len() - 1]) == end
+    &&& forall|j: int| 0 <= j < ps.len() ==> from_of(#[trigger] ps[j]) < to_of(ps[j])
+    &&& forall|j: int| 0 < j < ps.len() ==> from_of(#[trigger] ps[j]) == to_of(ps[j - 1])
+}
+
+/// L3: a piece of data is inside a record that can be trusted, and ends where it does.
+pub open spec fn sound(blocks: Seq<Block>, p: Piece) -> bool {
+    match p {
+        Piece::Data { block, rec, off, len } => kept(blocks, block as int, rec as int) && rec_off(
+            blocks,
+            block as int,
+            rec as int,
+        ) <= off && off + len == rec_end(blocks, block as int, rec as int),
+        // A gap ends where a header that checks says output goes on.
+        Piece::Gap { from, to } => exists|b: int| 0 <= b < blocks.len() && #[trigger] blocks[b].head == Look::Seen(to),
+    }
+}
+
+/// A gap that covers no byte of a record that can be trusted.
+pub open spec fn clear_of(blocks: Seq<Block>, p: Piece) -> bool {
+    p is Gap ==> forall|b: int, i: int| #[trigger]
+        kept(blocks, b, i) ==> rec_end(blocks, b, i) <= from_of(p) || to_of(p) <= rec_off(blocks, b, i)
+}
+
+/// Record `i` of block `b` is in the answer, to its end.
+pub open spec fn given(blocks: Seq<Block>, ps: Seq<Piece>, b: int, i: int) -> bool {
+    exists|j: int|
+        0 <= j < ps.len() && (#[trigger] ps[j]) is Data && ps[j]->block == b && ps[j]->rec == i && to_of(ps[j])
+            == rec_end(blocks, b, i)
+}
+
+/// Nothing of block `b` that a reader would trust the next of was left unlooked at.
+pub open spec fn looked(blocks: Seq<Block>, b: int) -> bool {
+    &&& !(blocks[b].head is Failed)
+    &&& blocks[b].head is Seen ==> forall|i: int|
+        0 <= i < blocks[b].recs@.len() && good(blocks[b].recs@, len_of(blocks[b].head), i) ==> !(
+        #[trigger] blocks[b].recs@[i] is Failed)
+}
+
+pub open spec fn has_failed(blocks: Seq<Block>) -> bool {
+    exists|b: int|
+        0 <= b < blocks.len() && ((#[trigger] blocks[b]).head is Failed || exists|i: int|
+            0 <= i < blocks[b].recs@.len() && #[trigger] blocks[b].recs@[i] is Failed)
+}
+
+proof fn lemma_sum_grows(recs: Seq<Look>, a: int, b: int)
+    requires
+        0 <= a <= b <= recs.len(),
+    ensures
+        sum(recs, a) <= sum(recs, b),
+    decreases b - a,
+{
+    if a < b {
+        lemma_sum_grows(recs, a, b - 1);
+    }
+}
+
+// What a read holds true as it goes, each opaque so that one step's proof sees only what it needs.
+/// The answer so far is `[from, pos)`.
+#[verifier::opaque]
+spec fn so_far(blocks: Seq<Block>, ps: Seq<Piece>, from: int, pos: int) -> bool {
+    &&& from <= pos
+    &&& tiles(ps, from, pos)
+    &&& forall|j: int| 0 <= j < ps.len() ==> sound(blocks, #[trigger] ps[j])
+    &&& ordered(blocks) ==> forall|j: int| 0 <= j < ps.len() ==> clear_of(blocks, #[trigger] ps[j])
+}
+
+/// Every trusted record before record `r` of block `b` that ends past `from` is in the answer.
+#[verifier::opaque]
+spec fn all_given(blocks: Seq<Block>, ps: Seq<Piece>, from: int, b: int, r: int) -> bool {
+    ordered(blocks) ==> forall|c: int, i: int| #[trigger]
+        kept(blocks, c, i) && (c < b || (c == b && i < r)) && rec_end(blocks, c, i) > from ==> given(blocks, ps, c, i)
+}
+
+/// The answer has not passed where any block from `b` on begins.
+#[verifier::opaque]
+spec fn not_past(blocks: Seq<Block>, from: int, pos: int, b: int) -> bool {
+    ordered(blocks) ==> forall|c: int| #![trigger blocks[c]]
+        b <= c < blocks.len() && blocks[c].head is Seen ==> pos <= len_of(blocks[c].head) || pos <= from
+}
+
+proof fn lemma_begin(blocks: Seq<Block>, from: int)
+    ensures
+        so_far(blocks, Seq::empty(), from, from),
+        all_given(blocks, Seq::empty(), from, 0, 0),
+        not_past(blocks, from, from, 0),
+{
+    reveal(so_far);
+    reveal(all_given);
+    reveal(not_past);
+}
+
+proof fn lemma_tiles_push(ps: Seq<Piece>, p: Piece, from: int, end: int)
+    requires
+        tiles(ps, from, end),
+        from_of(p) == end,
+        from_of(p) < to_of(p),
+    ensures
+        tiles(ps.push(p), from, to_of(p)),
+{
+    let qs = ps.push(p);
+    assert forall|j: int| 0 <= j < qs.len() implies from_of(#[trigger] qs[j]) < to_of(qs[j]) by {
+        if j < ps.len() {
+            assert(qs[j] == ps[j]);
+        }
+    }
+    assert forall|j: int| 0 < j < qs.len() implies from_of(#[trigger] qs[j]) == to_of(qs[j - 1]) by {
+        assert(qs[j - 1] == ps[j - 1]);
+        if j < ps.len() {
+            assert(qs[j] == ps[j]);
+        }
+    }
+    if ps.len() > 0 {
+        assert(qs[0] == ps[0]);
+    }
+}
+
+proof fn lemma_push_keeps(blocks: Seq<Block>, ps: Seq<Piece>, p: Piece, b: int, i: int)
+    requires
+        given(blocks, ps, b, i),
+    ensures
+        given(blocks, ps.push(p), b, i),
+{
+    let j = choose|j: int|
+        0 <= j < ps.len() && (#[trigger] ps[j]) is Data && ps[j]->block == b && ps[j]->rec == i && to_of(ps[j])
+            == rec_end(blocks, b, i);
+    assert(ps.push(p)[j] == ps[j]);
+}
+
+proof fn lemma_ends(ps: Seq<Piece>, from: int, end: int, j: int)
+    requires
+        tiles(ps, from, end),
+        0 <= j < ps.len(),
+    ensures
+        to_of(ps[j]) <= end,
+    decreases ps.len() - j,
+{
+    if j + 1 < ps.len() {
+        lemma_ends(ps, from, end, j + 1);
+        assert(from_of(ps[j + 1]) == to_of(ps[j]));
+    }
+}
+
+/// A block whose header does not check holds nothing a reader can trust.
+proof fn lemma_no_block(blocks: Seq<Block>, ps: Seq<Piece>, from: int, pos: int, b: int)
+    requires
+        0 <= b < blocks.len(),
+        !(blocks[b].head is Seen),
+        all_given(blocks, ps, from, b, 0),
+        not_past(blocks, from, pos, b),
+    ensures
+        all_given(blocks, ps, from, b + 1, 0),
+        not_past(blocks, from, pos, b + 1),
+{
+    reveal(all_given);
+    reveal(not_past);
+    assert forall|c: int, i: int| #[trigger] kept(blocks, c, i) && c == b implies false by {}
+}
+
+/// A header that says the output goes on past `pos`: a gap up to it.
+proof fn lemma_gap(blocks: Seq<Block>, ps: Seq<Piece>, from: int, pos: int, b: int, o: u64)
+    requires
+        0 <= b < blocks.len(),
+        blocks[b].head == Look::Seen(o),
+        0 <= pos < o,
+        so_far(blocks, ps, from, pos),
+        all_given(blocks, ps, from, b, 0),
+    ensures
+        so_far(blocks, ps.push(Piece::Gap { from: pos as u64, to: o }), from, o as int),
+        all_given(blocks, ps.push(Piece::Gap { from: pos as u64, to: o }), from, b, 0),
+{
+    reveal(so_far);
+    reveal(all_given);
+    let gap = Piece::Gap { from: pos as u64, to: o };
+    let qs = ps.push(gap);
+    lemma_tiles_push(ps, gap, from, pos);
+    assert forall|j: int| 0 <= j < qs.len() implies sound(blocks, #[trigger] qs[j]) by {
+        if j < ps.len() {
+            assert(qs[j] == ps[j]);
+        } else {
+            assert(blocks[b].head == Look::Seen(o));
+        }
+    }
+    if ordered(blocks) {
+        assert forall|c: int, i: int| #[trigger] kept(blocks, c, i) implies rec_end(blocks, c, i) <= pos || o
+            <= rec_off(blocks, c, i) by {
+            lemma_sum_grows(blocks[c].recs@, 0, i);
+            if c < b {
+                if rec_end(blocks, c, i) > from {
+                    assert(given(blocks, ps, c, i));
+                    let j = choose|j: int|
+                        0 <= j < ps.len() && (#[trigger] ps[j]) is Data && ps[j]->block == c && ps[j]->rec == i
+                            && to_of(ps[j]) == rec_end(blocks, c, i);
+                    lemma_ends(ps, from, pos, j);
+                }
+            } else if c > b {
+                assert(blocks[b].head is Seen && blocks[c].head is Seen);
+            }
+        }
+        assert forall|j: int| 0 <= j < qs.len() implies clear_of(blocks, #[trigger] qs[j]) by {
+            if j < ps.len() {
+                assert(qs[j] == ps[j]);
+            }
+        }
+        assert forall|c: int, i: int| #[trigger]
+            kept(blocks, c, i) && c < b && rec_end(blocks, c, i) > from implies given(blocks, qs, c, i) by {
+            lemma_push_keeps(blocks, ps, gap, c, i);
+        }
+    }
+}
+
+/// Entering block `b` at its header: the answer has not passed its first record, nor any later block.
+proof fn lemma_enter(blocks: Seq<Block>, from: int, pos: int, b: int, o: u64)
+    requires
+        0 <= b < blocks.len(),
+        blocks[b].head == Look::Seen(o),
+        not_past(blocks, from, pos, b),
+    ensures
+        ordered(blocks) ==> (if pos > o { pos } else { o as int }) <= o || (if pos > o { pos } else { o as int })
+            <= from,
+        not_past(blocks, from, if pos > o { pos } else { o as int }, b + 1),
+{
+    reveal(not_past);
+    if ordered(blocks) {
+        assert(blocks[b].head is Seen);
+    }
+}
+
+/// Record `r` of block `b` reaches past where the answer is: the rest of it is given.
+proof fn lemma_data(blocks: Seq<Block>, ps: Seq<Piece>, from: int, pos: u64, b: usize, r: usize, end: u64)
+    requires
+        kept(blocks, b as int, r as int),
+        rec_off(blocks, b as int, r as int) <= pos < end,
+        end == rec_end(blocks, b as int, r as int),
+        so_far(blocks, ps, from, pos as int),
+        all_given(blocks, ps, from, b as int, r as int),
+    ensures
+        ({
+            let data = Piece::Data { block: b, rec: r, off: pos, len: (end - pos) as u64 };
+            &&& so_far(blocks, ps.push(data), from, end as int)
+            &&& all_given(blocks, ps.push(data), from, b as int, r + 1)
+        }),
+        not_past(blocks, from, end as int, b + 1),
+{
+    reveal(so_far);
+    reveal(all_given);
+    reveal(not_past);
+    let data = Piece::Data { block: b, rec: r, off: pos, len: (end - pos) as u64 };
+    let qs = ps.push(data);
+    lemma_tiles_push(ps, data, from, pos as int);
+    assert forall|j: int| 0 <= j < qs.len() implies sound(blocks, #[trigger] qs[j]) by {
+        if j < ps.len() {
+            assert(qs[j] == ps[j]);
+        }
+    }
+    if ordered(blocks) {
+        assert forall|j: int| 0 <= j < qs.len() implies clear_of(blocks, #[trigger] qs[j]) by {
+            if j < ps.len() {
+                assert(qs[j] == ps[j]);
+            }
+        }
+        assert forall|c: int, i: int| #[trigger]
+            kept(blocks, c, i) && (c < b || (c == b && i < r + 1)) && rec_end(blocks, c, i) > from implies given(
+            blocks,
+            qs,
+            c,
+            i,
+        ) by {
+            if c == b && i == r {
+                assert(qs[ps.len() as int] == data);
+            } else {
+                lemma_push_keeps(blocks, ps, data, c, i);
+            }
+        }
+        assert forall|c: int| #![trigger blocks[c]]
+            b + 1 <= c < blocks.len() && blocks[c].head is Seen implies end <= len_of(blocks[c].head) by {
+            assert(kept(blocks, b as int, r as int));
+        }
+    }
+}
+
+/// Record `r` of block `b` ends where the answer already is, or before: it was before `from`.
+proof fn lemma_behind(blocks: Seq<Block>, ps: Seq<Piece>, from: int, pos: int, b: int, r: int)
+    requires
+        kept(blocks, b, r),
+        rec_end(blocks, b, r) <= pos,
+        ordered(blocks) ==> pos <= rec_off(blocks, b, r) || pos <= from,
+        all_given(blocks, ps, from, b, r),
+    ensures
+        all_given(blocks, ps, from, b, r + 1),
+{
+    reveal(all_given);
+    assert(good(blocks[b].recs@, len_of(blocks[b].head), r + 1));
+    assert(blocks[b].recs@[r] is Seen && len_of(blocks[b].recs@[r]) >= 1);
+}
+
+/// No record from `r` on can be trusted: the block is done.
+proof fn lemma_block_done(blocks: Seq<Block>, ps: Seq<Piece>, from: int, b: int, r: int)
+    requires
+        0 <= r,
+        forall|i: int| i >= r ==> !#[trigger] kept(blocks, b, i),
+        all_given(blocks, ps, from, b, r),
+    ensures
+        all_given(blocks, ps, from, b + 1, 0),
+{
+    reveal(all_given);
+}
+
+proof fn lemma_not_good(recs: Seq<Look>, o: int, r: int)
+    requires
+        0 <= r,
+        r < recs.len() ==> !(recs[r] is Seen && len_of(recs[r]) >= 1 && o + sum(recs, r + 1) <= u64::MAX as int),
+    ensures
+        forall|i: int| i >= r ==> !#[trigger] good(recs, o, i + 1),
+{
+    assert forall|i: int| i >= r implies !#[trigger] good(recs, o, i + 1) by {
+        if good(recs, o, i + 1) {
+            assert(recs[r] is Seen);
+        }
+    }
+}
+
+/// The records of block `b`, from `pos`: where the answer now ends, and whether one could not be looked at.
+// `from` is only what the proof speaks of.
+#[allow(unused_variables)]
+fn records(blocks: &Vec<Block>, b: usize, o: u64, from: u64, pos: u64, ps: &mut Vec<Piece>) -> (r: (u64, bool))
+    requires
+        b < blocks@.len(),
+        blocks@[b as int].head == Look::Seen(o),
+        o <= pos,
+        ordered(blocks@) ==> pos <= o || pos <= from,
+        so_far(blocks@, old(ps)@, from as int, pos as int),
+        all_given(blocks@, old(ps)@, from as int, b as int, 0),
+        not_past(blocks@, from as int, pos as int, b + 1),
+    ensures
+        so_far(blocks@, final(ps)@, from as int, r.0 as int),
+        r.1 ==> has_failed(blocks@),
+        !r.1 ==> all_given(blocks@, final(ps)@, from as int, b + 1, 0),
+        !r.1 ==> not_past(blocks@, from as int, r.0 as int, b + 1),
+        !r.1 ==> looked(blocks@, b as int),
+{
+    let block = &blocks[b];
+    let ghost recs = blocks@[b as int].recs@;
+    let mut pos = pos;
+    let mut at = o;
+    let mut r: usize = 0;
+    while r < block.recs.len()
+        invariant
+            b < blocks@.len(),
+            block == &blocks@[b as int],
+            recs == blocks@[b as int].recs@,
+            blocks@[b as int].head == Look::Seen(o),
+            r <= recs.len(),
+            good(recs, o as int, r as int),
+            at == o + sum(recs, r as int),
+            at <= pos,
+            ordered(blocks@) ==> pos <= at || pos <= from,
+            so_far(blocks@, ps@, from as int, pos as int),
+            all_given(blocks@, ps@, from as int, b as int, r as int),
+            not_past(blocks@, from as int, pos as int, b + 1),
+        ensures
+            r < recs.len() ==> !(recs[r as int] is Seen && len_of(recs[r as int]) >= 1 && o + sum(recs, r + 1)
+                <= u64::MAX as int),
+            r < recs.len() ==> !(recs[r as int] is Failed),
+        decreases recs.len() - r,
+    {
+        let len = match block.recs[r] {
+            Look::Failed => {
+                if cfg!(feature = "mut_failed_is_nothing") {
+                    break;
+                }
+                assert(blocks@[b as int].recs@[r as int] is Failed);
+                return (pos, true);
+            },
+            Look::Nothing => {
+                if cfg!(feature = "mut_takes_unchecked") {
+                    1
+                } else {
+                    break;
+                }
+            },
+            Look::Seen(len) => len,
+        };
+        if len == 0 || len > u64::MAX - at {
+            proof {
+                assert(sum(recs, r + 1) == sum(recs, r as int) + len_of(recs[r as int]));
+            }
+            break;
+        }
+        let end = at + len;
+        proof {
+            assert(sum(recs, r + 1) == sum(recs, r as int) + len_of(recs[r as int]));
+            assert(good(recs, o as int, r + 1));
+            assert(kept(blocks@, b as int, r as int));
+        }
+        if end > pos {
+            let data = Piece::Data { block: b, rec: r, off: pos, len: end - pos };
+            proof {
+                // The record begins at or before where the answer is.
+                assert(rec_off(blocks@, b as int, r as int) == at);
+                lemma_data(blocks@, ps@, from as int, pos, b, r, end);
+            }
+            ps.push(data);
+            pos = end;
+        } else {
+            proof {
+                lemma_behind(blocks@, ps@, from as int, pos as int, b as int, r as int);
+            }
+        }
+        at = end;
+        r += 1;
+    }
+    proof {
+        lemma_not_good(recs, o as int, r as int);
+        assert forall|i: int| i >= r implies !#[trigger] kept(blocks@, b as int, i) by {
+            assert(!good(recs, o as int, i + 1));
+        }
+        lemma_block_done(blocks@, ps@, from as int, b as int, r as int);
+        assert forall|i: int| 0 <= i < recs.len() && good(recs, o as int, i) implies !(#[trigger] recs[i] is Failed) by {
+            if i > r {
+                assert(recs[r as int] is Seen && len_of(recs[r as int]) >= 1);
+                assert(good(recs, o as int, r + 1)) by {
+                    lemma_sum_grows(recs, r + 1, i);
+                    assert(recs[i - 1] is Seen);
+                }
+            }
+        }
+    }
+    (pos, false)
+}
+
+/// L2 to L5: what a reader takes of `blocks` (those it looked at, oldest first) from offset `from`. One pass, with
+/// no retry: a reader the writer overtook finds blocks that no longer check, and is told a gap up to the next one
+/// that does. What does not check after the last block that does is the end, for now.
+pub fn read(blocks: &Vec<Block>, from: u64) -> (a: Answer)
+    ensures
+        tiles(a.pieces@, from as int, a.end as int),
+        forall|j: int| 0 <= j < a.pieces@.len() ==> sound(blocks@, #[trigger] a.pieces@[j]),
+        a.refused ==> has_failed(blocks@),
+        !a.refused ==> forall|b: int| 0 <= b < blocks@.len() ==> #[trigger] looked(blocks@, b),
+        ordered(blocks@) ==> forall|j: int| 0 <= j < a.pieces@.len() ==> clear_of(blocks@, #[trigger] a.pieces@[j]),
+        !a.refused && ordered(blocks@) ==> forall|b: int, i: int| #[trigger]
+            kept(blocks@, b, i) && rec_end(blocks@, b, i) > from ==> given(blocks@, a.pieces@, b, i),
+{
+    let mut ps: Vec<Piece> = Vec::new();
+    let mut pos = from;
+    let mut b: usize = 0;
+    let mut refused = false;
+    proof {
+        lemma_begin(blocks@, from as int);
+        assert(ps@ =~= Seq::<Piece>::empty());
+    }
+    while b < blocks.len() && !refused
+        invariant
+            b <= blocks@.len(),
+            so_far(blocks@, ps@, from as int, pos as int),
+            refused ==> has_failed(blocks@),
+            !refused ==> all_given(blocks@, ps@, from as int, b as int, 0),
+            !refused ==> not_past(blocks@, from as int, pos as int, b as int),
+            !refused ==> forall|c: int| 0 <= c < b ==> #[trigger] looked(blocks@, c),
+        decreases blocks@.len() - b,
+    {
+        match blocks[b].head {
+            Look::Failed => {
+                if cfg!(feature = "mut_failed_is_nothing") {
+                    proof {
+                        lemma_no_block(blocks@, ps@, from as int, pos as int, b as int);
+                    }
+                } else {
+                    assert(blocks@[b as int].head is Failed);
+                    refused = true;
+                }
+            },
+            Look::Nothing => {
+                proof {
+                    lemma_no_block(blocks@, ps@, from as int, pos as int, b as int);
+                }
+            },
+            Look::Seen(o) => {
+                proof {
+                    lemma_enter(blocks@, from as int, pos as int, b as int, o);
+                    reveal(so_far);
+                }
+                if o > pos {
+                    if !cfg!(feature = "mut_gap_silent") {
+                        proof {
+                            lemma_gap(blocks@, ps@, from as int, pos as int, b as int, o);
+                        }
+                        ps.push(Piece::Gap { from: pos, to: o });
+                    }
+                    pos = o;
+                }
+                let (end, failed) = records(blocks, b, o, from, pos, &mut ps);
+                pos = end;
+                refused = failed;
+            },
+        }
+        b += 1;
+    }
+    proof {
+        reveal(so_far);
+        reveal(all_given);
+    }
+    Answer { pieces: ps, end: pos, refused }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writer's side of the assumption: a log as written, and what an honest look at it gives.
+// ---------------------------------------------------------------------------------------------
+
+/// What the writer wrote: each block's record lengths, block `k` at index `k`.
+pub open spec fn block_start(log: Seq<Seq<u64>>, k: int) -> int
+    decreases k,
+{
+    if k <= 0 {
+        0
+    } else {
+        block_start(log, k - 1) + total(log[k - 1], log[k - 1].len() as int)
+    }
+}
+
+pub open spec fn total(lens: Seq<u64>, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        total(lens, n - 1) + lens[n - 1] as int
+    }
+}
+
+/// The one assumption (the checksum): what checks as block `k`'s header or as its next record is what was written.
+pub open spec fn honest(log: Seq<Seq<u64>>, blocks: Seq<Block>, ks: Seq<int>) -> bool {
+    &&& ks.len() == blocks.len()
+    &&& forall|b: int| 0 <= b < ks.len() ==> 0 <= #[trigger] ks[b] < log.len()
+    &&& forall|a: int, b: int| 0 <= a < b < ks.len() ==> #[trigger] ks[a] < #[trigger] ks[b]
+    &&& forall|b: int|
+        0 <= b < blocks.len() && (#[trigger] blocks[b]).head is Seen ==> len_of(blocks[b].head) == block_start(
+            log,
+            ks[b],
+        )
+    &&& forall|b: int, i: int| #[trigger]
+        kept(blocks, b, i) ==> i < log[ks[b]].len() && len_of(blocks[b].recs@[i]) == log[ks[b]][i] as int
+}
+
+proof fn lemma_total_grows(lens: Seq<u64>, a: int, b: int)
+    requires
+        0 <= a <= b <= lens.len(),
+    ensures
+        total(lens, a) <= total(lens, b),
+    decreases b - a,
+{
+    if a < b {
+        lemma_total_grows(lens, a, b - 1);
+    }
+}
+
+proof fn lemma_starts_grow(log: Seq<Seq<u64>>, a: int, b: int)
+    requires
+        0 <= a < b <= log.len(),
+    ensures
+        block_start(log, a) + total(log[a], log[a].len() as int) <= block_start(log, b),
+    decreases b - a,
+{
+    if a + 1 < b {
+        lemma_starts_grow(log, a, b - 1);
+        lemma_total_grows(log[b - 1], 0, log[b - 1].len() as int);
+    }
+}
+
+proof fn lemma_same_sum(log: Seq<Seq<u64>>, blocks: Seq<Block>, ks: Seq<int>, b: int, n: int)
+    requires
+        honest(log, blocks, ks),
+        0 <= n,
+        n == 0 || kept(blocks, b, n - 1),
+        0 <= b < blocks.len(),
+    ensures
+        n <= log[ks[b]].len(),
+        sum(blocks[b].recs@, n) == total(log[ks[b]], n),
+    decreases n,
+{
+    assert(0 <= ks[b] < log.len());
+    if n > 0 {
+        if n > 1 {
+            assert(kept(blocks, b, n - 2));
+        }
+        lemma_same_sum(log, blocks, ks, b, n - 1);
+        assert(kept(blocks, b, n - 1));
+    }
+}
+
+/// L6: an honest look at a log is [`ordered`], and what can be trusted in it is what was written, where it was
+/// written. With [`read`]'s ensures: the bytes given are the bytes written, at their offsets, a gap covers none
+/// that checks, and every one that checks is given.
+pub proof fn lemma_honest(log: Seq<Seq<u64>>, blocks: Seq<Block>, ks: Seq<int>)
+    requires
+        honest(log, blocks, ks),
+    ensures
+        ordered(blocks),
+        forall|b: int, i: int| #[trigger]
+            kept(blocks, b, i) ==> rec_off(blocks, b, i) == block_start(log, ks[b]) + total(log[ks[b]], i)
+                && rec_end(blocks, b, i) == block_start(log, ks[b]) + total(log[ks[b]], i + 1),
+{
+    assert forall|b: int, i: int| #[trigger] kept(blocks, b, i) implies rec_off(blocks, b, i) == block_start(log, ks[b])
+        + total(log[ks[b]], i) && rec_end(blocks, b, i) == block_start(log, ks[b]) + total(log[ks[b]], i + 1) by {
+        if i > 0 {
+            assert(kept(blocks, b, i - 1));
+        }
+        lemma_same_sum(log, blocks, ks, b, i);
+        lemma_same_sum(log, blocks, ks, b, i + 1);
+        assert(blocks[b].head is Seen);
+    }
+    assert forall|a: int, c: int|
+        #![trigger blocks[a], blocks[c]]
+        0 <= a < c < blocks.len() && blocks[a].head is Seen && blocks[c].head is Seen implies len_of(blocks[a].head)
+        <= len_of(blocks[c].head) by {
+        assert(ks[a] < ks[c]);
+        assert(0 <= ks[a] && ks[c] < log.len());
+        lemma_starts_grow(log, ks[a], ks[c]);
+        lemma_total_grows(log[ks[a]], 0, log[ks[a]].len() as int);
+    }
+    assert forall|a: int, i: int, c: int|
+        #![trigger kept(blocks, a, i), blocks[c]]
+        kept(blocks, a, i) && a < c < blocks.len() && blocks[c].head is Seen implies rec_end(blocks, a, i) <= len_of(
+        blocks[c].head,
+    ) by {
+        lemma_same_sum(log, blocks, ks, a, i + 1);
+        assert(ks[a] < ks[c]);
+        assert(0 <= ks[a] && ks[c] < log.len());
+        lemma_total_grows(log[ks[a]], i + 1, log[ks[a]].len() as int);
+        lemma_starts_grow(log, ks[a], ks[c]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writer.
+// ---------------------------------------------------------------------------------------------
+
+/// L1: how many of the oldest kept blocks go before a new one is written. `starts`: the text offset of each kept
+/// block, oldest first; `end`: the bytes written. A block goes while what follows it still holds `retain` bytes of
+/// text, or while more than `cap` blocks would be held: a stated loss, for output whose records cost more than the
+/// text they frame. The newest block stays.
+pub fn retire(starts: &Vec<u64>, end: u64, retain: u64, cap: usize) -> (n: usize)
+    requires
+        starts@.len() > 0,
+        cap > 0,
+        forall|a: int, b: int| 0 <= a <= b < starts@.len() ==> #[trigger] starts@[a] <= #[trigger] starts@[b],
+        starts@[starts@.len() - 1] <= end,
+    ensures
+        n < starts@.len(),
+        starts@.len() - n <= cap,
+        // Never under the limit, unless the cap is what took it.
+        n > 0 ==> end - starts@[n as int] >= retain || starts@.len() - (n - 1) > cap,
+        // All that can go, goes.
+        n + 1 < starts@.len() ==> end - starts@[n + 1] < retain,
+{
+    let mut n: usize = 0;
+    while n + 1 < starts.len()
+        invariant
+            n < starts@.len(),
+            cap > 0,
+            forall|a: int, b: int| 0 <= a <= b < starts@.len() ==> #[trigger] starts@[a] <= #[trigger] starts@[b],
+            starts@[starts@.len() - 1] <= end,
+            n > 0 ==> end - starts@[n as int] >= retain || starts@.len() - (n - 1) > cap,
+        ensures
+            n < starts@.len(),
+            n > 0 ==> end - starts@[n as int] >= retain || starts@.len() - (n - 1) > cap,
+            n + 1 < starts@.len() ==> starts@.len() - n <= cap && end - starts@[n + 1] < retain,
+        decreases starts@.len() - n,
+    {
+        assert(starts@[n as int] <= starts@[starts@.len() - 1]);
+        assert(starts@[n + 1] <= starts@[starts@.len() - 1]);
+        let under = cfg!(feature = "mut_retire_under_floor") && end - starts[n] > retain;
+        if !(starts.len() - n > cap || end - starts[n + 1] >= retain || under) {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+} // verus!

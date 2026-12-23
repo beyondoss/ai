@@ -547,6 +547,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "beyond-execd-log"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "beyond-execd-ring"
 version = "0.1.0"
 dependencies = [
