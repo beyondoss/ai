@@ -424,9 +424,24 @@ impl Ring {
             }
         }
         // Read and write: the tail writes the chunks, and a read serves them from the same
-        // descriptor while the job runs.
-        let Ok(pack) = spool::open_pack(&dir.join(PACK)) else {
-            return ring;
+        // descriptor while the job runs. Where that open is refused what the pack holds is still what it holds: it
+        // is read to be recovered, and the next chunk opens it again. Recovering nothing would have the restart
+        // start the output over and delete it.
+        let (pack, writes) = match spool::open_pack(&dir.join(PACK)) {
+            Ok(pack) => (pack, true),
+            Err(e) => {
+                crate::log_warn!(
+                    "cannot open a job's output for writing dir={}: {e}; what it holds is kept",
+                    dir.display()
+                );
+                match spool::open_pack_ro(&dir.join(PACK)) {
+                    Ok(pack) => (pack, false),
+                    Err(e) => {
+                        unreadable(&dir, e, &mut None);
+                        return ring;
+                    }
+                }
+            }
         };
         let frame = FRAME_MAX as u64;
         let len = pack.metadata().map(|m| m.len()).unwrap_or(0);
@@ -458,6 +473,11 @@ impl Ring {
         } else {
             end < floor && floor.is_multiple_of(frame)
         };
+        if outran && !writes {
+            // It cannot be cut, and a chunk written past it would leave its old strides to be read as this
+            // ring's after another restart: nothing of it is recovered.
+            return ring;
+        }
         if outran {
             // The pack stops short of the journal's first byte: a chunk the journal had advanced
             // past and the disk did not keep. Everything in the pack is behind it, so all of it is
@@ -474,7 +494,7 @@ impl Ring {
         // that never had one gives. Recovering which strides have any would cost a seek each.
         ring.bits = vec![1; files as usize];
         ring.made = true;
-        ring.pack = Some(pack);
+        ring.pack = writes.then_some(pack);
         ring
     }
 

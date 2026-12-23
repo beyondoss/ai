@@ -1365,3 +1365,28 @@ async fn a_punch_that_outlived_the_journal_is_a_gap_and_never_zeros() {
         execd = Execd::start(&settings, &[("EXECD_BOOT_ID", "boot-b")]);
     }
 }
+
+/// A restart that cannot open a job's kept output for writing still has it: every byte at its offset, no gap. It
+/// started the output over, which deleted what the chunks held.
+#[tokio::test]
+async fn a_restart_that_cannot_open_the_chunks_for_writing_keeps_them() {
+    let state = tempfile::tempdir().unwrap();
+    let ledger = state.path().join("ledger");
+    let settings = [("EXECD_STATE_DIR", ledger.to_str().unwrap())];
+    let mut first = Execd::start(&settings, &[]);
+    let a1 = SocketAddr::V4(first.addr);
+    start(a1, "j", "seq 1 60000").await;
+    until(a1, "j", "ended").await;
+    saved(&ledger, "j", 0).await;
+    let want: String = (1..=60_000).map(|i| format!("{i}\n")).collect();
+    assert!(output_of(a1, "j", want.len()).await.0 == want.as_bytes());
+    crash(&mut first);
+
+    let points = Points::new();
+    points.fail("ring.create", nix::libc::EIO);
+    let second = Execd::start(&settings, &[points.env()]);
+    let a2 = SocketAddr::V4(second.addr);
+    let (from, data, end) = read_at(a2, "j", 0).await;
+    assert_eq!((from, end), (0, want.len() as u64), "{}", second.log());
+    assert!(data == want.as_bytes(), "kept output changed");
+}
