@@ -210,7 +210,7 @@
             }
           },
           "400": {
-            "description": "The request is not valid. Error codes: `invalid_job_id`, `invalid_idempotency_key`, `invalid_pty`, `invalid_request`, `unknown_field`.",
+            "description": "The request is not valid. Error codes: `invalid_job_id`, `invalid_idempotency_key`, `invalid_pty`, `invalid_retain_bytes`, `invalid_request`, `unknown_field`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -222,6 +222,7 @@
               "invalid_job_id",
               "invalid_idempotency_key",
               "invalid_pty",
+              "invalid_retain_bytes",
               "invalid_request",
               "unknown_field"
             ]
@@ -240,7 +241,7 @@
             ]
           },
           "409": {
-            "description": "The id or key conflicts. Error codes: `job_exists`, `key_conflict`.",
+            "description": "The id or key conflicts, or `retain_bytes` does not fit beside the running jobs. Error codes: `job_exists`, `key_conflict`, `retain_over_budget`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -250,7 +251,8 @@
             },
             "x-error-codes": [
               "job_exists",
-              "key_conflict"
+              "key_conflict",
+              "retain_over_budget"
             ]
           },
           "413": {
@@ -3580,10 +3582,20 @@
             },
             "description": "As in `ExecRequest`."
           },
+          "name": {
+            "type": "string",
+            "description": "The name the job's output goes by in `GET /v1/logs`, where each start under it is a new `run`. One running job of the scope at a time: `409 name_taken`.",
+            "pattern": "^[0-9a-z_-]{1,64}$"
+          },
           "label": {
             "type": "string",
             "description": "Free text, echoed in the job row.",
             "default": ""
+          },
+          "retain_bytes": {
+            "type": "integer",
+            "description": "The bytes of output the job keeps, from 8 MiB (the default) to the ended jobs' budget. Accepted when it fits beside the running jobs at that moment, else `409 retain_over_budget` naming the most that would. It is not a reservation: if many programs run later the job can keep less, and what is dropped shows as a `gap`.",
+            "minimum": 8388608
           },
           "stdin_open": {
             "type": "boolean",

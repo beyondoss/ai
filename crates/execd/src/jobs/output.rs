@@ -60,6 +60,17 @@ impl Output {
         }
     }
 
+    /// [`Ring::trim`], and the time index with it. Whether anything left.
+    pub fn trim(&mut self) -> bool {
+        let base = self.ring.base;
+        self.ring.trim();
+        let left = self.ring.base != base;
+        if left {
+            self.times.trim(self.ring.base);
+        }
+        left
+    }
+
     /// Where the job's output ends: the ring's end, and past it what was lost.
     pub fn end(&self) -> u64 {
         self.ring.end().saturating_add(self.lost)

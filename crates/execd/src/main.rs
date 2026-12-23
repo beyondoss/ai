@@ -277,6 +277,7 @@ async fn run(
     opts.cgroup_parent = cli.cgroup_parent.clone();
     opts.terminals_max = cli.terminals_max;
     opts.retention = cli.retention;
+    opts.running_bytes = cli.running_bytes;
     opts.max_in_flight = match cli.max_streams {
         None => execd::stream_limit(soft_nofile),
         Some(0) => None,

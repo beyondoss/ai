@@ -24,6 +24,7 @@ today the oracle judges only handwritten and generated ones.
 | P10 | A lost job, status or callback is reported to a caller, not only to a log                                                                                                                                           | always     | `p10_loss`                                                                     |
 | P11 | A success did what was asked, all of it, and nothing else                                                                                                                                                           | always     | `p11_reads`, `p11_writes`, `p11_input`, `p11_signals`, `p11_retire`, `p3_exec` |
 | P12 | Among requests that conflict, a later one never holds back an earlier one                                                                                                                                           | always     | `p12_order`                                                                    |
+| P23 | The output kept, running jobs and ended together, is bounded by one number plus a fixed cost per running job                                                                                                        | always     | **nothing**                                                                    |
 
 ## A power loss
 
@@ -189,3 +190,20 @@ that is expiry, not loss.
 | Assumes                                | Enforced by                                                    | Shown false by                                                                                                               |
 | -------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | A waiter is served before later askers | `file_kernel::LockTable::ask`, asked by `src/rest/pathlock.rs` | `tests/file_commit_model.rs` (`mut_lock_overtakes`); `src/rest/pathlock.rs` `a_waiter_that_leaves_lets_the_one_behind_it_go` |
+
+## P23: kept output is bounded
+
+The output kept on disk, running jobs and ended together, is at most 576 MiB, plus 384 KiB for each running job, plus
+what the jobs have written and execd has not read yet (the arithmetic:
+[ARCHITECTURE.md](../ARCHITECTURE.md#running-jobs-one-total)).
+
+**Not bounded:** output a job has written and execd has not yet read (97 MB on disk at the peak with 32 writers of 8 MiB).
+
+| Assumes                                             | Enforced by                                                           | Shown false by                                                                 |
+| --------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| What running jobs keep is within their total        | `running::water_level` (Verus)                                        | `execd-jobs` `running` tests (`mut_running_share_over`)                        |
+| A claim is taken only where it fits                 | `running::claim` (Verus)                                              | `execd-jobs` `running` tests (`mut_running_claim_ignores_others`)              |
+| Every job lets go when the level falls, idle or not | `jobs::shrink`, the ring's next push                                  | `tests/running_budget.rs` `a_running_job_shrinks_to_its_share_and_grows_again` |
+| The disk holds no more than the sum says            | the above, and the tail punching what it has read                     | `tests/running_budget.rs` `many_fast_writers_keep_the_total_on_disk`           |
+| Ended jobs are within their budget                  | `jobs::sweep`, which skips a job a stream, callback or sync holds     | `tests/retention.rs` (the byte budget); **nothing** for a held job             |
+| The tail keeps up with the writers                  | **nothing**: a job's pipes drain to its spool however far behind that | **nothing**                                                                    |

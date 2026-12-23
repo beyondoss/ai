@@ -116,6 +116,8 @@ pub(crate) struct Ring {
     /// The offset of the first byte held (a multiple of a chunk).
     pub(crate) base: u64,
     retain: usize,
+    /// The level of the running jobs' budget ([`crate::jobs::budget`]), for a running job's ring.
+    level: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// One bit per byte of `tail`, set for a byte that came from stderr. Allocated at the first
     /// stderr byte, so a job that never writes stderr pays nothing; may be shorter than `tail`
     /// (a missing bit is stdout).
@@ -159,6 +161,7 @@ impl Ring {
             tail: Vec::new(),
             base: 0,
             retain,
+            level: None,
             tail_e: None,
             layout,
             pack: None,
@@ -222,6 +225,11 @@ impl Ring {
     pub fn holding(mut self, fd: std::sync::Arc<std::os::fd::OwnedFd>) -> Self {
         self._hold = Some(fd);
         self
+    }
+
+    /// Keep no more than `level` says, read at each push ([`Self::trim`]).
+    pub fn set_level(&mut self, level: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        self.level = Some(level);
     }
 
     /// The ring's directory outlives this value (a job's spool directory, which a restarted execd
@@ -665,7 +673,23 @@ impl Ring {
             }
             (self.base, self.files) = kernel::after_flush(self.base, self.files, wrote);
         }
-        for _ in 0..kernel::evict(self.files, self.tail.len(), self.retain) {
+        self.trim();
+    }
+
+    /// Drop the whole chunks retention no longer keeps, from the front.
+    pub fn trim(&mut self) {
+        let retain = match &self.level {
+            None => self.retain,
+            Some(level) => {
+                let r = execd_jobs::running::ring_retain(
+                    self.retain as u64,
+                    level.load(Ordering::Acquire),
+                    FRAME_MAX as u64,
+                );
+                usize::try_from(r).unwrap_or(self.retain)
+            }
+        };
+        for _ in 0..kernel::evict(self.files, self.tail.len(), retain) {
             self.evict_front();
             self.fold_ends(1, [NONE; 2]);
             self.base += FRAME_MAX as u64;
