@@ -319,6 +319,9 @@ pub(crate) struct Jobs {
     running: Budget,
     /// A stop of execd has killed every group: every row written from now says so (S6, [`record_stopped`]).
     halted: AtomicBool,
+    /// Read by each removal from its take until its files are gone and its row saved; a graceful stop writes it
+    /// and keeps it ([`Jobs::seal_removals`]).
+    removing: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Jobs {
@@ -331,6 +334,7 @@ impl Jobs {
             retention: tokio::sync::Notify::new(),
             running: Budget::new(0, 0),
             halted: AtomicBool::new(false),
+            removing: Arc::default(),
         }
     }
 
@@ -512,27 +516,38 @@ impl Jobs {
     /// Take the `checked` jobs out of the table; their pumps and timers stop. A key that now holds
     /// another job than the one checked keeps it (J10).
     async fn remove(&self, ctx: &Arc<Ctx>, checked: &[(Key, JobCell)]) -> usize {
+        fault::point(At::RemoveTake, Who::Execd).await;
+        let removing = self.removing.clone().read_owned().await;
         let cells = locked(&self.map).take(checked);
         let taken = cells.len();
         let outputs = self.release(cells);
-        // The files go on a thread of their own, after a batch still writing them ([`output::delete`]). A task,
-        // so a handler dropped here still deletes them, counted as work in flight until it has (RT5).
-        let deleted = (!outputs.is_empty()).then(|| {
-            let held = ctx.hold();
-            tokio::spawn(async move {
-                let deleted = output::delete_all(outputs).await;
-                drop(held);
-                deleted
-            })
-        });
         self.bump();
-        ctx.save_jobs().await;
-        if let Some(task) = deleted
-            && !matches!(task.await, Ok(true))
-        {
+        // The files go on a thread of their own, after a batch still writing them ([`output::delete`]), and the row
+        // is saved beside them. One task for both, so a handler dropped here still does both, counted as work in
+        // flight until it has (RT5) and waited for by a graceful stop.
+        let held = ctx.hold();
+        let ctx = ctx.clone();
+        let task = tokio::spawn(crate::fault::context::carried(async move {
+            let files = async { outputs.is_empty() || output::delete_all(outputs).await };
+            let row = async {
+                fault::point(At::RemoveSave, Who::Execd).await;
+                ctx.save_jobs().await
+            };
+            let (deleted, _) = tokio::join!(files, row);
+            drop((held, removing));
+            deleted
+        }));
+        if !matches!(task.await, Ok(true)) {
             crate::log_warn!("cannot delete a removed job's output: the deletion panicked");
         }
         taken
+    }
+
+    /// For a graceful stop of execd: waits for the removals under way, and no other starts after. A removal is
+    /// then either done or never begun, and only a kill or a power cut can halve one.
+    pub(crate) async fn seal_removals(&self) {
+        // Never released: the server is leaving.
+        std::mem::forget(self.removing.clone().write_owned().await);
     }
 
     /// The table's half of a removal, for cells already taken out of it: the kernel lets each go

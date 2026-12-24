@@ -1067,6 +1067,9 @@ output. So an end a caller has seen:
   like a running job's. The status a keeper left in the spool is not synced and is believed only in the boot that
   saved the row (`left_in_boot`): a power loss can keep that file and take the output.
 
+A removal never answered can be halved by a kill of execd or a power loss, its files gone and its row not saved: the job
+comes back lost (`-1`) with its gap told. A graceful stop finishes the removals under way first (`seal_removals`).
+
 Waiting for the sync before the announcement cost every job's end that much (p50 2.2 to 18.2 ms, p95 3.1 to 26.6 ms),
 and the agent runs each foreground command as a held job. The sync holds the output's files (`Output::files`), not its
 lock: reads go on, and a removal or the retention unlinks only after it. The retention leaves a job being synced.

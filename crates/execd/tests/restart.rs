@@ -433,6 +433,69 @@ fn term(execd: &mut Execd, patience: Duration) -> Duration {
     exited(execd, t, patience)
 }
 
+fn signal_hup(execd: &Execd) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
+        nix::sys::signal::Signal::SIGHUP,
+    )
+    .unwrap();
+}
+
+/// A removal that runs into a graceful stop is done or never begun: the next execd never has the job with its
+/// files gone. Both orders: under way when the stop looks, and begun after the stop's last save.
+#[tokio::test]
+async fn a_removal_is_never_halved_by_a_sighup() {
+    for late in [false, true] {
+        let state = tempfile::tempdir().unwrap();
+        let s = state.path().join("ledger");
+        let settings = [
+            ("EXECD_STATE_DIR", s.to_str().unwrap()),
+            ("EXECD_WORKER_THREADS", "4"),
+        ];
+        let points = Points::new();
+        let mut first = Execd::start(&settings, &[points.env()]);
+        let a1 = SocketAddr::V4(first.addr);
+        start(a1, "gone", "echo hi").await;
+        until(a1, "gone", "ended").await;
+        saved(&s, "gone", 0).await;
+        points.hold("remove.save");
+        points.hold("stop.saved");
+        if late {
+            points.hold("remove.take");
+        }
+        let body =
+            json!({ "command": "true", "job": { "op": "remove", "scope": "s", "ids": ["gone"] } });
+        let asked = tokio::spawn(async move { try_post(a1, &[], &body).await });
+        let held = if late { "remove.take" } else { "remove.save" };
+        points.reached(held, 1).await;
+        // A stop waits for a client that is still there, so this one leaves: the removal goes on without it.
+        asked.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        signal_hup(&first);
+        if late {
+            points.reached("stop.saved", 1).await;
+            points.release("remove.take");
+        }
+        // Long enough for the files to go, where the removal is let run.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !late {
+            points.release("remove.save");
+        }
+        points.release("stop.saved");
+        first.child.wait().unwrap();
+
+        let second = Execd::start(&settings, &[]);
+        let a2 = SocketAddr::V4(second.addr);
+        let listed = state_of(a2, "gone").await;
+        if late {
+            assert!(listed.is_some(), "the removal began after the last save");
+            read_until(a2, "gone", "hi").await;
+        } else {
+            assert_eq!(listed, None, "the removal under way was not finished");
+        }
+    }
+}
+
 fn signal_term(execd: &Execd) {
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(i32::try_from(execd.child.id()).unwrap()),
